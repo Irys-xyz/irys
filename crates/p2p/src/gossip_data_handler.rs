@@ -636,14 +636,14 @@ where
         );
 
         let proof = proof_request.data;
-        let proof_hash = proof.proof;
+        let proof_id = proof.id();
 
-        let already_seen = self.cache.seen_ingress_proof_from_any_peer(&proof_hash)?;
+        let already_seen = self.cache.seen_ingress_proof_from_any_peer(&proof_id)?;
 
         if already_seen {
             debug!(
                 "Node {}: Ingress Proof {} is already recorded in the cache, skipping",
-                self.gossip_client.mining_address, proof_hash
+                self.gossip_client.mining_address, proof_id
             );
             return Ok(());
         }
@@ -660,7 +660,7 @@ where
                 debug!("Ingress Proof sent to chunk ingress");
                 // Only record as seen after successful validation
                 self.cache
-                    .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_hash))?;
+                    .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_id))?;
                 Ok(())
             }
             Err(error) => {

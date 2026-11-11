@@ -485,7 +485,7 @@ impl GossipCacheKey {
     }
 
     pub fn ingress_proof(ingress_proof: &IngressProof) -> Self {
-        Self::IngressProof(ingress_proof.proof)
+        Self::IngressProof(ingress_proof.id())
     }
 }
 
@@ -525,5 +525,34 @@ impl<T> From<GossipRequestV2<T>> for GossipRequestV1<T> {
             miner_address: v2.miner_address,
             data: v2.data,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GossipCacheKey;
+    use crate::{ConsensusConfig, IngressProof, irys::IrysSigner};
+
+    #[test]
+    fn ingress_proof_cache_key_uses_the_signature_id() {
+        let config = ConsensusConfig::testing();
+        let mut first = IngressProof::default();
+        IrysSigner::random_signer(&config)
+            .sign_ingress_proof(&mut first)
+            .expect("sign first ingress proof");
+        let mut second = first.clone();
+        IrysSigner::random_signer(&config)
+            .sign_ingress_proof(&mut second)
+            .expect("sign second ingress proof");
+
+        assert_eq!(first.proof, second.proof);
+        assert_eq!(
+            GossipCacheKey::ingress_proof(&first),
+            GossipCacheKey::IngressProof(first.id())
+        );
+        assert_ne!(
+            GossipCacheKey::ingress_proof(&first),
+            GossipCacheKey::ingress_proof(&second)
+        );
     }
 }
