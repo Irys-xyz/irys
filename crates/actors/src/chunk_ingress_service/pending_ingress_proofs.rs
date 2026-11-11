@@ -82,16 +82,19 @@ impl PendingIngressProofs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::ingress::IngressProofV1;
+    use irys_types::ingress::IngressProofV2;
     use irys_types::{IrysSignature, Signature};
 
     fn dummy_proof(sig_seed: u64, anchor: H256) -> IngressProof {
         let mut r_s = [0_u8; 64];
         r_s[0] = sig_seed as u8;
         r_s[32] = (sig_seed >> 8) as u8;
-        IngressProof::V1(IngressProofV1 {
+        IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::new(Signature::from_bytes_and_parity(&r_s, false)),
-            data_commitment: irys_types::DataCommitment(H256::zero()),
+            data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
             proof: H256::zero(),
             chain_id: 0,
             anchor,

@@ -104,21 +104,30 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
     let proof_1a1 = generate_ingress_proof(
         &signer_a,
-        data_commitment_1,
+        data_tx_1.data_tree_root,
+        data_tx_1.data_size,
+        0,
+        geometry.chunk_count(data_tx_1.data_size)?,
         mk_chunks(chunks_1.clone()),
         chain_id,
         anchor,
     )?;
     let proof_1a2 = generate_ingress_proof(
         &signer_a,
-        data_commitment_1,
+        data_tx_1.data_tree_root,
+        data_tx_1.data_size,
+        0,
+        geometry.chunk_count(data_tx_1.data_size)?,
         mk_chunks(chunks_1.clone()),
         chain_id,
         anchor2,
     )?;
     let proof_1b = generate_ingress_proof(
         &signer_b,
-        data_commitment_1,
+        data_tx_1.data_tree_root,
+        data_tx_1.data_size,
+        0,
+        geometry.chunk_count(data_tx_1.data_size)?,
         mk_chunks(chunks_1),
         chain_id,
         anchor,
@@ -156,14 +165,20 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
     let proof_2a = generate_ingress_proof(
         &signer_a,
-        data_commitment_2,
+        data_tx_2.data_tree_root,
+        data_tx_2.data_size,
+        0,
+        geometry.chunk_count(data_tx_2.data_size)?,
         mk_chunks(chunks_2.clone()),
         chain_id,
         anchor,
     )?;
     let proof_2b = generate_ingress_proof(
         &signer_b,
-        data_commitment_2,
+        data_tx_2.data_tree_root,
+        data_tx_2.data_size,
+        0,
+        geometry.chunk_count(data_tx_2.data_size)?,
         mk_chunks(chunks_2),
         chain_id,
         anchor,
@@ -206,7 +221,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 (&proof_1b, signer_b.address()),
             ] {
                 tx.put::<IngressProofs>(
-                    proof.data_commitment,
+                    proof.data_commitment(&geometry)?,
                     CompactCachedIngressProof(CachedIngressProof {
                         address,
                         proof: proof.clone(),
@@ -218,7 +233,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 (&proof_2a, signer_a.address()),
                 (&proof_2b, signer_b.address()),
             ] {
-                irys_database::store_external_ingress_proof_checked(tx, proof, address)?;
+                irys_database::store_external_ingress_proof_checked(tx, proof, address, &geometry)?;
             }
             Ok(())
         })?;

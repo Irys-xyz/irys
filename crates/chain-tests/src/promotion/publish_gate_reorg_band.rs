@@ -95,13 +95,24 @@ async fn make_publish_candidate(
     let anchor = node.get_anchor().await?;
     let ingress_proof = generate_ingress_proof(
         signer,
-        data_commitment,
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         anchor,
     )?;
     node.node_ctx.db.update_cache_eyre(|db_tx| {
-        irys_database::store_ingress_proof_checked(db_tx, &ingress_proof, signer)
+        irys_database::store_ingress_proof_checked(
+            db_tx,
+            &ingress_proof,
+            signer,
+            &config.consensus_config().data_tree_geometry()?,
+        )
     })?;
 
     Ok(txid)

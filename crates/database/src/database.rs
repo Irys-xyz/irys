@@ -1931,23 +1931,25 @@ pub fn store_ingress_proof(
     db: &DatabaseProvider,
     ingress_proof: &IngressProof,
     signer: &IrysSigner,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<()> {
     use crate::db::DatabaseProviderCacheExt as _;
-    db.update_cache_eyre(|rw_tx| store_ingress_proof_checked(rw_tx, ingress_proof, signer))
+    db.update_cache_eyre(|rw_tx| {
+        store_ingress_proof_checked(rw_tx, ingress_proof, signer, geometry)
+    })
 }
 
 pub fn store_ingress_proof_checked(
     tx: &crate::scoped_tx::ScopedTxMut<crate::scoped_tx::Cache>,
     ingress_proof: &IngressProof,
     signer: &IrysSigner,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<()> {
-    if tx
-        .get::<CachedDataRoots>(ingress_proof.data_commitment)?
-        .is_none()
-    {
+    let data_commitment = ingress_proof.data_commitment(geometry)?;
+    if tx.get::<CachedDataRoots>(data_commitment)?.is_none() {
         return Err(eyre::eyre!(
             "Data root {} not found in CachedDataRoots",
-            ingress_proof.data_commitment
+            data_commitment
         ));
     }
 
@@ -1955,18 +1957,18 @@ pub fn store_ingress_proof_checked(
     // tables don't upsert — re-anchoring would otherwise produce duplicates.
     let address = signer.address();
     let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
-    let walker = cursor.walk_dup(Some(ingress_proof.data_commitment), None)?;
+    let walker = cursor.walk_dup(Some(data_commitment), None)?;
     let existing_proofs: Vec<(DataCommitment, CompactCachedIngressProof)> =
         walker.collect::<Result<Vec<_>, DatabaseError>>()?;
     for (_, existing) in existing_proofs
         .into_iter()
         .filter(|(_, p)| p.address == address)
     {
-        tx.delete::<IngressProofs>(ingress_proof.data_commitment, Some(existing))?;
+        tx.delete::<IngressProofs>(data_commitment, Some(existing))?;
     }
 
     tx.put::<IngressProofs>(
-        ingress_proof.data_commitment,
+        data_commitment,
         CompactCachedIngressProof(CachedIngressProof {
             address,
             proof: ingress_proof.clone(),
@@ -1979,31 +1981,30 @@ pub fn store_external_ingress_proof_checked(
     tx: &crate::scoped_tx::ScopedTxMut<crate::scoped_tx::Cache>,
     ingress_proof: &IngressProof,
     address: IrysAddress,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<()> {
-    if tx
-        .get::<CachedDataRoots>(ingress_proof.data_commitment)?
-        .is_none()
-    {
+    let data_commitment = ingress_proof.data_commitment(geometry)?;
+    if tx.get::<CachedDataRoots>(data_commitment)?.is_none() {
         return Err(eyre::eyre!(
             "Data root {} not found in CachedDataRoots",
-            ingress_proof.data_commitment
+            data_commitment
         ));
     }
 
     // Delete all existing proofs for this address before inserting (see store_ingress_proof_checked).
     let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
-    let walker = cursor.walk_dup(Some(ingress_proof.data_commitment), None)?;
+    let walker = cursor.walk_dup(Some(data_commitment), None)?;
     let existing_proofs: Vec<(DataCommitment, CompactCachedIngressProof)> =
         walker.collect::<Result<Vec<_>, DatabaseError>>()?;
     for (_, existing) in existing_proofs
         .into_iter()
         .filter(|(_, p)| p.address == address)
     {
-        tx.delete::<IngressProofs>(ingress_proof.data_commitment, Some(existing))?;
+        tx.delete::<IngressProofs>(data_commitment, Some(existing))?;
     }
 
     tx.put::<IngressProofs>(
-        ingress_proof.data_commitment,
+        data_commitment,
         CompactCachedIngressProof(CachedIngressProof {
             address,
             proof: ingress_proof.clone(),
@@ -3009,7 +3010,6 @@ mod tests {
         // Build minimal distinct proofs for addr_a and addr_b.
         let make_proof = |address: IrysAddress, proof_hash: H256| {
             let mut p = irys_types::IngressProof::default();
-            p.data_commitment = data_root;
             p.proof = proof_hash;
             CompactCachedIngressProof(CachedIngressProof { address, proof: p })
         };
@@ -3091,7 +3091,6 @@ mod tests {
 
         let make_proof = |proof_hash: H256| {
             let mut p = irys_types::IngressProof::default();
-            p.data_commitment = data_root;
             p.proof = proof_hash;
             CompactCachedIngressProof(CachedIngressProof {
                 address: addr_a,

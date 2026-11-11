@@ -130,14 +130,24 @@ async fn heavy_producer_drops_publish_candidate_whose_submit_storage_expired() -
         ];
         let proof = generate_ingress_proof(
             &genesis_signer,
-            tx.header
-                .data_commitment(&genesis_config.consensus_config().data_tree_geometry()?),
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            genesis_config
+                .consensus_config()
+                .data_tree_geometry()?
+                .chunk_count(tx.header.data_size)?,
             chunks.iter().map(|c| Ok(c.as_slice())),
             chain_id,
             proof_anchor,
         )?;
         genesis_node.node_ctx.db.update_cache_eyre(|rw_tx| {
-            store_external_ingress_proof_checked(rw_tx, &proof, genesis_signer.address())?;
+            store_external_ingress_proof_checked(
+                rw_tx,
+                &proof,
+                genesis_signer.address(),
+                &genesis_config.consensus_config().data_tree_geometry()?,
+            )?;
             Ok(())
         })?;
     }

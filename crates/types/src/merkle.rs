@@ -382,6 +382,40 @@ pub fn generate_ingress_leaves<C: AsRef<[u8]>>(
     Ok(leaves)
 }
 
+pub fn ingress_leaves_for_range<C: AsRef<[u8]>>(
+    chunks: impl Iterator<Item = eyre::Result<C>>,
+    address: IrysAddress,
+    chunk_start: u32,
+    data_size: u64,
+    chunk_size: u64,
+) -> Result<Vec<IngressMerkleLeaf>, Error> {
+    chunks
+        .enumerate()
+        .map(|(range_offset, chunk)| {
+            let chunk = chunk?;
+            let chunk_index = chunk_start
+                .checked_add(
+                    u32::try_from(range_offset)
+                        .map_err(|_| eyre!("ingress proof range exceeds u32"))?,
+                )
+                .ok_or_else(|| eyre!("ingress proof chunk index overflow"))?;
+            let (chunk_byte_start, chunk_byte_end) =
+                expected_chunk_byte_range(chunk_index.into(), data_size, chunk_size)?;
+            let expected_length: usize = (chunk_byte_end - chunk_byte_start)
+                .try_into()
+                .map_err(|_| eyre!("ingress chunk length exceeds usize"))?;
+            eyre::ensure!(
+                chunk.as_ref().len() == expected_length,
+                "ingress chunk length does not match its transaction position"
+            );
+            generate_ingress_leaf_from_data_hash(
+                generate_ingress_data_hash(chunk, address),
+                chunk_byte_end,
+            )
+        })
+        .collect()
+}
+
 /// Computes the miner-specific hash that cannot be reconstructed after the
 /// chunk body is reclaimed.
 pub fn generate_ingress_data_hash(chunk: impl AsRef<[u8]>, address: IrysAddress) -> H256 {

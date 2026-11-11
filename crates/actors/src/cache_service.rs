@@ -2038,19 +2038,20 @@ impl InnerCacheTask {
         }
 
         for proof in to_regen.iter() {
+            let data_commitment = proof.data_commitment(&self.config.data_tree_geometry())?;
             if let Err(error) = generate_and_store_ingress_proof(
                 &self.block_tree_guard,
                 &self.db,
                 &self.config,
-                proof.data_commitment,
+                data_commitment,
                 None,
                 &self.gossip_broadcast,
                 &self.ingress_proof_generation_state,
             ) {
                 if error.is_benign() {
-                    debug!(ingress_proof.data_commitment = ?proof.data_commitment, "Skipped ingress proof regeneration: {error}");
+                    debug!(ingress_proof.data_commitment = ?data_commitment, "Skipped ingress proof regeneration: {error}");
                 } else {
-                    warn!(ingress_proof.data_commitment = ?proof.data_commitment, "Failed to regenerate ingress proof: {error}");
+                    warn!(ingress_proof.data_commitment = ?data_commitment, "Failed to regenerate ingress proof: {error}");
                 }
             }
         }
@@ -2682,6 +2683,18 @@ mod prune_timing;
 mod tests {
     use irys_types::DataTreeRoot;
     use reth_db::transaction::DbTxMut as _;
+
+    fn test_ingress_proof(data_tree_root: DataTreeRoot, data_size: u64) -> IngressProof {
+        let mut proof = IngressProof::default();
+        proof.data_tree_root = data_tree_root;
+        proof.data_size = data_size;
+        proof.chunk_start = 0;
+        proof.chunk_end = irys_types::data_tree::Geometry::TESTING
+            .chunk_count(data_size)
+            .expect("test data size is valid");
+        proof
+    }
+
     /// Cache tests exercise pruning policy, not storage placement; an empty
     /// module set means "nothing is durably stored locally".
     fn test_storage_modules_guard() -> StorageModulesReadGuard {
@@ -3498,13 +3511,13 @@ mod tests {
             irys_domain::block_index_guard::BlockIndexReadGuard::new(block_index);
         if local_proof {
             db.update_cache(|wtx| {
-                let mut ingress_proof = IngressProof::default();
-                ingress_proof.data_commitment =
-                    tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
+                let ingress_proof =
+                    test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
                 irys_database::store_external_ingress_proof_checked(
                     wtx,
                     &ingress_proof,
                     config.irys_signer().address(),
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 eyre::Ok(())
             })??;
@@ -4079,15 +4092,19 @@ mod tests {
                         cache_tx.put::<CachedChunksIndex>(data_key, updated)?;
                     }
                 }
-                let mut proof = IngressProof::default();
-                proof.data_commitment = data_key;
+                let mut proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
                 proof.anchor = H256::random();
                 let address = if local_proof {
                     config.irys_signer().address()
                 } else {
                     IrysAddress::random()
                 };
-                irys_database::store_external_ingress_proof_checked(cache_tx, &proof, address)?;
+                irys_database::store_external_ingress_proof_checked(
+                    cache_tx,
+                    &proof,
+                    address,
+                    &irys_types::data_tree::Geometry::TESTING,
+                )?;
                 eyre::Ok(())
             })
         })??;
@@ -5585,13 +5602,12 @@ mod tests {
         let local_addr = signer.address();
 
         db.update_cache(|wtx| {
-            let mut ingress_proof = IngressProof::default();
-            ingress_proof.data_commitment =
-                tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
+            let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
             irys_database::store_external_ingress_proof_checked(
                 wtx,
                 &ingress_proof,
                 local_addr, // Local address
+                &irys_types::data_tree::Geometry::TESTING,
             )?;
             eyre::Ok(())
         })??;
@@ -5655,14 +5671,19 @@ mod tests {
         // Construct a CDR with empty txid_set directly — the only state
         // reachable by `(horizon=None, all_txs_confirmed=true)` after the
         // pending-tx guard.
-        let data_root = DataCommitment(H256::random());
+        let data_tree_root = DataTreeRoot::default();
+        let data_root = irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            data_tree_root,
+            64,
+        );
         let cdr = CachedDataRoot {
             data_size: 64,
             txid_set: vec![],
             block_set: vec![],
             expiry_height: None,
             cached_at: irys_types::UnixTimestamp::now()?,
-            data_tree_root: Default::default(),
+            data_tree_root,
         };
         db.update_cache(|wtx| -> eyre::Result<()> {
             wtx.put::<CachedDataRoots>(data_root, cdr)?;
@@ -5760,10 +5781,13 @@ mod tests {
         let signer = config.irys_signer();
         let local_addr = signer.address();
         db.update_cache(|wtx| {
-            let mut ingress_proof = IngressProof::default();
-            ingress_proof.data_commitment =
-                tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
-            irys_database::store_external_ingress_proof_checked(wtx, &ingress_proof, local_addr)?;
+            let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+            irys_database::store_external_ingress_proof_checked(
+                wtx,
+                &ingress_proof,
+                local_addr,
+                &irys_types::data_tree::Geometry::TESTING,
+            )?;
             eyre::Ok(())
         })??;
 
@@ -5926,7 +5950,12 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
         // A shared data_root for all three proofs.
-        let data_root = H256::random();
+        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            data_tree_root,
+            64,
+        );
         // A txid that will live in the CDR's txid_set and remain unpromoted.
         let txid = H256::random();
 
@@ -5951,15 +5980,15 @@ mod tests {
                     block_set: vec![],
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root: Default::default(),
+                    data_tree_root,
                 };
-                cache_tx.put::<CachedDataRoots>(DataCommitment(data_root), cdr)?;
+                cache_tx.put::<CachedDataRoots>(data_root, cdr)?;
 
                 // Tx header for the pending txid; promoted_height = None (default).
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_tree_root,
                         data_size: 64,
                         ..Default::default()
                     },
@@ -5969,8 +5998,7 @@ mod tests {
 
                 // Two valid proofs (known anchor → not expired).
                 let make_proof = |anchor: H256| {
-                    let mut p = IngressProof::default();
-                    p.data_commitment = DataCommitment(data_root);
+                    let mut p = test_ingress_proof(data_tree_root, 64);
                     p.anchor = anchor;
                     p
                 };
@@ -5978,17 +6006,20 @@ mod tests {
                     cache_tx,
                     &make_proof(valid_anchor),
                     addr_a,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 irys_database::store_external_ingress_proof_checked(
                     cache_tx,
                     &make_proof(valid_anchor),
                     addr_b,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 // One expired proof (unknown anchor).
                 irys_database::store_external_ingress_proof_checked(
                     cache_tx,
                     &make_proof(invalid_anchor),
                     addr_c,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
 
                 Ok(())
@@ -5997,7 +6028,7 @@ mod tests {
 
         // Sanity: three proofs inserted.
         let initial_count = db.view_cache_eyre(|rtx| {
-            Ok(irys_database::ingress_proofs_by_commitment(rtx, DataCommitment(data_root))?.len())
+            Ok(irys_database::ingress_proofs_by_commitment(rtx, data_root)?.len())
         })?;
         assert_eq!(initial_count, 3, "expected 3 proofs before pruning");
 
@@ -6026,8 +6057,7 @@ mod tests {
         service_task.prune_ingress_proofs()?;
 
         db.view_cache(|rtx| -> eyre::Result<()> {
-            let remaining =
-                irys_database::ingress_proofs_by_commitment(rtx, DataCommitment(data_root))?;
+            let remaining = irys_database::ingress_proofs_by_commitment(rtx, data_root)?;
             assert_eq!(
                 remaining.len(),
                 2,
@@ -6057,24 +6087,35 @@ mod tests {
         let _temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
-        let low = H256::from([0x01; 32]);
-        let high = H256::from([0xFE; 32]);
+        let geometry = irys_types::data_tree::Geometry::TESTING;
+        let mut roots = [
+            DataTreeRoot(H256::from([0x01; 32])),
+            DataTreeRoot(H256::from([0xFE; 32])),
+        ]
+        .map(|data_tree_root| {
+            (
+                irys_types::data_tree::data_commitment(&geometry, data_tree_root, 64),
+                data_tree_root,
+            )
+        });
+        roots.sort_by_key(|(data_root, _)| *data_root);
+        let [(low, _), (high, _)] = roots;
         let remote = IrysAddress::random();
         let invalid_anchor = H256::random();
 
         db.update(|wtx| -> eyre::Result<()> {
             db.update_cache_eyre(|cache_tx| {
-                for data_root in [low, high] {
+                for (data_root, data_tree_root) in roots {
                     let txid = H256::random();
                     cache_tx.put::<CachedDataRoots>(
-                        DataCommitment(data_root),
+                        data_root,
                         CachedDataRoot {
                             data_size: 64,
                             txid_set: vec![txid],
                             block_set: vec![],
                             expiry_height: None,
                             cached_at: irys_types::UnixTimestamp::now()?,
-                            data_tree_root: Default::default(),
+                            data_tree_root,
                         },
                     )?;
                     database::insert_tx_header(
@@ -6082,17 +6123,21 @@ mod tests {
                         &DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                             tx: DataTransactionHeaderV1 {
                                 id: txid,
-                                data_tree_root: DataTreeRoot(data_root),
+                                data_tree_root,
                                 data_size: 64,
                                 ..Default::default()
                             },
                             metadata: DataTransactionMetadata::new(),
                         }),
                     )?;
-                    let mut proof = IngressProof::default();
-                    proof.data_commitment = DataCommitment(data_root);
+                    let mut proof = test_ingress_proof(data_tree_root, 64);
                     proof.anchor = invalid_anchor;
-                    irys_database::store_external_ingress_proof_checked(cache_tx, &proof, remote)?;
+                    irys_database::store_external_ingress_proof_checked(
+                        cache_tx,
+                        &proof,
+                        remote,
+                        &irys_types::data_tree::Geometry::TESTING,
+                    )?;
                 }
                 Ok(())
             })
@@ -6120,13 +6165,11 @@ mod tests {
             prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
         };
 
-        service_task.prune_ingress_proofs_limited(DataCommitment(high), 1)?;
+        service_task.prune_ingress_proofs_limited(high, 1)?;
 
         db.view_cache(|rtx| -> eyre::Result<()> {
-            let low_left =
-                irys_database::ingress_proofs_by_commitment(rtx, DataCommitment(low))?.len();
-            let high_left =
-                irys_database::ingress_proofs_by_commitment(rtx, DataCommitment(high))?.len();
+            let low_left = irys_database::ingress_proofs_by_commitment(rtx, low)?.len();
+            let high_left = irys_database::ingress_proofs_by_commitment(rtx, high)?.len();
             assert_eq!(low_left, 1, "the lower proof is outside this pass");
             assert_eq!(high_left, 0, "the seek key's proof is the one checked");
             Ok(())
@@ -6520,7 +6563,12 @@ mod tests {
         let _temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
-        let data_root = DataCommitment(H256::random());
+        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            data_tree_root,
+            64,
+        );
         let txid = H256::random();
 
         // The local signer (derived from NodeConfig::testing()'s fixed key).
@@ -6553,7 +6601,7 @@ mod tests {
                     },
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root: DataTreeRoot(data_root.0),
+                    data_tree_root,
                 };
                 cache_tx.put::<CachedDataRoots>(data_root, cdr)?;
 
@@ -6561,7 +6609,7 @@ mod tests {
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root: DataTreeRoot(data_root.0),
+                        data_tree_root,
                         data_size: 64,
                         ..Default::default()
                     },
@@ -6577,24 +6625,24 @@ mod tests {
 
                 // Proof with expired anchor.
                 if !case.no_expired_proof {
-                    let mut expired_proof = IngressProof::default();
-                    expired_proof.data_commitment = data_root;
+                    let mut expired_proof = test_ingress_proof(data_tree_root, 64);
                     expired_proof.anchor = expired_anchor;
                     irys_database::store_external_ingress_proof_checked(
                         cache_tx,
                         &expired_proof,
                         author_addr,
+                        &irys_types::data_tree::Geometry::TESTING,
                     )?;
                 }
 
                 // Sibling proof with valid anchor → not expired → survives.
-                let mut sibling_proof = IngressProof::default();
-                sibling_proof.data_commitment = data_root;
+                let mut sibling_proof = test_ingress_proof(data_tree_root, 64);
                 sibling_proof.anchor = valid_anchor;
                 irys_database::store_external_ingress_proof_checked(
                     cache_tx,
                     &sibling_proof,
                     sibling_addr,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
 
                 // This node's compact leaves for the two chunks.
@@ -6724,7 +6772,12 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
         // Shared data_root for all three proofs.
-        let data_root = H256::random();
+        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            data_tree_root,
+            64,
+        );
         // A txid present in the CDR's txid_set; promoted_height = None → any_unpromoted = true.
         let txid = H256::random();
 
@@ -6749,15 +6802,15 @@ mod tests {
                     block_set: vec![],
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root: Default::default(),
+                    data_tree_root,
                 };
-                cache_tx.put::<CachedDataRoots>(DataCommitment(data_root), cdr)?;
+                cache_tx.put::<CachedDataRoots>(data_root, cdr)?;
 
                 // Unpromoted tx header (promoted_height = None by default).
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_tree_root,
                         data_size: 64,
                         ..Default::default()
                     },
@@ -6766,8 +6819,7 @@ mod tests {
                 database::insert_tx_header(wtx, &tx_header)?;
 
                 let make_proof = |anchor: H256| {
-                    let mut p = IngressProof::default();
-                    p.data_commitment = DataCommitment(data_root);
+                    let mut p = test_ingress_proof(data_tree_root, 64);
                     p.anchor = anchor;
                     p
                 };
@@ -6777,17 +6829,20 @@ mod tests {
                     cache_tx,
                     &make_proof(valid_anchor),
                     addr_a,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 // addr_b and addr_c: expired anchors → will be pruned.
                 irys_database::store_external_ingress_proof_checked(
                     cache_tx,
                     &make_proof(expired_anchor_b),
                     addr_b,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 irys_database::store_external_ingress_proof_checked(
                     cache_tx,
                     &make_proof(expired_anchor_c),
                     addr_c,
+                    &irys_types::data_tree::Geometry::TESTING,
                 )?;
 
                 Ok(())
@@ -6796,7 +6851,7 @@ mod tests {
 
         // Sanity: three proofs inserted.
         let initial_count = db.view_cache_eyre(|rtx| {
-            Ok(irys_database::ingress_proofs_by_commitment(rtx, DataCommitment(data_root))?.len())
+            Ok(irys_database::ingress_proofs_by_commitment(rtx, data_root)?.len())
         })?;
         assert_eq!(initial_count, 3, "expected 3 proofs before pruning");
 
@@ -6826,8 +6881,7 @@ mod tests {
 
         db.view_cache(|rtx| -> eyre::Result<()> {
             // Exactly one proof must remain — addr_a's.
-            let remaining =
-                irys_database::ingress_proofs_by_commitment(rtx, DataCommitment(data_root))?;
+            let remaining = irys_database::ingress_proofs_by_commitment(rtx, data_root)?;
             assert_eq!(
                 remaining.len(),
                 1,
@@ -6841,30 +6895,18 @@ mod tests {
 
             // Per-key checks using ingress_proof_by_commitment_address.
             assert!(
-                irys_database::ingress_proof_by_commitment_address(
-                    rtx,
-                    DataCommitment(data_root),
-                    addr_a
-                )?
-                .is_some(),
+                irys_database::ingress_proof_by_commitment_address(rtx, data_root, addr_a)?
+                    .is_some(),
                 "addr_a proof must survive"
             );
             assert!(
-                irys_database::ingress_proof_by_commitment_address(
-                    rtx,
-                    DataCommitment(data_root),
-                    addr_b
-                )?
-                .is_none(),
+                irys_database::ingress_proof_by_commitment_address(rtx, data_root, addr_b)?
+                    .is_none(),
                 "addr_b expired proof must be deleted"
             );
             assert!(
-                irys_database::ingress_proof_by_commitment_address(
-                    rtx,
-                    DataCommitment(data_root),
-                    addr_c
-                )?
-                .is_none(),
+                irys_database::ingress_proof_by_commitment_address(rtx, data_root, addr_c)?
+                    .is_none(),
                 "addr_c expired proof must be deleted"
             );
             Ok(())
@@ -7107,14 +7149,19 @@ mod tests {
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
 
-        let data_root = DataCommitment(H256::random());
+        let data_tree_root = DataTreeRoot::default();
+        let data_root = irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            data_tree_root,
+            64,
+        );
         let cdr = CachedDataRoot {
             data_size: 64,
             txid_set: vec![],
             block_set: vec![],
             expiry_height: Some(1),
             cached_at: irys_types::UnixTimestamp::now()?,
-            data_tree_root: Default::default(),
+            data_tree_root,
         };
         db.update_cache(|wtx| -> eyre::Result<()> {
             wtx.put::<CachedDataRoots>(data_root, cdr)?;
@@ -7137,9 +7184,13 @@ mod tests {
 
         // A local proof lands after the scan; the write-phase re-check must veto.
         db.update_cache(|wtx| -> eyre::Result<()> {
-            let mut proof = IngressProof::default();
-            proof.data_commitment = data_root;
-            irys_database::store_external_ingress_proof_checked(wtx, &proof, local_addr)?;
+            let proof = test_ingress_proof(data_tree_root, 64);
+            irys_database::store_external_ingress_proof_checked(
+                wtx,
+                &proof,
+                local_addr,
+                &irys_types::data_tree::Geometry::TESTING,
+            )?;
             Ok(())
         })??;
         db.view_cache_eyre(|tx| {

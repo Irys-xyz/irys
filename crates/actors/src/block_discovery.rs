@@ -432,11 +432,13 @@ impl BlockDiscoveryServiceInner {
                 // Validate the signatures and data commitments
                 let data_commitment = tx_header.data_commitment(&config.data_tree_geometry());
                 for proof in tx_proofs.iter() {
-                    proof.pre_validate(&data_commitment).map_err(|e| {
-                        BlockDiscoveryError::BlockValidationError(
-                            PreValidationError::IngressProofSignatureInvalid(e.to_string()),
-                        )
-                    })?;
+                    proof
+                        .pre_validate(&data_commitment, &config.data_tree_geometry())
+                        .map_err(|e| {
+                            BlockDiscoveryError::BlockValidationError(
+                                PreValidationError::IngressProofSignatureInvalid(e.to_string()),
+                            )
+                        })?;
                 }
             }
         }

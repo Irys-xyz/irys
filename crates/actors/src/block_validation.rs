@@ -2273,7 +2273,7 @@ pub async fn prevalidate_block(
             .par_iter()
             .try_for_each(|(proof, data_commitment)| {
                 proof
-                    .pre_validate(data_commitment)
+                    .pre_validate(data_commitment, &geometry)
                     .map(|_| ())
                     .map_err(|e| PreValidationError::IngressProofSignatureInvalid(e.to_string()))
             })
@@ -7585,22 +7585,16 @@ pub async fn data_txs_are_valid(
                 // write time, module bodies at read time), so an `Err` means the proof's chunks
                 // do not form an upload, not local corruption.
                 for proof in tx_proofs.iter() {
-                    let ok = irys_types::ingress::verify_ingress_proof(
+                    irys_types::ingress::verify_ingress_proof_range(
                         proof,
                         &chunks,
                         config.consensus.chain_id,
-                        &config.data_tree_geometry(),
+                        config.consensus.chunk_size,
                     )
                     .map_err(|e| PreValidationError::InvalidIngressProof {
                         tx_id: tx_header.id,
                         reason: e.to_string(),
                     })?;
-
-                    if !ok {
-                        return Err(PreValidationError::IngressProofMismatch {
-                            tx_id: tx_header.id,
-                        });
-                    }
                 }
             }
 
@@ -8146,7 +8140,10 @@ pub fn get_assigned_ingress_proofs(
     for ingress_proof in tx_proofs.iter() {
         // Validate ingress proof signature and data_root match the transaction
         let proof_address = ingress_proof
-            .pre_validate(&tx_header.data_commitment(&config.data_tree_geometry()))
+            .pre_validate(
+                &tx_header.data_commitment(&config.data_tree_geometry()),
+                &config.data_tree_geometry(),
+            )
             .map_err(|e| PreValidationError::InvalidIngressProof {
                 tx_id: tx_header.id,
                 reason: e.to_string(),
@@ -10543,6 +10540,7 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_tree_root: DataTreeRoot(data_root),
+                data_size: 32,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -10850,7 +10848,10 @@ mod tests {
         let chunk_bytes: [u8; 32] = [0; 32];
         let proof = generate_ingress_proof(
             &signer,
-            header.data_commitment(&config.data_tree_geometry()),
+            header.data_tree_root,
+            header.data_size,
+            0,
+            1,
             std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
             consensus.chain_id,
             H256::zero(),
@@ -10990,6 +10991,7 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_tree_root: DataTreeRoot(data_root),
+                data_size: 32,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -11033,7 +11035,7 @@ mod tests {
             partition::PartitionAssignment,
         };
 
-        let (_tmp, db, block_tree_guard, config, _tx_id, data_commitment, header) =
+        let (_tmp, db, block_tree_guard, config, _tx_id, _data_commitment, header) =
             build_determinism_test_fixtures()?;
 
         let consensus = ConsensusConfig::testing();
@@ -11059,7 +11061,10 @@ mod tests {
         let chunk_bytes: [u8; 32] = [0; 32];
         let proof = generate_ingress_proof(
             &signer,
-            data_commitment,
+            header.data_tree_root,
+            header.data_size,
+            0,
+            1,
             std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
             consensus.chain_id,
             H256::zero(),
@@ -11099,7 +11104,7 @@ mod tests {
             partition::PartitionAssignment,
         };
 
-        let (_tmp, db, block_tree_guard, config, _tx_id, data_commitment, header) =
+        let (_tmp, db, block_tree_guard, config, _tx_id, _data_commitment, header) =
             build_determinism_test_fixtures()?;
 
         let consensus = ConsensusConfig::testing();
@@ -11126,7 +11131,10 @@ mod tests {
         let chunk_bytes: [u8; 32] = [0; 32];
         let proof = generate_ingress_proof(
             &signer_a,
-            data_commitment,
+            header.data_tree_root,
+            header.data_size,
+            0,
+            1,
             std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
             consensus.chain_id,
             H256::zero(),
@@ -11175,7 +11183,7 @@ mod tests {
             partition::PartitionAssignment,
         };
 
-        let (_tmp, db, block_tree_guard, config, _tx_id, data_commitment, header) =
+        let (_tmp, db, block_tree_guard, config, _tx_id, _data_commitment, header) =
             build_determinism_test_fixtures()?;
 
         let consensus = ConsensusConfig::testing();
@@ -11201,7 +11209,10 @@ mod tests {
         let chunk_bytes: [u8; 32] = [0; 32];
         let proof = generate_ingress_proof(
             &alice,
-            data_commitment,
+            header.data_tree_root,
+            header.data_size,
+            0,
+            1,
             std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
             consensus.chain_id,
             H256::zero(),
@@ -11263,7 +11274,7 @@ mod tests {
             partition::PartitionAssignment,
         };
 
-        let (_tmp, db, block_tree_guard, config, _tx_id, data_commitment, header) =
+        let (_tmp, db, block_tree_guard, config, _tx_id, _data_commitment, header) =
             build_determinism_test_fixtures()?;
 
         let consensus = ConsensusConfig::testing();
@@ -11291,7 +11302,10 @@ mod tests {
         let chunk_bytes: [u8; 32] = [0; 32];
         let proof = generate_ingress_proof(
             &alice,
-            data_commitment,
+            header.data_tree_root,
+            header.data_size,
+            0,
+            1,
             std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
             consensus.chain_id,
             H256::zero(),
@@ -12032,7 +12046,13 @@ mod ingress_proof_local_bytes_tests {
         let tx = signer.sign_transaction(tx).unwrap();
         let proof = irys_types::ingress::generate_ingress_proof(
             &signer,
-            tx.header.data_commitment(&config.data_tree_geometry()),
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            config
+                .data_tree_geometry()
+                .chunk_count(tx.header.data_size)
+                .unwrap(),
             std::iter::once(Ok(data.as_slice())),
             config.consensus.chain_id,
             tx.header.anchor,

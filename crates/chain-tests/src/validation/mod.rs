@@ -1253,7 +1253,10 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
     let chain_id = 1_u64;
     let proof1 = generate_ingress_proof(
         &test_signer,
-        data_commitment,
+        data_tx.data_tree_root,
+        data_tx.data_size,
+        0,
+        geometry.chunk_count(data_tx.data_size)?,
         chunks.clone().into_iter().map(Ok),
         chain_id,
         anchor,
@@ -1264,15 +1267,18 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
     // We'll use the same data but the proof generation creates a different proof hash
     let proof2 = generate_ingress_proof(
         &test_signer,
-        data_commitment,
+        data_tx.data_tree_root,
+        data_tx.data_size,
+        0,
+        geometry.chunk_count(data_tx.data_size)?,
         chunks.into_iter().map(Ok),
         chain_id,
         anchor,
     )?;
 
     // Verify both proofs have the same data commitment and can recover the same signer
-    assert_eq!(proof1.data_commitment, data_commitment);
-    assert_eq!(proof2.data_commitment, data_commitment);
+    assert_eq!(proof1.data_commitment(&geometry)?, data_commitment);
+    assert_eq!(proof2.data_commitment(&geometry)?, data_commitment);
     assert_eq!(proof1.recover_signer()?, test_signer.address());
     assert_eq!(proof2.recover_signer()?, test_signer.address());
 
@@ -1306,6 +1312,7 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
                     tx,
                     &cached_proof.proof,
                     cached_proof.address,
+                    &geometry,
                 )?;
             }
             Ok(())

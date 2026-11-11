@@ -848,7 +848,7 @@ impl ChunkIngressService {
 mod overload_helpers_tests {
     use super::*;
     use irys_types::DataTreeRoot;
-    use irys_types::{DataCommitment, H256, IrysSignature, ingress::IngressProof};
+    use irys_types::{H256, IrysSignature, ingress::IngressProof};
 
     fn dummy_chunk() -> UnpackedChunk {
         UnpackedChunk {
@@ -861,9 +861,12 @@ mod overload_helpers_tests {
     }
 
     fn dummy_ingress_proof() -> IngressProof {
-        IngressProof::V1(irys_types::ingress::IngressProofV1 {
+        IngressProof::V2(irys_types::ingress::IngressProofV2 {
             signature: IrysSignature::default(),
-            data_commitment: DataCommitment(H256::zero()),
+            data_tree_root: DataTreeRoot(H256::zero()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
             proof: H256::zero(),
             chain_id: 0,
             anchor: H256::zero(),

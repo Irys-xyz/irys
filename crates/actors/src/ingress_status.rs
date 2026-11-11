@@ -231,7 +231,10 @@ fn selector_candidates(
 
     Ok(anchor_valid
         .into_iter()
-        .filter_map(|cached| match cached.proof.pre_validate(&data_commitment) {
+        .filter_map(|cached| match cached
+            .proof
+            .pre_validate(&data_commitment, &query.config.data_tree_geometry())
+        {
             Ok(recovered) => Some((cached.address, recovered)),
             Err(e) => {
                 debug!(
@@ -399,7 +402,10 @@ mod tests {
             let chunk = [marker; 32];
             let proof = generate_ingress_proof(
                 signer,
-                self.commitment(data_root),
+                DataTreeRoot(data_root),
+                32,
+                0,
+                1,
                 std::iter::once(Ok(chunk.as_slice())),
                 self.config.consensus.chain_id,
                 anchor,
@@ -452,6 +458,7 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_tree_root: DataTreeRoot(data_root),
+                data_size: 32,
                 ledger_id: u32::from(DataLedger::Submit),
                 ..Default::default()
             },

@@ -135,8 +135,9 @@ pub mod v1 {
                 }
                 Self::IngressProof(ingress_proof) => {
                     format!(
-                        "ingress proof for data_commitment: {:?} from {:?}",
-                        ingress_proof.data_commitment,
+                        "ingress proof for data tree root: {:?}, size: {} from {:?}",
+                        ingress_proof.data_tree_root,
+                        ingress_proof.data_size,
                         ingress_proof.recover_signer()
                     )
                 }
@@ -354,9 +355,7 @@ pub mod v2 {
                 Self::ExecutionPayload(execution_payload_data) => Some(
                     super::v1::GossipDataV1::ExecutionPayload(execution_payload_data.clone()),
                 ),
-                Self::IngressProof(ingress_proof) => {
-                    Some(super::v1::GossipDataV1::IngressProof(ingress_proof.clone()))
-                }
+                Self::IngressProof(_) => None,
                 Self::BlockBody(_) => None, // BlockBody does not exist in v1
             }
         }
@@ -386,8 +385,9 @@ pub mod v2 {
                 }
                 Self::IngressProof(ingress_proof) => {
                     format!(
-                        "ingress proof for data_commitment: {:?} from {:?}",
-                        ingress_proof.data_commitment,
+                        "ingress proof for data tree root: {:?}, size: {} from {:?}",
+                        ingress_proof.data_tree_root,
+                        ingress_proof.data_size,
                         ingress_proof.recover_signer()
                     )
                 }

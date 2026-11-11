@@ -442,13 +442,16 @@ mod tests {
         // Create some test ingress proofs
         let signer1 = IrysSigner::random_signer(&config);
         let signer2 = IrysSigner::random_signer(&config);
-        let data_commitment = crate::DataCommitment(H256::random());
+        let data_tree_root = crate::DataTreeRoot(H256::random());
         let anchor = H256::random();
 
         // Generate actual ingress proofs
         let proof1 = generate_ingress_proof(
             &signer1,
-            data_commitment,
+            data_tree_root,
+            32,
+            0,
+            1,
             [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
             config.chain_id,
             anchor,
@@ -457,7 +460,10 @@ mod tests {
 
         let proof2 = generate_ingress_proof(
             &signer2,
-            data_commitment,
+            data_tree_root,
+            32,
+            0,
+            1,
             [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
             config.chain_id,
             anchor,
@@ -547,7 +553,7 @@ mod tests {
 
         // Create 3 test ingress proofs
         let signers: Vec<_> = (0..3).map(|_| IrysSigner::random_signer(&config)).collect();
-        let data_commitment = crate::DataCommitment(H256::random());
+        let data_tree_root = crate::DataTreeRoot(H256::random());
         let anchor = H256::random();
 
         let proofs: Vec<_> = signers
@@ -555,7 +561,10 @@ mod tests {
             .map(|signer| {
                 generate_ingress_proof(
                     signer,
-                    data_commitment,
+                    data_tree_root,
+                    32,
+                    0,
+                    1,
                     [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
                     config.chain_id,
                     anchor,
@@ -616,13 +625,16 @@ mod tests {
         let charges = PublishFeeCharges::new(perm_fee, pool).unwrap();
         assert_eq!(charges.perm_fee_treasury, U256::from(9950));
 
-        let data_commitment = crate::DataCommitment(H256::random());
+        let data_tree_root = crate::DataTreeRoot(H256::random());
         let anchor = H256::random();
         let proofs: Vec<_> = (0..3)
             .map(|_| {
                 generate_ingress_proof(
                     &IrysSigner::random_signer(&config),
-                    data_commitment,
+                    data_tree_root,
+                    32,
+                    0,
+                    1,
                     [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
                     config.chain_id,
                     anchor,

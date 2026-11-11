@@ -107,7 +107,7 @@ fn ingress_proof_signing_uses_discriminant() {
     let buf = &mut &buf[..];
     // decode the header
     let _hdr = alloy_rlp::Header::decode(buf).unwrap();
-    assert_eq!(buf[0], 1);
+    assert_eq!(buf[0], 2);
 
     // Actually test signing works with the versioned structure
     signer

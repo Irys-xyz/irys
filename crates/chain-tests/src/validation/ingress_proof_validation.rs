@@ -9,7 +9,7 @@ use irys_actors::{
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::tables::IngressProofs as IngressProofsTable;
 use irys_database::walk_all;
-use irys_types::ingress::{IngressProofV1, generate_ingress_proof};
+use irys_types::ingress::{IngressProofV2, generate_ingress_proof};
 use irys_types::{
     CommitmentTransaction, DataTransactionHeader, IngressProof, IngressProofsList, IrysBlockHeader,
     NodeConfig, irys::IrysSigner,
@@ -109,9 +109,12 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
     })?;
 
     // 7. Create evil ingress proof signed by UNSTAKED signer
-    let mut evil_proof = IngressProof::V1(IngressProofV1 {
+    let mut evil_proof = IngressProof::V2(IngressProofV2 {
         signature: Default::default(),
-        data_commitment: valid_proof.data_commitment,
+        data_tree_root: valid_proof.data_tree_root,
+        data_size: valid_proof.data_size,
+        chunk_start: valid_proof.chunk_start,
+        chunk_end: valid_proof.chunk_end,
         proof: valid_proof.proof,
         chain_id: valid_proof.chain_id,
         anchor: valid_proof.anchor,
@@ -283,8 +286,12 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
     // Generate proof from signer B (currently unstaked, but proof is still valid structurally)
     let signer_b_proof = generate_ingress_proof(
         &signer_b,
-        tx.header
-            .data_commitment(&consensus_config.data_tree_geometry()?),
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        consensus_config
+            .data_tree_geometry()?
+            .chunk_count(tx.header.data_size)?,
         chunks.iter().map(|c| Ok(c.as_slice())),
         chain_id,
         anchor,
@@ -298,6 +305,7 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
             rw_tx,
             &signer_b_proof,
             signer_b.address(),
+            &consensus_config.data_tree_geometry()?,
         )
     })?;
 
@@ -401,11 +409,15 @@ async fn heavy_mempool_rejects_unstaked_but_accepts_pending_stake_ingress_proofs
     let consensus = genesis_config.consensus_config();
     let chunk_size = consensus.chunk_size as usize;
     let chunks: Vec<Vec<u8>> = data.chunks(chunk_size).map(Vec::from).collect();
-    let data_commitment = tx.header.data_commitment(&consensus.data_tree_geometry()?);
     let make_proof = |signer: &IrysSigner, anchor| {
         generate_ingress_proof(
             signer,
-            data_commitment,
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            consensus
+                .data_tree_geometry()?
+                .chunk_count(tx.header.data_size)?,
             chunks.iter().map(|c| Ok(c.as_slice())),
             consensus.chain_id,
             anchor,

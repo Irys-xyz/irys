@@ -474,9 +474,13 @@ async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
     // this should be too old, and should be rejected by the API.
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_tx
-            .header
-            .data_commitment(&config.consensus_config().data_tree_geometry()?),
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         genesis_node.get_block_by_height(0).await?.block_hash,
@@ -498,9 +502,13 @@ async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
     // now we submit an ingress proof with a newer anchor:
     let new_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_tx
-            .header
-            .data_commitment(&config.consensus_config().data_tree_geometry()?),
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         genesis_node.get_anchor().await?,
@@ -660,9 +668,13 @@ async fn test_ingress_proof_anchor_edge_case(
     // create an ingress proof anchored at the edge case height
     let edge_case_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        edge_data_tx
-            .header
-            .data_commitment(&config.consensus_config().data_tree_geometry()?),
+        edge_data_tx.header.data_tree_root,
+        edge_data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(edge_data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         edge_case_block.block_hash,
@@ -711,7 +723,12 @@ async fn test_ingress_proof_anchor_edge_case(
     genesis_node.node_ctx.db.update_cache_eyre(|tx| {
         tx.clear::<irys_database::tables::IngressProofs>()?; // wipe all existing ingress proofs
         // insert just our one, so it always gets included
-        irys_database::store_ingress_proof_checked(tx, &edge_case_ingress_proof, &genesis_signer)
+        irys_database::store_ingress_proof_checked(
+            tx,
+            &edge_case_ingress_proof,
+            &genesis_signer,
+            &config.consensus_config().data_tree_geometry()?,
+        )
     })?;
 
     // Now mine a block. If the bug exists, this will fail during block discovery

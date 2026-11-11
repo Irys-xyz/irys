@@ -10,7 +10,7 @@ use crate::{
     submodule::tables::{ChunkPathHashes, TxPathInterval},
 };
 use alloy_primitives::B512;
-use irys_types::ingress::{CachedIngressProof, IngressProofV1};
+use irys_types::ingress::{CachedIngressProof, IngressProofV2};
 use irys_types::{
     Base64, BlockHeight, DataLedger, IrysAddress, IrysPeerId, LedgerIndexItem, PeerListItemInner,
     RelativeChunkOffset, chunk::RelativeChunkOffsetFlags,
@@ -244,8 +244,8 @@ impl CompactRowCheck for CompactCommitment {
 /// (`CachedIngressProof` has no flag header).
 const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 20;
 /// The derived `Compact` for `IngressProof` stores the variant's declaration index
-/// (not its `repr(u8)` discriminant) in its first byte. `V1` is declared first.
-const INGRESS_PROOF_V1_COMPACT_VARIANT: u8 = 0;
+/// (not its `repr(u8)` discriminant) in its first byte. `V2` is declared first.
+const INGRESS_PROOF_V2_COMPACT_VARIANT: u8 = 0;
 
 impl CompactRowCheck for CompactCachedIngressProof {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
@@ -256,12 +256,12 @@ impl CompactRowCheck for CompactCachedIngressProof {
                 buf.len()
             ));
         };
-        if variant != INGRESS_PROOF_V1_COMPACT_VARIANT {
+        if variant != INGRESS_PROOF_V2_COMPACT_VARIANT {
             return Err(format!("unsupported ingress proof variant {variant}"));
         }
         require_min_compact_row_len(
             buf,
-            proof_start + 1 + IngressProofV1::bitflag_encoded_bytes(),
+            proof_start + 1 + IngressProofV2::bitflag_encoded_bytes(),
         )
     }
 }
@@ -708,7 +708,7 @@ mod compact_row_check_tests {
     #[case::block_header(row_case(CompactIrysBlockHeader::default(), 7, Some(0)))]
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
-    #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 22, Some(20)))]
+    #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 23, Some(20)))]
     #[case::global_chunk_offset(row_case(GlobalChunkOffset::default(), 29, None))]
     #[case::cached_ingress_leaf(row_case(CachedIngressLeaf { tx_offset: 7.into(), ingress_data_hash: H256::repeat_byte(1) }, 36, None))]
     #[case::cached_chunk_index_entry(row_case(CachedChunkIndexEntry::default(), 5, None))]
@@ -948,7 +948,7 @@ mod compact_row_check_tests {
         assert_eq!(encoded[..CACHED_INGRESS_PROOF_VARIANT_OFFSET], address.0.0);
         assert_eq!(
             encoded[CACHED_INGRESS_PROOF_VARIANT_OFFSET],
-            INGRESS_PROOF_V1_COMPACT_VARIANT
+            INGRESS_PROOF_V2_COMPACT_VARIANT
         );
     }
 }

@@ -12,7 +12,7 @@ use irys_types::{
     },
     commitment_v1::{CommitmentTransactionV1, CommitmentTypeV1},
     commitment_v2::{CommitmentTransactionV2, CommitmentTypeV2},
-    ingress::{IngressProof, IngressProofV1},
+    ingress::{IngressProof, IngressProofV2},
     serialization::{Base64, H256List},
     storage_pricing::Amount,
     transaction::{
@@ -94,9 +94,12 @@ pub(crate) fn canonical_unpacked_chunk() -> UnpackedChunk {
 }
 
 pub(crate) fn canonical_ingress_proof() -> IngressProof {
-    IngressProof::V1(IngressProofV1 {
+    IngressProof::V2(IngressProofV2 {
         signature: test_signature(),
-        data_commitment: irys_types::DataCommitment(test_h256(0xDD)),
+        data_tree_root: DataTreeRoot(test_h256(0xDD)),
+        data_size: 262_145,
+        chunk_start: 1,
+        chunk_end: 2,
         proof: test_h256(0xDE),
         chain_id: 1270,
         anchor: test_h256(0xDF),

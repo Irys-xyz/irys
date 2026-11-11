@@ -2788,14 +2788,25 @@ mod ingress_proof_peer_tests {
         .unwrap();
         db.update_cache_eyre(|wtx| {
             cache_data_root(wtx, &tx.header, None, &config.data_tree_geometry())?;
-            let proof = IngressProof::V1(irys_types::ingress::IngressProofV1 {
+            let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                 signature: Default::default(),
-                data_commitment: tx.header.data_commitment(&config.data_tree_geometry()),
+                data_tree_root: tx.header.data_tree_root,
+                data_size: tx.header.data_size,
+                chunk_start: 0,
+                chunk_end: config
+                    .data_tree_geometry()
+                    .chunk_count(tx.header.data_size)
+                    .unwrap(),
                 proof: H256::random(),
                 chain_id: config.consensus.chain_id,
                 anchor: H256::zero(),
             });
-            store_external_ingress_proof_checked(wtx, &proof, prover)?;
+            store_external_ingress_proof_checked(
+                wtx,
+                &proof,
+                prover,
+                &config.data_tree_geometry(),
+            )?;
             Ok(())
         })
         .unwrap();

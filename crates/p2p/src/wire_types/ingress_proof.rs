@@ -1,14 +1,16 @@
-use irys_types::{DataCommitment, H256, IrysSignature};
+use irys_types::{DataTreeRoot, H256, IrysSignature};
 use serde::{Deserialize, Serialize};
 
 use super::impl_json_version_tagged_serde;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct IngressProofV1Inner {
+#[serde(rename_all = "camelCase")]
+pub struct IngressProofV2Inner {
     pub signature: IrysSignature,
-    /// The JSON key stays `data_root` for wire compatibility.
-    #[serde(rename = "data_root")]
-    pub data_commitment: DataCommitment,
+    pub data_tree_root: DataTreeRoot,
+    pub data_size: u64,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
     pub proof: H256,
     pub chain_id: u64,
     pub anchor: H256,
@@ -16,17 +18,17 @@ pub struct IngressProofV1Inner {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IngressProof {
-    V1(IngressProofV1Inner),
+    V2(IngressProofV2Inner),
 }
 
-impl_json_version_tagged_serde!(IngressProof { 1 => V1(IngressProofV1Inner) });
+impl_json_version_tagged_serde!(IngressProof { 2 => V2(IngressProofV2Inner) });
 
-super::impl_mirror_from!(irys_types::ingress::IngressProofV1 => IngressProofV1Inner {
-    signature, data_commitment, proof, chain_id, anchor,
+super::impl_mirror_from!(irys_types::ingress::IngressProofV2 => IngressProofV2Inner {
+    signature, data_tree_root, data_size, chunk_start, chunk_end, proof, chain_id, anchor,
 });
 
 super::impl_mirror_enum_from!(
     irys_types::IngressProof, IngressProof mixed {
-        convert: V1;
+        convert: V2;
     }
 );

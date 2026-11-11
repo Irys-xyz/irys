@@ -96,14 +96,25 @@ async fn stale_txid_in_cached_data_root_blocks_block_production() -> eyre::Resul
     let anchor = genesis_node.get_anchor().await?;
     let ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_commitment,
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         anchor,
     )?;
 
     genesis_node.node_ctx.db.update_cache_eyre(|db_tx| {
-        irys_database::store_ingress_proof_checked(db_tx, &ingress_proof, &genesis_signer)
+        irys_database::store_ingress_proof_checked(
+            db_tx,
+            &ingress_proof,
+            &genesis_signer,
+            &config.consensus_config().data_tree_geometry()?,
+        )
     })?;
 
     // Verify the stale state is set up correctly
@@ -288,13 +299,24 @@ async fn slow_heavy_stale_txid_in_cached_data_root_does_not_block_after_fix() ->
     let anchor = genesis_node.get_anchor().await?;
     let ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_commitment,
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         anchor,
     )?;
     genesis_node.node_ctx.db.update_cache_eyre(|db_tx| {
-        irys_database::store_ingress_proof_checked(db_tx, &ingress_proof, &genesis_signer)
+        irys_database::store_ingress_proof_checked(
+            db_tx,
+            &ingress_proof,
+            &genesis_signer,
+            &config.consensus_config().data_tree_geometry()?,
+        )
     })?;
 
     // Verify CachedDataRoot.txid_set contains our txid

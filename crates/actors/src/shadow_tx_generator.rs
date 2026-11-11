@@ -1047,7 +1047,7 @@ impl RollingHash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::ingress::IngressProofV1;
+    use irys_types::ingress::IngressProofV2;
     use irys_types::{BlockHash, CommitmentStatus, CommitmentTransactionV2, CommitmentTypeV1};
     use irys_types::{
         ConsensusConfig, H256, IrysSignature, Signature, ingress::IngressProof, irys::IrysSigner,
@@ -1161,9 +1161,12 @@ mod tests {
         data_root: H256,
         anchor: BlockHash,
     ) -> IngressProof {
-        let mut proof = IngressProof::V1(IngressProofV1 {
+        let mut proof = IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
-            data_commitment: irys_types::DataCommitment(data_root),
+            data_tree_root: irys_types::DataTreeRoot(data_root),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
             proof: H256::from([12_u8; 32]),
             chain_id: 1_u64,
             anchor,

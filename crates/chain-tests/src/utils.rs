@@ -1778,7 +1778,12 @@ impl IrysNodeTest<IrysNodeCtx> {
                 if n >= num_proofs {
                     if let Some(tx_proofs) = ingress_proofs_by_commitment.get(&data_commitment) {
                         for ingress_proof in tx_proofs.iter() {
-                            assert_eq!(ingress_proof.proof.data_commitment, data_commitment);
+                            assert_eq!(
+                                ingress_proof
+                                    .proof
+                                    .data_commitment(&self.node_ctx.config.data_tree_geometry())?,
+                                data_commitment
+                            );
                             tracing::info!(
                                 "proof {} signer: {}",
                                 ingress_proof.proof.id(),

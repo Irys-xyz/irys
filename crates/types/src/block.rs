@@ -1685,7 +1685,7 @@ impl SealedBlock {
 )]
 mod tests {
     use crate::DataTreeRoot;
-    use crate::ingress::{IngressProof, IngressProofV1};
+    use crate::ingress::{IngressProof, IngressProofV2};
     use crate::{Config, DataTransactionHeaderV1, NodeConfig, validate_path};
 
     use super::*;
@@ -1772,10 +1772,13 @@ mod tests {
             tx_ids: H256List(vec![]),
             total_chunks: 55,
             expires: None,
-            proofs: Some(IngressProofsList(vec![IngressProof::V1(IngressProofV1 {
+            proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
                 proof: H256::random(),
                 signature: Default::default(), // signature is ignored by RLP & substituted with the default value
-                data_commitment: crate::DataCommitment(H256::random()),
+                data_tree_root: DataTreeRoot(H256::random()),
+                data_size: 1,
+                chunk_start: 0,
+                chunk_end: 1,
                 chain_id: 1,
                 anchor: H256::from([10_u8; 32]),
             })])),

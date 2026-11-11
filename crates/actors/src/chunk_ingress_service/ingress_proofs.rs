@@ -185,14 +185,18 @@ impl IngressProofGenerationError {
 }
 
 impl ChunkIngressServiceInner {
-    #[tracing::instrument(level = "trace", skip_all, fields(data_commitment = %ingress_proof.data_commitment))]
+    #[tracing::instrument(level = "trace", skip_all, fields(data_tree_root = %ingress_proof.data_tree_root, data_size = ingress_proof.data_size))]
     pub(crate) fn handle_ingest_ingress_proof(
         &self,
         ingress_proof: IngressProof,
     ) -> Result<(), IngressProofError> {
         // Validate the proofs signature and basic details
+        let geometry = self.config.data_tree_geometry();
+        let data_commitment = ingress_proof
+            .data_commitment(&geometry)
+            .map_err(|_| IngressProofError::InvalidSignature)?;
         let address = ingress_proof
-            .pre_validate(&ingress_proof.data_commitment)
+            .pre_validate(&data_commitment, &geometry)
             .map_err(|_| IngressProofError::InvalidSignature)?;
 
         // Reject proofs from addresses not staked or pending stake (spam protection)
@@ -212,7 +216,7 @@ impl ChunkIngressServiceInner {
             Ok(()) => {}
             Err(IngressProofError::UnknownAnchor(anchor)) => {
                 debug!(
-                    ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                    ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                     ingress_proof.anchor = ?anchor,
                     "parking ingress proof until its anchor block is known"
                 );
@@ -232,11 +236,16 @@ impl ChunkIngressServiceInner {
         // TODO: we should only overwrite a proof we already have if the new one has a newer anchor than the old one
         self.irys_db
             .update_cache_eyre(|rw_tx| {
-                irys_database::store_external_ingress_proof_checked(rw_tx, &ingress_proof, address)
+                irys_database::store_external_ingress_proof_checked(
+                    rw_tx,
+                    &ingress_proof,
+                    address,
+                    &geometry,
+                )
             })
             .map_err(|e| {
                 tracing::error!(
-                    ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                    ingress_proof.data_commitment = ?data_commitment,
                     "Failed to store ingress proof data root: {:?}",
                     e
                 );
@@ -244,7 +253,6 @@ impl ChunkIngressServiceInner {
             })?;
 
         let gossip_sender = &self.service_senders.gossip_broadcast;
-        let data_commitment = ingress_proof.data_commitment;
         let gossip_broadcast_message = GossipBroadcastMessageV2::from(ingress_proof);
 
         if let Err(error) = gossip_sender.send_traced(gossip_broadcast_message) {
@@ -347,7 +355,7 @@ impl ChunkIngressServiceInner {
             // Fully valid
             Ok(()) => {
                 debug!(
-                    ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                    ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                     "Ingress proof anchor is valid"
                 );
                 ProofCheckResult {
@@ -360,7 +368,7 @@ impl ChunkIngressServiceInner {
                     IngressProofError::InvalidAnchor(_block_hash)
                     | IngressProofError::UnknownAnchor(_block_hash) => {
                         warn!(
-                            ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                             ingress_proof.anchor = ?ingress_proof.anchor,
                             "Ingress proof anchor has an invalid anchor",
                         );
@@ -372,7 +380,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::InvalidSignature => {
                         warn!(
-                            ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                             ingress_proof.anchor = ?ingress_proof.anchor,
                             "Ingress proof anchor has an invalid signature and is going to be pruned",
                         );
@@ -384,7 +392,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::UnstakedAddress => {
                         warn!(
-                            ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                             ingress_proof.anchor = ?ingress_proof.anchor,
                             "Ingress proof has been created by an unstaked address and is going to be pruned",
                         );
@@ -397,7 +405,7 @@ impl ChunkIngressServiceInner {
                     IngressProofError::DatabaseError(message) => {
                         // Don't do anything, we don't know the proof status
                         error!(
-                            ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                             "Database error during ingress proof expiration validation: {}", message
                         );
                         ProofCheckResult {
@@ -407,7 +415,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::Overloaded => {
                         warn!(
-                            ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                             "Ingress proof service overloaded during expiration validation"
                         );
                         ProofCheckResult {
@@ -417,7 +425,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::Other(reason_message) => {
                         error!(
-                            ingress_proof.data_commitment = ?ingress_proof.data_commitment,
+                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                             "Unexpected error during ingress proof expiration validation: {}", reason_message
                         );
                         ProofCheckResult {
@@ -555,15 +563,19 @@ pub fn reanchor_and_store_ingress_proof(
 
     // The proof root does not change on a reanchor, so the leaves are not
     // rebuilt; a count confirms they are all still here.
+    let geometry = config.data_tree_geometry();
+    let data_commitment = proof
+        .data_commitment(&geometry)
+        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     require_complete_ingress_leaf_count(
         db,
-        proof.data_commitment,
+        data_commitment,
         signer.address(),
         config.consensus.chunk_size,
     )?;
 
     let _generation_lease = generation_state
-        .try_acquire(proof.data_commitment)
+        .try_acquire(data_commitment)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
 
     let latest_anchor = block_tree_guard
@@ -578,7 +590,7 @@ pub fn reanchor_and_store_ingress_proof(
         .sign_ingress_proof(&mut proof)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    store_ingress_proof(db, &proof, signer)
+    store_ingress_proof(db, &proof, signer, &geometry)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
     gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
@@ -602,12 +614,12 @@ pub fn gossip_ingress_proof(
         Ok(()) => {
             let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
             if let Err(e) = gossip_sender.send_traced(msg) {
-                tracing::error!(proof.data_commitment = ?ingress_proof.data_commitment, "Failed to gossip regenerated ingress proof: {e}");
+                tracing::error!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Failed to gossip regenerated ingress proof: {e}");
             }
         }
         Err(e) => {
             // Skip gossip; proof stored for potential later use/regeneration.
-            warn!(proof.data_commitment = ?ingress_proof.data_commitment, "Generated ingress proof anchor invalid (not gossiped): {e}");
+            warn!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
         }
     }
 }
@@ -728,7 +740,7 @@ mod unknown_anchor_tests {
     use irys_domain::BlockTree;
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        ConsensusConfig, IrysBlockHeader, IrysSignature, NodeConfig, ingress::IngressProofV1,
+        ConsensusConfig, IrysBlockHeader, IrysSignature, NodeConfig, ingress::IngressProofV2,
     };
     use std::sync::RwLock as StdRwLock;
 
@@ -741,9 +753,12 @@ mod unknown_anchor_tests {
     }
 
     fn dummy_proof(anchor: H256) -> IngressProof {
-        IngressProof::V1(IngressProofV1 {
+        IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::default(),
-            data_commitment: DataCommitment(H256::zero()),
+            data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
             proof: H256::zero(),
             chain_id: 0,
             anchor,

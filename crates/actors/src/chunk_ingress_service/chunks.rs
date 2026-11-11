@@ -1432,9 +1432,19 @@ pub fn generate_ingress_proof(
     chain_id: ChainId,
     anchor: H256,
 ) -> eyre::Result<IngressProof> {
+    let cached_data_root = db
+        .view_cache_eyre(|read_tx| {
+            irys_database::cached_data_root_by_commitment(read_tx, data_commitment)
+        })?
+        .ok_or_else(|| eyre::eyre!("Data root {data_commitment} is not cached"))?;
+    let geometry = signer.data_tree_geometry;
+    let chunk_end = geometry.chunk_count(cached_data_root.data_size)?;
     let proof = irys_types::ingress::generate_ingress_proof_from_leaves(
         &signer,
-        data_commitment,
+        cached_data_root.data_tree_root,
+        cached_data_root.data_size,
+        0,
+        chunk_end,
         leaves,
         chain_id,
         anchor,
@@ -1445,7 +1455,7 @@ pub fn generate_ingress_proof(
         &proof.proof, &data_commitment
     );
     db.update_cache_eyre(|rw_tx| {
-        irys_database::store_ingress_proof_checked(rw_tx, &proof, &signer)
+        irys_database::store_ingress_proof_checked(rw_tx, &proof, &signer, &geometry)
     })?;
 
     Ok(proof)
