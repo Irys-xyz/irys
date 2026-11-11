@@ -68,7 +68,7 @@ use reth_db::Database as _;
 use reth_db::transaction::DbTx as _;
 use reth_ethereum_primitives::Block;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::ControlFlow,
     sync::Arc,
     time::Duration,
@@ -7987,6 +7987,23 @@ pub(crate) fn submit_assignees_for_range(
             })
         })
         .map(|pa| pa.miner_address)
+        .collect()
+}
+
+pub fn submit_slot_assignees(
+    epoch_snapshot: &EpochSnapshot,
+    slot_index: u64,
+) -> BTreeSet<IrysAddress> {
+    let Ok(slot_index) = usize::try_from(slot_index) else {
+        return BTreeSet::new();
+    };
+    epoch_snapshot
+        .partition_assignments
+        .data_partitions
+        .values()
+        .filter(|assignment| assignment.ledger_id == Some(DataLedger::Submit.into()))
+        .filter(|assignment| assignment.slot_index == Some(slot_index))
+        .map(|assignment| assignment.miner_address)
         .collect()
 }
 
