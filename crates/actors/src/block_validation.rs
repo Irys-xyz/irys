@@ -7749,7 +7749,7 @@ fn extract_data_ledgers(
     Ok((publish_ledger, submit_ledger))
 }
 
-fn decode_publish_ingress_proof_copies<'a>(
+pub(crate) fn decode_publish_ingress_proof_copies<'a>(
     publish_ledger: &'a DataTransactionLedger,
     publish_txs: &[DataTransactionHeader],
     required_copies: u8,

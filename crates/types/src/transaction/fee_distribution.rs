@@ -207,59 +207,64 @@ impl PublishFeeCharges {
         })
     }
 
-    /// Provided a list of ingress proofs, figure out the fee allocations for each of them
+    /// Creates one fee charge per proof from its precomputed reward amount.
     pub fn ingress_proof_rewards(
         &self,
         ingress_proofs: &[IngressProof],
+        amounts: &[(usize, U256)],
     ) -> eyre::Result<Vec<FeeCharge>> {
-        // Check for empty proofs
         ensure!(
             !ingress_proofs.is_empty(),
             "Cannot distribute rewards to empty ingress proofs list"
         );
-
-        // Calculate base reward per proof
-        let num_proofs = U256::from(ingress_proofs.len());
-        let base_per_proof_reward = self
-            .ingress_proof_reward
-            .checked_div(num_proofs)
-            .ok_or_else(|| eyre!("Failed to calculate per-proof reward"))?;
-
-        // Calculate remainder from integer division
-        let total_base_distribution = base_per_proof_reward.saturating_mul(num_proofs);
-        let remainder = self
-            .ingress_proof_reward
-            .saturating_sub(total_base_distribution);
-
-        // Extract addresses and create fee charges
-        let mut fee_charges = Vec::with_capacity(ingress_proofs.len());
-
-        for (i, proof) in ingress_proofs.iter().enumerate() {
-            // Recover the address from the ingress proof signature
-            let address = proof.recover_signer()?;
-
-            // First proof gets base + remainder, others get base
-            let amount = if i == 0 && remainder > U256::from(0) {
-                base_per_proof_reward.saturating_add(remainder)
-            } else {
-                base_per_proof_reward
-            };
-
-            fee_charges.push(FeeCharge { address, amount });
-        }
-
-        // Validate that we're distributing exactly what was allocated
-        let total_distributed: U256 = fee_charges.iter().map(|fc| fc.amount).fold(
-            U256::from(0),
-            super::super::serialization::U256::saturating_add,
+        ensure!(
+            amounts.len() == ingress_proofs.len(),
+            "Expected one reward amount per ingress proof, got {} amounts for {} proofs",
+            amounts.len(),
+            ingress_proofs.len(),
         );
 
+        let mut rewards_by_proof = vec![None; ingress_proofs.len()];
+        for &(proof_index, amount) in amounts {
+            let reward = rewards_by_proof.get_mut(proof_index).ok_or_else(|| {
+                eyre!(
+                    "Ingress proof reward index {proof_index} is out of bounds for {} proofs",
+                    ingress_proofs.len()
+                )
+            })?;
+            ensure!(
+                reward.is_none(),
+                "Ingress proof reward index {proof_index} occurs more than once"
+            );
+            *reward = Some(amount);
+        }
+        ensure!(
+            rewards_by_proof.iter().all(Option::is_some),
+            "Every ingress proof must have one reward amount"
+        );
+
+        let total_distributed =
+            amounts
+                .iter()
+                .try_fold(U256::from(0), |total, (_, amount)| -> eyre::Result<U256> {
+                    total
+                        .checked_add(*amount)
+                        .ok_or_else(|| eyre!("Ingress proof reward sum overflowed"))
+                })?;
         ensure!(
             total_distributed == self.ingress_proof_reward,
             "Total distributed fees must equal total allocated rewards: {} != {}",
             total_distributed,
             self.ingress_proof_reward
         );
+
+        let mut fee_charges = Vec::with_capacity(ingress_proofs.len());
+        for (proof, amount) in ingress_proofs.iter().zip(rewards_by_proof) {
+            let address = proof.recover_signer()?;
+            let amount = amount
+                .ok_or_else(|| eyre!("Ingress proof reward amount is missing after validation"))?;
+            fee_charges.push(FeeCharge { address, amount });
+        }
 
         Ok(fee_charges)
     }
@@ -471,13 +476,14 @@ mod tests {
         .unwrap();
 
         let proofs = vec![proof1, proof2];
-        let fee_charges = charges.ingress_proof_rewards(&proofs).unwrap();
+        let expected_per_proof = charges.ingress_proof_reward / U256::from(2);
+        let amounts = [(0, expected_per_proof), (1, expected_per_proof)];
+        let fee_charges = charges.ingress_proof_rewards(&proofs, &amounts).unwrap();
 
         // Should have 2 fee charges
         assert_eq!(fee_charges.len(), 2);
 
         // Each should get half of total (75 each)
-        let expected_per_proof = charges.ingress_proof_reward / U256::from(2);
         assert_eq!(fee_charges[0].amount, expected_per_proof);
         assert_eq!(fee_charges[1].amount, expected_per_proof);
 
@@ -573,14 +579,18 @@ mod tests {
             })
             .collect();
 
-        let fee_charges = charges.ingress_proof_rewards(&proofs).unwrap();
-
-        // Should have 3 fee charges
-        assert_eq!(fee_charges.len(), 3);
-
         // Calculate expected values
         let base_per_proof = charges.ingress_proof_reward / U256::from(3);
         let remainder = charges.ingress_proof_reward % U256::from(3);
+        let amounts = [
+            (0, base_per_proof + remainder),
+            (1, base_per_proof),
+            (2, base_per_proof),
+        ];
+        let fee_charges = charges.ingress_proof_rewards(&proofs, &amounts).unwrap();
+
+        // Should have 3 fee charges
+        assert_eq!(fee_charges.len(), 3);
 
         // First proof should get base + remainder
         assert_eq!(fee_charges[0].amount, base_per_proof + remainder);
@@ -644,7 +654,14 @@ mod tests {
             .collect();
 
         let amounts: Vec<U256> = charges
-            .ingress_proof_rewards(&proofs)
+            .ingress_proof_rewards(
+                &proofs,
+                &[
+                    (0, U256::from(18)),
+                    (1, U256::from(16)),
+                    (2, U256::from(16)),
+                ],
+            )
             .unwrap()
             .into_iter()
             .map(|charge| charge.amount)
