@@ -112,6 +112,11 @@ async fn make_publish_candidate(
             &ingress_proof,
             signer,
             &config.consensus_config().data_tree_geometry()?,
+            Some(u64::MAX),
+            0,
+            0,
+            8,
+            |_| Ok(Some(0)),
         )
     })?;
 

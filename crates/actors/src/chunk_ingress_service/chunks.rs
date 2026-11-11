@@ -1124,7 +1124,7 @@ impl ChunkIngressServiceInner {
         let existing_local_proof = self
             .irys_db
             .view_cache_eyre(|tx| {
-                irys_database::ingress_proof_by_commitment_address(
+                irys_database::ingress_proofs_by_commitment_signer(
                     tx,
                     data_commitment,
                     local_address,
@@ -1139,7 +1139,7 @@ impl ChunkIngressServiceInner {
             })?;
 
         // Early return if we have a valid existing local proof
-        if existing_local_proof.is_some() {
+        if !existing_local_proof.is_empty() {
             self.ingress_proof_generation_state
                 .clear_retries(data_commitment);
             info!(
@@ -1431,7 +1431,12 @@ pub fn generate_ingress_proof(
     signer: IrysSigner,
     chain_id: ChainId,
     anchor: H256,
-) -> eyre::Result<IngressProof> {
+    new_anchor_height: Option<u64>,
+    minimum_valid_anchor_height: u64,
+    reanchor_margin: u64,
+    max_proofs_per_unassigned_copy: u8,
+    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
     let cached_data_root = db
         .view_cache_eyre(|read_tx| {
             irys_database::cached_data_root_by_commitment(read_tx, data_commitment)
@@ -1454,11 +1459,21 @@ pub fn generate_ingress_proof(
         "generated ingress proof {} for data commitment {}",
         &proof.proof, &data_commitment
     );
-    db.update_cache_eyre(|rw_tx| {
-        irys_database::store_ingress_proof_checked(rw_tx, &proof, &signer, &geometry)
+    let store_outcome = db.update_cache_eyre(|rw_tx| {
+        irys_database::store_ingress_proof_checked(
+            rw_tx,
+            &proof,
+            &signer,
+            &geometry,
+            new_anchor_height,
+            minimum_valid_anchor_height,
+            reanchor_margin,
+            max_proofs_per_unassigned_copy,
+            anchor_height,
+        )
     })?;
 
-    Ok(proof)
+    Ok((proof, store_outcome))
 }
 
 /// Wait before redraining a data root after a pre-commit error or a chunk
@@ -2057,8 +2072,8 @@ mod tests {
                 "the prefix header has no complete ingress-leaf set"
             );
             assert!(
-                irys_database::ingress_proof_by_commitment_address(tx, commitment, address)?
-                    .is_none(),
+                irys_database::ingress_proofs_by_commitment_signer(tx, commitment, address)?
+                    .is_empty(),
                 "the prefix header has no ingress proof"
             );
             Ok(())
@@ -2254,12 +2269,12 @@ mod tests {
                     "no ingress leaf is written"
                 );
                 assert!(
-                    irys_database::ingress_proof_by_commitment_address(
+                    irys_database::ingress_proofs_by_commitment_signer(
                         tx,
                         data_commitment,
                         address
                     )?
-                    .is_none(),
+                    .is_empty(),
                     "no ingress proof is made"
                 );
                 Ok(())

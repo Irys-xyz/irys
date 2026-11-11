@@ -277,6 +277,11 @@ async fn heavy_mid_epoch_boundary_crossing_defers_then_rescues() -> eyre::Result
             &proof,
             genesis_signer.address(),
             &genesis_config.consensus_config().data_tree_geometry()?,
+            Some(u64::MAX),
+            0,
+            0,
+            8,
+            |_| Ok(Some(0)),
         )?;
         Ok(())
     })?;

@@ -130,10 +130,31 @@ impl IngressProof {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Arbitrary, Compact)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Arbitrary)]
 pub struct CachedIngressProof {
-    pub address: IrysAddress, // subkey
+    pub address: IrysAddress,
     pub proof: IngressProof,
+}
+
+// MDBX orders dupsort rows by their encoded value bytes. Keep the composite
+// subkey uncompressed and big-endian at the front of every row.
+impl Compact for CachedIngressProof {
+    fn to_compact<B>(&self, buf: &mut B) -> usize
+    where
+        B: bytes::BufMut + AsMut<[u8]>,
+    {
+        buf.put_slice(self.address.as_slice());
+        buf.put_slice(&self.proof.chunk_start.to_be_bytes());
+        self.proof.to_compact(buf) + IrysAddress::len_bytes() + u32::BITS as usize / 8
+    }
+
+    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        let subkey_len = IrysAddress::len_bytes() + u32::BITS as usize / 8;
+        let address = IrysAddress::from_slice(&buf[..IrysAddress::len_bytes()]);
+        let (proof, remaining) =
+            IngressProof::from_compact(&buf[subkey_len..], len.saturating_sub(subkey_len));
+        (Self { address, proof }, remaining)
+    }
 }
 
 #[derive(

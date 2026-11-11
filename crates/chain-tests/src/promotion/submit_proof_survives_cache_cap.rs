@@ -23,7 +23,11 @@ fn local_proof(
     address: IrysAddress,
 ) -> eyre::Result<Option<CompactCachedIngressProof>> {
     db.view_cache_eyre(|tx| {
-        irys_database::ingress_proof_by_commitment_address(tx, data_commitment, address)
+        Ok(
+            irys_database::ingress_proofs_by_commitment_signer(tx, data_commitment, address)?
+                .into_iter()
+                .next(),
+        )
     })
 }
 

@@ -114,6 +114,11 @@ async fn stale_txid_in_cached_data_root_blocks_block_production() -> eyre::Resul
             &ingress_proof,
             &genesis_signer,
             &config.consensus_config().data_tree_geometry()?,
+            Some(u64::MAX),
+            0,
+            0,
+            8,
+            |_| Ok(Some(0)),
         )
     })?;
 
@@ -316,6 +321,11 @@ async fn slow_heavy_stale_txid_in_cached_data_root_does_not_block_after_fix() ->
             &ingress_proof,
             &genesis_signer,
             &config.consensus_config().data_tree_geometry()?,
+            Some(u64::MAX),
+            0,
+            0,
+            8,
+            |_| Ok(Some(0)),
         )
     })?;
 

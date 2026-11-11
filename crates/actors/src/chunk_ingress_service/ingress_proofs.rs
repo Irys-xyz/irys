@@ -2,7 +2,7 @@ use super::ChunkIngressServiceInner;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
-use irys_database::store_ingress_proof;
+use irys_database::{StoreOutcome, store_ingress_proof};
 use irys_database::{
     cached_data_root_by_commitment, complete_ingress_leaves, ingress_leaf_count_complete,
 };
@@ -213,7 +213,7 @@ impl ChunkIngressServiceInner {
         // park the proof and ack so gossip does not treat the sender as
         // InvalidData. Too-old anchors are still a hard reject.
         match self.validate_ingress_proof_anchor(&ingress_proof) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(IngressProofError::UnknownAnchor(anchor)) => {
                 debug!(
                     ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
@@ -231,16 +231,52 @@ impl ChunkIngressServiceInner {
                 return Err(IngressProofError::Overloaded);
             }
             Err(error) => return Err(error),
-        }
+        };
 
-        // TODO: we should only overwrite a proof we already have if the new one has a newer anchor than the old one
-        self.irys_db
+        let latest_height = self
+            .block_tree_read_guard
+            .latest_canonical_block_height()
+            .ok_or_else(|| {
+                IngressProofError::Other("unable to get canonical chain from block tree".to_owned())
+            })?;
+        let anchor_expiry_depth = u64::from(
+            self.config
+                .consensus
+                .mempool
+                .ingress_proof_anchor_expiry_depth,
+        );
+        let minimum_valid_anchor_height = latest_height.saturating_sub(anchor_expiry_depth);
+        let new_anchor_height = crate::anchor_validation::get_anchor_height(
+            &self.block_tree_read_guard,
+            &self.irys_db,
+            ingress_proof.anchor,
+            true,
+        )
+        .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
+        let store_outcome = self
+            .irys_db
             .update_cache_eyre(|rw_tx| {
                 irys_database::store_external_ingress_proof_checked(
                     rw_tx,
                     &ingress_proof,
                     address,
                     &geometry,
+                    new_anchor_height,
+                    minimum_valid_anchor_height,
+                    anchor_expiry_depth / 2,
+                    self.config
+                        .consensus
+                        .hardforks
+                        .frontier
+                        .max_proofs_per_unassigned_copy,
+                    |anchor| {
+                        crate::anchor_validation::get_anchor_height(
+                            &self.block_tree_read_guard,
+                            &self.irys_db,
+                            anchor,
+                            true,
+                        )
+                    },
                 )
             })
             .map_err(|e| {
@@ -251,6 +287,13 @@ impl ChunkIngressServiceInner {
                 );
                 IngressProofError::DatabaseError(e.to_string())
             })?;
+
+        if matches!(
+            store_outcome,
+            StoreOutcome::DroppedAsDuplicate | StoreOutcome::RejectedOverLimit
+        ) {
+            return Ok(());
+        }
 
         let gossip_sender = &self.service_senders.gossip_broadcast;
         let gossip_broadcast_message = GossipBroadcastMessageV2::from(ingress_proof);
@@ -286,7 +329,7 @@ impl ChunkIngressServiceInner {
     pub(crate) fn validate_ingress_proof_anchor(
         &self,
         ingress_proof: &IngressProof,
-    ) -> Result<(), IngressProofError> {
+    ) -> Result<u64, IngressProofError> {
         Self::validate_ingress_proof_anchor_static(
             &self.block_tree_read_guard,
             &self.irys_db,
@@ -300,7 +343,7 @@ impl ChunkIngressServiceInner {
         irys_db: &DatabaseProvider,
         config: &Config,
         ingress_proof: &IngressProof,
-    ) -> Result<(), IngressProofError> {
+    ) -> Result<u64, IngressProofError> {
         let latest_height = block_tree_read_guard
             .latest_canonical_block_height()
             .ok_or_else(|| {
@@ -336,7 +379,7 @@ impl ChunkIngressServiceInner {
             );
             Err(IngressProofError::InvalidAnchor(ingress_proof.anchor))
         } else {
-            Ok(())
+            Ok(anchor_height)
         }
     }
 
@@ -353,7 +396,7 @@ impl ChunkIngressServiceInner {
             ingress_proof,
         ) {
             // Fully valid
-            Ok(()) => {
+            Ok(_) => {
                 debug!(
                     ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                     "Ingress proof anchor is valid"
@@ -526,23 +569,48 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     let chain_id = config.consensus.chain_id;
 
     // Pick anchor: hint or latest canonical block
-    let latest_anchor = block_tree_guard
-        .read()
-        .get_latest_canonical_entry()
-        .block_hash();
+    let (latest_anchor, latest_height) = {
+        let block_tree = block_tree_guard.read();
+        let latest_entry = block_tree.get_latest_canonical_entry();
+        (latest_entry.block_hash(), latest_entry.height())
+    };
+    let anchor_expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
     let anchor = anchor_hint.unwrap_or(latest_anchor);
+    crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, false)
+        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(format!(
+                "unable to resolve ingress proof anchor {anchor}"
+            ))
+        })?;
+    let new_anchor_height =
+        crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true)
+            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    let proof = super::chunks::generate_ingress_proof(
+    let (proof, store_outcome) = super::chunks::generate_ingress_proof(
         db.clone(),
         data_commitment,
         leaves,
         signer,
         chain_id,
         anchor,
+        new_anchor_height,
+        latest_height.saturating_sub(anchor_expiry_depth),
+        anchor_expiry_depth / 2,
+        config
+            .consensus
+            .hardforks
+            .frontier
+            .max_proofs_per_unassigned_copy,
+        |stored_anchor| {
+            crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
+        },
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
+    if matches!(store_outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
+        gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
+    }
     Ok(proof)
 }
 
@@ -578,10 +646,12 @@ pub fn reanchor_and_store_ingress_proof(
         .try_acquire(data_commitment)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
 
-    let latest_anchor = block_tree_guard
-        .read()
-        .get_latest_canonical_entry()
-        .block_hash();
+    let (latest_anchor, latest_height) = {
+        let block_tree = block_tree_guard.read();
+        let latest_entry = block_tree.get_latest_canonical_entry();
+        (latest_entry.block_hash(), latest_entry.height())
+    };
+    let anchor_expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
 
     let mut proof = proof.clone();
     // Re-anchor and re-sign
@@ -590,10 +660,28 @@ pub fn reanchor_and_store_ingress_proof(
         .sign_ingress_proof(&mut proof)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    store_ingress_proof(db, &proof, signer, &geometry)
-        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+    let store_outcome = store_ingress_proof(
+        db,
+        &proof,
+        signer,
+        &geometry,
+        Some(latest_height),
+        latest_height.saturating_sub(anchor_expiry_depth),
+        anchor_expiry_depth / 2,
+        config
+            .consensus
+            .hardforks
+            .frontier
+            .max_proofs_per_unassigned_copy,
+        |stored_anchor| {
+            crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
+        },
+    )
+    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
+    if matches!(store_outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
+        gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
+    }
     Ok(proof)
 }
 
@@ -611,7 +699,7 @@ pub fn gossip_ingress_proof(
         config,
         ingress_proof,
     ) {
-        Ok(()) => {
+        Ok(_) => {
             let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
             if let Err(e) = gossip_sender.send_traced(msg) {
                 tracing::error!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Failed to gossip regenerated ingress proof: {e}");

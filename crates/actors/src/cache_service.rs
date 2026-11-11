@@ -2684,6 +2684,25 @@ mod tests {
     use irys_types::DataTreeRoot;
     use reth_db::transaction::DbTxMut as _;
 
+    fn store_test_ingress_proof(
+        tx: &irys_database::ScopedTxMut<irys_database::Cache>,
+        proof: &IngressProof,
+        address: irys_types::IrysAddress,
+        geometry: &irys_types::data_tree::Geometry,
+    ) -> eyre::Result<irys_database::StoreOutcome> {
+        irys_database::store_external_ingress_proof_checked(
+            tx,
+            proof,
+            address,
+            geometry,
+            Some(u64::MAX),
+            0,
+            0,
+            8,
+            |_| Ok(Some(0)),
+        )
+    }
+
     fn test_ingress_proof(data_tree_root: DataTreeRoot, data_size: u64) -> IngressProof {
         let mut proof = IngressProof::default();
         proof.data_tree_root = data_tree_root;
@@ -3513,7 +3532,7 @@ mod tests {
             db.update_cache(|wtx| {
                 let ingress_proof =
                     test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     wtx,
                     &ingress_proof,
                     config.irys_signer().address(),
@@ -4099,7 +4118,7 @@ mod tests {
                 } else {
                     IrysAddress::random()
                 };
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &proof,
                     address,
@@ -5603,7 +5622,7 @@ mod tests {
 
         db.update_cache(|wtx| {
             let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
-            irys_database::store_external_ingress_proof_checked(
+            store_test_ingress_proof(
                 wtx,
                 &ingress_proof,
                 local_addr, // Local address
@@ -5782,7 +5801,7 @@ mod tests {
         let local_addr = signer.address();
         db.update_cache(|wtx| {
             let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
-            irys_database::store_external_ingress_proof_checked(
+            store_test_ingress_proof(
                 wtx,
                 &ingress_proof,
                 local_addr,
@@ -6002,20 +6021,20 @@ mod tests {
                     p.anchor = anchor;
                     p
                 };
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &make_proof(valid_anchor),
                     addr_a,
                     &irys_types::data_tree::Geometry::TESTING,
                 )?;
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &make_proof(valid_anchor),
                     addr_b,
                     &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 // One expired proof (unknown anchor).
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &make_proof(invalid_anchor),
                     addr_c,
@@ -6132,7 +6151,7 @@ mod tests {
                     )?;
                     let mut proof = test_ingress_proof(data_tree_root, 64);
                     proof.anchor = invalid_anchor;
-                    irys_database::store_external_ingress_proof_checked(
+                    store_test_ingress_proof(
                         cache_tx,
                         &proof,
                         remote,
@@ -6384,11 +6403,12 @@ mod tests {
         let local_address = fixture.task.config.irys_signer().address();
         let local_anchor = |db: &DatabaseProvider| {
             db.view_cache_eyre(|rtx| {
-                Ok(irys_database::ingress_proof_by_commitment_address(
+                Ok(irys_database::ingress_proofs_by_commitment_signer(
                     rtx,
                     fixture.data_root,
                     local_address,
                 )?
+                .first()
                 .map(|compact| compact.0.proof.anchor))
             })
         };
@@ -6627,7 +6647,7 @@ mod tests {
                 if !case.no_expired_proof {
                     let mut expired_proof = test_ingress_proof(data_tree_root, 64);
                     expired_proof.anchor = expired_anchor;
-                    irys_database::store_external_ingress_proof_checked(
+                    store_test_ingress_proof(
                         cache_tx,
                         &expired_proof,
                         author_addr,
@@ -6638,7 +6658,7 @@ mod tests {
                 // Sibling proof with valid anchor → not expired → survives.
                 let mut sibling_proof = test_ingress_proof(data_tree_root, 64);
                 sibling_proof.anchor = valid_anchor;
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &sibling_proof,
                     sibling_addr,
@@ -6825,20 +6845,20 @@ mod tests {
                 };
 
                 // addr_a: valid anchor → not expired → survives.
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &make_proof(valid_anchor),
                     addr_a,
                     &irys_types::data_tree::Geometry::TESTING,
                 )?;
                 // addr_b and addr_c: expired anchors → will be pruned.
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &make_proof(expired_anchor_b),
                     addr_b,
                     &irys_types::data_tree::Geometry::TESTING,
                 )?;
-                irys_database::store_external_ingress_proof_checked(
+                store_test_ingress_proof(
                     cache_tx,
                     &make_proof(expired_anchor_c),
                     addr_c,
@@ -6893,20 +6913,20 @@ mod tests {
                 "surviving proof must belong to addr_a"
             );
 
-            // Per-key checks using ingress_proof_by_commitment_address.
+            // Per-key checks using ingress_proofs_by_commitment_signer.
             assert!(
-                irys_database::ingress_proof_by_commitment_address(rtx, data_root, addr_a)?
-                    .is_some(),
+                !irys_database::ingress_proofs_by_commitment_signer(rtx, data_root, addr_a)?
+                    .is_empty(),
                 "addr_a proof must survive"
             );
             assert!(
-                irys_database::ingress_proof_by_commitment_address(rtx, data_root, addr_b)?
-                    .is_none(),
+                irys_database::ingress_proofs_by_commitment_signer(rtx, data_root, addr_b)?
+                    .is_empty(),
                 "addr_b expired proof must be deleted"
             );
             assert!(
-                irys_database::ingress_proof_by_commitment_address(rtx, data_root, addr_c)?
-                    .is_none(),
+                irys_database::ingress_proofs_by_commitment_signer(rtx, data_root, addr_c)?
+                    .is_empty(),
                 "addr_c expired proof must be deleted"
             );
             Ok(())
@@ -7185,7 +7205,7 @@ mod tests {
         // A local proof lands after the scan; the write-phase re-check must veto.
         db.update_cache(|wtx| -> eyre::Result<()> {
             let proof = test_ingress_proof(data_tree_root, 64);
-            irys_database::store_external_ingress_proof_checked(
+            store_test_ingress_proof(
                 wtx,
                 &proof,
                 local_addr,

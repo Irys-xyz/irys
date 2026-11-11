@@ -27,7 +27,7 @@ use irys_types::{
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
 use reth_db::{TableType, TableViewer};
-use reth_db_api::table::{Compress, Decompress};
+use reth_db_api::table::{Compress, Decode, Decompress, Encode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -240,9 +240,9 @@ impl CompactRowCheck for CompactCommitment {
     }
 }
 
-/// Byte offset of `IngressProof`'s variant byte: after the 20-byte `IrysAddress`
+/// Byte offset of `IngressProof`'s variant byte: after the 24-byte dupsort subkey
 /// (`CachedIngressProof` has no flag header).
-const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 20;
+const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 24;
 /// The derived `Compact` for `IngressProof` stores the variant's declaration index
 /// (not its `repr(u8)` discriminant) in its first byte. `V2` is declared first.
 const INGRESS_PROOF_V2_COMPACT_VARIANT: u8 = 0;
@@ -433,11 +433,46 @@ impl ValueWithSubKey for CachedIngressLeaf {
     }
 }
 
+/// Range-aware dupsort key for one signer's cached ingress proofs.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IngressProofSubKey {
+    pub address: IrysAddress,
+    pub chunk_start: u32,
+}
+
+impl Encode for IngressProofSubKey {
+    type Encoded = [u8; 24];
+
+    fn encode(self) -> Self::Encoded {
+        let mut encoded = [0_u8; 24];
+        encoded[..20].copy_from_slice(self.address.as_slice());
+        encoded[20..].copy_from_slice(&self.chunk_start.to_be_bytes());
+        encoded
+    }
+}
+
+impl Decode for IngressProofSubKey {
+    fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
+        let encoded: [u8; 24] = value.try_into().map_err(|_| DatabaseError::Decode)?;
+        Ok(Self {
+            address: IrysAddress::from_slice(&encoded[..20]),
+            chunk_start: u32::from_be_bytes(
+                encoded[20..]
+                    .try_into()
+                    .map_err(|_| DatabaseError::Decode)?,
+            ),
+        })
+    }
+}
+
 impl ValueWithSubKey for CompactCachedIngressProof {
-    type SubKey = IrysAddress;
+    type SubKey = IngressProofSubKey;
 
     fn get_subkey(&self) -> Self::SubKey {
-        self.0.address
+        IngressProofSubKey {
+            address: self.0.address,
+            chunk_start: self.0.proof.chunk_start,
+        }
     }
 }
 
@@ -561,11 +596,11 @@ mod cache_tables_inner {
         type SubKey = u32;
     }
 
-    /// Indexes ingress proofs by `data_commitment` and Address
+    /// Indexes ingress proofs by data commitment, address, and range start.
     table IngressProofs {
         type Key = DataCommitment;
         type Value = CompactCachedIngressProof;
-        type SubKey = IrysAddress;
+        type SubKey = IngressProofSubKey;
     }
 
     /// Schema-version metadata for the cache environment
@@ -708,7 +743,7 @@ mod compact_row_check_tests {
     #[case::block_header(row_case(CompactIrysBlockHeader::default(), 7, Some(0)))]
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
-    #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 23, Some(20)))]
+    #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
     #[case::global_chunk_offset(row_case(GlobalChunkOffset::default(), 29, None))]
     #[case::cached_ingress_leaf(row_case(CachedIngressLeaf { tx_offset: 7.into(), ingress_data_hash: H256::repeat_byte(1) }, 36, None))]
     #[case::cached_chunk_index_entry(row_case(CachedChunkIndexEntry::default(), 5, None))]
@@ -940,12 +975,14 @@ mod compact_row_check_tests {
         let address = IrysAddress::from([
             1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         ]);
-        let encoded = CompactCachedIngressProof(CachedIngressProof {
-            address,
-            ..Default::default()
-        })
-        .compress();
-        assert_eq!(encoded[..CACHED_INGRESS_PROOF_VARIANT_OFFSET], address.0.0);
+        let mut proof = irys_types::IngressProof::default();
+        proof.chunk_start = 0x0102_0304;
+        let encoded = CompactCachedIngressProof(CachedIngressProof { address, proof }).compress();
+        assert_eq!(encoded[..20], address.0.0);
+        assert_eq!(
+            encoded[20..CACHED_INGRESS_PROOF_VARIANT_OFFSET],
+            0x0102_0304_u32.to_be_bytes()
+        );
         assert_eq!(
             encoded[CACHED_INGRESS_PROOF_VARIANT_OFFSET],
             INGRESS_PROOF_V2_COMPACT_VARIANT

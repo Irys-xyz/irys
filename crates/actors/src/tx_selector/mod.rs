@@ -39,7 +39,7 @@ use irys_types::{IrysAddress, SystemLedger, UnixTimestamp};
 use reth::rpc::types::BlockId;
 use reth_db::Database as _;
 use reth_db::cursor::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, instrument, trace, warn};
 
@@ -922,15 +922,16 @@ async fn get_publish_txs_and_proofs(
                     .walk(None)
                     .map_err(|e| eyre!("Failed to create DB read cursor walker: {}", e))?;
 
-                let ingress_proofs = walker
-                    .collect::<Result<HashMap<_, _>, _>>()
+                let data_commitments = walker
+                    .map(|entry| entry.map(|(data_commitment, _)| data_commitment))
+                    .collect::<Result<BTreeSet<_>, _>>()
                     .map_err(|e| eyre!("Failed to collect ingress proofs from database: {}", e))?;
 
                 let mut publish_txids: Vec<H256> = Vec::new();
 
                 // Loop through all the data commitments with ingress proofs and find corresponding transaction ids
-                for data_commitment in ingress_proofs.keys() {
-                    let cached_data_root = cached_data_root_by_commitment(tx, *data_commitment)
+                for data_commitment in data_commitments {
+                    let cached_data_root = cached_data_root_by_commitment(tx, data_commitment)
                         .map_err(|e| {
                             eyre!(
                                 "Failed to read cached data root for {}: {}",

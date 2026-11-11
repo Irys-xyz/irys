@@ -147,6 +147,11 @@ async fn heavy_producer_drops_publish_candidate_whose_submit_storage_expired() -
                 &proof,
                 genesis_signer.address(),
                 &genesis_config.consensus_config().data_tree_geometry()?,
+                Some(u64::MAX),
+                0,
+                0,
+                8,
+                |_| Ok(Some(0)),
             )?;
             Ok(())
         })?;

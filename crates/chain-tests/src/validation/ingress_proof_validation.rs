@@ -569,6 +569,11 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
             &signer_b_proof,
             signer_b.address(),
             &consensus_config.data_tree_geometry()?,
+            Some(u64::MAX),
+            0,
+            0,
+            8,
+            |_| Ok(Some(0)),
         )
     })?;
 

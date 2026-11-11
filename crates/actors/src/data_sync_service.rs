@@ -2806,6 +2806,11 @@ mod ingress_proof_peer_tests {
                 &proof,
                 prover,
                 &config.data_tree_geometry(),
+                Some(u64::MAX),
+                0,
+                0,
+                8,
+                |_| Ok(Some(0)),
             )?;
             Ok(())
         })
