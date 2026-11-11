@@ -73,8 +73,16 @@ pub struct FrontierParams {
     /// proofs carried, so the clamp does not change fees.
     pub number_of_ingress_proofs_total: u8,
 
+    /// Maximum number of proofs that may form one unassigned copy.
+    #[serde(default = "default_max_proofs_per_unassigned_copy")]
+    pub max_proofs_per_unassigned_copy: u8,
+
     /// Number of ingress proofs required from assignees
     pub number_of_ingress_proofs_from_assignees: u8,
+}
+
+fn default_max_proofs_per_unassigned_copy() -> u8 {
+    8
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -359,6 +367,12 @@ impl IrysHardforkConfig {
         self.frontier.number_of_ingress_proofs_total
     }
 
+    /// Get the maximum number of proofs per unassigned copy at a specific timestamp (in seconds).
+    /// Only Frontier sets this value, so the timestamp does not change the result.
+    pub fn max_proofs_per_unassigned_copy_at(&self, _timestamp: UnixTimestamp) -> u8 {
+        self.frontier.max_proofs_per_unassigned_copy
+    }
+
     /// Get the number of ingress proofs from assignees required at a specific timestamp (in seconds).
     /// Only Frontier sets this value, so the timestamp does not change the result.
     pub fn number_of_ingress_proofs_from_assignees_at(&self, _timestamp: UnixTimestamp) -> u8 {
@@ -527,6 +541,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -558,6 +573,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: Some(Aurora {
@@ -589,6 +605,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -642,6 +659,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -691,6 +709,7 @@ mod tests {
         let make = |activation_secs: u64| IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -732,6 +751,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -760,6 +780,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 0,
             },
             aurora: None,
@@ -835,6 +856,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn max_proofs_per_unassigned_copy_defaults_to_eight_when_absent_from_toml() {
+        let config: IrysHardforkConfig = toml::from_str(
+            "
+            [frontier]
+            number_of_ingress_proofs_total = 5
+            number_of_ingress_proofs_from_assignees = 0
+            ",
+        )
+        .unwrap();
+
+        assert_eq!(config.frontier.max_proofs_per_unassigned_copy, 8);
+        assert_eq!(
+            config.max_proofs_per_unassigned_copy_at(UnixTimestamp::from_secs(0)),
+            8
+        );
+    }
+
     /// The table documented in docs/partition-resize-operations.md parses, and
     /// Fission is independent of Delta.
     #[test]
@@ -865,6 +904,7 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 1,
+                max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                 number_of_ingress_proofs_from_assignees: 0,
             },
             aurora: None,
@@ -931,6 +971,7 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -959,6 +1000,7 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -983,6 +1025,7 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
@@ -1014,6 +1057,7 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1048,6 +1092,7 @@ mod tests {
             IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1066,6 +1111,7 @@ mod tests {
             IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
@@ -1159,6 +1205,7 @@ mod tests {
             IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: default_max_proofs_per_unassigned_copy(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,

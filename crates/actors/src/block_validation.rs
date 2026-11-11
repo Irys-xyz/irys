@@ -11487,6 +11487,7 @@ mod commitment_version_tests {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -11508,6 +11509,7 @@ mod commitment_version_tests {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_proofs_per_unassigned_copy: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,

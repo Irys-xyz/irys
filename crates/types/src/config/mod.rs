@@ -446,6 +446,14 @@ impl Config {
             ingress_proofs_total > 0,
             "consensus.hardforks.frontier.number_of_ingress_proofs_total must be > 0"
         );
+        ensure!(
+            self.consensus
+                .hardforks
+                .frontier
+                .max_proofs_per_unassigned_copy
+                > 0,
+            "consensus.hardforks.frontier.max_proofs_per_unassigned_copy must be > 0"
+        );
         // Assignee proofs are a subset of the total proofs.
         ensure!(
             assignee_proofs <= ingress_proofs_total,
@@ -2601,6 +2609,19 @@ mod validate_tests {
         assert!(
             err_str.contains(expected_msg),
             "expected error containing {expected_msg:?}, got: {err_str}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_zero_max_proofs_per_unassigned_copy() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_proofs_per_unassigned_copy = 0;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("max_proofs_per_unassigned_copy must be > 0"),
+            "unexpected validation error: {error}"
         );
     }
 
