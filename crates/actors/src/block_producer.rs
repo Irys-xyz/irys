@@ -346,8 +346,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::CommitmentVersionInvalid { .. }
         | PreValidationError::DataSizeExceedsMax { .. }
         | PreValidationError::DataTxChainIdMismatch { .. }
-        | PreValidationError::DuplicateIngressProofSigner { .. }
         | PreValidationError::IngressProofCountMismatch { .. }
+        | PreValidationError::IngressProofCopyRule { .. }
         | PreValidationError::IngressProofMismatch { .. }
         | PreValidationError::IngressProofSignatureInvalid(_)
         | PreValidationError::IngressProofsMissing

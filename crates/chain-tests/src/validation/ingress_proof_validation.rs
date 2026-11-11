@@ -1,19 +1,61 @@
-use crate::utils::{IrysNodeTest, solution_context};
+use crate::utils::{
+    IrysNodeTest, assert_validation_error, read_block_from_state, solution_context,
+};
 use irys_actors::{
     BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
     block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
     block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
-    block_validation::PreValidationError,
+    block_validation::{PreValidationError, ValidationError},
+    ingress_proof_copies::CopyRuleError,
     shadow_tx_generator::PublishLedgerWithTxs,
 };
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::tables::IngressProofs as IngressProofsTable;
 use irys_database::walk_all;
 use irys_types::ingress::{IngressProofV2, generate_ingress_proof};
+use irys_types::storage_pricing::ReplicaCount;
 use irys_types::{
     CommitmentTransaction, DataTransactionHeader, IngressProof, IngressProofsList, IrysBlockHeader,
     NodeConfig, irys::IrysSigner,
 };
+
+struct ForgedIngressProofStrategy {
+    prod: ProductionStrategy,
+    data_tx: DataTransactionHeader,
+    proofs: IngressProofsList,
+}
+
+#[async_trait::async_trait]
+impl BlockProdStrategy for ForgedIngressProofStrategy {
+    fn inner(&self) -> &BlockProducerInner {
+        &self.prod.inner
+    }
+
+    async fn get_mempool_txs(
+        &self,
+        _prev_block_header: &IrysBlockHeader,
+        _block_timestamp: irys_types::UnixTimestampMs,
+    ) -> Result<
+        irys_actors::block_producer::MempoolTxsBundle,
+        irys_actors::tx_selector::TxSelectorError,
+    > {
+        Ok(irys_actors::block_producer::MempoolTxsBundle {
+            commitment_txs: vec![],
+            commitment_txs_to_bill: vec![],
+            submit_txs: vec![],
+            one_year_txs: vec![],
+            thirty_day_txs: vec![],
+            publish_txs: PublishLedgerWithTxs {
+                txs: vec![self.data_tx.clone()],
+                proofs: Some(self.proofs.clone()),
+            },
+            aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
+            commitment_refund_events: vec![],
+            unstake_refund_events: vec![],
+            epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+        })
+    }
+}
 
 /// This test verifies that blocks containing ingress proofs from unstaked nodes are rejected.
 /// It creates an EvilBlockProdStrategy that replaces real ingress proofs with proofs
@@ -162,6 +204,227 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
     );
 
     genesis_node.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
+    let seconds_to_wait = 20;
+    let mut config = NodeConfig::testing();
+    config.consensus.get_mut().chunk_size = 32;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_total = 1;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_from_assignees = 0;
+    let signer = config.signer();
+    let node = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("UNCLOSED", seconds_to_wait)
+        .await;
+    node.mine_block().await?;
+
+    let data = vec![42_u8; 96];
+    let tx = node.post_publish_data_tx(&signer, data.clone()).await?;
+    node.upload_chunks(&tx).await?;
+    node.mine_block().await?;
+    let proof = generate_ingress_proof(
+        &signer,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        2,
+        data.chunks(32).take(2).map(Ok::<_, eyre::Report>),
+        node.node_ctx.config.consensus.chain_id,
+        node.get_anchor().await?,
+    )?;
+    let strategy = ForgedIngressProofStrategy {
+        prod: ProductionStrategy {
+            inner: node.node_ctx.block_producer_inner.clone(),
+        },
+        data_tx: tx.header.clone(),
+        proofs: IngressProofsList(vec![proof]),
+    };
+    let (block, _, _) = strategy
+        .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
+        .await?
+        .expect("forged producer should build a block");
+    let discovery =
+        BlockDiscoveryFacadeImpl::new(node.node_ctx.service_senders.block_discovery.clone());
+    let result = discovery.handle_block(block, false).await;
+    assert!(matches!(
+        result,
+        Err(BlockDiscoveryError::BlockValidationError(
+            PreValidationError::IngressProofCopyRule {
+                rule: CopyRuleError::ChainNeverReachesEnd { .. },
+                ..
+            }
+        ))
+    ));
+
+    node.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Result<()> {
+    let seconds_to_wait = 20;
+    let mut config = NodeConfig::testing();
+    config.consensus.get_mut().chunk_size = 32;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_total = 1;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_from_assignees = 0;
+    config
+        .consensus
+        .get_mut()
+        .enable_full_ingress_proof_validation = false;
+    let signer = config.signer();
+    let node = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("WRONG_CHAIN_ID", seconds_to_wait)
+        .await;
+    node.mine_block().await?;
+
+    let data = vec![43_u8; 64];
+    let tx = node.post_publish_data_tx(&signer, data.clone()).await?;
+    node.upload_chunks(&tx).await?;
+    node.mine_block().await?;
+    let proof = generate_ingress_proof(
+        &signer,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        2,
+        data.chunks(32).map(Ok::<_, eyre::Report>),
+        node.node_ctx.config.consensus.chain_id + 1,
+        node.get_anchor().await?,
+    )?;
+    let strategy = ForgedIngressProofStrategy {
+        prod: ProductionStrategy {
+            inner: node.node_ctx.block_producer_inner.clone(),
+        },
+        data_tx: tx.header.clone(),
+        proofs: IngressProofsList(vec![proof]),
+    };
+    let (block, _, _) = strategy
+        .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
+        .await?
+        .expect("forged producer should build a block");
+    let discovery =
+        BlockDiscoveryFacadeImpl::new(node.node_ctx.service_senders.block_discovery.clone());
+    let result = discovery.handle_block(block, false).await;
+    node.stop().await;
+
+    assert!(matches!(
+        result,
+        Err(BlockDiscoveryError::BlockValidationError(
+            PreValidationError::InvalidIngressProof { .. }
+        ))
+    ));
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn block_with_too_few_assigned_copies_is_rejected() -> eyre::Result<()> {
+    let seconds_to_wait = 20;
+    let mut config = NodeConfig::testing_with_epochs(3);
+    config.consensus.get_mut().chunk_size = 32;
+    config.consensus.get_mut().num_chunks_in_partition = 10;
+    config.consensus.get_mut().num_chunks_in_recall_range = 2;
+    config.consensus.get_mut().num_partitions_per_slot = ReplicaCount::new(1);
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_total = 1;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_from_assignees = 1;
+    let non_assignee = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&non_assignee]);
+    let genesis_signer = config.signer();
+    let node = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("ASSIGNED", seconds_to_wait)
+        .await;
+    node.mine_block().await?;
+    node.post_stake_commitment_with_signer(&non_assignee)
+        .await?;
+    node.mine_until_next_epoch().await?;
+
+    let data = vec![17_u8; 96];
+    let tx = node
+        .post_publish_data_tx(&genesis_signer, data.clone())
+        .await?;
+    node.upload_chunks(&tx).await?;
+    node.mine_block().await?;
+    let chunk_count = node
+        .node_ctx
+        .config
+        .data_tree_geometry()
+        .chunk_count(tx.header.data_size)?;
+    let proof = generate_ingress_proof(
+        &non_assignee,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        chunk_count,
+        data.chunks(32).map(Ok::<_, eyre::Report>),
+        node.node_ctx.config.consensus.chain_id,
+        node.get_anchor().await?,
+    )?;
+    let strategy = ForgedIngressProofStrategy {
+        prod: ProductionStrategy {
+            inner: node.node_ctx.block_producer_inner.clone(),
+        },
+        data_tx: tx.header.clone(),
+        proofs: IngressProofsList(vec![proof]),
+    };
+    let (block, _, _) = strategy
+        .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
+        .await?
+        .expect("forged producer should build a block");
+    let event_receiver = node
+        .node_ctx
+        .service_senders
+        .subscribe_block_state_updates();
+    let discovery =
+        BlockDiscoveryFacadeImpl::new(node.node_ctx.service_senders.block_discovery.clone());
+    discovery.handle_block(block.clone(), false).await?;
+    let outcome =
+        read_block_from_state(&node.node_ctx, &block.header().block_hash, event_receiver).await;
+    assert_validation_error(
+        outcome,
+        |error| {
+            matches!(
+                error,
+                ValidationError::PreValidation(PreValidationError::IngressProofCopyRule {
+                    rule: CopyRuleError::AssignedSignerNotOnSlot { .. },
+                    ..
+                })
+            )
+        },
+        "a staked non-assignee cannot fill an assigned copy",
+    );
+
+    node.stop().await;
     Ok(())
 }
 

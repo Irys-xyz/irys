@@ -41,10 +41,6 @@ use std::sync::Arc;
 /// Recent ancestors are resolved by hash on the candidate's branch. Only
 /// heights strictly below that walk window use finalized canonical metadata,
 /// where the by-height path is branch-invariant.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "crate-visible consensus resolver interface")
-)]
 pub(crate) fn submit_start_offsets_on_branch(
     tx_ids: &[H256],
     parent_hash: BlockHash,

@@ -9,7 +9,7 @@ use irys_types::{DataLedger, NodeConfig};
 /// When the cache service re-anchors an expired ingress proof, the old entry in the DupSort
 /// `IngressProofs` table must be deleted before the new one is stored. Without this,
 /// both entries coexist (different anchor/signature bytes) and the block producer includes
-/// both — triggering a `DuplicateIngressProofSigner` validation error.
+/// both — triggering the no-overlap-per-signer copy rule.
 ///
 /// This test verifies that we don't have local duplicates by:
 /// 1. Mining enough blocks to expire the initial ingress proof anchor

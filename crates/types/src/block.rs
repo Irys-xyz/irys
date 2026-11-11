@@ -839,41 +839,6 @@ impl IndexMut<DataLedger> for Vec<DataTransactionLedger> {
     }
 }
 
-/// Retrieves the [`IngressProofsList`] for the given txid.
-///
-/// Checks for the correct number of proofs based on the `required_proof_count` field of the [`DataTransactionLedger`]
-pub fn get_ingress_proofs(
-    data_ledger: &DataTransactionLedger,
-    txid: &H256,
-) -> eyre::Result<IngressProofsList> {
-    let index = data_ledger
-        .tx_ids
-        .iter()
-        .position(|id| id == txid)
-        .ok_or_else(|| eyre::eyre!("Transaction {} not found in ledger", txid))?;
-
-    let proof_count = data_ledger
-        .required_proof_count
-        .ok_or_else(|| eyre::eyre!("Required proof count not set for ledger"))?
-        as usize;
-
-    let proofs_list = data_ledger
-        .proofs
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("No proofs available in ledger"))?;
-
-    let start_index = index * proof_count;
-    let end_index = start_index + proof_count;
-
-    // Check bounds
-    if end_index > proofs_list.len() {
-        eyre::bail!("Not enough proofs available for transaction");
-    }
-
-    let proofs = IngressProofsList((proofs_list[start_index..end_index]).to_vec());
-    Ok(proofs)
-}
-
 #[derive(
     Default,
     Clone,

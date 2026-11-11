@@ -1,11 +1,12 @@
 use crate::block_tree_service::ReorgEvent;
 use crate::chunk_ingress_service::ChunkIngressMessage;
+use crate::ingress_proof_copies::split_into_copies;
 use crate::mempool_service::{Inner, MempoolError, TxIngressError};
 use eyre::OptionExt as _;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::{
     CommitmentTransaction, DataCommitment, DataLedger, H256, IrysTransactionCommon,
-    IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger, get_ingress_proofs,
+    IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -893,9 +894,69 @@ impl Inner {
 
                 let header = promoted_in_block.header();
                 let publish_ledger = &header.data_ledgers[DataLedger::Publish];
-
-                // Get the ingress proofs for this txid (also performs some validation)
-                let tx_proofs = get_ingress_proofs(publish_ledger, txid)?;
+                let publish_txs = promoted_in_block
+                    .transactions()
+                    .get_ledger_txs(DataLedger::Publish);
+                let parent_epoch_snapshot = {
+                    let tree = self.block_tree_read_guard.read();
+                    tree.blocks
+                        .get(&header.previous_block_hash)
+                        .map(|parent| parent.epoch_snapshot.clone())
+                        .ok_or_else(|| {
+                            eyre::eyre!(
+                                "parent {} missing while decoding reorged publish proofs",
+                                header.previous_block_hash
+                            )
+                        })?
+                };
+                let tx_headers = publish_txs
+                    .iter()
+                    .map(|publish_tx| {
+                        (
+                            publish_tx.id,
+                            publish_tx.data_tree_root,
+                            publish_tx.data_size,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let required_copies = publish_ledger
+                    .required_proof_count
+                    .ok_or_else(|| eyre::eyre!("publish ledger required copy count is missing"))?;
+                let proofs = publish_ledger
+                    .proofs
+                    .as_deref()
+                    .ok_or_else(|| eyre::eyre!("publish ledger proofs are missing"))?;
+                let max_proofs_per_unassigned_copy = self
+                    .config
+                    .consensus
+                    .hardforks
+                    .max_proofs_per_unassigned_copy_at(header.timestamp_secs());
+                let decoded = split_into_copies(
+                    proofs,
+                    &tx_headers,
+                    usize::from(required_copies),
+                    |chunk_count| {
+                        let slot_limit = if parent_epoch_snapshot.partition_chunks() == 0 {
+                            0
+                        } else {
+                            u64::from(chunk_count)
+                                .div_ceil(parent_epoch_snapshot.partition_chunks())
+                                .saturating_add(1)
+                                .try_into()
+                                .unwrap_or(usize::MAX)
+                        };
+                        slot_limit.max(usize::from(max_proofs_per_unassigned_copy))
+                    },
+                    self.config.consensus.chunk_size,
+                )?;
+                let tx_proof_count = decoded
+                    .iter()
+                    .find(|decoded_tx| decoded_tx.tx_id == *txid)
+                    .ok_or_else(|| {
+                        eyre::eyre!("publish tx {} is missing after proof decode", txid)
+                    })?
+                    .proofs
+                    .len();
 
                 // Set promoted_height in metadata (in-memory only)
                 tx.metadata_mut().promoted_height = Some(header.height);
@@ -912,8 +973,7 @@ impl Inner {
                 }
                 debug!(
                     "Reorged dual-published tx with {} proofs for {}",
-                    &tx_proofs.len(),
-                    txid
+                    tx_proof_count, txid
                 );
             } else {
                 eyre::bail!(

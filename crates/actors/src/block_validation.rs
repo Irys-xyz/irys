@@ -1,6 +1,10 @@
 use crate::block_reward::{full_block_reward, split_block_reward};
 use crate::block_tree_service::BlockTreeServiceMessage;
 use crate::data_tx_validation::{DataTxStructuralDefect, data_tx_structural_defect};
+use crate::ingress_proof_copies::{
+    CopyRuleError, TxProofCopies, check_copy_rules, required_copy_counts, split_into_copies,
+    touched_slot_ranges,
+};
 use crate::{
     block_ancestry::walk_ancestors_tree_then_db,
     block_producer::{calculate_chunks_added, ledger_expiry},
@@ -53,7 +57,7 @@ use irys_types::{
 };
 use irys_types::{CommitmentTypeV2, IrysTransactionCommon, VersionDiscriminant as _};
 use irys_types::{DataCommitment, DataTreeRoot};
-use irys_types::{IngressProof, LedgerChunkOffset, get_ingress_proofs};
+use irys_types::{IngressProof, LedgerChunkOffset};
 use irys_types::{IrysTransactionId, u256_from_le_bytes as hash_to_number};
 use irys_vdf::last_step_checkpoints_is_valid;
 use irys_vdf::state::VdfStateReadonly;
@@ -161,6 +165,8 @@ pub enum PreValidationError {
     IngressProofsMissing,
     #[error("Invalid ingress proof signature: {0}")]
     IngressProofSignatureInvalid(String),
+    #[error("Transaction {tx_id} violates an ingress proof copy rule: {rule}")]
+    IngressProofCopyRule { tx_id: H256, rule: CopyRuleError },
     #[error("Invalid last_diff_timestamp (expected {expected} got {got})")]
     LastDiffTimestampMismatch {
         expected: UnixTimestampMs,
@@ -411,8 +417,6 @@ pub enum PreValidationError {
     InvalidIngressProof { tx_id: H256, reason: String },
     #[error("Ingress proof mismatch for transaction {tx_id}")]
     IngressProofMismatch { tx_id: H256 },
-    #[error("Duplicate ingress proof signer {signer} for transaction {tx_id}")]
-    DuplicateIngressProofSigner { tx_id: H256, signer: IrysAddress },
     #[error("Ingress proof signer {signer} is not staked for transaction {tx_id}")]
     UnstakedIngressProofSigner { tx_id: H256, signer: IrysAddress },
     #[error("Database Error {error}")]
@@ -657,10 +661,10 @@ impl PreValidationError {
             | Self::DataLedgersNotEmptyWhilePendingResize { .. }
             | Self::DataLedgerExtractionFailed(_)
             | Self::DifficultyMismatch { .. }
-            | Self::DuplicateIngressProofSigner { .. }
             | Self::EmaMismatch
             | Self::HeightInvalid { .. }
             | Self::IngressProofCountMismatch { .. }
+            | Self::IngressProofCopyRule { .. }
             | Self::IngressProofMismatch { .. }
             | Self::IngressProofSignatureInvalid(_)
             | Self::IngressProofsMissing
@@ -827,10 +831,10 @@ impl PreValidationError {
             Self::TermLedgerTxHasPermFee { .. } => "term_ledger_tx_has_perm_fee",
             Self::PublishLedgerProofCountMismatch { .. } => "publish_ledger_proof_count_mismatch",
             Self::IngressProofCountMismatch { .. } => "ingress_proof_count_mismatch",
+            Self::IngressProofCopyRule { .. } => "ingress_proof_copy_rule",
             Self::AssignedProofCountMismatch { .. } => "assigned_proof_count_mismatch",
             Self::InvalidIngressProof { .. } => "invalid_ingress_proof",
             Self::IngressProofMismatch { .. } => "ingress_proof_mismatch",
-            Self::DuplicateIngressProofSigner { .. } => "duplicate_ingress_proof_signer",
             Self::UnstakedIngressProofSigner { .. } => "unstaked_ingress_proof_signer",
             Self::DatabaseError { .. } => "database_error",
             Self::InvalidEpochSnapshot { .. } => "invalid_epoch_snapshot",
@@ -1708,19 +1712,9 @@ fn expected_ledger_total_chunks(
         .saturating_add(calculate_chunks_added(txs, chunk_size))
 }
 
-/// Reject a publish ledger whose flat ingress-proof list length is not
-/// `publish_tx_count * N`, or whose peer-supplied `required_proof_count` is
-/// not N. N is [`required_ingress_proofs_total`]: the configured total clamped
-/// to the parent epoch's active stakes.
-///
-/// `ShadowTxGenerator` slices the flat proofs list as `[i*N .. i*N+N]` for each
-/// publish tx `i`. A short/mis-sized peer-supplied list is a consensus-invalid
-/// block; the per-tx `get_ingress_proofs` check keys off the peer-supplied
-/// `required_proof_count` and so passes a crafted block (e.g.
-/// `required_proof_count = 1`, one proof, N = 3). Running this aggregate check in
-/// `prevalidate_block` — ahead of shadow-tx generation — makes the rejection
-/// early and uniform. (The generator's checked slice is the total panic-proof
-/// backstop; this guard just moves the rejection earlier.)
+/// Pin the peer-supplied required copy count to the stake-clamped consensus
+/// value. The flat proof count is variable because each copy may contain more
+/// than one range proof; [`split_into_copies`] validates its exact boundaries.
 ///
 /// N MUST be taken at the block's OWN timestamp so this guard agrees with block
 /// production, `data_txs_are_valid` and `ShadowTxGenerator`, which all size
@@ -1740,19 +1734,10 @@ fn publish_ingress_proof_count_is_valid(
         proof_count,
         tx_count: publish_tx_count,
     };
-    // Multiply with checked arithmetic. Overflow is unreachable for a valid block
-    // (tx count and N are bounded), so fail closed as a mismatch.
     let n = usize::from(number_of_ingress_proofs_total);
-    let Some(expected) = publish_tx_count.checked_mul(n) else {
-        return Err(mismatch());
-    };
-    if proof_count != expected {
+    if publish_tx_count == 0 && proof_count != 0 {
         return Err(mismatch());
     }
-    // Pin the peer-supplied `required_proof_count` to N. The per-tx signature
-    // check in `prevalidate_block` slices proofs via `get_ingress_proofs`, which
-    // trusts this field; an understated value would leave later proofs unverified
-    // in prevalidation even though the aggregate length matches.
     let required_proof_count = publish_ledger.required_proof_count.map_or(0, usize::from);
     if required_proof_count != n {
         return Err(PreValidationError::IngressProofCountMismatch {
@@ -1791,8 +1776,9 @@ pub async fn prevalidate_block(
         });
     }
 
-    // Pin the proof list to `count × N` before any check slices or recovers
-    // proofs. Until then, slicing trusts the peer-supplied `required_proof_count`.
+    // Pin the peer-supplied required copy count before decoding the variable-length
+    // proof chains. Decoding then proves that the list contains exactly that many
+    // complete copies for every Publish transaction.
     let publish_ledger = block
         .data_ledgers
         .iter()
@@ -1804,15 +1790,27 @@ pub async fn prevalidate_block(
     // N is taken at the block's own timestamp to match block production and
     // `data_txs_are_valid`, so an honestly-produced block always passes — see the
     // doc comment on `publish_ingress_proof_count_is_valid`.
-    publish_ingress_proof_count_is_valid(
-        publish_ledger,
-        publish_tx_count,
-        required_ingress_proofs_total(
-            &config.consensus.hardforks,
-            block.timestamp_secs(),
+    let required_copies = required_ingress_proofs_total(
+        &config.consensus.hardforks,
+        block.timestamp_secs(),
+        &parent_epoch_snapshot,
+    );
+    publish_ingress_proof_count_is_valid(publish_ledger, publish_tx_count, required_copies)?;
+    let max_proofs_per_unassigned_copy = config
+        .consensus
+        .hardforks
+        .max_proofs_per_unassigned_copy_at(block.timestamp_secs());
+    let publish_txs = transactions.get_ledger_txs(DataLedger::Publish);
+    let (decoded_ingress_proofs, decoded_ingress_signers) =
+        decode_and_validate_ingress_proof_signers(
+            publish_ledger,
+            publish_txs,
             &parent_epoch_snapshot,
-        ),
-    )?;
+            required_copies,
+            parent_epoch_snapshot.partition_chunks(),
+            max_proofs_per_unassigned_copy,
+            config.consensus.chunk_size,
+        )?;
 
     debug!(
         block.hash = ?block.block_hash,
@@ -2077,8 +2075,6 @@ pub async fn prevalidate_block(
         });
     }
 
-    // Validate ingress proof signers are unique and staked
-    validate_ingress_proof_signers(block, &parent_epoch_snapshot)?;
     debug!(
         block.hash = ?block.block_hash,
         block.height = ?block.height,
@@ -2250,32 +2246,51 @@ pub async fn prevalidate_block(
         }
     }
 
-    // The proof list was pinned to `count × N` at the top of this function.
-    let publish_txs = transactions.get_ledger_txs(DataLedger::Publish);
-
-    // Flatten (proof, data_commitment) pairs across publish txs so the parallel
-    // verify below fans out across every proof rather than per-tx batches.
-    let estimated_proofs = publish_ledger
-        .required_proof_count
-        .map_or(publish_txs.len(), |c| publish_txs.len() * c as usize);
+    // Flatten proof, commitment, and recovered-signer triples so the parallel
+    // verification below covers every range proof in every decoded copy.
+    let estimated_proofs = decoded_ingress_proofs
+        .iter()
+        .map(|tx| tx.proofs.len())
+        .sum();
     let geometry = config.data_tree_geometry();
-    let mut ingress_pairs: Vec<(IngressProof, DataCommitment)> =
+    let mut ingress_pairs: Vec<(H256, &IngressProof, DataCommitment, IrysAddress)> =
         Vec::with_capacity(estimated_proofs);
-    for tx_header in publish_txs.iter() {
-        let tx_proofs = get_ingress_proofs(publish_ledger, &tx_header.id)
-            .map_err(|_| PreValidationError::IngressProofsMissing)?;
-        for proof in tx_proofs.0 {
-            ingress_pairs.push((proof, tx_header.data_commitment(&geometry)));
+    for ((tx_header, decoded), signers) in publish_txs
+        .iter()
+        .zip(&decoded_ingress_proofs)
+        .zip(&decoded_ingress_signers)
+    {
+        for (proof, signer) in decoded.proofs.iter().zip(signers) {
+            ingress_pairs.push((
+                tx_header.id,
+                proof,
+                tx_header.data_commitment(&geometry),
+                *signer,
+            ));
         }
     }
     pool.install(|| {
         ingress_pairs
             .par_iter()
-            .try_for_each(|(proof, data_commitment)| {
-                proof
+            .try_for_each(|(tx_id, proof, data_commitment, expected_signer)| {
+                if proof.chain_id != config.consensus.chain_id {
+                    return Err(PreValidationError::InvalidIngressProof {
+                        tx_id: *tx_id,
+                        reason: format!(
+                            "proof chain id {} does not match expected chain id {}",
+                            proof.chain_id, config.consensus.chain_id
+                        ),
+                    });
+                }
+                let signer = proof
                     .pre_validate(data_commitment, &geometry)
-                    .map(|_| ())
-                    .map_err(|e| PreValidationError::IngressProofSignatureInvalid(e.to_string()))
+                    .map_err(|e| PreValidationError::IngressProofSignatureInvalid(e.to_string()))?;
+                if signer != *expected_signer {
+                    return Err(PreValidationError::IngressProofSignatureInvalid(
+                        "ingress proof signer changed during prevalidation".to_string(),
+                    ));
+                }
+                Ok(())
             })
     })?;
     debug!(
@@ -6903,6 +6918,32 @@ async fn ingress_proof_chunk_bytes_from_local(
 /// - All transactions must meet minimum fee requirements
 /// - Fee structures must be valid for proper reward distribution
 /// - Term ledger (OneYear/ThirtyDay) transactions must have valid term fees
+async fn ingress_proof_chunks_for_range<FetchChunk, FetchFuture>(
+    proof: &IngressProof,
+    tx_id: H256,
+    mut fetch_chunk: FetchChunk,
+) -> Result<Vec<irys_types::ChunkBytes>, PreValidationError>
+where
+    FetchChunk: FnMut(u32) -> FetchFuture,
+    FetchFuture: std::future::Future<Output = Result<irys_types::ChunkBytes, PreValidationError>>,
+{
+    let range_len = proof
+        .chunk_end
+        .checked_sub(proof.chunk_start)
+        .ok_or_else(|| PreValidationError::InvalidIngressProof {
+            tx_id,
+            reason: format!(
+                "proof range starts at {} after ending at {}",
+                proof.chunk_start, proof.chunk_end
+            ),
+        })?;
+    let mut chunks = Vec::with_capacity(usize::try_from(range_len).unwrap_or(usize::MAX));
+    for tx_offset in proof.chunk_start..proof.chunk_end {
+        chunks.push(fetch_chunk(tx_offset).await?);
+    }
+    Ok(chunks)
+}
+
 #[tracing::instrument(level = "trace", skip_all, err)]
 pub async fn data_txs_are_valid(
     config: &Config,
@@ -7292,102 +7333,120 @@ pub async fn data_txs_are_valid(
         }
     }
 
-    if publish_txs.is_empty()
-        && let Some(proofs) = &publish_ledger.proofs
-    {
-        return Err(PreValidationError::PublishLedgerProofCountMismatch {
-            proof_count: proofs.len(),
-            tx_count: publish_txs.len(),
-        });
-    }
-
-    if let Some(proofs_list) = &publish_ledger.proofs {
-        // Proofs per publish tx (N): one value for the aggregate count below
-        // and each tx's own count in the loop. The inputs do not change per tx.
-        let number_of_ingress_proofs_total = required_ingress_proofs_total(
-            &config.consensus.hardforks,
-            block.timestamp_secs(),
+    let required_copies = required_ingress_proofs_total(
+        &config.consensus.hardforks,
+        block.timestamp_secs(),
+        &parent_epoch_snapshot,
+    );
+    let max_proofs_per_unassigned_copy = config
+        .consensus
+        .hardforks
+        .max_proofs_per_unassigned_copy_at(block.timestamp_secs());
+    let (decoded_ingress_proofs, decoded_ingress_signers) =
+        decode_and_validate_ingress_proof_signers(
+            publish_ledger,
+            publish_txs,
             &parent_epoch_snapshot,
-        );
-        let expected_proof_count = publish_txs.len() * usize::from(number_of_ingress_proofs_total);
+            required_copies,
+            parent_epoch_snapshot.partition_chunks(),
+            max_proofs_per_unassigned_copy,
+            config.consensus.chunk_size,
+        )?;
+    let own_submit_txs = submit_txs
+        .iter()
+        .map(|tx| (tx.id, tx.data_size))
+        .collect::<Vec<_>>();
+    let submit_start_offsets = crate::tx_inclusion::submit_start_offsets_on_branch(
+        &publish_txs.iter().map(|tx| tx.id).collect::<Vec<_>>(),
+        block.previous_block_hash,
+        &own_submit_txs,
+        block_tree_guard,
+        db,
+        config,
+    )
+    .map_err(|error| PreValidationError::BlockBoundsLookupError(error.to_string()))?;
 
-        if proofs_list.len() != expected_proof_count {
-            return Err(PreValidationError::PublishLedgerProofCountMismatch {
-                proof_count: proofs_list.len(),
-                tx_count: publish_txs.len(),
+    for ((tx_header, tx_copies), signers) in publish_txs
+        .iter()
+        .zip(&decoded_ingress_proofs)
+        .zip(&decoded_ingress_signers)
+    {
+        let Some(&submit_start_offset) = submit_start_offsets.get(&tx_header.id) else {
+            return Err(PreValidationError::PublishTxMissingPriorSubmit {
+                tx_id: tx_header.id,
+            });
+        };
+        let chunk_count = u32::try_from(tx_header.data_size.div_ceil(config.consensus.chunk_size))
+            .map_err(|_| PreValidationError::IngressProofCopyRule {
+                tx_id: tx_header.id,
+                rule: CopyRuleError::ChunkCountTooLarge {
+                    tx_id: tx_header.id,
+                },
+            })?;
+        let slot_ranges = touched_slot_ranges(
+            submit_start_offset,
+            chunk_count,
+            parent_epoch_snapshot.partition_chunks(),
+        );
+        if chunk_count > 0 && slot_ranges.is_empty() {
+            return Err(PreValidationError::IngressProofCopyRule {
+                tx_id: tx_header.id,
+                rule: CopyRuleError::ChunkCountTooLarge {
+                    tx_id: tx_header.id,
+                },
             });
         }
+        let slot_assignees = slot_ranges
+            .iter()
+            .map(|range| submit_slot_assignees(&parent_epoch_snapshot, range.slot_index))
+            .collect::<Vec<_>>();
+        let requirement = required_copy_counts(
+            usize::from(required_copies),
+            usize::from(config.number_of_ingress_proofs_from_assignees_at(block.timestamp_secs())),
+            &slot_assignees,
+            usize::from(max_proofs_per_unassigned_copy),
+        );
+        check_copy_rules(
+            tx_copies,
+            signers,
+            &slot_ranges,
+            &slot_assignees,
+            &requirement,
+        )
+        .map_err(|rule| PreValidationError::IngressProofCopyRule {
+            tx_id: tx_header.id,
+            rule,
+        })?;
 
-        // Validate each proof corresponds to the correct transaction
-        for tx_header in publish_txs {
-            let tx_proofs = get_ingress_proofs(publish_ledger, &tx_header.id).map_err(|e| {
-                PreValidationError::InvalidIngressProof {
-                    tx_id: tx_header.id,
-                    reason: e.to_string(),
-                }
-            })?;
+        // Enforce data availability by verifying ingress proofs with the actual chunks
+        // possible future improvements: refresh peer list on failure of all 5, try peers concurrently
+        if config.consensus.enable_full_ingress_proof_validation {
+            let client = reqwest::Client::new();
 
-            // Validate assigned ingress proofs and get counts
-            let (assigned_proofs, assigned_miners) = get_assigned_ingress_proofs(
-                &tx_proofs,
-                tx_header,
-                block.height.saturating_sub(1),
-                block_tree_guard,
-                db,
-                config,
-                &parent_epoch_snapshot,
-            )?;
+            // Fetch active peers once outside the chunk loop (take up to 5)
+            let api_addrs: Vec<_> = {
+                let (peers_tx, peers_rx) = tokio::sync::oneshot::channel();
+                let _ = service_senders
+                    .data_sync
+                    .send_traced(crate::DataSyncServiceMessage::GetActivePeersList(peers_tx));
 
-            // Clamp the protocol requirement to the number of eligible
-            // assignees, then verify enough assigned proofs were submitted.
-            // Extracted into a pure helper so unit tests exercise the exact
-            // production logic byte-for-byte — see `check_assigned_proof_count`.
-            check_assigned_proof_count(
-                usize::from(
-                    config.number_of_ingress_proofs_from_assignees_at(block.timestamp_secs()),
-                ),
-                assigned_miners,
-                assigned_proofs.len(),
-            )?;
-
-            // Enforce data availability by verifying ingress proofs with the actual chunks
-            // possible future improvements: refresh peer list on failure of all 5, try peers concurrently
-            if config.consensus.enable_full_ingress_proof_validation {
-                // Collect all chunks for this transaction from the DB (by tx-relative offset)
-                let expected_chunk_count =
-                    tx_header.data_size.div_ceil(config.consensus.chunk_size);
-
-                let mut chunks: Vec<irys_types::ChunkBytes> =
-                    Vec::with_capacity(expected_chunk_count as usize);
-
-                let client = reqwest::Client::new();
-
-                // Fetch active peers once outside the chunk loop (take up to 5)
-                let api_addrs: Vec<_> = {
-                    let (peers_tx, peers_rx) = tokio::sync::oneshot::channel();
-                    let _ = service_senders
-                        .data_sync
-                        .send_traced(crate::DataSyncServiceMessage::GetActivePeersList(peers_tx));
-
-                    match tokio::time::timeout(Duration::from_millis(1000), peers_rx).await {
-                        Ok(Ok(active_peers)) => {
-                            let guard = active_peers.read().unwrap();
-                            guard
-                                .iter()
-                                .take(5)
-                                .map(|(_addr, pbm)| pbm.peer_address.api)
-                                .collect()
-                        }
-                        _ => Vec::new(),
+                match tokio::time::timeout(Duration::from_millis(1000), peers_rx).await {
+                    Ok(Ok(active_peers)) => {
+                        let guard = active_peers.read().unwrap();
+                        guard
+                            .iter()
+                            .take(5)
+                            .map(|(_addr, pbm)| pbm.peer_address.api)
+                            .collect()
                     }
-                };
+                    _ => Vec::new(),
+                }
+            };
 
-                for i in 0..expected_chunk_count {
-                    let tx_offset_u32 =
-                        u32::try_from(i).map_err(|_| PreValidationError::InvalidIngressProof {
-                            tx_id: tx_header.id,
-                            reason: format!("Tx chunk offset index {} exceeds u32::MAX", i),
-                        })?;
+            for (proof, prevalidation_signer) in tx_copies.proofs.iter().zip(signers) {
+                let client = &client;
+                let api_addrs = &api_addrs;
+                let fetch_chunk = |tx_offset_u32| async move {
                     let tx_chunk_offset = irys_types::TxChunkOffset::from(tx_offset_u32);
 
                     // Cache body, then a local storage module. An index row with
@@ -7562,7 +7621,7 @@ pub async fn data_txs_are_valid(
                         None if local_read_failed => {
                             return Err(PreValidationError::DatabaseError {
                                 error: format!(
-                                    "local storage read failed for data_root {:?} at tx offset {i}",
+                                    "local storage read failed for data_root {:?} at tx offset {tx_offset_u32}",
                                     tx_header.data_tree_root
                                 ),
                             });
@@ -7572,37 +7631,42 @@ pub async fn data_txs_are_valid(
                                 tx_id: tx_header.id,
                                 reason: format!(
                                     "Data unavailable: missing chunk at offset {} for data_root {:?}",
-                                    i, tx_header.data_tree_root
+                                    tx_offset_u32, tx_header.data_tree_root
                                 ),
                             });
                         }
                     };
-                    chunks.push(chunk_bytes);
-                }
+                    Ok(chunk_bytes)
+                };
+                let chunks =
+                    ingress_proof_chunks_for_range(proof, tx_header.id, fetch_chunk).await?;
 
-                // Verify each ingress proof against the actual chunks
-                // Every local chunk source here is checked through the chunk seam (cache rows at
-                // write time, module bodies at read time), so an `Err` means the proof's chunks
-                // do not form an upload, not local corruption.
-                for proof in tx_proofs.iter() {
-                    irys_types::ingress::verify_ingress_proof_range(
-                        proof,
-                        &chunks,
-                        config.consensus.chain_id,
-                        config.consensus.chunk_size,
+                let commitment_signer = proof
+                    .pre_validate(
+                        &tx_header.data_commitment(&config.data_tree_geometry()),
+                        &config.data_tree_geometry(),
                     )
-                    .map_err(|e| PreValidationError::InvalidIngressProof {
+                    .map_err(|error| PreValidationError::InvalidIngressProof {
                         tx_id: tx_header.id,
-                        reason: e.to_string(),
+                        reason: error.to_string(),
                     })?;
+                let verified_signer = irys_types::ingress::verify_ingress_proof_range(
+                    proof,
+                    &chunks,
+                    config.consensus.chain_id,
+                    config.consensus.chunk_size,
+                )
+                .map_err(|error| PreValidationError::InvalidIngressProof {
+                    tx_id: tx_header.id,
+                    reason: error.to_string(),
+                })?;
+                if commitment_signer != *prevalidation_signer
+                    || verified_signer != *prevalidation_signer
+                {
+                    return Err(PreValidationError::IngressProofMismatch {
+                        tx_id: tx_header.id,
+                    });
                 }
-            }
-
-            if tx_proofs.len() != usize::from(number_of_ingress_proofs_total) {
-                return Err(PreValidationError::IngressProofCountMismatch {
-                    expected: usize::from(number_of_ingress_proofs_total),
-                    actual: tx_proofs.len(),
-                });
             }
         }
     }
@@ -7685,78 +7749,137 @@ fn extract_data_ledgers(
     Ok((publish_ledger, submit_ledger))
 }
 
-/// Validates that all ingress proof signers are unique and staked for each transaction in the Publish ledger
-fn validate_ingress_proof_signers(
-    block: &IrysBlockHeader,
-    parent_epoch_snapshot: &EpochSnapshot,
-) -> Result<(), PreValidationError> {
-    // Extract publish ledger
-    let publish_ledger = block
-        .data_ledgers
-        .iter()
-        .find(|ledger| ledger.ledger_id == DataLedger::Publish as u32)
-        .ok_or_else(|| {
-            PreValidationError::DataLedgerExtractionFailed("Publish ledger not found".to_string())
-        })?;
+fn decode_publish_ingress_proof_copies<'a>(
+    publish_ledger: &'a DataTransactionLedger,
+    publish_txs: &[DataTransactionHeader],
+    required_copies: u8,
+    partition_chunks: u64,
+    max_proofs_per_unassigned_copy: u8,
+    chunk_size: u64,
+) -> Result<Vec<TxProofCopies<'a>>, PreValidationError> {
+    let required_proof_count = publish_ledger.required_proof_count.map_or(0, usize::from);
+    if required_proof_count != usize::from(required_copies) {
+        return Err(PreValidationError::IngressProofCountMismatch {
+            expected: usize::from(required_copies),
+            actual: required_proof_count,
+        });
+    }
 
-    // Early return if no proofs
-    let Some(proofs_list) = &publish_ledger.proofs else {
-        return Ok(());
+    let Some(proofs) = publish_ledger.proofs.as_deref() else {
+        return if publish_txs.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(PreValidationError::IngressProofsMissing)
+        };
     };
-
-    // If we have proofs but no transactions, that's an error
-    if publish_ledger.tx_ids.is_empty() && !proofs_list.is_empty() {
+    if publish_txs.is_empty() && !proofs.is_empty() {
         return Err(PreValidationError::PublishLedgerProofCountMismatch {
-            proof_count: proofs_list.len(),
+            proof_count: proofs.len(),
             tx_count: 0,
         });
     }
 
-    // For each transaction in the publish ledger, validate signers are unique and staked
-    for tx_id in &publish_ledger.tx_ids.0 {
-        let tx_proofs = get_ingress_proofs(publish_ledger, tx_id).map_err(|e| {
-            PreValidationError::InvalidIngressProof {
-                tx_id: *tx_id,
-                reason: e.to_string(),
-            }
-        })?;
+    let tx_headers = publish_txs
+        .iter()
+        .map(|tx| (tx.id, tx.data_tree_root, tx.data_size))
+        .collect::<Vec<_>>();
+    split_into_copies(
+        proofs,
+        &tx_headers,
+        usize::from(required_copies),
+        |chunk_count| {
+            let slot_chain_limit = if partition_chunks == 0 {
+                0
+            } else {
+                u64::from(chunk_count)
+                    .div_ceil(partition_chunks)
+                    .saturating_add(1)
+                    .try_into()
+                    .unwrap_or(usize::MAX)
+            };
+            slot_chain_limit.max(usize::from(max_proofs_per_unassigned_copy))
+        },
+        chunk_size,
+    )
+    .map_err(|rule| {
+        let tx_id = match &rule {
+            CopyRuleError::ChunkCountTooLarge { tx_id }
+            | CopyRuleError::ChainNeverReachesEnd { tx_id, .. }
+            | CopyRuleError::ChainTooLong { tx_id, .. }
+            | CopyRuleError::ProofForAnotherTx { tx_id, .. } => *tx_id,
+            _ => publish_txs.last().map_or(H256::zero(), |tx| tx.id),
+        };
+        PreValidationError::IngressProofCopyRule { tx_id, rule }
+    })
+}
 
-        // Track signer counts for this transaction to ensure each appears exactly once
-        let mut signer_counts = std::collections::HashMap::new();
-
-        for ingress_proof in tx_proofs.iter() {
-            // Recover the signer address
-            let signer = ingress_proof.recover_signer().map_err(|e| {
+fn validate_ingress_proof_signers(
+    decoded: &[TxProofCopies<'_>],
+    parent_epoch_snapshot: &EpochSnapshot,
+) -> Result<Vec<Vec<IrysAddress>>, PreValidationError> {
+    let mut decoded_signers = Vec::with_capacity(decoded.len());
+    for tx in decoded {
+        let mut signers = Vec::with_capacity(tx.proofs.len());
+        let mut ranges_by_signer =
+            std::collections::BTreeMap::<IrysAddress, Vec<(u32, u32, usize)>>::new();
+        for (proof_index, ingress_proof) in tx.proofs.iter().enumerate() {
+            let signer = ingress_proof.recover_signer().map_err(|error| {
                 PreValidationError::InvalidIngressProof {
-                    tx_id: *tx_id,
-                    reason: e.to_string(),
+                    tx_id: tx.tx_id,
+                    reason: error.to_string(),
                 }
             })?;
-
-            // Validate that the signer is staked in the parent epoch snapshot
             if !parent_epoch_snapshot.is_staked(signer) {
                 return Err(PreValidationError::UnstakedIngressProofSigner {
-                    tx_id: *tx_id,
+                    tx_id: tx.tx_id,
                     signer,
                 });
             }
-
-            // Increment the count for this signer
-            *signer_counts.entry(signer).or_insert(0) += 1;
+            ranges_by_signer.entry(signer).or_default().push((
+                ingress_proof.chunk_start,
+                ingress_proof.chunk_end,
+                proof_index,
+            ));
+            signers.push(signer);
         }
-
-        // Check that each signer appears exactly once
-        for (signer, count) in signer_counts.iter() {
-            if *count != 1 {
-                return Err(PreValidationError::DuplicateIngressProofSigner {
-                    tx_id: *tx_id,
-                    signer: *signer,
-                });
+        for ranges in ranges_by_signer.values_mut() {
+            ranges.sort_unstable();
+            for adjacent in ranges.windows(2) {
+                if adjacent[1].0 < adjacent[0].1 {
+                    return Err(PreValidationError::IngressProofCopyRule {
+                        tx_id: tx.tx_id,
+                        rule: CopyRuleError::OverlappingProofsForSigner {
+                            first_proof_index: adjacent[0].2,
+                            second_proof_index: adjacent[1].2,
+                        },
+                    });
+                }
             }
         }
+        decoded_signers.push(signers);
     }
+    Ok(decoded_signers)
+}
 
-    Ok(())
+fn decode_and_validate_ingress_proof_signers<'a>(
+    publish_ledger: &'a DataTransactionLedger,
+    publish_txs: &[DataTransactionHeader],
+    parent_epoch_snapshot: &EpochSnapshot,
+    required_copies: u8,
+    partition_chunks: u64,
+    max_proofs_per_unassigned_copy: u8,
+    chunk_size: u64,
+) -> Result<(Vec<TxProofCopies<'a>>, Vec<Vec<IrysAddress>>), PreValidationError> {
+    let decoded = decode_publish_ingress_proof_copies(
+        publish_ledger,
+        publish_txs,
+        required_copies,
+        partition_chunks,
+        max_proofs_per_unassigned_copy,
+        chunk_size,
+    )?;
+    let signers = validate_ingress_proof_signers(&decoded, parent_epoch_snapshot)?;
+    Ok((decoded, signers))
 }
 
 /// State for tracking transaction inclusion search
@@ -8034,39 +8157,6 @@ pub(crate) fn required_ingress_proofs_total(
 
 pub(crate) fn clamped_assigned_requirement(expected: usize, assigned_miners: usize) -> usize {
     expected.min(assigned_miners)
-}
-
-/// Clamp-and-check used by the per-tx Publish proof loop in
-/// [`data_txs_are_valid`].  Extracted as a pure helper so unit tests can
-/// exercise the exact production logic byte-for-byte instead of modelling it
-/// (caller currently invoked once, inside the publish-tx validation loop).
-///
-/// - `expected_initial` is `number_of_ingress_proofs_from_assignees_at(ts)`.
-/// - If fewer miners are eligible than the protocol demands, the requirement
-///   is clamped down to what's actually achievable (the protocol can require
-///   X assigned proofs, but if fewer than X miners are assigned to the
-///   intersecting slots it still needs to function).
-/// - The final check compares the submitted assigned-proof count against the
-///   (possibly clamped) requirement.
-pub(crate) fn check_assigned_proof_count(
-    expected_initial: usize,
-    assigned_miners: usize,
-    assigned_proofs_len: usize,
-) -> Result<(), PreValidationError> {
-    let expected = clamped_assigned_requirement(expected_initial, assigned_miners);
-    if expected < expected_initial {
-        warn!(
-            "Clamping expected_assigned_proofs from {} to {} to match number of assigned miners ",
-            expected_initial, expected
-        );
-    }
-    if assigned_proofs_len < expected {
-        return Err(PreValidationError::AssignedProofCountMismatch {
-            expected,
-            actual: assigned_proofs_len,
-        });
-    }
-    Ok(())
 }
 
 /// Resolves the canonical Submit-ledger range a tx contributed to at or
@@ -8722,23 +8812,324 @@ mod tests {
         }
     }
 
-    /// Remote-panic DoS regression: `prevalidate_block`'s proof-count guard must
-    /// reject a publish ledger whose flat proof list is shorter than
-    /// `publish_txs.len() * N` (N = `number_of_ingress_proofs_total`) BEFORE
-    /// shadow-tx generation slices that list by N. The confirmed attack sets
-    /// `required_proof_count = Some(1)` with a single valid proof while N = 3:
-    /// the per-tx `get_ingress_proofs` check passes, but the generator would
-    /// slice `[0..3]` on a length-1 list and panic. A mis-sized list is
-    /// peer-controlled input, so it must be a consensus rejection, uniform
-    /// across all validators — never a node-crashing panic.
+    fn publish_tx_header(
+        tx_id: H256,
+        data_tree_root: DataTreeRoot,
+        data_size: u64,
+    ) -> DataTransactionHeader {
+        let mut tx = DataTransactionHeader::default();
+        tx.id = tx_id;
+        tx.data_tree_root = data_tree_root;
+        tx.data_size = data_size;
+        tx
+    }
+
+    fn signed_range_proof(
+        signer: &IrysSigner,
+        data_tree_root: DataTreeRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> IngressProof {
+        let mut proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+            signature: Default::default(),
+            data_tree_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+            proof: H256::random(),
+            chain_id: signer.chain_id,
+            anchor: H256::random(),
+        });
+        signer.sign_ingress_proof(&mut proof).unwrap();
+        proof
+    }
+
+    fn snapshot_with_active_signers(signers: &[&IrysSigner]) -> EpochSnapshot {
+        let mut snapshot = EpochSnapshot::default();
+        for signer in signers {
+            snapshot.commitment_state.stake_commitments.insert(
+                signer.address(),
+                irys_domain::StakeEntry {
+                    id: H256::random(),
+                    commitment_status: irys_types::CommitmentStatus::Active,
+                    signer: signer.address(),
+                    amount: U256::from(1),
+                    reward_address: signer.address(),
+                },
+            );
+        }
+        snapshot
+    }
+
+    #[test]
+    fn prevalidation_decodes_copies_before_signature_recovery() {
+        let tx_id = H256::repeat_byte(1);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(2));
+        let tx = publish_tx_header(tx_id, data_tree_root, 32);
+        let ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_root: H256::zero(),
+            tx_ids: H256List(vec![tx_id]),
+            total_chunks: 0,
+            expires: None,
+            proofs: Some(irys_types::IngressProofsList(vec![IngressProof::default()])),
+            required_proof_count: Some(1),
+        };
+
+        let error = decode_and_validate_ingress_proof_signers(
+            &ledger,
+            std::slice::from_ref(&tx),
+            &EpochSnapshot::default(),
+            1,
+            4,
+            8,
+            32,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            PreValidationError::IngressProofCopyRule {
+                rule: CopyRuleError::ProofForAnotherTx { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn validator_rejects_overlapping_proofs_of_one_signer() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let snapshot = snapshot_with_active_signers(&[&signer]);
+        let tx_id = H256::repeat_byte(3);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
+        let tx = publish_tx_header(tx_id, data_tree_root, 96);
+        let ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_root: H256::zero(),
+            tx_ids: H256List(vec![tx_id]),
+            total_chunks: 0,
+            expires: None,
+            proofs: Some(irys_types::IngressProofsList(vec![
+                signed_range_proof(&signer, data_tree_root, 96, 0, 2),
+                signed_range_proof(&signer, data_tree_root, 96, 1, 3),
+            ])),
+            required_proof_count: Some(1),
+        };
+
+        assert!(matches!(
+            decode_and_validate_ingress_proof_signers(
+                &ledger,
+                std::slice::from_ref(&tx),
+                &snapshot,
+                1,
+                4,
+                8,
+                32,
+            ),
+            Err(PreValidationError::IngressProofCopyRule {
+                rule: CopyRuleError::OverlappingProofsForSigner { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn validator_accepts_one_signer_in_two_copies_for_different_slots() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let second = IrysSigner::random_signer(&consensus);
+        let third = IrysSigner::random_signer(&consensus);
+        let snapshot = snapshot_with_active_signers(&[&signer, &second, &third]);
+        let tx_id = H256::repeat_byte(5);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
+        let tx = publish_tx_header(tx_id, data_tree_root, 64);
+        let ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_root: H256::zero(),
+            tx_ids: H256List(vec![tx_id]),
+            total_chunks: 0,
+            expires: None,
+            proofs: Some(irys_types::IngressProofsList(vec![
+                signed_range_proof(&signer, data_tree_root, 64, 0, 1),
+                signed_range_proof(&second, data_tree_root, 64, 1, 2),
+                signed_range_proof(&third, data_tree_root, 64, 0, 1),
+                signed_range_proof(&signer, data_tree_root, 64, 1, 2),
+            ])),
+            required_proof_count: Some(2),
+        };
+
+        assert!(
+            decode_and_validate_ingress_proof_signers(
+                &ledger,
+                std::slice::from_ref(&tx),
+                &snapshot,
+                2,
+                1,
+                8,
+                32,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn validator_rejects_an_assigned_copy_from_a_non_assignee_on_the_candidates_branch() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let candidate_assignee = IrysSigner::random_signer(&consensus);
+        let mut candidate_parent_snapshot =
+            snapshot_with_active_signers(&[&signer, &candidate_assignee]);
+        let candidate_assignment = PartitionAssignment {
+            partition_hash: H256::random(),
+            miner_address: candidate_assignee.address(),
+            ledger_id: Some(DataLedger::Submit.into()),
+            slot_index: Some(0),
+        };
+        candidate_parent_snapshot
+            .partition_assignments
+            .data_partitions
+            .insert(candidate_assignment.partition_hash, candidate_assignment);
+        let mut canonical_snapshot = candidate_parent_snapshot.clone();
+        canonical_snapshot
+            .partition_assignments
+            .data_partitions
+            .clear();
+        let canonical_assignment = PartitionAssignment {
+            partition_hash: H256::random(),
+            miner_address: signer.address(),
+            ledger_id: Some(DataLedger::Submit.into()),
+            slot_index: Some(0),
+        };
+        canonical_snapshot
+            .partition_assignments
+            .data_partitions
+            .insert(canonical_assignment.partition_hash, canonical_assignment);
+        let tx_id = H256::repeat_byte(7);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(8));
+        let tx = publish_tx_header(tx_id, data_tree_root, 32);
+        let ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_root: H256::zero(),
+            tx_ids: H256List(vec![tx_id]),
+            total_chunks: 0,
+            expires: None,
+            proofs: Some(irys_types::IngressProofsList(vec![signed_range_proof(
+                &signer,
+                data_tree_root,
+                32,
+                0,
+                1,
+            )])),
+            required_proof_count: Some(1),
+        };
+        let (copies, signers) = decode_and_validate_ingress_proof_signers(
+            &ledger,
+            std::slice::from_ref(&tx),
+            &candidate_parent_snapshot,
+            1,
+            4,
+            8,
+            32,
+        )
+        .unwrap();
+        let slot_ranges = touched_slot_ranges(0, 1, 4);
+        let canonical_assignees = vec![submit_slot_assignees(&canonical_snapshot, 0)];
+        let candidate_assignees = vec![submit_slot_assignees(&candidate_parent_snapshot, 0)];
+        let canonical_requirement = required_copy_counts(1, 1, &canonical_assignees, 8);
+        let candidate_requirement = required_copy_counts(1, 1, &candidate_assignees, 8);
+
+        assert!(
+            check_copy_rules(
+                &copies[0],
+                &signers[0],
+                &slot_ranges,
+                &canonical_assignees,
+                &canonical_requirement,
+            )
+            .is_ok(),
+            "the proof signer is assigned on the canonical snapshot"
+        );
+
+        assert!(
+            matches!(
+                check_copy_rules(
+                    &copies[0],
+                    &signers[0],
+                    &slot_ranges,
+                    &candidate_assignees,
+                    &candidate_requirement,
+                ),
+                Err(CopyRuleError::AssignedSignerNotOnSlot { .. })
+            ),
+            "the candidate parent's snapshot controls validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_validation_fetches_only_the_proof_range() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let proof = signed_range_proof(
+            &signer,
+            DataTreeRoot(H256::repeat_byte(9)),
+            consensus.chunk_size * 5,
+            2,
+            4,
+        );
+        let fetched_offsets = std::cell::RefCell::new(Vec::new());
+        let chunks = ingress_proof_chunks_for_range(&proof, H256::repeat_byte(10), |offset| {
+            fetched_offsets.borrow_mut().push(offset);
+            std::future::ready(Ok::<_, PreValidationError>(vec![offset as u8]))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*fetched_offsets.borrow(), vec![2, 3]);
+        assert_eq!(chunks, vec![vec![2], vec![3]]);
+    }
+
+    #[test]
+    fn proof_with_a_different_chain_id_fails_verification() -> eyre::Result<()> {
+        let mut consensus = ConsensusConfig::testing();
+        consensus.chunk_size = 32;
+        let signer = IrysSigner::random_signer(&consensus);
+        let chunks = vec![vec![11_u8; 32], vec![12_u8; 32]];
+        let tx = signer.create_transaction(chunks.concat(), H256::zero())?;
+        let proof = irys_types::ingress::generate_ingress_proof(
+            &signer,
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            2,
+            chunks.iter().map(Ok),
+            consensus.chain_id + 1,
+            H256::zero(),
+        )?;
+
+        assert!(
+            irys_types::ingress::verify_ingress_proof_range(
+                &proof,
+                &chunks,
+                consensus.chain_id,
+                consensus.chunk_size,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// The ledger count is a copy count, so variable-length proof chains are
+    /// accepted here and decoded separately. The peer cannot understate the
+    /// required copy count to leave proofs outside prevalidation.
     #[test]
     fn ingress_proof_count_guard_rejects_short_proof_list() {
         let tx_id = H256::from([1_u8; 32]);
-        // The attack: 1 tx, N = 3, but only 1 proof supplied.
+        // The attack understates the required copy count.
         let short = publish_ledger_with_proofs(vec![tx_id], 1, Some(1));
         assert!(matches!(
             publish_ingress_proof_count_is_valid(&short, 1, 3),
-            Err(PreValidationError::PublishLedgerProofCountMismatch { .. })
+            Err(PreValidationError::IngressProofCountMismatch { .. })
         ));
 
         // Empty publish txs but proofs present is also a mismatch (0 * N == 0).
@@ -8760,9 +9151,11 @@ mod tests {
             })
         ));
 
-        // Well-formed: exactly publish_txs.len() * N proofs validates.
+        // A variable number of range proofs is valid at this stage.
         let ok = publish_ledger_with_proofs(vec![tx_id], 3, Some(3));
         assert!(publish_ingress_proof_count_is_valid(&ok, 1, 3).is_ok());
+        let split_copy = publish_ledger_with_proofs(vec![tx_id], 5, Some(3));
+        assert!(publish_ingress_proof_count_is_valid(&split_copy, 1, 3).is_ok());
 
         // No proofs at all is not this guard's concern (handled downstream);
         // the generator short-circuits on an empty list, so it cannot panic.
@@ -10678,6 +11071,7 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_tree_root: DataTreeRoot(data_root),
+                data_size: 32,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -10813,6 +11207,7 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_tree_root: DataTreeRoot(data_root),
+                data_size: 32,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -11254,182 +11649,6 @@ mod tests {
             assigned.len(),
             1,
             "Alice's proof must be classified as assigned"
-        );
-
-        Ok(())
-    }
-
-    /// The `assigned_miners` rule change is invisible under the current
-    /// network config (`number_of_ingress_proofs_from_assignees = 0` across
-    /// `ConsensusConfig::testing()` / `testnet()` / `mainnet()`) and only
-    /// "lights up" when a future hardfork bumps `from_assignees > 0`.
-    ///
-    /// Setup mirrors `assigned_miners_distinct_miners_across_intersecting_slots`:
-    /// Alice in slot 1, Bob in slot 2, block_range [10,24] spans both, Alice
-    /// submits one proof.  Under the two semantics:
-    ///   - Old (per-proof, count of unique addresses in the proof signer's
-    ///     single intersecting slot): 1
-    ///   - New (unique addresses across all intersecting slots): 2
-    ///
-    /// We model the consumer logic at block_validation.rs:2853-2870 as a pure
-    /// function and verify:
-    ///   - With `from_assignees = 0`: BOTH values produce ACCEPT (the clamp
-    ///     and the count check are both no-ops; the rule change has no
-    ///     observable effect on validation).
-    ///   - With `from_assignees = 2`: the values diverge — old ACCEPTS
-    ///     (assigned.len()=1 >= clamp(2,1)=1) and new REJECTS
-    ///     (assigned.len()=1 < clamp(2,2)=2).
-    ///
-    /// Conclusion: activation of the new semantics is implicitly tied to the
-    /// future hardfork that bumps `from_assignees > 0` (which is itself a
-    /// coordinated network upgrade), so no separate hardfork gate for this
-    /// rule change is required on the current branch.
-    #[test_log::test(tokio::test)]
-    async fn assigned_miners_rule_change_invisible_under_current_config() -> eyre::Result<()> {
-        use irys_types::{
-            ConsensusConfig, ingress::generate_ingress_proof, irys::IrysSigner,
-            partition::PartitionAssignment,
-        };
-
-        let (_tmp, db, block_tree_guard, config, _tx_id, _data_commitment, header) =
-            build_determinism_test_fixtures()?;
-
-        let consensus = ConsensusConfig::testing();
-        let alice = IrysSigner::random_signer(&consensus);
-        let bob = IrysSigner::random_signer(&consensus);
-
-        // Alice in slot 1, Bob in slot 2.  Both slots intersect block_range
-        // [10, 24] given num_chunks_in_partition = 10 (slot 1 = [10,20),
-        // slot 2 = [20,30)).
-        let mut epoch_snapshot = EpochSnapshot::default();
-        for (miner_address, slot_index) in [(alice.address(), 1_usize), (bob.address(), 2_usize)] {
-            let pa = PartitionAssignment {
-                partition_hash: H256::random(),
-                miner_address,
-                ledger_id: Some(DataLedger::Submit as u32),
-                slot_index: Some(slot_index),
-            };
-            epoch_snapshot
-                .partition_assignments
-                .data_partitions
-                .insert(pa.partition_hash, pa);
-        }
-
-        // Alice submits exactly one proof.
-        let chunk_bytes: [u8; 32] = [0; 32];
-        let proof = generate_ingress_proof(
-            &alice,
-            header.data_tree_root,
-            header.data_size,
-            0,
-            1,
-            std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
-            consensus.chain_id,
-            H256::zero(),
-        )?;
-
-        let (assigned, new_miners) = get_assigned_ingress_proofs(
-            std::slice::from_ref(&proof),
-            &header,
-            /* parent_height */ 5,
-            &block_tree_guard,
-            &db,
-            &config,
-            &epoch_snapshot,
-        )?;
-        assert_eq!(
-            new_miners, 2,
-            "new semantics across both intersecting slots"
-        );
-        assert_eq!(assigned.len(), 1);
-
-        // Reproduce the OLD algorithm's value computation in-place to keep
-        // this test honest if anyone later changes `get_assigned_ingress_proofs`:
-        // for each proof, take the proof signer's slots, find the first that
-        // intersects block_range, return the count of unique addresses
-        // assigned to *that* slot (and overwrite on each proof iteration —
-        // here there is only one proof so the "last write wins" detail
-        // doesn't change the result).
-        let proof_address = alice.address();
-        let alice_slot_indices: Vec<usize> = epoch_snapshot
-            .partition_assignments
-            .data_partitions
-            .iter()
-            .filter(|(_, pa)| {
-                pa.miner_address == proof_address && pa.ledger_id == Some(DataLedger::Submit as u32)
-            })
-            .filter_map(|(_, pa)| pa.slot_index)
-            .collect();
-        // Alice is assigned only to slot 1, which intersects block_range.
-        let old_miners: usize = epoch_snapshot
-            .partition_assignments
-            .data_partitions
-            .iter()
-            .filter(|(_, pa)| {
-                pa.ledger_id == Some(DataLedger::Submit as u32)
-                    && pa
-                        .slot_index
-                        .is_some_and(|i| alice_slot_indices.contains(&i))
-            })
-            .map(|(_, pa)| pa.miner_address)
-            .collect::<HashSet<IrysAddress>>()
-            .len();
-        assert_eq!(
-            old_miners, 1,
-            "old semantics: only Alice in her single intersecting slot"
-        );
-        assert_ne!(
-            old_miners, new_miners,
-            "the rule change actually changes the computed value in this scenario"
-        );
-
-        // Call the *real* production helper that the publish-tx loop in
-        // `data_txs_are_valid` uses.  Same function, same code — no modelling
-        // gap between test and prod.
-        let accepts = |from_assignees: usize, miners: usize, proofs_len: usize| -> bool {
-            check_assigned_proof_count(from_assignees, miners, proofs_len).is_ok()
-        };
-
-        // Current network config: from_assignees = 0 in every deployed
-        // ConsensusConfig (mainnet/testnet/testing).  The clamp is dead
-        // (no usize < 0) and the count check is vacuously true.  Both old
-        // and new produce the identical accept-everything outcome — the
-        // rule change has zero effect on validation today.
-        let from_assignees_current = 0;
-        assert!(
-            accepts(from_assignees_current, old_miners, assigned.len()),
-            "old semantics under from_assignees=0 must ACCEPT"
-        );
-        assert!(
-            accepts(from_assignees_current, new_miners, assigned.len()),
-            "new semantics under from_assignees=0 must ACCEPT"
-        );
-        assert_eq!(
-            accepts(from_assignees_current, old_miners, assigned.len()),
-            accepts(from_assignees_current, new_miners, assigned.len()),
-            "under current network config the rule change is invisible"
-        );
-
-        // Future hardfork config: from_assignees = 2 (matches the commented
-        // post-Frontier reference at testnet_config.toml:167-168 — total=4,
-        // from_assignees=2).  This is the moment the new semantics becomes
-        // a visible consensus change.
-        let from_assignees_future = 2;
-        assert!(
-            accepts(from_assignees_future, old_miners, assigned.len()),
-            "old semantics under from_assignees=2: 1 proof >= clamp(2,1)=1 → ACCEPT"
-        );
-        let err = check_assigned_proof_count(from_assignees_future, new_miners, assigned.len())
-            .expect_err("new semantics under from_assignees=2 must REJECT");
-        assert!(
-            matches!(
-                err,
-                PreValidationError::AssignedProofCountMismatch {
-                    expected: 2,
-                    actual: 1,
-                }
-            ),
-            "expected AssignedProofCountMismatch {{ expected: 2, actual: 1 }}, got: {err:?}"
         );
 
         Ok(())
@@ -12025,9 +12244,14 @@ mod ingress_proof_local_bytes_tests {
             .with_tracing()
             .build();
         let config = full_validation_config(tmp.path().to_path_buf());
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.previous_block_hash = H256::zero();
+        genesis.test_sign();
         let mut header = IrysBlockHeader::new_mock_header();
-        header.height = 0;
-        let parent_ema = EmaSnapshot::genesis(&header);
+        header.height = genesis.height + 1;
+        header.previous_block_hash = genesis.block_hash;
+        let parent_ema = EmaSnapshot::genesis(&genesis);
         let timestamp = header.timestamp_secs();
         let epochs = irys_types::ledger_expiry::calculate_submit_ledger_expiry(
             header.height,
@@ -12105,9 +12329,10 @@ mod ingress_proof_local_bytes_tests {
         header.test_sign();
 
         let db = open_db(&tmp.path().join("db"));
-        // The ancestor walk resolves this block from the DB. The tree genesis
-        // stays empty so sealing does not require the publish body.
+        // Keep both headers available to the ancestry helpers without sealing
+        // the candidate into the in-memory tree.
         db.update_eyre(|wtx| {
+            irys_database::insert_block_header(wtx, &genesis)?;
             irys_database::insert_block_header(wtx, &header)?;
             Ok(())
         })
@@ -12137,14 +12362,24 @@ mod ingress_proof_local_bytes_tests {
             LocalBytes::NoModule => empty_modules(),
         };
 
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.test_sign();
         let tree = BlockTree::new(&genesis, config.consensus.clone());
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
-        let parent_epoch = Arc::new(EpochSnapshot {
-            epoch_block: header.clone(),
+        let mut parent_epoch = EpochSnapshot {
+            config: config.clone(),
+            epoch_block: genesis.clone(),
             ..Default::default()
-        });
+        };
+        parent_epoch.commitment_state.stake_commitments.insert(
+            signer.address(),
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: irys_types::CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+        let parent_epoch = Arc::new(parent_epoch);
 
         let peer_body = serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
             data_tree_root: tx.header.data_tree_root,

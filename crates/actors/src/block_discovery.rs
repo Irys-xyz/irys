@@ -1,6 +1,7 @@
 use crate::{
     block_tree_service::BlockTreeServiceMessage,
-    block_validation::{PreValidationError, prevalidate_block},
+    block_validation::{PreValidationError, prevalidate_block, required_ingress_proofs_total},
+    ingress_proof_copies::{CopyRuleError, split_into_copies},
     mempool_guard::MempoolReadGuard,
     services::ServiceSenders,
 };
@@ -20,7 +21,7 @@ use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     BlockBody, BlockHash, CommitmentTransaction, Config, DataLedger, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
-    TokioServiceHandle, Traced, get_ingress_proofs,
+    TokioServiceHandle, Traced,
 };
 use irys_vdf::state::VdfStateReadonly;
 use reth::tasks::shutdown::Shutdown;
@@ -390,6 +391,18 @@ impl BlockDiscoveryServiceInner {
         .ok_or_else(|| BlockDiscoveryError::PreviousBlockNotFound {
             previous_block_hash: parent_block_hash,
         })?;
+        let (parent_ema_snapshot, parent_epoch_snapshot) = {
+            let read = block_tree_guard.read();
+            let Some(parent_block) = read.blocks.get(&parent_block_hash) else {
+                return Err(BlockDiscoveryError::PreviousBlockNotFound {
+                    previous_block_hash: parent_block_hash,
+                });
+            };
+            (
+                parent_block.ema_snapshot.clone(),
+                parent_block.epoch_snapshot.clone(),
+            )
+        };
 
         //====================================
         // Submit ledger TX validation
@@ -419,29 +432,59 @@ impl BlockDiscoveryServiceInner {
             return Err(BlockDiscoveryError::MissingTransactions(missing_txs));
         }
 
-        if !publish_txs.is_empty() {
-            // Pre-Validate the ingress-proofs for each published transaction
-            for tx_header in publish_txs.iter() {
-                // Get the ingress proofs for the transaction
-                let tx_proofs =
-                    get_ingress_proofs(publish_ledger, &tx_header.id).map_err(|_| {
-                        BlockDiscoveryError::BlockValidationError(
-                            PreValidationError::IngressProofsMissing,
-                        )
-                    })?;
-                // Validate the signatures and data commitments
-                let data_commitment = tx_header.data_commitment(&config.data_tree_geometry());
-                for proof in tx_proofs.iter() {
-                    proof
-                        .pre_validate(&data_commitment, &config.data_tree_geometry())
-                        .map_err(|e| {
-                            BlockDiscoveryError::BlockValidationError(
-                                PreValidationError::IngressProofSignatureInvalid(e.to_string()),
-                            )
-                        })?;
-                }
-            }
+        let required_copies = required_ingress_proofs_total(
+            &config.consensus.hardforks,
+            new_block_header.timestamp_secs(),
+            &parent_epoch_snapshot,
+        );
+        let max_proofs_per_unassigned_copy = config
+            .consensus
+            .hardforks
+            .max_proofs_per_unassigned_copy_at(new_block_header.timestamp_secs());
+        let proof_list = publish_ledger
+            .proofs
+            .as_ref()
+            .map_or(&[][..], |proofs| proofs.0.as_slice());
+        if !publish_txs.is_empty() && publish_ledger.proofs.is_none() {
+            return Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofsMissing,
+            ));
         }
+        let tx_headers = publish_txs
+            .iter()
+            .map(|tx| (tx.id, tx.data_tree_root, tx.data_size))
+            .collect::<Vec<_>>();
+        let decoded_ingress_proofs = split_into_copies(
+            proof_list,
+            &tx_headers,
+            usize::from(required_copies),
+            |chunk_count| {
+                let slot_limit = if parent_epoch_snapshot.partition_chunks() == 0 {
+                    0
+                } else {
+                    u64::from(chunk_count)
+                        .div_ceil(parent_epoch_snapshot.partition_chunks())
+                        .saturating_add(1)
+                        .try_into()
+                        .unwrap_or(usize::MAX)
+                };
+                slot_limit.max(usize::from(max_proofs_per_unassigned_copy))
+            },
+            config.consensus.chunk_size,
+        )
+        .map_err(|rule| {
+            let tx_id = match &rule {
+                CopyRuleError::ChunkCountTooLarge { tx_id }
+                | CopyRuleError::ChainNeverReachesEnd { tx_id, .. }
+                | CopyRuleError::ChainTooLong { tx_id, .. }
+                | CopyRuleError::ProofForAnotherTx { tx_id, .. } => *tx_id,
+                _ => publish_txs.last().map_or(H256::zero(), |tx| tx.id),
+            };
+            BlockDiscoveryError::BlockValidationError(PreValidationError::IngressProofCopyRule {
+                tx_id,
+                rule,
+            })
+        })?;
 
         let binding = new_block_header.get_data_ledger_tx_ids().map_err(|e| {
             BlockDiscoveryError::BlockValidationError(
@@ -740,12 +783,9 @@ impl BlockDiscoveryServiceInner {
         }
 
         // and for ingress proofs
-        for tx_header in publish_txs.iter() {
-            let tx_proofs = get_ingress_proofs(publish_ledger, &tx_header.id).map_err(|_| {
-                BlockDiscoveryError::BlockValidationError(PreValidationError::IngressProofsMissing)
-            })?;
+        for (tx_header, decoded) in publish_txs.iter().zip(&decoded_ingress_proofs) {
             // Validate the anchors (bounded by the ingress-proof window)
-            for proof in tx_proofs.iter() {
+            for proof in decoded.proofs {
                 if !anchor_valid_for(&proof.anchor, min_ingress_proof_anchor_height)? {
                     info!(
                         "valid anchor blocks: {:?},  bt_finished_height {} min_ingress_proof_anchor_height {} anchor {}, ID {}",
@@ -765,29 +805,6 @@ impl BlockDiscoveryServiceInner {
                 }
             }
         }
-
-        let (parent_ema_snapshot, parent_epoch_snapshot) = {
-            let read = block_tree_guard.read();
-
-            let Some(parent_block) = read.blocks.get(&parent_block_hash) else {
-                warn!(
-                    block.hash = %new_block_header.block_hash,
-                    block.height = new_block_header.height,
-                    parent.hash = %parent_block_hash,
-                    // The block may already be gone if an invalid ancestor was removed recursively.
-                    "Parent block disappeared from the block tree before prevalidation completed"
-                );
-                return Err(BlockDiscoveryError::PreviousBlockNotFound {
-                    previous_block_hash: parent_block_hash,
-                });
-            };
-
-            let ema_snapshot = parent_block.ema_snapshot.clone();
-            // FIXME: Does this need to be for the current block if it's an epoch block?
-            let epoch_snapshot = parent_block.epoch_snapshot.clone();
-
-            (ema_snapshot, epoch_snapshot)
-        };
 
         let validation_result = prevalidate_block(
             &block,

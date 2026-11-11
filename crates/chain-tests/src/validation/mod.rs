@@ -1128,6 +1128,7 @@ async fn block_with_invalid_last_epoch_hash_gets_rejected() -> eyre::Result<()> 
 #[test_log::test(tokio::test)]
 async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<()> {
     use irys_actors::block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl};
+    use irys_actors::ingress_proof_copies::CopyRuleError;
     use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
     use irys_types::{
         IngressProofsList, U256,
@@ -1345,16 +1346,17 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
     // This should fail during prevalidation due to duplicate signers
     let result = block_discovery.handle_block(block.clone(), false).await;
 
-    // Assert that the block was rejected due to duplicate ingress proof signers
     assert!(
-        result.is_err(),
-        "Expected block to be rejected but it succeeded"
-    );
-    let err_msg = format!("{:?}", result.unwrap_err());
-    assert!(
-        err_msg.contains("DuplicateIngressProofSigner"),
-        "Expected DuplicateIngressProofSigner error, got: {}",
-        err_msg
+        matches!(
+            result,
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCopyRule {
+                    rule: CopyRuleError::OverlappingProofsForSigner { .. },
+                    ..
+                }
+            ))
+        ),
+        "expected the no-overlap-per-signer rule, got: {result:?}",
     );
 
     genesis_node.stop().await;
