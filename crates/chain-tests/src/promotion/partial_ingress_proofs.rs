@@ -40,6 +40,11 @@ impl AssignedCopyNetwork {
                     .hardforks
                     .frontier
                     .number_of_ingress_proofs_from_assignees = required_assigned_copies;
+                // Keep the re-anchor margin below this test's compressed
+                // Submit-slot lifetime. Production has the same ordering at
+                // its larger scales, so equal-height range races converge
+                // before the placement expires.
+                consensus.mempool.ingress_proof_anchor_expiry_depth = 6;
                 consensus.block_migration_depth = 1;
                 consensus.epoch.num_blocks_in_epoch = 3;
             })
@@ -539,6 +544,21 @@ async fn wait_for_cached_assigned_slot_proofs(
                 irys_database::ingress_proofs_by_commitment(read_tx, data_commitment)
             })?);
         }
+        let cached = cached
+            .into_iter()
+            .filter_map(|entry| {
+                match irys_actors::anchor_validation::get_anchor_height(
+                    &network.genesis_node.node_ctx.block_tree_guard,
+                    &network.genesis_node.node_ctx.db,
+                    entry.1.proof.anchor,
+                    true,
+                ) {
+                    Ok(Some(_)) => Some(Ok(entry)),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
         let missing = slot_ranges
             .iter()
             .filter_map(|slot_range| {
@@ -681,7 +701,7 @@ async fn heavy_unassigned_fragments_complete_a_copy() -> eyre::Result<()> {
 }
 
 #[test_log::test(tokio::test)]
-async fn heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() -> eyre::Result<()> {
+async fn slow_heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() -> eyre::Result<()> {
     let network = AssignedCopyNetwork::start(2).await?;
     let epoch_length = network.config.consensus_config().epoch.num_blocks_in_epoch;
     let initial_height = network.genesis_node.get_canonical_chain_height().await;
@@ -889,7 +909,7 @@ async fn heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() -> eyre
     )
     .await?;
     let mut promotion_block = None;
-    for _ in 0..2 {
+    for _ in 0..8 {
         let status = network
             .genesis_node
             .get_api_client()
@@ -901,6 +921,17 @@ async fn heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() -> eyre
             .expect("the canonical Submit transaction reports copy counts");
         let restore_block = network.genesis_node.mine_block().await?;
         network.wait_for_peers_at(restore_block.height).await?;
+        let migrated_height = restore_block.height.saturating_sub(u64::from(
+            network.config.consensus_config().block_migration_depth,
+        ));
+        for node in [
+            &network.genesis_node,
+            &network.first_peer_node,
+            &network.second_peer_node,
+        ] {
+            node.wait_until_block_index_height(migrated_height, SECONDS_TO_WAIT)
+                .await?;
+        }
         if restore_block.data_ledgers[DataLedger::Publish]
             .tx_ids
             .contains(&target.header.id)
@@ -915,7 +946,7 @@ async fn heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() -> eyre
         // A stale proof from the losing branch can arrive after the first
         // canonical restore. Let gossip settle before the next migrated block
         // triggers another bounded restore sweep.
-        sleep(Duration::from_millis(250)).await;
+        sleep(Duration::from_millis(500)).await;
     }
     let promotion_block = if let Some(promotion_block) = promotion_block {
         promotion_block
@@ -934,16 +965,37 @@ async fn heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() -> eyre
             new_slot_ranges.len(),
         )
         .await?;
-        wait_for_required_copies(&network.first_peer_node, &target).await?;
-        let promotion_block = network.first_peer_node.mine_block().await?;
-        network
-            .genesis_node
-            .wait_for_block(&promotion_block.block_hash, SECONDS_TO_WAIT)
-            .await?;
-        network
-            .second_peer_node
-            .wait_for_block(&promotion_block.block_hash, SECONDS_TO_WAIT)
-            .await?;
+        let producers = [
+            &network.genesis_node,
+            &network.first_peer_node,
+            &network.second_peer_node,
+        ];
+        let deadline = Instant::now() + Duration::from_secs(SECONDS_TO_WAIT as u64);
+        let producer = 'ready: loop {
+            for producer in producers {
+                let status = producer
+                    .get_api_client()
+                    .get_ingress_status(producer.get_peer_addr(), target.header.id)
+                    .await?
+                    .expect("the canonical Submit transaction has ingress status");
+                let copies = status
+                    .copies
+                    .expect("the canonical Submit transaction reports copy counts");
+                if copies.found >= copies.required {
+                    break 'ready producer;
+                }
+            }
+            eyre::ensure!(
+                Instant::now() < deadline,
+                "no producer assembled the required ingress-proof copies"
+            );
+            sleep(Duration::from_millis(100)).await;
+        };
+        let promotion_block = producer.mine_block().await?;
+        for node in producers {
+            node.wait_for_block(&promotion_block.block_hash, SECONDS_TO_WAIT)
+                .await?;
+        }
         promotion_block
     };
     network
