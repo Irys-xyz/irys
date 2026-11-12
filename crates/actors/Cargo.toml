@@ -50,6 +50,7 @@ reth-transaction-pool.workspace = true
 reth-payload-primitives.workspace = true
 itertools.workspace = true
 rayon.workspace = true
+rand.workspace = true
 reth-ethereum-primitives.workspace = true
 thiserror.workspace = true
 libc = "0.2"
@@ -66,7 +67,6 @@ irys-vdf = { workspace = true, features = ["test-utils"] }
 test-log.workspace = true
 rstest.workspace = true
 proptest.workspace = true
-rand.workspace = true
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
 tracing-subscriber.workspace = true

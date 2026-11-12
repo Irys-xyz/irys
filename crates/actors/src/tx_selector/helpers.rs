@@ -6,7 +6,8 @@ use irys_database::tables::CompactCachedIngressProof;
 use irys_domain::BlockTreeReadGuard;
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_types::ingress::CachedIngressProof;
-use irys_types::{Config, IngressProof, IrysAddress, IrysTransactionCommon, U256};
+use irys_types::{Config, H256, IngressProof, IrysAddress, IrysTransactionCommon, U256};
+use rand::{SeedableRng as _, rngs::SmallRng, seq::SliceRandom as _};
 use reth::rpc::types::BlockId;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -168,107 +169,250 @@ pub(crate) fn keep_first_per_address<T>(
     (kept, dropped)
 }
 
-fn select_unassigned_copy_with_backtracking(
+const MAX_INGRESS_PROOF_SELECTION_ATTEMPTS_PER_TX: usize = 16;
+
+#[derive(Clone, Copy)]
+struct UnassignedPathState {
+    previous_candidate_index: Option<usize>,
+    path_preference_rank: usize,
+}
+
+fn candidate_order_for_attempt(
     candidates: &[(IrysAddress, IngressProof)],
-    widest_first: &[usize],
-    copies: &mut [Vec<usize>],
-    selected_candidates: &mut [bool],
-    selected_ranges_by_signer: &mut BTreeMap<IrysAddress, Vec<(u32, u32)>>,
-    copy_index: usize,
-    requirement: &CopyRequirement,
+    tx_id: H256,
+    parent_block_hash: H256,
+    attempt: usize,
+) -> Vec<usize> {
+    let mut candidate_order = (0..candidates.len()).collect::<Vec<_>>();
+    if attempt == 0 {
+        candidate_order.sort_by_key(|&candidate_index| {
+            let (signer, proof) = &candidates[candidate_index];
+            (
+                Reverse(proof.chunk_end.saturating_sub(proof.chunk_start)),
+                *signer,
+                proof.chunk_start,
+                proof.chunk_end,
+                candidate_index,
+            )
+        });
+    } else {
+        let mut seed_material = [0_u8; 68];
+        seed_material[..32].copy_from_slice(tx_id.as_bytes());
+        seed_material[32..64].copy_from_slice(parent_block_hash.as_bytes());
+        seed_material[64..].copy_from_slice(
+            &u32::try_from(attempt)
+                .expect("the proof selection attempt budget fits in u32")
+                .to_le_bytes(),
+        );
+        let mut random = SmallRng::from_seed(irys_types::hash_sha256(&seed_material));
+        candidate_order.shuffle(&mut random);
+    }
+    candidate_order
+}
+
+fn reconstruct_unassigned_path(
+    states: &[Vec<Option<UnassignedPathState>>],
+    mut candidate_index: usize,
+    mut proofs_used: usize,
+) -> Vec<usize> {
+    let mut path = Vec::with_capacity(proofs_used);
+    while proofs_used > 0 {
+        path.push(candidate_index);
+        let state = states[proofs_used][candidate_index]
+            .expect("a selected dynamic-programming state exists");
+        proofs_used -= 1;
+        if let Some(previous_candidate_index) = state.previous_candidate_index {
+            candidate_index = previous_candidate_index;
+        }
+    }
+    path.reverse();
+    path
+}
+
+/// Finds one validator-acceptable unassigned copy with at most `K` proofs.
+///
+/// Candidates are processed by `chunk_start`. The dynamic-programming state
+/// is `(last proof, proofs used <= K)`, and each transition checks the same
+/// chain and signer-overlap rules as [`crate::ingress_proof_copies::check_copy_rules`].
+/// It examines `O(N^2 * K)` transitions and stores `O(N * K)` states.
+fn select_unassigned_copy_with_dynamic_program(
+    candidates: &[(IrysAddress, IngressProof)],
+    candidate_order: &[usize],
+    selected_candidates: &[bool],
+    selected_ranges_by_signer: &BTreeMap<IrysAddress, Vec<(u32, u32)>>,
+    max_proofs: usize,
     chunk_count: u32,
-) -> bool {
-    if copies[copy_index]
-        .last()
-        .is_some_and(|&candidate_index| candidates[candidate_index].1.chunk_end == chunk_count)
-    {
-        return true;
-    }
-    if copies[copy_index].len() >= requirement.max_proofs_per_unassigned_copy {
-        return false;
+) -> Option<Vec<usize>> {
+    if max_proofs == 0 {
+        return None;
     }
 
-    for candidate_index in widest_first.iter().copied() {
-        if selected_candidates[candidate_index] {
-            continue;
-        }
-        let (signer, proof) = &candidates[candidate_index];
-        if proof.chunk_start >= proof.chunk_end || proof.chunk_end > chunk_count {
-            continue;
-        }
-        if selected_ranges_by_signer.get(signer).is_some_and(|ranges| {
-            ranges.iter().any(|&(chunk_start, chunk_end)| {
-                proof.chunk_start < chunk_end && chunk_start < proof.chunk_end
-            })
-        }) {
-            continue;
-        }
-
-        if let Some(&previous_index) = copies[copy_index].last() {
-            let previous = &candidates[previous_index].1;
-            if proof.chunk_start <= previous.chunk_start || proof.chunk_end <= previous.chunk_end {
-                continue;
+    let mut preference_rank = vec![0_usize; candidates.len()];
+    for (rank, &candidate_index) in candidate_order.iter().enumerate() {
+        preference_rank[candidate_index] = rank;
+    }
+    let mut eligible_candidates = candidate_order
+        .iter()
+        .copied()
+        .filter(|&candidate_index| {
+            if selected_candidates[candidate_index] {
+                return false;
             }
-            if proof.chunk_start > previous.chunk_end {
-                continue;
-            }
-            if copies[copy_index]
-                .iter()
-                .rev()
-                .nth(1)
-                .is_some_and(|&before_previous_index| {
-                    candidates[before_previous_index].1.chunk_end >= proof.chunk_start
+            let (signer, proof) = &candidates[candidate_index];
+            proof.chunk_start < proof.chunk_end
+                && proof.chunk_end <= chunk_count
+                && !selected_ranges_by_signer.get(signer).is_some_and(|ranges| {
+                    ranges.iter().any(|&(chunk_start, chunk_end)| {
+                        proof.chunk_start < chunk_end && chunk_start < proof.chunk_end
+                    })
                 })
-            {
-                continue;
+        })
+        .collect::<Vec<_>>();
+    eligible_candidates.sort_by_key(|&candidate_index| {
+        (
+            candidates[candidate_index].1.chunk_start,
+            preference_rank[candidate_index],
+        )
+    });
+
+    let mut states = vec![vec![None; candidates.len()]; max_proofs.saturating_add(1)];
+    for &candidate_index in &eligible_candidates {
+        let proof = &candidates[candidate_index].1;
+        if proof.chunk_start == 0 {
+            states[1][candidate_index] = Some(UnassignedPathState {
+                previous_candidate_index: None,
+                path_preference_rank: preference_rank[candidate_index],
+            });
+        }
+    }
+    if let Some(candidate_index) = eligible_candidates
+        .iter()
+        .copied()
+        .filter(|&candidate_index| {
+            states[1][candidate_index].is_some()
+                && candidates[candidate_index].1.chunk_end == chunk_count
+        })
+        .min_by_key(|&candidate_index| {
+            states[1][candidate_index]
+                .expect("the terminal state exists")
+                .path_preference_rank
+        })
+    {
+        return Some(vec![candidate_index]);
+    }
+
+    for proofs_used in 2..=max_proofs {
+        for &candidate_index in &eligible_candidates {
+            let (candidate_signer, candidate) = &candidates[candidate_index];
+            let mut best_previous = None;
+            for &previous_candidate_index in &eligible_candidates {
+                let Some(previous_state) = states[proofs_used - 1][previous_candidate_index] else {
+                    continue;
+                };
+                let (previous_signer, previous) = &candidates[previous_candidate_index];
+                let starts_increase = candidate.chunk_start > previous.chunk_start;
+                let ends_increase = candidate.chunk_end > previous.chunk_end;
+                let has_no_gap = candidate.chunk_start <= previous.chunk_end;
+                if !starts_increase || !ends_increase || !has_no_gap {
+                    continue;
+                }
+                if previous_state.previous_candidate_index.is_some_and(
+                    |before_previous_candidate_index| {
+                        candidates[before_previous_candidate_index].1.chunk_end
+                            >= candidate.chunk_start
+                    },
+                ) {
+                    continue;
+                }
+                let ranges_overlap = candidate.chunk_start < previous.chunk_end
+                    && previous.chunk_start < candidate.chunk_end;
+                if candidate_signer == previous_signer && ranges_overlap {
+                    continue;
+                }
+
+                let choice = (
+                    previous.chunk_end,
+                    previous_state.path_preference_rank,
+                    previous_candidate_index,
+                );
+                if best_previous.is_none_or(|best| choice < best) {
+                    best_previous = Some(choice);
+                }
             }
-        } else if proof.chunk_start != 0 {
-            continue;
+            if let Some((_, _, previous_candidate_index)) = best_previous {
+                states[proofs_used][candidate_index] = Some(UnassignedPathState {
+                    previous_candidate_index: Some(previous_candidate_index),
+                    path_preference_rank: 0,
+                });
+            }
         }
 
-        copies[copy_index].push(candidate_index);
-        selected_candidates[candidate_index] = true;
-        selected_ranges_by_signer
-            .entry(*signer)
-            .or_default()
-            .push((proof.chunk_start, proof.chunk_end));
-
-        if select_unassigned_copy_with_backtracking(
-            candidates,
-            widest_first,
-            copies,
-            selected_candidates,
-            selected_ranges_by_signer,
-            copy_index,
-            requirement,
-            chunk_count,
-        ) {
-            return true;
+        let mut ranked_states = eligible_candidates
+            .iter()
+            .copied()
+            .filter_map(|candidate_index| {
+                let state = states[proofs_used][candidate_index]?;
+                let previous_candidate_index = state.previous_candidate_index?;
+                let previous_rank =
+                    states[proofs_used - 1][previous_candidate_index]?.path_preference_rank;
+                Some((
+                    (previous_rank, preference_rank[candidate_index]),
+                    candidate_index,
+                ))
+            })
+            .collect::<Vec<_>>();
+        ranked_states.sort_unstable();
+        for (rank, (_, candidate_index)) in ranked_states.into_iter().enumerate() {
+            states[proofs_used][candidate_index]
+                .as_mut()
+                .expect("the ranked state exists")
+                .path_preference_rank = rank;
         }
 
-        copies[copy_index].pop();
-        selected_candidates[candidate_index] = false;
-        let signer_ranges = selected_ranges_by_signer
-            .get_mut(signer)
-            .expect("the selected signer range was inserted");
-        signer_ranges.pop();
-        if signer_ranges.is_empty() {
-            selected_ranges_by_signer.remove(signer);
+        if let Some(candidate_index) = eligible_candidates
+            .iter()
+            .copied()
+            .filter(|&candidate_index| {
+                states[proofs_used][candidate_index].is_some()
+                    && candidates[candidate_index].1.chunk_end == chunk_count
+            })
+            .min_by_key(|&candidate_index| {
+                states[proofs_used][candidate_index]
+                    .expect("the terminal state exists")
+                    .path_preference_rank
+            })
+        {
+            return Some(reconstruct_unassigned_path(
+                &states,
+                candidate_index,
+                proofs_used,
+            ));
         }
     }
 
-    false
+    None
 }
 
 /// Selects a validator-acceptable flat proof list, with assigned copies first.
+///
+/// Assigned copies are fixed once. Each attempt then builds unassigned copies
+/// one at a time with an `O(N^2 * K)` dynamic program. Attempt zero prefers
+/// widest proofs; later attempts use reproducible orders seeded by the tx,
+/// parent block, and attempt number. The fixed attempt and protocol copy-count
+/// bounds make total work per tx `attempts * O(N^2 * K)` for a fixed config.
 pub(crate) fn select_copies(
     candidates: &[(IrysAddress, IngressProof)],
     slot_ranges: &[SlotRange],
     slot_assignees: &[BTreeSet<IrysAddress>],
     requirement: &CopyRequirement,
     chunk_count: u32,
+    tx_id: H256,
+    parent_block_hash: H256,
 ) -> Option<Vec<IngressProof>> {
-    if chunk_count == 0 || slot_ranges.len() != slot_assignees.len() {
+    if chunk_count == 0
+        || slot_ranges.len() != slot_assignees.len()
+        || requirement.required_assigned_copies > requirement.required_copies
+    {
         return None;
     }
 
@@ -313,40 +457,62 @@ pub(crate) fn select_copies(
         }
     }
 
-    let mut widest_first = (0..candidates.len()).collect::<Vec<_>>();
-    widest_first.sort_by_key(|&candidate_index| {
-        let (signer, proof) = &candidates[candidate_index];
-        (
-            Reverse(proof.chunk_end.saturating_sub(proof.chunk_start)),
-            *signer,
-            proof.chunk_start,
-            proof.chunk_end,
-            candidate_index,
-        )
-    });
+    if requirement.required_assigned_copies == requirement.required_copies {
+        return Some(
+            copies
+                .into_iter()
+                .flatten()
+                .map(|candidate_index| candidates[candidate_index].1.clone())
+                .collect(),
+        );
+    }
 
-    for copy_index in requirement.required_assigned_copies..requirement.required_copies {
-        if !select_unassigned_copy_with_backtracking(
-            candidates,
-            &widest_first,
-            &mut copies,
-            &mut selected_candidates,
-            &mut selected_ranges_by_signer,
-            copy_index,
-            requirement,
-            chunk_count,
-        ) {
-            return None;
+    for attempt in 0..MAX_INGRESS_PROOF_SELECTION_ATTEMPTS_PER_TX {
+        let candidate_order =
+            candidate_order_for_attempt(candidates, tx_id, parent_block_hash, attempt);
+        let mut attempt_copies = copies.clone();
+        let mut attempt_selected_candidates = selected_candidates.clone();
+        let mut attempt_ranges_by_signer = selected_ranges_by_signer.clone();
+        let mut complete = true;
+
+        for copy in attempt_copies
+            .iter_mut()
+            .skip(requirement.required_assigned_copies)
+        {
+            let Some(selected_copy) = select_unassigned_copy_with_dynamic_program(
+                candidates,
+                &candidate_order,
+                &attempt_selected_candidates,
+                &attempt_ranges_by_signer,
+                requirement.max_proofs_per_unassigned_copy,
+                chunk_count,
+            ) else {
+                complete = false;
+                break;
+            };
+            for &candidate_index in &selected_copy {
+                let (signer, proof) = &candidates[candidate_index];
+                attempt_selected_candidates[candidate_index] = true;
+                attempt_ranges_by_signer
+                    .entry(*signer)
+                    .or_default()
+                    .push((proof.chunk_start, proof.chunk_end));
+            }
+            *copy = selected_copy;
+        }
+
+        if complete {
+            return Some(
+                attempt_copies
+                    .into_iter()
+                    .flatten()
+                    .map(|candidate_index| candidates[candidate_index].1.clone())
+                    .collect(),
+            );
         }
     }
 
-    Some(
-        copies
-            .into_iter()
-            .flatten()
-            .map(|candidate_index| candidates[candidate_index].1.clone())
-            .collect(),
-    )
+    None
 }
 
 #[cfg(test)]
@@ -360,7 +526,7 @@ mod tests {
         CopyRequirement, SlotRange, check_copy_rules, split_into_copies,
     };
 
-    use super::select_copies;
+    use super::{candidate_order_for_attempt, select_copies};
 
     const CHUNK_COUNT: u32 = 10;
     const CHUNK_SIZE: u64 = 10;
@@ -448,6 +614,8 @@ mod tests {
             &slot_assignees,
             &requirement,
             CHUNK_COUNT,
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
         )
         .expect("one assigned copy can be formed");
 
@@ -500,6 +668,8 @@ mod tests {
             &slot_assignees,
             &requirement,
             CHUNK_COUNT,
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
         )
         .expect("two assigned copies can be formed");
         let decoded = split_into_copies(
@@ -553,6 +723,8 @@ mod tests {
             &[BTreeSet::new(), BTreeSet::new()],
             &requirement,
             CHUNK_COUNT,
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
         )
         .expect("the fragments form one copy");
 
@@ -579,10 +751,107 @@ mod tests {
             &[BTreeSet::new(), BTreeSet::new()],
             &requirement,
             CHUNK_COUNT,
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
         )
         .expect("the widest first fragment and the third candidate form a complete copy");
 
         assert_eq!(selected, vec![proof(0, 8, 1), proof(8, 10, 3)]);
+    }
+
+    #[test]
+    fn retries_earlier_unassigned_copies_when_a_later_copy_cannot_be_formed() {
+        let ranges = slot_ranges();
+        let candidates = vec![
+            candidate(1, 0, 8, 1),
+            candidate(2, 6, 10, 2),
+            candidate(3, 0, 6, 3),
+            candidate(4, 8, 10, 4),
+        ];
+        let requirement = CopyRequirement {
+            required_copies: 2,
+            required_assigned_copies: 0,
+            max_proofs_per_unassigned_copy: 2,
+        };
+
+        let selected = select_copies(
+            &candidates,
+            &ranges,
+            &[BTreeSet::new(), BTreeSet::new()],
+            &requirement,
+            CHUNK_COUNT,
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
+        )
+        .expect("the two complete copies can be paired without reusing a proof");
+
+        assert_eq!(
+            selected,
+            vec![
+                proof(0, 8, 1),
+                proof(8, 10, 4),
+                proof(0, 6, 3),
+                proof(6, 10, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn hostile_overlapping_candidates_finish_within_the_selection_bound() {
+        const HOSTILE_CHUNK_COUNT: u32 = 18;
+        let mut candidates = Vec::with_capacity(200);
+        for candidate_index in 0..200_u16 {
+            let band = u32::from(candidate_index % 8);
+            candidates.push(candidate(
+                u8::try_from(candidate_index).unwrap_or(u8::MAX),
+                band * 2,
+                band * 2 + 3,
+                u8::try_from(candidate_index).unwrap_or(u8::MAX),
+            ));
+        }
+        let requirement = CopyRequirement {
+            required_copies: 1,
+            required_assigned_copies: 0,
+            max_proofs_per_unassigned_copy: 8,
+        };
+
+        let started = std::time::Instant::now();
+        let selected = select_copies(
+            &candidates,
+            &[],
+            &[],
+            &requirement,
+            HOSTILE_CHUNK_COUNT,
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
+        );
+
+        assert!(selected.is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bounded selection took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn randomized_candidate_order_is_reproducible_and_parent_specific() {
+        let candidates = (0..10_u8)
+            .map(|marker| candidate(marker, 0, CHUNK_COUNT, marker))
+            .collect::<Vec<_>>();
+        let tx_id = H256::repeat_byte(3);
+        let first_parent = H256::repeat_byte(4);
+        let second_parent = H256::repeat_byte(5);
+
+        let first = candidate_order_for_attempt(&candidates, tx_id, first_parent, 1);
+        assert_eq!(
+            first,
+            candidate_order_for_attempt(&candidates, tx_id, first_parent, 1)
+        );
+        assert_ne!(
+            first,
+            candidate_order_for_attempt(&candidates, tx_id, second_parent, 1)
+        );
     }
 
     #[test]
@@ -602,6 +871,8 @@ mod tests {
                 &[BTreeSet::new(), BTreeSet::new()],
                 &requirement,
                 CHUNK_COUNT,
+                H256::repeat_byte(3),
+                H256::repeat_byte(4),
             )
             .is_none()
         );
@@ -668,9 +939,11 @@ mod tests {
                 &slot_assignees,
                 &requirement,
                 chunk_count,
+                H256::repeat_byte(3),
+                H256::repeat_byte(4),
             );
-            if inject_complete_set {
-                prop_assert!(selected.is_some(), "an injected complete set must be selected");
+            if inject_complete_set && required_copies == 1 {
+                prop_assert!(selected.is_some(), "an injected complete single copy must be selected");
             }
             let Some(selected) = selected else {
                 return Ok(());

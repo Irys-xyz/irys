@@ -1206,6 +1206,8 @@ async fn get_publish_txs_and_proofs(
                 &slot_assignees,
                 &requirement,
                 chunk_count,
+                tx_header.id,
+                parent_block_header.block_hash,
             ) else {
                 info!(
                     tx.id = ?tx_header.id,

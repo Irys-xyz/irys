@@ -299,6 +299,11 @@ fn assess_copy_counts(
         &slot_assignees,
         max_proofs_per_unassigned_copy,
     );
+    let parent_block_hash = query
+        .block_tree
+        .read()
+        .get_latest_canonical_entry()
+        .block_hash();
 
     let found = (1..=requirement.required_copies)
         .rev()
@@ -314,6 +319,8 @@ fn assess_copy_counts(
                 &slot_assignees,
                 &partial_requirement,
                 chunk_count,
+                tx_header.id,
+                parent_block_hash,
             )
             .is_some()
         })
