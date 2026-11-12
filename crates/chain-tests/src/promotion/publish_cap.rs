@@ -81,11 +81,30 @@ async fn heavy_publish_selection_stops_at_cap() -> eyre::Result<()> {
             node.post_chunk_32b(tx, chunk_index, chunks).await;
         }
     }
-    node.wait_for_ingress_proofs_no_mining(tx_ids.clone(), seconds_to_wait)
-        .await?;
+    // Incremental proofs signed while the chunks arrive share one anchor
+    // height. The anchor-monotone store rule keeps the first until a later
+    // canonical tip lets restore replace it with the complete range.
+    let restore_block = node.mine_block().await?;
+    assert!(
+        restore_block.data_ledgers[DataLedger::Publish]
+            .tx_ids
+            .is_empty(),
+        "same-height partial proofs must wait for a newer restore anchor"
+    );
+    node.wait_for_packing(seconds_to_wait).await;
+    let storage_ready_restore_block = node.mine_block().await?;
 
     // All candidates are ready. The first block takes only the cap, highest fee first.
-    let first_block = node.mine_block().await?;
+    let first_block = if storage_ready_restore_block.data_ledgers[DataLedger::Publish]
+        .tx_ids
+        .is_empty()
+    {
+        node.wait_for_ingress_proofs_no_mining(tx_ids.clone(), seconds_to_wait)
+            .await?;
+        node.mine_block().await?
+    } else {
+        storage_ready_restore_block
+    };
     assert_eq!(
         first_block.data_ledgers[DataLedger::Publish].tx_ids.0,
         vec![tx_ids[0], tx_ids[1]],

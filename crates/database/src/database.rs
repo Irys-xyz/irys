@@ -2253,12 +2253,6 @@ fn store_ingress_proof_for_address_checked(
         let old = &existing.proof;
         let same_key_different_range = ingress_proof.chunk_start == old.chunk_start
             && ingress_proof.chunk_end != old.chunk_end;
-        if same_key_different_range {
-            // The dupsort subkey is `(signer, chunk_start)`, so a different
-            // end replaces that key instead of appending an ambiguous row.
-            proofs_to_replace.push(existing.clone());
-            continue;
-        }
         let ranges_equal = ingress_proof.chunk_start == old.chunk_start
             && ingress_proof.chunk_end == old.chunk_end;
         let new_strictly_contains_old = ingress_proof.chunk_start <= old.chunk_start
@@ -2279,8 +2273,20 @@ fn store_ingress_proof_for_address_checked(
             } else {
                 return Ok(StoreOutcome::DroppedAsDuplicate);
             }
-        } else if new_strictly_contains_old || old_is_expired {
+        } else if old_is_expired {
             proofs_to_replace.push(existing.clone());
+        } else if same_key_different_range || new_strictly_contains_old {
+            // A different range can invalidate slot proofs already selected
+            // for this signer. Only a strictly newer canonical anchor may
+            // change a live range; replay and same-height reorder stay inert.
+            let new_range_is_newer = new_anchor_height
+                .zip(stored_anchor_height)
+                .is_some_and(|(new_height, old_height)| new_height > old_height);
+            if new_range_is_newer {
+                proofs_to_replace.push(existing.clone());
+            } else {
+                return Ok(StoreOutcome::DroppedAsDuplicate);
+            }
         }
     }
 
@@ -3618,7 +3624,7 @@ mod tests {
                     &db,
                     &wider,
                     address,
-                    Some(100),
+                    Some(101),
                     &[(first.anchor, 100), (second.anchor, 100)],
                     MAX_PROOFS,
                 )?,
@@ -3645,7 +3651,7 @@ mod tests {
                     &db,
                     &narrower,
                     address,
-                    Some(100),
+                    Some(101),
                     &[(wider.anchor, 100)],
                     MAX_PROOFS
                 )?,
@@ -3714,7 +3720,7 @@ mod tests {
                         &narrower,
                         &signer,
                         &Geometry::TESTING,
-                        Some(100),
+                        Some(101),
                         MINIMUM_VALID_ANCHOR_HEIGHT,
                         REANCHOR_MARGIN,
                         1,
@@ -3730,6 +3736,88 @@ mod tests {
             })?;
             assert_eq!(stored.len(), 1);
             assert_eq!(stored[0].proof, narrower);
+            Ok(())
+        }
+
+        #[test]
+        fn older_wider_replay_does_not_replace_newer_slot_ranges() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let old_wider = proof(0, 10, 1);
+            let first_slot = proof(0, 5, 2);
+            let second_slot = proof(5, 10, 3);
+
+            assert_eq!(
+                store(&db, &old_wider, address, Some(100), &[], MAX_PROOFS)?,
+                StoreOutcome::Stored
+            );
+            assert_eq!(
+                store(
+                    &db,
+                    &first_slot,
+                    address,
+                    Some(101),
+                    &[(old_wider.anchor, 100)],
+                    MAX_PROOFS,
+                )?,
+                StoreOutcome::Replaced
+            );
+            assert_eq!(
+                store(
+                    &db,
+                    &second_slot,
+                    address,
+                    Some(101),
+                    &[(first_slot.anchor, 101)],
+                    MAX_PROOFS,
+                )?,
+                StoreOutcome::Stored
+            );
+
+            assert_eq!(
+                store(
+                    &db,
+                    &old_wider,
+                    address,
+                    Some(100),
+                    &[(first_slot.anchor, 101), (second_slot.anchor, 101)],
+                    MAX_PROOFS,
+                )?,
+                StoreOutcome::DroppedAsDuplicate
+            );
+            let stored = db.view_cache_eyre(|tx| {
+                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
+            })?;
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].proof, first_slot);
+            assert_eq!(stored[1].proof, second_slot);
+            Ok(())
+        }
+
+        #[test]
+        fn same_height_different_range_is_dropped() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let wider = proof(0, 10, 1);
+            let first_slot = proof(0, 5, 2);
+            store(&db, &wider, address, Some(100), &[], MAX_PROOFS)?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &first_slot,
+                    address,
+                    Some(100),
+                    &[(wider.anchor, 100)],
+                    MAX_PROOFS,
+                )?,
+                StoreOutcome::DroppedAsDuplicate
+            );
+            let stored = db.view_cache_eyre(|tx| {
+                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
+            })?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, wider);
             Ok(())
         }
 
@@ -3831,7 +3919,7 @@ mod tests {
                     &[(original.anchor, 100)],
                     MAX_PROOFS,
                 )?,
-                StoreOutcome::Replaced
+                StoreOutcome::DroppedAsDuplicate
             );
             Ok(())
         }

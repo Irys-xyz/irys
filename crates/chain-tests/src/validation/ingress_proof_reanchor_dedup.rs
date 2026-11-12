@@ -2,7 +2,10 @@ use crate::{
     utils::{IrysNodeTest, build_sealed_block},
     validation::send_block_to_block_tree,
 };
+use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::{DataLedger, NodeConfig};
+use std::{collections::BTreeSet, time::Duration};
+use tokio::time::{Instant, sleep};
 
 /// Tests that re-anchored ingress proofs do not produce duplicate signer entries.
 ///
@@ -127,9 +130,39 @@ async fn spiky_heavy3_reanchor_duplicate_ingress_proof_signers() -> eyre::Result
     genesis_node.post_chunk_32b(&data_tx, 0, &chunks).await;
     genesis_node.post_chunk_32b(&data_tx, 1, &chunks).await;
     genesis_node.post_chunk_32b(&data_tx, 2, &chunks).await;
+    // The three incremental proofs use the same tip. Advance once so the
+    // restore sweep can sign the complete range at a strictly newer anchor.
+    genesis_node.wait_for_packing(seconds_to_wait).await;
+    let restore_block = genesis_node.mine_block().await?;
     peer_node
-        .wait_for_multiple_ingress_proofs_no_mining(vec![data_tx.header.id], 2, seconds_to_wait)
+        .wait_for_block_at_height(restore_block.height, seconds_to_wait)
         .await?;
+    let data_commitment = data_tx
+        .header
+        .data_commitment(&peer_node.node_ctx.config.data_tree_geometry());
+    let deadline = Instant::now() + Duration::from_secs(seconds_to_wait as u64);
+    loop {
+        let proofs = peer_node.node_ctx.db.view_cache_eyre(|tx| {
+            irys_database::ingress_proofs_by_commitment(tx, data_commitment)
+        })?;
+        let signers = proofs
+            .iter()
+            .map(|(_, proof)| proof.address)
+            .collect::<BTreeSet<_>>();
+        if signers.len() >= 2 {
+            assert_eq!(
+                proofs.len(),
+                signers.len(),
+                "re-anchoring must keep one proof row per signer in this single-range test"
+            );
+            break;
+        }
+        eyre::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for two ingress-proof signers; found {signers:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
     let peer_block = peer_node.mine_block().await?;
 
     // Assert the peer's block does not contain any proofs because it only has 2/3 ingress proofs

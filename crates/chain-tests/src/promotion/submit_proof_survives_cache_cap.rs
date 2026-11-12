@@ -162,6 +162,10 @@ async fn heavy_test_submit_ingress_proof_survives_cache_cap() -> eyre::Result<()
     for offset in 0..3 {
         node.post_chunk_32b(&tx, offset, &data_chunks).await;
     }
+    // The first incremental proof at this tip wins the anchor-monotone
+    // different-range race. Advance the tip so restore can replace it with
+    // the complete range at a strictly newer anchor.
+    node.mine_blocks(2).await?;
     node.wait_for_ingress_proofs_no_mining(vec![tx.header.id], 20)
         .await?;
     assert!(local_proof(&db, data_commitment, local_address)?.is_some());

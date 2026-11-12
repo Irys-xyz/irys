@@ -1795,14 +1795,18 @@ impl IrysNodeTest<IrysNodeCtx> {
                 let status = api_client
                     .get_ingress_status(self.get_peer_addr(), to_check[idx])
                     .await?;
-                let complete_copy_count = status
+                let (complete_copy_count, has_canonical_placement) = status
                     .and_then(|status| status.copies)
-                    .map(|copies| usize::try_from(copies.found).unwrap_or(usize::MAX))
-                    .unwrap_or(0);
+                    .map(|copies| (usize::try_from(copies.found).unwrap_or(usize::MAX), true))
+                    .unwrap_or((0, false));
                 // Before canonical Submit placement exists, only equal-range
                 // proofs can establish independent copies. After placement,
                 // ingress status can additionally compose partial ranges.
-                let n = complete_copy_count.max(proof_count_for_one_range);
+                let n = if has_canonical_placement {
+                    complete_copy_count
+                } else {
+                    proof_count_for_one_range
+                };
                 last_have = n;
                 if n >= num_proofs {
                     if let Some(tx_proofs) = ingress_proofs_by_commitment.get(&data_commitment) {

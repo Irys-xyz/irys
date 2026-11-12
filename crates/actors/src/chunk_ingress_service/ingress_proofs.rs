@@ -1314,7 +1314,7 @@ mod ingest_tests {
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-proof-wider")
             .build();
-        let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
+        let (inner, mut receivers, signer, genesis, _side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
         let data_tree_root = irys_types::DataTreeRoot(H256::random());
         let narrow = signed_proof(
@@ -1325,7 +1325,7 @@ mod ingest_tests {
             1,
             H256::random(),
             inner.config.consensus.chain_id,
-            tip.block_hash,
+            genesis.block_hash,
         );
         let data_commitment = cache_data_root(&inner, &narrow);
         inner
