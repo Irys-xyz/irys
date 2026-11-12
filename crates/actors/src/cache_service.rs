@@ -2347,6 +2347,7 @@ impl InnerCacheTask {
         let mut attempted = 0_usize;
         'candidates: for (data_commitment, data_size, unpromoted_headers) in candidates {
             let mut ranges = BTreeSet::new();
+            let mut canonical_placements = Vec::new();
             for tx_header in unpromoted_headers {
                 let ledger_range = crate::tx_inclusion::find_canonical_ledger_range(
                     &tx_header.id,
@@ -2360,16 +2361,18 @@ impl InnerCacheTask {
                     .config
                     .data_tree_geometry()
                     .chunk_count(tx_header.data_size)?;
-                for slot_range in crate::ingress_proof_copies::local_assigned_ranges_for_generation(
-                    &self.config,
-                    latest_timestamp,
-                    &epoch_snapshot,
-                    local_address,
-                    ledger_range.map(|range| u64::from(range.start())),
-                    chunk_count,
-                ) {
-                    ranges.insert((slot_range.chunk_start, slot_range.chunk_end, true));
+                if let Some(ledger_range) = ledger_range {
+                    canonical_placements.push((u64::from(ledger_range.start()), chunk_count));
                 }
+            }
+            for slot_range in crate::ingress_proof_copies::local_assigned_ranges_for_generation(
+                &self.config,
+                latest_timestamp,
+                &epoch_snapshot,
+                local_address,
+                &canonical_placements,
+            ) {
+                ranges.insert((slot_range.chunk_start, slot_range.chunk_end, true));
             }
 
             if ranges.is_empty()
@@ -6944,6 +6947,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assigned_restore_keeps_the_earliest_placement_when_starts_collide() -> eyre::Result<()>
+    {
+        let fixture = proof_fixture(AtCapacityCase {
+            module: Some(StoredCopy::FULL_SUBMIT),
+            canonical_submit_start: Some(0),
+            configured_assigned_copies: 1,
+            colliding_submit_placements: true,
+            ..AtCapacityCase::RESTORE
+        })?;
+        let local_address = fixture.task.config.irys_signer().address();
+        let stored_ranges = || {
+            fixture.db.view_cache_eyre(|tx| {
+                Ok(irys_database::ingress_proofs_by_commitment_signer(
+                    tx,
+                    fixture.data_root,
+                    local_address,
+                )?
+                .into_iter()
+                .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+                .collect::<Vec<_>>())
+            })
+        };
+
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            1,
+            "only the colliding range from the earliest Submit placement is signed"
+        );
+        assert_eq!(stored_ranges()?, vec![(0, 2)]);
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            0,
+            "a repeated restore pass must not replace and re-gossip the same-key range"
+        );
+        assert_eq!(stored_ranges()?, vec![(0, 2)]);
+
+        let placement_txids = fixture.db.view_cache_eyre(|tx| {
+            Ok(
+                irys_database::cached_data_root_by_commitment(tx, fixture.data_root)?
+                    .expect("fixture cached data root")
+                    .txid_set,
+            )
+        })?;
+        let first_txid = placement_txids[0];
+        {
+            let mut tree = fixture.task.block_tree_guard.write();
+            let parent = tree.get_latest_canonical_entry();
+            let parent_hash = parent.block_hash();
+            let parent_height = parent.height();
+            let parent_cumulative_diff = parent.header().cumulative_diff;
+            let parent_ledgers = parent.header().data_ledgers.clone();
+            let snapshot = tree.canonical_epoch_snapshot();
+            let mut promoted_tip = new_mock_signed_header();
+            promoted_tip.height = parent_height + 1;
+            promoted_tip.previous_block_hash = parent_hash;
+            promoted_tip.cumulative_diff = parent_cumulative_diff + irys_types::U256::from(1);
+            promoted_tip.data_ledgers = parent_ledgers;
+            promoted_tip.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![first_txid]);
+            promoted_tip.data_ledgers[DataLedger::Publish].total_chunks += 2;
+            promoted_tip.test_sign();
+            let sealed = Arc::new(irys_types::SealedBlock::new_unchecked(
+                Arc::new(promoted_tip.clone()),
+                irys_types::BlockTransactions::default(),
+            ));
+            tree.add_common(
+                promoted_tip.block_hash,
+                &sealed,
+                Arc::new(irys_domain::CommitmentSnapshot::default()),
+                snapshot,
+                irys_domain::dummy_ema_snapshot(),
+                irys_domain::ChainState::Onchain,
+            )?;
+            tree.mark_tip(&promoted_tip.block_hash)?;
+        }
+
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            1,
+            "after the earliest placement promotes, the later range becomes eligible"
+        );
+        assert_eq!(stored_ranges()?, vec![(0, 1)]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn assigned_miner_signs_one_proof_per_assigned_slot_after_canonical_submit_inclusion()
     -> eyre::Result<()> {
         let fixture = proof_fixture(AtCapacityCase {
@@ -7287,6 +7387,9 @@ mod tests {
         slot_without_assignees: bool,
         /// Raw configured assigned-copy count before per-transaction clamping.
         configured_assigned_copies: u8,
+        /// Add a later placement of the same commitment whose first assigned
+        /// slot range has the same start and a different end.
+        colliding_submit_placements: bool,
     }
 
     /// The block tree is genesis with two children: the canonical tip and a
@@ -7322,6 +7425,7 @@ mod tests {
             assign_only_last_slot: false,
             slot_without_assignees: false,
             configured_assigned_copies: 0,
+            colliding_submit_placements: false,
         };
     }
 
@@ -7377,7 +7481,8 @@ mod tests {
     }
 
     /// A cache at capacity (unless `under_capacity`) with no cached body: one
-    /// 64-byte cached data root with one tx, the author's proof (this node's
+    /// 64-byte cached data root with one tx (or two colliding placements), the
+    /// author's proof (this node's
     /// unless `remote_author`, expired unless `author_anchor` says otherwise,
     /// and absent with `no_expired_proof`), and a sibling proof anchored to
     /// genesis that never expires. This node is staked and holds both leaves
@@ -7414,6 +7519,12 @@ mod tests {
             64,
         );
         let txid = H256::random();
+        let later_txid = H256::random();
+        let filler_txid = H256::random();
+        eyre::ensure!(
+            !case.colliding_submit_placements || case.canonical_submit_start == Some(0),
+            "colliding placements require the fixture Submit ledger to start at zero"
+        );
 
         // The local signer (derived from NodeConfig::testing()'s fixed key).
         let local_addr = config.irys_signer().address();
@@ -7447,8 +7558,14 @@ mod tests {
         let fork_block = child_block(1);
         let mut tip_block = child_block(2);
         if let Some(submit_start) = case.canonical_submit_start {
-            tip_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
-            tip_block.data_ledgers[DataLedger::Submit].total_chunks = submit_start + 2;
+            if case.colliding_submit_placements {
+                tip_block.data_ledgers[DataLedger::Submit].tx_ids =
+                    H256List(vec![txid, filler_txid, later_txid]);
+                tip_block.data_ledgers[DataLedger::Submit].total_chunks = submit_start + 11;
+            } else {
+                tip_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
+                tip_block.data_ledgers[DataLedger::Submit].total_chunks = submit_start + 2;
+            }
         }
         if case.canonical_promotion {
             // Restore eligibility is branch-correct: the metadata height is
@@ -7472,7 +7589,11 @@ mod tests {
                 // CachedDataRoot with one pending (unpromoted) txid.
                 let cdr = irys_database::db_cache::CachedDataRoot {
                     data_size: 64,
-                    txid_set: vec![txid],
+                    txid_set: if case.colliding_submit_placements {
+                        vec![txid, later_txid]
+                    } else {
+                        vec![txid]
+                    },
                     block_set: if case.empty_block_set {
                         vec![]
                     } else {
@@ -7495,6 +7616,44 @@ mod tests {
                     metadata: DataTransactionMetadata::new(),
                 });
                 database::insert_tx_header(wtx, &tx_header)?;
+                if case.colliding_submit_placements {
+                    let filler_header =
+                        DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                            tx: DataTransactionHeaderV1 {
+                                id: filler_txid,
+                                data_tree_root: DataTreeRoot(H256::random()),
+                                data_size: 224,
+                                ..Default::default()
+                            },
+                            metadata: DataTransactionMetadata::new(),
+                        });
+                    let later_header =
+                        DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                            tx: DataTransactionHeaderV1 {
+                                id: later_txid,
+                                data_tree_root,
+                                data_size: 64,
+                                ..Default::default()
+                            },
+                            metadata: DataTransactionMetadata::new(),
+                        });
+                    database::insert_tx_header(wtx, &filler_header)?;
+                    database::insert_tx_header(wtx, &later_header)?;
+                    irys_database::set_data_tx_included_height(wtx, &txid, tip_block.height)
+                        .map_err(|error| eyre::eyre!("set first included height: {error:?}"))?;
+                    irys_database::set_data_tx_included_height(wtx, &later_txid, tip_block.height)
+                        .map_err(|error| eyre::eyre!("set later included height: {error:?}"))?;
+                    irys_database::insert_block_header(wtx, &genesis_block)?;
+                    irys_database::insert_block_header(wtx, &tip_block)?;
+                    wtx.put::<irys_database::tables::MigratedBlockHashes>(
+                        genesis_block.height,
+                        genesis_block.block_hash,
+                    )?;
+                    wtx.put::<irys_database::tables::MigratedBlockHashes>(
+                        tip_block.height,
+                        tip_block.block_hash,
+                    )?;
+                }
                 if case.promoted {
                     irys_database::set_data_tx_included_height(wtx, &txid, 1)
                         .map_err(|e| eyre::eyre!("set_data_tx_included_height: {e:?}"))?;
@@ -7577,11 +7736,12 @@ mod tests {
             let slots = snapshot.ledgers.get_slots(DataLedger::Submit);
             assert!(slots[0].is_expired && !slots[1].is_expired);
         } else {
-            let slot_count = if case.canonical_submit_start == Some(9) {
-                2
-            } else {
-                1
-            };
+            let slot_count =
+                if case.canonical_submit_start == Some(9) || case.colliding_submit_placements {
+                    2
+                } else {
+                    1
+                };
             snapshot.ledgers[DataLedger::Submit].allocate_slots(slot_count, 0);
             let slots = snapshot.ledgers.get_slots(DataLedger::Submit);
             assert!(
@@ -7620,6 +7780,18 @@ mod tests {
                     miner_address: local_addr,
                     ledger_id: Some(DataLedger::Submit.into()),
                     slot_index: Some(usize::try_from(slot_range.slot_index)?),
+                };
+                snapshot
+                    .partition_assignments
+                    .data_partitions
+                    .insert(assignment.partition_hash, assignment);
+            }
+            if case.colliding_submit_placements {
+                let assignment = irys_types::partition::PartitionAssignment {
+                    partition_hash: H256::random(),
+                    miner_address: IrysAddress::random(),
+                    ledger_id: Some(DataLedger::Submit.into()),
+                    slot_index: Some(1),
                 };
                 snapshot
                     .partition_assignments

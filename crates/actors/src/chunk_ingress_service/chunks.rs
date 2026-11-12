@@ -1191,6 +1191,7 @@ impl ChunkIngressServiceInner {
         if !cdr.txid_set.is_empty() && cdr.txid_set.iter().all(|txid| promoted.contains_key(txid)) {
             return Ok(());
         }
+        let mut canonical_placements = Vec::new();
         for tx_header in tx_headers {
             if promoted.contains_key(&tx_header.id) {
                 continue;
@@ -1209,17 +1210,19 @@ impl ChunkIngressServiceInner {
                 .data_tree_geometry()
                 .chunk_count(tx_header.data_size)
                 .map_err(|error| ChunkIngressError::other_display(error, true))?;
-            let assigned_ranges = crate::ingress_proof_copies::local_assigned_ranges_for_generation(
-                &self.config,
-                latest_timestamp,
-                &epoch_snapshot,
-                local_address,
-                ledger_range.map(|range| u64::from(range.start())),
-                chunk_count,
-            );
-            if !assigned_ranges.is_empty() {
-                return Ok(());
+            if let Some(ledger_range) = ledger_range {
+                canonical_placements.push((u64::from(ledger_range.start()), chunk_count));
             }
+        }
+        let assigned_ranges = crate::ingress_proof_copies::local_assigned_ranges_for_generation(
+            &self.config,
+            latest_timestamp,
+            &epoch_snapshot,
+            local_address,
+            &canonical_placements,
+        );
+        if !assigned_ranges.is_empty() {
+            return Ok(());
         }
 
         let stored_proofs = self

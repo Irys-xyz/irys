@@ -91,56 +91,63 @@ pub(crate) fn ingress_proof_chain_decode_limit(
     slot_chain_limit.max(max_proofs_per_unassigned_copy)
 }
 
-/// Exact ranges this miner must sign for one canonically submitted
-/// transaction. An empty result means generation must use the widest
-/// unassigned range instead (including when Submit placement is not known).
+/// Exact ranges this miner must sign for canonically submitted transactions
+/// that share one commitment. An empty result means generation must use the
+/// widest unassigned range instead.
 ///
 /// Keep this decision shared by hot chunk ingress and the bounded restore
-/// sweep: both must use the per-transaction assigned-copy count after it is
-/// clamped to the fewest assignees on any touched slot.
+/// sweep. If placements need different ranges with the same `chunk_start`,
+/// only the range from the lowest Submit offset is returned. The storage key
+/// can then remain stable until that earlier transaction promotes.
 pub(super) fn local_assigned_ranges_for_generation(
     config: &Config,
     requirement_timestamp: UnixTimestamp,
     epoch_snapshot: &EpochSnapshot,
     local_address: IrysAddress,
-    canonical_submit_start: Option<u64>,
-    chunk_count: u32,
+    canonical_placements: &[(u64, u32)],
 ) -> Vec<SlotRange> {
-    let Some(submit_start) = canonical_submit_start else {
-        return Vec::new();
-    };
-    let slot_ranges =
-        touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks());
-    let slot_assignees = slot_ranges
-        .iter()
-        .map(|range| {
-            crate::block_validation::submit_slot_assignees(epoch_snapshot, range.slot_index)
-        })
-        .collect::<Vec<_>>();
-    let requirement = required_copy_counts(
-        usize::from(crate::block_validation::required_ingress_proofs_total(
-            &config.consensus.hardforks,
-            requirement_timestamp,
-            epoch_snapshot,
-        )),
-        usize::from(config.number_of_ingress_proofs_from_assignees_at(requirement_timestamp)),
-        &slot_assignees,
-        usize::from(
-            config
-                .consensus
-                .hardforks
-                .max_proofs_per_unassigned_copy_at(requirement_timestamp),
-        ),
-    );
-    if requirement.required_assigned_copies == 0 {
-        return Vec::new();
+    let mut placements = canonical_placements.to_vec();
+    placements.sort_by_key(|&(submit_start, _)| submit_start);
+    let mut ranges_by_chunk_start = BTreeMap::new();
+
+    for (submit_start, chunk_count) in placements {
+        let slot_ranges =
+            touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks());
+        let slot_assignees = slot_ranges
+            .iter()
+            .map(|range| {
+                crate::block_validation::submit_slot_assignees(epoch_snapshot, range.slot_index)
+            })
+            .collect::<Vec<_>>();
+        let requirement = required_copy_counts(
+            usize::from(crate::block_validation::required_ingress_proofs_total(
+                &config.consensus.hardforks,
+                requirement_timestamp,
+                epoch_snapshot,
+            )),
+            usize::from(config.number_of_ingress_proofs_from_assignees_at(requirement_timestamp)),
+            &slot_assignees,
+            usize::from(
+                config
+                    .consensus
+                    .hardforks
+                    .max_proofs_per_unassigned_copy_at(requirement_timestamp),
+            ),
+        );
+        if requirement.required_assigned_copies == 0 {
+            continue;
+        }
+
+        for (range, assignees) in slot_ranges.into_iter().zip(slot_assignees) {
+            if assignees.contains(&local_address) {
+                ranges_by_chunk_start
+                    .entry(range.chunk_start)
+                    .or_insert(range);
+            }
+        }
     }
 
-    slot_ranges
-        .into_iter()
-        .zip(slot_assignees)
-        .filter_map(|(range, assignees)| assignees.contains(&local_address).then_some(range))
-        .collect()
+    ranges_by_chunk_start.into_values().collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
