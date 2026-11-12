@@ -108,7 +108,11 @@ pub fn build_unsigned_irys_genesis_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::{Amount, Decimal, IrysAddress, UnixTimestamp};
+    use alloy_rlp::{Decodable as _, Encodable as _};
+    use irys_types::{
+        Amount, ConsensusConfig, Decimal, IrysAddress, Signable as _, UnixTimestamp,
+        UnixTimestampMs, chainspec::irys_chain_spec,
+    };
 
     fn test_genesis_config() -> GenesisConfig {
         GenesisConfig {
@@ -158,6 +162,58 @@ mod tests {
             .find(|l| l.ledger_id == u32::from(DataLedger::Submit))
             .expect("submit ledger should exist");
         assert_eq!(submit_ledger.required_proof_count, None);
+        Ok(())
+    }
+
+    #[test]
+    fn mainnet_genesis_empty_data_ledgers_preserve_encoding() -> eyre::Result<()> {
+        let config = ConsensusConfig::mainnet();
+        let timestamp = UnixTimestamp::from_secs(
+            u64::try_from(config.genesis.timestamp_millis / 1000)
+                .expect("mainnet genesis timestamp fits in seconds"),
+        );
+        let reth_chain_spec = irys_chain_spec(
+            config.chain_id,
+            &config.reth,
+            &config.hardforks,
+            timestamp.as_secs(),
+        )?;
+        let mut block = build_unsigned_irys_genesis_block(
+            &config.genesis,
+            reth_chain_spec.genesis_hash(),
+            config
+                .hardforks
+                .number_of_ingress_proofs_total_at(timestamp),
+            config.hardforks.cascade_at(timestamp),
+        )?;
+        block.timestamp = UnixTimestampMs::from_millis(config.genesis.timestamp_millis);
+        block.last_diff_timestamp = UnixTimestampMs::from_millis(config.genesis.timestamp_millis);
+
+        assert_eq!(block.data_ledgers.len(), 2);
+        for (ledger, expected_id) in block
+            .data_ledgers
+            .iter()
+            .zip([DataLedger::Publish, DataLedger::Submit])
+        {
+            assert_eq!(ledger.ledger_id, u32::from(expected_id));
+            assert!(ledger.tx_ids.is_empty());
+            assert_eq!(ledger.tx_root, H256::zero());
+            assert_eq!(ledger.total_chunks, 0);
+            assert!(ledger.proofs.is_none());
+        }
+
+        let mut encoded = Vec::new();
+        block.encode(&mut encoded);
+        let mut encoded_slice = encoded.as_slice();
+        let decoded = IrysBlockHeader::decode(&mut encoded_slice)?;
+        assert!(encoded_slice.is_empty());
+        assert_eq!(decoded, block);
+
+        // The unsigned mainnet header signing preimage is consensus-frozen.
+        assert_eq!(
+            H256(block.signature_hash()),
+            H256::from_base58("26zRCnE9qZyFeK1GkNEaU3kMzXbAgH4KjqXrdwhL66mv") // spellchecker:disable-line
+        );
         Ok(())
     }
 

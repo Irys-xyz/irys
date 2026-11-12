@@ -1552,11 +1552,13 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
         db::IrysDatabaseExt as _, db_index::set_data_tx_included_height, insert_tx_header,
         tables::MigratedBlockHashes,
     };
+    use irys_types::ingress::generate_ingress_proof;
     use reth_db::transaction::DbTxMut as _;
 
     struct EvilBlockProdStrategy {
         pub prod: ProductionStrategy,
         pub publish_tx: DataTransactionHeader,
+        pub proofs: IngressProofsList,
     }
 
     #[async_trait::async_trait]
@@ -1566,7 +1568,7 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
         }
         async fn get_mempool_txs(
             &self,
-            _prev_block_header: &IrysBlockHeader,
+            prev_block_header: &IrysBlockHeader,
             _block_timestamp: irys_types::UnixTimestampMs,
         ) -> Result<
             irys_actors::block_producer::MempoolTxsBundle,
@@ -1580,7 +1582,7 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
                 thirty_day_txs: vec![],
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![self.publish_tx.clone()],
-                    proofs: None,
+                    proofs: Some(self.proofs.clone()),
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -1588,7 +1590,12 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
                 },
                 commitment_refund_events: vec![],
                 unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+                epoch_snapshot: self
+                    .inner()
+                    .block_tree_guard
+                    .read()
+                    .get_epoch_snapshot(&prev_block_header.block_hash)
+                    .expect("forged producer parent must have an epoch snapshot"),
             })
         }
     }
@@ -1610,11 +1617,27 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
         tx: DataTransactionHeaderV1::new(consensus),
         metadata: Default::default(),
     });
-    fake_tx.data_size = 32;
-    fake_tx.data_tree_root = DataTreeRoot(H256::random());
-    fake_tx.anchor = genesis_node.get_anchor().await?;
+    let data = vec![0_u8; 32];
+    let anchor = genesis_node.get_anchor().await?;
+    fake_tx.data_size = data.len() as u64;
+    fake_tx.data_tree_root = signer
+        .create_transaction(data.clone(), anchor)?
+        .header
+        .data_tree_root;
+    fake_tx.perm_fee = Some(irys_types::U256::from(1_000).into());
+    fake_tx.anchor = anchor;
     let fake_tx = fake_tx.sign(&signer)?;
     let fake_tx_id = fake_tx.id();
+    let proof = generate_ingress_proof(
+        &signer,
+        fake_tx.data_tree_root,
+        fake_tx.data_size,
+        0,
+        1,
+        std::iter::once(Ok(data.as_slice())),
+        consensus.chain_id,
+        anchor,
+    )?;
 
     // 3. Plant the tx in the validator's DB with included_height = 100 and a
     //    MigratedBlockHashes entry at height 100 — so it passes the "is migrated" check
@@ -1630,6 +1653,7 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
     // 4. Build a block using the evil strategy that puts the tx in the Publish ledger
     let block_prod_strategy = EvilBlockProdStrategy {
         publish_tx: fake_tx,
+        proofs: IngressProofsList(vec![proof]),
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },

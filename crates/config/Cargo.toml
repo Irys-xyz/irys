@@ -16,6 +16,7 @@ toml.workspace = true
 alloy-primitives.workspace = true
 
 [dev-dependencies]
+alloy-rlp.workspace = true
 irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 proptest.workspace = true
