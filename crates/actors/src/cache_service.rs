@@ -9,8 +9,8 @@ use eyre::WrapErr as _;
 use irys_database::DatabaseProvider;
 use irys_database::{
     cached_data_root_by_commitment, delete_ingress_proof_if_unchanged,
-    delete_unprotected_cached_chunks_older_than, get_data_tx_metadata, ingress_leaf_count_complete,
-    reclaim_cached_chunks_older_than, tx_header_by_txid,
+    delete_unprotected_cached_chunks_older_than, get_data_tx_metadata,
+    reclaim_cached_chunks_older_than, tx_header_by_txid, widest_complete_leaf_range,
 };
 use irys_database::{
     db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _},
@@ -1823,7 +1823,6 @@ impl InnerCacheTask {
             CompactCachedIngressProof,
             IngressProof,
             RegenAction,
-            u64,
             bool,
         )> = Vec::new();
         let max_cache_size_bytes = &self.config.node_config.cache.max_cache_size_bytes;
@@ -1906,7 +1905,6 @@ impl InnerCacheTask {
                             compact,
                             proof,
                             RegenAction::Reanchor,
-                            cached_data_root.data_size,
                             false,
                         ));
                     }
@@ -1918,9 +1916,9 @@ impl InnerCacheTask {
                     // stays while it fences cached bodies no module has
                     // persisted (deleting it would leave those bytes
                     // unprotected), or while a live Submit module here holds
-                    // a full durable copy and this node is staked: that miner
-                    // can still serve the chunks and re-signs from the
-                    // compact leaves.
+                    // the proof's durable range and this node is staked: that
+                    // miner can still serve those chunks and re-signs from
+                    // the compact leaves.
                     if !(is_locally_produced && any_unpromoted) {
                         to_delete.push((data_commitment, compact, false));
                         debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking expired proof for deletion (at capacity)");
@@ -1947,7 +1945,6 @@ impl InnerCacheTask {
                             compact,
                             proof,
                             check_result.regeneration_action,
-                            cached_data_root.data_size,
                             true,
                         ));
                     }
@@ -1994,35 +1991,33 @@ impl InnerCacheTask {
 
         if !stored_copy_candidates.is_empty() {
             let modules = self.proof_submit_modules();
-            for (data_commitment, compact, proof, regen, data_size, anchor_expired) in
-                stored_copy_candidates
-            {
+            for (data_commitment, compact, proof, regen, anchor_expired) in stored_copy_candidates {
                 if !anchor_expired {
-                    if self.live_submit_module_holds_full_copy(&modules, data_commitment, data_size)
+                    if self.live_submit_module_holds_proof_range(&modules, data_commitment, &proof)
                     {
                         to_reanchor.push(proof);
-                        debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking local proof for reanchoring; its anchor is not on the canonical chain and a live Submit module stores the full data");
+                        debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking local proof for reanchoring; its anchor is not on the canonical chain and a live Submit module stores its range");
                     }
                     continue;
                 }
-                if self.live_submit_module_holds_full_copy(&modules, data_commitment, data_size) {
+                if self.live_submit_module_holds_proof_range(&modules, data_commitment, &proof) {
                     info!(
                         ingress_proof.data_commitment = ?data_commitment,
-                        "Keeping expired local ingress proof at cache capacity: a live Submit module stores the full data root"
+                        "Keeping expired local ingress proof at cache capacity: a live Submit module stores its range"
                     );
                     metrics::record_ingress_proof_kept_stored_copy();
                     match regen {
                         RegenAction::Reanchor => {
                             to_reanchor.push(proof);
-                            debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking expired local proof for reanchoring; a live Submit module stores the full data root");
+                            debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking expired local proof for reanchoring; a live Submit module stores its range");
                         }
                         RegenAction::Regenerate => {
                             to_regen.push(proof);
-                            debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking expired local proof for full regeneration; a live Submit module stores the full data root");
+                            debug!(ingress_proof.data_commitment = ?data_commitment, cache.at_capacity = true, "Marking expired local proof for full regeneration; a live Submit module stores its range");
                         }
                         RegenAction::DoNotRegenerate => {
                             error!(
-                                "Cache is at capacity and the local proof for data root {} is expired with unpromoted txs (a live Submit module stores the full data root), but it does not meet reanchoring or regeneration criteria. Leaving the proof in place.",
+                                "Cache is at capacity and the local proof for data root {} is expired with unpromoted txs (a live Submit module stores its range), but it does not meet reanchoring or regeneration criteria. Leaving the proof in place.",
                                 &data_commitment
                             );
                         }
@@ -2095,6 +2090,8 @@ impl InnerCacheTask {
                 &self.db,
                 &self.config,
                 data_commitment,
+                proof.chunk_start,
+                proof.chunk_end,
                 None,
                 &self.gossip_broadcast,
                 &self.ingress_proof_generation_state,
@@ -2183,15 +2180,20 @@ impl InnerCacheTask {
     /// is `data_size` bytes, lies inside its partition, and is persisted `Data`.
     /// An unreadable module counts as holding it: a read error must not
     /// delete the proof.
-    fn live_submit_module_holds_full_copy(
+    fn live_submit_module_holds_proof_range(
         &self,
         modules: &[Arc<StorageModule>],
         data_commitment: DataCommitment,
-        data_size: u64,
+        proof: &IngressProof,
     ) -> bool {
         modules.iter().any(|storage_module| {
             storage_module
-                .holds_full_persisted_data_root(data_commitment, data_size)
+                .holds_persisted_range(
+                    data_commitment,
+                    proof.data_size,
+                    proof.chunk_start,
+                    proof.chunk_end,
+                )
                 .unwrap_or_else(|error| {
                     warn!(
                         chunk.data_commitment = ?data_commitment,
@@ -2204,8 +2206,8 @@ impl InnerCacheTask {
         })
     }
 
-    /// Recreate this node's ingress proof for data roots a live Submit module
-    /// fully stores, when the proof row is gone and a tx is still unpromoted.
+    /// Recreate this node's missing ingress-proof ranges for unpromoted txs
+    /// whose chunks a live Submit module stores.
     ///
     /// A miner that finished writing a body may have lost its proof to the
     /// cache cap, and generation does not wake again once every offset is
@@ -2227,14 +2229,12 @@ impl InnerCacheTask {
     /// and wrapping once, and try at most `max_restores` generations.
     /// Returns the number of generations tried.
     ///
-    /// A root is tried when this node is staked, has no proof for the root
-    /// but has a leaf for every chunk, the cached data root has a non-empty
-    /// `block_set` (the gate ordinary generation and compact-leaf backfill
-    /// require), a tx is still unpromoted,
-    /// and a live Submit module holds a full persisted placement of the cached
-    /// `data_size`: the same copy that keeps a proof at capacity. Placement
-    /// reads run only for roots the database filter passes, after the read
-    /// transaction is closed.
+    /// A root is considered when this node is staked, its cached row has a
+    /// non-empty `block_set`, and at least one tx is unpromoted. Assigned
+    /// canonical slot ranges are tried without the unassigned skip policy;
+    /// otherwise the widest complete leaf range is considered. A range is
+    /// generated only when a live Submit module persists it. Placement reads
+    /// run after the database scan transaction is closed.
     fn restore_submit_ingress_proofs_limited(
         &self,
         seek_key: DataCommitment,
@@ -2247,7 +2247,7 @@ impl InnerCacheTask {
         }
 
         let local_address = self.config.irys_signer().address();
-        let mut candidates: Vec<(DataCommitment, u64)> = Vec::new();
+        let mut candidates: Vec<(DataCommitment, u64, Vec<DataTransactionHeader>)> = Vec::new();
         {
             let tx = self.db.cache().begin_ro()?;
             let consensus_tx = self.db.tx()?;
@@ -2264,39 +2264,26 @@ impl InnerCacheTask {
                         break;
                     }
                     checked += 1;
-                    if Self::has_local_ingress_proof(tx.inner(), data_commitment, local_address)? {
-                        continue;
-                    }
-                    // Generation needs every leaf and does not rebuild them
-                    // from module bytes. A count is one read; it keeps a root
-                    // whose chunks are still arriving off the module reads
-                    // and out of the generation budget.
-                    if !ingress_leaf_count_complete(
-                        tx.inner(),
-                        data_commitment,
-                        local_address,
-                        cached_data_root.data_size,
-                        self.config.consensus.chunk_size,
-                    )? {
-                        continue;
-                    }
                     // Same CDR gate as ordinary generation
                     // (`should_skip_ingress_proof_generation`) and compact-leaf
                     // backfill. A live Submit copy does not replace it.
                     if cached_data_root.block_set.is_empty() {
                         continue;
                     }
-                    let mut any_unpromoted = false;
+                    let mut unpromoted_headers = Vec::new();
                     for txid in cached_data_root.txid_set.iter() {
                         if let Some(tx_header) = tx_header_by_txid(&consensus_tx, txid)?
                             && tx_header.promoted_height().is_none()
                         {
-                            any_unpromoted = true;
-                            break;
+                            unpromoted_headers.push(tx_header);
                         }
                     }
-                    if any_unpromoted {
-                        candidates.push((data_commitment, cached_data_root.data_size));
+                    if !unpromoted_headers.is_empty() {
+                        candidates.push((
+                            data_commitment,
+                            cached_data_root.data_size,
+                            unpromoted_headers,
+                        ));
                     }
                 }
                 if wrapped || checked >= max_checks {
@@ -2307,55 +2294,202 @@ impl InnerCacheTask {
             }
         }
 
+        let (latest_height, epoch_snapshot) = {
+            let block_tree = self.block_tree_guard.read();
+            (
+                block_tree.get_latest_canonical_entry().height(),
+                block_tree.canonical_epoch_snapshot(),
+            )
+        };
         let mut attempted = 0_usize;
-        for (data_commitment, data_size) in candidates {
-            if attempted >= max_restores {
-                break;
+        'candidates: for (data_commitment, data_size, unpromoted_headers) in candidates {
+            let mut ranges = BTreeSet::new();
+            for tx_header in unpromoted_headers {
+                let Some(ledger_range) = crate::tx_inclusion::find_canonical_ledger_range(
+                    &tx_header.id,
+                    latest_height,
+                    self.config.consensus.block_migration_depth,
+                    self.config.consensus.chunk_size,
+                    &self.block_tree_guard,
+                    &self.db,
+                )?
+                else {
+                    continue;
+                };
+                let chunk_count = self
+                    .config
+                    .data_tree_geometry()
+                    .chunk_count(tx_header.data_size)?;
+                for slot_range in crate::ingress_proof_copies::touched_slot_ranges(
+                    u64::from(ledger_range.start()),
+                    chunk_count,
+                    epoch_snapshot.partition_chunks(),
+                ) {
+                    if crate::block_validation::submit_slot_assignees(
+                        &epoch_snapshot,
+                        slot_range.slot_index,
+                    )
+                    .contains(&local_address)
+                    {
+                        ranges.insert((slot_range.chunk_start, slot_range.chunk_end, true));
+                    }
+                }
             }
-            let stored = modules.iter().any(|storage_module| {
-                storage_module
-                    .holds_full_persisted_data_root(data_commitment, data_size)
-                    .unwrap_or_else(|error| {
-                        warn!(
+
+            if ranges.is_empty()
+                && let Some((chunk_start, chunk_end)) = self.db.view_cache_eyre(|tx| {
+                    widest_complete_leaf_range(
+                        tx.inner(),
+                        data_commitment,
+                        local_address,
+                        data_size,
+                        self.config.consensus.chunk_size,
+                    )
+                })?
+            {
+                ranges.insert((chunk_start, chunk_end, false));
+            }
+
+            for (chunk_start, chunk_end, assigned) in ranges {
+                if attempted >= max_restores {
+                    break 'candidates;
+                }
+                let existing = self.db.view_cache_eyre(|tx| {
+                    irys_database::ingress_proofs_by_commitment_signer(
+                        tx,
+                        data_commitment,
+                        local_address,
+                    )
+                })?;
+                if existing.iter().any(|compact| {
+                    compact.proof.chunk_start == chunk_start
+                        && compact.proof.chunk_end == chunk_end
+                        && self.anchor_is_canonical_in_window(&compact.proof)
+                }) {
+                    continue;
+                }
+
+                if !assigned
+                    && self.unassigned_restore_has_enough_covering_proofs(
+                        data_commitment,
+                        local_address,
+                        chunk_start,
+                        chunk_end,
+                        latest_height,
+                        &epoch_snapshot,
+                    )?
+                {
+                    continue;
+                }
+                let stored = modules.iter().any(|storage_module| {
+                    storage_module
+                        .holds_persisted_range(
+                            data_commitment,
+                            data_size,
+                            chunk_start,
+                            chunk_end,
+                        )
+                        .unwrap_or_else(|error| {
+                            warn!(
+                                ingress_proof.data_commitment = ?data_commitment,
+                                storage_module = %storage_module.id,
+                                ?error,
+                                "Skipping module for ingress proof restore: storage metadata is unreadable"
+                            );
+                            false
+                        })
+                });
+                if !stored {
+                    continue;
+                }
+                attempted += 1;
+                match generate_and_store_ingress_proof(
+                    &self.block_tree_guard,
+                    &self.db,
+                    &self.config,
+                    data_commitment,
+                    chunk_start,
+                    chunk_end,
+                    None,
+                    &self.gossip_broadcast,
+                    &self.ingress_proof_generation_state,
+                ) {
+                    Ok(_) => {
+                        metrics::record_ingress_proof_restore("restored");
+                        info!(
                             ingress_proof.data_commitment = ?data_commitment,
-                            storage_module = %storage_module.id,
-                            ?error,
-                            "Skipping module for ingress proof restore: storage metadata is unreadable"
+                            proof.chunk_start = chunk_start,
+                            proof.chunk_end = chunk_end,
+                            proof.assigned = assigned,
+                            "Restored ingress proof for a range a live Submit module stores"
                         );
-                        false
-                    })
-            });
-            if !stored {
-                continue;
-            }
-            attempted += 1;
-            match generate_and_store_ingress_proof(
-                &self.block_tree_guard,
-                &self.db,
-                &self.config,
-                data_commitment,
-                None,
-                &self.gossip_broadcast,
-                &self.ingress_proof_generation_state,
-            ) {
-                Ok(_) => {
-                    metrics::record_ingress_proof_restore("restored");
-                    info!(
-                        ingress_proof.data_commitment = ?data_commitment,
-                        "Restored ingress proof for a data root a live Submit module stores"
-                    );
-                }
-                Err(error) if error.is_benign() => {
-                    metrics::record_ingress_proof_restore("skipped");
-                    debug!(ingress_proof.data_commitment = ?data_commitment, "Skipped ingress proof restore: {error}");
-                }
-                Err(error) => {
-                    metrics::record_ingress_proof_restore("failed");
-                    warn!(ingress_proof.data_commitment = ?data_commitment, "Failed to restore ingress proof: {error}");
+                    }
+                    Err(error) if error.is_benign() => {
+                        metrics::record_ingress_proof_restore("skipped");
+                        debug!(ingress_proof.data_commitment = ?data_commitment, "Skipped ingress proof restore: {error}");
+                    }
+                    Err(error) => {
+                        metrics::record_ingress_proof_restore("failed");
+                        warn!(ingress_proof.data_commitment = ?data_commitment, "Failed to restore ingress proof: {error}");
+                    }
                 }
             }
         }
         Ok(attempted)
+    }
+
+    fn unassigned_restore_has_enough_covering_proofs(
+        &self,
+        data_commitment: DataCommitment,
+        local_address: irys_types::IrysAddress,
+        chunk_start: u32,
+        chunk_end: u32,
+        latest_height: u64,
+        epoch_snapshot: &EpochSnapshot,
+    ) -> eyre::Result<bool> {
+        let minimum_anchor_height = latest_height.saturating_sub(
+            u64::from(
+                self.config
+                    .consensus
+                    .mempool
+                    .ingress_proof_anchor_expiry_depth,
+            ) / 2,
+        );
+        let proofs = self.db.view_cache_eyre(|tx| {
+            irys_database::ingress_proofs_by_commitment(tx, data_commitment)
+        })?;
+        let mut signers = BTreeSet::new();
+        for (_, compact) in proofs {
+            if compact.address == local_address
+                || compact.proof.chunk_start > chunk_start
+                || compact.proof.chunk_end < chunk_end
+            {
+                continue;
+            }
+            if crate::anchor_validation::get_anchor_height(
+                &self.block_tree_guard,
+                &self.db,
+                compact.proof.anchor,
+                true,
+            )?
+            .is_some_and(|height| height >= minimum_anchor_height)
+            {
+                signers.insert(compact.address);
+            }
+        }
+        let timestamp = self
+            .block_tree_guard
+            .read()
+            .get_latest_canonical_entry()
+            .header()
+            .timestamp
+            .to_secs();
+        Ok(signers.len()
+            >= usize::from(crate::block_validation::required_ingress_proofs_total(
+                &self.config.consensus.hardforks,
+                timestamp,
+                epoch_snapshot,
+            )))
     }
 
     /// True when a cached body has no persisted placement or still has an
@@ -2889,6 +3023,76 @@ mod tests {
         Ok(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![
             sm,
         ]))))
+    }
+
+    fn storage_modules_guard_with_straddling_durable(
+        base_directory: std::path::PathBuf,
+        data_commitment: DataCommitment,
+        miner_address: IrysAddress,
+    ) -> eyre::Result<StorageModulesReadGuard> {
+        use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
+        use irys_domain::{ChunkType, StorageModule, StorageModuleInfo};
+        use irys_types::{
+            ConsensusConfig, PartitionChunkOffset, RelativeChunkOffset,
+            partition::PartitionAssignment, partition_chunk_offset_ie,
+        };
+
+        let partition_chunks = 10_u64;
+        let node_config = NodeConfig {
+            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
+                chunk_size: 32,
+                num_chunks_in_partition: partition_chunks,
+                num_chunks_in_recall_range: 2,
+                num_partitions_per_slot: irys_types::ReplicaCount::new(1),
+                entropy_packing_iterations: 1,
+                chain_id: 1,
+                ..ConsensusConfig::testing()
+            }),
+            base_directory,
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let mut modules = Vec::new();
+        for (id, slot_index, start_offset, persisted_offset) in
+            [(0, 0, 9, 9_u32), (1, 1, -1, 0_u32)]
+        {
+            let storage_module = Arc::new(StorageModule::new(
+                &StorageModuleInfo {
+                    id,
+                    partition_assignment: Some(PartitionAssignment {
+                        ledger_id: Some(DataLedger::Submit.into()),
+                        slot_index: Some(slot_index),
+                        miner_address,
+                        partition_hash: H256::random(),
+                    }),
+                    submodules: vec![(
+                        partition_chunk_offset_ie!(0, partition_chunks as u32),
+                        format!("slot_{slot_index}/chunks").into(),
+                    )],
+                },
+                &config,
+            )?);
+            let (_, submodule) = storage_module
+                .get_submodule_for_offset(PartitionChunkOffset::from(persisted_offset))?;
+            submodule.db.update(|tx| {
+                tx.add_data_root_info(
+                    data_commitment,
+                    &DataRootInfo {
+                        start_offset: RelativeChunkOffset(start_offset),
+                        data_size: 64,
+                        data_tree_root: DataTreeRoot(data_commitment.0),
+                    },
+                )
+            })?;
+            assert!(storage_module.write_chunk(
+                PartitionChunkOffset::from(persisted_offset),
+                vec![9_u8; 32],
+                ChunkType::Data,
+            ));
+            storage_module.force_sync_pending_chunks()?;
+            modules.push(storage_module);
+        }
+        Ok(StorageModulesReadGuard::new(Arc::new(RwLock::new(modules))))
     }
 
     use super::*;
@@ -6461,10 +6665,8 @@ mod tests {
         Ok(())
     }
 
-    /// The restore sweep tries generation only on a staked node, for a root
-    /// this node has no proof for but every leaf of, with a non-empty
-    /// `block_set`, an unpromoted tx, that a live Submit module stores as one
-    /// full persisted placement of the cached `data_size`.
+    /// The restore sweep tries only ranges backed by a live Submit module for
+    /// an unpromoted tx with a confirmed cached root.
     #[rstest::rstest]
     #[case::stored_without_a_local_proof(
         AtCapacityCase { module: Some(StoredCopy::FULL_SUBMIT), ..AtCapacityCase::RESTORE },
@@ -6514,7 +6716,7 @@ mod tests {
     )]
     #[case::missing_leaf(
         AtCapacityCase { module: Some(StoredCopy::FULL_SUBMIT), missing_leaf: true, ..AtCapacityCase::RESTORE },
-        0
+        1
     )]
     #[case::empty_block_set(
         AtCapacityCase {
@@ -6563,6 +6765,141 @@ mod tests {
 
         fixture.task.restore_submit_ingress_proofs()?;
         assert_eq!(local_anchor(&fixture.db)?, Some(fixture.tip_hash));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unassigned_node_skips_when_required_copies_wider_proofs_with_anchor_margin_exist()
+    -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            no_sibling_proof: false,
+            ..AtCapacityCase::RESTORE
+        })?;
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            0
+        );
+        let local_address = fixture.task.config.irys_signer().address();
+        assert!(fixture.db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                fixture.data_root,
+                local_address,
+            )?
+            .is_empty())
+        })?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn assigned_miner_never_skips() -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            module: Some(StoredCopy::FULL_SUBMIT),
+            no_sibling_proof: false,
+            canonical_submit_start: Some(0),
+            ..AtCapacityCase::RESTORE
+        })?;
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            1,
+            "the covering sibling proof does not suppress an assigned proof"
+        );
+        let local_address = fixture.task.config.irys_signer().address();
+        let ranges = fixture.db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                fixture.data_root,
+                local_address,
+            )?
+            .into_iter()
+            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+            .collect::<Vec<_>>())
+        })?;
+        assert_eq!(ranges, vec![(0, 2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn assigned_miner_signs_one_proof_per_assigned_slot_after_canonical_submit_inclusion()
+    -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            canonical_submit_start: Some(9),
+            straddling_modules: true,
+            ..AtCapacityCase::RESTORE
+        })?;
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            2
+        );
+        let local_address = fixture.task.config.irys_signer().address();
+        let ranges = fixture.db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                fixture.data_root,
+                local_address,
+            )?
+            .into_iter()
+            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+            .collect::<Vec<_>>())
+        })?;
+        assert_eq!(ranges, vec![(0, 1), (1, 2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_signs_missing_slot_ranges_after_a_reorg_moves_the_submit_offset()
+    -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            canonical_submit_start: Some(9),
+            straddling_modules: true,
+            ..AtCapacityCase::RESTORE
+        })?;
+        let local_address = fixture.task.config.irys_signer().address();
+        let mut old_proof = test_ingress_proof(fixture.data_tree_root, 64);
+        old_proof.anchor =
+            fixture.task.block_tree_guard.read().get_canonical_chain().0[0].block_hash();
+        fixture.db.update_cache_eyre(|tx| {
+            store_test_ingress_proof(
+                tx,
+                &old_proof,
+                local_address,
+                &fixture.task.config.data_tree_geometry(),
+            )?;
+            Ok(())
+        })?;
+
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            2
+        );
+        let mut ranges = fixture.db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                fixture.data_root,
+                local_address,
+            )?
+            .into_iter()
+            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+            .collect::<Vec<_>>())
+        })?;
+        ranges.sort_unstable();
+        assert_eq!(ranges, vec![(0, 1), (1, 2)]);
         Ok(())
     }
 
@@ -6648,6 +6985,8 @@ mod tests {
         remote_author: bool,
         /// No expired proof is stored, as on a node that already lost it.
         no_expired_proof: bool,
+        /// No other signer has a covering proof.
+        no_sibling_proof: bool,
         /// The canonical epoch snapshot has two Submit slots, slot 0 expired.
         expire_submit_slot_0: bool,
         /// This node has no active stake in the canonical epoch snapshot.
@@ -6660,6 +6999,10 @@ mod tests {
         author_anchor: AuthorProofAnchor,
         /// The cache has room, so the pass runs under capacity.
         under_capacity: bool,
+        /// Canonical Submit offset for the fixture tx.
+        canonical_submit_start: Option<u64>,
+        /// Install the two live Submit modules that hold a slot-boundary straddle.
+        straddling_modules: bool,
     }
 
     /// The block tree is genesis with two children: the canonical tip and a
@@ -6682,12 +7025,15 @@ mod tests {
             promoted: false,
             remote_author: false,
             no_expired_proof: true,
+            no_sibling_proof: true,
             expire_submit_slot_0: false,
             unstaked: false,
             missing_leaf: false,
             empty_block_set: false,
             author_anchor: AuthorProofAnchor::Unknown,
             under_capacity: false,
+            canonical_submit_start: None,
+            straddling_modules: false,
         };
     }
 
@@ -6732,6 +7078,7 @@ mod tests {
         task: InnerCacheTask,
         db: DatabaseProvider,
         data_root: DataCommitment,
+        data_tree_root: DataTreeRoot,
         author_addr: IrysAddress,
         /// Anchor of the author's proof as stored.
         author_anchor: H256,
@@ -6749,6 +7096,9 @@ mod tests {
     /// unless `unstaked` or `missing_leaf` says otherwise.
     fn proof_fixture(case: AtCapacityCase) -> eyre::Result<ProofFixture> {
         let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().chunk_size = 32;
+        node_config.consensus.get_mut().num_chunks_in_partition = 10;
+        node_config.consensus.get_mut().num_chunks_in_recall_range = 2;
         if !case.under_capacity {
             // Force at_capacity = true: chunk_cache_size (0) >= 0.
             node_config.cache.max_cache_size_bytes = 0;
@@ -6777,7 +7127,11 @@ mod tests {
         let sibling_addr = IrysAddress::random();
 
         // Build the genesis block; its hash is a valid anchor (not expired).
-        let genesis_block = new_mock_signed_header();
+        let mut genesis_block = new_mock_signed_header();
+        if let Some(submit_start) = case.canonical_submit_start {
+            genesis_block.data_ledgers[DataLedger::Submit].total_chunks = submit_start;
+            genesis_block.test_sign();
+        }
         let valid_anchor = genesis_block.block_hash;
         // Two children of genesis: the canonical tip, and a fork block that is
         // in the tree but not on the canonical chain.
@@ -6791,7 +7145,12 @@ mod tests {
             header
         };
         let fork_block = child_block(1);
-        let tip_block = child_block(2);
+        let mut tip_block = child_block(2);
+        if let Some(submit_start) = case.canonical_submit_start {
+            tip_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
+            tip_block.data_ledgers[DataLedger::Submit].total_chunks = submit_start + 2;
+            tip_block.test_sign();
+        }
         let author_anchor = match case.author_anchor {
             // Unknown anchor → expired.
             AuthorProofAnchor::Unknown => H256::random(),
@@ -6846,15 +7205,17 @@ mod tests {
                     )?;
                 }
 
-                // Sibling proof with valid anchor → not expired → survives.
-                let mut sibling_proof = test_ingress_proof(data_tree_root, 64);
-                sibling_proof.anchor = valid_anchor;
-                store_test_ingress_proof(
-                    cache_tx,
-                    &sibling_proof,
-                    sibling_addr,
-                    &irys_types::data_tree::Geometry::TESTING,
-                )?;
+                if !case.no_sibling_proof {
+                    // Sibling proof with valid anchor → not expired → survives.
+                    let mut sibling_proof = test_ingress_proof(data_tree_root, 64);
+                    sibling_proof.anchor = valid_anchor;
+                    store_test_ingress_proof(
+                        cache_tx,
+                        &sibling_proof,
+                        sibling_addr,
+                        &irys_types::data_tree::Geometry::TESTING,
+                    )?;
+                }
 
                 // This node's compact leaves for the two chunks.
                 let leaf_count: u32 = if case.missing_leaf { 1 } else { 2 };
@@ -6877,7 +7238,7 @@ mod tests {
         })?;
         assert_eq!(
             initial_count,
-            if case.no_expired_proof { 1 } else { 2 },
+            usize::from(!case.no_expired_proof) + usize::from(!case.no_sibling_proof),
             "proofs before pruning"
         );
 
@@ -6907,12 +7268,36 @@ mod tests {
             let slots = snapshot.ledgers.get_slots(DataLedger::Submit);
             assert!(slots[0].is_expired && !slots[1].is_expired);
         } else {
-            snapshot.ledgers[DataLedger::Submit].allocate_slots(1, 0);
+            let slot_count = if case.canonical_submit_start == Some(9) {
+                2
+            } else {
+                1
+            };
+            snapshot.ledgers[DataLedger::Submit].allocate_slots(slot_count, 0);
             let slots = snapshot.ledgers.get_slots(DataLedger::Submit);
             assert!(
                 !slots.is_empty() && !slots[0].is_expired,
                 "keep/restore happy path uses a live Submit slot"
             );
+        }
+        if let Some(submit_start) = case.canonical_submit_start {
+            let chunk_count = config.data_tree_geometry().chunk_count(64)?;
+            for slot_range in crate::ingress_proof_copies::touched_slot_ranges(
+                submit_start,
+                chunk_count,
+                snapshot.partition_chunks(),
+            ) {
+                let assignment = irys_types::partition::PartitionAssignment {
+                    partition_hash: H256::random(),
+                    miner_address: local_addr,
+                    ledger_id: Some(DataLedger::Submit.into()),
+                    slot_index: Some(usize::try_from(slot_range.slot_index)?),
+                };
+                snapshot
+                    .partition_assignments
+                    .data_partitions
+                    .insert(assignment.partition_hash, assignment);
+            }
         }
         let snapshot = Arc::new(snapshot);
         block_tree
@@ -6948,15 +7333,23 @@ mod tests {
             irys_domain::block_index_guard::BlockIndexReadGuard::new(block_index);
 
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let storage_modules_guard = match case.module {
-            Some(copy) => storage_modules_guard_with_durable_on(
+        let storage_modules_guard = if case.straddling_modules {
+            storage_modules_guard_with_straddling_durable(
                 sm_dir.path().to_path_buf(),
                 data_root,
-                copy.placement_size,
-                copy.offsets,
-                copy.ledger,
-            )?,
-            None => test_storage_modules_guard(),
+                local_addr,
+            )?
+        } else {
+            match case.module {
+                Some(copy) => storage_modules_guard_with_durable_on(
+                    sm_dir.path().to_path_buf(),
+                    data_root,
+                    copy.placement_size,
+                    copy.offsets,
+                    copy.ledger,
+                )?,
+                None => test_storage_modules_guard(),
+            }
         };
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6978,6 +7371,7 @@ mod tests {
             task: service_task,
             db,
             data_root,
+            data_tree_root,
             author_addr,
             author_anchor,
             sibling_addr,

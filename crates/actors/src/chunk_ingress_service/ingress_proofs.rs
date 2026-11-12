@@ -3,9 +3,7 @@ use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
 use irys_database::{StoreOutcome, store_ingress_proof};
-use irys_database::{
-    cached_data_root_by_commitment, complete_ingress_leaves, ingress_leaf_count_complete,
-};
+use irys_database::{cached_data_root_by_commitment, complete_ingress_leaves_in_range};
 use irys_domain::BlockTreeReadGuard;
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
@@ -18,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
-/// Shared, process-local exclusion so one task generates a data root's proof.
+/// Shared, process-local exclusion so one task generates a commitment range's proof.
 ///
 /// Cache eviction does not take this lock.
 #[derive(Clone, Debug, Default)]
@@ -28,7 +26,7 @@ pub struct IngressProofGenerationState {
 
 #[derive(Debug, Default)]
 struct IngressProofGenerationStateInner {
-    active: HashSet<DataCommitment>,
+    active: HashSet<(DataCommitment, u32)>,
     retry_attempts: HashMap<DataCommitment, u8>,
     retry_scheduled: HashSet<DataCommitment>,
 }
@@ -41,26 +39,28 @@ impl IngressProofGenerationState {
     pub fn try_acquire(
         &self,
         data_commitment: DataCommitment,
+        chunk_start: u32,
     ) -> Option<IngressProofGenerationLease> {
         let inserted = self
             .inner
             .write()
             .expect("proof generation state lock poisoned")
             .active
-            .insert(data_commitment);
+            .insert((data_commitment, chunk_start));
         inserted.then(|| IngressProofGenerationLease {
             state: self.clone(),
             data_commitment,
+            chunk_start,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn is_generating(&self, data_commitment: DataCommitment) -> bool {
+    pub(crate) fn is_generating(&self, data_commitment: DataCommitment, chunk_start: u32) -> bool {
         self.inner
             .read()
             .expect("proof generation state lock poisoned")
             .active
-            .contains(&data_commitment)
+            .contains(&(data_commitment, chunk_start))
     }
 
     /// Reserves one bounded, monotonic retry for a failed generation attempt.
@@ -105,6 +105,7 @@ impl IngressProofGenerationState {
 pub struct IngressProofGenerationLease {
     state: IngressProofGenerationState,
     data_commitment: DataCommitment,
+    chunk_start: u32,
 }
 
 impl Drop for IngressProofGenerationLease {
@@ -114,7 +115,7 @@ impl Drop for IngressProofGenerationLease {
             .write()
             .expect("proof generation state lock poisoned")
             .active
-            .remove(&self.data_commitment);
+            .remove(&(self.data_commitment, self.chunk_start));
     }
 }
 
@@ -535,8 +536,8 @@ impl ProofCheckResult {
     }
 }
 
-/// Generates and stores an ingress proof once every expected validated compact
-/// leaf is present for the local signer.
+/// Generates and stores an ingress proof once every leaf in the requested
+/// range is present for the local signer.
 /// Validates the generated proof's anchor against the canonical chain and gossips it if valid.
 /// Returns the generated proof on success.
 pub fn generate_and_store_ingress_proof(
@@ -544,6 +545,8 @@ pub fn generate_and_store_ingress_proof(
     db: &DatabaseProvider,
     config: &Config,
     data_commitment: DataCommitment,
+    chunk_start: u32,
+    chunk_end: u32,
     anchor_hint: Option<H256>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
@@ -555,16 +558,20 @@ pub fn generate_and_store_ingress_proof(
         db,
         data_commitment,
         config.irys_signer().address(),
+        chunk_start,
+        chunk_end,
         config.consensus.chunk_size,
     )?;
     let generation_lease = generation_state
-        .try_acquire(data_commitment)
+        .try_acquire(data_commitment, chunk_start)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
     generate_and_store_ingress_proof_from_leaves(
         block_tree_guard,
         db,
         config,
         data_commitment,
+        chunk_start,
+        chunk_end,
         anchor_hint,
         leaves,
         gossip_sender,
@@ -573,13 +580,15 @@ pub fn generate_and_store_ingress_proof(
 }
 
 /// Generates a proof from a leaf sequence already verified by the readiness
-/// check while holding the root's generation lease. This keeps the hot ingress
+/// check while holding the range's generation lease. This keeps the hot ingress
 /// path to one ordered leaf walk.
 pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     config: &Config,
     data_commitment: DataCommitment,
+    chunk_start: u32,
+    chunk_end: u32,
     anchor_hint: Option<H256>,
     leaves: Vec<IngressMerkleLeaf>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
@@ -619,6 +628,8 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
         db.clone(),
         data_commitment,
         leaves,
+        chunk_start,
+        chunk_end,
         signer,
         chain_id,
         anchor,
@@ -667,11 +678,13 @@ pub fn reanchor_and_store_ingress_proof(
         db,
         data_commitment,
         signer.address(),
+        proof.chunk_start,
+        proof.chunk_end,
         config.consensus.chunk_size,
     )?;
 
     let _generation_lease = generation_state
-        .try_acquire(data_commitment)
+        .try_acquire(data_commitment, proof.chunk_start)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
 
     let (latest_anchor, latest_height) = {
@@ -746,28 +759,63 @@ pub fn load_complete_ingress_leaves(
     db: &DatabaseProvider,
     data_commitment: DataCommitment,
     address: irys_types::IrysAddress,
+    chunk_start: u32,
+    chunk_end: u32,
     chunk_size: u64,
 ) -> Result<Vec<IngressMerkleLeaf>, IngressProofGenerationError> {
     let data_size = cached_data_size(db, data_commitment, chunk_size)?;
     db.view_cache_eyre(|tx| {
-        complete_ingress_leaves(tx.inner(), data_commitment, address, data_size, chunk_size)
+        complete_ingress_leaves_in_range(
+            tx.inner(),
+            data_commitment,
+            address,
+            chunk_start,
+            chunk_end,
+            data_size,
+            chunk_size,
+        )
     })
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
     .ok_or(IngressProofGenerationError::IncompleteLeaves)
 }
 
 /// [`load_complete_ingress_leaves`] without rebuilding the leaves: the same
-/// errors, from one count read instead of a walk and a hash per leaf.
+/// errors, from one gap-free stored-offset scan without hashing any leaf.
 fn require_complete_ingress_leaf_count(
     db: &DatabaseProvider,
     data_commitment: DataCommitment,
     address: irys_types::IrysAddress,
+    chunk_start: u32,
+    chunk_end: u32,
     chunk_size: u64,
 ) -> Result<(), IngressProofGenerationError> {
     let data_size = cached_data_size(db, data_commitment, chunk_size)?;
+    let chunk_count = data_size_to_chunk_count(data_size, chunk_size)
+        .map_err(|error| IngressProofGenerationError::InvalidDataSize(error.to_string()))?;
+    if chunk_start >= chunk_end || chunk_end > chunk_count {
+        return Err(IngressProofGenerationError::GenerationFailed(format!(
+            "invalid ingress leaf range [{chunk_start}, {chunk_end}) for {chunk_count} chunks"
+        )));
+    }
     let complete = db
         .view_cache_eyre(|tx| {
-            ingress_leaf_count_complete(tx.inner(), data_commitment, address, data_size, chunk_size)
+            use irys_database::reth_db::cursor::DbDupCursorRO as _;
+
+            let key = irys_database::db_cache::CachedIngressLeafKey {
+                data_commitment,
+                address,
+            };
+            let mut cursor = tx.cursor_dup_read::<irys_database::tables::CachedIngressLeaves>()?;
+            let mut walker = cursor.walk_dup(Some(key), Some(chunk_start))?;
+            for expected_offset in chunk_start..chunk_end {
+                let Some((walked_key, leaf)) = walker.next().transpose()? else {
+                    return Ok(false);
+                };
+                if walked_key != key || u32::from(leaf.tx_offset) != expected_offset {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     if complete {
@@ -802,14 +850,26 @@ mod generation_state_tests {
         let data_commitment = H256::random();
 
         let lease = state
-            .try_acquire(DataCommitment(data_commitment))
+            .try_acquire(DataCommitment(data_commitment), 0)
             .expect("first acquisition");
-        assert!(state.is_generating(DataCommitment(data_commitment)));
-        assert!(state.try_acquire(DataCommitment(data_commitment)).is_none());
+        assert!(state.is_generating(DataCommitment(data_commitment), 0));
+        assert!(
+            state
+                .try_acquire(DataCommitment(data_commitment), 0)
+                .is_none()
+        );
+        let second_range = state
+            .try_acquire(DataCommitment(data_commitment), 4)
+            .expect("a different slot range has a distinct lease");
 
         drop(lease);
-        assert!(!state.is_generating(DataCommitment(data_commitment)));
-        assert!(state.try_acquire(DataCommitment(data_commitment)).is_some());
+        assert!(!state.is_generating(DataCommitment(data_commitment), 0));
+        assert!(
+            state
+                .try_acquire(DataCommitment(data_commitment), 0)
+                .is_some()
+        );
+        drop(second_range);
     }
 
     #[test]

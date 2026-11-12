@@ -9,7 +9,11 @@ use super::{ChunkIngressMessage, ChunkIngressSource};
 
 use irys_data_tree::{SizeError, VerifyError};
 use irys_database::DatabaseProvider;
-use irys_database::{complete_ingress_leaves, db::DatabaseProviderCacheExt as _};
+#[cfg(test)]
+use irys_database::complete_ingress_leaves;
+use irys_database::{
+    complete_ingress_leaves_in_range, db::DatabaseProviderCacheExt as _, widest_complete_leaf_range,
+};
 use irys_domain::{BatchEnqueueItem, StorageModule, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
@@ -19,6 +23,8 @@ use irys_types::{
 use irys_utils::ElapsedMs as _;
 use lru::LruCache;
 use reth::revm::primitives::alloy_primitives::ChainId;
+use reth_db::Database as _;
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1094,8 +1100,9 @@ impl ChunkIngressServiceInner {
     /// Checks whether an ingress proof should be generated for the given `data_commitment`
     /// and spawns proof generation if all prerequisites are met:
     /// - the CDR-only prerequisites in [`should_skip_ingress_proof_generation`]
-    /// - no local proof already exists
-    /// - every expected validated compact leaf is present with no gaps
+    /// - the node is not assigned to a touched slot for this commitment
+    /// - no fresh covering local proof already exists
+    /// - at least one contiguous validated compact-leaf range is present
     pub(crate) fn try_generate_ingress_proof_for_root(
         &self,
         data_commitment: DataCommitment,
@@ -1121,43 +1128,154 @@ impl ChunkIngressServiceInner {
         let data_size = cdr.data_size;
 
         let local_address = self.config.irys_signer().address();
-        let existing_local_proof = self
+        let Some((chunk_start, chunk_end)) = self
             .irys_db
             .view_cache_eyre(|tx| {
-                irys_database::ingress_proofs_by_commitment_signer(
-                    tx,
-                    data_commitment,
-                    local_address,
-                )
-            })
-            .map_err(|e| {
-                error!(
-                    "Database error checking ingress proof for data_commitment {:?}: {:?}",
-                    data_commitment, e
-                );
-                CriticalChunkIngressError::DatabaseError
-            })?;
-
-        // Early return if we have a valid existing local proof
-        if !existing_local_proof.is_empty() {
-            self.ingress_proof_generation_state
-                .clear_retries(data_commitment);
-            info!(
-                "Local ingress proof already exists and is valid for data root {}",
-                &data_commitment
-            );
-            return Ok(());
-        }
-
-        // `complete_ingress_leaves` uses a dup-count only as a cheap prefilter,
-        // then verifies every exact offset and byte boundary before returning.
-        let leaves = self
-            .irys_db
-            .view_cache_eyre(|tx| {
-                complete_ingress_leaves(
+                widest_complete_leaf_range(
                     tx.inner(),
                     data_commitment,
                     local_address,
+                    data_size,
+                    chunk_size,
+                )
+            })
+            .map_err(|error| {
+                error!(
+                    ?data_commitment,
+                    ?error,
+                    "Database error loading compact ingress leaves"
+                );
+                CriticalChunkIngressError::DatabaseError
+            })?
+        else {
+            return Ok(());
+        };
+
+        let (latest_height, epoch_snapshot) = {
+            let block_tree = self.block_tree_read_guard.read();
+            (
+                block_tree.get_latest_canonical_entry().height(),
+                block_tree.canonical_epoch_snapshot(),
+            )
+        };
+        let consensus_tx = self
+            .irys_db
+            .tx()
+            .map_err(|error| ChunkIngressError::other_display(error, true))?;
+        for txid in &cdr.txid_set {
+            let Some(tx_header) = irys_database::tx_header_by_txid(&consensus_tx, txid)
+                .map_err(|error| ChunkIngressError::other_display(error, true))?
+            else {
+                continue;
+            };
+            if tx_header.promoted_height().is_some() {
+                continue;
+            }
+            let Some(ledger_range) = crate::tx_inclusion::find_canonical_ledger_range(
+                &tx_header.id,
+                latest_height,
+                self.config.consensus.block_migration_depth,
+                chunk_size,
+                &self.block_tree_read_guard,
+                &self.irys_db,
+            )
+            .map_err(|error| ChunkIngressError::other_display(error, true))?
+            else {
+                continue;
+            };
+            let chunk_count = self
+                .config
+                .data_tree_geometry()
+                .chunk_count(tx_header.data_size)
+                .map_err(|error| ChunkIngressError::other_display(error, true))?;
+            let assigned = crate::ingress_proof_copies::touched_slot_ranges(
+                u64::from(ledger_range.start()),
+                chunk_count,
+                epoch_snapshot.partition_chunks(),
+            )
+            .into_iter()
+            .any(|slot_range| {
+                crate::block_validation::submit_slot_assignees(
+                    &epoch_snapshot,
+                    slot_range.slot_index,
+                )
+                .contains(&local_address)
+            });
+            if assigned {
+                return Ok(());
+            }
+        }
+
+        let stored_proofs = self
+            .irys_db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_commitment(tx, data_commitment))
+            .map_err(|error| {
+                error!(
+                    ?data_commitment,
+                    ?error,
+                    "Database error loading ingress proofs"
+                );
+                CriticalChunkIngressError::DatabaseError
+            })?;
+        let anchor_margin = u64::from(
+            self.config
+                .consensus
+                .mempool
+                .ingress_proof_anchor_expiry_depth,
+        ) / 2;
+        let minimum_anchor_height = latest_height.saturating_sub(anchor_margin);
+        let mut covering_signers = BTreeSet::new();
+        let mut has_current_local_proof = false;
+        for (_, compact) in stored_proofs {
+            let proof = &compact.proof;
+            if proof.chunk_start > chunk_start || proof.chunk_end < chunk_end {
+                continue;
+            }
+            let anchor_height = crate::anchor_validation::get_anchor_height(
+                &self.block_tree_read_guard,
+                &self.irys_db,
+                proof.anchor,
+                true,
+            )
+            .map_err(|error| ChunkIngressError::other_display(error, true))?;
+            if compact.address == local_address && anchor_height.is_some() {
+                has_current_local_proof = true;
+            } else if anchor_height.is_some_and(|height| height >= minimum_anchor_height) {
+                covering_signers.insert(compact.address);
+            }
+        }
+        if has_current_local_proof {
+            self.ingress_proof_generation_state
+                .clear_retries(data_commitment);
+            return Ok(());
+        }
+        let required_copies = crate::block_validation::required_ingress_proofs_total(
+            &self.config.consensus.hardforks,
+            {
+                let block_tree = self.block_tree_read_guard.read();
+                block_tree
+                    .get_latest_canonical_entry()
+                    .header()
+                    .timestamp
+                    .to_secs()
+            },
+            &epoch_snapshot,
+        );
+        if covering_signers.len() >= usize::from(required_copies) {
+            self.ingress_proof_generation_state
+                .clear_retries(data_commitment);
+            return Ok(());
+        }
+
+        let leaves = self
+            .irys_db
+            .view_cache_eyre(|tx| {
+                complete_ingress_leaves_in_range(
+                    tx.inner(),
+                    data_commitment,
+                    local_address,
+                    chunk_start,
+                    chunk_end,
                     data_size,
                     chunk_size,
                 )
@@ -1179,7 +1297,7 @@ impl ChunkIngressServiceInner {
             // progress, and competing complete scans can safely coalesce.
             let Some(generation_lease) = self
                 .ingress_proof_generation_state
-                .try_acquire(data_commitment)
+                .try_acquire(data_commitment, chunk_start)
             else {
                 return Ok(());
             };
@@ -1196,6 +1314,8 @@ impl ChunkIngressServiceInner {
                     &db,
                     &config,
                     data_commitment,
+                    chunk_start,
+                    chunk_end,
                     None,
                     leaves,
                     &gossip_sender,
@@ -1428,6 +1548,8 @@ pub fn generate_ingress_proof(
     db: DatabaseProvider,
     data_commitment: DataCommitment,
     leaves: Vec<IngressMerkleLeaf>,
+    chunk_start: u32,
+    chunk_end: u32,
     signer: IrysSigner,
     chain_id: ChainId,
     anchor: H256,
@@ -1443,12 +1565,15 @@ pub fn generate_ingress_proof(
         })?
         .ok_or_else(|| eyre::eyre!("Data root {data_commitment} is not cached"))?;
     let geometry = signer.data_tree_geometry;
-    let chunk_end = geometry.chunk_count(cached_data_root.data_size)?;
+    eyre::ensure!(
+        chunk_start < chunk_end && chunk_end <= geometry.chunk_count(cached_data_root.data_size)?,
+        "invalid ingress proof range [{chunk_start}, {chunk_end})"
+    );
     let proof = irys_types::ingress::generate_ingress_proof_from_leaves(
         &signer,
         cached_data_root.data_tree_root,
         cached_data_root.data_size,
-        0,
+        chunk_start,
         chunk_end,
         leaves,
         chain_id,

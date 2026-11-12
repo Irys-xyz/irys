@@ -3671,9 +3671,49 @@ impl StorageModule {
         data_commitment: DataCommitment,
         data_size: u64,
     ) -> eyre::Result<bool> {
+        let Ok(chunk_count) = self.config.data_tree_geometry().chunk_count(data_size) else {
+            return Ok(false);
+        };
+        self.holds_persisted_range(data_commitment, data_size, 0, chunk_count)
+    }
+
+    /// True when one placement of `data_commitment` maps the complete requested
+    /// transaction-relative range into this partition and every mapped chunk
+    /// is persisted `Data`.
+    pub fn holds_persisted_range(
+        &self,
+        data_commitment: DataCommitment,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> eyre::Result<bool> {
+        let chunk_count = self.config.data_tree_geometry().chunk_count(data_size)?;
+        if chunk_start >= chunk_end || chunk_end > chunk_count {
+            return Ok(false);
+        }
+        let partition_chunks = self.partition_chunks();
         let infos = self.collect_data_root_infos(data_commitment)?;
         for info in &infos.0 {
-            if info.data_size == data_size && self.is_placement_persisted(info)? {
+            if info.data_size != data_size {
+                continue;
+            }
+            let range_start = i64::from(info.start_offset.0) + i64::from(chunk_start);
+            let range_end = i64::from(info.start_offset.0) + i64::from(chunk_end);
+            if range_start < 0
+                || range_end <= range_start
+                || u64::try_from(range_end).map_or(true, |end| end > partition_chunks)
+            {
+                continue;
+            }
+            let (Ok(range_start), Ok(range_end)) =
+                (u32::try_from(range_start), u32::try_from(range_end - 1))
+            else {
+                continue;
+            };
+            if self.is_data_span_persisted(ii(
+                PartitionChunkOffset::from(range_start),
+                PartitionChunkOffset::from(range_end),
+            ))? {
                 return Ok(true);
             }
         }
@@ -3683,6 +3723,7 @@ impl StorageModule {
     /// True when `info` lies entirely inside this partition and every chunk
     /// of its `data_size` is persisted `Data`. A placement that starts before
     /// the partition or runs past its end is not a full copy here.
+    #[cfg(test)]
     fn is_placement_persisted(&self, info: &DataRootInfo) -> eyre::Result<bool> {
         let chunk_size = self.config.consensus.chunk_size;
         if chunk_size == 0 || info.data_size == 0 {
@@ -12278,6 +12319,82 @@ mod tests {
             "no placement has that data_size"
         );
         assert!(!storage.holds_full_persisted_data_root(DataCommitment(H256::repeat_byte(8)), 64)?);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_a_proof_whose_range_a_live_submit_module_holds() -> eyre::Result<()> {
+        let open = |prefix: &str, slot_index: usize| -> eyre::Result<_> {
+            let temp_dir = TempDirBuilder::new().prefix(prefix).build();
+            let config = testing_config(temp_dir.path(), 32, 8);
+            let storage = StorageModule::new(
+                &one_span(7, "hdd0", Some(submit_assignment(slot_index))),
+                &config,
+            )?;
+            Ok((temp_dir, storage))
+        };
+        let (_lower_dir, lower) = open("persisted_range_lower", 0)?;
+        let (_upper_dir, upper) = open("persisted_range_upper", 1)?;
+        let data_root = H256::repeat_byte(0x42);
+        let data_commitment = DataCommitment(data_root);
+        let data_size = 128;
+        let register = |storage: &StorageModule,
+                        start_offset: RelativeChunkOffset,
+                        first_partition_offset: u32|
+         -> eyre::Result<()> {
+            let (_, submodule) = storage
+                .get_submodule_for_offset(PartitionChunkOffset::from(first_partition_offset))?;
+            let tx_path_hash = H256::random();
+            submodule.db.update_registration(|tx| {
+                tx.add_tx_leaf_binding(
+                    tx_path_hash,
+                    &TxLeafBinding {
+                        data_root,
+                        prefix_hash: tx_path_hash,
+                        data_commitment,
+                    },
+                )?;
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(first_partition_offset),
+                    PartitionChunkOffset::from(first_partition_offset + 1),
+                    Some(tx_path_hash),
+                )?;
+                tx.add_data_root_info(
+                    data_commitment,
+                    &DataRootInfo {
+                        start_offset,
+                        data_size,
+                        data_tree_root: DataTreeRoot(data_root),
+                    },
+                )
+            })?;
+            for offset in first_partition_offset..first_partition_offset + 2 {
+                assert!(storage.write_chunk(
+                    PartitionChunkOffset::from(offset),
+                    vec![9_u8; 32],
+                    ChunkType::Data,
+                ));
+            }
+            storage.force_sync_pending_chunks()
+        };
+
+        // One four-chunk transaction starts at partition offset 6. The lower
+        // module records +6 and the upper module records the same full size at -2.
+        register(&lower, RelativeChunkOffset(6), 6)?;
+        register(&upper, RelativeChunkOffset(-2), 0)?;
+
+        assert_eq!(
+            lower.collect_data_root_infos(data_commitment)?.0[0].start_offset,
+            RelativeChunkOffset(6)
+        );
+        assert_eq!(
+            upper.collect_data_root_infos(data_commitment)?.0[0].start_offset,
+            RelativeChunkOffset(-2)
+        );
+        assert!(lower.holds_persisted_range(data_commitment, data_size, 0, 2)?);
+        assert!(!lower.holds_persisted_range(data_commitment, data_size, 2, 4)?);
+        assert!(upper.holds_persisted_range(data_commitment, data_size, 2, 4)?);
+        assert!(!upper.holds_persisted_range(data_commitment, data_size, 0, 2)?);
         Ok(())
     }
 
