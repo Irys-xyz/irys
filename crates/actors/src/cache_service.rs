@@ -2386,7 +2386,13 @@ impl InnerCacheTask {
                 ranges.insert((chunk_start, chunk_end, false));
             }
 
-            for (chunk_start, chunk_end, assigned) in ranges {
+            let assigned_ranges = ranges
+                .iter()
+                .filter_map(|&(chunk_start, chunk_end, assigned)| {
+                    assigned.then_some((chunk_start, chunk_end))
+                })
+                .collect::<Vec<_>>();
+            for (chunk_start, chunk_end, assigned) in ranges.into_iter().rev() {
                 if attempted >= max_restores {
                     break 'candidates;
                 }
@@ -2436,6 +2442,9 @@ impl InnerCacheTask {
                         })
                 });
                 if !stored {
+                    if assigned {
+                        break;
+                    }
                     continue;
                 }
 
@@ -2452,41 +2461,26 @@ impl InnerCacheTask {
                     &self.ingress_proof_generation_state,
                 ) {
                     Ok((_, store_outcome)) => {
-                        // Before canonical Submit placement was known, this
-                        // signer may have produced one whole-root proof. Keep
-                        // that complete copy through every generation failure;
-                        // only a durably stored exact slot proof may replace
-                        // local proofs that strictly cover its range.
                         if assigned
-                            && matches!(
+                            && !matches!(
                                 store_outcome,
                                 StoreOutcome::Stored | StoreOutcome::Replaced
                             )
-                        {
-                            let covering = self.db.view_cache_eyre(|tx| {
+                            && !self.db.view_cache_eyre(|tx| {
                                 Ok(irys_database::ingress_proofs_by_commitment_signer(
                                     tx,
                                     data_commitment,
                                     local_address,
                                 )?
-                                .into_iter()
-                                .filter(|compact| {
-                                    compact.proof.chunk_start <= chunk_start
-                                        && compact.proof.chunk_end >= chunk_end
-                                        && (compact.proof.chunk_start, compact.proof.chunk_end)
-                                            != (chunk_start, chunk_end)
-                                })
-                                .collect::<Vec<_>>())
-                            })?;
-                            for compact in covering {
-                                self.db.update_cache_eyre(|tx| {
-                                    delete_ingress_proof_if_unchanged(
-                                        tx,
-                                        data_commitment,
-                                        compact.clone(),
-                                    )
-                                })?;
-                            }
+                                .iter()
+                                .any(|compact| {
+                                    compact.proof.chunk_start == chunk_start
+                                        && compact.proof.chunk_end == chunk_end
+                                        && self.anchor_is_canonical_in_window(&compact.proof)
+                                }))
+                            })?
+                        {
+                            break;
                         }
                         metrics::record_ingress_proof_restore("restored");
                         info!(
@@ -2500,10 +2494,53 @@ impl InnerCacheTask {
                     Err(error) if error.is_benign() => {
                         metrics::record_ingress_proof_restore("skipped");
                         debug!(ingress_proof.data_commitment = ?data_commitment, "Skipped ingress proof restore: {error}");
+                        if assigned {
+                            break;
+                        }
                     }
                     Err(error) => {
                         metrics::record_ingress_proof_restore("failed");
                         warn!(ingress_proof.data_commitment = ?data_commitment, "Failed to restore ingress proof: {error}");
+                        if assigned {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !assigned_ranges.is_empty() {
+                let (all_assigned_ranges_stored, covering) = self.db.view_cache_eyre(|tx| {
+                    let local_proofs = irys_database::ingress_proofs_by_commitment_signer(
+                        tx,
+                        data_commitment,
+                        local_address,
+                    )?;
+                    let all_assigned_ranges_stored =
+                        assigned_ranges.iter().all(|&(chunk_start, chunk_end)| {
+                            local_proofs.iter().any(|compact| {
+                                compact.proof.chunk_start == chunk_start
+                                    && compact.proof.chunk_end == chunk_end
+                                    && self.anchor_is_canonical_in_window(&compact.proof)
+                            })
+                        });
+                    let covering = local_proofs
+                        .into_iter()
+                        .filter(|compact| {
+                            assigned_ranges.iter().any(|&(chunk_start, chunk_end)| {
+                                compact.proof.chunk_start <= chunk_start
+                                    && compact.proof.chunk_end >= chunk_end
+                                    && (compact.proof.chunk_start, compact.proof.chunk_end)
+                                        != (chunk_start, chunk_end)
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok((all_assigned_ranges_stored, covering))
+                })?;
+                if all_assigned_ranges_stored {
+                    for compact in covering {
+                        self.db.update_cache_eyre(|tx| {
+                            delete_ingress_proof_if_unchanged(tx, data_commitment, compact.clone())
+                        })?;
                     }
                 }
             }
@@ -7050,6 +7087,46 @@ mod tests {
             .collect::<Vec<_>>())
         })?;
         assert_eq!(ranges, vec![(0, 2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn assigned_restore_second_slot_failure_keeps_covering_proof() -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            no_expired_proof: false,
+            no_sibling_proof: true,
+            author_anchor: AuthorProofAnchor::CanonicalGenesis,
+            canonical_submit_start: Some(9),
+            straddling_modules: true,
+            configured_assigned_copies: 1,
+            missing_leaf: true,
+            ..AtCapacityCase::RESTORE
+        })?;
+
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            1
+        );
+        let local_address = fixture.task.config.irys_signer().address();
+        let ranges = fixture.db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                fixture.data_root,
+                local_address,
+            )?
+            .into_iter()
+            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+            .collect::<Vec<_>>())
+        })?;
+        assert_eq!(
+            ranges,
+            vec![(0, 2)],
+            "the provisional covering proof must survive until both assigned ranges exist"
+        );
         Ok(())
     }
 

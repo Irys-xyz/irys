@@ -346,11 +346,13 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
             .collect::<Vec<_>>(),
         vec![(0, 6), (6, 10)]
     );
-    // Reaching the produced height means the peer derived offsets and assignees
-    // from its parent snapshot and accepted decode + copy-rule validation.
-    peer_node
+    // The exact produced block must be canonical on the peer, proving that it
+    // accepted these offsets and assigned-copy rules rather than another block
+    // at the same height.
+    let peer_block_hash = peer_node
         .wait_until_height(block.height, seconds_to_wait)
         .await?;
+    assert_eq!(peer_block_hash, block.block_hash);
 
     peer_node.stop().await;
     genesis_node.stop().await;

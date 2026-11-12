@@ -1,7 +1,7 @@
 use crate::{
     block_tree_service::BlockTreeServiceMessage,
     block_validation::{PreValidationError, prevalidate_block, required_ingress_proofs_total},
-    ingress_proof_copies::{CopyRuleError, split_into_copies},
+    ingress_proof_copies::{CopyRuleError, ingress_proof_chain_decode_limit, split_into_copies},
     mempool_guard::MempoolReadGuard,
     services::ServiceSenders,
 };
@@ -459,16 +459,11 @@ impl BlockDiscoveryServiceInner {
             &tx_headers,
             usize::from(required_copies),
             |chunk_count| {
-                let slot_limit = if parent_epoch_snapshot.partition_chunks() == 0 {
-                    0
-                } else {
-                    u64::from(chunk_count)
-                        .div_ceil(parent_epoch_snapshot.partition_chunks())
-                        .saturating_add(1)
-                        .try_into()
-                        .unwrap_or(usize::MAX)
-                };
-                slot_limit.max(usize::from(max_proofs_per_unassigned_copy))
+                ingress_proof_chain_decode_limit(
+                    chunk_count,
+                    parent_epoch_snapshot.partition_chunks(),
+                    usize::from(max_proofs_per_unassigned_copy),
+                )
             },
             config.consensus.chunk_size,
         )

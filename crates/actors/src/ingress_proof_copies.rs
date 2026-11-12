@@ -67,9 +67,28 @@ pub fn required_copy_counts(
     let fewest_assignees = slot_assignees.iter().map(BTreeSet::len).min().unwrap_or(0);
     CopyRequirement {
         required_copies: required_total,
-        required_assigned_copies: configured_assigned.min(fewest_assignees),
+        required_assigned_copies: configured_assigned
+            .min(fewest_assignees)
+            .min(required_total),
         max_proofs_per_unassigned_copy,
     }
+}
+
+pub(crate) fn ingress_proof_chain_decode_limit(
+    chunk_count: u32,
+    partition_chunks: u64,
+    max_proofs_per_unassigned_copy: usize,
+) -> usize {
+    let slot_chain_limit = if partition_chunks == 0 {
+        0
+    } else {
+        u64::from(chunk_count)
+            .div_ceil(partition_chunks)
+            .saturating_add(1)
+            .try_into()
+            .unwrap_or(usize::MAX)
+    };
+    slot_chain_limit.max(max_proofs_per_unassigned_copy)
 }
 
 /// Exact ranges this miner must sign for one canonically submitted
@@ -559,7 +578,8 @@ mod tests {
 
     use super::{
         CopyRequirement, CopyRuleError, ProofCopy, SlotRange, TxProofCopies, check_copy_rules,
-        copy_rewards, required_copy_counts, split_into_copies, touched_slot_ranges,
+        copy_rewards, ingress_proof_chain_decode_limit, required_copy_counts, split_into_copies,
+        touched_slot_ranges,
     };
 
     const CHUNK_SIZE: u64 = 10;
@@ -735,6 +755,31 @@ mod tests {
                 max_proofs_per_unassigned_copy: 8,
             }
         );
+    }
+
+    #[test]
+    fn assigned_copies_also_clamp_to_required_total() {
+        let slot_assignees = vec![addresses(&[
+            IrysAddress::from([1; 20]),
+            IrysAddress::from([2; 20]),
+            IrysAddress::from([3; 20]),
+        ])];
+
+        assert_eq!(
+            required_copy_counts(1, 3, &slot_assignees, 8),
+            CopyRequirement {
+                required_copies: 1,
+                required_assigned_copies: 1,
+                max_proofs_per_unassigned_copy: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn chain_decode_limit_uses_the_larger_slot_or_unassigned_bound() {
+        assert_eq!(ingress_proof_chain_decode_limit(10, 4, 2), 4);
+        assert_eq!(ingress_proof_chain_decode_limit(10, 4, 8), 8);
+        assert_eq!(ingress_proof_chain_decode_limit(10, 0, 8), 8);
     }
 
     #[test]

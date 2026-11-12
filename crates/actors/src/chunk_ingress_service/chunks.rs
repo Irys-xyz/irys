@@ -1151,9 +1151,10 @@ impl ChunkIngressServiceInner {
             return Ok(());
         };
 
-        let (latest_height, latest_timestamp, epoch_snapshot) = {
+        let (latest_hash, latest_height, latest_timestamp, epoch_snapshot) = {
             let block_tree = self.block_tree_read_guard.read();
             (
+                block_tree.get_latest_canonical_entry().block_hash(),
                 block_tree.get_latest_canonical_entry().height(),
                 block_tree
                     .get_latest_canonical_entry()
@@ -1163,17 +1164,35 @@ impl ChunkIngressServiceInner {
                 block_tree.canonical_epoch_snapshot(),
             )
         };
-        let consensus_tx = self
-            .irys_db
-            .tx()
-            .map_err(|error| ChunkIngressError::other_display(error, true))?;
-        for txid in &cdr.txid_set {
-            let Some(tx_header) = irys_database::tx_header_by_txid(&consensus_tx, txid)
-                .map_err(|error| ChunkIngressError::other_display(error, true))?
-            else {
-                continue;
-            };
-            if tx_header.promoted_height().is_some() {
+        let tx_headers = {
+            let consensus_tx = self
+                .irys_db
+                .tx()
+                .map_err(|error| ChunkIngressError::other_display(error, true))?;
+            let mut tx_headers = Vec::with_capacity(cdr.txid_set.len());
+            for txid in &cdr.txid_set {
+                if let Some(tx_header) = irys_database::tx_header_by_txid(&consensus_tx, txid)
+                    .map_err(|error| ChunkIngressError::other_display(error, true))?
+                {
+                    tx_headers.push(tx_header);
+                }
+            }
+            tx_headers
+        };
+        let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
+            &cdr.txid_set,
+            latest_hash,
+            latest_height.saturating_add(1),
+            &self.config,
+            &self.block_tree_read_guard,
+            &self.irys_db,
+        )
+        .map_err(|error| ChunkIngressError::other_display(error, true))?;
+        if !cdr.txid_set.is_empty() && cdr.txid_set.iter().all(|txid| promoted.contains_key(txid)) {
+            return Ok(());
+        }
+        for tx_header in tx_headers {
+            if promoted.contains_key(&tx_header.id) {
                 continue;
             }
             let ledger_range = crate::tx_inclusion::find_canonical_ledger_range(
@@ -4814,6 +4833,226 @@ mod tests {
             .expect("one broadcast");
         let (msg, _span) = msg.into_parts();
         assert_eq!(msg.chunk_mode, ChunkBroadcastMode::Announce);
+    }
+
+    #[tokio::test]
+    async fn hot_generation_does_not_trust_an_orphaned_promotion_hint() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("hot-generation-orphaned-promotion")
+            .build();
+        let (inner, mut receivers, data_commitment) =
+            hot_generation_promotion_fixture(&tmp, false)?;
+
+        inner.try_generate_ingress_proof_for_root(data_commitment, 32)?;
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                receivers.gossip_broadcast.recv(),
+            )
+            .await
+            .is_err(),
+            "an assigned unpromoted transaction must not produce a widest-range proof"
+        );
+        assert!(inner.irys_db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                data_commitment,
+                inner.config.irys_signer().address(),
+            )?
+            .is_empty())
+        })?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hot_generation_returns_when_every_transaction_is_promoted_on_branch()
+    -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("hot-generation-canonical-promotion")
+            .build();
+        let (inner, mut receivers, data_commitment) = hot_generation_promotion_fixture(&tmp, true)?;
+
+        inner.try_generate_ingress_proof_for_root(data_commitment, 32)?;
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                receivers.gossip_broadcast.recv(),
+            )
+            .await
+            .is_err(),
+            "a canonically promoted commitment must not produce another proof"
+        );
+        assert!(inner.irys_db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_commitment_signer(
+                tx,
+                data_commitment,
+                inner.config.irys_signer().address(),
+            )?
+            .is_empty())
+        })?);
+        Ok(())
+    }
+
+    fn hot_generation_promotion_fixture(
+        tmp: &impl AsRef<std::path::Path>,
+        canonical_promotion: bool,
+    ) -> eyre::Result<(
+        ChunkIngressServiceInner,
+        crate::services::ServiceReceivers,
+        DataCommitment,
+    )> {
+        use irys_database::tables::CachedDataRoots;
+        use irys_domain::{BlockTree, ChainState, EpochSnapshot};
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+        use irys_types::partition::PartitionAssignment;
+        use irys_types::{
+            CommitmentStatus, Config, DataLedger, DataTransactionHeader, DataTransactionHeaderV1,
+            DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256List, NodeConfig,
+            SealedBlock,
+        };
+
+        let (mut inner, receivers) = test_ingress_inner(tmp, 8, 8);
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().chunk_size = 32;
+        node_config.consensus.get_mut().num_chunks_in_partition = 10;
+        node_config.consensus.get_mut().num_chunks_in_recall_range = 2;
+        node_config.consensus.get_mut().block_tree_depth = 1;
+        node_config
+            .consensus
+            .get_mut()
+            .mempool
+            .tx_anchor_expiry_depth = 1;
+        node_config
+            .consensus
+            .get_mut()
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_total = 1;
+        node_config
+            .consensus
+            .get_mut()
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+        let local_address = config.irys_signer().address();
+        inner.config = config.clone();
+        inner.ingress_address = local_address;
+
+        let data_tree_root = DataTreeRoot(H256::random());
+        let data_size = 64;
+        let data_commitment = irys_types::data_tree::data_commitment(
+            &config.data_tree_geometry(),
+            data_tree_root,
+            data_size,
+        );
+        let txid = H256::random();
+        let mut genesis = new_mock_signed_header();
+        genesis.data_ledgers[DataLedger::Submit].total_chunks = 9;
+        genesis.test_sign();
+        let mut tip = new_mock_signed_header();
+        tip.height = genesis.height + 1;
+        tip.previous_block_hash = genesis.block_hash;
+        tip.cumulative_diff = genesis.cumulative_diff + irys_types::U256::from(1);
+        tip.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
+        tip.data_ledgers[DataLedger::Submit].total_chunks = 11;
+        if canonical_promotion {
+            tip.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![txid]);
+            tip.data_ledgers[DataLedger::Publish].total_chunks = 2;
+        }
+        tip.test_sign();
+
+        inner.irys_db.update(|consensus_tx| -> eyre::Result<()> {
+            inner.irys_db.update_cache_eyre(|cache_tx| {
+                cache_tx.put::<CachedDataRoots>(
+                    data_commitment,
+                    CachedDataRoot {
+                        data_size,
+                        txid_set: vec![txid],
+                        block_set: vec![genesis.block_hash],
+                        expiry_height: None,
+                        cached_at: UnixTimestamp::now()?,
+                        data_tree_root,
+                    },
+                )?;
+                for chunk_index in 0..2_u32 {
+                    irys_database::store_ingress_data_hash(
+                        cache_tx,
+                        data_commitment,
+                        local_address,
+                        TxChunkOffset::from(chunk_index),
+                        H256::random(),
+                    )?;
+                }
+                Ok(())
+            })?;
+            let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    id: txid,
+                    data_tree_root,
+                    data_size,
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            });
+            irys_database::insert_tx_header(consensus_tx, &tx_header)?;
+            irys_database::set_data_tx_included_height(consensus_tx, &txid, tip.height)
+                .map_err(|error| eyre::eyre!("set included height: {error:?}"))?;
+            irys_database::set_data_tx_promoted_height(consensus_tx, &txid, tip.height)
+                .map_err(|error| eyre::eyre!("set promoted height: {error:?}"))?;
+            Ok(())
+        })??;
+
+        let mut snapshot = EpochSnapshot::default();
+        snapshot.commitment_state.stake_commitments.insert(
+            local_address,
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer: local_address,
+                amount: irys_types::U256::from(10_000_u64),
+                reward_address: local_address,
+            },
+        );
+        snapshot.ledgers[DataLedger::Submit].allocate_slots(2, 0);
+        for slot_index in 0..2_usize {
+            let assignment = PartitionAssignment {
+                partition_hash: H256::random(),
+                miner_address: local_address,
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(slot_index),
+            };
+            snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+        let snapshot = Arc::new(snapshot);
+        let mut block_tree = BlockTree::new(&genesis, config.consensus.clone());
+        block_tree
+            .blocks
+            .get_mut(&genesis.block_hash)
+            .expect("genesis entry")
+            .epoch_snapshot = Arc::clone(&snapshot);
+        let sealed_tip = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(tip.clone()),
+            irys_types::BlockTransactions::default(),
+        ));
+        block_tree.add_common(
+            tip.block_hash,
+            &sealed_tip,
+            Arc::new(irys_domain::CommitmentSnapshot::default()),
+            Arc::clone(&snapshot),
+            irys_domain::dummy_ema_snapshot(),
+            ChainState::Onchain,
+        )?;
+        block_tree.mark_tip(&tip.block_hash)?;
+        inner.block_tree_read_guard =
+            irys_domain::BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(block_tree)));
+
+        Ok((inner, receivers, data_commitment))
     }
 
     fn test_ingress_inner(

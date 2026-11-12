@@ -66,6 +66,8 @@ mod compact_ingress_leaf_tests {
     use irys_types::Base64;
     use irys_types::DataTreeRoot;
     use irys_types::data_tree::Geometry;
+    use irys_types::ingress::{generate_ingress_proof_from_leaves, verify_ingress_proof_range};
+    use irys_types::irys::IrysSigner;
 
     fn open_test_db() -> eyre::Result<(tempfile::TempDir, DatabaseProvider)> {
         let dir = TempDirBuilder::new().build();
@@ -246,6 +248,75 @@ mod compact_ingress_leaf_tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn persisted_middle_range_ending_in_short_chunk_verifies_from_raw_chunks() -> eyre::Result<()> {
+        let (_dir, db) = open_test_db()?;
+        let consensus = irys_types::ConsensusConfig::testing();
+        let geometry = consensus.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&consensus);
+        let chunks = [
+            vec![1_u8; 32],
+            vec![2_u8; 32],
+            vec![3_u8; 32],
+            vec![4_u8; 7],
+        ];
+        let data_size = 103;
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_commitment =
+            irys_types::data_tree::data_commitment(&geometry, data_tree_root, data_size);
+        let chunk_start = 1;
+        let chunk_end = 4;
+
+        db.update_cache_eyre(|tx| {
+            for chunk_index in chunk_start..chunk_end {
+                store_ingress_data_hash(
+                    tx,
+                    data_commitment,
+                    signer.address(),
+                    TxChunkOffset::from(chunk_index),
+                    generate_ingress_data_hash(
+                        &chunks[usize::try_from(chunk_index).expect("chunk index fits usize")],
+                        signer.address(),
+                    ),
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let leaves = db
+            .view_cache_eyre(|tx| {
+                complete_ingress_leaves_in_range(
+                    tx.inner(),
+                    data_commitment,
+                    signer.address(),
+                    chunk_start,
+                    chunk_end,
+                    data_size,
+                    32,
+                )
+            })?
+            .expect("the persisted middle range is complete");
+        let proof = generate_ingress_proof_from_leaves(
+            &signer,
+            data_tree_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+            leaves,
+            consensus.chain_id,
+            H256::repeat_byte(9),
+        )?;
+
+        let recovered = verify_ingress_proof_range(
+            &proof,
+            &chunks[1..],
+            consensus.chain_id,
+            consensus.chunk_size,
+        )?;
+        assert_eq!(recovered, signer.address());
+        Ok(())
     }
 
     #[test]

@@ -1,16 +1,54 @@
 use crate::block_tree_service::ReorgEvent;
 use crate::chunk_ingress_service::ChunkIngressMessage;
-use crate::ingress_proof_copies::split_into_copies;
+use crate::ingress_proof_copies::{ingress_proof_chain_decode_limit, split_into_copies};
 use crate::mempool_service::{Inner, MempoolError, TxIngressError};
 use eyre::OptionExt as _;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::{
-    CommitmentTransaction, DataCommitment, DataLedger, H256, IrysTransactionCommon,
-    IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
+    CommitmentTransaction, DataCommitment, DataLedger, DataTreeRoot, H256, IngressProof,
+    IrysTransactionCommon, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
+
+fn best_effort_reorg_tx_proof_count(
+    proofs: &[IngressProof],
+    tx_headers: &[(H256, DataTreeRoot, u64)],
+    txid: H256,
+    required_copies: Option<u8>,
+    partition_chunks: Option<u64>,
+    max_proofs_per_unassigned_copy: u8,
+    chunk_size: u64,
+) -> usize {
+    let Some(required_copies) = required_copies else {
+        return proofs.len();
+    };
+    let Some(partition_chunks) = partition_chunks else {
+        return proofs.len();
+    };
+    split_into_copies(
+        proofs,
+        tx_headers,
+        usize::from(required_copies),
+        |chunk_count| {
+            ingress_proof_chain_decode_limit(
+                chunk_count,
+                partition_chunks,
+                usize::from(max_proofs_per_unassigned_copy),
+            )
+        },
+        chunk_size,
+    )
+    .ok()
+    .and_then(|decoded| {
+        decoded
+            .into_iter()
+            .find(|decoded_tx| decoded_tx.tx_id == txid)
+            .map(|decoded_tx| decoded_tx.proofs.len())
+    })
+    .unwrap_or(proofs.len())
+}
 
 impl Inner {
     /// Updates in-memory mempool state for a confirmed block.
@@ -897,17 +935,11 @@ impl Inner {
                 let publish_txs = promoted_in_block
                     .transactions()
                     .get_ledger_txs(DataLedger::Publish);
-                let parent_epoch_snapshot = {
+                let parent_partition_chunks = {
                     let tree = self.block_tree_read_guard.read();
                     tree.blocks
                         .get(&header.previous_block_hash)
-                        .map(|parent| parent.epoch_snapshot.clone())
-                        .ok_or_else(|| {
-                            eyre::eyre!(
-                                "parent {} missing while decoding reorged publish proofs",
-                                header.previous_block_hash
-                            )
-                        })?
+                        .map(|parent| parent.epoch_snapshot.partition_chunks())
                 };
                 let tx_headers = publish_txs
                     .iter()
@@ -919,44 +951,24 @@ impl Inner {
                         )
                     })
                     .collect::<Vec<_>>();
-                let required_copies = publish_ledger
-                    .required_proof_count
-                    .ok_or_else(|| eyre::eyre!("publish ledger required copy count is missing"))?;
                 let proofs = publish_ledger
                     .proofs
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("publish ledger proofs are missing"))?;
+                    .as_ref()
+                    .map_or(&[][..], |proofs| proofs.0.as_slice());
                 let max_proofs_per_unassigned_copy = self
                     .config
                     .consensus
                     .hardforks
                     .max_proofs_per_unassigned_copy_at(header.timestamp_secs());
-                let decoded = split_into_copies(
+                let tx_proof_count = best_effort_reorg_tx_proof_count(
                     proofs,
                     &tx_headers,
-                    usize::from(required_copies),
-                    |chunk_count| {
-                        let slot_limit = if parent_epoch_snapshot.partition_chunks() == 0 {
-                            0
-                        } else {
-                            u64::from(chunk_count)
-                                .div_ceil(parent_epoch_snapshot.partition_chunks())
-                                .saturating_add(1)
-                                .try_into()
-                                .unwrap_or(usize::MAX)
-                        };
-                        slot_limit.max(usize::from(max_proofs_per_unassigned_copy))
-                    },
+                    *txid,
+                    publish_ledger.required_proof_count,
+                    parent_partition_chunks,
+                    max_proofs_per_unassigned_copy,
                     self.config.consensus.chunk_size,
-                )?;
-                let tx_proof_count = decoded
-                    .iter()
-                    .find(|decoded_tx| decoded_tx.tx_id == *txid)
-                    .ok_or_else(|| {
-                        eyre::eyre!("publish tx {} is missing after proof decode", txid)
-                    })?
-                    .proofs
-                    .len();
+                );
 
                 // Set promoted_height in metadata (in-memory only)
                 tx.metadata_mut().promoted_height = Some(header.height);
@@ -984,5 +996,41 @@ impl Inner {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use irys_types::{DataTreeRoot, H256, IngressProof, ingress::IngressProofV2};
+
+    use super::best_effort_reorg_tx_proof_count;
+
+    #[test]
+    fn missing_parent_snapshot_falls_back_to_the_flat_proof_count() {
+        let txid = H256::repeat_byte(3);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
+        let proofs = vec![IngressProof::V2(IngressProofV2 {
+            signature: Default::default(),
+            data_tree_root,
+            data_size: 10,
+            chunk_start: 0,
+            chunk_end: 1,
+            proof: H256::repeat_byte(5),
+            chain_id: 1,
+            anchor: H256::repeat_byte(6),
+        })];
+
+        assert_eq!(
+            best_effort_reorg_tx_proof_count(
+                &proofs,
+                &[(txid, data_tree_root, 10)],
+                txid,
+                Some(1),
+                None,
+                8,
+                10,
+            ),
+            proofs.len()
+        );
     }
 }

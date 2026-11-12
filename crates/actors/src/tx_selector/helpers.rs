@@ -168,6 +168,98 @@ pub(crate) fn keep_first_per_address<T>(
     (kept, dropped)
 }
 
+fn select_unassigned_copy_with_backtracking(
+    candidates: &[(IrysAddress, IngressProof)],
+    widest_first: &[usize],
+    copies: &mut [Vec<usize>],
+    selected_candidates: &mut [bool],
+    selected_ranges_by_signer: &mut BTreeMap<IrysAddress, Vec<(u32, u32)>>,
+    copy_index: usize,
+    requirement: &CopyRequirement,
+    chunk_count: u32,
+) -> bool {
+    if copies[copy_index]
+        .last()
+        .is_some_and(|&candidate_index| candidates[candidate_index].1.chunk_end == chunk_count)
+    {
+        return true;
+    }
+    if copies[copy_index].len() >= requirement.max_proofs_per_unassigned_copy {
+        return false;
+    }
+
+    for candidate_index in widest_first.iter().copied() {
+        if selected_candidates[candidate_index] {
+            continue;
+        }
+        let (signer, proof) = &candidates[candidate_index];
+        if proof.chunk_start >= proof.chunk_end || proof.chunk_end > chunk_count {
+            continue;
+        }
+        if selected_ranges_by_signer.get(signer).is_some_and(|ranges| {
+            ranges.iter().any(|&(chunk_start, chunk_end)| {
+                proof.chunk_start < chunk_end && chunk_start < proof.chunk_end
+            })
+        }) {
+            continue;
+        }
+
+        if let Some(&previous_index) = copies[copy_index].last() {
+            let previous = &candidates[previous_index].1;
+            if proof.chunk_start <= previous.chunk_start || proof.chunk_end <= previous.chunk_end {
+                continue;
+            }
+            if proof.chunk_start > previous.chunk_end {
+                continue;
+            }
+            if copies[copy_index]
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|&before_previous_index| {
+                    candidates[before_previous_index].1.chunk_end >= proof.chunk_start
+                })
+            {
+                continue;
+            }
+        } else if proof.chunk_start != 0 {
+            continue;
+        }
+
+        copies[copy_index].push(candidate_index);
+        selected_candidates[candidate_index] = true;
+        selected_ranges_by_signer
+            .entry(*signer)
+            .or_default()
+            .push((proof.chunk_start, proof.chunk_end));
+
+        if select_unassigned_copy_with_backtracking(
+            candidates,
+            widest_first,
+            copies,
+            selected_candidates,
+            selected_ranges_by_signer,
+            copy_index,
+            requirement,
+            chunk_count,
+        ) {
+            return true;
+        }
+
+        copies[copy_index].pop();
+        selected_candidates[candidate_index] = false;
+        let signer_ranges = selected_ranges_by_signer
+            .get_mut(signer)
+            .expect("the selected signer range was inserted");
+        signer_ranges.pop();
+        if signer_ranges.is_empty() {
+            selected_ranges_by_signer.remove(signer);
+        }
+    }
+
+    false
+}
+
 /// Selects a validator-acceptable flat proof list, with assigned copies first.
 pub(crate) fn select_copies(
     candidates: &[(IrysAddress, IngressProof)],
@@ -176,10 +268,7 @@ pub(crate) fn select_copies(
     requirement: &CopyRequirement,
     chunk_count: u32,
 ) -> Option<Vec<IngressProof>> {
-    if chunk_count == 0
-        || slot_ranges.len() != slot_assignees.len()
-        || requirement.required_assigned_copies > requirement.required_copies
-    {
+    if chunk_count == 0 || slot_ranges.len() != slot_assignees.len() {
         return None;
     }
 
@@ -237,57 +326,17 @@ pub(crate) fn select_copies(
     });
 
     for copy_index in requirement.required_assigned_copies..requirement.required_copies {
-        while copies[copy_index]
-            .last()
-            .is_none_or(|&candidate_index| candidates[candidate_index].1.chunk_end != chunk_count)
-        {
-            if copies[copy_index].len() >= requirement.max_proofs_per_unassigned_copy {
-                return None;
-            }
-            let next_candidate = widest_first.iter().copied().find(|&candidate_index| {
-                if selected_candidates[candidate_index] {
-                    return false;
-                }
-                let (signer, proof) = &candidates[candidate_index];
-                if proof.chunk_start >= proof.chunk_end || proof.chunk_end > chunk_count {
-                    return false;
-                }
-                if selected_ranges_by_signer.get(signer).is_some_and(|ranges| {
-                    ranges.iter().any(|&(chunk_start, chunk_end)| {
-                        proof.chunk_start < chunk_end && chunk_start < proof.chunk_end
-                    })
-                }) {
-                    return false;
-                }
-
-                let Some(&previous_index) = copies[copy_index].last() else {
-                    return proof.chunk_start == 0;
-                };
-                let previous = &candidates[previous_index].1;
-                if proof.chunk_start <= previous.chunk_start
-                    || proof.chunk_end <= previous.chunk_end
-                {
-                    return false;
-                }
-                if proof.chunk_start > previous.chunk_end {
-                    return false;
-                }
-                copies[copy_index]
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .is_none_or(|&before_previous_index| {
-                        candidates[before_previous_index].1.chunk_end < proof.chunk_start
-                    })
-            });
-            let candidate_index = next_candidate?;
-            let (signer, proof) = &candidates[candidate_index];
-            copies[copy_index].push(candidate_index);
-            selected_candidates[candidate_index] = true;
-            selected_ranges_by_signer
-                .entry(*signer)
-                .or_default()
-                .push((proof.chunk_start, proof.chunk_end));
+        if !select_unassigned_copy_with_backtracking(
+            candidates,
+            &widest_first,
+            &mut copies,
+            &mut selected_candidates,
+            &mut selected_ranges_by_signer,
+            copy_index,
+            requirement,
+            chunk_count,
+        ) {
+            return None;
         }
     }
 
@@ -511,6 +560,32 @@ mod tests {
     }
 
     #[test]
+    fn backtracks_when_the_second_widest_fragment_cannot_finish_the_copy() {
+        let ranges = slot_ranges();
+        let candidates = vec![
+            candidate(1, 0, 8, 1),
+            candidate(2, 7, 9, 2),
+            candidate(3, 8, 10, 3),
+        ];
+        let requirement = CopyRequirement {
+            required_copies: 1,
+            required_assigned_copies: 0,
+            max_proofs_per_unassigned_copy: 2,
+        };
+
+        let selected = select_copies(
+            &candidates,
+            &ranges,
+            &[BTreeSet::new(), BTreeSet::new()],
+            &requirement,
+            CHUNK_COUNT,
+        )
+        .expect("the widest first fragment and the third candidate form a complete copy");
+
+        assert_eq!(selected, vec![proof(0, 8, 1), proof(8, 10, 3)]);
+    }
+
+    #[test]
     fn skips_a_tx_whose_copies_cannot_be_formed() {
         let ranges = slot_ranges();
         let candidates = vec![candidate(1, 0, 6, 1), candidate(2, 7, 10, 2)];
@@ -587,13 +662,17 @@ mod tests {
                 candidates.push((address(signer), fragment));
             }
 
-            let Some(selected) = select_copies(
+            let selected = select_copies(
                 &candidates,
                 &ranges,
                 &slot_assignees,
                 &requirement,
                 chunk_count,
-            ) else {
+            );
+            if inject_complete_set {
+                prop_assert!(selected.is_some(), "an injected complete set must be selected");
+            }
+            let Some(selected) = selected else {
                 return Ok(());
             };
             let decoded = split_into_copies(

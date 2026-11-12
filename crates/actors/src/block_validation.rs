@@ -2,8 +2,8 @@ use crate::block_reward::{full_block_reward, split_block_reward};
 use crate::block_tree_service::BlockTreeServiceMessage;
 use crate::data_tx_validation::{DataTxStructuralDefect, data_tx_structural_defect};
 use crate::ingress_proof_copies::{
-    CopyRuleError, TxProofCopies, check_copy_rules, required_copy_counts, split_into_copies,
-    touched_slot_ranges,
+    CopyRuleError, TxProofCopies, check_copy_rules, ingress_proof_chain_decode_limit,
+    required_copy_counts, split_into_copies, touched_slot_ranges,
 };
 use crate::{
     block_ancestry::walk_ancestors_tree_then_db,
@@ -7788,16 +7788,11 @@ pub(crate) fn decode_publish_ingress_proof_copies<'a>(
         &tx_headers,
         usize::from(required_copies),
         |chunk_count| {
-            let slot_chain_limit = if partition_chunks == 0 {
-                0
-            } else {
-                u64::from(chunk_count)
-                    .div_ceil(partition_chunks)
-                    .saturating_add(1)
-                    .try_into()
-                    .unwrap_or(usize::MAX)
-            };
-            slot_chain_limit.max(usize::from(max_proofs_per_unassigned_copy))
+            ingress_proof_chain_decode_limit(
+                chunk_count,
+                partition_chunks,
+                usize::from(max_proofs_per_unassigned_copy),
+            )
         },
         chunk_size,
     )
