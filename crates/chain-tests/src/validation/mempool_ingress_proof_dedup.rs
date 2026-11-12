@@ -18,6 +18,16 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     let chunk_size = 256_usize;
     genesis_config.consensus.get_mut().chunk_size = chunk_size as u64;
+    // Keep the synthetic height-0 Submit inclusion below the branch walk
+    // window. V2 selection resolves offsets by hash inside that window and
+    // consults migrated metadata only for finalized heights below it.
+    genesis_config.consensus.get_mut().block_migration_depth = 1;
+    genesis_config.consensus.get_mut().block_tree_depth = 3;
+    genesis_config
+        .consensus
+        .get_mut()
+        .mempool
+        .tx_anchor_expiry_depth = 3;
     genesis_config
         .consensus
         .get_mut()
@@ -65,11 +75,15 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         "Signer B should be staked after mining to next epoch"
     );
 
-    let anchor = genesis_node.get_block_by_height(0).await?.block_hash;
-    let anchor2 = genesis_node.get_block_by_height(1).await?.block_hash;
+    let anchor = genesis_node
+        .get_block_by_height_from_index(2, false)?
+        .block_hash;
+    let anchor2 = genesis_node
+        .get_block_by_height_from_index(3, false)?
+        .block_hash;
     assert_ne!(anchor, anchor2, "need two distinct anchors");
 
-    let chain_id = 1_u64;
+    let chain_id = genesis_node.node_ctx.config.consensus.chain_id;
     let mk_chunks = |cs: Vec<Vec<u8>>| cs.into_iter().map(Ok);
 
     let data_bytes_1 = vec![0_u8; chunk_size * 2];
@@ -196,7 +210,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     crate::utils::plant_canonical_block(
         &genesis_node.node_ctx.db,
         0,
-        vec![(DataLedger::Submit, vec![data_tx_1.id, data_tx_2.id])],
+        vec![(DataLedger::Submit, vec![data_tx_1.id, data_tx_2.id], 4)],
     )?;
 
     {

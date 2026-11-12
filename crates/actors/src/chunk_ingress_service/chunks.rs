@@ -1151,10 +1151,15 @@ impl ChunkIngressServiceInner {
             return Ok(());
         };
 
-        let (latest_height, epoch_snapshot) = {
+        let (latest_height, latest_timestamp, epoch_snapshot) = {
             let block_tree = self.block_tree_read_guard.read();
             (
                 block_tree.get_latest_canonical_entry().height(),
+                block_tree
+                    .get_latest_canonical_entry()
+                    .header()
+                    .timestamp
+                    .to_secs(),
                 block_tree.canonical_epoch_snapshot(),
             )
         };
@@ -1171,7 +1176,7 @@ impl ChunkIngressServiceInner {
             if tx_header.promoted_height().is_some() {
                 continue;
             }
-            let Some(ledger_range) = crate::tx_inclusion::find_canonical_ledger_range(
+            let ledger_range = crate::tx_inclusion::find_canonical_ledger_range(
                 &tx_header.id,
                 latest_height,
                 self.config.consensus.block_migration_depth,
@@ -1179,29 +1184,21 @@ impl ChunkIngressServiceInner {
                 &self.block_tree_read_guard,
                 &self.irys_db,
             )
-            .map_err(|error| ChunkIngressError::other_display(error, true))?
-            else {
-                continue;
-            };
+            .map_err(|error| ChunkIngressError::other_display(error, true))?;
             let chunk_count = self
                 .config
                 .data_tree_geometry()
                 .chunk_count(tx_header.data_size)
                 .map_err(|error| ChunkIngressError::other_display(error, true))?;
-            let assigned = crate::ingress_proof_copies::touched_slot_ranges(
-                u64::from(ledger_range.start()),
+            let assigned_ranges = crate::ingress_proof_copies::local_assigned_ranges_for_generation(
+                &self.config,
+                latest_timestamp,
+                &epoch_snapshot,
+                local_address,
+                ledger_range.map(|range| u64::from(range.start())),
                 chunk_count,
-                epoch_snapshot.partition_chunks(),
-            )
-            .into_iter()
-            .any(|slot_range| {
-                crate::block_validation::submit_slot_assignees(
-                    &epoch_snapshot,
-                    slot_range.slot_index,
-                )
-                .contains(&local_address)
-            });
-            if assigned {
+            );
+            if !assigned_ranges.is_empty() {
                 return Ok(());
             }
         }
@@ -1251,14 +1248,7 @@ impl ChunkIngressServiceInner {
         }
         let required_copies = crate::block_validation::required_ingress_proofs_total(
             &self.config.consensus.hardforks,
-            {
-                let block_tree = self.block_tree_read_guard.read();
-                block_tree
-                    .get_latest_canonical_entry()
-                    .header()
-                    .timestamp
-                    .to_secs()
-            },
+            latest_timestamp,
             &epoch_snapshot,
         );
         if covering_signers.len() >= usize::from(required_copies) {

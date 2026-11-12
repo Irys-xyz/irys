@@ -1150,7 +1150,7 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
 
         async fn get_mempool_txs(
             &self,
-            _prev_block_header: &IrysBlockHeader,
+            prev_block_header: &IrysBlockHeader,
             _block_timestamp: irys_types::UnixTimestampMs,
         ) -> Result<
             irys_actors::block_producer::MempoolTxsBundle,
@@ -1164,6 +1164,13 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
                     .map(|p| p.proof.clone())
                     .collect(),
             );
+
+            let epoch_snapshot = self
+                .inner()
+                .block_tree_guard
+                .read()
+                .get_epoch_snapshot(&prev_block_header.block_hash)
+                .expect("forged producer parent must have an epoch snapshot");
 
             Ok(irys_actors::block_producer::MempoolTxsBundle {
                 commitment_txs: vec![],
@@ -1181,7 +1188,7 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
                 },
                 commitment_refund_events: vec![],
                 unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+                epoch_snapshot,
             })
         }
     }

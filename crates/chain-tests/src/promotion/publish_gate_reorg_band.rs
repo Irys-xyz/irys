@@ -22,12 +22,24 @@ fn plant_submit_inclusion(
     height: u64,
     prev_block_hash: H256,
 ) -> eyre::Result<()> {
+    let chunk_size = node.node_ctx.config.consensus.chunk_size;
+    let (prev_total_chunks, tx_chunks) = node.node_ctx.db.view_eyre(|db_tx| {
+        let prev = irys_database::block_header_by_hash(db_tx, &prev_block_hash, false)?
+            .ok_or_else(|| eyre::eyre!("missing planted Submit parent {prev_block_hash}"))?;
+        let tx = irys_database::tx_header_by_txid(db_tx, &txid)?
+            .ok_or_else(|| eyre::eyre!("missing planted Submit tx {txid}"))?;
+        Ok((
+            prev.data_ledgers[DataLedger::Submit].total_chunks,
+            tx.data_size.div_ceil(chunk_size),
+        ))
+    })?;
     let mut planted = IrysBlockHeader::new_mock_header();
     planted.height = height;
     planted.block_hash = H256::random();
     planted.previous_block_hash = prev_block_hash;
     planted.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
-    planted.data_ledgers[DataLedger::Submit].total_chunks = 0;
+    planted.data_ledgers[DataLedger::Submit].total_chunks =
+        prev_total_chunks.saturating_add(tx_chunks);
     let planted_hash = planted.block_hash;
 
     node.node_ctx.db.update_eyre(|db_tx| {

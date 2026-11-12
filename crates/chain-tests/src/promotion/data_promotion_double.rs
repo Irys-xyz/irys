@@ -234,12 +234,25 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
     let blk = node.mine_block().await.expect("expected mined block");
     debug!("P2 block {}", &blk.height);
 
-    // ensure the ingress proof still exists
+    // The complete transaction keeps its whole proof, while V2 also caches the
+    // widest contiguous range for the transaction whose final chunk is missing.
     let ingress_proofs = db
         .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
         .unwrap()
         .unwrap();
-    assert_eq!(ingress_proofs.len(), 1);
+    let proof_ranges = ingress_proofs
+        .iter()
+        .map(|(_, cached)| {
+            (
+                cached.0.proof.data_tree_root,
+                cached.0.proof.chunk_start,
+                cached.0.proof.chunk_end,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(proof_ranges.len(), 2);
+    assert!(proof_ranges.contains(&(txs[0].header.data_tree_root, 0, 3)));
+    assert!(proof_ranges.contains(&(txs[1].header.data_tree_root, 0, 2)));
 
     // same chunks as tx1
     let data_chunks = [vec![[10; 32], [20; 32], [30; 32]]];

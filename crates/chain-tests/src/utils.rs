@@ -169,7 +169,7 @@ pub fn resolve_time_mode(override_mode: Option<TimeMode>) -> (TimeMode, String) 
 pub fn plant_canonical_block(
     db: &DatabaseProvider,
     height: u64,
-    ledgers: Vec<(DataLedger, Vec<H256>)>,
+    ledgers: Vec<(DataLedger, Vec<H256>, u64)>,
 ) -> eyre::Result<H256> {
     use irys_database::{insert_block_header, tables::MigratedBlockHashes};
     use irys_types::DataTransactionLedger;
@@ -180,11 +180,11 @@ pub fn plant_canonical_block(
     header.block_hash = H256::random();
     header.data_ledgers = ledgers
         .into_iter()
-        .map(|(id, tx_ids)| DataTransactionLedger {
+        .map(|(id, tx_ids, total_chunks)| DataTransactionLedger {
             ledger_id: id as u32,
             tx_root: H256::zero(),
             tx_ids: H256List(tx_ids),
-            total_chunks: 0,
+            total_chunks,
             expires: None,
             proofs: None,
             required_proof_count: None,
@@ -1724,6 +1724,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         );
         let mut last_have = 0_usize;
         let mut last_header_found = false;
+        let api_client = self.get_api_client();
         for _ in 1..=seconds {
             // Do we have any unconfirmed promotions?
             if unconfirmed_promotions.is_empty() {
@@ -1770,10 +1771,38 @@ impl IrysNodeTest<IrysNodeCtx> {
                 last_header_found = true;
                 let data_commitment =
                     tx_header.data_commitment(&self.node_ctx.config.data_tree_geometry());
-                let n = ingress_proofs_by_commitment
+                let proof_count_for_one_range = ingress_proofs_by_commitment
                     .get(&data_commitment)
-                    .map(Vec::len)
+                    .map(|proofs| {
+                        proofs
+                            .iter()
+                            .fold(
+                                HashMap::<(u32, u32), HashSet<IrysAddress>>::new(),
+                                |mut ranges, proof| {
+                                    ranges
+                                        .entry((proof.proof.chunk_start, proof.proof.chunk_end))
+                                        .or_default()
+                                        .insert(proof.address);
+                                    ranges
+                                },
+                            )
+                            .values()
+                            .map(HashSet::len)
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .unwrap_or(0);
+                let status = api_client
+                    .get_ingress_status(self.get_peer_addr(), to_check[idx])
+                    .await?;
+                let complete_copy_count = status
+                    .and_then(|status| status.copies)
+                    .map(|copies| usize::try_from(copies.found).unwrap_or(usize::MAX))
+                    .unwrap_or(0);
+                // Before canonical Submit placement exists, only equal-range
+                // proofs can establish independent copies. After placement,
+                // ingress status can additionally compose partial ranges.
+                let n = complete_copy_count.max(proof_count_for_one_range);
                 last_have = n;
                 if n >= num_proofs {
                     if let Some(tx_proofs) = ingress_proofs_by_commitment.get(&data_commitment) {
@@ -1816,7 +1845,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         }
 
         Err(eyre::eyre!(
-            "Failed waiting {num_proofs} for ingress proofs (have {last_have}, header_found={last_header_found}). Waited {seconds} seconds"
+            "Failed waiting for {num_proofs} ingress proof copies (have {last_have}, header_found={last_header_found}). Waited {seconds} seconds"
         ))
     }
 

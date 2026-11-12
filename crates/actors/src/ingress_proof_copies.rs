@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use irys_types::{DataTreeRoot, H256, IngressProof, IrysAddress, U256};
+use irys_domain::EpochSnapshot;
+use irys_types::{Config, DataTreeRoot, H256, IngressProof, IrysAddress, U256, UnixTimestamp};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,58 @@ pub fn required_copy_counts(
         required_assigned_copies: configured_assigned.min(fewest_assignees),
         max_proofs_per_unassigned_copy,
     }
+}
+
+/// Exact ranges this miner must sign for one canonically submitted
+/// transaction. An empty result means generation must use the widest
+/// unassigned range instead (including when Submit placement is not known).
+///
+/// Keep this decision shared by hot chunk ingress and the bounded restore
+/// sweep: both must use the per-transaction assigned-copy count after it is
+/// clamped to the fewest assignees on any touched slot.
+pub(super) fn local_assigned_ranges_for_generation(
+    config: &Config,
+    requirement_timestamp: UnixTimestamp,
+    epoch_snapshot: &EpochSnapshot,
+    local_address: IrysAddress,
+    canonical_submit_start: Option<u64>,
+    chunk_count: u32,
+) -> Vec<SlotRange> {
+    let Some(submit_start) = canonical_submit_start else {
+        return Vec::new();
+    };
+    let slot_ranges =
+        touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks());
+    let slot_assignees = slot_ranges
+        .iter()
+        .map(|range| {
+            crate::block_validation::submit_slot_assignees(epoch_snapshot, range.slot_index)
+        })
+        .collect::<Vec<_>>();
+    let requirement = required_copy_counts(
+        usize::from(crate::block_validation::required_ingress_proofs_total(
+            &config.consensus.hardforks,
+            requirement_timestamp,
+            epoch_snapshot,
+        )),
+        usize::from(config.number_of_ingress_proofs_from_assignees_at(requirement_timestamp)),
+        &slot_assignees,
+        usize::from(
+            config
+                .consensus
+                .hardforks
+                .max_proofs_per_unassigned_copy_at(requirement_timestamp),
+        ),
+    );
+    if requirement.required_assigned_copies == 0 {
+        return Vec::new();
+    }
+
+    slot_ranges
+        .into_iter()
+        .zip(slot_assignees)
+        .filter_map(|(range, assignees)| assignees.contains(&local_address).then_some(range))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

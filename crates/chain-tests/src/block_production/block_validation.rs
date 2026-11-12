@@ -487,19 +487,11 @@ async fn test_prevalidation_rejects_tx_root_mismatch() -> Result<()> {
     Ok(())
 }
 
-/// Remote-panic DoS regression (end-to-end): a block whose Publish ledger carries
-/// a flat ingress-proof list that doesn't match `publish_txs.len() * N` must be
-/// rejected by `prevalidate_block` with `PublishLedgerProofCountMismatch` —
-/// BEFORE state validation drives `ShadowTxGenerator`, which slices that list by
-/// N and would otherwise panic on an out-of-bounds range. This pins the guard's
-/// wiring and ordering: the unit test `ingress_proof_count_guard_rejects_short_proof_list`
-/// covers the `len != txs * N` arithmetic in isolation; this proves the guard
-/// actually runs inside `prevalidate_block`.
-///
-/// The guard runs right after the Publish cap, before any check that slices or
-/// recovers proofs. The fixture uses one structurally-valid publish tx and a
-/// proofs list of length 2. With testing `N = 1`, `proofs.len() = 2 != 1 * N = 1`,
-/// so the guard rejects the block before `validate_ingress_proof_signers` runs.
+/// Remote-panic DoS regression (end-to-end): a peer cannot change the Publish
+/// ledger's required copy count. V2 proof lists have variable length because a
+/// copy may contain several range proofs, so the guard pins
+/// `required_proof_count` to consensus N before copy decoding or signature
+/// recovery.
 #[tokio::test]
 async fn test_prevalidation_rejects_mismatched_ingress_proof_count() -> Result<()> {
     use irys_types::{
@@ -520,7 +512,8 @@ async fn test_prevalidation_rejects_mismatched_ingress_proof_count() -> Result<(
     tx.ledger_id = DataLedger::Publish as u32;
     let tx = tx.sign(&ctx.config.signer())?;
 
-    // Splice it into the Publish ledger with a 2-proof list (needs 1 * N = 1).
+    // Splice it into the Publish ledger with a peer-supplied copy count of 2
+    // while testing consensus requires N = 1.
     let mut header = (**ctx.block.header()).clone();
     let publish_ledger = header
         .data_ledgers
@@ -534,10 +527,9 @@ async fn test_prevalidation_rejects_mismatched_ingress_proof_count() -> Result<(
         IngressProof::default(),
         IngressProof::default(),
     ]));
-    // `required_proof_count` = N (1). If the guard ran after
-    // `validate_ingress_proof_signers`, signer recovery would run on the default
-    // proofs first and return a different error, so this pins the guard's position.
-    publish_ledger.required_proof_count = Some(1);
+    // If this pin ran after copy decoding, the default proofs would first fail
+    // with ProofForAnotherTx and hide the count mismatch.
+    publish_ledger.required_proof_count = Some(2);
 
     ctx.config.signer().sign_block_header(&mut header)?;
     let mut body = ctx.block.to_block_body();
@@ -546,16 +538,13 @@ async fn test_prevalidation_rejects_mismatched_ingress_proof_count() -> Result<(
     let bad_block = Arc::new(SealedBlock::new(header, body)?);
 
     match ctx.prevalidate(&bad_block).await {
-        Err(PreValidationError::PublishLedgerProofCountMismatch {
-            proof_count,
-            tx_count,
-        }) => {
-            assert_eq!(proof_count, 2);
-            assert_eq!(tx_count, 1);
+        Err(PreValidationError::IngressProofCountMismatch { expected, actual }) => {
+            assert_eq!(expected, 1);
+            assert_eq!(actual, 2);
         }
         other => panic!(
-            "expected PublishLedgerProofCountMismatch (guard must reject before shadow-tx \
-             generation slices the proofs), got {:?}",
+            "expected IngressProofCountMismatch (the required-copy pin must run before \
+             V2 copy decoding), got {:?}",
             other
         ),
     }

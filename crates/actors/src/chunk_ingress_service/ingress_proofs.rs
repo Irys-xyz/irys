@@ -539,7 +539,7 @@ impl ProofCheckResult {
 /// Generates and stores an ingress proof once every leaf in the requested
 /// range is present for the local signer.
 /// Validates the generated proof's anchor against the canonical chain and gossips it if valid.
-/// Returns the generated proof on success.
+/// Returns the generated proof and its durable-store outcome on success.
 pub fn generate_and_store_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
@@ -550,7 +550,7 @@ pub fn generate_and_store_ingress_proof(
     anchor_hint: Option<H256>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
-) -> Result<IngressProof, IngressProofGenerationError> {
+) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
     // Resolve readiness before taking the exclusion lease. A caller holding
     // the lease with an incomplete snapshot could otherwise race the final
     // leaf writer, causing that writer to drop its only generation wake-up.
@@ -593,7 +593,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     leaves: Vec<IngressMerkleLeaf>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_lease: IngressProofGenerationLease,
-) -> Result<IngressProof, IngressProofGenerationError> {
+) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
     let _generation_lease = generation_lease;
     let signer: IrysSigner = config.irys_signer();
 
@@ -650,7 +650,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     if matches!(store_outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
         gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
     }
-    Ok(proof)
+    Ok((proof, store_outcome))
 }
 
 pub fn reanchor_and_store_ingress_proof(

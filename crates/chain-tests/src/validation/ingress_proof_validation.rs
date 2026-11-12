@@ -15,9 +15,10 @@ use irys_database::walk_all;
 use irys_types::ingress::{IngressProofV2, generate_ingress_proof};
 use irys_types::storage_pricing::ReplicaCount;
 use irys_types::{
-    CommitmentTransaction, DataTransactionHeader, IngressProof, IngressProofsList, IrysBlockHeader,
-    NodeConfig, irys::IrysSigner,
+    CommitmentTransaction, DataLedger, DataTransactionHeader, IngressProof, IngressProofsList,
+    IrysBlockHeader, NodeConfig, SealedBlock, irys::IrysSigner,
 };
+use std::sync::Arc;
 
 struct ForgedIngressProofStrategy {
     prod: ProductionStrategy,
@@ -33,12 +34,18 @@ impl BlockProdStrategy for ForgedIngressProofStrategy {
 
     async fn get_mempool_txs(
         &self,
-        _prev_block_header: &IrysBlockHeader,
+        prev_block_header: &IrysBlockHeader,
         _block_timestamp: irys_types::UnixTimestampMs,
     ) -> Result<
         irys_actors::block_producer::MempoolTxsBundle,
         irys_actors::tx_selector::TxSelectorError,
     > {
+        let epoch_snapshot = self
+            .inner()
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&prev_block_header.block_hash)
+            .expect("forged producer parent must have an epoch snapshot");
         Ok(irys_actors::block_producer::MempoolTxsBundle {
             commitment_txs: vec![],
             commitment_txs_to_bill: vec![],
@@ -52,7 +59,7 @@ impl BlockProdStrategy for ForgedIngressProofStrategy {
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
             unstake_refund_events: vec![],
-            epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+            epoch_snapshot,
         })
     }
 }
@@ -77,7 +84,7 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
 
         async fn get_mempool_txs(
             &self,
-            _prev_block_header: &IrysBlockHeader,
+            prev_block_header: &IrysBlockHeader,
             _block_timestamp: irys_types::UnixTimestampMs,
         ) -> Result<
             irys_actors::block_producer::MempoolTxsBundle,
@@ -85,6 +92,12 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
         > {
             // The tx is already confirmed in a previous block's submit ledger,
             // so we only include it in publish_txs (not submit_txs).
+            let epoch_snapshot = self
+                .inner()
+                .block_tree_guard
+                .read()
+                .get_epoch_snapshot(&prev_block_header.block_hash)
+                .expect("forged producer parent must have an epoch snapshot");
             Ok(irys_actors::block_producer::MempoolTxsBundle {
                 commitment_txs: vec![],
                 commitment_txs_to_bill: vec![],
@@ -98,7 +111,7 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
                 unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+                epoch_snapshot,
             })
         }
     }
@@ -234,7 +247,7 @@ async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
     let tx = node.post_publish_data_tx(&signer, data.clone()).await?;
     node.upload_chunks(&tx).await?;
     node.mine_block().await?;
-    let proof = generate_ingress_proof(
+    let forged_proof = generate_ingress_proof(
         &signer,
         tx.header.data_tree_root,
         tx.header.data_size,
@@ -244,17 +257,40 @@ async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
         node.node_ctx.config.consensus.chain_id,
         node.get_anchor().await?,
     )?;
+    let honest_proof = generate_ingress_proof(
+        &signer,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        3,
+        data.chunks(32).map(Ok::<_, eyre::Report>),
+        node.node_ctx.config.consensus.chain_id,
+        node.get_anchor().await?,
+    )?;
     let strategy = ForgedIngressProofStrategy {
         prod: ProductionStrategy {
             inner: node.node_ctx.block_producer_inner.clone(),
         },
         data_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![honest_proof]),
     };
-    let (block, _, _) = strategy
+    let (honest_block, _, _) = strategy
         .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
         .await?
         .expect("forged producer should build a block");
+    // Shadow transactions must be generated from a complete copy so the test
+    // producer can seal a payload. Forge only the Irys ledger afterward; the
+    // validator must be the component that rejects the unclosed copy.
+    let mut forged_header = (**honest_block.header()).clone();
+    forged_header.data_ledgers[DataLedger::Publish].proofs =
+        Some(IngressProofsList(vec![forged_proof]));
+    node.node_ctx
+        .config
+        .irys_signer()
+        .sign_block_header(&mut forged_header)?;
+    let mut forged_body = honest_block.to_block_body();
+    forged_body.block_hash = forged_header.block_hash;
+    let block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
     let discovery =
         BlockDiscoveryFacadeImpl::new(node.node_ctx.service_senders.block_discovery.clone());
     let result = discovery.handle_block(block, false).await;

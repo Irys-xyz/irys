@@ -2193,9 +2193,6 @@ fn store_ingress_proof_for_address_checked(
         let new_strictly_contains_old = ingress_proof.chunk_start <= old.chunk_start
             && ingress_proof.chunk_end >= old.chunk_end
             && !ranges_equal;
-        let old_strictly_contains_new = old.chunk_start <= ingress_proof.chunk_start
-            && old.chunk_end >= ingress_proof.chunk_end
-            && !ranges_equal;
         let stored_anchor_height = anchor_height(old.anchor)?;
         let old_is_expired =
             stored_anchor_height.is_none_or(|height| height < minimum_valid_anchor_height);
@@ -2213,8 +2210,6 @@ fn store_ingress_proof_for_address_checked(
             }
         } else if new_strictly_contains_old || old_is_expired {
             proofs_to_replace.push(existing.clone());
-        } else if old_strictly_contains_new {
-            return Ok(StoreOutcome::DroppedAsDuplicate);
         }
     }
 
@@ -3590,6 +3585,34 @@ mod tests {
             })?;
             assert_eq!(stored.len(), 1);
             assert_eq!(stored[0].proof, narrower);
+            Ok(())
+        }
+
+        #[test]
+        fn contained_different_start_is_stored_beside_wider_range() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let wider = proof(1, 6, 1);
+            let contained = proof(3, 6, 2);
+            store(&db, &wider, address, Some(100), &[], MAX_PROOFS)?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &contained,
+                    address,
+                    Some(100),
+                    &[(wider.anchor, 100)],
+                    MAX_PROOFS,
+                )?,
+                StoreOutcome::Stored
+            );
+            let stored = db.view_cache_eyre(|tx| {
+                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
+            })?;
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].proof, wider);
+            assert_eq!(stored[1].proof, contained);
             Ok(())
         }
 
