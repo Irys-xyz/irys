@@ -164,9 +164,8 @@ pub(crate) fn assess_submit_ingress_proofs(
         query.db,
     )
     .map_err(|e| eyre!("canonical submit range lookup failed: {e:#}"))?;
-    // Same rule as `get_assigned_ingress_proofs`: a signer is assigned when it
-    // holds a Submit slot intersecting the tx's canonical range, and the
-    // assignee gate clamps to the number of such miners.
+    // A signer is assigned when it holds a Submit slot intersecting the tx's
+    // canonical range, and the assignee gate clamps to the number of such miners.
     let assignees = block_range
         .as_ref()
         .map(|range| submit_assignees_for_range(range, query.epoch_snapshot))

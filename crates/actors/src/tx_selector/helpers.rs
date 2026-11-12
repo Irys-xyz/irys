@@ -1,13 +1,15 @@
 use crate::anchor_validation::validate_ingress_proof_anchor_for_inclusion;
 use crate::chunk_ingress_service::ChunkIngressServiceInner;
+use crate::ingress_proof_copies::{CopyRequirement, SlotRange};
 use irys_database::DatabaseProvider;
 use irys_database::tables::CompactCachedIngressProof;
 use irys_domain::BlockTreeReadGuard;
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_types::ingress::CachedIngressProof;
-use irys_types::{Config, IrysAddress, IrysTransactionCommon, U256};
+use irys_types::{Config, IngressProof, IrysAddress, IrysTransactionCommon, U256};
 use reth::rpc::types::BlockId;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tracing::{debug, warn};
 
 pub(crate) async fn fetch_balances_for_transactions<T: IrysTransactionCommon>(
@@ -164,4 +166,456 @@ pub(crate) fn keep_first_per_address<T>(
         .collect::<Vec<_>>();
     let dropped = before - kept.len();
     (kept, dropped)
+}
+
+/// Selects a validator-acceptable flat proof list, with assigned copies first.
+pub(crate) fn select_copies(
+    candidates: &[(IrysAddress, IngressProof)],
+    slot_ranges: &[SlotRange],
+    slot_assignees: &[BTreeSet<IrysAddress>],
+    requirement: &CopyRequirement,
+    chunk_count: u32,
+) -> Option<Vec<IngressProof>> {
+    if chunk_count == 0
+        || slot_ranges.len() != slot_assignees.len()
+        || requirement.required_assigned_copies > requirement.required_copies
+    {
+        return None;
+    }
+
+    let mut copies = vec![Vec::new(); requirement.required_copies];
+    let mut selected_candidates = vec![false; candidates.len()];
+    let mut selected_ranges_by_signer = BTreeMap::<IrysAddress, Vec<(u32, u32)>>::new();
+
+    for (slot_range, assignees) in slot_ranges.iter().zip(slot_assignees) {
+        let mut candidate_by_signer = BTreeMap::new();
+        for (candidate_index, (signer, proof)) in candidates.iter().enumerate() {
+            if proof.chunk_start == slot_range.chunk_start
+                && proof.chunk_end == slot_range.chunk_end
+                && assignees.contains(signer)
+                && !selected_ranges_by_signer.get(signer).is_some_and(|ranges| {
+                    ranges.iter().any(|&(chunk_start, chunk_end)| {
+                        proof.chunk_start < chunk_end && chunk_start < proof.chunk_end
+                    })
+                })
+            {
+                candidate_by_signer
+                    .entry(*signer)
+                    .or_insert(candidate_index);
+            }
+        }
+        let slot_candidates = candidate_by_signer.into_values().collect::<Vec<_>>();
+        if slot_candidates.len() < requirement.required_assigned_copies {
+            return None;
+        }
+
+        for (copy_index, candidate_index) in slot_candidates
+            .into_iter()
+            .take(requirement.required_assigned_copies)
+            .enumerate()
+        {
+            let (signer, proof) = &candidates[candidate_index];
+            copies[copy_index].push(candidate_index);
+            selected_candidates[candidate_index] = true;
+            selected_ranges_by_signer
+                .entry(*signer)
+                .or_default()
+                .push((proof.chunk_start, proof.chunk_end));
+        }
+    }
+
+    let mut widest_first = (0..candidates.len()).collect::<Vec<_>>();
+    widest_first.sort_by_key(|&candidate_index| {
+        let (signer, proof) = &candidates[candidate_index];
+        (
+            Reverse(proof.chunk_end.saturating_sub(proof.chunk_start)),
+            *signer,
+            proof.chunk_start,
+            proof.chunk_end,
+            candidate_index,
+        )
+    });
+
+    for copy_index in requirement.required_assigned_copies..requirement.required_copies {
+        while copies[copy_index]
+            .last()
+            .is_none_or(|&candidate_index| candidates[candidate_index].1.chunk_end != chunk_count)
+        {
+            if copies[copy_index].len() >= requirement.max_proofs_per_unassigned_copy {
+                return None;
+            }
+            let next_candidate = widest_first.iter().copied().find(|&candidate_index| {
+                if selected_candidates[candidate_index] {
+                    return false;
+                }
+                let (signer, proof) = &candidates[candidate_index];
+                if proof.chunk_start >= proof.chunk_end || proof.chunk_end > chunk_count {
+                    return false;
+                }
+                if selected_ranges_by_signer.get(signer).is_some_and(|ranges| {
+                    ranges.iter().any(|&(chunk_start, chunk_end)| {
+                        proof.chunk_start < chunk_end && chunk_start < proof.chunk_end
+                    })
+                }) {
+                    return false;
+                }
+
+                let Some(&previous_index) = copies[copy_index].last() else {
+                    return proof.chunk_start == 0;
+                };
+                let previous = &candidates[previous_index].1;
+                if proof.chunk_start <= previous.chunk_start
+                    || proof.chunk_end <= previous.chunk_end
+                {
+                    return false;
+                }
+                if proof.chunk_start > previous.chunk_end {
+                    return false;
+                }
+                copies[copy_index]
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_none_or(|&before_previous_index| {
+                        candidates[before_previous_index].1.chunk_end < proof.chunk_start
+                    })
+            });
+            let candidate_index = next_candidate?;
+            let (signer, proof) = &candidates[candidate_index];
+            copies[copy_index].push(candidate_index);
+            selected_candidates[candidate_index] = true;
+            selected_ranges_by_signer
+                .entry(*signer)
+                .or_default()
+                .push((proof.chunk_start, proof.chunk_end));
+        }
+    }
+
+    Some(
+        copies
+            .into_iter()
+            .flatten()
+            .map(|candidate_index| candidates[candidate_index].1.clone())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use irys_types::{DataTreeRoot, H256, IngressProof, IrysAddress, ingress::IngressProofV2};
+    use proptest::prelude::*;
+
+    use crate::ingress_proof_copies::{
+        CopyRequirement, SlotRange, check_copy_rules, split_into_copies,
+    };
+
+    use super::select_copies;
+
+    const CHUNK_COUNT: u32 = 10;
+    const CHUNK_SIZE: u64 = 10;
+
+    fn address(value: u8) -> IrysAddress {
+        IrysAddress::from([value; 20])
+    }
+
+    fn proof(chunk_start: u32, chunk_end: u32, marker: u8) -> IngressProof {
+        IngressProof::V2(IngressProofV2 {
+            signature: Default::default(),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
+            data_size: u64::from(CHUNK_COUNT) * CHUNK_SIZE,
+            chunk_start,
+            chunk_end,
+            proof: H256::repeat_byte(marker),
+            chain_id: 1,
+            anchor: H256::repeat_byte(2),
+        })
+    }
+
+    fn candidate(
+        signer: u8,
+        chunk_start: u32,
+        chunk_end: u32,
+        marker: u8,
+    ) -> (IrysAddress, IngressProof) {
+        (address(signer), proof(chunk_start, chunk_end, marker))
+    }
+
+    fn slot_ranges() -> Vec<SlotRange> {
+        vec![
+            SlotRange {
+                slot_index: 3,
+                chunk_start: 0,
+                chunk_end: 4,
+            },
+            SlotRange {
+                slot_index: 4,
+                chunk_start: 4,
+                chunk_end: CHUNK_COUNT,
+            },
+        ]
+    }
+
+    fn assignees(values: &[u8]) -> BTreeSet<IrysAddress> {
+        values.iter().copied().map(address).collect()
+    }
+
+    fn selected_signers(
+        selected: &[IngressProof],
+        candidates: &[(IrysAddress, IngressProof)],
+    ) -> Vec<IrysAddress> {
+        selected
+            .iter()
+            .map(|selected_proof| {
+                candidates
+                    .iter()
+                    .find(|(_, candidate_proof)| candidate_proof == selected_proof)
+                    .expect("selected proof must come from the candidates")
+                    .0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selects_assigned_copies_one_assignee_per_slot() {
+        let ranges = slot_ranges();
+        let slot_assignees = vec![assignees(&[1, 2]), assignees(&[1, 3])];
+        let candidates = vec![
+            candidate(1, 0, 4, 1),
+            candidate(2, 0, 4, 2),
+            candidate(1, 4, 10, 3),
+            candidate(3, 4, 10, 4),
+        ];
+        let requirement = CopyRequirement {
+            required_copies: 1,
+            required_assigned_copies: 1,
+            max_proofs_per_unassigned_copy: 4,
+        };
+
+        let selected = select_copies(
+            &candidates,
+            &ranges,
+            &slot_assignees,
+            &requirement,
+            CHUNK_COUNT,
+        )
+        .expect("one assigned copy can be formed");
+
+        assert_eq!(
+            selected
+                .iter()
+                .map(|proof| (proof.chunk_start, proof.chunk_end))
+                .collect::<Vec<_>>(),
+            vec![(0, 4), (4, 10)]
+        );
+    }
+
+    #[test]
+    fn shared_assignees_case_forms_two_copies() {
+        let ranges = vec![
+            SlotRange {
+                slot_index: 1,
+                chunk_start: 0,
+                chunk_end: 3,
+            },
+            SlotRange {
+                slot_index: 2,
+                chunk_start: 3,
+                chunk_end: 7,
+            },
+            SlotRange {
+                slot_index: 3,
+                chunk_start: 7,
+                chunk_end: 10,
+            },
+        ];
+        let slot_assignees = vec![assignees(&[1, 2]), assignees(&[1, 3]), assignees(&[2, 3])];
+        let candidates = vec![
+            candidate(1, 0, 3, 1),
+            candidate(2, 0, 3, 2),
+            candidate(1, 3, 7, 3),
+            candidate(3, 3, 7, 4),
+            candidate(2, 7, 10, 5),
+            candidate(3, 7, 10, 6),
+        ];
+        let requirement = CopyRequirement {
+            required_copies: 2,
+            required_assigned_copies: 2,
+            max_proofs_per_unassigned_copy: 4,
+        };
+
+        let selected = select_copies(
+            &candidates,
+            &ranges,
+            &slot_assignees,
+            &requirement,
+            CHUNK_COUNT,
+        )
+        .expect("two assigned copies can be formed");
+        let decoded = split_into_copies(
+            &selected,
+            &[(
+                H256::repeat_byte(9),
+                DataTreeRoot(H256::repeat_byte(1)),
+                100,
+            )],
+            2,
+            |_| 4,
+            CHUNK_SIZE,
+        )
+        .unwrap();
+        let signers = selected_signers(&selected, &candidates);
+
+        check_copy_rules(
+            &decoded[0],
+            &signers,
+            &ranges,
+            &slot_assignees,
+            &requirement,
+        )
+        .unwrap();
+        assert_eq!(
+            signers,
+            vec![
+                address(1),
+                address(1),
+                address(2),
+                address(2),
+                address(3),
+                address(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn fills_unassigned_copies_with_fragments_within_the_limit() {
+        let ranges = slot_ranges();
+        let candidates = vec![candidate(1, 0, 6, 1), candidate(2, 5, 10, 2)];
+        let requirement = CopyRequirement {
+            required_copies: 1,
+            required_assigned_copies: 0,
+            max_proofs_per_unassigned_copy: 2,
+        };
+
+        let selected = select_copies(
+            &candidates,
+            &ranges,
+            &[BTreeSet::new(), BTreeSet::new()],
+            &requirement,
+            CHUNK_COUNT,
+        )
+        .expect("the fragments form one copy");
+
+        assert_eq!(selected, vec![proof(0, 6, 1), proof(5, 10, 2)]);
+    }
+
+    #[test]
+    fn skips_a_tx_whose_copies_cannot_be_formed() {
+        let ranges = slot_ranges();
+        let candidates = vec![candidate(1, 0, 6, 1), candidate(2, 7, 10, 2)];
+        let requirement = CopyRequirement {
+            required_copies: 1,
+            required_assigned_copies: 0,
+            max_proofs_per_unassigned_copy: 2,
+        };
+
+        assert!(
+            select_copies(
+                &candidates,
+                &ranges,
+                &[BTreeSet::new(), BTreeSet::new()],
+                &requirement,
+                CHUNK_COUNT,
+            )
+            .is_none()
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn selected_list_passes_check_copy_rules(
+            chunk_count in 2_u32..20,
+            required_copies in 1_usize..5,
+            required_assigned_draw in 0_usize..5,
+            split_draw in 1_u32..20,
+            inject_complete_set in any::<bool>(),
+            fragments in prop::collection::vec((any::<bool>(), 0_u8..100), 0..30),
+        ) {
+            let split = split_draw.min(chunk_count - 1);
+            let data_size = u64::from(chunk_count) * CHUNK_SIZE;
+            let ranges = vec![
+                SlotRange { slot_index: 0, chunk_start: 0, chunk_end: split },
+                SlotRange { slot_index: 1, chunk_start: split, chunk_end: chunk_count },
+            ];
+            let required_assigned_copies = required_assigned_draw.min(required_copies);
+            let assigned_signers = (0..required_assigned_copies)
+                .map(|index| address(100 + u8::try_from(index).unwrap()))
+                .collect::<BTreeSet<_>>();
+            let slot_assignees = vec![assigned_signers.clone(), assigned_signers];
+            let requirement = CopyRequirement {
+                required_copies,
+                required_assigned_copies,
+                max_proofs_per_unassigned_copy: 2,
+            };
+            let mut candidates = Vec::new();
+            if inject_complete_set {
+                for copy_index in 0..required_assigned_copies {
+                    let signer = 100 + u8::try_from(copy_index).unwrap();
+                    for (range_index, range) in ranges.iter().enumerate() {
+                        let marker = u8::try_from(1 + copy_index * 2 + range_index).unwrap();
+                        let mut fragment = proof(range.chunk_start, range.chunk_end, marker);
+                        fragment.data_size = data_size;
+                        candidates.push((address(signer), fragment));
+                    }
+                }
+                for copy_index in required_assigned_copies..required_copies {
+                    for (range_index, range) in ranges.iter().enumerate() {
+                        let marker = u8::try_from(40 + copy_index * 2 + range_index).unwrap();
+                        let signer = 150 + u8::try_from(copy_index * 2 + range_index).unwrap();
+                        let mut fragment = proof(range.chunk_start, range.chunk_end, marker);
+                        fragment.data_size = data_size;
+                        candidates.push((address(signer), fragment));
+                    }
+                }
+            }
+            for (index, (first_fragment, signer)) in fragments.into_iter().enumerate() {
+                let range = &ranges[usize::from(!first_fragment)];
+                let marker = u8::try_from(80 + index).unwrap_or(u8::MAX);
+                let mut fragment = proof(range.chunk_start, range.chunk_end, marker);
+                fragment.data_size = data_size;
+                candidates.push((address(signer), fragment));
+            }
+
+            let Some(selected) = select_copies(
+                &candidates,
+                &ranges,
+                &slot_assignees,
+                &requirement,
+                chunk_count,
+            ) else {
+                return Ok(());
+            };
+            let decoded = split_into_copies(
+                &selected,
+                &[(H256::repeat_byte(9), DataTreeRoot(H256::repeat_byte(1)), data_size)],
+                required_copies,
+                |_| 2,
+                CHUNK_SIZE,
+            )
+            .unwrap();
+            let signers = selected_signers(&selected, &candidates);
+
+            prop_assert_eq!(
+                check_copy_rules(
+                    &decoded[0],
+                    &signers,
+                    &ranges,
+                    &slot_assignees,
+                    &requirement,
+                ),
+                Ok(())
+            );
+        }
+    }
 }

@@ -2899,8 +2899,8 @@ mod validate_tests {
     }
 
     /// Assignee proofs are accepted once they fit the total and the slot's
-    /// replica count: `get_assigned_ingress_proofs` no longer depends on proof
-    /// order, so a non-zero value is safe to configure.
+    /// replica count. Slot-based copy validation does not depend on proof order,
+    /// so a non-zero value is safe to configure.
     #[test]
     fn validate_accepts_assignee_proofs_within_limits() {
         let cfg = config_with_consensus(|c| {
