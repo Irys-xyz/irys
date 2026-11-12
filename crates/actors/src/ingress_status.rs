@@ -7,20 +7,22 @@
 use crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch;
 use crate::block_validation::{
     clamped_assigned_requirement, required_ingress_proofs_total, submit_assignees_for_range,
+    submit_slot_assignees,
 };
+use crate::ingress_proof_copies::{CopyRequirement, required_copy_counts, touched_slot_ranges};
 use crate::tx_selector::helpers::{
     anchor_valid_ingress_proofs, dedup_ingress_proofs_by_signer, keep_first_per_address,
-    min_ingress_proof_anchor_height, unexpired_ingress_proofs,
+    min_ingress_proof_anchor_height, select_copies, unexpired_ingress_proofs,
 };
 use eyre::eyre;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::tables::CompactCachedIngressProof;
 use irys_database::{DatabaseProvider, ingress_proofs_by_commitment};
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot};
-use irys_types::{Config, DataTransactionHeader, H256, IrysAddress, UnixTimestamp};
+use irys_types::{Config, DataTransactionHeader, H256, IngressProof, IrysAddress, UnixTimestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use tracing::debug;
+use std::collections::{BTreeSet, HashMap};
+use tracing::{debug, warn};
 
 /// Chain and epoch inputs for one assessment.
 ///
@@ -42,13 +44,36 @@ pub struct IngressStatusQuery<'a> {
 /// `required_assigned` is the configured assignee gate after `min` with the
 /// number of unique miners on the Submit slots the tx's canonical range
 /// intersects. It is 0 when the tx has no canonical Submit range yet. Counts
-/// and deficits are computed from
-/// `signers` and these two requirements.
+/// and deficits are computed from `signers` and these two requirements.
+/// `copies` uses the canonical Submit offset and the supplied epoch snapshot,
+/// and is absent until the transaction has a canonical Submit inclusion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressProofAssessment {
     pub required_total: u64,
     pub required_assigned: u64,
+    pub copies: Option<IngressCopyCounts>,
     pub signers: Vec<IngressProofSigner>,
+}
+
+/// Copies that this node can form from its canonical, in-window proof cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressCopyCounts {
+    pub found: u64,
+    pub required: u64,
+    pub assigned_found: u64,
+    pub assigned_required: u64,
+    assigned_slots: Vec<AssignedSlotIngressProofs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignedSlotIngressProofs {
+    slot_index: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    assignees: Vec<IrysAddress>,
+    proofs: Vec<IrysAddress>,
 }
 
 impl IngressProofAssessment {
@@ -154,7 +179,8 @@ pub(crate) fn assess_submit_ingress_proofs(
         stored_proofs.iter().map(|proof| proof.address).collect(),
         |address| *address,
     );
-    let candidates = selector_candidates(tx_header, stored_proofs, query)?;
+    let candidates = selector_candidates(tx_header, stored_proofs.clone(), query)?;
+    let copy_candidates = copy_candidates(tx_header, stored_proofs, query)?;
     let block_range = crate::tx_inclusion::find_canonical_ledger_range(
         &tx_header.id,
         query.parent_height,
@@ -202,16 +228,167 @@ pub(crate) fn assess_submit_ingress_proofs(
             .config
             .number_of_ingress_proofs_from_assignees_at(query.requirement_timestamp),
     );
+    let required_total = u64::from(required_ingress_proofs_total(
+        &query.config.consensus.hardforks,
+        query.requirement_timestamp,
+        query.epoch_snapshot,
+    ));
+    let copies = block_range
+        .as_ref()
+        .map(|range| {
+            assess_copy_counts(
+                tx_header,
+                *range.start(),
+                &copy_candidates,
+                required_total,
+                configured_assigned,
+                query,
+            )
+        })
+        .transpose()?;
     Ok(IngressProofAssessment {
-        required_total: u64::from(required_ingress_proofs_total(
-            &query.config.consensus.hardforks,
-            query.requirement_timestamp,
-            query.epoch_snapshot,
-        )),
+        required_total,
         required_assigned: clamped_assigned_requirement(configured_assigned, assigned_miners)
             as u64,
+        copies,
         signers,
     })
+}
+
+fn assess_copy_counts(
+    tx_header: &DataTransactionHeader,
+    submit_start_offset: u64,
+    candidates: &[(IrysAddress, IngressProof)],
+    required_total: u64,
+    configured_assigned: usize,
+    query: &IngressStatusQuery<'_>,
+) -> eyre::Result<IngressCopyCounts> {
+    eyre::ensure!(
+        query.config.consensus.chunk_size > 0,
+        "chunk size must be nonzero"
+    );
+    let chunk_count = u32::try_from(
+        tx_header
+            .data_size
+            .div_ceil(query.config.consensus.chunk_size),
+    )
+    .map_err(|_| eyre!("transaction chunk count exceeds ingress proof range encoding"))?;
+    let slot_ranges = touched_slot_ranges(
+        submit_start_offset,
+        chunk_count,
+        query.epoch_snapshot.partition_chunks(),
+    );
+    eyre::ensure!(
+        !slot_ranges.is_empty(),
+        "canonical Submit inclusion has no touched slots"
+    );
+    let slot_assignees = slot_ranges
+        .iter()
+        .map(|range| submit_slot_assignees(query.epoch_snapshot, range.slot_index))
+        .collect::<Vec<_>>();
+    let max_proofs_per_unassigned_copy = usize::from(
+        query
+            .config
+            .consensus
+            .hardforks
+            .max_proofs_per_unassigned_copy_at(query.requirement_timestamp),
+    );
+    let requirement = required_copy_counts(
+        usize::try_from(required_total)?,
+        configured_assigned,
+        &slot_assignees,
+        max_proofs_per_unassigned_copy,
+    );
+
+    let found = (1..=requirement.required_copies)
+        .rev()
+        .find(|&copy_count| {
+            let partial_requirement = CopyRequirement {
+                required_copies: copy_count,
+                required_assigned_copies: copy_count.min(requirement.required_assigned_copies),
+                max_proofs_per_unassigned_copy,
+            };
+            select_copies(
+                candidates,
+                &slot_ranges,
+                &slot_assignees,
+                &partial_requirement,
+                chunk_count,
+            )
+            .is_some()
+        })
+        .unwrap_or(0);
+    let assigned_found = found.min(requirement.required_assigned_copies);
+    let assigned_slots = slot_ranges
+        .iter()
+        .zip(&slot_assignees)
+        .map(|(range, assignees)| {
+            let proofs = candidates
+                .iter()
+                .filter_map(|(signer, proof)| {
+                    (assignees.contains(signer)
+                        && proof.chunk_start == range.chunk_start
+                        && proof.chunk_end == range.chunk_end)
+                        .then_some(*signer)
+                })
+                .collect::<BTreeSet<_>>();
+            AssignedSlotIngressProofs {
+                slot_index: range.slot_index,
+                chunk_start: range.chunk_start,
+                chunk_end: range.chunk_end,
+                assignees: assignees.iter().copied().collect(),
+                proofs: proofs.into_iter().collect(),
+            }
+        })
+        .collect();
+
+    Ok(IngressCopyCounts {
+        found: found as u64,
+        required: requirement.required_copies as u64,
+        assigned_found: assigned_found as u64,
+        assigned_required: requirement.required_assigned_copies as u64,
+        assigned_slots,
+    })
+}
+
+/// Canonical, in-window, staked proof candidates in the same cache order and
+/// with the same filters as block production.
+fn copy_candidates(
+    tx_header: &DataTransactionHeader,
+    stored_proofs: Vec<CompactCachedIngressProof>,
+    query: &IngressStatusQuery<'_>,
+) -> eyre::Result<Vec<(IrysAddress, IngressProof)>> {
+    let non_expired =
+        unexpired_ingress_proofs(stored_proofs, query.block_tree, query.db, query.config);
+    let min_anchor_height = min_ingress_proof_anchor_height(query.parent_height + 1, query.config);
+    let anchor_valid =
+        anchor_valid_ingress_proofs(non_expired, query.block_tree, query.db, min_anchor_height)?;
+    let geometry = query.config.data_tree_geometry();
+    let data_commitment = tx_header.data_commitment(&geometry);
+
+    Ok(anchor_valid
+        .into_iter()
+        .filter_map(|cached| {
+            if cached.proof.chain_id != query.config.consensus.chain_id {
+                return None;
+            }
+            match cached.proof.pre_validate(&data_commitment, &geometry) {
+                Ok(signer) if query.epoch_snapshot.is_staked(signer) => {
+                    Some((signer, cached.proof))
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    warn!(
+                        tx.id = ?tx_header.id,
+                        proof.id = ?cached.proof.id(),
+                        %error,
+                        "Stored ingress proof is invalid; skipping it in ingress status"
+                    );
+                    None
+                }
+            }
+        })
+        .collect())
 }
 
 /// Selector candidates as `(stored address, recovered signer)`, in cache order.
@@ -287,7 +464,9 @@ mod tests {
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_testing_utils::tempfile::TempDir;
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::ingress::{CachedIngressProof, generate_ingress_proof};
+    use irys_types::ingress::{
+        CachedIngressProof, generate_ingress_proof, generate_ingress_proof_from_root,
+    };
     use irys_types::irys::IrysSigner;
     use irys_types::partition::PartitionAssignment;
     use irys_types::{
@@ -415,6 +594,32 @@ mod tests {
             }))
         }
 
+        fn proof_for_range(
+            &self,
+            signer: &IrysSigner,
+            data_root: H256,
+            data_size: u64,
+            chunk_start: u32,
+            chunk_end: u32,
+            anchor: H256,
+            marker: u8,
+        ) -> eyre::Result<CompactCachedIngressProof> {
+            let proof = generate_ingress_proof_from_root(
+                signer,
+                DataTreeRoot(data_root),
+                data_size,
+                chunk_start,
+                chunk_end,
+                H256::repeat_byte(marker),
+                self.config.consensus.chain_id,
+                anchor,
+            )?;
+            Ok(CompactCachedIngressProof(CachedIngressProof {
+                address: signer.address(),
+                proof,
+            }))
+        }
+
         /// The commitment of a [`data_header`] built with `data_root`.
         fn commitment(&self, data_root: H256) -> DataCommitment {
             data_header(H256::zero(), data_root).data_commitment(&self.config.data_tree_geometry())
@@ -453,11 +658,19 @@ mod tests {
     }
 
     fn data_header(tx_id: H256, data_root: H256) -> DataTransactionHeader {
+        data_header_with_size(tx_id, data_root, 32)
+    }
+
+    fn data_header_with_size(
+        tx_id: H256,
+        data_root: H256,
+        data_size: u64,
+    ) -> DataTransactionHeader {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
                 data_tree_root: DataTreeRoot(data_root),
-                data_size: 32,
+                data_size,
                 ledger_id: u32::from(DataLedger::Submit),
                 ..Default::default()
             },
@@ -557,11 +770,17 @@ mod tests {
         assert_eq!(empty.remaining_total(), 1);
         assert_eq!(empty.remaining_assigned(), 0);
         assert!(empty.signers.is_empty());
+        assert!(empty.copies.is_none());
         assert!(!empty.proof_requirements_met());
 
         write_submit_range(&harness.db, &header, 10, 25)?;
         let still_empty = harness.assess(&header, &[], TS)?;
-        assert_eq!(still_empty, empty);
+        assert_eq!(still_empty.observed(), empty.observed());
+        assert_eq!(still_empty.required_total, empty.required_total);
+        assert_eq!(still_empty.required_assigned, empty.required_assigned);
+        let copies = still_empty.copies.expect("canonical Submit inclusion");
+        assert_eq!(copies.found, 0);
+        assert_eq!(copies.required, 1);
         Ok(())
     }
 
@@ -954,6 +1173,7 @@ mod tests {
         assert_eq!(unassigned.unassigned(), 1);
         assert_eq!(unassigned.eligible_unassigned(), 1);
         assert_eq!(unassigned.required_assigned, 0);
+        assert!(unassigned.copies.is_none());
         assert!(unassigned.proof_requirements_met());
         Ok(())
     }
@@ -977,6 +1197,100 @@ mod tests {
         let with_proof = harness.assess(&header, &[proof], TS);
         let with_proof_err = with_proof.expect_err("a stored proof does not hide corruption");
         assert!(with_proof_err.to_string().contains("total_chunks"));
+        Ok(())
+    }
+
+    #[test]
+    fn ingress_status_reports_copies_for_a_two_slot_tx() -> eyre::Result<()> {
+        let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
+        let data_root = H256::random();
+        let data_size = 12 * harness.config.consensus.chunk_size;
+        let header = data_header_with_size(H256::random(), data_root, data_size);
+        write_submit_range(&harness.db, &header, 8, 20)?;
+        let anchor = harness.anchor_at(0);
+
+        let first_slot_signer = harness.signer();
+        harness.stake(first_slot_signer.address());
+        harness.assign_slot(first_slot_signer.address(), 0);
+        let second_slot_signer = harness.signer();
+        harness.stake(second_slot_signer.address());
+        harness.assign_slot(second_slot_signer.address(), 1);
+        let unassigned_signer = harness.signer();
+        harness.stake(unassigned_signer.address());
+
+        let proofs = vec![
+            harness.proof_for_range(&first_slot_signer, data_root, data_size, 0, 2, anchor, 1)?,
+            harness.proof_for_range(&second_slot_signer, data_root, data_size, 2, 12, anchor, 2)?,
+            harness.proof_for_range(&unassigned_signer, data_root, data_size, 0, 12, anchor, 3)?,
+        ];
+
+        let assessment = harness.assess(&header, &proofs, TS)?;
+        let copies = assessment.copies.expect("canonical Submit inclusion");
+        assert_eq!(copies.found, 2);
+        assert_eq!(copies.required, 2);
+        assert_eq!(copies.assigned_found, 1);
+        assert_eq!(copies.assigned_required, 1);
+        assert_eq!(copies.assigned_slots.len(), 2);
+        assert_eq!(copies.assigned_slots[0].slot_index, 0);
+        assert_eq!(copies.assigned_slots[0].chunk_start, 0);
+        assert_eq!(copies.assigned_slots[0].chunk_end, 2);
+        assert_eq!(
+            copies.assigned_slots[0].assignees,
+            vec![first_slot_signer.address()]
+        );
+        assert_eq!(
+            copies.assigned_slots[0].proofs,
+            vec![first_slot_signer.address()]
+        );
+        assert_eq!(copies.assigned_slots[1].slot_index, 1);
+        assert_eq!(copies.assigned_slots[1].chunk_start, 2);
+        assert_eq!(copies.assigned_slots[1].chunk_end, 12);
+        assert_eq!(
+            copies.assigned_slots[1].assignees,
+            vec![second_slot_signer.address()]
+        );
+        assert_eq!(
+            copies.assigned_slots[1].proofs,
+            vec![second_slot_signer.address()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ingress_status_reports_a_missing_assigned_slot() -> eyre::Result<()> {
+        let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
+        let data_root = H256::random();
+        let data_size = 12 * harness.config.consensus.chunk_size;
+        let header = data_header_with_size(H256::random(), data_root, data_size);
+        write_submit_range(&harness.db, &header, 8, 20)?;
+        let anchor = harness.anchor_at(0);
+
+        let first_slot_signer = harness.signer();
+        harness.stake(first_slot_signer.address());
+        harness.assign_slot(first_slot_signer.address(), 0);
+        let second_slot_signer = harness.signer();
+        harness.stake(second_slot_signer.address());
+        harness.assign_slot(second_slot_signer.address(), 1);
+        let unassigned_signer = harness.signer();
+        harness.stake(unassigned_signer.address());
+
+        let proofs = vec![
+            harness.proof_for_range(&first_slot_signer, data_root, data_size, 0, 2, anchor, 1)?,
+            harness.proof_for_range(&unassigned_signer, data_root, data_size, 0, 12, anchor, 2)?,
+        ];
+
+        let assessment = harness.assess(&header, &proofs, TS)?;
+        let copies = assessment.copies.expect("canonical Submit inclusion");
+        assert_eq!(copies.found, 0);
+        assert_eq!(copies.required, 2);
+        assert_eq!(copies.assigned_found, 0);
+        assert_eq!(copies.assigned_required, 1);
+        assert_eq!(copies.assigned_slots.len(), 2);
+        assert_eq!(
+            copies.assigned_slots[0].proofs,
+            vec![first_slot_signer.address()]
+        );
+        assert!(copies.assigned_slots[1].proofs.is_empty());
         Ok(())
     }
 

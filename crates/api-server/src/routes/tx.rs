@@ -322,7 +322,7 @@ pub async fn get_tx_promotion_status(
 /// deficits are zero, and it does not promise inclusion in the next block.
 /// The deficits overlap: do not add `remaining.total` and `remaining.assigned`.
 ///
-/// Once promoted, `proofs`, `requirements`, `remaining`, and
+/// Once promoted, `proofs`, `requirements`, `remaining`, `copies`, and
 /// `proof_requirements_met` are null. Cached rows are not the historical
 /// promotion set, and current configured requirements say nothing about the
 /// gate the promotion actually passed.
@@ -357,6 +357,8 @@ pub struct IngressStatus {
     pub remaining: Option<IngressProofPair>,
     /// Null once promoted. Otherwise true only when both deficits are zero.
     pub proof_requirements_met: Option<bool>,
+    /// Null without a canonical Submit inclusion and once promoted.
+    pub copies: Option<ingress_status::IngressCopyCounts>,
 }
 
 /// Counts derived from [`IngressProofCounts::miners`].
@@ -536,6 +538,7 @@ fn promoted_ingress_status(
         requirements: None,
         remaining: None,
         proof_requirements_met: None,
+        copies: None,
     }
 }
 
@@ -568,6 +571,7 @@ fn unpromoted_ingress_status(
             assigned: assessment.remaining_assigned(),
         }),
         proof_requirements_met: Some(assessment.proof_requirements_met()),
+        copies: assessment.copies.clone(),
     }
 }
 
@@ -672,6 +676,22 @@ mod tests {
         IngressProofAssessment {
             required_total: 6,
             required_assigned: 2,
+            copies: Some(
+                serde_json::from_value(serde_json::json!({
+                    "found": 4,
+                    "required": 6,
+                    "assignedFound": 1,
+                    "assignedRequired": 2,
+                    "assignedSlots": [{
+                        "slotIndex": 7,
+                        "chunkStart": 0,
+                        "chunkEnd": 10,
+                        "assignees": [IrysAddress::repeat_byte(1)],
+                        "proofs": [IrysAddress::repeat_byte(1)]
+                    }]
+                }))
+                .expect("copy counts"),
+            ),
             signers: vec![
                 signer(1, true, true),
                 signer(2, true, true),
@@ -729,6 +749,21 @@ mod tests {
         assert_eq!(value["remaining"]["total"], 2);
         assert_eq!(value["remaining"]["assigned"], 0);
         assert_eq!(value["proofRequirementsMet"], false);
+        assert_eq!(value["copies"]["found"], 4);
+        assert_eq!(value["copies"]["required"], 6);
+        assert_eq!(value["copies"]["assignedFound"], 1);
+        assert_eq!(value["copies"]["assignedRequired"], 2);
+        assert_eq!(value["copies"]["assignedSlots"][0]["slotIndex"], 7);
+        assert_eq!(value["copies"]["assignedSlots"][0]["chunkStart"], 0);
+        assert_eq!(value["copies"]["assignedSlots"][0]["chunkEnd"], 10);
+        assert_eq!(
+            value["copies"]["assignedSlots"][0]["assignees"][0],
+            serde_json::to_value(IrysAddress::repeat_byte(1)).unwrap()
+        );
+        assert_eq!(
+            value["copies"]["assignedSlots"][0]["proofs"][0],
+            serde_json::to_value(IrysAddress::repeat_byte(1)).unwrap()
+        );
 
         let parsed: IngressStatus = serde_json::from_value(value).expect("round trip");
         assert_eq!(parsed, awaiting);
@@ -738,12 +773,14 @@ mod tests {
         let met = IngressProofAssessment {
             required_total: 1,
             required_assigned: 0,
+            copies: None,
             signers: vec![signer(9, false, true)],
         };
         let ready = unpromoted_ingress_status(&header, &as_of, &met);
         assert!(ready.promotion_height.is_none());
         assert_eq!(ready.proof_requirements_met, Some(true));
-        assert_eq!(ready.remaining.unwrap().total, 0);
+        assert_eq!(ready.remaining.as_ref().unwrap().total, 0);
+        assert!(serde_json::to_value(ready).expect("serialize")["copies"].is_null());
 
         let promoted = promoted_ingress_status(&header, &tip(33_958), 33_958);
         assert_eq!(promoted.promotion_height, Some(33_958));
@@ -751,6 +788,7 @@ mod tests {
         assert!(promoted.requirements.is_none());
         assert!(promoted.remaining.is_none());
         assert!(promoted.proof_requirements_met.is_none());
+        assert!(promoted.copies.is_none());
 
         let promoted_json = serde_json::to_value(&promoted).expect("serialize promoted");
         assert_eq!(promoted_json["promotionHeight"], "33958");
@@ -767,6 +805,8 @@ mod tests {
         assert!(promoted_json["proofRequirementsMet"].is_null());
         assert!(promoted_json.get("requirements").is_some());
         assert!(promoted_json["requirements"].is_null());
+        assert!(promoted_json.get("copies").is_some());
+        assert!(promoted_json["copies"].is_null());
         let promoted_parsed: IngressStatus =
             serde_json::from_value(promoted_json).expect("promoted round trip");
         assert_eq!(promoted_parsed, promoted);
