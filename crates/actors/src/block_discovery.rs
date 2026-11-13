@@ -1,7 +1,8 @@
 use crate::{
     block_tree_service::BlockTreeServiceMessage,
-    block_validation::{PreValidationError, prevalidate_block, required_ingress_proofs_total},
-    ingress_proof_copies::{CopyRuleError, ingress_proof_chain_decode_limit, split_into_copies},
+    block_validation::{
+        PreValidationError, decode_publish_ingress_proof_groups, prevalidate_block,
+    },
     mempool_guard::MempoolReadGuard,
     services::ServiceSenders,
 };
@@ -432,54 +433,16 @@ impl BlockDiscoveryServiceInner {
             return Err(BlockDiscoveryError::MissingTransactions(missing_txs));
         }
 
-        let required_copies = required_ingress_proofs_total(
-            &config.consensus.hardforks,
-            new_block_header.timestamp_secs(),
-            &parent_epoch_snapshot,
-        );
-        let max_proofs_per_unassigned_copy = config
+        let max_ingress_proofs_per_commitment = config
             .consensus
             .hardforks
-            .max_proofs_per_unassigned_copy_at(new_block_header.timestamp_secs());
-        let proof_list = publish_ledger
-            .proofs
-            .as_ref()
-            .map_or(&[][..], |proofs| proofs.0.as_slice());
-        if !publish_txs.is_empty() && publish_ledger.proofs.is_none() {
-            return Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::IngressProofsMissing,
-            ));
-        }
-        let tx_headers = publish_txs
-            .iter()
-            .map(|tx| (tx.id, tx.data_tree_root, tx.data_size))
-            .collect::<Vec<_>>();
-        let decoded_ingress_proofs = split_into_copies(
-            proof_list,
-            &tx_headers,
-            usize::from(required_copies),
-            |chunk_count| {
-                ingress_proof_chain_decode_limit(
-                    chunk_count,
-                    parent_epoch_snapshot.partition_chunks(),
-                    usize::from(max_proofs_per_unassigned_copy),
-                )
-            },
-            config.consensus.chunk_size,
+            .max_ingress_proofs_per_commitment_at(new_block_header.timestamp_secs());
+        let decoded_ingress_proofs = decode_publish_ingress_proof_groups(
+            publish_ledger,
+            publish_txs,
+            max_ingress_proofs_per_commitment,
         )
-        .map_err(|rule| {
-            let tx_id = match &rule {
-                CopyRuleError::ChunkCountTooLarge { tx_id }
-                | CopyRuleError::ChainNeverReachesEnd { tx_id, .. }
-                | CopyRuleError::ChainTooLong { tx_id, .. }
-                | CopyRuleError::ProofForAnotherTx { tx_id, .. } => *tx_id,
-                _ => publish_txs.last().map_or(H256::zero(), |tx| tx.id),
-            };
-            BlockDiscoveryError::BlockValidationError(PreValidationError::IngressProofCopyRule {
-                tx_id,
-                rule,
-            })
-        })?;
+        .map_err(BlockDiscoveryError::BlockValidationError)?;
 
         let binding = new_block_header.get_data_ledger_tx_ids().map_err(|e| {
             BlockDiscoveryError::BlockValidationError(
@@ -778,9 +741,10 @@ impl BlockDiscoveryServiceInner {
         }
 
         // and for ingress proofs
-        for (tx_header, decoded) in publish_txs.iter().zip(&decoded_ingress_proofs) {
+        for group in &decoded_ingress_proofs {
+            let promotion_target_id = publish_txs[group.tx_indices[0]].id;
             // Validate the anchors (bounded by the ingress-proof window)
-            for proof in decoded.proofs {
+            for proof in group.proofs {
                 if !anchor_valid_for(&proof.anchor, min_ingress_proof_anchor_height)? {
                     info!(
                         "valid anchor blocks: {:?},  bt_finished_height {} min_ingress_proof_anchor_height {} anchor {}, ID {}",
@@ -792,7 +756,7 @@ impl BlockDiscoveryServiceInner {
                     );
                     return Err(BlockDiscoveryError::InvalidAnchor {
                         item_type: AnchorItemType::IngressProof {
-                            promotion_target_id: tx_header.id,
+                            promotion_target_id,
                             id: proof.id(),
                         },
                         anchor: proof.anchor,

@@ -1190,7 +1190,7 @@ async fn get_publish_txs_and_proofs(
                 .config
                 .consensus
                 .hardforks
-                .max_proofs_per_unassigned_copy_at(current_timestamp);
+                .max_ingress_proofs_per_commitment_at(current_timestamp);
             let requirement = required_copy_counts(
                 usize::from(required_copies),
                 usize::from(

@@ -1,6 +1,6 @@
 use crate::block_tree_service::ReorgEvent;
 use crate::chunk_ingress_service::ChunkIngressMessage;
-use crate::ingress_proof_copies::{ingress_proof_chain_decode_limit, split_into_copies};
+use crate::ingress_proof_coverage::split_into_groups;
 use crate::mempool_service::{Inner, MempoolError, TxIngressError};
 use eyre::OptionExt as _;
 use irys_database::db::DatabaseProviderCacheExt as _;
@@ -16,36 +16,20 @@ fn best_effort_reorg_tx_proof_count(
     proofs: &[IngressProof],
     tx_headers: &[(H256, DataTreeRoot, u64)],
     txid: H256,
-    required_copies: Option<u8>,
-    partition_chunks: Option<u64>,
-    max_proofs_per_unassigned_copy: u8,
-    chunk_size: u64,
+    max_ingress_proofs_per_commitment: u16,
 ) -> usize {
-    let Some(required_copies) = required_copies else {
-        return proofs.len();
-    };
-    let Some(partition_chunks) = partition_chunks else {
-        return proofs.len();
-    };
-    split_into_copies(
+    split_into_groups(
         proofs,
         tx_headers,
-        usize::from(required_copies),
-        |chunk_count| {
-            ingress_proof_chain_decode_limit(
-                chunk_count,
-                partition_chunks,
-                usize::from(max_proofs_per_unassigned_copy),
-            )
-        },
-        chunk_size,
+        usize::from(max_ingress_proofs_per_commitment),
     )
     .ok()
-    .and_then(|decoded| {
-        decoded
+    .and_then(|groups| {
+        let tx_index = tx_headers.iter().position(|(id, _, _)| *id == txid)?;
+        groups
             .into_iter()
-            .find(|decoded_tx| decoded_tx.tx_id == txid)
-            .map(|decoded_tx| decoded_tx.proofs.len())
+            .find(|group| group.tx_indices.contains(&tx_index))
+            .map(|group| group.proofs.len())
     })
     .unwrap_or(proofs.len())
 }
@@ -935,12 +919,6 @@ impl Inner {
                 let publish_txs = promoted_in_block
                     .transactions()
                     .get_ledger_txs(DataLedger::Publish);
-                let parent_partition_chunks = {
-                    let tree = self.block_tree_read_guard.read();
-                    tree.blocks
-                        .get(&header.previous_block_hash)
-                        .map(|parent| parent.epoch_snapshot.partition_chunks())
-                };
                 let tx_headers = publish_txs
                     .iter()
                     .map(|publish_tx| {
@@ -955,19 +933,16 @@ impl Inner {
                     .proofs
                     .as_ref()
                     .map_or(&[][..], |proofs| proofs.0.as_slice());
-                let max_proofs_per_unassigned_copy = self
+                let max_ingress_proofs_per_commitment = self
                     .config
                     .consensus
                     .hardforks
-                    .max_proofs_per_unassigned_copy_at(header.timestamp_secs());
+                    .max_ingress_proofs_per_commitment_at(header.timestamp_secs());
                 let tx_proof_count = best_effort_reorg_tx_proof_count(
                     proofs,
                     &tx_headers,
                     *txid,
-                    publish_ledger.required_proof_count,
-                    parent_partition_chunks,
-                    max_proofs_per_unassigned_copy,
-                    self.config.consensus.chunk_size,
+                    max_ingress_proofs_per_commitment,
                 );
 
                 // Set promoted_height in metadata (in-memory only)
@@ -1006,12 +981,12 @@ mod tests {
     use super::best_effort_reorg_tx_proof_count;
 
     #[test]
-    fn missing_parent_snapshot_falls_back_to_the_flat_proof_count() {
+    fn malformed_groups_fall_back_to_the_flat_proof_count() {
         let txid = H256::repeat_byte(3);
         let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
         let proofs = vec![IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
-            data_tree_root,
+            data_tree_root: DataTreeRoot(H256::repeat_byte(7)),
             data_size: 10,
             chunk_start: 0,
             chunk_end: 1,
@@ -1021,16 +996,41 @@ mod tests {
         })];
 
         assert_eq!(
-            best_effort_reorg_tx_proof_count(
-                &proofs,
-                &[(txid, data_tree_root, 10)],
-                txid,
-                Some(1),
-                None,
-                8,
-                10,
-            ),
+            best_effort_reorg_tx_proof_count(&proofs, &[(txid, data_tree_root, 10)], txid, 80,),
             proofs.len()
+        );
+    }
+
+    #[test]
+    fn reorg_proof_count_is_the_shared_group_length() {
+        let first_txid = H256::repeat_byte(8);
+        let second_txid = H256::repeat_byte(9);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(10));
+        let proof = |chunk_start, chunk_end| {
+            IngressProof::V2(IngressProofV2 {
+                signature: Default::default(),
+                data_tree_root,
+                data_size: 10,
+                chunk_start,
+                chunk_end,
+                proof: H256::repeat_byte(11),
+                chain_id: 1,
+                anchor: H256::repeat_byte(12),
+            })
+        };
+        let proofs = vec![proof(0, 5), proof(5, 10)];
+        let tx_headers = vec![
+            (first_txid, data_tree_root, 10),
+            (second_txid, data_tree_root, 10),
+        ];
+
+        assert_eq!(
+            best_effort_reorg_tx_proof_count(&proofs, &tx_headers, first_txid, 80),
+            2
+        );
+        assert_eq!(
+            best_effort_reorg_tx_proof_count(&proofs, &tx_headers, second_txid, 80),
+            2
         );
     }
 }

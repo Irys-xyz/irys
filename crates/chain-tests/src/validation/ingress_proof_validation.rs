@@ -6,7 +6,7 @@ use irys_actors::{
     block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
     block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
     block_validation::{PreValidationError, ValidationError},
-    ingress_proof_copies::CopyRuleError,
+    ingress_proof_coverage::CoverageRuleError,
     shadow_tx_generator::PublishLedgerWithTxs,
 };
 use irys_database::db::DatabaseProviderCacheExt as _;
@@ -297,8 +297,8 @@ async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
     assert!(matches!(
         result,
         Err(BlockDiscoveryError::BlockValidationError(
-            PreValidationError::IngressProofCopyRule {
-                rule: CopyRuleError::ChainNeverReachesEnd { .. },
+            PreValidationError::IngressProofCoverageRule {
+                rule: CoverageRuleError::ChunkUnderCovered { .. },
                 ..
             }
         ))
@@ -451,8 +451,8 @@ async fn block_with_too_few_assigned_copies_is_rejected() -> eyre::Result<()> {
         |error| {
             matches!(
                 error,
-                ValidationError::PreValidation(PreValidationError::IngressProofCopyRule {
-                    rule: CopyRuleError::AssignedSignerNotOnSlot { .. },
+                ValidationError::PreValidation(PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::AssigneeRuleNotMet { .. },
                     ..
                 })
             )

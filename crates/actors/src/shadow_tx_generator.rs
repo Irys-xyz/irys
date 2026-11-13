@@ -478,7 +478,7 @@ impl<'a> ShadowTxGenerator<'a> {
             epoch_snapshot.partition_chunks(),
             config
                 .hardforks
-                .max_proofs_per_unassigned_copy_at(block_timestamp_secs),
+                .max_ingress_proofs_per_commitment_at(block_timestamp_secs),
             config.chunk_size,
         )
         .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;

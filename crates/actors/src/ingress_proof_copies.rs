@@ -88,7 +88,7 @@ pub(super) fn local_assigned_ranges_for_generation(
                 config
                     .consensus
                     .hardforks
-                    .max_proofs_per_unassigned_copy_at(requirement_timestamp),
+                    .max_ingress_proofs_per_commitment_at(requirement_timestamp),
             ),
         );
         if requirement.required_assigned_copies == 0 {

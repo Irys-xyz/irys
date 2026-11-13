@@ -440,7 +440,7 @@ fn assert_promoted_tx_proofs(
                     .consensus_config()
                     .hardforks
                     .frontier
-                    .max_proofs_per_unassigned_copy,
+                    .max_ingress_proofs_per_commitment,
             )
         },
         network.config.consensus_config().chunk_size,
@@ -653,7 +653,7 @@ async fn promote_straddling_target(
                 .consensus_config()
                 .hardforks
                 .frontier
-                .max_proofs_per_unassigned_copy,
+                .max_ingress_proofs_per_commitment,
         ),
     )
     .required_assigned_copies;
@@ -889,7 +889,7 @@ async fn slow_heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() ->
                 .consensus_config()
                 .hardforks
                 .frontier
-                .max_proofs_per_unassigned_copy,
+                .max_ingress_proofs_per_commitment,
         ),
     )
     .required_assigned_copies;

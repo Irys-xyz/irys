@@ -896,7 +896,7 @@ impl ConsensusConfig {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 10,
-                    max_proofs_per_unassigned_copy: 8,
+                    max_ingress_proofs_per_commitment: 80,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 // Aurora hardfork - deprecates V1 commitment transactions
@@ -1061,7 +1061,7 @@ impl ConsensusConfig {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
-                    max_proofs_per_unassigned_copy: 8,
+                    max_ingress_proofs_per_commitment: 80,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1192,7 +1192,7 @@ impl ConsensusConfig {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 3,
-                    max_proofs_per_unassigned_copy: 8,
+                    max_ingress_proofs_per_commitment: 80,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1352,7 +1352,7 @@ mod tests {
         // update this snapshot.
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("HUHSzLaMW3swohUiP6oRha4W8Zi8Ep8K2wMPFVbWUYwZ"), // spellchecker:disable-line
+            H256::from_base58("Rie1Si53Rpq18pruHWCRuuXrNrk16oMCraUV6EN9V3c"), // spellchecker:disable-line
             "mainnet consensus-config hash snapshot changed"
         );
     }
@@ -1370,7 +1370,7 @@ mod tests {
         );
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("6e2FraKjE98awsxnvJyS7avvw5vT6wPhHhYdKGhTYher"), // spellchecker:disable-line
+            H256::from_base58("4iNhv6BX2FKg9Xvh3MphXoTg1q6DXQtwUyZEhpi1bkro"), // spellchecker:disable-line
             "testnet consensus-config hash snapshot changed"
         );
     }
@@ -1600,7 +1600,7 @@ mod tests {
     #[test]
     fn test_consensus_hash_regression() {
         let config = ConsensusConfig::testing();
-        let expected_hash = H256::from_base58("7k2JzePGY9Q3uDT43jeY6nPwsR8mNCNJiNXVgv6Wd4V1");
+        let expected_hash = H256::from_base58("E25Xrzcn3DncdM9znwFG54HQhxCda3tri2C8D64nDJhL");
         assert_eq!(
             config.keccak256_hash(),
             expected_hash,

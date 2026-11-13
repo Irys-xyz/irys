@@ -291,7 +291,7 @@ fn assess_copy_counts(
             .config
             .consensus
             .hardforks
-            .max_proofs_per_unassigned_copy_at(query.requirement_timestamp),
+            .max_ingress_proofs_per_commitment_at(query.requirement_timestamp),
     );
     let requirement = required_copy_counts(
         usize::try_from(required_total)?,

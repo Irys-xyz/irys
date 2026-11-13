@@ -1128,7 +1128,7 @@ async fn block_with_invalid_last_epoch_hash_gets_rejected() -> eyre::Result<()> 
 #[test_log::test(tokio::test)]
 async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<()> {
     use irys_actors::block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl};
-    use irys_actors::ingress_proof_copies::CopyRuleError;
+    use irys_actors::ingress_proof_coverage::CoverageRuleError;
     use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
     use irys_types::{
         IngressProofsList, U256,
@@ -1361,8 +1361,8 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
         matches!(
             result,
             Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::IngressProofCopyRule {
-                    rule: CopyRuleError::OverlappingProofsForSigner { .. },
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::OverlappingProofsForSigner { .. },
                     ..
                 }
             ))
