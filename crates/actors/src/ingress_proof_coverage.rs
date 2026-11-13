@@ -691,14 +691,14 @@ mod tests {
     #[test]
     fn assignee_priority_applies_only_in_its_own_slot() {
         let a = address(1);
-        let m = address(2);
-        let x = address(3);
+        let m = address(3);
+        let x = address(2);
         let tx_id = H256::repeat_byte(1);
         let key_a = ingress_proof_credit_order_key(a, tx_id);
         let key_m = ingress_proof_credit_order_key(m, tx_id);
         let key_x = ingress_proof_credit_order_key(x, tx_id);
-        assert!(key_m < key_x);
-        assert!(key_x < key_a);
+        assert!(key_x < key_m);
+        assert!(key_m < key_a);
         let proofs = vec![
             proof(data_tree_root(1), 10, 0, 5),
             proof(data_tree_root(1), 10, 0, 10),
@@ -719,7 +719,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(credited, vec![5, 10, 5]);
+        assert_eq!(credited, vec![5, 5, 10]);
     }
 
     #[test]
