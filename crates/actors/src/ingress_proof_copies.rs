@@ -4,52 +4,7 @@ use irys_domain::EpochSnapshot;
 use irys_types::{Config, DataTreeRoot, H256, IngressProof, IrysAddress, U256, UnixTimestamp};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotRange {
-    pub slot_index: u64,
-    pub chunk_start: u32,
-    pub chunk_end: u32,
-}
-
-pub fn touched_slot_ranges(
-    submit_start_offset: u64,
-    chunk_count: u32,
-    partition_chunks: u64,
-) -> Vec<SlotRange> {
-    if chunk_count == 0 || partition_chunks == 0 {
-        return Vec::new();
-    }
-
-    let mut ranges = Vec::new();
-    let mut slot_index = submit_start_offset / partition_chunks;
-    let mut chunks_remaining = u64::from(chunk_count);
-    let mut chunk_start = 0_u32;
-    let mut chunks_in_slot =
-        (partition_chunks - submit_start_offset % partition_chunks).min(chunks_remaining);
-
-    loop {
-        let chunk_end = chunk_start + u32::try_from(chunks_in_slot).unwrap_or(chunk_count);
-        if chunk_start < chunk_end {
-            ranges.push(SlotRange {
-                slot_index,
-                chunk_start,
-                chunk_end,
-            });
-        }
-        chunks_remaining -= chunks_in_slot;
-        if chunks_remaining == 0 {
-            break;
-        }
-        let Some(next_slot_index) = slot_index.checked_add(1) else {
-            return Vec::new();
-        };
-        slot_index = next_slot_index;
-        chunk_start = chunk_end;
-        chunks_in_slot = partition_chunks.min(chunks_remaining);
-    }
-
-    ranges
-}
+pub use crate::ingress_proof_coverage::{SlotRange, touched_slot_ranges};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyRequirement {
@@ -677,87 +632,8 @@ mod tests {
     }
 
     #[test]
-    fn one_slot_tx() {
-        assert_eq!(
-            touched_slot_ranges(2, 3, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 3,
-            }]
-        );
-    }
-
-    #[test]
-    fn tx_starting_on_a_slot_boundary_uses_the_next_slot() {
-        assert_eq!(
-            touched_slot_ranges(10, 4, 10),
-            vec![SlotRange {
-                slot_index: 1,
-                chunk_start: 0,
-                chunk_end: 4,
-            }]
-        );
-    }
-
-    #[test]
     fn slot_index_overflow_returns_no_ranges() {
         assert!(touched_slot_ranges(u64::MAX, 2, 1).is_empty());
-    }
-
-    #[test]
-    fn two_slot_tx_split_at_the_boundary() {
-        assert_eq!(
-            touched_slot_ranges(8, 4, 10),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 2,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 2,
-                    chunk_end: 4,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn three_slot_tx_max_size() {
-        assert_eq!(
-            touched_slot_ranges(3, 8, 4),
-            vec![
-                SlotRange {
-                    slot_index: 0,
-                    chunk_start: 0,
-                    chunk_end: 1,
-                },
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 1,
-                    chunk_end: 5,
-                },
-                SlotRange {
-                    slot_index: 2,
-                    chunk_start: 5,
-                    chunk_end: 8,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn tx_ending_on_a_slot_boundary_touches_no_empty_slot() {
-        assert_eq!(
-            touched_slot_ranges(8, 2, 10),
-            vec![SlotRange {
-                slot_index: 0,
-                chunk_start: 0,
-                chunk_end: 2,
-            }]
-        );
     }
 
     #[test]
