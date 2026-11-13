@@ -1568,7 +1568,6 @@ pub fn generate_ingress_proof(
     new_anchor_height: Option<u64>,
     minimum_valid_anchor_height: u64,
     reanchor_margin: u64,
-    max_proofs_per_unassigned_copy: u8,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
 ) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
     let cached_data_root = db
@@ -1605,7 +1604,6 @@ pub fn generate_ingress_proof(
             new_anchor_height,
             minimum_valid_anchor_height,
             reanchor_margin,
-            max_proofs_per_unassigned_copy,
             anchor_height,
         )
     })?;

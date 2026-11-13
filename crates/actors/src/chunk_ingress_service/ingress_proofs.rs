@@ -293,11 +293,6 @@ impl ChunkIngressServiceInner {
                     new_anchor_height,
                     minimum_valid_anchor_height,
                     anchor_expiry_depth / 2,
-                    self.config
-                        .consensus
-                        .hardforks
-                        .frontier
-                        .max_proofs_per_unassigned_copy,
                     |anchor| {
                         crate::anchor_validation::get_anchor_height(
                             &self.block_tree_read_guard,
@@ -636,11 +631,6 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
         new_anchor_height,
         latest_height.saturating_sub(anchor_expiry_depth),
         anchor_expiry_depth / 2,
-        config
-            .consensus
-            .hardforks
-            .frontier
-            .max_proofs_per_unassigned_copy,
         |stored_anchor| {
             crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
         },
@@ -709,11 +699,6 @@ pub fn reanchor_and_store_ingress_proof(
         Some(latest_height),
         latest_height.saturating_sub(anchor_expiry_depth),
         anchor_expiry_depth / 2,
-        config
-            .consensus
-            .hardforks
-            .frontier
-            .max_proofs_per_unassigned_copy,
         |stored_anchor| {
             crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
         },
@@ -1415,12 +1400,7 @@ mod ingest_tests {
             .build();
         let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
-        let maximum_proofs = inner
-            .config
-            .consensus
-            .hardforks
-            .frontier
-            .max_proofs_per_unassigned_copy;
+        let maximum_proofs = irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
         let data_tree_root = irys_types::DataTreeRoot(H256::random());
         let data_size = u64::from(maximum_proofs + 1) * inner.config.consensus.chunk_size;
         let first = signed_proof(

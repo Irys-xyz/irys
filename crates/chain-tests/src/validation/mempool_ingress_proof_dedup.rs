@@ -255,7 +255,6 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                     Some(u64::MAX),
                     0,
                     0,
-                    8,
                     |_| Ok(Some(0)),
                 )?;
             }

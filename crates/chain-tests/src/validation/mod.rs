@@ -1324,7 +1324,6 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
                     Some(u64::MAX),
                     0,
                     0,
-                    8,
                     |_| Ok(Some(0)),
                 )?;
             }

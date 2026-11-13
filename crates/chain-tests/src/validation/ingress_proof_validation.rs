@@ -608,7 +608,6 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
             Some(u64::MAX),
             0,
             0,
-            8,
             |_| Ok(Some(0)),
         )
     })?;

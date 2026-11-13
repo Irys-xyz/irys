@@ -117,7 +117,6 @@ async fn stale_txid_in_cached_data_root_blocks_block_production() -> eyre::Resul
             Some(u64::MAX),
             0,
             0,
-            8,
             |_| Ok(Some(0)),
         )
     })?;
@@ -324,7 +323,6 @@ async fn slow_heavy_stale_txid_in_cached_data_root_does_not_block_after_fix() ->
             Some(u64::MAX),
             0,
             0,
-            8,
             |_| Ok(Some(0)),
         )
     })?;

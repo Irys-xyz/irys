@@ -3081,7 +3081,6 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
             Some(1),
             0,
             0,
-            8,
             |_| Ok(Some(0)),
         )?;
         Ok(())

@@ -150,7 +150,6 @@ async fn heavy_producer_drops_publish_candidate_whose_submit_storage_expired() -
                 Some(u64::MAX),
                 0,
                 0,
-                8,
                 |_| Ok(Some(0)),
             )?;
             Ok(())

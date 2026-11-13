@@ -2161,6 +2161,8 @@ pub enum StoreOutcome {
     RejectedOverLimit,
 }
 
+pub const MAX_STORED_INGRESS_PROOFS_PER_SIGNER: u8 = 8;
+
 pub fn store_ingress_proof(
     db: &DatabaseProvider,
     ingress_proof: &IngressProof,
@@ -2169,7 +2171,6 @@ pub fn store_ingress_proof(
     new_anchor_height: Option<u64>,
     minimum_valid_anchor_height: u64,
     reanchor_margin: u64,
-    max_proofs_per_unassigned_copy: u8,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
 ) -> eyre::Result<StoreOutcome> {
     use crate::db::DatabaseProviderCacheExt as _;
@@ -2182,7 +2183,6 @@ pub fn store_ingress_proof(
             new_anchor_height,
             minimum_valid_anchor_height,
             reanchor_margin,
-            max_proofs_per_unassigned_copy,
             anchor_height,
         )
     })
@@ -2196,7 +2196,6 @@ pub fn store_ingress_proof_checked(
     new_anchor_height: Option<u64>,
     minimum_valid_anchor_height: u64,
     reanchor_margin: u64,
-    max_proofs_per_unassigned_copy: u8,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
 ) -> eyre::Result<StoreOutcome> {
     store_ingress_proof_for_address_checked(
@@ -2207,7 +2206,6 @@ pub fn store_ingress_proof_checked(
         new_anchor_height,
         minimum_valid_anchor_height,
         reanchor_margin,
-        max_proofs_per_unassigned_copy,
         anchor_height,
     )
 }
@@ -2220,7 +2218,6 @@ fn store_ingress_proof_for_address_checked(
     new_anchor_height: Option<u64>,
     minimum_valid_anchor_height: u64,
     reanchor_margin: u64,
-    max_proofs_per_unassigned_copy: u8,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
 ) -> eyre::Result<StoreOutcome> {
     let data_commitment = ingress_proof.data_commitment(geometry)?;
@@ -2248,60 +2245,93 @@ fn store_ingress_proof_for_address_checked(
         existing_proofs.push(proof);
     }
 
-    let mut proofs_to_replace = Vec::new();
-    for existing in &existing_proofs {
+    let stored_anchor_heights = existing_proofs
+        .iter()
+        .map(|existing| anchor_height(existing.proof.anchor))
+        .collect::<eyre::Result<Vec<_>>>()?;
+    let mut replace = vec![false; existing_proofs.len()];
+    for (index, existing) in existing_proofs.iter().enumerate() {
         let old = &existing.proof;
-        let same_key_different_range = ingress_proof.chunk_start == old.chunk_start
-            && ingress_proof.chunk_end != old.chunk_end;
+        let ranges_overlap =
+            ingress_proof.chunk_start < old.chunk_end && old.chunk_start < ingress_proof.chunk_end;
+        if !ranges_overlap {
+            continue;
+        }
+
         let ranges_equal = ingress_proof.chunk_start == old.chunk_start
             && ingress_proof.chunk_end == old.chunk_end;
-        let new_strictly_contains_old = ingress_proof.chunk_start <= old.chunk_start
-            && ingress_proof.chunk_end >= old.chunk_end
-            && !ranges_equal;
-        let stored_anchor_height = anchor_height(old.anchor)?;
-        let old_is_expired =
-            stored_anchor_height.is_none_or(|height| height < minimum_valid_anchor_height);
+        let stored_anchor_height = stored_anchor_heights[index];
+        let old_is_live =
+            stored_anchor_height.is_some_and(|height| height >= minimum_valid_anchor_height);
+
+        if !old_is_live {
+            replace[index] = true;
+            continue;
+        }
 
         if ranges_equal {
             let new_anchor_is_past_margin = new_anchor_height.is_some_and(|new_height| {
-                stored_anchor_height.is_none_or(|old_height| {
+                stored_anchor_height.is_some_and(|old_height| {
                     new_height > old_height.saturating_add(reanchor_margin)
                 })
             });
             if new_anchor_is_past_margin {
-                proofs_to_replace.push(existing.clone());
+                replace[index] = true;
             } else {
                 return Ok(StoreOutcome::DroppedAsDuplicate);
             }
-        } else if old_is_expired {
-            proofs_to_replace.push(existing.clone());
-        } else if same_key_different_range || new_strictly_contains_old {
-            // A different range can invalidate slot proofs already selected
-            // for this signer. Only a strictly newer canonical anchor may
-            // change a live range; replay and same-height reorder stay inert.
-            let new_range_is_newer = new_anchor_height
-                .zip(stored_anchor_height)
-                .is_some_and(|(new_height, old_height)| new_height > old_height);
-            if new_range_is_newer {
-                proofs_to_replace.push(existing.clone());
-            } else {
-                return Ok(StoreOutcome::DroppedAsDuplicate);
-            }
+            continue;
+        }
+
+        let new_contains_old = ingress_proof.chunk_start <= old.chunk_start
+            && ingress_proof.chunk_end >= old.chunk_end;
+        let new_range_is_newer = new_anchor_height
+            .zip(stored_anchor_height)
+            .is_some_and(|(new_height, old_height)| new_height > old_height);
+        if new_contains_old && new_range_is_newer {
+            replace[index] = true;
+        } else {
+            return Ok(StoreOutcome::DroppedAsDuplicate);
         }
     }
 
-    let resulting_proof_count = existing_proofs.len() - proofs_to_replace.len() + 1;
-    if resulting_proof_count > usize::from(max_proofs_per_unassigned_copy) {
-        return Ok(StoreOutcome::RejectedOverLimit);
+    let resulting_proof_count =
+        existing_proofs.len() - replace.iter().filter(|replace| **replace).count() + 1;
+    if resulting_proof_count > usize::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER) {
+        let oldest_live = existing_proofs
+            .iter()
+            .zip(&stored_anchor_heights)
+            .enumerate()
+            .filter_map(|(index, (existing, height))| {
+                if replace[index] {
+                    return None;
+                }
+                let height = (*height)?;
+                (height >= minimum_valid_anchor_height).then_some((
+                    index,
+                    height,
+                    existing.proof.chunk_start,
+                ))
+            })
+            .min_by_key(|(_, height, chunk_start)| (*height, *chunk_start));
+        let Some((oldest_index, oldest_height, _)) = oldest_live else {
+            return Ok(StoreOutcome::RejectedOverLimit);
+        };
+        if !new_anchor_height.is_some_and(|new_height| new_height > oldest_height) {
+            return Ok(StoreOutcome::RejectedOverLimit);
+        }
+        replace[oldest_index] = true;
     }
 
-    let outcome = if proofs_to_replace.is_empty() {
-        StoreOutcome::Stored
-    } else {
+    let outcome = if replace.iter().any(|replace| *replace) {
         StoreOutcome::Replaced
+    } else {
+        StoreOutcome::Stored
     };
-    for existing in proofs_to_replace {
-        tx.delete::<IngressProofs>(data_commitment, Some(existing))?;
+    for (existing, replace) in existing_proofs.into_iter().zip(replace) {
+        if replace {
+            tx.delete::<IngressProofs>(data_commitment, Some(existing))?;
+        }
     }
 
     tx.put::<IngressProofs>(
@@ -2322,7 +2352,6 @@ pub fn store_external_ingress_proof_checked(
     new_anchor_height: Option<u64>,
     minimum_valid_anchor_height: u64,
     reanchor_margin: u64,
-    max_proofs_per_unassigned_copy: u8,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
 ) -> eyre::Result<StoreOutcome> {
     store_ingress_proof_for_address_checked(
@@ -2333,7 +2362,6 @@ pub fn store_external_ingress_proof_checked(
         new_anchor_height,
         minimum_valid_anchor_height,
         reanchor_margin,
-        max_proofs_per_unassigned_copy,
         anchor_height,
     )
 }
@@ -3488,8 +3516,8 @@ mod tests {
 
     mod ingress_proof_storage_tests {
         use super::super::{
-            StoreOutcome, delete_ingress_proof_if_unchanged, ingress_proofs_by_commitment_signer,
-            store_external_ingress_proof_checked, store_ingress_proof_checked,
+            MAX_STORED_INGRESS_PROOFS_PER_SIGNER, StoreOutcome, delete_ingress_proof_if_unchanged,
+            ingress_proofs_by_commitment_signer, store_external_ingress_proof_checked,
         };
         use crate::{
             DatabaseProvider,
@@ -3498,12 +3526,12 @@ mod tests {
             tables::{CachedDataRoots, IngressProofs},
         };
         use irys_types::{
-            ConsensusConfig, DataCommitment, DataTreeRoot, H256, IngressProof, IrysAddress,
-            data_tree::Geometry, irys::IrysSigner,
+            DataCommitment, DataTreeRoot, H256, IngressProof, IrysAddress, data_tree::Geometry,
         };
+        use proptest::prelude::*;
         use reth_db::cursor::DbDupCursorRO as _;
 
-        const MAX_PROOFS: u8 = 8;
+        const MAX_PROOFS: u8 = MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
         const MINIMUM_VALID_ANCHOR_HEIGHT: u64 = 50;
         const REANCHOR_MARGIN: u64 = 10;
 
@@ -3549,7 +3577,6 @@ mod tests {
             address: IrysAddress,
             new_anchor_height: Option<u64>,
             anchor_heights: &[(H256, u64)],
-            max_proofs: u8,
         ) -> eyre::Result<StoreOutcome> {
             db.update_cache_eyre(|tx| {
                 store_external_ingress_proof_checked(
@@ -3560,7 +3587,6 @@ mod tests {
                     new_anchor_height,
                     MINIMUM_VALID_ANCHOR_HEIGHT,
                     REANCHOR_MARGIN,
-                    max_proofs,
                     |anchor| {
                         Ok(anchor_heights.iter().find_map(|(known_anchor, height)| {
                             (*known_anchor == anchor).then_some(*height)
@@ -3570,254 +3596,244 @@ mod tests {
             })
         }
 
-        #[test]
-        fn one_signer_stores_proofs_for_two_ranges() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let first = proof(0, 2, 1);
-            let second = proof(2, 4, 2);
-
-            assert_eq!(
-                store(&db, &first, address, Some(100), &[], MAX_PROOFS)?,
-                StoreOutcome::Stored
-            );
-            assert_eq!(
-                store(
-                    &db,
-                    &second,
-                    address,
-                    Some(100),
-                    &[(first.anchor, 100)],
-                    MAX_PROOFS
-                )?,
-                StoreOutcome::Stored
-            );
-
-            let stored = db.view_cache_eyre(|tx| {
+        fn stored_proofs(
+            db: &DatabaseProvider,
+            data_commitment: DataCommitment,
+            address: IrysAddress,
+        ) -> eyre::Result<Vec<crate::tables::CompactCachedIngressProof>> {
+            db.view_cache_eyre(|tx| {
                 ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
-            assert_eq!(stored.len(), 2);
-            assert_eq!(stored[0].proof.chunk_start, 0);
-            assert_eq!(stored[1].proof.chunk_start, 2);
-            Ok(())
+            })
         }
 
         #[test]
-        fn wider_range_replaces_contained_ranges() -> eyre::Result<()> {
+        fn containing_proof_with_newer_anchor_replaces_contained() -> eyre::Result<()> {
             let (_path, db, data_commitment) = open_cache_with_data_root()?;
             let address = IrysAddress::random();
-            let first = proof(0, 2, 1);
-            let second = proof(2, 4, 2);
-            let wider = proof(0, 6, 3);
-            store(&db, &first, address, Some(100), &[], MAX_PROOFS)?;
-            store(
-                &db,
-                &second,
-                address,
-                Some(100),
-                &[(first.anchor, 100)],
-                MAX_PROOFS,
-            )?;
+            let contained = proof(5, 10, 1);
+            let containing = proof(0, 10, 2);
+            store(&db, &contained, address, Some(100), &[])?;
 
             assert_eq!(
                 store(
                     &db,
-                    &wider,
+                    &containing,
                     address,
                     Some(101),
-                    &[(first.anchor, 100), (second.anchor, 100)],
-                    MAX_PROOFS,
+                    &[(contained.anchor, 100)],
                 )?,
                 StoreOutcome::Replaced
             );
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
+            let stored = stored_proofs(&db, data_commitment, address)?;
             assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, wider);
+            assert_eq!(stored[0].proof, containing);
             Ok(())
         }
 
         #[test]
-        fn narrower_range_with_same_start_replaces() -> eyre::Result<()> {
+        fn equal_anchor_widening_is_dropped() -> eyre::Result<()> {
             let (_path, db, data_commitment) = open_cache_with_data_root()?;
             let address = IrysAddress::random();
-            let wider = proof(0, 6, 1);
-            let narrower = proof(0, 4, 2);
-            store(&db, &wider, address, Some(100), &[], MAX_PROOFS)?;
+            let contained = proof(5, 10, 1);
+            let containing = proof(0, 10, 2);
+            store(&db, &contained, address, Some(100), &[])?;
 
             assert_eq!(
                 store(
                     &db,
-                    &narrower,
-                    address,
-                    Some(101),
-                    &[(wider.anchor, 100)],
-                    MAX_PROOFS
-                )?,
-                StoreOutcome::Replaced
-            );
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, narrower);
-            Ok(())
-        }
-
-        #[test]
-        fn contained_different_start_is_stored_beside_wider_range() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let wider = proof(1, 6, 1);
-            let contained = proof(3, 6, 2);
-            store(&db, &wider, address, Some(100), &[], MAX_PROOFS)?;
-
-            assert_eq!(
-                store(
-                    &db,
-                    &contained,
+                    &containing,
                     address,
                     Some(100),
-                    &[(wider.anchor, 100)],
-                    MAX_PROOFS,
-                )?,
-                StoreOutcome::Stored
-            );
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
-            assert_eq!(stored.len(), 2);
-            assert_eq!(stored[0].proof, wider);
-            assert_eq!(stored[1].proof, contained);
-            Ok(())
-        }
-
-        #[test]
-        fn local_store_replaces_a_different_end_at_the_same_key() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
-            let wider = proof(0, 6, 1);
-            let narrower = proof(0, 4, 2);
-            db.update_cache_eyre(|tx| {
-                assert_eq!(
-                    store_ingress_proof_checked(
-                        tx,
-                        &wider,
-                        &signer,
-                        &Geometry::TESTING,
-                        Some(100),
-                        MINIMUM_VALID_ANCHOR_HEIGHT,
-                        REANCHOR_MARGIN,
-                        1,
-                        |_| Ok(None),
-                    )?,
-                    StoreOutcome::Stored
-                );
-                assert_eq!(
-                    store_ingress_proof_checked(
-                        tx,
-                        &narrower,
-                        &signer,
-                        &Geometry::TESTING,
-                        Some(101),
-                        MINIMUM_VALID_ANCHOR_HEIGHT,
-                        REANCHOR_MARGIN,
-                        1,
-                        |anchor| Ok((anchor == wider.anchor).then_some(100)),
-                    )?,
-                    StoreOutcome::Replaced
-                );
-                Ok(())
-            })?;
-
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, signer.address())
-            })?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, narrower);
-            Ok(())
-        }
-
-        #[test]
-        fn older_wider_replay_does_not_replace_newer_slot_ranges() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
-            let address = IrysAddress::random();
-            let old_wider = proof(0, 10, 1);
-            let first_slot = proof(0, 5, 2);
-            let second_slot = proof(5, 10, 3);
-
-            assert_eq!(
-                store(&db, &old_wider, address, Some(100), &[], MAX_PROOFS)?,
-                StoreOutcome::Stored
-            );
-            assert_eq!(
-                store(
-                    &db,
-                    &first_slot,
-                    address,
-                    Some(101),
-                    &[(old_wider.anchor, 100)],
-                    MAX_PROOFS,
-                )?,
-                StoreOutcome::Replaced
-            );
-            assert_eq!(
-                store(
-                    &db,
-                    &second_slot,
-                    address,
-                    Some(101),
-                    &[(first_slot.anchor, 101)],
-                    MAX_PROOFS,
-                )?,
-                StoreOutcome::Stored
-            );
-
-            assert_eq!(
-                store(
-                    &db,
-                    &old_wider,
-                    address,
-                    Some(100),
-                    &[(first_slot.anchor, 101), (second_slot.anchor, 101)],
-                    MAX_PROOFS,
+                    &[(contained.anchor, 100)],
                 )?,
                 StoreOutcome::DroppedAsDuplicate
             );
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
-            assert_eq!(stored.len(), 2);
-            assert_eq!(stored[0].proof, first_slot);
-            assert_eq!(stored[1].proof, second_slot);
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                contained
+            );
             Ok(())
         }
 
         #[test]
-        fn same_height_different_range_is_dropped() -> eyre::Result<()> {
+        fn expired_stored_proof_does_not_block_a_partial_overlap() -> eyre::Result<()> {
             let (_path, db, data_commitment) = open_cache_with_data_root()?;
             let address = IrysAddress::random();
-            let wider = proof(0, 10, 1);
-            let first_slot = proof(0, 5, 2);
-            store(&db, &wider, address, Some(100), &[], MAX_PROOFS)?;
+            let expired = proof(0, 6, 1);
+            let partial_overlap = proof(4, 10, 2);
+            store(&db, &expired, address, Some(49), &[])?;
 
             assert_eq!(
                 store(
                     &db,
-                    &first_slot,
+                    &partial_overlap,
                     address,
-                    Some(100),
-                    &[(wider.anchor, 100)],
-                    MAX_PROOFS,
+                    Some(50),
+                    &[(expired.anchor, 49)],
+                )?,
+                StoreOutcome::Replaced
+            );
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                partial_overlap
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn noncanonical_stored_proof_does_not_block_a_partial_overlap() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let noncanonical = proof(0, 6, 1);
+            let partial_overlap = proof(4, 10, 2);
+            store(&db, &noncanonical, address, None, &[])?;
+
+            assert_eq!(
+                store(&db, &partial_overlap, address, Some(100), &[],)?,
+                StoreOutcome::Replaced
+            );
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                partial_overlap
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn equal_range_replaces_an_expired_stored_proof_inside_the_margin() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let expired = proof(0, 6, 1);
+            let replacement = proof(0, 6, 2);
+            store(&db, &expired, address, Some(49), &[])?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &replacement,
+                    address,
+                    Some(50),
+                    &[(expired.anchor, 49)],
+                )?,
+                StoreOutcome::Replaced
+            );
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                replacement
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn partial_overlap_with_newer_anchor_is_dropped() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let stored_proof = proof(0, 6, 1);
+            let partial_overlap = proof(5, 10, 2);
+            store(&db, &stored_proof, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &partial_overlap,
+                    address,
+                    Some(101),
+                    &[(stored_proof.anchor, 100)],
                 )?,
                 StoreOutcome::DroppedAsDuplicate
             );
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].proof, wider);
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                stored_proof
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn narrower_proof_replaces_after_old_anchor_expires() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let expired = proof(0, 10, 1);
+            let narrower = proof(5, 10, 2);
+            store(&db, &expired, address, Some(49), &[])?;
+
+            assert_eq!(
+                store(&db, &narrower, address, Some(50), &[(expired.anchor, 49)],)?,
+                StoreOutcome::Replaced
+            );
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                narrower
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn older_wider_proof_is_dropped() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let contained = proof(0, 5, 1);
+            let older_wider = proof(0, 10, 2);
+            store(&db, &contained, address, Some(150), &[])?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &older_wider,
+                    address,
+                    Some(100),
+                    &[(contained.anchor, 150)],
+                )?,
+                StoreOutcome::DroppedAsDuplicate
+            );
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                contained
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn partial_overlap_at_equal_height_is_dropped() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let stored_proof = proof(0, 6, 1);
+            let partial_overlap = proof(5, 10, 2);
+            store(&db, &stored_proof, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &partial_overlap,
+                    address,
+                    Some(100),
+                    &[(stored_proof.anchor, 100)],
+                )?,
+                StoreOutcome::DroppedAsDuplicate
+            );
+            assert_eq!(
+                stored_proofs(&db, data_commitment, address)?[0].proof,
+                stored_proof
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn disjoint_ranges_are_stored_side_by_side() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let first = proof(0, 3, 1);
+            let second = proof(7, 10, 2);
+            store(&db, &first, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(&db, &second, address, Some(100), &[(first.anchor, 100)],)?,
+                StoreOutcome::Stored
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].proof, first);
+            assert_eq!(stored[1].proof, second);
             Ok(())
         }
 
@@ -3828,7 +3844,7 @@ mod tests {
             let original = proof(0, 4, 1);
             let at_margin = proof(0, 4, 2);
             let past_margin = proof(0, 4, 3);
-            store(&db, &original, address, Some(100), &[], MAX_PROOFS)?;
+            store(&db, &original, address, Some(100), &[])?;
 
             assert_eq!(
                 store(
@@ -3837,7 +3853,6 @@ mod tests {
                     address,
                     Some(110),
                     &[(original.anchor, 100)],
-                    MAX_PROOFS
                 )?,
                 StoreOutcome::DroppedAsDuplicate
             );
@@ -3848,20 +3863,12 @@ mod tests {
                     address,
                     Some(111),
                     &[(original.anchor, 100)],
-                    MAX_PROOFS
                 )?,
                 StoreOutcome::Replaced
             );
             let off_canonical_reanchor = proof(0, 4, 4);
             assert_eq!(
-                store(
-                    &db,
-                    &off_canonical_reanchor,
-                    address,
-                    Some(112),
-                    &[],
-                    MAX_PROOFS,
-                )?,
+                store(&db, &off_canonical_reanchor, address, Some(112), &[],)?,
                 StoreOutcome::Replaced
             );
             let stored = db.view_cache_eyre(|tx| {
@@ -3878,17 +3885,10 @@ mod tests {
             let address = IrysAddress::random();
             let original = proof(0, 4, 1);
             let noncanonical = proof(0, 4, 2);
-            store(&db, &original, address, Some(100), &[], MAX_PROOFS)?;
+            store(&db, &original, address, Some(100), &[])?;
 
             assert_eq!(
-                store(
-                    &db,
-                    &noncanonical,
-                    address,
-                    None,
-                    &[(original.anchor, 100)],
-                    MAX_PROOFS,
-                )?,
+                store(&db, &noncanonical, address, None, &[(original.anchor, 100)],)?,
                 StoreOutcome::DroppedAsDuplicate
             );
             let stored = db.view_cache_eyre(|tx| {
@@ -3897,19 +3897,7 @@ mod tests {
             assert_eq!(stored.len(), 1);
             assert_eq!(stored[0].proof, original);
 
-            let noncanonical_replacement = proof(0, 4, 3);
-            assert_eq!(
-                store(
-                    &db,
-                    &noncanonical_replacement,
-                    address,
-                    None,
-                    &[],
-                    MAX_PROOFS,
-                )?,
-                StoreOutcome::DroppedAsDuplicate
-            );
-            let wider_replacement = proof(0, 6, 4);
+            let wider_replacement = proof(0, 6, 3);
             assert_eq!(
                 store(
                     &db,
@@ -3917,7 +3905,6 @@ mod tests {
                     address,
                     None,
                     &[(original.anchor, 100)],
-                    MAX_PROOFS,
                 )?,
                 StoreOutcome::DroppedAsDuplicate
             );
@@ -3931,15 +3918,8 @@ mod tests {
             let first = proof(0, 2, 1);
             let second = proof(2, 4, 2);
             let replacement = proof(0, 2, 3);
-            store(&db, &first, address, Some(100), &[], MAX_PROOFS)?;
-            store(
-                &db,
-                &second,
-                address,
-                Some(100),
-                &[(first.anchor, 100)],
-                MAX_PROOFS,
-            )?;
+            store(&db, &first, address, Some(100), &[])?;
+            store(&db, &second, address, Some(100), &[(first.anchor, 100)])?;
 
             db.update_cache_eyre(|tx| {
                 let error = store_external_ingress_proof_checked(
@@ -3950,7 +3930,6 @@ mod tests {
                     Some(111),
                     MINIMUM_VALID_ANCHOR_HEIGHT,
                     REANCHOR_MARGIN,
-                    MAX_PROOFS,
                     |_| Err(eyre::eyre!("anchor lookup failed")),
                 )
                 .expect_err("anchor lookup error must be returned");
@@ -3970,32 +3949,90 @@ mod tests {
         }
 
         #[test]
-        fn per_signer_limit_rejects_one_more() -> eyre::Result<()> {
+        fn signer_at_limit_replaces_its_oldest_proof_with_a_newer_anchor() -> eyre::Result<()> {
             let (_path, db, data_commitment) = open_cache_with_data_root()?;
             let address = IrysAddress::random();
-            let first = proof(0, 1, 1);
-            let second = proof(2, 3, 2);
-            let rejected = proof(4, 5, 3);
-            store(&db, &first, address, Some(100), &[], 2)?;
-            store(&db, &second, address, Some(100), &[(first.anchor, 100)], 2)?;
+            let mut anchor_heights = Vec::new();
+            for index in 0..MAX_PROOFS {
+                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let height = if index < 2 { 90 } else { 100 };
+                store(&db, &stored, address, Some(height), &anchor_heights)?;
+                anchor_heights.push((stored.anchor, height));
+            }
+            let replacement = proof(16, 17, 20);
 
             assert_eq!(
-                store(
-                    &db,
-                    &rejected,
-                    address,
-                    Some(100),
-                    &[(first.anchor, 100), (second.anchor, 100)],
-                    2,
-                )?,
+                store(&db, &replacement, address, Some(91), &anchor_heights,)?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), usize::from(MAX_PROOFS));
+            assert!(stored.iter().all(|stored| stored.proof.chunk_start != 0));
+            assert!(stored.iter().any(|stored| stored.proof == replacement));
+            Ok(())
+        }
+
+        #[test]
+        fn signer_at_limit_with_equal_anchor_is_rejected() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let mut anchor_heights = Vec::new();
+            for index in 0..MAX_PROOFS {
+                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                store(&db, &stored, address, Some(100), &anchor_heights)?;
+                anchor_heights.push((stored.anchor, 100));
+            }
+            let rejected = proof(16, 17, 20);
+
+            assert_eq!(
+                store(&db, &rejected, address, Some(100), &anchor_heights,)?,
                 StoreOutcome::RejectedOverLimit
             );
-            let stored = db.view_cache_eyre(|tx| {
-                ingress_proofs_by_commitment_signer(tx, data_commitment, address)
-            })?;
-            assert_eq!(stored.len(), 2);
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), usize::from(MAX_PROOFS));
             assert!(stored.iter().all(|stored| stored.proof != rejected));
             Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn stored_proofs_of_one_signer_never_overlap(
+                stores in prop::collection::vec((0_u32..24, 1_u32..8, 0_u64..180, any::<bool>()), 1..48)
+            ) {
+                let (_path, db, data_commitment) = open_cache_with_data_root().unwrap();
+                let address = IrysAddress::random();
+                let mut anchor_heights = Vec::new();
+
+                for (index, (chunk_start, length, height, is_canonical)) in stores.into_iter().enumerate() {
+                    let candidate = proof(chunk_start, chunk_start + length, (index + 1) as u8);
+                    let new_anchor_height = is_canonical.then_some(height);
+                    store(
+                        &db,
+                        &candidate,
+                        address,
+                        new_anchor_height,
+                        &anchor_heights,
+                    ).unwrap();
+                    if is_canonical {
+                        anchor_heights.push((candidate.anchor, height));
+                    }
+
+                    let stored = stored_proofs(&db, data_commitment, address).unwrap();
+                    for (left_index, left) in stored.iter().enumerate() {
+                        for right in &stored[left_index + 1..] {
+                            prop_assert!(
+                                left.proof.chunk_end <= right.proof.chunk_start
+                                    || right.proof.chunk_end <= left.proof.chunk_start,
+                                "overlapping ranges [{}, {}) and [{}, {})",
+                                left.proof.chunk_start,
+                                left.proof.chunk_end,
+                                right.proof.chunk_start,
+                                right.proof.chunk_end,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         #[test]
@@ -4004,15 +4041,8 @@ mod tests {
             let address = IrysAddress::random();
             let first = proof(0, 2, 1);
             let second = proof(2, 4, 2);
-            store(&db, &first, address, Some(100), &[], MAX_PROOFS)?;
-            store(
-                &db,
-                &second,
-                address,
-                Some(100),
-                &[(first.anchor, 100)],
-                MAX_PROOFS,
-            )?;
+            store(&db, &first, address, Some(100), &[])?;
+            store(&db, &second, address, Some(100), &[(first.anchor, 100)])?;
             let first_stored = db.view_cache_eyre(|tx| {
                 Ok(
                     ingress_proofs_by_commitment_signer(tx, data_commitment, address)?
