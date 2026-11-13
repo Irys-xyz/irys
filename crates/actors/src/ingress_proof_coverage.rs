@@ -693,7 +693,12 @@ mod tests {
         let a = address(1);
         let m = address(2);
         let x = address(3);
-        let tx_id = H256::repeat_byte(4);
+        let tx_id = H256::repeat_byte(1);
+        let key_a = ingress_proof_credit_order_key(a, tx_id);
+        let key_m = ingress_proof_credit_order_key(m, tx_id);
+        let key_x = ingress_proof_credit_order_key(x, tx_id);
+        assert!(key_m < key_x);
+        assert!(key_x < key_a);
         let proofs = vec![
             proof(data_tree_root(1), 10, 0, 5),
             proof(data_tree_root(1), 10, 0, 10),
@@ -714,18 +719,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(credited[0], 5);
-        assert!(credited[1] >= 5);
-        assert!(credited[2] >= 5);
-        let slot_two_winner = if ingress_proof_credit_order_key(m, tx_id)
-            < ingress_proof_credit_order_key(x, tx_id)
-        {
-            1
-        } else {
-            2
-        };
-        assert_eq!(credited[slot_two_winner], 10);
-        assert_eq!(credited.iter().sum::<u64>(), 20);
+        assert_eq!(credited, vec![5, 10, 5]);
     }
 
     #[test]
@@ -955,50 +949,52 @@ mod tests {
     fn proof_credited_only_in_second_tx_is_not_idle() {
         let x = address(20);
         let y = address(21);
-        let (first_tx_id, second_tx_id) = rotating_tx_ids(x, y);
         let proofs = vec![
             proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_tree_root(1), 10, 5, 10),
         ];
         let group = group(&proofs);
-        let ranges = touched_slot_ranges(0, 10, 10);
-        let requirement = CoverageRequirement {
-            required_count: 1,
-            required_assignee_counts: vec![0],
-        };
+        let first_ranges = touched_slot_ranges(30, 10, 10);
+        let second_ranges = touched_slot_ranges(25, 10, 10);
         let first = credit_tx(
-            first_tx_id,
+            H256::repeat_byte(1),
             10,
             1,
             &group,
             &[x, y],
-            &ranges,
-            &[BTreeSet::new()],
-            &requirement,
+            &first_ranges,
+            &[addresses(&[x])],
+            &CoverageRequirement {
+                required_count: 1,
+                required_assignee_counts: vec![1],
+            },
         )
         .unwrap();
         let second = credit_tx(
-            second_tx_id,
+            H256::repeat_byte(2),
             10,
             1,
             &group,
             &[x, y],
-            &ranges,
-            &[BTreeSet::new()],
-            &requirement,
+            &second_ranges,
+            &[addresses(&[x]), addresses(&[y])],
+            &CoverageRequirement {
+                required_count: 1,
+                required_assignee_counts: vec![1, 1],
+            },
         )
         .unwrap();
+        assert_eq!(first_ranges.len(), 1);
+        assert_eq!(second_ranges.len(), 2);
+        assert_eq!(first, vec![10, 0]);
+        assert_eq!(second, vec![5, 5]);
         check_no_idle_proofs(0, &[first.clone(), second]).unwrap();
 
-        let idle_proof_index = first
-            .iter()
-            .position(|&credited| credited == 0)
-            .expect("one proof must lose the first tx's credit order");
         assert_eq!(
             check_no_idle_proofs(0, &[first.clone(), first]),
             Err(CoverageRuleError::IdleProof {
                 group_index: 0,
-                proof_index: idle_proof_index,
+                proof_index: 1,
             })
         );
     }
@@ -1227,20 +1223,31 @@ mod tests {
     proptest! {
         #[test]
         fn credit_tx_conserves_bytes(
-            chunk_count in 1_u32..40,
+            chunk_count in 2_u32..40,
             required_count in 1_usize..6,
+            split_seed in any::<u32>(),
             extra_ranges in proptest::collection::vec((0_u32..40, 0_u32..40), 0..6),
             tx_byte in any::<u8>(),
+            assignee_seed in any::<u8>(),
+            chunk_size in 1_u64..8,
+            last_chunk_seed in any::<u64>(),
         ) {
-            let data_size = u64::from(chunk_count);
-            let mut entries = (0..required_count)
-                .map(|index| {
-                    (
-                        proof(data_tree_root(1), data_size, 0, chunk_count),
-                        address(u8::try_from(index + 1).unwrap()),
-                    )
-                })
-                .collect::<Vec<_>>();
+            let last_chunk_bytes = last_chunk_seed % chunk_size + 1;
+            let data_size = u64::from(chunk_count - 1) * chunk_size + last_chunk_bytes;
+            let mut entries = Vec::new();
+            for layer in 0..required_count {
+                let layer = u32::try_from(layer).unwrap();
+                let split = split_seed.wrapping_add(layer.wrapping_mul(17))
+                    % (chunk_count - 1)
+                    + 1;
+                for (chunk_start, chunk_end) in [(0, split), (split, chunk_count)] {
+                    let signer = address(u8::try_from(entries.len() + 1).unwrap());
+                    entries.push((
+                        proof(data_tree_root(1), data_size, chunk_start, chunk_end),
+                        signer,
+                    ));
+                }
+            }
             for (index, (first, second)) in extra_ranges.into_iter().enumerate() {
                 let first = first % chunk_count;
                 let second = second % chunk_count;
@@ -1248,7 +1255,7 @@ mod tests {
                 let chunk_end = first.max(second) + 1;
                 entries.push((
                     proof(data_tree_root(1), data_size, chunk_start, chunk_end),
-                    address(u8::try_from(required_count + index + 1).unwrap()),
+                    address(u8::try_from(required_count * 2 + index + 1).unwrap()),
                 ));
             }
             entries.sort_by_key(|(proof, signer)| (proof.chunk_start, *signer));
@@ -1260,42 +1267,104 @@ mod tests {
                 tx_indices: vec![0],
             };
             let ranges = touched_slot_ranges(0, chunk_count, 10);
+            let slot_assignees = ranges.iter().enumerate()
+                .map(|(slot_offset, _)| {
+                    signers.iter().enumerate()
+                        .filter_map(|(proof_index, &signer)| {
+                            let selection = proof_index
+                                .wrapping_add(slot_offset)
+                                .wrapping_add(usize::from(assignee_seed));
+                            (selection % 3 != 0).then_some(signer)
+                        })
+                        .collect::<BTreeSet<_>>()
+                })
+                .collect::<Vec<_>>();
+            let required_assignee_counts = ranges.iter().zip(&slot_assignees)
+                .map(|(slot_range, assignees)| {
+                    group.proofs.iter().zip(&signers)
+                        .filter(|(proof, signer)| {
+                            assignees.contains(*signer)
+                                && proof.chunk_start <= slot_range.chunk_start
+                                && proof.chunk_end >= slot_range.chunk_end
+                        })
+                        .count()
+                        .min(required_count)
+                })
+                .collect::<Vec<_>>();
             let requirement = CoverageRequirement {
                 required_count,
-                required_assignee_counts: vec![0; ranges.len()],
+                required_assignee_counts,
             };
             let tx_id = H256::repeat_byte(tx_byte);
             let credited = credit_tx(
                 tx_id,
                 data_size,
-                1,
+                chunk_size,
                 &group,
                 &signers,
                 &ranges,
-                &vec![BTreeSet::new(); ranges.len()],
+                &slot_assignees,
                 &requirement,
             ).unwrap();
+
+            let credit_keys = signers.iter()
+                .map(|&signer| ingress_proof_credit_order_key(signer, tx_id))
+                .collect::<Vec<_>>();
+            let mut expected = vec![0_u64; group.proofs.len()];
+            for chunk_index in 0..chunk_count {
+                let slot_offset = ranges.iter()
+                    .position(|range| {
+                        range.chunk_start <= chunk_index && chunk_index < range.chunk_end
+                    })
+                    .unwrap();
+                let slot_range = ranges[slot_offset];
+                let mut eligible_assignees = group.proofs.iter().enumerate()
+                    .filter_map(|(proof_index, proof)| {
+                        (slot_assignees[slot_offset].contains(&signers[proof_index])
+                            && proof.chunk_start <= slot_range.chunk_start
+                            && proof.chunk_end >= slot_range.chunk_end)
+                            .then_some(proof_index)
+                    })
+                    .collect::<Vec<_>>();
+                eligible_assignees.sort_unstable_by_key(|&proof_index| {
+                    (credit_keys[proof_index], proof_index)
+                });
+                let mut selected = eligible_assignees.into_iter()
+                    .take(requirement.required_assignee_counts[slot_offset])
+                    .collect::<Vec<_>>();
+
+                let mut covering = group.proofs.iter().enumerate()
+                    .filter_map(|(proof_index, proof)| {
+                        (proof.chunk_start <= chunk_index && chunk_index < proof.chunk_end)
+                            .then_some(proof_index)
+                    })
+                    .collect::<Vec<_>>();
+                covering.sort_unstable_by_key(|&proof_index| {
+                    (credit_keys[proof_index], proof_index)
+                });
+                for proof_index in covering {
+                    if selected.len() == required_count {
+                        break;
+                    }
+                    if !selected.contains(&proof_index) {
+                        selected.push(proof_index);
+                    }
+                }
+                prop_assert_eq!(selected.len(), required_count);
+
+                let chunk_start_byte = u64::from(chunk_index) * chunk_size;
+                let chunk_end_byte = (u64::from(chunk_index + 1) * chunk_size).min(data_size);
+                let chunk_bytes = chunk_end_byte - chunk_start_byte;
+                for proof_index in selected {
+                    expected[proof_index] += chunk_bytes;
+                }
+            }
+
             prop_assert_eq!(
                 credited.iter().sum::<u64>(),
                 u64::try_from(required_count).unwrap() * data_size
             );
-
-            for (chunk_start, chunk_end) in coverage_segments(chunk_count, &group, &ranges) {
-                let mut credited_for_segment = group.proofs.iter().enumerate()
-                    .filter_map(|(proof_index, proof)| {
-                        (proof.chunk_start <= chunk_start && proof.chunk_end >= chunk_end)
-                            .then_some(proof_index)
-                    })
-                    .collect::<Vec<_>>();
-                credited_for_segment.sort_unstable_by_key(|&proof_index| {
-                    (
-                        ingress_proof_credit_order_key(signers[proof_index], tx_id),
-                        proof_index,
-                    )
-                });
-                credited_for_segment.truncate(required_count);
-                prop_assert_eq!(credited_for_segment.len(), required_count);
-            }
+            prop_assert_eq!(credited, expected);
         }
     }
 }
