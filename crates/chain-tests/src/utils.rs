@@ -1775,13 +1775,14 @@ impl IrysNodeTest<IrysNodeCtx> {
                     .get_ingress_status(self.get_peer_addr(), to_check[idx])
                     .await?;
                 let n = status
-                    .and_then(|status| status.coverage)
+                    .as_ref()
+                    .and_then(|status| status.coverage.as_ref())
                     .map(|coverage| {
                         usize::try_from(coverage.lowest_chunk_coverage).unwrap_or(usize::MAX)
                     })
                     .unwrap_or(0);
                 last_have = n;
-                if n >= num_proofs {
+                if ingress_status_satisfies_wait(status.as_ref(), num_proofs) {
                     if let Some(tx_proofs) = ingress_proofs_by_commitment.get(&data_commitment) {
                         for ingress_proof in tx_proofs.iter() {
                             assert_eq!(
@@ -4162,6 +4163,19 @@ impl IrysNodeTest<IrysNodeCtx> {
     }
 }
 
+fn ingress_status_satisfies_wait(
+    status: Option<&routes::tx::IngressStatus>,
+    required_coverage: usize,
+) -> bool {
+    status.is_some_and(|status| {
+        status.promotion_height.is_some()
+            || status.coverage.as_ref().is_some_and(|coverage| {
+                usize::try_from(coverage.lowest_chunk_coverage).unwrap_or(usize::MAX)
+                    >= required_coverage
+            })
+    })
+}
+
 pub async fn solution_context(node_ctx: &IrysNodeCtx) -> Result<SolutionContext, eyre::Error> {
     let prev_block = max_difficulty_block(node_ctx)?;
 
@@ -4871,7 +4885,25 @@ pub fn build_sealed_block(
 
 #[cfg(test)]
 mod time_mode_tests {
-    use super::{TimeMode, resolve_time_mode};
+    use super::{TimeMode, ingress_status_satisfies_wait, resolve_time_mode};
+
+    #[test]
+    fn promoted_status_satisfies_an_ingress_proof_wait() {
+        let status = irys_api_server::routes::tx::IngressStatus {
+            tx_id: irys_types::H256::random(),
+            data_tree_root: irys_types::DataTreeRoot::default(),
+            as_of_block_height: 7,
+            as_of_block_hash: irys_types::H256::random(),
+            promotion_height: Some(7),
+            proofs: None,
+            requirements: None,
+            remaining: None,
+            proof_requirements_met: None,
+            coverage: None,
+        };
+
+        assert!(ingress_status_satisfies_wait(Some(&status), 1));
+    }
 
     #[test]
     fn override_wins_over_default() {
