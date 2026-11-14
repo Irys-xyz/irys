@@ -398,6 +398,23 @@ impl ChunkIngressServiceInner {
                 .mempool
                 .ingress_proof_anchor_expiry_depth,
         );
+        match crate::anchor_validation::get_anchor_height(
+            &self.block_tree_read_guard,
+            &self.irys_db,
+            anchor,
+            true,
+        ) {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(
+                    ?anchor,
+                    ?error,
+                    "Unable to resolve pending ingress proof anchor"
+                );
+                return None;
+            }
+        }
         let pending = self
             .pending_ingress_proofs
             .lock()
@@ -1380,6 +1397,53 @@ mod ingest_tests {
             .gossip_broadcast
             .try_recv()
             .expect("proof is gossiped after its anchor becomes canonical");
+    }
+
+    #[test]
+    fn prevalidation_drain_leaves_a_noncanonical_anchor_parked() {
+        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-proof-prevalidation-drain")
+            .build();
+        let (inner, mut receivers, signer, _genesis, side_chain_block, _tip) =
+            ingest_test_context(temp_dir.path());
+        let proof = signed_proof(
+            &signer,
+            irys_types::DataTreeRoot(H256::random()),
+            64,
+            0,
+            2,
+            H256::random(),
+            inner.config.consensus.chain_id,
+            side_chain_block.block_hash,
+        );
+        let proof_id = proof.id();
+        let data_commitment = cache_data_root(&inner, &proof);
+
+        assert_eq!(inner.handle_ingest_ingress_proof(proof.clone()), Ok(false));
+        assert!(
+            inner
+                .process_pending_ingress_proofs_for(side_chain_block.block_hash, Some(proof_id))
+                .is_none(),
+            "a prevalidated but noncanonical anchor must not be drained"
+        );
+        assert_eq!(
+            inner
+                .pending_ingress_proofs
+                .lock()
+                .expect("pending ingress proofs lock")
+                .len(),
+            1
+        );
+        assert!(stored_proofs(&inner, data_commitment, &signer).is_empty());
+        assert!(receivers.gossip_broadcast.try_recv().is_err());
+
+        reorg_to_side_chain(&inner, &side_chain_block);
+        inner.process_pending_ingress_proofs(side_chain_block.block_hash);
+        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![proof]);
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("proof is accepted after the anchor becomes canonical");
     }
 
     #[test]
