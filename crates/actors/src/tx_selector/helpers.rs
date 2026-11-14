@@ -491,9 +491,10 @@ mod tests {
     use proptest::prelude::*;
 
     use crate::ingress_proof_coverage::{
-        CoverageRequirement, IngressProofGroup, check_group_order, check_no_idle_proofs, credit_tx,
+        CoverageRequirement, check_group_order, check_no_idle_proofs, credit_tx, split_into_groups,
         touched_slot_ranges,
     };
+    use crate::tx_selector::select_coverage_with_capacity;
 
     use super::{CoverageTx, select_coverage};
 
@@ -572,13 +573,18 @@ mod tests {
         txs: &[CoverageTx],
     ) {
         let signers = selected_signers(selected, candidates);
-        let group = IngressProofGroup {
-            data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
-            data_size: u64::from(CHUNK_COUNT) * CHUNK_SIZE,
-            proofs: selected,
-            tx_indices: selected_tx_indices.to_vec(),
+        let emitted_txs = selected_tx_indices
+            .iter()
+            .map(|&tx_index| {
+                let tx = &txs[tx_index];
+                (tx.tx_id, DataTreeRoot(H256::repeat_byte(1)), tx.data_size)
+            })
+            .collect::<Vec<_>>();
+        let groups = split_into_groups(selected, &emitted_txs, 80).unwrap();
+        let [group] = groups.as_slice() else {
+            panic!("selection must emit exactly one proof group");
         };
-        check_group_order(&group, &signers).unwrap();
+        check_group_order(group, &signers).unwrap();
         let credits = selected_tx_indices
             .iter()
             .map(|&tx_index| {
@@ -587,7 +593,7 @@ mod tests {
                     tx.tx_id,
                     tx.data_size,
                     CHUNK_SIZE,
-                    &group,
+                    group,
                     &signers,
                     &tx.slot_ranges,
                     &tx.slot_assignees,
@@ -633,12 +639,26 @@ mod tests {
 
     #[test]
     fn drops_idle_proofs() {
-        let candidates = vec![candidate(1, 0, 10, 1), candidate(2, 0, 10, 2)];
-        let txs = vec![coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()])];
+        let candidates = vec![
+            candidate(1, 0, 10, 1),
+            candidate(2, 0, 5, 2),
+            candidate(3, 5, 10, 3),
+        ];
+        let txs = vec![
+            coverage_tx(
+                1,
+                5,
+                1,
+                vec![1, 1],
+                vec![assignees(&[1, 2]), assignees(&[1, 3])],
+            ),
+            coverage_tx(2, 5, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
+        ];
 
         let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
 
-        assert_eq!(selected.len(), 1);
+        assert_eq!(selected, vec![proof(0, 5, 2), proof(5, 10, 3)]);
+        assert_eq!(tx_indices, vec![0, 1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 
@@ -684,9 +704,10 @@ mod tests {
         assert_eq!(all_proofs.len(), 2);
 
         let (limited_proofs, limited_tx_indices) =
-            select_coverage(&candidates, &txs[..1], CHUNK_SIZE, 80).unwrap();
+            select_coverage_with_capacity(&candidates, &txs, CHUNK_SIZE, 80, 1).unwrap();
         assert_eq!(limited_tx_indices, vec![0]);
         assert_eq!(limited_proofs, vec![proof(0, 10, 1)]);
+        assert_valid_selection(&limited_proofs, &limited_tx_indices, &candidates, &txs);
     }
 
     #[test]

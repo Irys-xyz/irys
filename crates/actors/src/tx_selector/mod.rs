@@ -889,6 +889,28 @@ pub async fn select_best_txs(
     })
 }
 
+fn select_coverage_with_capacity(
+    candidates: &[(IngressProof, IrysAddress)],
+    txs: &[CoverageTx],
+    chunk_size: u64,
+    max_proofs_per_commitment: usize,
+    remaining_capacity: usize,
+) -> Option<(Vec<IngressProof>, Vec<usize>)> {
+    let mut tx_prefix_len = txs.len();
+    loop {
+        let selection = select_coverage(
+            candidates,
+            &txs[..tx_prefix_len],
+            chunk_size,
+            max_proofs_per_commitment,
+        )?;
+        if selection.1.len() <= remaining_capacity {
+            return Some(selection);
+        }
+        tx_prefix_len = tx_prefix_len.checked_sub(1)?;
+    }
+}
+
 #[tracing::instrument(level = "trace", skip_all, fields(canonical.len = canonical.len()))]
 async fn get_publish_txs_and_proofs(
     ctx: &TxSelectionContext<'_>,
@@ -1238,21 +1260,13 @@ async fn get_publish_txs_and_proofs(
                 break;
             }
 
-            let mut tx_prefix_len = group.coverage_txs.len();
-            let selected = loop {
-                let Some(selection) = select_coverage(
-                    &group.candidates,
-                    &group.coverage_txs[..tx_prefix_len],
-                    ctx.config.consensus.chunk_size,
-                    max_proofs_per_commitment,
-                ) else {
-                    break None;
-                };
-                if selection.1.len() <= remaining_capacity {
-                    break Some(selection);
-                }
-                tx_prefix_len -= 1;
-            };
+            let selected = select_coverage_with_capacity(
+                &group.candidates,
+                &group.coverage_txs,
+                ctx.config.consensus.chunk_size,
+                max_proofs_per_commitment,
+                remaining_capacity,
+            );
             let Some((proofs, tx_indices)) = selected else {
                 continue;
             };
