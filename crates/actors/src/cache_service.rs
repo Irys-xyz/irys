@@ -3167,12 +3167,14 @@ mod tests {
     fn storage_modules_guard_with_straddling_durable(
         base_directory: std::path::PathBuf,
         data_commitment: DataCommitment,
+        data_tree_root: DataTreeRoot,
+        data_size: u64,
         miner_address: IrysAddress,
     ) -> eyre::Result<StorageModulesReadGuard> {
-        use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
         use irys_domain::{ChunkType, StorageModule, StorageModuleInfo};
+        use irys_storage::ii;
         use irys_types::{
-            ConsensusConfig, PartitionChunkOffset, RelativeChunkOffset,
+            ConsensusConfig, DataTransactionLedger, LedgerChunkRange, PartitionChunkOffset,
             partition::PartitionAssignment, partition_chunk_offset_ie,
         };
 
@@ -3191,10 +3193,22 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        eyre::ensure!(
+            tx_header.data_commitment(&config.data_tree_geometry()) == data_commitment,
+            "straddling fixture commitment does not match its transaction"
+        );
+        let (_, tx_paths) =
+            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
         let mut modules = Vec::new();
-        for (id, slot_index, start_offset, persisted_offset) in
-            [(0, 0, 9, 9_u32), (1, 1, -1, 0_u32)]
-        {
+        for (id, slot_index, persisted_offset) in [(0, 0, 9_u32), (1, 1, 0_u32)] {
             let storage_module = Arc::new(StorageModule::new(
                 &StorageModuleInfo {
                     id,
@@ -3211,23 +3225,44 @@ mod tests {
                 },
                 &config,
             )?);
-            let (_, submodule) = storage_module
-                .get_submodule_for_offset(PartitionChunkOffset::from(persisted_offset))?;
-            submodule.db.update(|tx| {
-                tx.add_data_root_info(
-                    data_commitment,
-                    &DataRootInfo {
-                        start_offset: RelativeChunkOffset(start_offset),
-                        data_size: 64,
-                        data_tree_root: DataTreeRoot(data_commitment.0),
-                    },
-                )
-            })?;
+            storage_module.index_transaction_data(
+                &tx_header,
+                &tx_paths[0].proof,
+                LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(9, 10)),
+                0,
+            )?;
+            let chunk_size = usize::try_from(config.consensus.chunk_size)?;
+            let mut entropy = Vec::with_capacity(chunk_size);
+            irys_packing::capacity_single::compute_entropy_chunk(
+                config.node_config.miner_address(),
+                u64::from(persisted_offset),
+                storage_module
+                    .partition_hash()
+                    .expect("straddling module is assigned")
+                    .0,
+                config.consensus.entropy_packing_iterations,
+                chunk_size,
+                &mut entropy,
+                config.consensus.chain_id,
+            );
             assert!(storage_module.write_chunk(
                 PartitionChunkOffset::from(persisted_offset),
-                vec![9_u8; 32],
-                ChunkType::Data,
+                entropy,
+                ChunkType::Entropy,
             ));
+            storage_module.force_sync_pending_chunks()?;
+            storage_module.write_data_chunk(&UnpackedChunk {
+                data_tree_root,
+                data_size,
+                data_path: Base64(vec![u8::try_from(id)? + 1]),
+                bytes: Base64(vec![
+                    9_u8;
+                    usize::try_from(
+                        (data_size - u64::try_from(id)? * 32).min(32)
+                    )?
+                ]),
+                tx_offset: TxChunkOffset::from(u32::try_from(id)?),
+            })?;
             storage_module.force_sync_pending_chunks()?;
             modules.push(storage_module);
         }
@@ -7138,7 +7173,7 @@ mod tests {
         })?;
         fixture.db.update_cache_eyre(|tx| {
             delete_ingress_proof_if_unchanged(tx, fixture.data_root, stored.clone())?;
-            let mut old_slot = test_ingress_proof(fixture.data_tree_root, 64);
+            let mut old_slot = test_ingress_proof(fixture.data_tree_root, 63);
             old_slot.chunk_start = 1;
             old_slot.anchor =
                 fixture.task.block_tree_guard.read().get_canonical_chain().0[0].block_hash();
@@ -7351,17 +7386,29 @@ mod tests {
             1
         );
         let local_address = fixture.task.config.irys_signer().address();
-        let ranges = fixture.db.view_cache_eyre(|tx| {
+        let proof = fixture.db.view_cache_eyre(|tx| {
             Ok(irys_database::ingress_proofs_by_commitment_signer(
                 tx,
                 fixture.data_root,
                 local_address,
             )?
             .into_iter()
-            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
-            .collect::<Vec<_>>())
+            .next()
+            .expect("restore stores the local proof")
+            .proof
+            .clone())
         })?;
-        assert_eq!(ranges, vec![(0, 2)]);
+        assert_eq!((proof.chunk_start, proof.chunk_end), (0, 2));
+        let original_chunks = vec![vec![9_u8; 32], vec![9_u8; 31]];
+        assert_eq!(
+            irys_types::ingress::verify_ingress_proof_range(
+                &proof,
+                &original_chunks,
+                fixture.task.config.consensus.chain_id,
+                fixture.task.config.consensus.chunk_size,
+            )?,
+            local_address
+        );
         Ok(())
     }
 
@@ -7456,7 +7503,7 @@ mod tests {
             ..AtCapacityCase::RESTORE
         })?;
         let local_address = fixture.task.config.irys_signer().address();
-        let mut old_proof = test_ingress_proof(fixture.data_tree_root, 64);
+        let mut old_proof = test_ingress_proof(fixture.data_tree_root, 63);
         old_proof.anchor =
             fixture.task.block_tree_guard.read().get_canonical_chain().0[0].block_hash();
         fixture.db.update_cache_eyre(|tx| {
@@ -7741,6 +7788,8 @@ mod tests {
 
         let data_size: u64 = if case.containing_submit_placements || case.large_unassigned_runs {
             320
+        } else if case.straddling_modules {
+            63
         } else {
             64
         };
@@ -7951,12 +8000,18 @@ mod tests {
                     if case.large_unassigned_runs && offset == 6 {
                         continue;
                     }
+                    let (byte_start, byte_end) = irys_types::expected_chunk_byte_range(
+                        TxChunkOffset::from(offset),
+                        data_size,
+                        config.consensus.chunk_size,
+                    )?;
+                    let original_chunk = vec![9_u8; usize::try_from(byte_end - byte_start)?];
                     irys_database::store_ingress_data_hash(
                         cache_tx,
                         data_root,
                         local_addr,
                         TxChunkOffset::from(offset),
-                        H256::random(),
+                        irys_types::generate_ingress_data_hash(&original_chunk, local_addr),
                     )?;
                 }
 
@@ -8130,6 +8185,8 @@ mod tests {
             storage_modules_guard_with_straddling_durable(
                 sm_dir.path().to_path_buf(),
                 data_root,
+                data_tree_root,
+                data_size,
                 local_addr,
             )?
         } else {

@@ -5,8 +5,7 @@ use irys_database::{
     DatabaseProvider, db::DatabaseProviderCacheExt as _, db_cache::CachedIngressLeafKey,
     tables::CachedIngressLeaves,
 };
-use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
-use irys_storage::ii;
+use irys_domain::{EpochSnapshot, StorageModule};
 use irys_types::{
     Config, DataCommitment, DataLedger, DataTreeRoot, H256, IngressMerkleLeaf, IngressProof,
     IrysAddress, PartitionChunkOffset, TxChunkOffset, U256, UnixTimestamp,
@@ -308,10 +307,7 @@ pub(super) fn held_ingress_leaves(
                 {
                     continue;
                 }
-                let loaded = match module.read_chunks(irys_types::partition_chunk_offset_ii!(
-                    expected_offset,
-                    expected_offset
-                )) {
+                let loaded = match module.read_durable_bodies(expected_offset, expected_offset) {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         tracing::warn!(
@@ -324,15 +320,26 @@ pub(super) fn held_ingress_leaves(
                         continue;
                     }
                 };
-                let Some((bytes, ChunkType::Data)) = loaded.get(&expected_offset) else {
+                let Some(body) = loaded.into_iter().next().flatten() else {
                     continue;
                 };
+                if body.data_commitment(&module.config.data_tree_geometry()) != data_commitment
+                    || body.tx_offset != tx_offset
+                {
+                    tracing::warn!(
+                        ingress_proof.data_commitment = ?data_commitment,
+                        storage_module = %module.id,
+                        partition.offset = %expected_offset,
+                        "Durable Submit chunk identity mismatch while building an ingress proof"
+                    );
+                    continue;
+                }
                 let (_, max_byte_range) =
                     expected_chunk_byte_range(tx_offset, data_size, chunk_size)?;
                 leaves.insert(
                     raw_tx_offset,
                     generate_ingress_leaf_from_data_hash(
-                        generate_ingress_data_hash(bytes, local_address),
+                        generate_ingress_data_hash(&body.bytes.0, local_address),
                         max_byte_range,
                     )?,
                 );
