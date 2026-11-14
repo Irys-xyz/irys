@@ -2663,6 +2663,102 @@ mod tests {
     }
 
     #[test]
+    fn ingress_rewards_follow_each_submit_placement_and_assignee() {
+        let mut node_config = irys_types::NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.chunk_size = 32;
+        consensus.num_chunks_in_partition = 2;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        consensus
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 1;
+        let snapshot_config = irys_types::Config::new_with_random_peer_id(node_config);
+        let config = snapshot_config.consensus.clone();
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let mut first_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        first_tx.id = H256::repeat_byte(71);
+        first_tx.data_size = 64;
+        let mut second_tx = first_tx.clone();
+        second_tx.id = H256::repeat_byte(72);
+
+        let first_assignee = IrysSigner::random_signer(&config);
+        let second_assignee = IrysSigner::random_signer(&config);
+        let mut proof_entries = vec![
+            (
+                first_assignee.address(),
+                create_test_ingress_proof(&first_assignee, &first_tx, 0, 2, H256::repeat_byte(73)),
+            ),
+            (
+                second_assignee.address(),
+                create_test_ingress_proof(&second_assignee, &first_tx, 0, 2, H256::repeat_byte(74)),
+            ),
+        ];
+        proof_entries.sort_unstable_by_key(|(signer, _)| *signer);
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![first_tx.clone(), second_tx.clone()],
+            proofs: Some(IngressProofsList(
+                proof_entries.into_iter().map(|(_, proof)| proof).collect(),
+            )),
+            // The first placement touches slot 0 only; the second touches slots 0 and 1.
+            submit_start_offsets: vec![0, 1],
+        };
+
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_assignee.address(), first_assignee.address()),
+            (second_assignee.address(), second_assignee.address()),
+        ]);
+        epoch_snapshot.config = snapshot_config;
+        for (slot_index, miner_address) in [
+            (0, first_assignee.address()),
+            (1, second_assignee.address()),
+        ] {
+            let assignment = irys_types::partition::PartitionAssignment {
+                partition_hash: H256::random(),
+                miner_address,
+                ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                slot_index: Some(slot_index),
+            };
+            epoch_snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+        )
+        .expect("placement-specific assignees cover both transactions");
+        let first = rewards
+            .get(&first_assignee.address())
+            .expect("slot-zero assignee is credited for both placements");
+        let second = rewards
+            .get(&second_assignee.address())
+            .expect("slot-one assignee is credited only for the crossing placement");
+        assert_eq!(
+            first.1.0,
+            U256::from_be_bytes(first_tx.id.0) ^ U256::from_be_bytes(second_tx.id.0)
+        );
+        assert_eq!(second.1.0, U256::from_be_bytes(second_tx.id.0));
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        assert_eq!(
+            first.0.into_inner() + second.0.into_inner(),
+            pool * U256::from(2)
+        );
+        assert!(first.0.into_inner() > second.0.into_inner());
+    }
+
+    #[test]
     fn two_proofs_of_one_signer_hash_the_tx_once() {
         let mut config = ConsensusConfig::testing();
         config.chunk_size = 16;

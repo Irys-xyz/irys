@@ -34,6 +34,19 @@ use tokio::sync::{
 };
 use tracing::{Instrument as _, debug, info, trace, warn};
 
+fn decode_discovered_publish_groups<'a>(
+    publish_ledger: &'a irys_types::DataTransactionLedger,
+    publish_txs: &'a [DataTransactionHeader],
+    max_ingress_proofs_per_commitment: u16,
+) -> Result<Vec<crate::ingress_proof_coverage::IngressProofGroup<'a>>, BlockDiscoveryError> {
+    decode_publish_ingress_proof_groups(
+        publish_ledger,
+        publish_txs,
+        max_ingress_proofs_per_commitment,
+    )
+    .map_err(BlockDiscoveryError::BlockValidationError)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BlockDiscoveryError {
     #[error("Validation error: {0}")]
@@ -437,12 +450,11 @@ impl BlockDiscoveryServiceInner {
             .consensus
             .hardforks
             .max_ingress_proofs_per_commitment_at(new_block_header.timestamp_secs());
-        let decoded_ingress_proofs = decode_publish_ingress_proof_groups(
+        let decoded_ingress_proofs = decode_discovered_publish_groups(
             publish_ledger,
             publish_txs,
             max_ingress_proofs_per_commitment,
-        )
-        .map_err(BlockDiscoveryError::BlockValidationError)?;
+        )?;
 
         let binding = new_block_header.get_data_ledger_tx_ids().map_err(|e| {
             BlockDiscoveryError::BlockValidationError(
@@ -1221,10 +1233,81 @@ where
 #[cfg(test)]
 mod data_tx_lookup_tests {
     use super::*;
+    use crate::ingress_proof_coverage::CoverageRuleError;
     use irys_database::DatabaseProviderTestExt as _;
     use irys_database::insert_tx_header;
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::{ConsensusConfig, H256};
+    use irys_types::ingress::{IngressProof, IngressProofV2};
+    use irys_types::{
+        ConsensusConfig, DataTransactionLedger, DataTreeRoot, H256, H256List, IngressProofsList,
+    };
+
+    fn discovery_test_tx(id: u8, root: u8) -> DataTransactionHeader {
+        let mut tx = DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(id);
+        tx.data_tree_root = DataTreeRoot(H256::repeat_byte(root));
+        tx.data_size = 10;
+        tx
+    }
+
+    fn discovery_test_proof(root: u8) -> IngressProof {
+        IngressProof::V2(IngressProofV2 {
+            data_tree_root: DataTreeRoot(H256::repeat_byte(root)),
+            data_size: 10,
+            chunk_start: 0,
+            chunk_end: 1,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn hostile_groups_fail_in_discovery_before_signature_recovery() {
+        let txs = vec![discovery_test_tx(1, 11), discovery_test_tx(2, 12)];
+        let ledger = |proofs| DataTransactionLedger {
+            tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
+            proofs: Some(IngressProofsList(proofs)),
+            required_proof_count: Some(1),
+            ..Default::default()
+        };
+        let proof_a = discovery_test_proof(11);
+        let proof_b = discovery_test_proof(12);
+
+        assert!(matches!(
+            decode_discovered_publish_groups(&ledger(vec![proof_a.clone(); 81]), &txs, 80),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::GroupTooLarge { actual: 81, .. },
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_discovered_publish_groups(
+                &ledger(vec![proof_a.clone(), proof_b, proof_a]),
+                &txs,
+                80,
+            ),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::ProofsAfterLastGroup { count: 1 },
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_discovered_publish_groups(
+                &ledger(vec![discovery_test_proof(13)]),
+                std::slice::from_ref(&txs[0]),
+                80,
+            ),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 },
+                    ..
+                }
+            ))
+        ));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn db_lookup_finds_stored_txs_and_reports_missing() -> eyre::Result<()> {
