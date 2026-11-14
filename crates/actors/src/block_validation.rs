@@ -8193,8 +8193,7 @@ pub(crate) fn credit_ingress_proof_tx(
 /// configured total clamped to the number of `Active` stakes in
 /// `epoch_snapshot`, and never below 1. A signer can cover each chunk at most
 /// once and must be staked, so a network with fewer stakes than the configured
-/// total could never promote. Same idea as [`clamped_assigned_requirement`] for
-/// assignees.
+/// total could never promote.
 ///
 /// Block production, the tx selector, prevalidation, `data_txs_are_valid`,
 /// the shadow-tx generator, and the ingress-status route all size proofs with
@@ -8208,11 +8207,6 @@ pub(crate) fn required_ingress_proofs_total(
     let configured = hardforks.number_of_ingress_proofs_total_at(timestamp);
     let stakes = u8::try_from(epoch_snapshot.active_stake_count()).unwrap_or(u8::MAX);
     configured.min(stakes.max(1))
-}
-
-/// Clamps the node-local ingress-status assignee count to available miners.
-pub(crate) fn clamped_assigned_requirement(expected: usize, assigned_miners: usize) -> usize {
-    expected.min(assigned_miners)
 }
 
 #[cfg(test)]

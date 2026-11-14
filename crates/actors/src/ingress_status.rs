@@ -6,14 +6,14 @@
 
 use crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch;
 use crate::block_validation::{
-    clamped_assigned_requirement, required_ingress_proofs_total, submit_assignees_for_range,
-    submit_slot_assignees,
+    required_ingress_proofs_total, submit_assignees_for_range, submit_slot_assignees,
 };
-use crate::ingress_proof_coverage::{CoverageRequirement, required_coverage, touched_slot_ranges};
+use crate::ingress_proof_coverage::{
+    IngressProofGroup, coverage_segments, required_coverage, touched_slot_ranges,
+};
 use crate::tx_selector::helpers::{
-    CoverageTx, anchor_valid_ingress_proofs, dedup_ingress_proofs_by_signer,
-    keep_first_per_address, min_ingress_proof_anchor_height, select_coverage,
-    unexpired_ingress_proofs,
+    anchor_valid_ingress_proofs, dedup_ingress_proofs_by_signer, keep_first_per_address,
+    min_ingress_proof_anchor_height, unexpired_ingress_proofs,
 };
 use eyre::eyre;
 use irys_database::db::DatabaseProviderCacheExt as _;
@@ -42,39 +42,35 @@ pub struct IngressStatusQuery<'a> {
 /// Unpromoted proofs for one data root.
 ///
 /// `signers` names every observed stored address, in first-seen cache order.
-/// `required_assigned` is the configured assignee gate after `min` with the
-/// number of unique miners on the Submit slots the tx's canonical range
-/// intersects. It is 0 when the tx has no canonical Submit range yet. Counts
-/// and deficits are computed from `signers` and these two requirements.
-/// `copies` uses the canonical Submit offset and the supplied epoch snapshot,
-/// and is absent until the transaction has a canonical Submit inclusion.
+/// `required_assigned` is the largest per-slot assignee requirement when the
+/// Submit placement is known. Before placement it is the configured requirement,
+/// so assignee readiness remains unmet. Deficits are computed from `coverage`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressProofAssessment {
     pub required_total: u64,
     pub required_assigned: u64,
-    pub copies: Option<IngressCopyCounts>,
+    pub coverage: Option<IngressCoverage>,
     pub signers: Vec<IngressProofSigner>,
 }
 
-/// Copies that this node can form from its canonical, in-window proof cache.
+/// Per-chunk and per-slot coverage in this node's eligible proof cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IngressCopyCounts {
-    pub found: u64,
+pub struct IngressCoverage {
+    pub lowest_chunk_coverage: u64,
     pub required: u64,
-    pub assigned_found: u64,
-    pub assigned_required: u64,
-    assigned_slots: Vec<AssignedSlotIngressProofs>,
+    pub assignees_required: u64,
+    pub assigned_slots: Vec<AssignedSlotIngressProofs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AssignedSlotIngressProofs {
-    slot_index: u64,
-    chunk_start: u32,
-    chunk_end: u32,
-    assignees: Vec<IrysAddress>,
-    proofs: Vec<IrysAddress>,
+pub struct AssignedSlotIngressProofs {
+    pub slot_index: u64,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    pub assignees: Vec<IrysAddress>,
+    pub proofs: Vec<IrysAddress>,
 }
 
 impl IngressProofAssessment {
@@ -112,12 +108,34 @@ impl IngressProofAssessment {
     }
 
     pub fn remaining_total(&self) -> u64 {
-        self.required_total.saturating_sub(self.eligible())
+        self.coverage
+            .as_ref()
+            .map(|coverage| {
+                coverage
+                    .required
+                    .saturating_sub(coverage.lowest_chunk_coverage)
+            })
+            .unwrap_or(self.required_total)
     }
 
     pub fn remaining_assigned(&self) -> u64 {
-        self.required_assigned
-            .saturating_sub(self.eligible_assigned())
+        let Some(coverage) = self.coverage.as_ref() else {
+            return self.required_assigned;
+        };
+        if coverage.assigned_slots.is_empty() {
+            return self.required_assigned;
+        }
+        coverage
+            .assigned_slots
+            .iter()
+            .map(|slot| {
+                coverage
+                    .assignees_required
+                    .min(slot.assignees.len() as u64)
+                    .saturating_sub(slot.proofs.len() as u64)
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// True only when both deficits are zero. This is not a promise that the
@@ -181,7 +199,7 @@ pub(crate) fn assess_submit_ingress_proofs(
         |address| *address,
     );
     let candidates = selector_candidates(tx_header, stored_proofs.clone(), query)?;
-    let copy_candidates = copy_candidates(tx_header, stored_proofs, query)?;
+    let coverage_candidates = coverage_candidates(tx_header, stored_proofs, query)?;
     let block_range = crate::tx_inclusion::find_canonical_ledger_range(
         &tx_header.id,
         query.parent_height,
@@ -197,7 +215,6 @@ pub(crate) fn assess_submit_ingress_proofs(
         .as_ref()
         .map(|range| submit_assignees_for_range(range, query.epoch_snapshot))
         .unwrap_or_default();
-    let assigned_miners = assignees.len();
     let candidate_assigned: HashMap<IrysAddress, bool> = candidates
         .iter()
         .map(|(stored, recovered)| (*stored, assignees.contains(recovered)))
@@ -234,36 +251,35 @@ pub(crate) fn assess_submit_ingress_proofs(
         query.requirement_timestamp,
         query.epoch_snapshot,
     ));
-    let copies = block_range
-        .as_ref()
-        .map(|range| {
-            assess_copy_counts(
-                tx_header,
-                *range.start(),
-                &copy_candidates,
-                required_total,
-                configured_assigned,
-                query,
-            )
-        })
-        .transpose()?;
+    let coverage = assess_coverage(
+        tx_header,
+        block_range.as_ref().map(|range| *range.start()),
+        &coverage_candidates,
+        required_total,
+        configured_assigned,
+        query,
+    )?;
+    let required_assigned = if block_range.is_some() {
+        coverage.assignees_required
+    } else {
+        configured_assigned as u64
+    };
     Ok(IngressProofAssessment {
         required_total,
-        required_assigned: clamped_assigned_requirement(configured_assigned, assigned_miners)
-            as u64,
-        copies,
+        required_assigned,
+        coverage: Some(coverage),
         signers,
     })
 }
 
-fn assess_copy_counts(
+fn assess_coverage(
     tx_header: &DataTransactionHeader,
-    submit_start_offset: u64,
+    submit_start_offset: Option<u64>,
     candidates: &[(IngressProof, IrysAddress)],
     required_total: u64,
     configured_assigned: usize,
     query: &IngressStatusQuery<'_>,
-) -> eyre::Result<IngressCopyCounts> {
+) -> eyre::Result<IngressCoverage> {
     eyre::ensure!(
         query.config.consensus.chunk_size > 0,
         "chunk size must be nonzero"
@@ -274,64 +290,60 @@ fn assess_copy_counts(
             .div_ceil(query.config.consensus.chunk_size),
     )
     .map_err(|_| eyre!("transaction chunk count exceeds ingress proof range encoding"))?;
-    let slot_ranges = touched_slot_ranges(
-        submit_start_offset,
-        chunk_count,
-        query.epoch_snapshot.partition_chunks(),
-    );
-    eyre::ensure!(
-        !slot_ranges.is_empty(),
-        "canonical Submit inclusion has no touched slots"
-    );
+    let slot_ranges = submit_start_offset
+        .map(|submit_start_offset| {
+            touched_slot_ranges(
+                submit_start_offset,
+                chunk_count,
+                query.epoch_snapshot.partition_chunks(),
+            )
+        })
+        .unwrap_or_default();
+    if submit_start_offset.is_some() {
+        eyre::ensure!(
+            !slot_ranges.is_empty(),
+            "canonical Submit inclusion has no touched slots"
+        );
+    }
     let slot_assignees = slot_ranges
         .iter()
         .map(|range| submit_slot_assignees(query.epoch_snapshot, range.slot_index))
         .collect::<Vec<_>>();
-    let max_proofs_per_commitment = usize::from(
-        query
-            .config
-            .consensus
-            .hardforks
-            .max_ingress_proofs_per_commitment_at(query.requirement_timestamp),
-    );
     let requirement = required_coverage(
         usize::try_from(required_total)?,
         configured_assigned,
         &slot_assignees,
     );
-    let found = (1..=requirement.required_count)
-        .rev()
-        .find(|&coverage_count| {
-            let partial_requirement = CoverageRequirement {
-                required_count: coverage_count,
-                required_assignee_counts: slot_assignees
-                    .iter()
-                    .map(|assignees| configured_assigned.min(assignees.len()).min(coverage_count))
-                    .collect(),
-            };
-            let coverage_tx = CoverageTx {
-                tx_id: tx_header.id,
-                data_size: tx_header.data_size,
-                slot_ranges: slot_ranges.clone(),
-                slot_assignees: slot_assignees.clone(),
-                requirement: partial_requirement,
-            };
-            select_coverage(
-                candidates,
-                &[coverage_tx],
-                query.config.consensus.chunk_size,
-                max_proofs_per_commitment,
-            )
-            .is_some()
+    let proofs = candidates
+        .iter()
+        .map(|(proof, _)| proof.clone())
+        .collect::<Vec<_>>();
+    let group = IngressProofGroup {
+        data_tree_root: tx_header.data_tree_root,
+        data_size: tx_header.data_size,
+        proofs: &proofs,
+        tx_indices: vec![0],
+    };
+    let lowest_chunk_coverage = coverage_segments(chunk_count, &group, &slot_ranges)
+        .into_iter()
+        .map(|(chunk_start, chunk_end)| {
+            candidates
+                .iter()
+                .filter_map(|(proof, signer)| {
+                    (proof.chunk_start <= chunk_start && proof.chunk_end >= chunk_end)
+                        .then_some(*signer)
+                })
+                .collect::<BTreeSet<_>>()
+                .len()
         })
+        .min()
         .unwrap_or(0);
-    let assigned_required = requirement
+    let assignees_required = requirement
         .required_assignee_counts
         .iter()
         .copied()
-        .min()
+        .max()
         .unwrap_or(0);
-    let assigned_found = found.min(assigned_required);
     let assigned_slots = slot_ranges
         .iter()
         .zip(&slot_assignees)
@@ -355,18 +367,17 @@ fn assess_copy_counts(
         })
         .collect();
 
-    Ok(IngressCopyCounts {
-        found: found as u64,
+    Ok(IngressCoverage {
+        lowest_chunk_coverage: lowest_chunk_coverage as u64,
         required: requirement.required_count as u64,
-        assigned_found: assigned_found as u64,
-        assigned_required: assigned_required as u64,
+        assignees_required: assignees_required as u64,
         assigned_slots,
     })
 }
 
 /// Canonical, in-window, staked proof candidates in the same cache order and
 /// with the same filters as block production.
-fn copy_candidates(
+fn coverage_candidates(
     tx_header: &DataTransactionHeader,
     stored_proofs: Vec<CompactCachedIngressProof>,
     query: &IngressStatusQuery<'_>,
@@ -798,7 +809,9 @@ mod tests {
         assert_eq!(empty.remaining_total(), 1);
         assert_eq!(empty.remaining_assigned(), 0);
         assert!(empty.signers.is_empty());
-        assert!(empty.copies.is_none());
+        let coverage = empty.coverage.as_ref().expect("coverage assessment");
+        assert_eq!(coverage.lowest_chunk_coverage, 0);
+        assert!(coverage.assigned_slots.is_empty());
         assert!(!empty.proof_requirements_met());
 
         write_submit_range(&harness.db, &header, 10, 25)?;
@@ -806,9 +819,9 @@ mod tests {
         assert_eq!(still_empty.observed(), empty.observed());
         assert_eq!(still_empty.required_total, empty.required_total);
         assert_eq!(still_empty.required_assigned, empty.required_assigned);
-        let copies = still_empty.copies.expect("canonical Submit inclusion");
-        assert_eq!(copies.found, 0);
-        assert_eq!(copies.required, 1);
+        let coverage = still_empty.coverage.expect("coverage assessment");
+        assert_eq!(coverage.lowest_chunk_coverage, 0);
+        assert_eq!(coverage.required, 1);
         Ok(())
     }
 
@@ -892,8 +905,12 @@ mod tests {
         );
         assert_eq!(got.required_total, 6);
         assert_eq!(got.required_assigned, 2);
-        assert_eq!(got.remaining_total(), 2);
-        assert_eq!(got.remaining_assigned(), 0);
+        assert_eq!(
+            got.remaining_total(),
+            3,
+            "the unstaked assigned signer does not provide chunk coverage"
+        );
+        assert_eq!(got.remaining_assigned(), 1);
         assert!(!got.proof_requirements_met());
         assert_eq!(
             got.signers
@@ -1145,8 +1162,8 @@ mod tests {
         );
         assert_eq!(low_then_high.eligible_assigned(), 2);
         assert_eq!(
-            low_then_high.required_assigned, 2,
-            "4 unique miners hold intersecting slots, so the configured 2 is not clamped"
+            low_then_high.required_assigned, 1,
+            "the tx touches one slot with one assignee"
         );
 
         // The gate is a property of the range and the epoch, not of proof order.
@@ -1162,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn ingress_status_no_canonical_range_clamps_assignees_to_zero() -> eyre::Result<()> {
+    fn ingress_status_no_canonical_range_keeps_assignee_readiness_unmet() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(1, 2), 0, 5)?;
         let data_root = H256::random();
         let header = data_header(H256::random(), data_root);
@@ -1174,8 +1191,10 @@ mod tests {
         assert_eq!(got.assigned(), 0);
         assert_eq!(got.unassigned(), 1);
         assert_eq!(got.eligible_unassigned(), 1);
-        assert_eq!(got.required_assigned, 0);
-        assert!(got.proof_requirements_met());
+        assert_eq!(got.required_assigned, 2);
+        assert_eq!(got.remaining_assigned(), 2);
+        assert!(got.coverage.as_ref().unwrap().assigned_slots.is_empty());
+        assert!(!got.proof_requirements_met());
         Ok(())
     }
 
@@ -1200,9 +1219,16 @@ mod tests {
         assert_eq!(unassigned.assigned(), 0);
         assert_eq!(unassigned.unassigned(), 1);
         assert_eq!(unassigned.eligible_unassigned(), 1);
-        assert_eq!(unassigned.required_assigned, 0);
-        assert!(unassigned.copies.is_none());
-        assert!(unassigned.proof_requirements_met());
+        assert_eq!(unassigned.required_assigned, 2);
+        assert!(
+            unassigned
+                .coverage
+                .as_ref()
+                .unwrap()
+                .assigned_slots
+                .is_empty()
+        );
+        assert!(!unassigned.proof_requirements_met());
         Ok(())
     }
 
@@ -1229,7 +1255,41 @@ mod tests {
     }
 
     #[test]
-    fn ingress_status_reports_copies_for_a_two_slot_tx() -> eyre::Result<()> {
+    fn status_reports_lowest_chunk_coverage() -> eyre::Result<()> {
+        let mut harness = Harness::open(config_with(2, 0), 0, 5)?;
+        let data_root = H256::random();
+        let data_size = 10 * harness.config.consensus.chunk_size;
+        let header = data_header_with_size(H256::random(), data_root, data_size);
+        write_submit_range(&harness.db, &header, 0, 10)?;
+        let anchor = harness.anchor_at(0);
+
+        let whole_range_signer = harness.signer();
+        harness.stake(whole_range_signer.address());
+        let partial_range_signer = harness.signer();
+        harness.stake(partial_range_signer.address());
+        let proofs = vec![
+            harness.proof_for_range(&whole_range_signer, data_root, data_size, 0, 10, anchor, 1)?,
+            harness.proof_for_range(
+                &partial_range_signer,
+                data_root,
+                data_size,
+                0,
+                7,
+                anchor,
+                2,
+            )?,
+        ];
+
+        let assessment = harness.assess(&header, &proofs, TS)?;
+        let coverage = assessment.coverage.as_ref().expect("coverage assessment");
+        assert_eq!(coverage.lowest_chunk_coverage, 1);
+        assert_eq!(coverage.required, 2);
+        assert!(!assessment.proof_requirements_met());
+        Ok(())
+    }
+
+    #[test]
+    fn status_lists_assignees_with_containing_proofs() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
         let data_root = H256::random();
         let data_size = 12 * harness.config.consensus.chunk_size;
@@ -1253,32 +1313,28 @@ mod tests {
         ];
 
         let assessment = harness.assess(&header, &proofs, TS)?;
-        let copies = assessment.copies.expect("canonical Submit inclusion");
-        assert_eq!(copies.found, 2);
-        assert_eq!(copies.required, 2);
-        assert_eq!(copies.assigned_found, 1);
-        assert_eq!(copies.assigned_required, 1);
-        assert_eq!(copies.assigned_slots.len(), 2);
-        assert_eq!(copies.assigned_slots[0].slot_index, 0);
-        assert_eq!(copies.assigned_slots[0].chunk_start, 0);
-        assert_eq!(copies.assigned_slots[0].chunk_end, 2);
+        let coverage = assessment.coverage.as_ref().expect("coverage assessment");
+        assert_eq!(coverage.assigned_slots.len(), 2);
+        assert_eq!(coverage.assigned_slots[0].slot_index, 0);
+        assert_eq!(coverage.assigned_slots[0].chunk_start, 0);
+        assert_eq!(coverage.assigned_slots[0].chunk_end, 2);
         assert_eq!(
-            copies.assigned_slots[0].assignees,
+            coverage.assigned_slots[0].assignees,
             vec![first_slot_signer.address()]
         );
         assert_eq!(
-            copies.assigned_slots[0].proofs,
+            coverage.assigned_slots[0].proofs,
             vec![first_slot_signer.address()]
         );
-        assert_eq!(copies.assigned_slots[1].slot_index, 1);
-        assert_eq!(copies.assigned_slots[1].chunk_start, 2);
-        assert_eq!(copies.assigned_slots[1].chunk_end, 12);
+        assert_eq!(coverage.assigned_slots[1].slot_index, 1);
+        assert_eq!(coverage.assigned_slots[1].chunk_start, 2);
+        assert_eq!(coverage.assigned_slots[1].chunk_end, 12);
         assert_eq!(
-            copies.assigned_slots[1].assignees,
+            coverage.assigned_slots[1].assignees,
             vec![second_slot_signer.address()]
         );
         assert_eq!(
-            copies.assigned_slots[1].proofs,
+            coverage.assigned_slots[1].proofs,
             vec![second_slot_signer.address()]
         );
         Ok(())
@@ -1308,17 +1364,18 @@ mod tests {
         ];
 
         let assessment = harness.assess(&header, &proofs, TS)?;
-        let copies = assessment.copies.expect("canonical Submit inclusion");
-        assert_eq!(copies.found, 0);
-        assert_eq!(copies.required, 2);
-        assert_eq!(copies.assigned_found, 0);
-        assert_eq!(copies.assigned_required, 1);
-        assert_eq!(copies.assigned_slots.len(), 2);
+        let coverage = assessment.coverage.as_ref().expect("coverage assessment");
+        assert_eq!(coverage.lowest_chunk_coverage, 1);
+        assert_eq!(coverage.required, 2);
+        assert_eq!(coverage.assignees_required, 1);
+        assert_eq!(coverage.assigned_slots.len(), 2);
         assert_eq!(
-            copies.assigned_slots[0].proofs,
+            coverage.assigned_slots[0].proofs,
             vec![first_slot_signer.address()]
         );
-        assert!(copies.assigned_slots[1].proofs.is_empty());
+        assert!(coverage.assigned_slots[1].proofs.is_empty());
+        assert_eq!(assessment.remaining_assigned(), 1);
+        assert!(!assessment.proof_requirements_met());
         Ok(())
     }
 

@@ -381,14 +381,14 @@ async fn wait_for_required_copies(
             .get_ingress_status(node.get_peer_addr(), target.header.id)
             .await?
             .expect("submitted transaction has ingress status");
-        let copies = status
-            .copies
-            .expect("a canonical Submit transaction reports copy counts");
-        if copies.found >= copies.required {
+        let coverage = status
+            .coverage
+            .expect("a canonical Submit transaction reports coverage");
+        if coverage.lowest_chunk_coverage >= coverage.required {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            eyre::bail!("ingress-status did not report enough complete copies: {copies:?}");
+            eyre::bail!("ingress-status did not report enough coverage: {coverage:?}");
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -916,9 +916,9 @@ async fn slow_heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() ->
             .get_ingress_status(network.genesis_node.get_peer_addr(), target.header.id)
             .await?
             .expect("the canonical Submit transaction has ingress status");
-        let copies = status
-            .copies
-            .expect("the canonical Submit transaction reports copy counts");
+        let coverage = status
+            .coverage
+            .expect("the canonical Submit transaction reports coverage");
         let restore_block = network.genesis_node.mine_block().await?;
         network.wait_for_peers_at(restore_block.height).await?;
         let migrated_height = restore_block.height.saturating_sub(u64::from(
@@ -937,8 +937,8 @@ async fn slow_heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() ->
             .contains(&target.header.id)
         {
             assert!(
-                copies.found >= copies.required,
-                "ingress-status before direct promotion must report enough copies: {copies:?}"
+                coverage.lowest_chunk_coverage >= coverage.required,
+                "ingress-status before direct promotion must report enough coverage: {coverage:?}"
             );
             promotion_block = Some(restore_block);
             break;
@@ -978,16 +978,16 @@ async fn slow_heavy_reorg_moving_the_submit_offset_re_signs_assigned_proofs() ->
                     .get_ingress_status(producer.get_peer_addr(), target.header.id)
                     .await?
                     .expect("the canonical Submit transaction has ingress status");
-                let copies = status
-                    .copies
-                    .expect("the canonical Submit transaction reports copy counts");
-                if copies.found >= copies.required {
+                let coverage = status
+                    .coverage
+                    .expect("the canonical Submit transaction reports coverage");
+                if coverage.lowest_chunk_coverage >= coverage.required {
                     break 'ready producer;
                 }
             }
             eyre::ensure!(
                 Instant::now() < deadline,
-                "no producer assembled the required ingress-proof copies"
+                "no producer reached the required ingress-proof coverage"
             );
             sleep(Duration::from_millis(100)).await;
         };
