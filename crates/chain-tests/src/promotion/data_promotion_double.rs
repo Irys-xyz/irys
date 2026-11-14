@@ -189,6 +189,9 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
         .iter()
         .position(|tx| tx.header.id == first_tx_id_in_block)
         .expect("Matching tx not found in txs");
+    let shared_data_commitment = txs[first_tx_index]
+        .header
+        .data_commitment(&node.node_ctx.config.data_tree_geometry());
     println!("1:{:?}", block_tx1);
 
     // ==============================
@@ -332,15 +335,24 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
     let chunk_index = 2;
     post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
 
-    // ==============================
-    // Verify ingress proofs
-    // ------------------------------
-    // Wait for the transactions to be promoted
-    let unconfirmed_promotions = vec![txs[0].header.id];
-    let result = node
-        .wait_for_ingress_proofs(unconfirmed_promotions, 20)
-        .await;
-    assert!(result.is_ok());
+    assert_eq!(
+        txs[0]
+            .header
+            .data_commitment(&node.node_ctx.config.data_tree_geometry()),
+        shared_data_commitment,
+        "the later transaction must share the earlier transaction's commitment"
+    );
+    let reusable_proofs = db
+        .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|(commitment, _)| *commitment == shared_data_commitment)
+        .count();
+    assert!(
+        reusable_proofs > 0,
+        "a stored proof for the shared commitment must be reusable by the later transaction"
+    );
 
     // Mine a block to promote from submit to publish ledger
     node.mine_block().await?;
@@ -359,6 +371,20 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
             Duration::from_secs(5),
         )
         .await??;
+    let publish_proofs = &block_tx1.data_ledgers[DataLedger::Publish]
+        .proofs
+        .as_ref()
+        .expect("the shared commitment promotion carries a proof group")
+        .0;
+    assert_eq!(
+        publish_proofs.len(),
+        1,
+        "one required proof produces one group for the shared commitment"
+    );
+    assert_eq!(
+        publish_proofs[0].data_commitment(&node.node_ctx.config.data_tree_geometry())?,
+        shared_data_commitment
+    );
     // let block_tx2 = get_block_containing_tx(txs[2].header.id, Ledger::Publish, db).unwrap();
 
     let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];

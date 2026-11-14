@@ -946,34 +946,68 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
         .copied()
         .find(|node| node.cfg.signer().address() == assignment_to_remove.miner_address)
         .expect("the removed assignment belongs to a test node");
-    let mut unpledge = CommitmentTransaction::new_unpledge(
-        &network.genesis_node.node_ctx.config.consensus,
-        network.genesis_node.get_anchor().await?,
-        network
-            .genesis_node
-            .node_ctx
-            .mempool_pledge_provider
-            .as_ref(),
-        assignment_to_remove.miner_address,
-        assignment_to_remove.partition_hash,
-    )
-    .await;
-    assignment_node
-        .cfg
-        .signer()
-        .sign_commitment(&mut unpledge)?;
-    network.genesis_node.post_commitment_tx(&unpledge).await?;
+    let mut assignments_to_remove = vec![assignment_to_remove];
+    assignments_to_remove.extend(
+        submit_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .values()
+            .filter(|assignment| assignment.miner_address == assignment_to_remove.miner_address)
+            .copied(),
+    );
+    let mut unpledge_ids = Vec::with_capacity(assignments_to_remove.len());
+    for assignment in assignments_to_remove {
+        let mut unpledge = CommitmentTransaction::new_unpledge(
+            &network.genesis_node.node_ctx.config.consensus,
+            network.genesis_node.get_anchor().await?,
+            network
+                .genesis_node
+                .node_ctx
+                .mempool_pledge_provider
+                .as_ref(),
+            assignment.miner_address,
+            assignment.partition_hash,
+        )
+        .await;
+        assignment_node
+            .cfg
+            .signer()
+            .sign_commitment(&mut unpledge)?;
+        network.genesis_node.post_commitment_tx(&unpledge).await?;
+        unpledge_ids.push(unpledge.id());
+    }
     let unpledge_block = network.genesis_node.mine_block().await?;
     network.wait_for_peers_at(unpledge_block.height).await?;
-    assert!(unpledge_block.commitment_tx_ids().contains(&unpledge.id()));
+    let included_commitments = unpledge_block.commitment_tx_ids();
+    assert!(
+        unpledge_ids
+            .iter()
+            .all(|id| included_commitments.contains(id)),
+        "the old assignment and all of its miner's free capacity must be unpledged"
+    );
     network.genesis_node.mine_until_next_epoch().await?;
     let reassignment_height = network.genesis_node.get_canonical_chain_height().await;
     network.wait_for_peers_at(reassignment_height).await?;
-    let promotion_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
-    let promotion_assignees = submit_slot_assignees(&promotion_snapshot, slot_index);
+    let promotion_parent = network.genesis_node.get_max_difficulty_block();
+    let promotion_parent_snapshot = network
+        .genesis_node
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .get_epoch_snapshot(&promotion_parent.block_hash)
+        .expect("the promotion parent has an epoch snapshot");
+    assert!(
+        promotion_parent_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .values()
+            .all(|assignment| assignment.miner_address != assignment_to_remove.miner_address),
+        "the old assignee must have no free capacity partition available for reassignment"
+    );
+    let promotion_assignees = submit_slot_assignees(&promotion_parent_snapshot, slot_index);
     assert_ne!(
         submit_assignees, promotion_assignees,
-        "the epoch boundary must change the target slot's assignees"
+        "the promotion parent's epoch snapshot must change the target slot's assignee"
     );
     let new_assignee = promotion_assignees
         .difference(&submit_assignees)
@@ -1009,21 +1043,19 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
     network.genesis_node.ingest_ingress_proof(proof).await?;
     let promotion_block = network.genesis_node.mine_block().await?;
     network.wait_for_peers_at(promotion_block.height).await?;
+    assert_eq!(
+        promotion_block.previous_block_hash, promotion_parent.block_hash,
+        "the checked reassignment snapshot must belong to the promotion parent"
+    );
     assert!(
         promotion_block.data_ledgers[DataLedger::Publish]
             .tx_ids
             .contains(&target.header.id)
     );
-    let parent_snapshot = network
-        .genesis_node
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .get_epoch_snapshot(&promotion_block.previous_block_hash)
-        .expect("the promotion parent has an epoch snapshot");
     assert!(
         !submit_slot_assignees(&submit_snapshot, slot_index).contains(&new_assignee)
-            && submit_slot_assignees(&parent_snapshot, slot_index).contains(&new_assignee),
+            && submit_slot_assignees(&promotion_parent_snapshot, slot_index)
+                .contains(&new_assignee),
         "promotion must use the parent snapshot's reassigned assignee"
     );
     let publish_ledger = &promotion_block.data_ledgers[DataLedger::Publish];
@@ -1056,11 +1088,11 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
     let slot_ranges = touched_slot_ranges(
         submit_start_offset,
         chunk_count,
-        parent_snapshot.partition_chunks(),
+        promotion_parent_snapshot.partition_chunks(),
     );
     let slot_assignees = slot_ranges
         .iter()
-        .map(|range| submit_slot_assignees(&parent_snapshot, range.slot_index))
+        .map(|range| submit_slot_assignees(&promotion_parent_snapshot, range.slot_index))
         .collect::<Vec<_>>();
     credit_tx(
         target.header.id,
