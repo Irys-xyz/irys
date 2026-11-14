@@ -1718,6 +1718,23 @@ fn expected_ledger_total_chunks(
         .saturating_add(calculate_chunks_added(txs, chunk_size))
 }
 
+fn validate_ingress_proof_commitment_and_range(
+    proof: &IngressProof,
+    expected: &DataCommitment,
+    geometry: &irys_data_tree::Geometry,
+) -> eyre::Result<()> {
+    ensure!(
+        proof.data_commitment(geometry)? == *expected,
+        "Ingress proof data commitment mismatch"
+    );
+    let chunk_count = geometry.chunk_count(proof.data_size)?;
+    ensure!(
+        proof.chunk_start < proof.chunk_end && proof.chunk_end <= chunk_count,
+        "Ingress proof range must be non-empty and within the data chunk count"
+    );
+    Ok(())
+}
+
 /// Pin the peer-supplied required coverage count to the stake-clamped consensus
 /// value. The flat proof count is variable because commitment groups may contain
 /// different numbers of range proofs.
@@ -1805,7 +1822,7 @@ pub async fn prevalidate_block(
         .hardforks
         .max_ingress_proofs_per_commitment_at(block.timestamp_secs());
     let publish_txs = transactions.get_ledger_txs(DataLedger::Publish);
-    let (decoded_ingress_proofs, decoded_ingress_signers) =
+    let (decoded_ingress_proofs, _decoded_ingress_signers) =
         decode_and_validate_ingress_proof_signers(
             publish_ledger,
             publish_txs,
@@ -2247,16 +2264,16 @@ pub async fn prevalidate_block(
         }
     }
 
-    // Flatten proof, commitment, and recovered-signer triples so the parallel
-    // verification below covers every proof once per commitment group.
+    // Flatten proof and commitment pairs so the parallel field checks below
+    // cover every proof once per commitment group without recovering signers again.
     let estimated_proofs = decoded_ingress_proofs
         .iter()
         .map(|group| group.proofs.len())
         .sum();
     let geometry = config.data_tree_geometry();
-    let mut ingress_pairs: Vec<(H256, &IngressProof, DataCommitment, IrysAddress)> =
+    let mut ingress_pairs: Vec<(H256, &IngressProof, DataCommitment)> =
         Vec::with_capacity(estimated_proofs);
-    for (group, signers) in decoded_ingress_proofs.iter().zip(&decoded_ingress_signers) {
+    for group in &decoded_ingress_proofs {
         let tx_id = group
             .tx_indices
             .first()
@@ -2267,14 +2284,14 @@ pub async fn prevalidate_block(
             group.data_tree_root,
             group.data_size,
         );
-        for (proof, signer) in group.proofs.iter().zip(signers) {
-            ingress_pairs.push((tx_id, proof, data_commitment, *signer));
+        for proof in group.proofs {
+            ingress_pairs.push((tx_id, proof, data_commitment));
         }
     }
     pool.install(|| {
         ingress_pairs
             .par_iter()
-            .try_for_each(|(tx_id, proof, data_commitment, expected_signer)| {
+            .try_for_each(|(tx_id, proof, data_commitment)| {
                 if proof.chain_id != config.consensus.chain_id {
                     return Err(PreValidationError::InvalidIngressProof {
                         tx_id: *tx_id,
@@ -2284,14 +2301,8 @@ pub async fn prevalidate_block(
                         ),
                     });
                 }
-                let signer = proof
-                    .pre_validate(data_commitment, &geometry)
+                validate_ingress_proof_commitment_and_range(proof, data_commitment, &geometry)
                     .map_err(|e| PreValidationError::IngressProofSignatureInvalid(e.to_string()))?;
-                if signer != *expected_signer {
-                    return Err(PreValidationError::IngressProofSignatureInvalid(
-                        "ingress proof signer changed during prevalidation".to_string(),
-                    ));
-                }
                 Ok(())
             })
     })?;
@@ -8292,11 +8303,12 @@ mod tests {
     use irys_database::DatabaseProviderTestExt as _;
     use irys_database::add_genesis_commitments;
     use irys_domain::{
-        BlockIndex, BlockTree, EpochSnapshot, block_index_guard::BlockIndexReadGuard,
+        BlockIndex, BlockTree, ChainState, CommitmentSnapshot, EpochSnapshot,
+        block_index_guard::BlockIndexReadGuard,
     };
-    use irys_testing_utils::new_mock_signed_header;
     use irys_testing_utils::tempfile::TempDir;
     use irys_testing_utils::utils::TempDirBuilder;
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
     use irys_types::{
         Base64, BlockHash, DataTransaction, DataTransactionHeader, DataTransactionLedger, H256,
         H256List, IrysAddress, IrysBlockHeaderV1, NodeConfig, Signature, U256, irys::IrysSigner,
@@ -8843,6 +8855,169 @@ mod tests {
         entries.into_iter().unzip()
     }
 
+    fn submit_offset_test_header(
+        height: u64,
+        previous_block_hash: H256,
+        cumulative_diff: u64,
+        submit_total_chunks: u64,
+        submit_tx_ids: Vec<H256>,
+    ) -> IrysBlockHeader {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = height;
+        header.previous_block_hash = previous_block_hash;
+        header.cumulative_diff = U256::from(cumulative_diff);
+        let submit = &mut header.data_ledgers[DataLedger::Submit];
+        submit.total_chunks = submit_total_chunks;
+        submit.tx_ids = H256List(submit_tx_ids);
+        header.test_sign();
+        header
+    }
+
+    fn add_submit_offset_test_block(
+        tree: &mut BlockTree,
+        header: &IrysBlockHeader,
+        submit_txs: Vec<DataTransactionHeader>,
+    ) -> eyre::Result<()> {
+        let mut transactions = BlockTransactions::default();
+        transactions.data_txs.insert(DataLedger::Submit, submit_txs);
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(header.clone()),
+            transactions,
+        ));
+        tree.add_common(
+            header.block_hash,
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(header),
+            ChainState::Onchain,
+        )?;
+        Ok(())
+    }
+
+    fn snapshot_with_submit_assignees(
+        config: &Config,
+        signers: &[&IrysSigner],
+        assignments: &[(u64, IrysAddress)],
+    ) -> EpochSnapshot {
+        let mut snapshot = snapshot_with_active_signers(signers);
+        snapshot.config = config.clone();
+        for &(slot_index, miner_address) in assignments {
+            let assignment = PartitionAssignment {
+                partition_hash: H256::random(),
+                miner_address,
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(slot_index.try_into().unwrap()),
+            };
+            snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+        snapshot
+    }
+
+    fn validate_test_publish_groups_on_branch(
+        config: &Config,
+        db: &DatabaseProvider,
+        block_tree: &BlockTreeReadGuard,
+        parent_hash: H256,
+        own_submit_txs: &[(H256, u64)],
+        publish_ledger: &DataTransactionLedger,
+        publish_txs: &[DataTransactionHeader],
+        parent_epoch_snapshot: &EpochSnapshot,
+    ) -> Result<(), PreValidationError> {
+        let (groups, signers) = decode_and_validate_ingress_proof_signers(
+            publish_ledger,
+            publish_txs,
+            parent_epoch_snapshot,
+            config
+                .consensus
+                .hardforks
+                .max_ingress_proofs_per_commitment_at(UnixTimestamp::from_secs(0)),
+        )?;
+        let geometry = config.data_tree_geometry();
+        for group in &groups {
+            let tx_id = publish_txs[group.tx_indices[0]].id;
+            let expected = irys_types::data_tree::data_commitment(
+                &geometry,
+                group.data_tree_root,
+                group.data_size,
+            );
+            for proof in group.proofs {
+                validate_ingress_proof_commitment_and_range(proof, &expected, &geometry).map_err(
+                    |error| PreValidationError::InvalidIngressProof {
+                        tx_id,
+                        reason: error.to_string(),
+                    },
+                )?;
+            }
+        }
+        let offsets = crate::tx_inclusion::submit_start_offsets_on_branch(
+            &publish_txs.iter().map(|tx| tx.id).collect::<Vec<_>>(),
+            parent_hash,
+            own_submit_txs,
+            block_tree,
+            db,
+            config,
+        )
+        .map_err(|error| PreValidationError::BlockBoundsLookupError(error.to_string()))?;
+        let required_count = required_ingress_proofs_total(
+            &config.consensus.hardforks,
+            UnixTimestamp::from_secs(0),
+            parent_epoch_snapshot,
+        );
+
+        for (group_index, (group, signers)) in groups.iter().zip(&signers).enumerate() {
+            let mut credited_bytes_per_tx = Vec::with_capacity(group.tx_indices.len());
+            for &tx_index in &group.tx_indices {
+                let tx = &publish_txs[tx_index];
+                let submit_start_offset = offsets[&tx.id];
+                let chunk_count =
+                    u32::try_from(tx.data_size.div_ceil(config.consensus.chunk_size)).unwrap();
+                let slot_ranges = coverage_touched_slot_ranges(
+                    submit_start_offset,
+                    chunk_count,
+                    parent_epoch_snapshot.partition_chunks(),
+                );
+                let slot_assignees = slot_ranges
+                    .iter()
+                    .map(|range| submit_slot_assignees(parent_epoch_snapshot, range.slot_index))
+                    .collect::<Vec<_>>();
+                let requirement =
+                    required_coverage(
+                        usize::from(required_count),
+                        usize::from(config.number_of_ingress_proofs_from_assignees_at(
+                            UnixTimestamp::from_secs(0),
+                        )),
+                        &slot_assignees,
+                    );
+                let credited = credit_tx(
+                    tx.id,
+                    tx.data_size,
+                    config.consensus.chunk_size,
+                    group,
+                    signers,
+                    &slot_ranges,
+                    &slot_assignees,
+                    &requirement,
+                )
+                .map_err(|rule| PreValidationError::IngressProofCoverageRule {
+                    tx_id: tx.id,
+                    rule,
+                })?;
+                credited_bytes_per_tx.push(credited);
+            }
+            check_no_idle_proofs(group_index, &credited_bytes_per_tx).map_err(|rule| {
+                PreValidationError::IngressProofCoverageRule {
+                    tx_id: publish_txs[group.tx_indices[0]].id,
+                    rule,
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn validator_accepts_one_wide_assignee_proof_for_two_placements() {
         use crate::ingress_proof_coverage::{
@@ -9011,81 +9186,222 @@ mod tests {
         ));
     }
 
-    fn assert_candidate_offset_selects_assignee(candidate_offset: u64, stale_offset: u64) {
-        let mut consensus = ConsensusConfig::testing();
+    #[test]
+    fn validator_uses_the_candidates_branch_offset() -> eyre::Result<()> {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
         consensus.chunk_size = 4;
+        consensus.num_chunks_in_partition = 10;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
         consensus
             .hardforks
             .frontier
             .number_of_ingress_proofs_from_assignees = 1;
-        let candidate_assignee = IrysSigner::random_signer(&consensus);
-        let stale_assignee = IrysSigner::random_signer(&consensus);
-        let root = DataTreeRoot(H256::repeat_byte(40));
-        let proofs = vec![signed_range_proof(&candidate_assignee, root, 20, 0, 5)];
-        let group = crate::ingress_proof_coverage::IngressProofGroup {
-            data_tree_root: root,
-            data_size: 20,
-            proofs: &proofs,
-            tx_indices: vec![0],
-        };
-        let signers = vec![candidate_assignee.address()];
-        let candidate_ranges = coverage_touched_slot_ranges(candidate_offset, 5, 10);
-        let candidate_assignees = vec![BTreeSet::from([candidate_assignee.address()])];
-        credit_tx(
-            H256::repeat_byte(41),
-            20,
-            consensus.chunk_size,
-            &group,
-            &signers,
-            &candidate_ranges,
-            &candidate_assignees,
-            &required_coverage(1, 1, &candidate_assignees),
-        )
-        .unwrap();
-
-        let stale_ranges = coverage_touched_slot_ranges(stale_offset, 5, 10);
-        let stale_assignees = vec![BTreeSet::from([stale_assignee.address()])];
-        assert!(matches!(
-            credit_tx(
-                H256::repeat_byte(41),
+        let config = Config::new_with_random_peer_id(node_config);
+        let candidate_assignee = IrysSigner::random_signer(&config.consensus);
+        let canonical_assignee = IrysSigner::random_signer(&config.consensus);
+        let snapshot = snapshot_with_submit_assignees(
+            &config,
+            &[&candidate_assignee, &canonical_assignee],
+            &[
+                (3, candidate_assignee.address()),
+                (2, canonical_assignee.address()),
+            ],
+        );
+        let target_tx = H256::repeat_byte(40);
+        let canonical_other_tx = H256::repeat_byte(41);
+        let candidate_other_tx = H256::repeat_byte(42);
+        let root = DataTreeRoot(H256::repeat_byte(43));
+        let tx = publish_tx_header(target_tx, root, 20);
+        let other = |id| publish_tx_header(id, DataTreeRoot(H256::random()), 20);
+        let genesis = submit_offset_test_header(0, H256::zero(), 0, 25, vec![]);
+        let canonical_submit = submit_offset_test_header(
+            1,
+            genesis.block_hash,
+            2,
+            35,
+            vec![target_tx, canonical_other_tx],
+        );
+        let candidate_submit = submit_offset_test_header(
+            1,
+            genesis.block_hash,
+            1,
+            35,
+            vec![candidate_other_tx, target_tx],
+        );
+        let canonical_parent =
+            submit_offset_test_header(2, canonical_submit.block_hash, 4, 35, vec![]);
+        let candidate_parent =
+            submit_offset_test_header(2, candidate_submit.block_hash, 2, 35, vec![]);
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        add_submit_offset_test_block(
+            &mut tree,
+            &canonical_submit,
+            vec![tx.clone(), other(canonical_other_tx)],
+        )?;
+        add_submit_offset_test_block(
+            &mut tree,
+            &candidate_submit,
+            vec![other(candidate_other_tx), tx.clone()],
+        )?;
+        add_submit_offset_test_block(&mut tree, &canonical_parent, vec![])?;
+        add_submit_offset_test_block(&mut tree, &candidate_parent, vec![])?;
+        tree.mark_tip(&canonical_parent.block_hash)?;
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let tmp = TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
+        let ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_ids: H256List(vec![target_tx]),
+            proofs: Some(irys_types::IngressProofsList(vec![signed_range_proof(
+                &candidate_assignee,
+                root,
                 20,
-                consensus.chunk_size,
-                &group,
-                &signers,
-                &stale_ranges,
-                &stale_assignees,
-                &required_coverage(1, 1, &stale_assignees),
+                0,
+                5,
+            )])),
+            required_proof_count: Some(1),
+            ..Default::default()
+        };
+
+        validate_test_publish_groups_on_branch(
+            &config,
+            &db,
+            &block_tree,
+            candidate_parent.block_hash,
+            &[],
+            &ledger,
+            std::slice::from_ref(&tx),
+            &snapshot,
+        )?;
+        assert!(matches!(
+            validate_test_publish_groups_on_branch(
+                &config,
+                &db,
+                &block_tree,
+                canonical_parent.block_hash,
+                &[],
+                &ledger,
+                std::slice::from_ref(&tx),
+                &snapshot,
             ),
-            Err(CoverageRuleError::AssigneeRuleNotMet { .. })
+            Err(PreValidationError::IngressProofCoverageRule {
+                rule: CoverageRuleError::AssigneeRuleNotMet { slot_index: 2, .. },
+                ..
+            })
         ));
+        Ok(())
     }
 
     #[test]
-    fn validator_uses_the_candidates_branch_offset() {
-        assert_candidate_offset_selects_assignee(30, 25);
+    fn same_block_promotion_with_assignees_uses_candidate_offset() -> eyre::Result<()> {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.chunk_size = 4;
+        consensus.num_chunks_in_partition = 10;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        consensus
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+        let candidate_assignee = IrysSigner::random_signer(&config.consensus);
+        let parent_slot_assignee = IrysSigner::random_signer(&config.consensus);
+        let snapshot = snapshot_with_submit_assignees(
+            &config,
+            &[&candidate_assignee, &parent_slot_assignee],
+            &[
+                (3, candidate_assignee.address()),
+                (2, parent_slot_assignee.address()),
+            ],
+        );
+        let earlier_tx = H256::repeat_byte(44);
+        let promoted_tx = H256::repeat_byte(45);
+        let root = DataTreeRoot(H256::repeat_byte(46));
+        let tx = publish_tx_header(promoted_tx, root, 20);
+        let parent = submit_offset_test_header(0, H256::zero(), 0, 25, vec![]);
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &parent,
+            config.consensus.clone(),
+        ))));
+        let tmp = TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
+        let own_submit_txs = vec![(earlier_tx, 20), (promoted_tx, 20)];
+        let offsets = crate::tx_inclusion::submit_start_offsets_on_branch(
+            &[promoted_tx],
+            parent.block_hash,
+            &own_submit_txs,
+            &block_tree,
+            &db,
+            &config,
+        )?;
+        assert_eq!(offsets[&promoted_tx], 30);
+        let ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_ids: H256List(vec![promoted_tx]),
+            proofs: Some(irys_types::IngressProofsList(vec![signed_range_proof(
+                &candidate_assignee,
+                root,
+                20,
+                0,
+                5,
+            )])),
+            required_proof_count: Some(1),
+            ..Default::default()
+        };
+
+        validate_test_publish_groups_on_branch(
+            &config,
+            &db,
+            &block_tree,
+            parent.block_hash,
+            &own_submit_txs,
+            &ledger,
+            std::slice::from_ref(&tx),
+            &snapshot,
+        )?;
+        assert!(matches!(
+            validate_test_publish_groups_on_branch(
+                &config,
+                &db,
+                &block_tree,
+                parent.block_hash,
+                &[(promoted_tx, 20), (earlier_tx, 20)],
+                &ledger,
+                std::slice::from_ref(&tx),
+                &snapshot,
+            ),
+            Err(PreValidationError::IngressProofCoverageRule {
+                rule: CoverageRuleError::AssigneeRuleNotMet { slot_index: 2, .. },
+                ..
+            })
+        ));
+        Ok(())
     }
 
     #[test]
-    fn same_block_promotion_with_assignees_uses_candidate_offset() {
-        let parent_submit_total_chunks = 25;
-        let earlier_candidate_submit_chunks = 5;
-        let candidate_offset = parent_submit_total_chunks + earlier_candidate_submit_chunks;
-        assert_candidate_offset_selects_assignee(candidate_offset, parent_submit_total_chunks);
-    }
-
-    #[test]
-    fn interleaved_commitments_validate_and_reward() {
-        let consensus = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&consensus);
+    fn interleaved_commitments_validate() -> eyre::Result<()> {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.chunk_size = 4;
+        consensus.num_chunks_in_partition = 10;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        consensus
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 0;
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let snapshot = snapshot_with_submit_assignees(&config, &[&signer], &[]);
         let roots = [41_u8, 42, 41, 43].map(|byte| DataTreeRoot(H256::repeat_byte(byte)));
         let txs = roots
             .iter()
             .enumerate()
-            .map(|(index, &root)| publish_tx_header(H256::repeat_byte(index as u8 + 1), root, 10))
+            .map(|(index, &root)| publish_tx_header(H256::repeat_byte(index as u8 + 1), root, 40))
             .collect::<Vec<_>>();
         let proofs = [roots[0], roots[1], roots[3]]
             .into_iter()
-            .map(|root| signed_range_proof(&signer, root, 10, 0, 10))
+            .map(|root| signed_range_proof(&signer, root, 40, 0, 10))
             .collect::<Vec<_>>();
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
@@ -9103,11 +9419,33 @@ mod tests {
         assert_eq!(groups[1].tx_indices, vec![1]);
         assert_eq!(groups[2].tx_indices, vec![3]);
 
+        let parent = submit_offset_test_header(0, H256::zero(), 0, 0, vec![]);
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &parent,
+            config.consensus.clone(),
+        ))));
+        let tmp = TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
+        let own_submit_txs = txs
+            .iter()
+            .map(|tx| (tx.id, tx.data_size))
+            .collect::<Vec<_>>();
+        validate_test_publish_groups_on_branch(
+            &config,
+            &db,
+            &block_tree,
+            parent.block_hash,
+            &own_submit_txs,
+            &ledger,
+            &txs,
+            &snapshot,
+        )?;
+
         let misplaced = DataTransactionLedger {
             proofs: Some(irys_types::IngressProofsList(vec![
-                signed_range_proof(&signer, roots[1], 10, 0, 10),
-                signed_range_proof(&signer, roots[0], 10, 0, 10),
-                signed_range_proof(&signer, roots[3], 10, 0, 10),
+                signed_range_proof(&signer, roots[1], 40, 0, 10),
+                signed_range_proof(&signer, roots[0], 40, 0, 10),
+                signed_range_proof(&signer, roots[3], 40, 0, 10),
             ])),
             ..ledger
         };
@@ -9118,6 +9456,24 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn prevalidation_commitment_and_range_check_does_not_recover_signer() {
+        let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
+        let root = DataTreeRoot(H256::repeat_byte(47));
+        let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+            data_tree_root: root,
+            data_size: geometry.chunk_size(),
+            chunk_start: 0,
+            chunk_end: 1,
+            ..Default::default()
+        });
+        let expected = proof.data_commitment(&geometry).unwrap();
+
+        validate_ingress_proof_commitment_and_range(&proof, &expected, &geometry).unwrap();
+        assert!(proof.recover_signer().is_err());
     }
 
     #[test]

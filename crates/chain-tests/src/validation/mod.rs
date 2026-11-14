@@ -1123,8 +1123,8 @@ async fn block_with_invalid_last_epoch_hash_gets_rejected() -> eyre::Result<()> 
     Ok(())
 }
 
-// This test creates a malicious block producer that includes duplicate ingress proof signers for the same data root.
-// The assertion will fail (block will be discarded) because each address can only provide one proof per data root.
+// A signer's proofs for one commitment must never overlap. Disjoint ranges from
+// one signer are valid, and each group is sorted by (chunk_start, signer).
 #[test_log::test(tokio::test)]
 async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<()> {
     use irys_actors::block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl};
@@ -1223,7 +1223,7 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
 
     // Create test data
     let chunk_size = 256_usize;
-    let data_bytes = vec![0_u8; chunk_size * 2];
+    let data_bytes = vec![0_u8; chunk_size * 3];
     let chunks: Vec<Vec<u8>> = data_bytes.chunks(chunk_size).map(Vec::from).collect();
     let anchor = genesis_node.get_anchor().await?;
 
@@ -1354,9 +1354,58 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
             .clone(),
     );
 
-    // This should fail during prevalidation due to duplicate signers
+    // Equal (chunk_start, signer) keys are non-canonical before the overlap
+    // scan runs.
     let result = block_discovery.handle_block(block.clone(), false).await;
 
+    assert!(
+        matches!(
+            result,
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::ProofsNotSorted { group_index: 0, .. },
+                    ..
+                }
+            ))
+        ),
+        "expected canonical group ordering to reject equal keys, got: {result:?}",
+    );
+
+    // Distinct starts make the group canonical, so the overlap scan must now
+    // reject [0, 2) and [1, 3) from the same signer.
+    let overlapping_proofs = IngressProofsList(vec![
+        generate_ingress_proof(
+            &test_signer,
+            data_tx.data_tree_root,
+            data_tx.data_size,
+            0,
+            2,
+            data_bytes.chunks(chunk_size).take(2).map(Ok),
+            chain_id,
+            anchor,
+        )?,
+        generate_ingress_proof(
+            &test_signer,
+            data_tx.data_tree_root,
+            data_tx.data_size,
+            1,
+            3,
+            data_bytes.chunks(chunk_size).skip(1).map(Ok),
+            chain_id,
+            anchor,
+        )?,
+    ]);
+    let mut overlapping_header = (**block.header()).clone();
+    overlapping_header.data_ledgers[DataLedger::Publish].proofs = Some(overlapping_proofs);
+    genesis_node
+        .node_ctx
+        .config
+        .irys_signer()
+        .sign_block_header(&mut overlapping_header)?;
+    let mut overlapping_body = block.to_block_body();
+    overlapping_body.block_hash = overlapping_header.block_hash;
+    let overlapping_block = Arc::new(SealedBlock::new(overlapping_header, overlapping_body)?);
+    let result = block_discovery.handle_block(overlapping_block, false).await;
     assert!(
         matches!(
             result,

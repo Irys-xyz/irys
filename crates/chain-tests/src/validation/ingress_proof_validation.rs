@@ -221,7 +221,7 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
 }
 
 #[test_log::test(tokio::test)]
-async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
+async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
     let seconds_to_wait = 20;
     let mut config = NodeConfig::testing();
     config.consensus.get_mut().chunk_size = 32;
@@ -278,9 +278,9 @@ async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
         .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
         .await?
         .expect("forged producer should build a block");
-    // Shadow transactions must be generated from a complete copy so the test
+    // Shadow transactions must be generated from complete coverage so the test
     // producer can seal a payload. Forge only the Irys ledger afterward; the
-    // validator must be the component that rejects the unclosed copy.
+    // validation service must reject the under-covered chunk.
     let mut forged_header = (**honest_block.header()).clone();
     forged_header.data_ledgers[DataLedger::Publish].proofs =
         Some(IngressProofsList(vec![forged_proof]));
@@ -291,18 +291,28 @@ async fn block_with_an_unclosed_copy_is_rejected() -> eyre::Result<()> {
     let mut forged_body = honest_block.to_block_body();
     forged_body.block_hash = forged_header.block_hash;
     let block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
+    let event_receiver = node
+        .node_ctx
+        .service_senders
+        .subscribe_block_state_updates();
     let discovery =
         BlockDiscoveryFacadeImpl::new(node.node_ctx.service_senders.block_discovery.clone());
-    let result = discovery.handle_block(block, false).await;
-    assert!(matches!(
-        result,
-        Err(BlockDiscoveryError::BlockValidationError(
-            PreValidationError::IngressProofCoverageRule {
-                rule: CoverageRuleError::ChunkUnderCovered { .. },
-                ..
-            }
-        ))
-    ));
+    discovery.handle_block(block.clone(), false).await?;
+    let outcome =
+        read_block_from_state(&node.node_ctx, &block.header().block_hash, event_receiver).await;
+    assert_validation_error(
+        outcome,
+        |error| {
+            matches!(
+                error,
+                ValidationError::PreValidation(PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::ChunkUnderCovered { .. },
+                    ..
+                })
+            )
+        },
+        "an under-covered chunk must be rejected by the validation service",
+    );
 
     node.stop().await;
     Ok(())

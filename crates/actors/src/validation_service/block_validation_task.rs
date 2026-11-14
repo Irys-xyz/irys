@@ -1335,13 +1335,16 @@ impl BlockValidationTask {
             }
             _ => {
                 tracing::debug!("Consensus validation failed, not submitting to reth");
+                // A data-transaction failure is the authoritative cause when a
+                // malformed ingress layout also makes its derived shadow transactions
+                // disagree. Preserve that direct consensus error for diagnostics.
                 let stage_results = [
                     &recall_result,
                     &poa_result,
+                    &data_txs_result,
                     &shadow_tx_result,
                     &seeds_validation_result,
                     &commitment_ordering_result,
-                    &data_txs_result,
                 ];
                 merge_stage_results(&stage_results)
             }
