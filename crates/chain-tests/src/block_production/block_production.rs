@@ -1236,6 +1236,7 @@ async fn block_prod_fails_with_insufficient_storage_fees() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),

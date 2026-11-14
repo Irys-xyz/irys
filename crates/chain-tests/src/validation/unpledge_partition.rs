@@ -45,6 +45,7 @@ async fn spiky_heavy4_block_unpledge_partition_not_owned_gets_rejected() -> eyre
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -187,6 +188,7 @@ async fn block_unpledge_invalid_count_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -313,6 +315,7 @@ async fn block_unpledge_invalid_value_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -415,6 +418,7 @@ async fn epoch_block_with_extra_unpledge_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],

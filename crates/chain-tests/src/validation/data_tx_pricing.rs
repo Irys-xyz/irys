@@ -77,6 +77,7 @@ async fn heavy_block_insufficient_perm_fee_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -229,6 +230,7 @@ async fn heavy_block_insufficient_perm_fee_pre_validation_only() -> eyre::Result
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -356,6 +358,7 @@ async fn block_insufficient_term_fee_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -775,6 +778,7 @@ async fn same_block_promoted_tx_with_ema_price_change_gets_rejected() -> eyre::R
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![self.data_tx.clone()],
                     proofs: Some(self.proofs.clone()),
+                    submit_start_offsets: vec![0],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -871,6 +875,7 @@ async fn heavy_block_term_ledger_tx_with_perm_fee_gets_rejected() -> eyre::Resul
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],

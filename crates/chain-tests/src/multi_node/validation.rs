@@ -855,6 +855,7 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![data_tx.header.clone()],
                 proofs: Some(IngressProofsList(vec![too_old_ingress_proof])),
+                submit_start_offsets: vec![0],
             },
             one_year_tx: vec![],
             thirty_day_tx: vec![],
@@ -972,6 +973,7 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![fresh_publish_tx.header.clone()],
                 proofs: Some(IngressProofsList(vec![edge_case_ingress_proof])),
+                submit_start_offsets: vec![0],
             },
             one_year_tx: vec![],
             thirty_day_tx: vec![],

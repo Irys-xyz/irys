@@ -50,6 +50,7 @@ pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: BTreeMap::new(),
@@ -182,6 +183,7 @@ pub async fn heavy_block_perm_fee_refund_for_nonexistent_tx_gets_rejected() -> e
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: BTreeMap::new(),

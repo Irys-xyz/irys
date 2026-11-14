@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use irys_domain::EpochSnapshot;
-use irys_types::{Config, DataTreeRoot, H256, IngressProof, IrysAddress, U256, UnixTimestamp};
+use irys_types::{Config, DataTreeRoot, H256, IngressProof, IrysAddress, UnixTimestamp};
 use thiserror::Error;
 
 pub use crate::ingress_proof_coverage::{SlotRange, touched_slot_ranges};
@@ -27,23 +27,6 @@ pub fn required_copy_counts(
             .min(required_total),
         max_proofs_per_unassigned_copy,
     }
-}
-
-pub(crate) fn ingress_proof_chain_decode_limit(
-    chunk_count: u32,
-    partition_chunks: u64,
-    max_proofs_per_unassigned_copy: usize,
-) -> usize {
-    let slot_chain_limit = if partition_chunks == 0 {
-        0
-    } else {
-        u64::from(chunk_count)
-            .div_ceil(partition_chunks)
-            .saturating_add(1)
-            .try_into()
-            .unwrap_or(usize::MAX)
-    };
-    slot_chain_limit.max(max_proofs_per_unassigned_copy)
 }
 
 /// Exact ranges this miner must sign for canonically submitted transactions
@@ -446,104 +429,6 @@ pub fn check_copy_rules(
     Ok(())
 }
 
-pub fn copy_rewards(
-    tx: &TxProofCopies<'_>,
-    data_size: u64,
-    chunk_size: u64,
-    pool: U256,
-) -> eyre::Result<Vec<(usize, U256)>> {
-    eyre::ensure!(data_size > 0, "data size must be nonzero");
-    eyre::ensure!(chunk_size > 0, "chunk size must be nonzero");
-    eyre::ensure!(!tx.copies.is_empty(), "at least one copy is required");
-
-    let copy_count = U256::from(tx.copies.len());
-    let copy_share = pool / copy_count;
-    let pool_remainder = pool % copy_count;
-    let data_size_u256 = U256::from(data_size);
-    let mut rewards = vec![None; tx.proofs.len()];
-    for copy in &tx.copies {
-        eyre::ensure!(!copy.proof_indices.is_empty(), "copy must contain a proof");
-        let mut previous_chunk_end = 0_u32;
-        let mut credited_copy_bytes = 0_u64;
-        let mut allocated_copy_reward = U256::from(0);
-        for &proof_index in &copy.proof_indices {
-            let proof = tx
-                .proofs
-                .get(proof_index)
-                .ok_or_else(|| eyre::eyre!("proof index {proof_index} is out of bounds"))?;
-            eyre::ensure!(
-                rewards[proof_index].is_none(),
-                "proof occurs in multiple copies"
-            );
-
-            let first_credited_chunk = proof.chunk_start.max(previous_chunk_end);
-            let first_credited_byte = u64::from(first_credited_chunk)
-                .checked_mul(chunk_size)
-                .ok_or_else(|| eyre::eyre!("credited byte range overflow"))?;
-            let credited_end_byte = u64::from(proof.chunk_end)
-                .checked_mul(chunk_size)
-                .ok_or_else(|| eyre::eyre!("credited byte range overflow"))?
-                .min(data_size);
-            let credited_bytes = credited_end_byte
-                .checked_sub(first_credited_byte)
-                .ok_or_else(|| eyre::eyre!("credited byte range is not increasing"))?;
-            credited_copy_bytes = credited_copy_bytes
-                .checked_add(credited_bytes)
-                .ok_or_else(|| eyre::eyre!("credited byte total overflow"))?;
-
-            let amount = copy_share
-                .checked_mul(U256::from(credited_bytes))
-                .ok_or_else(|| eyre::eyre!("ingress reward multiplication overflow"))?
-                / data_size_u256;
-            allocated_copy_reward = allocated_copy_reward
-                .checked_add(amount)
-                .ok_or_else(|| eyre::eyre!("copy reward sum overflow"))?;
-            rewards[proof_index] = Some(amount);
-            previous_chunk_end = proof.chunk_end;
-        }
-        eyre::ensure!(
-            credited_copy_bytes == data_size,
-            "copy credits {credited_copy_bytes} bytes instead of {data_size}"
-        );
-        let copy_remainder = copy_share
-            .checked_sub(allocated_copy_reward)
-            .ok_or_else(|| eyre::eyre!("copy reward allocation exceeds its share"))?;
-        let first_proof_index = copy.proof_indices[0];
-        let first_reward = rewards[first_proof_index]
-            .expect("the copy's first proof has a reward")
-            .checked_add(copy_remainder)
-            .ok_or_else(|| eyre::eyre!("copy reward remainder overflow"))?;
-        rewards[first_proof_index] = Some(first_reward);
-    }
-
-    eyre::ensure!(
-        rewards.iter().all(Option::is_some),
-        "every proof must occur in exactly one copy"
-    );
-    let first_proof_index = tx.copies[0].proof_indices[0];
-    let first_reward = rewards[first_proof_index]
-        .expect("the first copy's first proof has a reward")
-        .checked_add(pool_remainder)
-        .ok_or_else(|| eyre::eyre!("ingress reward remainder overflow"))?;
-    rewards[first_proof_index] = Some(first_reward);
-
-    let rewards = rewards
-        .into_iter()
-        .enumerate()
-        .map(|(proof_index, amount)| (proof_index, amount.expect("all proofs have rewards")))
-        .collect::<Vec<_>>();
-    let total =
-        rewards
-            .iter()
-            .try_fold(U256::from(0), |total, (_, amount)| -> eyre::Result<U256> {
-                total
-                    .checked_add(*amount)
-                    .ok_or_else(|| eyre::eyre!("total ingress reward overflow"))
-            })?;
-    eyre::ensure!(total == pool, "ingress rewards do not sum to the pool");
-    Ok(rewards)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -558,8 +443,8 @@ mod tests {
 
     use super::{
         CopyRequirement, CopyRuleError, ProofCopy, SlotRange, TxProofCopies, check_copy_rules,
-        copy_rewards, ingress_proof_chain_decode_limit, local_assigned_ranges_for_generation,
-        required_copy_counts, split_into_copies, touched_slot_ranges,
+        local_assigned_ranges_for_generation, required_copy_counts, split_into_copies,
+        touched_slot_ranges,
     };
 
     const CHUNK_SIZE: u64 = 10;
@@ -674,13 +559,6 @@ mod tests {
                 max_proofs_per_unassigned_copy: 8,
             }
         );
-    }
-
-    #[test]
-    fn chain_decode_limit_uses_the_larger_slot_or_unassigned_bound() {
-        assert_eq!(ingress_proof_chain_decode_limit(10, 4, 2), 4);
-        assert_eq!(ingress_proof_chain_decode_limit(10, 4, 8), 8);
-        assert_eq!(ingress_proof_chain_decode_limit(10, 0, 8), 8);
     }
 
     #[test]
@@ -1414,127 +1292,5 @@ mod tests {
             ),
             Err(CopyRuleError::WrongCopyCount { .. })
         ));
-    }
-
-    #[test]
-    fn rewards_sum_to_the_pool_exactly() {
-        let proofs = vec![
-            proof(data_tree_root(1), 100, 0, 4),
-            proof(data_tree_root(1), 100, 3, 10),
-            proof(data_tree_root(1), 100, 0, 10),
-        ];
-        let tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &proofs,
-            copies: copies(&[&[0, 1], &[2]]),
-        };
-        let pool = U256::from(101);
-        let rewards = copy_rewards(&tx, 100, CHUNK_SIZE, pool).unwrap();
-
-        assert_eq!(
-            rewards
-                .iter()
-                .fold(U256::from(0), |sum, (_, amount)| sum + *amount),
-            pool
-        );
-        assert_eq!(rewards.len(), proofs.len());
-    }
-
-    #[test]
-    fn whole_tx_copies_give_the_equal_split() {
-        let proofs = vec![
-            proof(data_tree_root(1), 100, 0, 10),
-            proof(data_tree_root(1), 100, 0, 10),
-        ];
-        let tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &proofs,
-            copies: copies(&[&[0], &[1]]),
-        };
-
-        assert_eq!(
-            copy_rewards(&tx, 100, CHUNK_SIZE, U256::from(101)).unwrap(),
-            vec![(0, U256::from(51)), (1, U256::from(50))]
-        );
-    }
-
-    #[test]
-    fn short_last_chunk_earns_fewer_bytes() {
-        let proofs = vec![
-            proof(data_tree_root(1), 25, 0, 2),
-            proof(data_tree_root(1), 25, 2, 3),
-        ];
-        let tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &proofs,
-            copies: copies(&[&[0, 1]]),
-        };
-
-        assert_eq!(
-            copy_rewards(&tx, 25, CHUNK_SIZE, U256::from(100)).unwrap(),
-            vec![(0, U256::from(80)), (1, U256::from(20))]
-        );
-    }
-
-    #[test]
-    fn splitting_one_copy_does_not_change_other_copies_rewards() {
-        let whole_proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 10),
-        ];
-        let whole_tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &whole_proofs,
-            copies: copies(&[&[0], &[1]]),
-        };
-        let split_proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 3),
-            proof(data_tree_root(1), 10, 3, 10),
-        ];
-        let split_tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &split_proofs,
-            copies: copies(&[&[0], &[1, 2]]),
-        };
-
-        let whole_rewards = copy_rewards(&whole_tx, 10, 1, U256::from(10)).unwrap();
-        let split_rewards = copy_rewards(&split_tx, 10, 1, U256::from(10)).unwrap();
-        assert_eq!(whole_rewards, vec![(0, U256::from(5)), (1, U256::from(5))]);
-        assert_eq!(
-            split_rewards,
-            vec![(0, U256::from(5)), (1, U256::from(2)), (2, U256::from(3))]
-        );
-    }
-
-    #[test]
-    fn remainder_goes_to_the_first_proof_of_the_first_copy() {
-        let proofs = vec![
-            proof(data_tree_root(1), 30, 0, 1),
-            proof(data_tree_root(1), 30, 1, 3),
-            proof(data_tree_root(1), 30, 0, 3),
-        ];
-        let tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &proofs,
-            copies: copies(&[&[0, 1], &[2]]),
-        };
-
-        assert_eq!(
-            copy_rewards(&tx, 30, CHUNK_SIZE, U256::from(10)).unwrap(),
-            vec![(0, U256::from(2)), (1, U256::from(3)), (2, U256::from(5))]
-        );
-    }
-
-    #[test]
-    fn reward_multiplication_overflow_is_an_error() {
-        let proofs = vec![proof(data_tree_root(1), 20, 0, 2)];
-        let tx = TxProofCopies {
-            tx_id: H256::repeat_byte(1),
-            proofs: &proofs,
-            copies: copies(&[&[0]]),
-        };
-
-        assert!(copy_rewards(&tx, 20, CHUNK_SIZE, U256::MAX).is_err());
     }
 }

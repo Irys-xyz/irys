@@ -49,6 +49,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![self.data_tx.clone()],
                     proofs: Some(self.proofs.clone()),
+                    submit_start_offsets: vec![0],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],

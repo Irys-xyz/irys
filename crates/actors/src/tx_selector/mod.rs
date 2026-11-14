@@ -900,6 +900,7 @@ async fn get_publish_txs_and_proofs(
 ) -> Result<PublishLedgerWithTxs, eyre::Error> {
     let mut publish_txs: Vec<DataTransactionHeader> = Vec::new();
     let mut publish_proofs: Vec<IngressProof> = Vec::new();
+    let mut publish_submit_start_offsets = Vec::new();
     // IMPORTANT: must be valid for THE HEIGHT WE ARE ABOUT TO PRODUCE
     let next_block_height = current_height + 1;
     // Parent of the block we're producing (`select_best_txs` truncates the
@@ -1221,6 +1222,7 @@ async fn get_publish_txs_and_proofs(
 
             publish_txs.push(tx_header.clone());
             publish_proofs.extend(final_proofs.iter().cloned());
+            publish_submit_start_offsets.push(submit_start_offset);
 
             info!(
                 tx.id = ?tx_header.id,
@@ -1244,6 +1246,7 @@ async fn get_publish_txs_and_proofs(
         } else {
             Some(IngressProofsList::from(publish_proofs))
         },
+        submit_start_offsets: publish_submit_start_offsets,
     })
 }
 

@@ -268,6 +268,7 @@ impl BlockProdStrategy for EvilPublishStrategy {
             publish_txs: PublishLedgerWithTxs {
                 txs: vec![self.publish_tx.clone()],
                 proofs: Some(self.proofs.clone()),
+                submit_start_offsets: vec![0],
             },
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
@@ -313,6 +314,7 @@ async fn block_invalid_stake_value_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -414,6 +416,7 @@ async fn block_stake_fee_below_minimum_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -515,6 +518,7 @@ async fn block_invalid_pledge_value_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -617,6 +621,7 @@ async fn block_wrong_commitment_order_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -741,6 +746,7 @@ async fn spiky_heavy4_block_unstake_wrong_order_gets_rejected() -> eyre::Result<
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -907,6 +913,7 @@ async fn block_epoch_commitment_mismatch_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -1181,6 +1188,7 @@ async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<(
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![self.data_tx.clone()],
                     proofs: Some(proofs),
+                    submit_start_offsets: vec![0],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -1456,6 +1464,7 @@ async fn block_epoch_missing_commitments_gets_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),
@@ -1631,6 +1640,7 @@ async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() ->
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![self.publish_tx.clone()],
                     proofs: Some(self.proofs.clone()),
+                    submit_start_offsets: vec![0],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta {
                     reward_balance_increment: std::collections::BTreeMap::new(),

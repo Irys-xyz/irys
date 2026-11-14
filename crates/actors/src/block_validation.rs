@@ -1,9 +1,6 @@
 use crate::block_reward::{full_block_reward, split_block_reward};
 use crate::block_tree_service::BlockTreeServiceMessage;
 use crate::data_tx_validation::{DataTxStructuralDefect, data_tx_structural_defect};
-use crate::ingress_proof_copies::{
-    CopyRuleError, TxProofCopies, ingress_proof_chain_decode_limit, split_into_copies,
-};
 use crate::ingress_proof_coverage::{
     CoverageRuleError, IngressProofGroup, check_group_order, check_no_idle_proofs, credit_tx,
     required_coverage, split_into_groups, touched_slot_ranges as coverage_touched_slot_ranges,
@@ -5651,9 +5648,28 @@ async fn generate_expected_shadow_transactions(
         .cascade_for_epoch(&parent_epoch_snapshot);
     let (publish_ledger, _submit_ledger) =
         extract_data_ledgers(block, cascade_for_epoch).map_err(consensus)?;
+    let publish_txs = transactions.get_ledger_txs(DataLedger::Publish).to_vec();
+    let own_submit_txs = data_txs
+        .iter()
+        .map(|tx| (tx.id, tx.data_size))
+        .collect::<Vec<_>>();
+    let submit_start_offsets_by_tx = crate::tx_inclusion::submit_start_offsets_on_branch(
+        &publish_txs.iter().map(|tx| tx.id).collect::<Vec<_>>(),
+        block.previous_block_hash,
+        &own_submit_txs,
+        block_tree_guard,
+        db,
+        config,
+    )
+    .map_err(node_fault)?;
+    let submit_start_offsets = publish_txs
+        .iter()
+        .filter_map(|tx| submit_start_offsets_by_tx.get(&tx.id).copied())
+        .collect();
     let publish_ledger_with_txs = PublishLedgerWithTxs {
-        txs: transactions.get_ledger_txs(DataLedger::Publish).to_vec(),
+        txs: publish_txs,
         proofs: publish_ledger.proofs.clone(),
+        submit_start_offsets,
     };
 
     // Get treasury balance from previous block
@@ -7394,48 +7410,15 @@ pub async fn data_txs_are_valid(
                     tx_id: tx_header.id,
                 });
             };
-            let chunk_count = u32::try_from(
-                tx_header.data_size.div_ceil(config.consensus.chunk_size),
-            )
-            .map_err(|_| PreValidationError::IngressProofCoverageRule {
-                tx_id: tx_header.id,
-                rule: CoverageRuleError::ChunkCountTooLarge {
-                    tx_id: tx_header.id,
-                },
-            })?;
-            let slot_ranges = coverage_touched_slot_ranges(
+            let credited = credit_ingress_proof_tx(
+                &config.consensus,
+                block.timestamp_secs(),
+                &parent_epoch_snapshot,
+                required_count,
+                tx_header,
                 submit_start_offset,
-                chunk_count,
-                parent_epoch_snapshot.partition_chunks(),
-            );
-            if chunk_count > 0 && slot_ranges.is_empty() {
-                return Err(PreValidationError::IngressProofCoverageRule {
-                    tx_id: tx_header.id,
-                    rule: CoverageRuleError::ChunkCountTooLarge {
-                        tx_id: tx_header.id,
-                    },
-                });
-            }
-            let slot_assignees = slot_ranges
-                .iter()
-                .map(|range| submit_slot_assignees(&parent_epoch_snapshot, range.slot_index))
-                .collect::<Vec<_>>();
-            let requirement = required_coverage(
-                usize::from(required_count),
-                usize::from(
-                    config.number_of_ingress_proofs_from_assignees_at(block.timestamp_secs()),
-                ),
-                &slot_assignees,
-            );
-            let credited = credit_tx(
-                tx_header.id,
-                tx_header.data_size,
-                config.consensus.chunk_size,
                 group,
                 signers,
-                &slot_ranges,
-                &slot_assignees,
-                &requirement,
             )
             .map_err(|rule| PreValidationError::IngressProofCoverageRule {
                 tx_id: tx_header.id,
@@ -7781,68 +7764,6 @@ fn extract_data_ledgers(
         ),
     };
     Ok((publish_ledger, submit_ledger))
-}
-
-pub(crate) fn decode_publish_ingress_proof_copies<'a>(
-    publish_ledger: &'a DataTransactionLedger,
-    publish_txs: &[DataTransactionHeader],
-    required_copies: u8,
-    partition_chunks: u64,
-    max_proofs_per_unassigned_copy: u16,
-    chunk_size: u64,
-) -> Result<Vec<TxProofCopies<'a>>, PreValidationError> {
-    let required_proof_count = publish_ledger.required_proof_count.map_or(0, usize::from);
-    if required_proof_count != usize::from(required_copies) {
-        return Err(PreValidationError::IngressProofCountMismatch {
-            expected: usize::from(required_copies),
-            actual: required_proof_count,
-        });
-    }
-
-    let Some(proofs) = publish_ledger.proofs.as_deref() else {
-        return if publish_txs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(PreValidationError::IngressProofsMissing)
-        };
-    };
-    if publish_txs.is_empty() && !proofs.is_empty() {
-        return Err(PreValidationError::PublishLedgerProofCountMismatch {
-            proof_count: proofs.len(),
-            tx_count: 0,
-        });
-    }
-
-    let tx_headers = publish_txs
-        .iter()
-        .map(|tx| (tx.id, tx.data_tree_root, tx.data_size))
-        .collect::<Vec<_>>();
-    split_into_copies(
-        proofs,
-        &tx_headers,
-        usize::from(required_copies),
-        |chunk_count| {
-            ingress_proof_chain_decode_limit(
-                chunk_count,
-                partition_chunks,
-                usize::from(max_proofs_per_unassigned_copy),
-            )
-        },
-        chunk_size,
-    )
-    .map_err(|rule| {
-        let tx_id = match &rule {
-            CopyRuleError::ChunkCountTooLarge { tx_id }
-            | CopyRuleError::ChainNeverReachesEnd { tx_id, .. }
-            | CopyRuleError::ChainTooLong { tx_id, .. }
-            | CopyRuleError::ProofForAnotherTx { tx_id, .. } => *tx_id,
-            _ => publish_txs.last().map_or(H256::zero(), |tx| tx.id),
-        };
-        PreValidationError::InvalidIngressProof {
-            tx_id,
-            reason: rule.to_string(),
-        }
-    })
 }
 
 pub(crate) fn decode_publish_ingress_proof_groups<'a>(
@@ -8221,6 +8142,51 @@ pub fn submit_slot_assignees(
         .filter(|assignment| assignment.slot_index == Some(slot_index))
         .map(|assignment| assignment.miner_address)
         .collect()
+}
+
+pub(crate) fn credit_ingress_proof_tx(
+    config: &ConsensusConfig,
+    block_timestamp_secs: UnixTimestamp,
+    epoch_snapshot: &EpochSnapshot,
+    required_count: u8,
+    tx: &DataTransactionHeader,
+    submit_start_offset: u64,
+    group: &IngressProofGroup<'_>,
+    signers: &[IrysAddress],
+) -> Result<Vec<u64>, CoverageRuleError> {
+    let chunk_count = u32::try_from(tx.data_size.div_ceil(config.chunk_size))
+        .map_err(|_| CoverageRuleError::ChunkCountTooLarge { tx_id: tx.id })?;
+    let slot_ranges = coverage_touched_slot_ranges(
+        submit_start_offset,
+        chunk_count,
+        epoch_snapshot.partition_chunks(),
+    );
+    if chunk_count > 0 && slot_ranges.is_empty() {
+        return Err(CoverageRuleError::ChunkCountTooLarge { tx_id: tx.id });
+    }
+    let slot_assignees = slot_ranges
+        .iter()
+        .map(|range| submit_slot_assignees(epoch_snapshot, range.slot_index))
+        .collect::<Vec<_>>();
+    let requirement = required_coverage(
+        usize::from(required_count),
+        usize::from(
+            config
+                .hardforks
+                .number_of_ingress_proofs_from_assignees_at(block_timestamp_secs),
+        ),
+        &slot_assignees,
+    );
+    credit_tx(
+        tx.id,
+        tx.data_size,
+        config.chunk_size,
+        group,
+        signers,
+        &slot_ranges,
+        &slot_assignees,
+        &requirement,
+    )
 }
 
 /// Ingress proofs each promoted tx carries in a block at `timestamp`: the
