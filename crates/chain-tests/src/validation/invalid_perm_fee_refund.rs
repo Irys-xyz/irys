@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre::Result<()> {
     struct EvilBlockProdStrategy {
         pub prod: ProductionStrategy,
-        pub data_tx: DataTransactionHeader,
         pub invalid_refund: (H256, U256, IrysAddress),
     }
 
@@ -44,7 +43,7 @@ pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre
             Ok(irys_actors::block_producer::MempoolTxsBundle {
                 commitment_txs: vec![],
                 commitment_txs_to_bill: vec![],
-                submit_txs: vec![self.data_tx.clone()],
+                submit_txs: vec![],
                 one_year_txs: vec![],
                 thirty_day_txs: vec![],
                 publish_txs: PublishLedgerWithTxs {
@@ -108,7 +107,6 @@ pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre
 
     // Create block with evil strategy
     let block_prod_strategy = EvilBlockProdStrategy {
-        data_tx: data_tx.clone(),
         invalid_refund,
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),

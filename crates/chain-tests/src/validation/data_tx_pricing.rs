@@ -433,7 +433,12 @@ async fn block_insufficient_term_fee_gets_rejected() -> eyre::Result<()> {
         send_block_and_read_state(&genesis_node.node_ctx, Arc::clone(&block), false).await?;
     assert_validation_error(
         outcome,
-        |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
+        |e| {
+            matches!(
+                e,
+                ValidationError::PreValidation(PreValidationError::InsufficientTermFee { .. })
+            )
+        },
         "block with insufficient term_fee should be rejected",
     );
 
