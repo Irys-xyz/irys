@@ -9,10 +9,11 @@ use crate::block_validation::{
     clamped_assigned_requirement, required_ingress_proofs_total, submit_assignees_for_range,
     submit_slot_assignees,
 };
-use crate::ingress_proof_copies::{CopyRequirement, required_copy_counts, touched_slot_ranges};
+use crate::ingress_proof_coverage::{CoverageRequirement, required_coverage, touched_slot_ranges};
 use crate::tx_selector::helpers::{
-    anchor_valid_ingress_proofs, dedup_ingress_proofs_by_signer, keep_first_per_address,
-    min_ingress_proof_anchor_height, select_copies, unexpired_ingress_proofs,
+    CoverageTx, anchor_valid_ingress_proofs, dedup_ingress_proofs_by_signer,
+    keep_first_per_address, min_ingress_proof_anchor_height, select_coverage,
+    unexpired_ingress_proofs,
 };
 use eyre::eyre;
 use irys_database::db::DatabaseProviderCacheExt as _;
@@ -258,7 +259,7 @@ pub(crate) fn assess_submit_ingress_proofs(
 fn assess_copy_counts(
     tx_header: &DataTransactionHeader,
     submit_start_offset: u64,
-    candidates: &[(IrysAddress, IngressProof)],
+    candidates: &[(IngressProof, IrysAddress)],
     required_total: u64,
     configured_assigned: usize,
     query: &IngressStatusQuery<'_>,
@@ -286,56 +287,61 @@ fn assess_copy_counts(
         .iter()
         .map(|range| submit_slot_assignees(query.epoch_snapshot, range.slot_index))
         .collect::<Vec<_>>();
-    let max_proofs_per_unassigned_copy = usize::from(
+    let max_proofs_per_commitment = usize::from(
         query
             .config
             .consensus
             .hardforks
             .max_ingress_proofs_per_commitment_at(query.requirement_timestamp),
     );
-    let requirement = required_copy_counts(
+    let requirement = required_coverage(
         usize::try_from(required_total)?,
         configured_assigned,
         &slot_assignees,
-        max_proofs_per_unassigned_copy,
     );
-    let parent_block_hash = query
-        .block_tree
-        .read()
-        .get_latest_canonical_entry()
-        .block_hash();
-
-    let found = (1..=requirement.required_copies)
+    let found = (1..=requirement.required_count)
         .rev()
-        .find(|&copy_count| {
-            let partial_requirement = CopyRequirement {
-                required_copies: copy_count,
-                required_assigned_copies: copy_count.min(requirement.required_assigned_copies),
-                max_proofs_per_unassigned_copy,
+        .find(|&coverage_count| {
+            let partial_requirement = CoverageRequirement {
+                required_count: coverage_count,
+                required_assignee_counts: slot_assignees
+                    .iter()
+                    .map(|assignees| configured_assigned.min(assignees.len()).min(coverage_count))
+                    .collect(),
             };
-            select_copies(
+            let coverage_tx = CoverageTx {
+                tx_id: tx_header.id,
+                data_size: tx_header.data_size,
+                slot_ranges: slot_ranges.clone(),
+                slot_assignees: slot_assignees.clone(),
+                requirement: partial_requirement,
+            };
+            select_coverage(
                 candidates,
-                &slot_ranges,
-                &slot_assignees,
-                &partial_requirement,
-                chunk_count,
-                tx_header.id,
-                parent_block_hash,
+                &[coverage_tx],
+                query.config.consensus.chunk_size,
+                max_proofs_per_commitment,
             )
             .is_some()
         })
         .unwrap_or(0);
-    let assigned_found = found.min(requirement.required_assigned_copies);
+    let assigned_required = requirement
+        .required_assignee_counts
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0);
+    let assigned_found = found.min(assigned_required);
     let assigned_slots = slot_ranges
         .iter()
         .zip(&slot_assignees)
         .map(|(range, assignees)| {
             let proofs = candidates
                 .iter()
-                .filter_map(|(signer, proof)| {
+                .filter_map(|(proof, signer)| {
                     (assignees.contains(signer)
-                        && proof.chunk_start == range.chunk_start
-                        && proof.chunk_end == range.chunk_end)
+                        && proof.chunk_start <= range.chunk_start
+                        && proof.chunk_end >= range.chunk_end)
                         .then_some(*signer)
                 })
                 .collect::<BTreeSet<_>>();
@@ -351,9 +357,9 @@ fn assess_copy_counts(
 
     Ok(IngressCopyCounts {
         found: found as u64,
-        required: requirement.required_copies as u64,
+        required: requirement.required_count as u64,
         assigned_found: assigned_found as u64,
-        assigned_required: requirement.required_assigned_copies as u64,
+        assigned_required: assigned_required as u64,
         assigned_slots,
     })
 }
@@ -364,7 +370,7 @@ fn copy_candidates(
     tx_header: &DataTransactionHeader,
     stored_proofs: Vec<CompactCachedIngressProof>,
     query: &IngressStatusQuery<'_>,
-) -> eyre::Result<Vec<(IrysAddress, IngressProof)>> {
+) -> eyre::Result<Vec<(IngressProof, IrysAddress)>> {
     let non_expired =
         unexpired_ingress_proofs(stored_proofs, query.block_tree, query.db, query.config);
     let min_anchor_height = min_ingress_proof_anchor_height(query.parent_height + 1, query.config);
@@ -379,9 +385,17 @@ fn copy_candidates(
             if cached.proof.chain_id != query.config.consensus.chain_id {
                 return None;
             }
-            match cached.proof.pre_validate(&data_commitment, &geometry) {
-                Ok(signer) if query.epoch_snapshot.is_staked(signer) => {
-                    Some((signer, cached.proof))
+            let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
+                && geometry
+                    .chunk_count(cached.proof.data_size)
+                    .is_ok_and(|chunk_count| cached.proof.chunk_end <= chunk_count);
+            match cached.proof.data_commitment(&geometry) {
+                Ok(proof_commitment)
+                    if proof_commitment == data_commitment
+                        && valid_range
+                        && query.epoch_snapshot.is_staked(cached.address) =>
+                {
+                    Some((cached.proof, cached.address))
                 }
                 Ok(_) => None,
                 Err(error) => {
@@ -398,7 +412,7 @@ fn copy_candidates(
         .collect())
 }
 
-/// Selector candidates as `(stored address, recovered signer)`, in cache order.
+/// Selector candidates as `(stored address, cached signer)`, in cache order.
 fn selector_candidates(
     tx_header: &DataTransactionHeader,
     stored_proofs: Vec<CompactCachedIngressProof>,
@@ -412,20 +426,27 @@ fn selector_candidates(
         anchor_valid_ingress_proofs(deduped, query.block_tree, query.db, min_anchor_height)?;
     let data_commitment = tx_header.data_commitment(&query.config.data_tree_geometry());
 
+    let geometry = query.config.data_tree_geometry();
     Ok(anchor_valid
         .into_iter()
-        .filter_map(|cached| match cached
-            .proof
-            .pre_validate(&data_commitment, &query.config.data_tree_geometry())
-        {
-            Ok(recovered) => Some((cached.address, recovered)),
-            Err(e) => {
-                debug!(
-                    signer = %cached.address,
-                    error = %e,
-                    "ingress status: proof failed pre_validate; counted as observed but not eligible"
-                );
-                None
+        .filter_map(|cached| {
+            let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
+                && geometry
+                    .chunk_count(cached.proof.data_size)
+                    .is_ok_and(|chunk_count| cached.proof.chunk_end <= chunk_count);
+            match cached.proof.data_commitment(&geometry) {
+                Ok(proof_commitment) if proof_commitment == data_commitment && valid_range => {
+                    Some((cached.address, cached.address))
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    debug!(
+                        signer = %cached.address,
+                        error = %e,
+                        "ingress status: proof failed validation; counted as observed but not eligible"
+                    );
+                    None
+                }
             }
         })
         .collect())
