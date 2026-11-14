@@ -202,6 +202,14 @@ impl ChunkIngressServiceInner {
         &self,
         ingress_proof: IngressProof,
     ) -> Result<bool, IngressProofError> {
+        self.handle_ingest_ingress_proof_with_before_park(ingress_proof, || {})
+    }
+
+    fn handle_ingest_ingress_proof_with_before_park(
+        &self,
+        ingress_proof: IngressProof,
+        before_park: impl FnOnce(),
+    ) -> Result<bool, IngressProofError> {
         let geometry = self.config.data_tree_geometry();
         let data_commitment = ingress_proof
             .data_commitment(&geometry)
@@ -241,28 +249,16 @@ impl ChunkIngressServiceInner {
         // First reject expired anchors using any known branch. Unknown and
         // live non-canonical anchors both wait for this node's chain choice.
         let anchor_height = match self.validate_ingress_proof_anchor(&ingress_proof) {
-            Ok(height) => height,
-            Err(IngressProofError::UnknownAnchor(anchor)) => {
-                debug!(
-                    ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
-                    ingress_proof.anchor = ?anchor,
-                    "parking ingress proof until its anchor block is canonical"
-                );
-                let queued = self
-                    .pending_ingress_proofs
-                    .lock()
-                    .expect("pending ingress proofs lock poisoned")
-                    .put(ingress_proof, address);
-                if !queued {
-                    debug!(
-                        ingress_proof.anchor = ?anchor,
-                        "pending ingress proof rejected at capacity"
-                    );
-                }
-                return Ok(false);
-            }
+            Ok(height) => Some(height),
+            Err(IngressProofError::UnknownAnchor(_)) => None,
             Err(error) => return Err(error),
         };
+        let parked_at_height = self
+            .block_tree_read_guard
+            .latest_canonical_block_height()
+            .ok_or_else(|| {
+                IngressProofError::Other("unable to get canonical chain from block tree".to_owned())
+            })?;
 
         let canonical_anchor_height = crate::anchor_validation::get_anchor_height(
             &self.block_tree_read_guard,
@@ -273,22 +269,42 @@ impl ChunkIngressServiceInner {
         .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
         let Some(new_anchor_height) = canonical_anchor_height else {
             let anchor = ingress_proof.anchor;
+            let proof_id = ingress_proof.id();
             debug!(
                 ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
                 ingress_proof.anchor = ?anchor,
-                anchor_height,
-                "parking ingress proof until its known anchor becomes canonical"
+                ?anchor_height,
+                "parking ingress proof until its anchor becomes canonical"
             );
-            let queued = self
-                .pending_ingress_proofs
-                .lock()
-                .expect("pending ingress proofs lock poisoned")
-                .put(ingress_proof, address);
+            before_park();
+            let queued = {
+                self.pending_ingress_proofs
+                    .lock()
+                    .expect("pending ingress proofs lock poisoned")
+                    .put(ingress_proof, address, anchor_height, parked_at_height)
+            };
             if !queued {
                 debug!(
                     ingress_proof.anchor = ?anchor,
                     "pending ingress proof rejected at capacity"
                 );
+                return Ok(false);
+            }
+
+            // The pool mutex is released before the tree lookup. Every path
+            // follows this order so canonical advancement cannot deadlock a
+            // concurrent pending-proof drain.
+            let canonical_after_park = crate::anchor_validation::get_anchor_height(
+                &self.block_tree_read_guard,
+                &self.irys_db,
+                anchor,
+                true,
+            )
+            .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
+            if canonical_after_park.is_some() {
+                return self
+                    .process_pending_ingress_proofs_for(anchor, Some(proof_id))
+                    .unwrap_or(Ok(false));
             }
             return Ok(false);
         };
@@ -359,19 +375,49 @@ impl ChunkIngressServiceInner {
 
     /// Re-ingest proofs parked for `anchor` after its chain status changes.
     pub(crate) fn process_pending_ingress_proofs(&self, anchor: irys_types::BlockHash) {
+        let _ = self.process_pending_ingress_proofs_for(anchor, None);
+    }
+
+    fn process_pending_ingress_proofs_for(
+        &self,
+        anchor: irys_types::BlockHash,
+        result_for: Option<H256>,
+    ) -> Option<Result<bool, IngressProofError>> {
+        // Resolve canonical state before taking the pool mutex. Ingress never
+        // holds the pool mutex while acquiring the block-tree lock.
+        let latest_height = match self.block_tree_read_guard.latest_canonical_block_height() {
+            Some(height) => height,
+            None => {
+                warn!("Unable to prune pending ingress proofs without a canonical tip");
+                return None;
+            }
+        };
+        let anchor_expiry_depth = u64::from(
+            self.config
+                .consensus
+                .mempool
+                .ingress_proof_anchor_expiry_depth,
+        );
         let pending = self
             .pending_ingress_proofs
             .lock()
             .expect("pending ingress proofs lock poisoned")
-            .take_for_anchor(anchor);
+            .take_for_anchor(anchor, latest_height, anchor_expiry_depth);
+        let mut requested_result = None;
         for proof in pending {
-            if let Err(error) = self.handle_ingest_ingress_proof(proof) {
+            let proof_id = proof.id();
+            let proof_anchor = proof.anchor;
+            let result = self.handle_ingest_ingress_proof(proof);
+            if result_for == Some(proof_id) {
+                requested_result = Some(result);
+            } else if let Err(error) = result {
                 warn!(
-                    proof.anchor = ?anchor,
+                    proof.anchor = ?proof_anchor,
                     "Failed to ingest parked ingress proof after its anchor became known: {error:?}"
                 );
             }
         }
+        requested_result
     }
 
     pub(crate) fn validate_ingress_proof_anchor(
@@ -1228,6 +1274,52 @@ mod ingest_tests {
         );
     }
 
+    fn advance_canonical_tip(
+        inner: &ChunkIngressServiceInner,
+        mut tip: IrysBlockHeader,
+        block_count: u64,
+    ) -> IrysBlockHeader {
+        let epoch_snapshot = inner
+            .block_tree_read_guard
+            .read()
+            .canonical_epoch_snapshot();
+        let mut block_tree = inner.block_tree_read_guard.write();
+        for _ in 0..block_count {
+            let mut next = new_mock_signed_header();
+            next.height = tip.height + 1;
+            next.previous_block_hash = tip.block_hash;
+            next.cumulative_diff = tip.cumulative_diff + U256::from(1);
+            next.test_sign();
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    next.clone(),
+                    BlockBody {
+                        block_hash: next.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .expect("seal canonical extension"),
+            );
+            block_tree
+                .add_common(
+                    next.block_hash,
+                    &sealed,
+                    Arc::new(CommitmentSnapshot::default()),
+                    Arc::clone(&epoch_snapshot),
+                    dummy_ema_snapshot(),
+                    ChainState::Validated(BlockState::ValidBlock),
+                )
+                .expect("add canonical extension");
+            assert!(
+                block_tree
+                    .mark_tip(&next.block_hash)
+                    .expect("mark canonical extension")
+            );
+            tip = next;
+        }
+        tip
+    }
+
     #[test]
     fn proof_with_side_chain_anchor_is_parked_not_gossiped() {
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
@@ -1288,6 +1380,117 @@ mod ingest_tests {
             .gossip_broadcast
             .try_recv()
             .expect("proof is gossiped after its anchor becomes canonical");
+    }
+
+    #[test]
+    fn parked_side_chain_proofs_expire_and_free_the_signer_slots() {
+        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-proof-side-chain-expiry")
+            .build();
+        let (inner, _receivers, signer, _genesis, side_chain_block, tip) =
+            ingest_test_context(temp_dir.path());
+
+        for _ in 0..8 {
+            let proof = signed_proof(
+                &signer,
+                irys_types::DataTreeRoot(H256::random()),
+                32,
+                0,
+                1,
+                H256::random(),
+                inner.config.consensus.chain_id,
+                side_chain_block.block_hash,
+            );
+            cache_data_root(&inner, &proof);
+            assert_eq!(inner.handle_ingest_ingress_proof(proof), Ok(false));
+        }
+        {
+            let pending = inner
+                .pending_ingress_proofs
+                .lock()
+                .expect("pending ingress proofs lock");
+            assert_eq!(pending.len(), 8);
+            assert_eq!(pending.signer_count(signer.address()), 8);
+        }
+
+        let expiry_depth = u64::from(
+            inner
+                .config
+                .consensus
+                .mempool
+                .ingress_proof_anchor_expiry_depth,
+        );
+        let new_tip = advance_canonical_tip(&inner, tip, expiry_depth + 1);
+        inner.process_pending_ingress_proofs(new_tip.block_hash);
+
+        {
+            let pending = inner
+                .pending_ingress_proofs
+                .lock()
+                .expect("pending ingress proofs lock");
+            assert_eq!(pending.len(), 0);
+            assert_eq!(pending.signer_count(signer.address()), 0);
+        }
+
+        let new_proof = signed_proof(
+            &signer,
+            irys_types::DataTreeRoot(H256::random()),
+            32,
+            0,
+            1,
+            H256::random(),
+            inner.config.consensus.chain_id,
+            H256::random(),
+        );
+        cache_data_root(&inner, &new_proof);
+        assert_eq!(inner.handle_ingest_ingress_proof(new_proof), Ok(false));
+        let pending = inner
+            .pending_ingress_proofs
+            .lock()
+            .expect("pending ingress proofs lock");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.signer_count(signer.address()), 1);
+    }
+
+    #[test]
+    fn canonical_transition_between_lookup_and_park_is_processed() {
+        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-proof-canonical-park-race")
+            .build();
+        let (inner, mut receivers, signer, _genesis, side_chain_block, _tip) =
+            ingest_test_context(temp_dir.path());
+        let proof = signed_proof(
+            &signer,
+            irys_types::DataTreeRoot(H256::random()),
+            32,
+            0,
+            1,
+            H256::random(),
+            inner.config.consensus.chain_id,
+            side_chain_block.block_hash,
+        );
+        let data_commitment = cache_data_root(&inner, &proof);
+
+        assert_eq!(
+            inner.handle_ingest_ingress_proof_with_before_park(proof.clone(), || {
+                reorg_to_side_chain(&inner, &side_chain_block);
+            }),
+            Ok(true)
+        );
+
+        assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![proof]);
+        assert_eq!(
+            inner
+                .pending_ingress_proofs
+                .lock()
+                .expect("pending ingress proofs lock")
+                .len(),
+            0
+        );
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("proof is gossiped without a later manual drain");
     }
 
     #[test]
