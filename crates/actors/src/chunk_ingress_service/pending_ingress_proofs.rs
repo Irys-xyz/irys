@@ -1,20 +1,22 @@
 use irys_types::ingress::IngressProof;
-use irys_types::{BlockHash, H256};
+use irys_types::{BlockHash, H256, IrysAddress};
 use std::collections::{HashMap, HashSet};
 
-/// Cap on parked unknown-anchor proofs. Signature and stake already passed, so
-/// this bounds in-flight proofs from staked miners whose anchors we have not
-/// imported yet — not an untrusted flood.
+/// Cap on parked proofs. Signature and stake already passed, so this bounds
+/// in-flight proofs from staked miners whose anchors are not canonical here.
 pub(crate) const MAX_PENDING_INGRESS_PROOFS: usize = 512;
+/// Per-signer share of the parked-proof capacity.
+pub(crate) const MAX_PENDING_INGRESS_PROOFS_PER_SIGNER: usize = 8;
 
-/// Ingress proofs parked because their anchor block is not yet known locally.
+/// Ingress proofs parked because their anchor is unknown or not canonical.
 ///
 /// Keyed by [`IngressProof::id`] (signature hash). Indexed by anchor so a
 /// newly imported block can drain only the proofs waiting on it.
 #[derive(Debug)]
 pub(crate) struct PendingIngressProofs {
-    by_id: HashMap<H256, IngressProof>,
+    by_id: HashMap<H256, (IngressProof, IrysAddress)>,
     by_anchor: HashMap<BlockHash, HashSet<H256>>,
+    by_signer_count: HashMap<IrysAddress, usize>,
     max_entries: usize,
 }
 
@@ -23,6 +25,7 @@ impl PendingIngressProofs {
         Self {
             by_id: HashMap::new(),
             by_anchor: HashMap::new(),
+            by_signer_count: HashMap::new(),
             max_entries: max_entries.max(1),
         }
     }
@@ -34,24 +37,30 @@ impl PendingIngressProofs {
 
     /// Insert or replace a parked proof.
     ///
-    /// Returns `false` if this is a new id and the cache is at capacity (the
-    /// proof is not stored). Replacing an existing id always succeeds.
-    pub(crate) fn put(&mut self, proof: IngressProof) -> bool {
+    /// Returns `false` if this is a new id and either the total or per-signer
+    /// capacity is full. Replacing an existing id always succeeds.
+    pub(crate) fn put(&mut self, proof: IngressProof, signer: IrysAddress) -> bool {
         let id = proof.id();
         let new_anchor = proof.anchor;
-        if let Some(existing) = self.by_id.get(&id) {
+        if let Some((existing, existing_signer)) = self.by_id.get(&id) {
+            debug_assert_eq!(*existing_signer, signer, "a proof id has one signer");
+            let existing_signer = *existing_signer;
             if existing.anchor != new_anchor {
                 self.unindex(id, existing.anchor);
                 self.index(id, new_anchor);
             }
-            self.by_id.insert(id, proof);
+            self.by_id.insert(id, (proof, existing_signer));
             return true;
         }
-        if self.by_id.len() >= self.max_entries {
+        if self.by_id.len() >= self.max_entries
+            || self.by_signer_count.get(&signer).copied().unwrap_or(0)
+                >= MAX_PENDING_INGRESS_PROOFS_PER_SIGNER
+        {
             return false;
         }
         self.index(id, new_anchor);
-        self.by_id.insert(id, proof);
+        self.by_id.insert(id, (proof, signer));
+        *self.by_signer_count.entry(signer).or_default() += 1;
         true
     }
 
@@ -61,7 +70,16 @@ impl PendingIngressProofs {
             return Vec::new();
         };
         ids.into_iter()
-            .filter_map(|id| self.by_id.remove(&id))
+            .filter_map(|id| {
+                let (proof, signer) = self.by_id.remove(&id)?;
+                if let Some(count) = self.by_signer_count.get_mut(&signer) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.by_signer_count.remove(&signer);
+                    }
+                }
+                Some(proof)
+            })
             .collect()
     }
 
@@ -83,7 +101,7 @@ impl PendingIngressProofs {
 mod tests {
     use super::*;
     use irys_types::ingress::IngressProofV2;
-    use irys_types::{IrysSignature, Signature};
+    use irys_types::{IrysAddress, IrysSignature, Signature};
 
     fn dummy_proof(sig_seed: u64, anchor: H256) -> IngressProof {
         let mut r_s = [0_u8; 64];
@@ -105,9 +123,10 @@ mod tests {
     fn put_rejects_when_at_capacity() {
         let mut cache = PendingIngressProofs::new(2);
         let a = H256::from([1_u8; 32]);
-        assert!(cache.put(dummy_proof(1, a)));
-        assert!(cache.put(dummy_proof(2, a)));
-        assert!(!cache.put(dummy_proof(3, a)));
+        let signer = IrysAddress::repeat_byte(1);
+        assert!(cache.put(dummy_proof(1, a), signer));
+        assert!(cache.put(dummy_proof(2, a), signer));
+        assert!(!cache.put(dummy_proof(3, a), signer));
         assert_eq!(cache.len(), 2);
     }
 
@@ -118,12 +137,13 @@ mod tests {
         let b = H256::from([2_u8; 32]);
         let first = dummy_proof(1, a);
         let id = first.id();
-        assert!(cache.put(first));
+        let signer = IrysAddress::repeat_byte(1);
+        assert!(cache.put(first, signer));
         let mut replacement = dummy_proof(1, b);
         // same signature → same id, different anchor
         replacement.anchor = b;
         assert_eq!(replacement.id(), id);
-        assert!(cache.put(replacement));
+        assert!(cache.put(replacement, signer));
         assert_eq!(cache.len(), 1);
         assert!(cache.take_for_anchor(a).is_empty());
         assert_eq!(cache.take_for_anchor(b).len(), 1);
@@ -134,14 +154,44 @@ mod tests {
         let mut cache = PendingIngressProofs::new(8);
         let a = H256::from([1_u8; 32]);
         let b = H256::from([2_u8; 32]);
-        assert!(cache.put(dummy_proof(1, a)));
-        assert!(cache.put(dummy_proof(2, a)));
-        assert!(cache.put(dummy_proof(3, b)));
+        let signer = IrysAddress::repeat_byte(1);
+        assert!(cache.put(dummy_proof(1, a), signer));
+        assert!(cache.put(dummy_proof(2, a), signer));
+        assert!(cache.put(dummy_proof(3, b), signer));
 
         let drained = cache.take_for_anchor(a);
         assert_eq!(drained.len(), 2);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.take_for_anchor(b).len(), 1);
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn one_signer_cannot_fill_the_pending_pool() {
+        let mut cache = PendingIngressProofs::new(MAX_PENDING_INGRESS_PROOFS);
+        let anchor = H256::from([1_u8; 32]);
+        let first_signer = IrysAddress::repeat_byte(1);
+        for seed in 0..MAX_PENDING_INGRESS_PROOFS_PER_SIGNER {
+            assert!(cache.put(dummy_proof(seed as u64, anchor), first_signer));
+        }
+        assert!(!cache.put(
+            dummy_proof(MAX_PENDING_INGRESS_PROOFS_PER_SIGNER as u64, anchor),
+            first_signer,
+        ));
+
+        assert!(cache.put(
+            dummy_proof((MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 1) as u64, anchor),
+            IrysAddress::repeat_byte(2),
+        ));
+        assert_eq!(cache.len(), MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 1);
+
+        assert_eq!(
+            cache.take_for_anchor(anchor).len(),
+            MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 1
+        );
+        assert!(cache.put(
+            dummy_proof((MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 2) as u64, anchor),
+            first_signer,
+        ));
     }
 }

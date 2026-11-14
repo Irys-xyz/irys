@@ -3693,7 +3693,8 @@ impl IrysNodeTest<IrysNodeCtx> {
             irys_actors::ChunkIngressMessage::IngestIngressProof(ingress_proof, oneshot_tx),
         )?;
 
-        Ok(oneshot_rx.await??)
+        oneshot_rx.await??;
+        Ok(())
     }
 
     pub async fn post_commitment_tx_raw_without_gossip(

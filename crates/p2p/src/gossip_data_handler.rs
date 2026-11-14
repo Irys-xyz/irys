@@ -16,7 +16,7 @@ use irys_actors::block_discovery::{
 };
 use irys_actors::block_validation::block_header_fields_are_canonical;
 use irys_actors::{
-    ChunkIngressSource, MempoolFacade, block_discovery::BlockDiscoveryFacade,
+    ChunkIngressSource, IngressProofError, MempoolFacade, block_discovery::BlockDiscoveryFacade,
     chunk_ingress_service::facade::ChunkIngressFacadeImpl,
 };
 use irys_database::{
@@ -650,20 +650,28 @@ where
 
         // TODO: Check to see if this proof is in the DB LRU Cache
 
-        match self
-            .chunk_ingress
-            .handle_ingest_ingress_proof(proof)
-            .await
-            .map_err(GossipError::from)
-        {
-            Ok(()) | Err(GossipError::TransactionIsAlreadyHandled) => {
+        match self.chunk_ingress.handle_ingest_ingress_proof(proof).await {
+            Ok(true) => {
                 debug!("Ingress Proof sent to chunk ingress");
-                // Only record as seen after successful validation
                 self.cache
                     .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_id))?;
                 Ok(())
             }
+            Ok(false) => {
+                debug!("Ingress proof has a retryable chunk-ingress outcome");
+                Ok(())
+            }
             Err(error) => {
+                if matches!(
+                    error,
+                    IngressProofError::InvalidSignature
+                        | IngressProofError::UnstakedAddress
+                        | IngressProofError::InvalidAnchor(_)
+                ) {
+                    self.cache
+                        .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_id))?;
+                }
+                let error = GossipError::from(error);
                 error!(
                     "Error when sending ingress proof to chunk ingress: {}",
                     error
@@ -3645,9 +3653,21 @@ mod execution_payload_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod ingress_tests {
     use super::{announced_chunk_key, body_matches_claim};
-    use irys_types::{DataTreeRoot, H256};
+    use crate::tests::util::data_handler_stub;
+    use irys_actors::ChunkIngressMessage;
+    use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+    use irys_domain::PeerList;
+    use irys_domain::chain_sync_state::ChainSyncState;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::ingress::{IngressProof, IngressProofV2};
+    use irys_types::{
+        Config, DataTreeRoot, GossipRequestV2, H256, IrysAddress, IrysPeerId, IrysSignature,
+        NodeConfig, Signature,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn body_matches_claim_checks_root_size_and_index() {
@@ -3677,5 +3697,88 @@ mod tests {
         let mut c = claim;
         c.data_tree_root = DataTreeRoot(H256::random());
         assert!(!body_matches_claim(&chunk, &c));
+    }
+
+    #[tokio::test]
+    async fn over_limit_rejection_is_not_marked_seen() {
+        let temp_dir = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp_dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test database");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let mut handler =
+            data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (service_senders, mut service_receivers) =
+            irys_actors::test_helpers::build_test_service_senders();
+        Arc::get_mut(&mut handler)
+            .expect("test handler has one owner")
+            .chunk_ingress =
+            irys_actors::chunk_ingress_service::facade::ChunkIngressFacadeImpl::from(
+                &service_senders,
+            );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        tokio::spawn(async move {
+            while let Some(message) = service_receivers.chunk_ingress.recv().await {
+                let (message, _) = message.into_parts();
+                if let ChunkIngressMessage::IngestIngressProof(_, reply) = message {
+                    let attempt = task_attempts.fetch_add(1, Ordering::SeqCst);
+                    reply
+                        .send(Ok(attempt > 0))
+                        .expect("gossip handler awaits the reply");
+                }
+            }
+        });
+
+        let mut signature_bytes = [0_u8; 64];
+        signature_bytes[0] = 1;
+        let proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(Signature::from_bytes_and_parity(
+                &signature_bytes,
+                false,
+            )),
+            data_tree_root: DataTreeRoot(H256::random()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
+            proof: H256::random(),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::random(),
+        });
+        let proof_id = proof.id();
+        let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(7));
+        let request = || GossipRequestV2 {
+            peer_id,
+            miner_address: IrysAddress::repeat_byte(8),
+            data: proof.clone(),
+        };
+
+        handler
+            .handle_ingress_proof(request())
+            .await
+            .expect("retryable rejection does not penalize the peer");
+        assert!(
+            !handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
+
+        handler
+            .handle_ingress_proof(request())
+            .await
+            .expect("the same proof is processed again and becomes final");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
     }
 }

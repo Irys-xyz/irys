@@ -1219,7 +1219,7 @@ fn spawn_test_chunk_ingress_consumer(
                     }
                 }
                 ChunkIngressMessage::IngestIngressProof(_proof, reply) => {
-                    send_test_reply(Some(reply), Ok(()));
+                    send_test_reply(Some(reply), Ok(true));
                 }
                 ChunkIngressMessage::ProcessPendingChunks(_)
                 | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(_)

@@ -25,8 +25,8 @@ use irys_database::{db::DatabaseProviderCacheExt as _, get_cache_size, tables::C
 use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::ingress::IngressProof;
 use irys_types::{
-    BlockHash, ChunkKey, Config, DataCommitment, IrysAddress, TokioServiceHandle, Traced,
-    TxChunkOffset, chunk::UnpackedChunk,
+    BlockHash, ChunkKey, Config, DataCommitment, IrysAddress, SendTraced as _, TokioServiceHandle,
+    Traced, TxChunkOffset, chunk::UnpackedChunk,
 };
 use lru::LruCache;
 use pending_ingress_proofs::PendingIngressProofs;
@@ -95,15 +95,20 @@ pub enum ChunkIngressMessage {
         ChunkIngressSource,
     ),
     /// Ingest an ingress proof received from a peer
-    IngestIngressProof(IngressProof, oneshot::Sender<Result<(), IngressProofError>>),
+    /// The response is `true` when the outcome is final and `false` when the
+    /// proof can be retried later.
+    IngestIngressProof(
+        IngressProof,
+        oneshot::Sender<Result<bool, IngressProofError>>,
+    ),
     /// Process pending chunks for a data root after its TX header was ingested.
     /// Sent by the mempool when a data TX is successfully validated.
     ProcessPendingChunks(DataCommitment),
     /// Try to generate ingress proofs for data roots just confirmed in a block's
     /// submit ledger. Sent by the mempool service after block confirmation.
     TryGenerateProofsForConfirmedRoots(Vec<DataCommitment>),
-    /// Retry ingress proofs parked because their anchor block was unknown.
-    /// Sent when that block is added to the tree (prevalidation) or confirmed.
+    /// Retry ingress proofs parked because their anchor was not canonical.
+    /// Sent after prevalidation, confirmation, and canonical reorg events.
     ProcessPendingIngressProofs(BlockHash),
 }
 
@@ -258,6 +263,7 @@ impl ChunkIngressServiceInner {
 pub struct ChunkIngressService {
     shutdown: Shutdown,
     msg_rx: UnboundedReceiver<Traced<ChunkIngressMessage>>,
+    reorg_rx: tokio::sync::broadcast::Receiver<crate::block_tree_service::ReorgEvent>,
     inner: Arc<ChunkIngressServiceInner>,
 }
 
@@ -422,6 +428,7 @@ impl ChunkIngressService {
             );
         }
         let chunk_writer_buffer_size = mempool_config.chunk_writer_buffer_size;
+        let reorg_rx = service_senders.subscribe_reorgs();
         let service_senders = service_senders.clone();
 
         let pending_chunks = Arc::new(RwLock::new(PriorityPendingChunks::new(
@@ -479,6 +486,7 @@ impl ChunkIngressService {
                 let service = Self {
                     shutdown: shutdown_rx,
                     msg_rx: rx,
+                    reorg_rx,
                     inner: Arc::new(ChunkIngressServiceInner {
                         block_tree_read_guard,
                         config,
@@ -548,12 +556,44 @@ impl ChunkIngressService {
 
         let mut shutdown_future = pin!(self.shutdown);
         let mut http_backlog: VecDeque<(ChunkIngressMessage, tracing::Span)> = VecDeque::new();
+        let mut reorg_events_open = true;
         'service: loop {
             let drain_http_backlog = !http_backlog.is_empty();
             tokio::select! {
                 _ = &mut shutdown_future => {
                     info!("ChunkIngressService received shutdown signal");
                     break 'service;
+                }
+                event = self.reorg_rx.recv(), if reorg_events_open => {
+                    let anchors = match event {
+                        Ok(event) => event
+                            .new_fork
+                            .iter()
+                            .map(|block| block.header().block_hash)
+                            .collect(),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "Chunk ingress lagged behind reorg events; checking all cached canonical anchors");
+                            self.inner
+                                .block_tree_read_guard
+                                .read()
+                                .get_canonical_chain()
+                                .0
+                                .into_iter()
+                                .map(|entry| entry.block_hash())
+                                .collect()
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            reorg_events_open = false;
+                            Vec::new()
+                        }
+                    };
+                    for anchor in anchors {
+                        if let Err(error) = self.inner.service_senders.chunk_ingress.send_traced(
+                            ChunkIngressMessage::ProcessPendingIngressProofs(anchor),
+                        ) {
+                            warn!(?anchor, ?error, "Failed to schedule pending ingress proofs after reorg");
+                        }
+                    }
                 }
                 res = Arc::clone(&self.inner.message_handler_semaphore).acquire_owned(), if drain_http_backlog => {
                     match res {

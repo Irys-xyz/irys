@@ -46,10 +46,12 @@ impl ChunkIngressFacadeImpl {
         })?
     }
 
+    /// Returns `true` for a final outcome and `false` when the proof can be
+    /// processed again after local chain or storage state changes.
     pub async fn handle_ingest_ingress_proof(
         &self,
         ingress_proof: IngressProof,
-    ) -> Result<(), IngressProofError> {
+    ) -> Result<bool, IngressProofError> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let data_tree_root = ingress_proof.data_tree_root;
         let data_size = ingress_proof.data_size;
