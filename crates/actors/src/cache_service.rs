@@ -39,13 +39,30 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Condvar;
 #[cfg(test)]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender},
     oneshot,
 };
 use tracing::{Instrument as _, debug, error, info, trace, warn};
+
+#[cfg(test)]
+static RESTORE_INGRESS_BODY_READS: OnceLock<Mutex<HashMap<DataCommitment, usize>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn record_restore_ingress_body_read(data_commitment: DataCommitment) {
+    *RESTORE_INGRESS_BODY_READS
+        .get_or_init(Default::default)
+        .lock()
+        .expect("restore ingress body-read counter lock")
+        .entry(data_commitment)
+        .or_default() += 1;
+}
+
+#[cfg(not(test))]
+fn record_restore_ingress_body_read(_data_commitment: DataCommitment) {}
 
 pub mod replica_custody;
 use replica_custody::{
@@ -2492,6 +2509,8 @@ impl InnerCacheTask {
                 local_address,
                 &canonical_placements,
                 self.config.consensus.chunk_size,
+                None,
+                || record_restore_ingress_body_read(data_commitment),
             )?;
             let assigned = !assigned_needs.is_empty();
             let needs = assigned.then_some(assigned_needs.as_slice());
@@ -2504,8 +2523,8 @@ impl InnerCacheTask {
                 needs,
                 &usable_own_proofs,
                 remaining_budget,
-                |chunk_start, chunk_end, leaves| {
-                    if !assigned {
+                |chunk_start, chunk_end, _, contains_unmet_assigned_need| {
+                    if !contains_unmet_assigned_need {
                         match self.unassigned_restore_has_enough_covering_proofs(
                             data_commitment,
                             local_address,
@@ -2525,6 +2544,31 @@ impl InnerCacheTask {
                     let Some(generation_lease) = self
                         .ingress_proof_generation_state
                         .try_acquire(data_commitment, chunk_start)
+                    else {
+                        metrics::record_ingress_proof_restore("skipped");
+                        return true;
+                    };
+                    let selected_range = [(chunk_start, chunk_end)];
+                    let loaded_leaves = match crate::ingress_proof_coverage::held_ingress_leaves(
+                        &self.db,
+                        &modules,
+                        data_commitment,
+                        data_size,
+                        local_address,
+                        &canonical_placements,
+                        self.config.consensus.chunk_size,
+                        Some(&selected_range),
+                        || record_restore_ingress_body_read(data_commitment),
+                    ) {
+                        Ok(leaves) => leaves,
+                        Err(error) => {
+                            restore_error = Some(error);
+                            return true;
+                        }
+                    };
+                    let Some(leaves) = (chunk_start..chunk_end)
+                        .map(|offset| loaded_leaves.get(&offset).copied())
+                        .collect::<Option<Vec<_>>>()
                     else {
                         metrics::record_ingress_proof_restore("skipped");
                         return true;
@@ -6966,6 +7010,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn satisfied_restore_does_not_read_submit_module_bodies() -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            module: Some(StoredCopy::FULL_SUBMIT),
+            author_anchor: AuthorProofAnchor::CanonicalGenesis,
+            missing_leaf: true,
+            canonical_submit_start: Some(0),
+            configured_assigned_copies: 1,
+            ..AtCapacityCase::default()
+        })?;
+        RESTORE_INGRESS_BODY_READS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("restore ingress body-read counter lock")
+            .remove(&fixture.data_root);
+
+        assert_eq!(
+            fixture.task.restore_submit_ingress_proofs_limited(
+                fixture.data_root,
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )?,
+            0
+        );
+        assert_eq!(
+            RESTORE_INGRESS_BODY_READS
+                .get_or_init(Default::default)
+                .lock()
+                .expect("restore ingress body-read counter lock")
+                .get(&fixture.data_root)
+                .copied()
+                .unwrap_or_default(),
+            0,
+            "a fully satisfied restore must not materialize Submit module bodies"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn skip_policy_ignores_pending_stake_signers() -> eyre::Result<()> {
         let fixture = proof_fixture(AtCapacityCase {
             no_sibling_proof: false,
@@ -7089,7 +7171,7 @@ mod tests {
             Some(&needs),
             &[],
             8,
-            |chunk_start, chunk_end, _| {
+            |chunk_start, chunk_end, _, _| {
                 signed.push((chunk_start, chunk_end));
                 true
             },
@@ -7113,7 +7195,7 @@ mod tests {
             Some(&need),
             &[containing],
             8,
-            |chunk_start, chunk_end, _| {
+            |chunk_start, chunk_end, _, _| {
                 signed.push((chunk_start, chunk_end));
                 true
             },
@@ -7131,7 +7213,7 @@ mod tests {
             Some(&need),
             &[old_slot],
             8,
-            |chunk_start, chunk_end, _| {
+            |chunk_start, chunk_end, _, _| {
                 signed.push((chunk_start, chunk_end));
                 true
             },
@@ -7222,12 +7304,115 @@ mod tests {
             Some(&need),
             &[],
             8,
-            |chunk_start, chunk_end, _| {
+            |chunk_start, chunk_end, _, _| {
                 signed.push((chunk_start, chunk_end));
                 true
             },
         );
         assert_eq!(signed, vec![(0, 6)]);
+    }
+
+    #[test]
+    fn assigned_miner_signs_an_unmet_slot_run_and_a_disjoint_held_run() {
+        let need = [crate::ingress_proof_coverage::SlotRange {
+            slot_index: 0,
+            chunk_start: 0,
+            chunk_end: 10,
+        }];
+        let mut leaves = test_held_leaves(20);
+        leaves.remove(&10);
+        leaves.remove(&11);
+        let mut signed = Vec::new();
+        crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+            leaves.clone(),
+            Some(&need),
+            &[],
+            1,
+            |chunk_start, chunk_end, _, _| {
+                signed.push((chunk_start, chunk_end));
+                true
+            },
+        );
+
+        let mut assigned_proof = test_ingress_proof(DataTreeRoot::default(), 4096);
+        assigned_proof.chunk_start = 0;
+        assigned_proof.chunk_end = 10;
+        crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+            leaves,
+            Some(&need),
+            &[assigned_proof],
+            1,
+            |chunk_start, chunk_end, _, _| {
+                signed.push((chunk_start, chunk_end));
+                true
+            },
+        );
+        assert_eq!(signed, vec![(0, 10), (12, 20)]);
+    }
+
+    #[test]
+    fn run_signer_keeps_the_widest_eight_as_its_stable_desired_set() {
+        let mut leaves = BTreeMap::new();
+        let mut start = 0_u32;
+        let mut expected = Vec::new();
+        for width in (1_u32..=9).rev() {
+            for offset in start..start + width {
+                leaves.insert(
+                    offset,
+                    IngressMerkleLeaf {
+                        id: H256::from_low_u64_be(u64::from(offset) + 1),
+                        max_byte_range: u64::from(offset + 1) * 32,
+                    },
+                );
+            }
+            if expected.len() < usize::from(irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER) {
+                expected.push((start, start + width));
+            }
+            start += width + 1;
+        }
+
+        let mut first_sweep = Vec::new();
+        crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+            leaves.clone(),
+            None,
+            &[],
+            usize::from(irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+            |chunk_start, chunk_end, _, _| {
+                first_sweep.push((chunk_start, chunk_end));
+                true
+            },
+        );
+        assert_eq!(first_sweep, expected);
+
+        let mut stored = first_sweep
+            .iter()
+            .map(|&(chunk_start, chunk_end)| {
+                let mut proof = test_ingress_proof(DataTreeRoot::default(), 4096);
+                proof.chunk_start = chunk_start;
+                proof.chunk_end = chunk_end;
+                proof
+            })
+            .collect::<Vec<_>>();
+        for _advanced_anchor_height in 1..=3 {
+            for proof in &mut stored {
+                proof.anchor = H256::from_low_u64_be(_advanced_anchor_height);
+            }
+            let mut later_sweep = Vec::new();
+            crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+                leaves.clone(),
+                None,
+                &stored,
+                usize::from(irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+                |chunk_start, chunk_end, _, _| {
+                    later_sweep.push((chunk_start, chunk_end));
+                    true
+                },
+            );
+            assert!(
+                later_sweep.is_empty(),
+                "a narrower ninth run must not displace the stable widest set"
+            );
+        }
     }
 
     #[test]
@@ -7240,7 +7425,7 @@ mod tests {
             None,
             &[],
             1,
-            |chunk_start, chunk_end, _| {
+            |chunk_start, chunk_end, _, _| {
                 first_sweep.push((chunk_start, chunk_end));
                 true
             },
@@ -7256,7 +7441,7 @@ mod tests {
             None,
             &[first_proof],
             1,
-            |chunk_start, chunk_end, _| {
+            |chunk_start, chunk_end, _, _| {
                 second_sweep.push((chunk_start, chunk_end));
                 true
             },

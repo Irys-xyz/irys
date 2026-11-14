@@ -127,14 +127,14 @@ pub(crate) fn assigned_slot_ranges_to_prove(
 }
 
 /// Calls `sign` once for each widest-first held run that still needs this
-/// signer's proof. `Some(needs)` is assigned generation; `None` is unassigned
-/// generation and signs every run not contained by a usable proof.
+/// signer's proof. Runs with an unmet assigned need come first and cannot be
+/// skipped. Other runs use the caller's unassigned skip policy.
 pub(super) fn sign_held_ingress_proof_runs(
     held_leaves: BTreeMap<u32, IngressMerkleLeaf>,
     assigned_needs: Option<&[SlotRange]>,
     usable_own_proofs: &[IngressProof],
     generation_limit: usize,
-    mut sign: impl FnMut(u32, u32, Vec<IngressMerkleLeaf>) -> bool,
+    mut sign: impl FnMut(u32, u32, Vec<IngressMerkleLeaf>, bool) -> bool,
 ) -> usize {
     if generation_limit == 0 {
         return 0;
@@ -151,11 +151,7 @@ pub(super) fn sign_held_ingress_proof_runs(
             })
             .collect::<Vec<_>>()
     });
-    if unmet_needs.as_ref().is_some_and(Vec::is_empty) {
-        return 0;
-    }
-
-    let mut runs = Vec::<(u32, u32, Vec<IngressMerkleLeaf>)>::new();
+    let mut runs = Vec::<(u32, u32, Vec<IngressMerkleLeaf>, bool)>::new();
     let mut run_start = None;
     let mut previous = None;
     let mut run_leaves = Vec::new();
@@ -167,6 +163,7 @@ pub(super) fn sign_held_ingress_proof_runs(
                 start,
                 previous.expect("a run has an end") + 1,
                 std::mem::take(&mut run_leaves),
+                false,
             ));
         }
         run_start.get_or_insert(offset);
@@ -176,25 +173,35 @@ pub(super) fn sign_held_ingress_proof_runs(
     if let (Some(start), Some(previous)) = (run_start, previous) {
         let end = previous.saturating_add(1);
         if start < end {
-            runs.push((start, end, run_leaves));
+            runs.push((start, end, run_leaves, false));
         }
     }
-    runs.retain(|(start, end, _)| {
-        let already_covered = usable_own_proofs
-            .iter()
-            .any(|proof| proof.chunk_start <= *start && proof.chunk_end >= *end);
-        let contains_unmet_need = unmet_needs.as_ref().is_none_or(|needs| {
+    for (start, end, _, contains_unmet_need) in &mut runs {
+        *contains_unmet_need = unmet_needs.as_ref().is_some_and(|needs| {
             needs
                 .iter()
                 .any(|need| *start <= need.chunk_start && *end >= need.chunk_end)
         });
-        !already_covered && contains_unmet_need
+    }
+    runs.sort_by_key(|(start, end, _, contains_unmet_need)| {
+        (
+            std::cmp::Reverse(*contains_unmet_need),
+            std::cmp::Reverse(end - start),
+            *start,
+        )
     });
-    runs.sort_by_key(|(start, end, _)| (std::cmp::Reverse(end - start), *start));
+    runs.truncate(usize::from(
+        irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
+    ));
+    runs.retain(|(start, end, _, _)| {
+        !usable_own_proofs
+            .iter()
+            .any(|proof| proof.chunk_start <= *start && proof.chunk_end >= *end)
+    });
 
     let mut attempted = 0;
-    for (chunk_start, chunk_end, leaves) in runs {
-        if sign(chunk_start, chunk_end, leaves) {
+    for (chunk_start, chunk_end, leaves, contains_unmet_need) in runs {
+        if sign(chunk_start, chunk_end, leaves, contains_unmet_need) {
             attempted += 1;
             if attempted >= generation_limit {
                 break;
@@ -212,6 +219,8 @@ pub(super) fn held_ingress_leaves(
     local_address: IrysAddress,
     canonical_placements: &[(u64, u32)],
     chunk_size: u64,
+    load_ranges: Option<&[(u32, u32)]>,
+    mut before_body_read: impl FnMut(),
 ) -> eyre::Result<BTreeMap<u32, IngressMerkleLeaf>> {
     eyre::ensure!(
         data_size > 0 && chunk_size > 0,
@@ -234,15 +243,24 @@ pub(super) fn held_ingress_leaves(
             if offset >= chunk_count {
                 break;
             }
-            let (_, max_byte_range) =
-                expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
-            leaves.insert(
-                offset,
-                generate_ingress_leaf_from_data_hash(
-                    cached_leaf.ingress_data_hash,
-                    max_byte_range,
-                )?,
-            );
+            if load_ranges.is_some_and(|ranges| {
+                !ranges
+                    .iter()
+                    .any(|&(start, end)| start <= offset && offset < end)
+            }) {
+                continue;
+            }
+            let leaf = if load_ranges.is_some() {
+                let (_, max_byte_range) =
+                    expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
+                generate_ingress_leaf_from_data_hash(cached_leaf.ingress_data_hash, max_byte_range)?
+            } else {
+                IngressMerkleLeaf {
+                    id: H256::zero(),
+                    max_byte_range: 0,
+                }
+            };
+            leaves.insert(offset, leaf);
         }
         Ok(leaves)
     })?;
@@ -281,6 +299,13 @@ pub(super) fn held_ingress_leaves(
             }
             for ledger_offset in overlap_start..overlap_end {
                 let raw_tx_offset = u32::try_from(ledger_offset - submit_start)?;
+                if load_ranges.is_some_and(|ranges| {
+                    !ranges
+                        .iter()
+                        .any(|&(start, end)| start <= raw_tx_offset && raw_tx_offset < end)
+                }) {
+                    continue;
+                }
                 if leaves.contains_key(&raw_tx_offset) {
                     continue;
                 }
@@ -307,6 +332,17 @@ pub(super) fn held_ingress_leaves(
                 {
                     continue;
                 }
+                if load_ranges.is_none() {
+                    leaves.insert(
+                        raw_tx_offset,
+                        IngressMerkleLeaf {
+                            id: H256::zero(),
+                            max_byte_range: 0,
+                        },
+                    );
+                    continue;
+                }
+                before_body_read();
                 let loaded = match module.read_durable_bodies(expected_offset, expected_offset) {
                     Ok(loaded) => loaded,
                     Err(error) => {

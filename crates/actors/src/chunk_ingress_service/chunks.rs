@@ -1197,9 +1197,6 @@ impl ChunkIngressServiceInner {
             local_address,
             &canonical_placements,
         );
-        if !assigned_ranges.is_empty() {
-            return Ok(());
-        }
 
         let stored_proofs = self
             .irys_db
@@ -1264,6 +1261,8 @@ impl ChunkIngressServiceInner {
             local_address,
             &canonical_placements,
             chunk_size,
+            None,
+            || {},
         )
         .map_err(|error| ChunkIngressError::other_display(error, true))?;
         let required_copies = usize::from(crate::block_validation::required_ingress_proofs_total(
@@ -1271,27 +1270,30 @@ impl ChunkIngressServiceInner {
             latest_timestamp,
             &epoch_snapshot,
         ));
+        let mut held_leaf_error = None;
         crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
             held_leaves,
-            None,
+            (!assigned_ranges.is_empty()).then_some(assigned_ranges.as_slice()),
             &usable_own_proofs,
             1,
-            |chunk_start, chunk_end, leaves| {
-                let covering_signers = resolved_proofs
-                    .iter()
-                    .filter(|(compact, height)| {
-                        compact.address != local_address
-                            && epoch_snapshot.is_staked(compact.address)
-                            && compact.proof.chunk_start <= chunk_start
-                            && compact.proof.chunk_end >= chunk_end
-                            && height.is_some_and(|height| height >= minimum_skip_anchor_height)
-                    })
-                    .map(|(compact, _)| compact.address)
-                    .collect::<BTreeSet<_>>();
-                if covering_signers.len() >= required_copies {
-                    self.ingress_proof_generation_state
-                        .clear_retries(data_commitment);
-                    return false;
+            |chunk_start, chunk_end, _, contains_unmet_assigned_need| {
+                if !contains_unmet_assigned_need {
+                    let covering_signers = resolved_proofs
+                        .iter()
+                        .filter(|(compact, height)| {
+                            compact.address != local_address
+                                && epoch_snapshot.is_staked(compact.address)
+                                && compact.proof.chunk_start <= chunk_start
+                                && compact.proof.chunk_end >= chunk_end
+                                && height.is_some_and(|height| height >= minimum_skip_anchor_height)
+                        })
+                        .map(|(compact, _)| compact.address)
+                        .collect::<BTreeSet<_>>();
+                    if covering_signers.len() >= required_copies {
+                        self.ingress_proof_generation_state
+                            .clear_retries(data_commitment);
+                        return false;
+                    }
                 }
 
                 // Acquire only after this snapshot is complete. If an incomplete
@@ -1302,6 +1304,30 @@ impl ChunkIngressServiceInner {
                 let Some(generation_lease) = self
                     .ingress_proof_generation_state
                     .try_acquire(data_commitment, chunk_start)
+                else {
+                    return true;
+                };
+                let selected_range = [(chunk_start, chunk_end)];
+                let loaded_leaves = match crate::ingress_proof_coverage::held_ingress_leaves(
+                    &self.irys_db,
+                    &live_submit_modules,
+                    data_commitment,
+                    data_size,
+                    local_address,
+                    &canonical_placements,
+                    chunk_size,
+                    Some(&selected_range),
+                    || {},
+                ) {
+                    Ok(leaves) => leaves,
+                    Err(error) => {
+                        held_leaf_error = Some(error);
+                        return true;
+                    }
+                };
+                let Some(leaves) = (chunk_start..chunk_end)
+                    .map(|offset| loaded_leaves.get(&offset).copied())
+                    .collect::<Option<Vec<_>>>()
                 else {
                     return true;
                 };
@@ -1355,6 +1381,9 @@ impl ChunkIngressServiceInner {
                 true
             },
         );
+        if let Some(error) = held_leaf_error {
+            return Err(ChunkIngressError::other_display(error, true));
+        }
         Ok(())
     }
 }
@@ -4830,7 +4859,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hot_generation_does_not_trust_an_orphaned_promotion_hint() -> eyre::Result<()> {
+    async fn hot_generation_signs_an_assigned_orphaned_promotion() -> eyre::Result<()> {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("hot-generation-orphaned-promotion")
             .build();
@@ -4839,23 +4868,23 @@ mod tests {
 
         inner.try_generate_ingress_proof_for_root(data_commitment, 32)?;
 
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                receivers.gossip_broadcast.recv(),
-            )
-            .await
-            .is_err(),
-            "an assigned unpromoted transaction must not produce a widest-range proof"
-        );
-        assert!(inner.irys_db.view_cache_eyre(|tx| {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receivers.gossip_broadcast.recv(),
+        )
+        .await?
+        .expect("an assigned unpromoted transaction produces its held-run proof");
+        let ranges = inner.irys_db.view_cache_eyre(|tx| {
             Ok(irys_database::ingress_proofs_by_commitment_signer(
                 tx,
                 data_commitment,
                 inner.config.irys_signer().address(),
             )?
-            .is_empty())
-        })?);
+            .into_iter()
+            .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+            .collect::<Vec<_>>())
+        })?;
+        assert_eq!(ranges, vec![(0, 2)]);
         Ok(())
     }
 
