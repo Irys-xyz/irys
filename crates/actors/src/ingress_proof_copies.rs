@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use irys_domain::EpochSnapshot;
-use irys_types::{Config, DataTreeRoot, H256, IngressProof, IrysAddress, UnixTimestamp};
+use irys_types::{DataTreeRoot, H256, IngressProof, IrysAddress};
 use thiserror::Error;
 
 pub use crate::ingress_proof_coverage::{SlotRange, touched_slot_ranges};
@@ -27,82 +26,6 @@ pub fn required_copy_counts(
             .min(required_total),
         max_proofs_per_unassigned_copy,
     }
-}
-
-/// Exact ranges this miner must sign for canonically submitted transactions
-/// that share one commitment. An empty result means generation must use the
-/// widest unassigned range instead.
-///
-/// Keep this decision shared by hot chunk ingress and the bounded restore
-/// sweep. The Submit offset accompanying each returned range identifies its
-/// placement. If a later placement needs a range with the same `chunk_start`
-/// or a strict containment relationship, only the earlier placement's range
-/// is returned. The store can then remain stable until that transaction
-/// promotes.
-pub(super) fn local_assigned_ranges_for_generation(
-    config: &Config,
-    requirement_timestamp: UnixTimestamp,
-    epoch_snapshot: &EpochSnapshot,
-    local_address: IrysAddress,
-    canonical_placements: &[(u64, u32)],
-) -> Vec<(u64, SlotRange)> {
-    let mut placements = canonical_placements.to_vec();
-    placements.sort_by_key(|&(submit_start, _)| submit_start);
-    let mut selected_ranges = Vec::new();
-
-    for (submit_start, chunk_count) in placements {
-        let slot_ranges =
-            touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks());
-        let slot_assignees = slot_ranges
-            .iter()
-            .map(|range| {
-                crate::block_validation::submit_slot_assignees(epoch_snapshot, range.slot_index)
-            })
-            .collect::<Vec<_>>();
-        let requirement = required_copy_counts(
-            usize::from(crate::block_validation::required_ingress_proofs_total(
-                &config.consensus.hardforks,
-                requirement_timestamp,
-                epoch_snapshot,
-            )),
-            usize::from(config.number_of_ingress_proofs_from_assignees_at(requirement_timestamp)),
-            &slot_assignees,
-            usize::from(
-                config
-                    .consensus
-                    .hardforks
-                    .max_ingress_proofs_per_commitment_at(requirement_timestamp),
-            ),
-        );
-        if requirement.required_assigned_copies == 0 {
-            continue;
-        }
-
-        for (range, assignees) in slot_ranges.into_iter().zip(slot_assignees) {
-            if assignees.contains(&local_address) {
-                let conflicts_with_earlier =
-                    selected_ranges
-                        .iter()
-                        .any(|(_, earlier): &(u64, SlotRange)| {
-                            let earlier_strictly_contains = earlier.chunk_start
-                                <= range.chunk_start
-                                && earlier.chunk_end >= range.chunk_end
-                                && *earlier != range;
-                            let range_strictly_contains = range.chunk_start <= earlier.chunk_start
-                                && range.chunk_end >= earlier.chunk_end
-                                && range != *earlier;
-                            earlier.chunk_start == range.chunk_start
-                                || earlier_strictly_contains
-                                || range_strictly_contains
-                        });
-                if !conflicts_with_earlier {
-                    selected_ranges.push((submit_start, range));
-                }
-            }
-        }
-    }
-
-    selected_ranges
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,18 +356,16 @@ pub fn check_copy_rules(
 mod tests {
     use std::collections::BTreeSet;
 
-    use irys_domain::{EpochSnapshot, StakeEntry};
+    use irys_domain::EpochSnapshot;
     use irys_types::{
-        CommitmentStatus, Config, ConsensusConfig, DataLedger, DataTreeRoot, H256, IngressProof,
-        IrysAddress, NodeConfig, U256, UnixTimestamp, ingress::IngressProofV2, irys::IrysSigner,
-        partition::PartitionAssignment,
+        ConsensusConfig, DataLedger, DataTreeRoot, H256, IngressProof, IrysAddress,
+        ingress::IngressProofV2, irys::IrysSigner, partition::PartitionAssignment,
     };
     use rstest::rstest;
 
     use super::{
         CopyRequirement, CopyRuleError, ProofCopy, SlotRange, TxProofCopies, check_copy_rules,
-        local_assigned_ranges_for_generation, required_copy_counts, split_into_copies,
-        touched_slot_ranges,
+        required_copy_counts, split_into_copies, touched_slot_ranges,
     };
 
     const CHUNK_SIZE: u64 = 10;
@@ -589,70 +510,6 @@ mod tests {
         assert_eq!(
             crate::block_validation::submit_slot_assignees(&epoch_snapshot, 7),
             addresses(&[first, second])
-        );
-    }
-
-    #[test]
-    fn assigned_generation_keeps_the_earliest_of_containing_placement_ranges() {
-        let local_address = IrysAddress::from([1; 20]);
-        let other_address = IrysAddress::from([2; 20]);
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().num_chunks_in_partition = 10;
-        node_config
-            .consensus
-            .get_mut()
-            .hardforks
-            .frontier
-            .number_of_ingress_proofs_from_assignees = 1;
-        let config = Config::new_with_random_peer_id(node_config);
-        let mut epoch_snapshot = EpochSnapshot {
-            config: config.clone(),
-            ..EpochSnapshot::default()
-        };
-        for (address, id_byte) in [(local_address, 1), (other_address, 2)] {
-            epoch_snapshot.commitment_state.stake_commitments.insert(
-                address,
-                StakeEntry {
-                    id: H256::repeat_byte(id_byte),
-                    commitment_status: CommitmentStatus::Active,
-                    signer: address,
-                    amount: U256::from(1),
-                    reward_address: address,
-                },
-            );
-        }
-        for (slot_index, miner_address, partition_byte) in
-            [(0, other_address, 3), (1, local_address, 4)]
-        {
-            let partition_hash = H256::repeat_byte(partition_byte);
-            epoch_snapshot.partition_assignments.data_partitions.insert(
-                partition_hash,
-                PartitionAssignment {
-                    partition_hash,
-                    miner_address,
-                    ledger_id: Some(DataLedger::Submit.into()),
-                    slot_index: Some(slot_index),
-                },
-            );
-        }
-
-        assert_eq!(epoch_snapshot.partition_chunks(), 10);
-        assert_eq!(
-            local_assigned_ranges_for_generation(
-                &config,
-                UnixTimestamp::from_secs(0),
-                &epoch_snapshot,
-                local_address,
-                &[(7, 10), (10, 10)],
-            ),
-            vec![(
-                7,
-                SlotRange {
-                    slot_index: 1,
-                    chunk_start: 3,
-                    chunk_end: 10,
-                }
-            )]
         );
     }
 

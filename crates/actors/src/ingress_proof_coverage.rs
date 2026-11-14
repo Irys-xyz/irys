@@ -1,6 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use irys_types::{DataTreeRoot, H256, IngressProof, IrysAddress, U256};
+use irys_database::{
+    DatabaseProvider, db::DatabaseProviderCacheExt as _, db_cache::CachedIngressLeafKey,
+    tables::CachedIngressLeaves,
+};
+use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
+use irys_storage::ii;
+use irys_types::{
+    Config, DataCommitment, DataLedger, DataTreeRoot, H256, IngressMerkleLeaf, IngressProof,
+    IrysAddress, PartitionChunkOffset, TxChunkOffset, U256, UnixTimestamp,
+    expected_chunk_byte_range, generate_ingress_data_hash, generate_ingress_leaf_from_data_hash,
+};
+use reth_db::cursor::DbDupCursorRO as _;
+use reth_db::transaction::DbTx as _;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +85,261 @@ pub fn required_coverage(
             })
             .collect(),
     }
+}
+
+pub(crate) fn assigned_slot_ranges_to_prove(
+    config: &Config,
+    requirement_timestamp: UnixTimestamp,
+    epoch_snapshot: &EpochSnapshot,
+    local_address: IrysAddress,
+    canonical_placements: &[(u64, u32)],
+) -> Vec<SlotRange> {
+    let required_total = usize::from(crate::block_validation::required_ingress_proofs_total(
+        &config.consensus.hardforks,
+        requirement_timestamp,
+        epoch_snapshot,
+    ));
+    let configured_assignees =
+        usize::from(config.number_of_ingress_proofs_from_assignees_at(requirement_timestamp));
+    let mut selected = Vec::new();
+
+    for &(submit_start, chunk_count) in canonical_placements {
+        let slot_ranges =
+            touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks());
+        let slot_assignees = slot_ranges
+            .iter()
+            .map(|range| {
+                crate::block_validation::submit_slot_assignees(epoch_snapshot, range.slot_index)
+            })
+            .collect::<Vec<_>>();
+        let requirement = required_coverage(required_total, configured_assignees, &slot_assignees);
+        for ((range, assignees), required_assignees) in slot_ranges
+            .into_iter()
+            .zip(slot_assignees)
+            .zip(requirement.required_assignee_counts)
+        {
+            if required_assignees > 0 && assignees.contains(&local_address) {
+                selected.push(range);
+            }
+        }
+    }
+
+    selected
+}
+
+/// Calls `sign` once for each widest-first held run that still needs this
+/// signer's proof. `Some(needs)` is assigned generation; `None` is unassigned
+/// generation and signs every run not contained by a usable proof.
+pub(super) fn sign_held_ingress_proof_runs(
+    held_leaves: BTreeMap<u32, IngressMerkleLeaf>,
+    assigned_needs: Option<&[SlotRange]>,
+    usable_own_proofs: &[IngressProof],
+    generation_limit: usize,
+    mut sign: impl FnMut(u32, u32, Vec<IngressMerkleLeaf>) -> bool,
+) -> usize {
+    if generation_limit == 0 {
+        return 0;
+    }
+
+    let unmet_needs = assigned_needs.map(|needs| {
+        needs
+            .iter()
+            .copied()
+            .filter(|need| {
+                !usable_own_proofs.iter().any(|proof| {
+                    proof.chunk_start <= need.chunk_start && proof.chunk_end >= need.chunk_end
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    if unmet_needs.as_ref().is_some_and(Vec::is_empty) {
+        return 0;
+    }
+
+    let mut runs = Vec::<(u32, u32, Vec<IngressMerkleLeaf>)>::new();
+    let mut run_start = None;
+    let mut previous = None;
+    let mut run_leaves = Vec::new();
+    for (offset, leaf) in held_leaves {
+        if previous.is_some_and(|previous| offset != previous + 1)
+            && let Some(start) = run_start.take()
+        {
+            runs.push((
+                start,
+                previous.expect("a run has an end") + 1,
+                std::mem::take(&mut run_leaves),
+            ));
+        }
+        run_start.get_or_insert(offset);
+        previous = Some(offset);
+        run_leaves.push(leaf);
+    }
+    if let (Some(start), Some(previous)) = (run_start, previous) {
+        let end = previous.saturating_add(1);
+        if start < end {
+            runs.push((start, end, run_leaves));
+        }
+    }
+    runs.retain(|(start, end, _)| {
+        let already_covered = usable_own_proofs
+            .iter()
+            .any(|proof| proof.chunk_start <= *start && proof.chunk_end >= *end);
+        let contains_unmet_need = unmet_needs.as_ref().is_none_or(|needs| {
+            needs
+                .iter()
+                .any(|need| *start <= need.chunk_start && *end >= need.chunk_end)
+        });
+        !already_covered && contains_unmet_need
+    });
+    runs.sort_by_key(|(start, end, _)| (std::cmp::Reverse(end - start), *start));
+
+    let mut attempted = 0;
+    for (chunk_start, chunk_end, leaves) in runs {
+        if sign(chunk_start, chunk_end, leaves) {
+            attempted += 1;
+            if attempted >= generation_limit {
+                break;
+            }
+        }
+    }
+    attempted
+}
+
+pub(super) fn held_ingress_leaves(
+    db: &DatabaseProvider,
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    data_size: u64,
+    local_address: IrysAddress,
+    canonical_placements: &[(u64, u32)],
+    chunk_size: u64,
+) -> eyre::Result<BTreeMap<u32, IngressMerkleLeaf>> {
+    eyre::ensure!(
+        data_size > 0 && chunk_size > 0,
+        "invalid ingress-proof geometry"
+    );
+    let chunk_count = u32::try_from(data_size.div_ceil(chunk_size))?;
+    let mut leaves = db.view_cache_eyre(|tx| {
+        let key = CachedIngressLeafKey {
+            data_commitment,
+            address: local_address,
+        };
+        let mut cursor = tx.inner().cursor_dup_read::<CachedIngressLeaves>()?;
+        let mut walker = cursor.walk_dup(Some(key), None)?;
+        let mut leaves = BTreeMap::new();
+        while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
+            if walked_key != key {
+                break;
+            }
+            let offset = u32::from(cached_leaf.tx_offset);
+            if offset >= chunk_count {
+                break;
+            }
+            let (_, max_byte_range) =
+                expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
+            leaves.insert(
+                offset,
+                generate_ingress_leaf_from_data_hash(
+                    cached_leaf.ingress_data_hash,
+                    max_byte_range,
+                )?,
+            );
+        }
+        Ok(leaves)
+    })?;
+    if leaves.len() == usize::try_from(chunk_count)? || canonical_placements.is_empty() {
+        return Ok(leaves);
+    }
+
+    for module in modules {
+        let Some(assignment) = module.partition_assignment() else {
+            continue;
+        };
+        if assignment.ledger_id != Some(u32::from(DataLedger::Submit)) {
+            continue;
+        }
+        let Some(module_slot) = assignment
+            .slot_index
+            .and_then(|slot| u64::try_from(slot).ok())
+        else {
+            continue;
+        };
+        let partition_chunks = module.partition_chunks();
+        let Some(slot_start) = module_slot.checked_mul(partition_chunks) else {
+            continue;
+        };
+        let Some(slot_end) = slot_start.checked_add(partition_chunks) else {
+            continue;
+        };
+        for &(submit_start, placement_chunks) in canonical_placements {
+            let Some(placement_end) = submit_start.checked_add(u64::from(placement_chunks)) else {
+                continue;
+            };
+            let overlap_start = submit_start.max(slot_start);
+            let overlap_end = placement_end.min(slot_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            for ledger_offset in overlap_start..overlap_end {
+                let raw_tx_offset = u32::try_from(ledger_offset - submit_start)?;
+                if leaves.contains_key(&raw_tx_offset) {
+                    continue;
+                }
+                let tx_offset = TxChunkOffset::from(raw_tx_offset);
+                let expected_offset =
+                    PartitionChunkOffset::from(u32::try_from(ledger_offset - slot_start)?);
+                let indexed_offsets = match module
+                    .partition_offsets_for_commitment_chunk(data_commitment, tx_offset)
+                {
+                    Ok(Some(offsets)) => offsets,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            ingress_proof.data_commitment = ?data_commitment,
+                            storage_module = %module.id,
+                            ?error,
+                            "Skipping unreadable Submit module while building an ingress proof"
+                        );
+                        continue;
+                    }
+                };
+                if !indexed_offsets.contains(&expected_offset)
+                    || !module.is_data_chunk_durable_at(expected_offset)
+                {
+                    continue;
+                }
+                let loaded = match module.read_chunks(irys_types::partition_chunk_offset_ii!(
+                    expected_offset,
+                    expected_offset
+                )) {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        tracing::warn!(
+                            ingress_proof.data_commitment = ?data_commitment,
+                            storage_module = %module.id,
+                            partition.offset = %expected_offset,
+                            ?error,
+                            "Skipping unreadable Submit chunk while building an ingress proof"
+                        );
+                        continue;
+                    }
+                };
+                let Some((bytes, ChunkType::Data)) = loaded.get(&expected_offset) else {
+                    continue;
+                };
+                let (_, max_byte_range) =
+                    expected_chunk_byte_range(tx_offset, data_size, chunk_size)?;
+                leaves.insert(
+                    raw_tx_offset,
+                    generate_ingress_leaf_from_data_hash(
+                        generate_ingress_data_hash(bytes, local_address),
+                        max_byte_range,
+                    )?,
+                );
+            }
+        }
+    }
+    Ok(leaves)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

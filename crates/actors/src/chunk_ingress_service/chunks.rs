@@ -11,9 +11,7 @@ use irys_data_tree::{SizeError, VerifyError};
 use irys_database::DatabaseProvider;
 #[cfg(test)]
 use irys_database::complete_ingress_leaves;
-use irys_database::{
-    complete_ingress_leaves_in_range, db::DatabaseProviderCacheExt as _, widest_complete_leaf_range,
-};
+use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_domain::{BatchEnqueueItem, StorageModule, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
@@ -1128,28 +1126,6 @@ impl ChunkIngressServiceInner {
         let data_size = cdr.data_size;
 
         let local_address = self.config.irys_signer().address();
-        let Some((chunk_start, chunk_end)) = self
-            .irys_db
-            .view_cache_eyre(|tx| {
-                widest_complete_leaf_range(
-                    tx.inner(),
-                    data_commitment,
-                    local_address,
-                    data_size,
-                    chunk_size,
-                )
-            })
-            .map_err(|error| {
-                error!(
-                    ?data_commitment,
-                    ?error,
-                    "Database error loading compact ingress leaves"
-                );
-                CriticalChunkIngressError::DatabaseError
-            })?
-        else {
-            return Ok(());
-        };
 
         let (latest_hash, latest_height, latest_timestamp, epoch_snapshot) = {
             let block_tree = self.block_tree_read_guard.read();
@@ -1214,7 +1190,7 @@ impl ChunkIngressServiceInner {
                 canonical_placements.push((u64::from(ledger_range.start()), chunk_count));
             }
         }
-        let assigned_ranges = crate::ingress_proof_copies::local_assigned_ranges_for_generation(
+        let assigned_ranges = crate::ingress_proof_coverage::assigned_slot_ranges_to_prove(
             &self.config,
             latest_timestamp,
             &epoch_snapshot,
@@ -1236,92 +1212,107 @@ impl ChunkIngressServiceInner {
                 );
                 CriticalChunkIngressError::DatabaseError
             })?;
-        let anchor_margin = u64::from(
+        let anchor_expiry = u64::from(
             self.config
                 .consensus
                 .mempool
                 .ingress_proof_anchor_expiry_depth,
-        ) / 2;
-        let minimum_anchor_height = latest_height.saturating_sub(anchor_margin);
-        let mut covering_signers = BTreeSet::new();
-        let mut has_current_local_proof = false;
+        );
+        let minimum_usable_anchor_height = latest_height.saturating_sub(anchor_expiry);
+        let minimum_skip_anchor_height = latest_height.saturating_sub(anchor_expiry / 2);
+        let mut resolved_proofs = Vec::new();
         for (_, compact) in stored_proofs {
-            let proof = &compact.proof;
-            if proof.chunk_start > chunk_start || proof.chunk_end < chunk_end {
-                continue;
-            }
             let anchor_height = crate::anchor_validation::get_anchor_height(
                 &self.block_tree_read_guard,
                 &self.irys_db,
-                proof.anchor,
+                compact.proof.anchor,
                 true,
             )
             .map_err(|error| ChunkIngressError::other_display(error, true))?;
-            if compact.address == local_address && anchor_height.is_some() {
-                has_current_local_proof = true;
-            } else if anchor_height.is_some_and(|height| height >= minimum_anchor_height) {
-                covering_signers.insert(compact.address);
-            }
+            resolved_proofs.push((compact, anchor_height));
         }
-        if has_current_local_proof {
-            self.ingress_proof_generation_state
-                .clear_retries(data_commitment);
-            return Ok(());
-        }
-        let required_copies = crate::block_validation::required_ingress_proofs_total(
+        let usable_own_proofs = resolved_proofs
+            .iter()
+            .filter(|(compact, height)| {
+                compact.address == local_address
+                    && height.is_some_and(|height| height >= minimum_usable_anchor_height)
+            })
+            .map(|(compact, _)| compact.proof.clone())
+            .collect::<Vec<_>>();
+        let live_submit_modules = self
+            .storage_modules_guard
+            .read()
+            .iter()
+            .filter(|module| {
+                module.partition_assignment().is_some_and(|assignment| {
+                    assignment.ledger_id == Some(u32::from(irys_types::DataLedger::Submit))
+                        && assignment.slot_index.is_some_and(|slot_index| {
+                            epoch_snapshot.ledgers[irys_types::DataLedger::Submit]
+                                .get_slots()
+                                .get(slot_index)
+                                .is_some_and(|slot| !slot.is_expired)
+                        })
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let held_leaves = crate::ingress_proof_coverage::held_ingress_leaves(
+            &self.irys_db,
+            &live_submit_modules,
+            data_commitment,
+            data_size,
+            local_address,
+            &canonical_placements,
+            chunk_size,
+        )
+        .map_err(|error| ChunkIngressError::other_display(error, true))?;
+        let required_copies = usize::from(crate::block_validation::required_ingress_proofs_total(
             &self.config.consensus.hardforks,
             latest_timestamp,
             &epoch_snapshot,
-        );
-        if covering_signers.len() >= usize::from(required_copies) {
-            self.ingress_proof_generation_state
-                .clear_retries(data_commitment);
-            return Ok(());
-        }
+        ));
+        crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+            held_leaves,
+            None,
+            &usable_own_proofs,
+            1,
+            |chunk_start, chunk_end, leaves| {
+                let covering_signers = resolved_proofs
+                    .iter()
+                    .filter(|(compact, height)| {
+                        compact.address != local_address
+                            && epoch_snapshot.is_staked(compact.address)
+                            && compact.proof.chunk_start <= chunk_start
+                            && compact.proof.chunk_end >= chunk_end
+                            && height.is_some_and(|height| height >= minimum_skip_anchor_height)
+                    })
+                    .map(|(compact, _)| compact.address)
+                    .collect::<BTreeSet<_>>();
+                if covering_signers.len() >= required_copies {
+                    self.ingress_proof_generation_state
+                        .clear_retries(data_commitment);
+                    return false;
+                }
 
-        let leaves = self
-            .irys_db
-            .view_cache_eyre(|tx| {
-                complete_ingress_leaves_in_range(
-                    tx.inner(),
-                    data_commitment,
-                    local_address,
-                    chunk_start,
-                    chunk_end,
-                    data_size,
-                    chunk_size,
-                )
-            })
-            .map_err(|error| {
-                error!(
-                    ?data_commitment,
-                    ?error,
-                    "Database error loading compact ingress leaves"
-                );
-                CriticalChunkIngressError::DatabaseError
-            })?;
-
-        if let Some(leaves) = leaves {
-            // Acquire only after this snapshot is complete. If an incomplete
-            // scan held the lease while the final writer committed, the final
-            // handler could lose its only proof-generation wake-up to
-            // contention. Every lease holder is therefore ready to make
-            // progress, and competing complete scans can safely coalesce.
-            let Some(generation_lease) = self
-                .ingress_proof_generation_state
-                .try_acquire(data_commitment, chunk_start)
-            else {
-                return Ok(());
-            };
-            let db = self.irys_db.clone();
-            let block_tree_read_guard = self.block_tree_read_guard.clone();
-            let config = self.config.clone();
-            let gossip_sender = self.service_senders.gossip_broadcast.clone();
-            let retry_sender = self.service_senders.chunk_ingress.clone();
-            let generation_state = self.ingress_proof_generation_state.clone();
-            let runtime_handle = tokio::runtime::Handle::current();
-            let _fut = self.exec.clone().spawn_blocking(move || {
-                match generate_and_store_ingress_proof_from_leaves(
+                // Acquire only after this snapshot is complete. If an incomplete
+                // scan held the lease while the final writer committed, the final
+                // handler could lose its only proof-generation wake-up to
+                // contention. Every lease holder is therefore ready to make
+                // progress, and competing complete scans can safely coalesce.
+                let Some(generation_lease) = self
+                    .ingress_proof_generation_state
+                    .try_acquire(data_commitment, chunk_start)
+                else {
+                    return true;
+                };
+                let db = self.irys_db.clone();
+                let block_tree_read_guard = self.block_tree_read_guard.clone();
+                let config = self.config.clone();
+                let gossip_sender = self.service_senders.gossip_broadcast.clone();
+                let retry_sender = self.service_senders.chunk_ingress.clone();
+                let generation_state = self.ingress_proof_generation_state.clone();
+                let runtime_handle = tokio::runtime::Handle::current();
+                let generate = move || match generate_and_store_ingress_proof_from_leaves(
                     &block_tree_read_guard,
                     &db,
                     &config,
@@ -1359,9 +1350,11 @@ impl ChunkIngressServiceInner {
                             });
                         }
                     }
-                }
-            }).in_current_span();
-        }
+                };
+                let _fut = self.exec.clone().spawn_blocking(generate).in_current_span();
+                true
+            },
+        );
         Ok(())
     }
 }
@@ -4842,7 +4835,7 @@ mod tests {
             .prefix("hot-generation-orphaned-promotion")
             .build();
         let (inner, mut receivers, data_commitment) =
-            hot_generation_promotion_fixture(&tmp, false)?;
+            hot_generation_promotion_fixture(&tmp, false, true)?;
 
         inner.try_generate_ingress_proof_for_root(data_commitment, 32)?;
 
@@ -4872,7 +4865,8 @@ mod tests {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("hot-generation-canonical-promotion")
             .build();
-        let (inner, mut receivers, data_commitment) = hot_generation_promotion_fixture(&tmp, true)?;
+        let (inner, mut receivers, data_commitment) =
+            hot_generation_promotion_fixture(&tmp, true, true)?;
 
         inner.try_generate_ingress_proof_for_root(data_commitment, 32)?;
 
@@ -4896,9 +4890,53 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn hot_skip_policy_ignores_pending_stake_signers() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("hot-generation-pending-stake")
+            .build();
+        let (inner, mut receivers, data_commitment) =
+            hot_generation_promotion_fixture(&tmp, false, false)?;
+        let remote = irys_types::IrysAddress::random();
+        let mut proof = IngressProof::default();
+        proof.data_tree_root = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(
+                irys_database::cached_data_root_by_commitment(tx, data_commitment)?
+                    .expect("fixture root")
+                    .data_tree_root,
+            )
+        })?;
+        proof.data_size = 64;
+        proof.chunk_end = 2;
+        proof.anchor = inner.block_tree_read_guard.read().get_canonical_chain().0[0].block_hash();
+        inner.irys_db.update_cache_eyre(|tx| {
+            irys_database::store_external_ingress_proof_checked(
+                tx,
+                &proof,
+                remote,
+                &inner.config.data_tree_geometry(),
+                Some(0),
+                0,
+                0,
+                |_| Ok(Some(0)),
+            )?;
+            Ok(())
+        })?;
+
+        inner.try_generate_ingress_proof_for_root(data_commitment, 32)?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receivers.gossip_broadcast.recv(),
+        )
+        .await?
+        .expect("the unstaked covering signer must not suppress generation");
+        Ok(())
+    }
+
     fn hot_generation_promotion_fixture(
         tmp: &impl AsRef<std::path::Path>,
         canonical_promotion: bool,
+        assigned: bool,
     ) -> eyre::Result<(
         ChunkIngressServiceInner,
         crate::services::ServiceReceivers,
@@ -4936,7 +4974,7 @@ mod tests {
             .get_mut()
             .hardforks
             .frontier
-            .number_of_ingress_proofs_from_assignees = 1;
+            .number_of_ingress_proofs_from_assignees = u8::from(assigned);
         let config = Config::new_with_random_peer_id(node_config);
         let local_address = config.irys_signer().address();
         inner.config = config.clone();
