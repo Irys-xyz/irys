@@ -8075,7 +8075,7 @@ mod tests {
             );
         }
         if let Some(submit_start) = case.canonical_submit_start {
-            let slot_ranges = crate::ingress_proof_copies::touched_slot_ranges(
+            let slot_ranges = crate::ingress_proof_coverage::touched_slot_ranges(
                 submit_start,
                 chunk_count,
                 snapshot.partition_chunks(),

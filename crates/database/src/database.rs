@@ -251,7 +251,7 @@ mod compact_ingress_leaf_tests {
     }
 
     #[test]
-    fn persisted_middle_range_ending_in_short_chunk_verifies_from_raw_chunks() -> eyre::Result<()> {
+    fn compact_leaf_root_matches_chunk_verification_for_a_sub_range() -> eyre::Result<()> {
         let (_dir, db) = open_test_db()?;
         let consensus = irys_types::ConsensusConfig::testing();
         let geometry = consensus.data_tree_geometry()?;

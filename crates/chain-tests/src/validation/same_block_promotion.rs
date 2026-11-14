@@ -18,6 +18,9 @@ use irys_types::{
 
 #[test_log::test(tokio::test)]
 async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
+    use irys_config::StorageSubmodulesConfig;
+    use irys_types::storage_pricing::ReplicaCount;
+
     struct SameBlockPromotionStrategy {
         pub prod: ProductionStrategy,
         pub data_tx: DataTransactionHeader,
@@ -63,11 +66,38 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing();
     genesis_config.consensus.get_mut().chunk_size = 32;
+    genesis_config.consensus.get_mut().num_chunks_in_partition = 20;
+    genesis_config
+        .consensus
+        .get_mut()
+        .num_chunks_in_recall_range = 10;
+    genesis_config.consensus.get_mut().num_partitions_per_slot = ReplicaCount::new(1);
+    genesis_config.consensus.get_mut().hardforks.fission = Some(Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 256,
+        minimum_partition_ids: 20,
+    });
+    genesis_config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_total = 1;
+    genesis_config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_from_assignees = 1;
 
     let test_signer = genesis_config.new_random_signer();
     genesis_config.fund_genesis_accounts(vec![&test_signer]);
 
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
+    let genesis_builder = IrysNodeTest::new_genesis(genesis_config.clone());
+    StorageSubmodulesConfig::load_for_test(genesis_builder.temp_dir.path().to_path_buf(), 20)?;
+    let genesis_node = genesis_builder
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
 
@@ -75,8 +105,19 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     let peer_config = genesis_node.testing_peer_with_signer(&test_signer);
     let peer_node = IrysNodeTest::new(peer_config).start_with_name("PEER").await;
 
-    // 3. Mine a block so we have a valid anchor beyond genesis
-    genesis_node.mine_block().await?;
+    // 3. Mine through assignment and keep the peer on the same parent.
+    genesis_node.mine_blocks(8).await?;
+    peer_node.wait_until_height(8, seconds_to_wait).await?;
+    let parent_epoch_snapshot = genesis_node
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    assert!(
+        irys_actors::block_validation::submit_slot_assignees(&parent_epoch_snapshot, 0)
+            .contains(&genesis_config.signer().address()),
+        "the proof signer must be assigned to the same-block Submit slot"
+    );
 
     // 4. Create a properly-priced publish data transaction via the price endpoint
     let data = vec![42_u8; 96]; // 3 chunks of 32 bytes
@@ -348,7 +389,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         vec![(0, 6), (6, 10)]
     );
     // The exact produced block must be canonical on the peer, proving that it
-    // accepted these offsets and assigned-copy rules rather than another block
+    // accepted these offsets and assignee rules rather than another block
     // at the same height.
     let peer_block_hash = peer_node
         .wait_until_height(block.height, seconds_to_wait)

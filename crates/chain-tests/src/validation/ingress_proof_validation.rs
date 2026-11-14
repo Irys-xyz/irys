@@ -321,6 +321,119 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
 }
 
 #[test_log::test(tokio::test)]
+async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
+    let seconds_to_wait = 20;
+    let mut config = NodeConfig::testing_with_epochs(3);
+    config.consensus.get_mut().chunk_size = 32;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_total = 1;
+    config
+        .consensus
+        .get_mut()
+        .hardforks
+        .frontier
+        .number_of_ingress_proofs_from_assignees = 0;
+    let second_proof_signer = config.new_random_signer();
+    config.fund_genesis_accounts([&second_proof_signer]);
+    let signer = config.signer();
+    let producer = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("IDLE_PROOF_PRODUCER", seconds_to_wait)
+        .await;
+    let peer = IrysNodeTest::new(producer.testing_peer_with_signer(&second_proof_signer))
+        .start_with_name("IDLE_PROOF_PEER")
+        .await;
+    producer.mine_block().await?;
+    producer
+        .post_stake_commitment_with_signer(&second_proof_signer)
+        .await?;
+    producer.mine_block().await?;
+    producer.mine_until_next_epoch().await?;
+    let ready_height = producer.get_canonical_chain_height().await;
+    peer.wait_until_height(ready_height, seconds_to_wait)
+        .await?;
+
+    let data = vec![71_u8; 96];
+    let tx = producer.post_publish_data_tx(&signer, data.clone()).await?;
+    let submit_block = producer.mine_block().await?;
+    peer.wait_until_height(submit_block.height, seconds_to_wait)
+        .await?;
+    let chunk_count = producer
+        .node_ctx
+        .config
+        .data_tree_geometry()
+        .chunk_count(tx.header.data_size)?;
+    let anchor = producer.get_anchor().await?;
+    let mut proofs = vec![
+        generate_ingress_proof(
+            &signer,
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            chunk_count,
+            data.chunks(32).map(Ok::<_, eyre::Report>),
+            producer.node_ctx.config.consensus.chain_id,
+            anchor,
+        )?,
+        generate_ingress_proof(
+            &second_proof_signer,
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            chunk_count,
+            data.chunks(32).map(Ok::<_, eyre::Report>),
+            producer.node_ctx.config.consensus.chain_id,
+            anchor,
+        )?,
+    ];
+    proofs.sort_by_key(|proof| (proof.chunk_start, proof.recover_signer().unwrap()));
+    let strategy = ForgedIngressProofStrategy {
+        prod: ProductionStrategy {
+            inner: producer.node_ctx.block_producer_inner.clone(),
+        },
+        data_tx: tx.header.clone(),
+        proofs: IngressProofsList(vec![proofs[0].clone()]),
+    };
+    let (honest_block, _, _) = strategy
+        .fully_produce_new_block_without_gossip(&solution_context(&producer.node_ctx).await?)
+        .await?
+        .expect("the one-proof producer should build a block");
+    let mut forged_header = (**honest_block.header()).clone();
+    forged_header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(proofs));
+    producer
+        .node_ctx
+        .config
+        .irys_signer()
+        .sign_block_header(&mut forged_header)?;
+    let mut forged_body = honest_block.to_block_body();
+    forged_body.block_hash = forged_header.block_hash;
+    let forged_block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
+
+    let outcome =
+        crate::validation::send_block_and_read_state(&peer.node_ctx, forged_block, false).await?;
+    assert_validation_error(
+        outcome,
+        |error| {
+            matches!(
+                error,
+                ValidationError::PreValidation(PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::IdleProof { .. },
+                    ..
+                })
+            )
+        },
+        "a peer must reject a proof that receives no credit",
+    );
+
+    peer.stop().await;
+    producer.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
 async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Result<()> {
     let seconds_to_wait = 20;
     let mut config = NodeConfig::testing();
@@ -387,7 +500,7 @@ async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Res
 }
 
 #[test_log::test(tokio::test)]
-async fn block_with_too_few_assigned_copies_is_rejected() -> eyre::Result<()> {
+async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<()> {
     let seconds_to_wait = 20;
     let mut config = NodeConfig::testing_with_epochs(3);
     config.consensus.get_mut().chunk_size = 32;
@@ -428,7 +541,17 @@ async fn block_with_too_few_assigned_copies_is_rejected() -> eyre::Result<()> {
         .config
         .data_tree_geometry()
         .chunk_count(tx.header.data_size)?;
-    let proof = generate_ingress_proof(
+    let valid_proof = generate_ingress_proof(
+        &genesis_signer,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        chunk_count,
+        data.chunks(32).map(Ok::<_, eyre::Report>),
+        node.node_ctx.config.consensus.chain_id,
+        node.get_anchor().await?,
+    )?;
+    let non_assignee_proof = generate_ingress_proof(
         &non_assignee,
         tx.header.data_tree_root,
         tx.header.data_size,
@@ -443,12 +566,22 @@ async fn block_with_too_few_assigned_copies_is_rejected() -> eyre::Result<()> {
             inner: node.node_ctx.block_producer_inner.clone(),
         },
         data_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![valid_proof]),
     };
-    let (block, _, _) = strategy
+    let (honest_block, _, _) = strategy
         .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
         .await?
-        .expect("forged producer should build a block");
+        .expect("the valid assignee proof should build a block");
+    let mut forged_header = (**honest_block.header()).clone();
+    forged_header.data_ledgers[DataLedger::Publish].proofs =
+        Some(IngressProofsList(vec![non_assignee_proof]));
+    node.node_ctx
+        .config
+        .irys_signer()
+        .sign_block_header(&mut forged_header)?;
+    let mut forged_body = honest_block.to_block_body();
+    forged_body.block_hash = forged_header.block_hash;
+    let block = Arc::new(SealedBlock::new(forged_header, forged_body)?);
     let event_receiver = node
         .node_ctx
         .service_senders
@@ -469,7 +602,7 @@ async fn block_with_too_few_assigned_copies_is_rejected() -> eyre::Result<()> {
                 })
             )
         },
-        "a staked non-assignee cannot fill an assigned copy",
+        "a staked non-assignee cannot fill an assignee requirement",
     );
 
     node.stop().await;
