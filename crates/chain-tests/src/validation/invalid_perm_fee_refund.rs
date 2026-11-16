@@ -8,9 +8,8 @@ use irys_actors::{
     block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
     shadow_tx_generator::PublishLedgerWithTxs,
 };
-use irys_types::DataTreeRoot;
 use irys_types::IrysAddress;
-use irys_types::{DataLedger, DataTransactionHeader, H256, IrysBlockHeader, NodeConfig, U256};
+use irys_types::{H256, IrysBlockHeader, NodeConfig, U256};
 use std::collections::BTreeMap;
 
 // This test verifies that blocks are rejected when they contain a PermFeeRefund
@@ -36,7 +35,6 @@ pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre
             irys_actors::block_producer::MempoolTxsBundle,
             irys_actors::tx_selector::TxSelectorError,
         > {
-            // Include the data transaction in submit ledger
             // Create an invalid refund - refunding a promoted transaction
             let user_perm_fee_refunds = vec![self.invalid_refund];
 
@@ -79,30 +77,46 @@ pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre
     let peer_config = genesis_node.testing_peer_with_signer(&test_signer);
     let peer_node = IrysNodeTest::new(peer_config).start_with_name("PEER").await;
 
-    // Create a properly signed data transaction that appears promoted
-    use irys_types::IrysTransactionCommon as _;
-    let mut data_tx = DataTransactionHeader::new(&genesis_config.consensus_config());
-    data_tx.data_tree_root = DataTreeRoot(H256::random());
-    data_tx.data_size = 1024;
-    data_tx.term_fee = U256::from(1000).into();
-    data_tx.perm_fee = Some(U256::from(2000).into());
-    data_tx.ledger_id = DataLedger::Submit as u32;
+    // Post real data, confirm its Submit placement, and upload every chunk.
+    let data_tx = genesis_node
+        .post_data_tx(
+            genesis_node.get_anchor().await?,
+            vec![0x5a; 96],
+            &test_signer,
+        )
+        .await;
+    genesis_node
+        .wait_for_mempool(data_tx.header.id, seconds_to_wait)
+        .await?;
+    peer_node
+        .wait_for_mempool(data_tx.header.id, seconds_to_wait)
+        .await?;
+    let submit_block = genesis_node.mine_block().await?;
+    peer_node
+        .wait_until_height(submit_block.height, seconds_to_wait)
+        .await?;
+    genesis_node.upload_chunks(&data_tx).await?;
+    genesis_node
+        .wait_for_ingress_proofs(vec![data_tx.header.id], seconds_to_wait)
+        .await?;
 
-    // Sign the transaction
-    data_tx = data_tx
-        .sign(&test_signer)
-        .expect("Failed to sign transaction");
-
-    // Wrap in V1 with promoted metadata
-    let DataTransactionHeader::V1(mut tx_with_meta) = data_tx;
-    tx_with_meta.metadata = irys_types::DataTransactionMetadata::with_promoted_height(2);
-    let data_tx = DataTransactionHeader::V1(tx_with_meta);
+    // Mine the Publish block and require both validators to observe the promotion.
+    let promotion_block = genesis_node.mine_block().await?;
+    genesis_node
+        .wait_for_promotion(&data_tx.header.id, seconds_to_wait)
+        .await?;
+    peer_node
+        .wait_until_height(promotion_block.height, seconds_to_wait)
+        .await?;
+    peer_node
+        .wait_for_promotion(&data_tx.header.id, seconds_to_wait)
+        .await?;
 
     // Create an invalid refund for this promoted transaction
     let invalid_refund = (
-        data_tx.id,
-        data_tx.perm_fee.unwrap().get(), // Try to refund the perm_fee
-        data_tx.signer,
+        data_tx.header.id,
+        data_tx.header.perm_fee.unwrap().get(), // Try to refund the perm_fee
+        data_tx.header.signer,
     );
 
     // Create block with evil strategy
