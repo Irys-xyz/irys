@@ -7492,6 +7492,414 @@ mod tests {
         }
     }
 
+    /// Small, so a test reaches proof expiry, and with it a re-anchor, in a
+    /// few blocks.
+    const STABILITY_ANCHOR_EXPIRY_DEPTH: u16 = 4;
+
+    /// Nine disjoint held runs of widths 1..=9, each followed by one missing
+    /// leaf, on one canonical Submit placement of an unpromoted tx. Only the
+    /// width-1 run's slot range is assigned to this staked miner. Storage,
+    /// the prune pass and the restore pass are the production code; only the
+    /// chain is a mock that grows one canonical block at a time.
+    struct GenerationStabilityFixture {
+        task: InnerCacheTask,
+        db: DatabaseProvider,
+        block_tree: Arc<RwLock<BlockTree>>,
+        epoch_snapshot: Arc<EpochSnapshot>,
+        data_root: DataCommitment,
+        data_size: u64,
+        /// Held runs, narrowest first. `runs[0]` is the assigned run.
+        runs: Vec<(u32, u32)>,
+        _db_dir: irys_testing_utils::utils::tempfile::TempDir,
+    }
+
+    impl GenerationStabilityFixture {
+        fn new() -> eyre::Result<Self> {
+            let mut node_config = NodeConfig::testing();
+            let consensus = node_config.consensus.get_mut();
+            consensus.chunk_size = 32;
+            // Every test block stays in the canonical chain cache and in the
+            // migration window, so anchors and the placement resolve from the tree.
+            consensus.block_tree_depth = 64;
+            consensus.block_migration_depth = 64;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = STABILITY_ANCHOR_EXPIRY_DEPTH;
+            consensus
+                .hardforks
+                .frontier
+                .number_of_ingress_proofs_from_assignees = 1;
+            let config = Config::new_with_random_peer_id(node_config);
+            let local_address = config.irys_signer().address();
+            let db_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
+            let db = DatabaseProvider::for_testing(db_dir.path(), &db_dir.path().join("cache"))?;
+
+            let mut runs = Vec::new();
+            let mut run_start = 0_u32;
+            for width in 1_u32..=9 {
+                runs.push((run_start, run_start + width));
+                run_start += width + 1;
+            }
+            let chunk_count = runs.last().expect("nine runs").1;
+            let data_size = u64::from(chunk_count) * config.consensus.chunk_size;
+            let data_tree_root = DataTreeRoot(H256::random());
+            let data_root = irys_types::data_tree::data_commitment(
+                &config.data_tree_geometry(),
+                data_tree_root,
+                data_size,
+            );
+            let txid = H256::random();
+
+            let mut snapshot = EpochSnapshot::default();
+            snapshot.commitment_state.stake_commitments.insert(
+                local_address,
+                irys_domain::StakeEntry {
+                    id: H256::random(),
+                    commitment_status: irys_types::CommitmentStatus::Active,
+                    signer: local_address,
+                    amount: irys_types::U256::from(10_000_u64),
+                    reward_address: local_address,
+                },
+            );
+            // The placement starts on the last chunk of slot 0, so slot 0
+            // holds only tx chunk 0: the width-1 run.
+            let partition_chunks = snapshot.partition_chunks();
+            let submit_start = partition_chunks - 1;
+            let slot_ranges = crate::ingress_proof_coverage::touched_slot_ranges(
+                submit_start,
+                chunk_count,
+                partition_chunks,
+            );
+            assert_eq!(
+                (slot_ranges[0].chunk_start, slot_ranges[0].chunk_end),
+                runs[0]
+            );
+            snapshot.ledgers[DataLedger::Submit]
+                .allocate_slots(u64::try_from(slot_ranges.len())?, 0);
+            let assignment = irys_types::partition::PartitionAssignment {
+                partition_hash: H256::random(),
+                miner_address: local_address,
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+            };
+            snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(assignment.partition_hash, assignment);
+            let epoch_snapshot = Arc::new(snapshot);
+
+            // Height 0 ends every ancestor walk at this block.
+            let mut genesis_block = new_mock_signed_header();
+            genesis_block.height = 0;
+            genesis_block.data_ledgers[DataLedger::Submit].total_chunks = submit_start;
+            genesis_block.test_sign();
+            let mut placement_block = new_mock_signed_header();
+            placement_block.height = genesis_block.height + 1;
+            placement_block.previous_block_hash = genesis_block.block_hash;
+            placement_block.cumulative_diff =
+                genesis_block.cumulative_diff + irys_types::U256::from(1_u64);
+            placement_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
+            placement_block.data_ledgers[DataLedger::Submit].total_chunks =
+                submit_start + u64::from(chunk_count);
+            placement_block.test_sign();
+
+            db.update(|wtx| -> eyre::Result<()> {
+                database::insert_tx_header(
+                    wtx,
+                    &DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                        tx: DataTransactionHeaderV1 {
+                            id: txid,
+                            data_tree_root,
+                            data_size,
+                            ..Default::default()
+                        },
+                        metadata: DataTransactionMetadata::new(),
+                    }),
+                )?;
+                Ok(())
+            })??;
+            db.update_cache_eyre(|cache_tx| {
+                cache_tx.put::<CachedDataRoots>(
+                    data_root,
+                    CachedDataRoot {
+                        data_size,
+                        txid_set: vec![txid],
+                        block_set: vec![placement_block.block_hash],
+                        expiry_height: None,
+                        cached_at: irys_types::UnixTimestamp::now()?,
+                        data_tree_root,
+                    },
+                )?;
+                for &(start, end) in &runs {
+                    for offset in start..end {
+                        let (byte_start, byte_end) = irys_types::expected_chunk_byte_range(
+                            TxChunkOffset::from(offset),
+                            data_size,
+                            config.consensus.chunk_size,
+                        )?;
+                        let chunk = vec![offset as u8; usize::try_from(byte_end - byte_start)?];
+                        irys_database::store_ingress_data_hash(
+                            cache_tx,
+                            data_root,
+                            local_address,
+                            TxChunkOffset::from(offset),
+                            irys_types::generate_ingress_data_hash(&chunk, local_address),
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+
+            let mut block_tree = BlockTree::new(&genesis_block, config.consensus.clone());
+            block_tree
+                .blocks
+                .get_mut(&genesis_block.block_hash)
+                .expect("genesis entry")
+                .epoch_snapshot = Arc::clone(&epoch_snapshot);
+            let block_tree = Arc::new(RwLock::new(block_tree));
+            let task = InnerCacheTask {
+                db: db.clone(),
+                block_tree_guard: irys_domain::BlockTreeReadGuard::new(Arc::clone(&block_tree)),
+                block_index_guard: irys_domain::block_index_guard::BlockIndexReadGuard::new(
+                    BlockIndex::new_for_testing(db.clone()),
+                ),
+                config,
+                gossip_broadcast: tokio::sync::mpsc::unbounded_channel().0,
+                ingress_proof_generation_state: IngressProofGenerationState::new(),
+                cache_sender: tokio::sync::mpsc::unbounded_channel().0,
+                storage_modules_guard: test_storage_modules_guard(),
+                replica_custody: ReplicaCustody::all_replicated(),
+                #[cfg(test)]
+                prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
+            };
+            let fixture = Self {
+                task,
+                db,
+                block_tree,
+                epoch_snapshot,
+                data_root,
+                data_size,
+                runs,
+                _db_dir: db_dir,
+            };
+            fixture.add_canonical_block(&placement_block)?;
+            Ok(fixture)
+        }
+
+        fn add_canonical_block(&self, header: &IrysBlockHeader) -> eyre::Result<()> {
+            let sealed = Arc::new(irys_types::SealedBlock::new_unchecked(
+                Arc::new(header.clone()),
+                irys_types::BlockTransactions::default(),
+            ));
+            let mut block_tree = self.block_tree.write().expect("block tree lock");
+            block_tree.add_common(
+                header.block_hash,
+                &sealed,
+                Arc::new(irys_domain::CommitmentSnapshot::default()),
+                Arc::clone(&self.epoch_snapshot),
+                irys_domain::dummy_ema_snapshot(),
+                irys_domain::ChainState::Onchain,
+            )?;
+            block_tree.mark_tip(&header.block_hash)?;
+            Ok(())
+        }
+
+        /// Adds one canonical block, so the next proof anchor is one higher.
+        fn advance_tip(&self) -> eyre::Result<()> {
+            let tip = self
+                .block_tree
+                .read()
+                .expect("block tree lock")
+                .get_latest_canonical_entry()
+                .header()
+                .clone();
+            let mut block = new_mock_signed_header();
+            block.height = tip.height + 1;
+            block.previous_block_hash = tip.block_hash;
+            block.cumulative_diff = tip.cumulative_diff + irys_types::U256::from(1_u64);
+            block.data_ledgers[DataLedger::Submit].total_chunks =
+                tip.data_ledgers[DataLedger::Submit].total_chunks;
+            block.test_sign();
+            self.add_canonical_block(&block)
+        }
+
+        /// One production cache pass: the prune pass re-anchors expired
+        /// local proofs, then the restore pass generates with the production
+        /// budgets. Returns the generations restore tried.
+        fn sweep(&self) -> eyre::Result<usize> {
+            self.task.prune_ingress_proofs()?;
+            self.task.restore_submit_ingress_proofs_limited(
+                DataCommitment(H256::random()),
+                MAX_RESTORE_CHECKS_PER_RUN,
+                MAX_RESTORES_PER_RUN,
+            )
+        }
+
+        /// Signs `run` at the canonical tip through the production generator
+        /// and store rule.
+        fn generate_at_tip(&self, run: (u32, u32)) -> eyre::Result<StoreOutcome> {
+            let loaded = crate::ingress_proof_coverage::held_ingress_leaves(
+                &self.db,
+                &[],
+                self.data_root,
+                self.data_size,
+                self.task.config.irys_signer().address(),
+                &[],
+                self.task.config.consensus.chunk_size,
+                Some(&[run]),
+                || {},
+            )?;
+            let leaves = (run.0..run.1)
+                .map(|offset| loaded.get(&offset).copied())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| eyre::eyre!("run {run:?} is not held"))?;
+            let lease = self
+                .task
+                .ingress_proof_generation_state
+                .try_acquire(self.data_root, run.0)
+                .ok_or_else(|| eyre::eyre!("generation lease for {run:?} is taken"))?;
+            let (_, outcome) =
+                crate::chunk_ingress_service::ingress_proofs::generate_and_store_ingress_proof_from_leaves(
+                    &self.task.block_tree_guard,
+                    &self.db,
+                    &self.task.config,
+                    self.data_root,
+                    run.0,
+                    run.1,
+                    None,
+                    leaves,
+                    &self.task.gossip_broadcast,
+                    lease,
+                )
+                .map_err(|error| eyre::eyre!("generate {run:?}: {error}"))?;
+            Ok(outcome)
+        }
+
+        /// This node's stored proofs: range to anchor.
+        fn stored_runs(&self) -> eyre::Result<BTreeMap<(u32, u32), H256>> {
+            let local_address = self.task.config.irys_signer().address();
+            self.db.view_cache_eyre(|tx| {
+                Ok(irys_database::ingress_proofs_by_commitment_signer(
+                    tx,
+                    self.data_root,
+                    local_address,
+                )?
+                .into_iter()
+                .map(|compact| {
+                    (
+                        (compact.proof.chunk_start, compact.proof.chunk_end),
+                        compact.proof.anchor,
+                    )
+                })
+                .collect())
+            })
+        }
+
+        /// The assigned run and the seven widest others: widths 1 and 3..=9.
+        fn desired_runs(&self) -> BTreeSet<(u32, u32)> {
+            std::iter::once(self.runs[0])
+                .chain(self.runs[2..].iter().copied())
+                .collect()
+        }
+    }
+
+    /// From an empty store, the production restore budget signs the assigned
+    /// run first, then the widest runs, and fills the store to the desired
+    /// set in two passes. Later passes, through two anchor-expiry windows,
+    /// only re-anchor that set: no pass signs a new run or evicts the
+    /// assigned proof.
+    #[tokio::test]
+    async fn restore_fills_an_empty_store_to_the_desired_set_and_then_only_reanchors()
+    -> eyre::Result<()> {
+        let fixture = GenerationStabilityFixture::new()?;
+        let runs = fixture.runs.clone();
+        let desired = fixture.desired_runs();
+
+        fixture.advance_tip()?;
+        assert_eq!(fixture.sweep()?, MAX_RESTORES_PER_RUN);
+        assert_eq!(
+            fixture.stored_runs()?.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([runs[0], runs[8], runs[7], runs[6]]),
+            "the first pass signs the assigned run, then the widest runs"
+        );
+        fixture.advance_tip()?;
+        assert_eq!(fixture.sweep()?, MAX_RESTORES_PER_RUN);
+        let converged = fixture.stored_runs()?;
+        assert_eq!(converged.keys().copied().collect::<BTreeSet<_>>(), desired);
+
+        let mut stored = converged.clone();
+        for pass in 3..=2 + 2 * (usize::from(STABILITY_ANCHOR_EXPIRY_DEPTH) + 1) {
+            fixture.advance_tip()?;
+            assert_eq!(
+                fixture.sweep()?,
+                0,
+                "pass {pass}: a converged set needs no new proof"
+            );
+            stored = fixture.stored_runs()?;
+            assert_eq!(
+                stored.keys().copied().collect::<BTreeSet<_>>(),
+                desired,
+                "pass {pass}: the stored set must stay the desired set"
+            );
+        }
+        for (run, anchor) in &stored {
+            assert_ne!(
+                Some(anchor),
+                converged.get(run),
+                "run {run:?} must have been re-anchored after its anchor expired"
+            );
+        }
+        Ok(())
+    }
+
+    /// A full store that holds an undesired run (width 2) and misses a
+    /// desired one (width 9) converges to the desired set and then stays
+    /// there through two anchor-expiry windows. Each pass adds the one
+    /// missing desired run, and the store limit evicts the live proof with
+    /// the oldest anchor, lowest start first. So the first pass evicts the
+    /// assigned width-1 proof, and the second pass signs it again and evicts
+    /// width 2. When every stored anchor has expired before the first pass,
+    /// its prune pass re-anchors all eight to the tip first; width 9 at that
+    /// same tip is not strictly newer and is rejected, which adds one pass.
+    #[rstest::rstest]
+    #[case::live_anchors(0, 2)]
+    #[case::anchors_expired_before_the_first_pass(u64::from(STABILITY_ANCHOR_EXPIRY_DEPTH), 3)]
+    #[tokio::test]
+    async fn restore_converges_a_full_store_that_holds_an_undesired_run(
+        #[case] blocks_before_first_pass: u64,
+        #[case] expected_converged_pass: usize,
+    ) -> eyre::Result<()> {
+        let fixture = GenerationStabilityFixture::new()?;
+        for &run in &fixture.runs[..8] {
+            assert_eq!(fixture.generate_at_tip(run)?, StoreOutcome::Stored);
+        }
+        let desired = fixture.desired_runs();
+        for _ in 0..blocks_before_first_pass {
+            fixture.advance_tip()?;
+        }
+
+        let mut converged_pass = None;
+        let passes = expected_converged_pass + 2 * (usize::from(STABILITY_ANCHOR_EXPIRY_DEPTH) + 1);
+        for pass in 1..=passes {
+            fixture.advance_tip()?;
+            fixture.sweep()?;
+            let stored = fixture.stored_runs()?.into_keys().collect::<BTreeSet<_>>();
+            assert_eq!(
+                stored.len(),
+                usize::from(irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+                "pass {pass}: the store stays full"
+            );
+            match converged_pass {
+                Some(converged) => assert_eq!(
+                    stored, desired,
+                    "pass {pass}: the set converged at pass {converged} and must stay"
+                ),
+                None if stored == desired => converged_pass = Some(pass),
+                None => {}
+            }
+        }
+        assert_eq!(converged_pass, Some(expected_converged_pass));
+        Ok(())
+    }
+
     #[test]
     fn run_signer_moves_to_the_second_disjoint_run_on_the_next_sweep() {
         let mut leaves = test_held_leaves(10);
