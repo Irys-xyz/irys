@@ -127,11 +127,11 @@ pub(crate) fn assigned_slot_ranges_to_prove(
 }
 
 /// Calls `sign` once for each widest-first held run that still needs this
-/// signer's proof. Runs with an unmet assigned need come first and cannot be
+/// signer's proof. Runs containing an assigned range come first and cannot be
 /// skipped. Other runs use the caller's unassigned skip policy.
 pub(super) fn sign_held_ingress_proof_runs(
     held_leaves: BTreeMap<u32, IngressMerkleLeaf>,
-    assigned_needs: Option<&[SlotRange]>,
+    assigned_ranges: Option<&[SlotRange]>,
     usable_own_proofs: &[IngressProof],
     generation_limit: usize,
     mut sign: impl FnMut(u32, u32, Vec<IngressMerkleLeaf>, bool) -> bool,
@@ -140,17 +140,6 @@ pub(super) fn sign_held_ingress_proof_runs(
         return 0;
     }
 
-    let unmet_needs = assigned_needs.map(|needs| {
-        needs
-            .iter()
-            .copied()
-            .filter(|need| {
-                !usable_own_proofs.iter().any(|proof| {
-                    proof.chunk_start <= need.chunk_start && proof.chunk_end >= need.chunk_end
-                })
-            })
-            .collect::<Vec<_>>()
-    });
     let mut runs = Vec::<(u32, u32, Vec<IngressMerkleLeaf>, bool)>::new();
     let mut run_start = None;
     let mut previous = None;
@@ -176,16 +165,16 @@ pub(super) fn sign_held_ingress_proof_runs(
             runs.push((start, end, run_leaves, false));
         }
     }
-    for (start, end, _, contains_unmet_need) in &mut runs {
-        *contains_unmet_need = unmet_needs.as_ref().is_some_and(|needs| {
-            needs
+    for (start, end, _, contains_assigned_range) in &mut runs {
+        *contains_assigned_range = assigned_ranges.is_some_and(|ranges| {
+            ranges
                 .iter()
-                .any(|need| *start <= need.chunk_start && *end >= need.chunk_end)
+                .any(|range| *start <= range.chunk_start && *end >= range.chunk_end)
         });
     }
-    runs.sort_by_key(|(start, end, _, contains_unmet_need)| {
+    runs.sort_by_key(|(start, end, _, contains_assigned_range)| {
         (
-            std::cmp::Reverse(*contains_unmet_need),
+            std::cmp::Reverse(*contains_assigned_range),
             std::cmp::Reverse(end - start),
             *start,
         )
@@ -200,8 +189,8 @@ pub(super) fn sign_held_ingress_proof_runs(
     });
 
     let mut attempted = 0;
-    for (chunk_start, chunk_end, leaves, contains_unmet_need) in runs {
-        if sign(chunk_start, chunk_end, leaves, contains_unmet_need) {
+    for (chunk_start, chunk_end, leaves, contains_assigned_range) in runs {
+        if sign(chunk_start, chunk_end, leaves, contains_assigned_range) {
             attempted += 1;
             if attempted >= generation_limit {
                 break;

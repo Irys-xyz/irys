@@ -2523,8 +2523,8 @@ impl InnerCacheTask {
                 needs,
                 &usable_own_proofs,
                 remaining_budget,
-                |chunk_start, chunk_end, _, contains_unmet_assigned_need| {
-                    if !contains_unmet_assigned_need {
+                |chunk_start, chunk_end, _, contains_assigned_range| {
+                    if !contains_assigned_range {
                         match self.unassigned_restore_has_enough_covering_proofs(
                             data_commitment,
                             local_address,
@@ -7411,6 +7411,83 @@ mod tests {
             assert!(
                 later_sweep.is_empty(),
                 "a narrower ninth run must not displace the stable widest set"
+            );
+        }
+    }
+
+    #[test]
+    fn run_signer_keeps_assigned_run_in_stable_desired_set_after_need_is_met() {
+        let mut leaves = BTreeMap::new();
+        let mut runs = Vec::new();
+        let mut start = 0_u32;
+        for width in 1_u32..=9 {
+            for offset in start..start + width {
+                leaves.insert(
+                    offset,
+                    IngressMerkleLeaf {
+                        id: H256::from_low_u64_be(u64::from(offset) + 1),
+                        max_byte_range: u64::from(offset + 1) * 32,
+                    },
+                );
+            }
+            runs.push((start, start + width));
+            start += width + 1;
+        }
+        let assigned_run = runs[0];
+        let assigned_need = [crate::ingress_proof_coverage::SlotRange {
+            slot_index: 0,
+            chunk_start: assigned_run.0,
+            chunk_end: assigned_run.1,
+        }];
+        let expected = std::iter::once(assigned_run)
+            .chain(runs[2..].iter().rev().copied())
+            .collect::<Vec<_>>();
+
+        let mut first_sweep = Vec::new();
+        crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+            leaves.clone(),
+            Some(&assigned_need),
+            &[],
+            usize::from(irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+            |chunk_start, chunk_end, _, _| {
+                first_sweep.push((chunk_start, chunk_end));
+                true
+            },
+        );
+        assert_eq!(first_sweep, expected);
+
+        let mut stored = first_sweep
+            .iter()
+            .map(|&(chunk_start, chunk_end)| {
+                let mut proof = test_ingress_proof(DataTreeRoot::default(), 4096);
+                proof.chunk_start = chunk_start;
+                proof.chunk_end = chunk_end;
+                proof
+            })
+            .collect::<Vec<_>>();
+        for advanced_anchor_height in 1..=3 {
+            for proof in &mut stored {
+                proof.anchor = H256::from_low_u64_be(advanced_anchor_height);
+            }
+            let mut later_sweep = Vec::new();
+            crate::ingress_proof_coverage::sign_held_ingress_proof_runs(
+                leaves.clone(),
+                Some(&assigned_need),
+                &stored,
+                usize::from(irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+                |chunk_start, chunk_end, _, _| {
+                    later_sweep.push((chunk_start, chunk_end));
+                    true
+                },
+            );
+            assert!(
+                later_sweep.is_empty(),
+                "a met assigned need must not let the ninth run enter the desired set"
+            );
+            assert!(
+                stored
+                    .iter()
+                    .any(|proof| { (proof.chunk_start, proof.chunk_end) == assigned_run })
             );
         }
     }

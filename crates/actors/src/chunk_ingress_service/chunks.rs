@@ -1276,8 +1276,8 @@ impl ChunkIngressServiceInner {
             (!assigned_ranges.is_empty()).then_some(assigned_ranges.as_slice()),
             &usable_own_proofs,
             1,
-            |chunk_start, chunk_end, _, contains_unmet_assigned_need| {
-                if !contains_unmet_assigned_need {
+            |chunk_start, chunk_end, _, contains_assigned_range| {
+                if !contains_assigned_range {
                     let covering_signers = resolved_proofs
                         .iter()
                         .filter(|(compact, height)| {
