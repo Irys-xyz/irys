@@ -1478,6 +1478,25 @@ pub fn stop_node_for_drive_fault(message: &str) -> ! {
     std::process::abort()
 }
 
+/// Stops the node when a drive transition unwinds. Declared after the
+/// transition's lock, it drops before that lock during the unwind, so no
+/// lane flush or other writer can reach the half-transitioned drive. On a
+/// normal return (`Ok` or a [`DriveFault`] error) the thread is not
+/// panicking and it does nothing, so the fault reaches the service boundary.
+struct AbortOnTransitionPanic<'a>(&'a StorageModule);
+
+impl Drop for AbortOnTransitionPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            stop_node_for_drive_fault(&format!(
+                "storage module {} ({}): the drive transition panicked; stopping the node",
+                self.0.id,
+                self.0.display_paths()
+            ));
+        }
+    }
+}
+
 /// A drive fault on a path that changes what a drive holds: an I/O error,
 /// or a broken drive-state invariant. It is not survived: the service's
 /// message boundary stops the node on it with [`stop_node_for_drive_fault`],
@@ -4345,7 +4364,9 @@ impl StorageModule {
     /// - Another partition, or a file that records none: the full reset.
     /// - `None`: the full reset, recording no partition.
     ///
-    /// Each error names the operation it failed in.
+    /// Each error names the operation it failed in. A panic stops the node
+    /// before the unwind releases the assignment lock (see
+    /// [`AbortOnTransitionPanic`]).
     pub fn hold(
         &self,
         next: Option<PartitionAssignment>,
@@ -4353,6 +4374,8 @@ impl StorageModule {
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
         let mut assignment = self.partition_assignment.write().unwrap();
+        // Declared after the lock, so it drops (and aborts) before it.
+        let _abort = AbortOnTransitionPanic(self);
         let Some(next) = next else {
             let interval = self
                 .reset_locked(&mut assignment, None, height)
