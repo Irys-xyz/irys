@@ -2187,9 +2187,23 @@ fn recover_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 impl StorageModule {
     /// Initializes a new StorageModule. The submodule index is RocksDB v1.
     pub fn new(storage_module_info: &StorageModuleInfo, config: &Config) -> eyre::Result<Self> {
+        Self::new_with_finalized_resize(storage_module_info, config, None)
+    }
+
+    /// Like [`Self::new`], but also applies a finalized partition resize during open.
+    ///
+    /// Fresh submodule directories added after Fission finality do not yet have a
+    /// `partition_resize.json` journal; passing the finalized state clamps file
+    /// allocation to the resized prefix rather than reserving the legacy partition size.
+    pub fn new_with_finalized_resize(
+        storage_module_info: &StorageModuleInfo,
+        config: &Config,
+        finalized_resize: Option<irys_types::partition_resize::PartitionResizeState>,
+    ) -> eyre::Result<Self> {
         Self::open(
             storage_module_info,
             config,
+            finalized_resize,
             #[cfg(feature = "bench")]
             None,
             #[cfg(feature = "bench")]
@@ -2211,7 +2225,7 @@ impl StorageModule {
         split: Arc<SplitBacking>,
         index: BenchIndex,
     ) -> eyre::Result<Self> {
-        Self::open(storage_module_info, config, Some(split), Some(index))
+        Self::open(storage_module_info, config, None, Some(split), Some(index))
     }
 
     /// Both the span built at open and the loaded file must cover the partition.
@@ -2240,6 +2254,7 @@ impl StorageModule {
     fn open(
         storage_module_info: &StorageModuleInfo,
         config: &Config,
+        finalized_resize: Option<irys_types::partition_resize::PartitionResizeState>,
         #[cfg(feature = "bench")] split: Option<Arc<SplitBacking>>,
         #[cfg(feature = "bench")] index: Option<BenchIndex>,
     ) -> eyre::Result<Self> {
@@ -2255,8 +2270,21 @@ impl StorageModule {
                 "split backing requires the submodule interval to start at partition offset 0"
             );
         }
-        // A finalized resize shrank the files. Open must not regrow them.
-        let retained = Self::read_resize_journal(storage_module_info, config)?;
+        // A finalized resize shrank existing files, and fresh modules added after
+        // finality must reserve only the resized prefix rather than the legacy size.
+        let existing_journal = Self::read_resize_journal(storage_module_info, config)?;
+        let finalized_journal = finalized_resize
+            .map(|state| partition_resize::ResizeJournal::new(&state, config.consensus.chain_id));
+        if let (Some(existing), Some(expected)) = (existing_journal, finalized_journal) {
+            ensure!(
+                existing == expected,
+                "partition resize journal has a different activation"
+            );
+        }
+        let retained = existing_journal.or(finalized_journal);
+        if let Some(journal) = retained {
+            journal.validate(config)?;
+        }
         let retained_chunks = retained.map_or(config.consensus.num_chunks_in_partition, |r| {
             r.retained_chunks
         });
