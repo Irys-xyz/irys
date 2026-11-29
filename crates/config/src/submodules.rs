@@ -19,7 +19,10 @@ use tracing::{debug, info};
 /// the config loads empty.
 ///
 /// The `submodule_paths` items are expected to be paths to directories that can be
-/// mounted as submodules. The number of paths in `submodule_paths` must exactly
+/// mounted as submodules. An absolute entry names its directory as is; a relative
+/// entry is relative to the node's `base_directory` (the directory this file lives
+/// in), and loading resolves it to `base_directory.join(entry)`. A newly generated
+/// file records relative entries (`storage_modules/submodule_N`). The number of paths in `submodule_paths` must exactly
 /// match the number of expected submodules based on the current storage config,
 /// or an error will be thrown and the process will abort.
 /// During storage initialization - if `is_using_hardcoded_paths` is false -
@@ -89,7 +92,8 @@ impl StorageSubmodulesConfig {
     }
 
     /// Writes a new config with `count` submodules at
-    /// `storage_modules/submodule_N`, relative to `instance_dir`, and creates
+    /// `storage_modules/submodule_N`, relative to the base directory
+    /// (`instance_dir`, where the file lives), and creates
     /// each directory at the path that entry resolves to. Never used for an
     /// existing config.
     fn generate(instance_dir: &Path, count: usize) -> eyre::Result<()> {
