@@ -1478,11 +1478,16 @@ pub fn stop_node_for_drive_fault(message: &str) -> ! {
     std::process::abort()
 }
 
-/// Stops the node when a drive transition unwinds. Declared after the
-/// transition's lock, it drops before that lock during the unwind, so no
-/// lane flush or other writer can reach the half-transitioned drive. On a
-/// normal return (`Ok` or a [`DriveFault`] error) the thread is not
-/// panicking and it does nothing, so the fault reaches the service boundary.
+/// Stops the node when a drive transition unwinds. One is declared right
+/// after each lock a transition holds: the assignment write lock in
+/// [`StorageModule::hold`], and `sync_in_progress` in each sync section of a
+/// wipe, a reset-marker drop and a keep-entropy slot exit. Locals drop in
+/// reverse order, so it aborts while that lock is still held: no
+/// registration, mining read or disk-lane flush can reach the
+/// half-transitioned drive. Those sections run only inside a transition (or
+/// a test's `reset`), so it never fires elsewhere. On a normal return (`Ok`
+/// or a [`DriveFault`] error) the thread is not panicking and it does
+/// nothing, so the fault reaches the service boundary.
 struct AbortOnTransitionPanic<'a>(&'a StorageModule);
 
 impl Drop for AbortOnTransitionPanic<'_> {
@@ -4199,6 +4204,7 @@ impl StorageModule {
         #[cfg(test)]
         self.note_sync_lock_probe();
         let _sync_guard = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
         #[cfg(any(test, feature = "test-utils"))]
         if self.reset_fail_next.swap(false, Ordering::SeqCst) {
             self.reset_incomplete.store(true, Ordering::SeqCst);
@@ -4303,6 +4309,7 @@ impl StorageModule {
     /// Drop the reset marker after the assignment store has succeeded.
     fn drop_reset_marker(&self) -> eyre::Result<()> {
         let _sync_guard = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
         self.clear_reset_marker_in_sync()
     }
 
@@ -4389,7 +4396,6 @@ impl StorageModule {
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
         let mut assignment = self.partition_assignment.write().unwrap();
-        // Declared after the lock, so it drops (and aborts) before it.
         let _abort = AbortOnTransitionPanic(self);
         let Some(next) = next else {
             let interval = self
@@ -4541,6 +4547,7 @@ impl StorageModule {
         self.store_assignment(assignment, Some(next), update_height, may_stamp)?;
         let (suspects, repairs, retries) = queued;
         let _sync = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
         recover_mutex(&self.crc_suspects).retain(|offset| !suspects.contains(offset));
         recover_mutex(&self.crc_repairs).retain(|offset| !repairs.contains(offset));
         let mut packing = recover_mutex(&self.packing_retries);
@@ -4590,6 +4597,7 @@ impl StorageModule {
         #[cfg(test)]
         self.note_sync_lock_probe();
         let sync = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
         // Nothing is changed yet, so a failure here leaves no flag behind.
         #[cfg(any(test, feature = "test-utils"))]
         if self.reset_fail_next.swap(false, Ordering::SeqCst) {
