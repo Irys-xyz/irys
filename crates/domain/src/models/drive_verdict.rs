@@ -109,7 +109,11 @@ pub struct DriveDecision {
     pub path: PathBuf,
     pub verdict: DriveVerdict,
     pub action: DriveAction,
-    /// Rewrite the drive's file as v2 at this epoch (ours, in sync).
+    /// The epoch is in sync, so the drive's file may become v2 with this
+    /// epoch's height. For a drive that keeps or takes back its partition
+    /// it is set only when the file needs that stamp (and the file is then
+    /// rewritten even with no other change). A v2 file of this chain is
+    /// stamped on any store whatever this says.
     pub stamp_v2: bool,
 }
 
@@ -287,6 +291,7 @@ pub fn decide(inputs: &VerdictInputs<'_>) -> Verdict {
         for d in decisions.iter_mut().filter(|d| d.verdict == want) {
             if let Some(a) = queue.next() {
                 d.action = DriveAction::Assign(a);
+                d.stamp_v2 = inputs.in_sync;
             }
         }
     }

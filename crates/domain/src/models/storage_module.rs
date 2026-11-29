@@ -3032,7 +3032,7 @@ impl StorageModule {
         update_height: u64,
     ) -> eyre::Result<()> {
         let mut pa = self.partition_assignment.write().unwrap();
-        self.store_assignment(&mut pa, Some(partition_assignment), update_height)
+        self.store_assignment(&mut pa, Some(partition_assignment), update_height, true)
     }
 
     /// In-memory copy of this module's `packing_params.toml`.
@@ -3076,7 +3076,7 @@ impl StorageModule {
     /// `slot = None`, and updates `last_updated_height`. In-memory assignment is set to `None`.
     pub fn clear_assignment(&self, update_height: u64) -> eyre::Result<()> {
         let mut pa = self.partition_assignment.write().unwrap();
-        self.store_assignment(&mut pa, None, update_height)
+        self.store_assignment(&mut pa, None, update_height, true)
     }
 
     /// Store `next` and write each submodule's `packing_params.toml`.
@@ -3090,11 +3090,19 @@ impl StorageModule {
     /// stopped between two files is refused at open (its files disagree) and
     /// needs the operator. A production drive has one submodule, so one
     /// atomic file.
+    ///
+    /// A file already v2 of this chain is stamped with `update_height` (its
+    /// trusted assigned height). A v1 file, or one of another chain or
+    /// genesis, becomes v2 only when `may_stamp` (an in-sync epoch).
+    /// Otherwise it keeps its version and records only
+    /// `last_updated_height`, so a height from an epoch the node has not
+    /// verified never becomes a trusted one.
     fn store_assignment(
         &self,
         assignment: &mut Option<PartitionAssignment>,
         next: Option<PartitionAssignment>,
         update_height: u64,
+        may_stamp: bool,
     ) -> eyre::Result<()> {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AssignmentStore)?;
@@ -3116,11 +3124,17 @@ impl StorageModule {
             params.partition_hash = next.map(|assignment| assignment.partition_hash);
             params.ledger = next.and_then(|assignment| assignment.ledger_id);
             params.slot = next.and_then(|assignment| assignment.slot_index);
+            let chain_id = self.config.consensus.chain_id;
             match genesis_hash {
-                Some(genesis_hash) => {
-                    params =
-                        params.stamped(self.config.consensus.chain_id, genesis_hash, update_height);
+                Some(genesis_hash)
+                    if may_stamp
+                        || (params.is_v2()
+                            && params.chain_id == Some(chain_id)
+                            && params.genesis_hash == Some(genesis_hash)) =>
+                {
+                    params = params.stamped(chain_id, genesis_hash, update_height);
                 }
+                Some(_) => params.last_updated_height = Some(update_height),
                 None => params.record_height(update_height),
             }
             // Keep the iterations this module was packed with. Fill them only
@@ -4335,7 +4349,7 @@ impl StorageModule {
         update_height: u64,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
         let mut assignment = self.partition_assignment.write().unwrap();
-        self.reset_locked(&mut assignment, next, update_height)
+        self.reset_locked(&mut assignment, next, update_height, true)
     }
 
     /// [`Self::reset_with_assignment`] under a held assignment write lock.
@@ -4344,9 +4358,10 @@ impl StorageModule {
         assignment: &mut Option<PartitionAssignment>,
         next: Option<PartitionAssignment>,
         update_height: u64,
+        may_stamp: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
         let interval = self.wipe_for_reset(false)?;
-        self.store_assignment(assignment, next, update_height)?;
+        self.store_assignment(assignment, next, update_height, may_stamp)?;
         self.drop_reset_marker()?;
         Ok(interval)
     }
@@ -4378,17 +4393,17 @@ impl StorageModule {
         let _abort = AbortOnTransitionPanic(self);
         let Some(next) = next else {
             let interval = self
-                .reset_locked(&mut assignment, None, height)
+                .reset_locked(&mut assignment, None, height, stamp_v2)
                 .map_err(|err| self.drive_fault("wipe a released partition", err))?;
             return Ok(Held::Released(interval));
         };
         let reset = |this: &Self, assignment: &mut Option<PartitionAssignment>| {
-            this.reset_locked(assignment, Some(next), height)
+            this.reset_locked(assignment, Some(next), height, stamp_v2)
                 .map_err(|err| this.drive_fault("wipe and install a new partition", err))
                 .map(Held::Reset)
         };
         let stamp = |this: &Self, assignment: &mut Option<PartitionAssignment>| {
-            this.store_assignment(assignment, Some(next), height)
+            this.store_assignment(assignment, Some(next), height, true)
                 .map_err(|err| this.drive_fault("rewrite packing params as v2", err))
         };
         match *assignment {
@@ -4399,14 +4414,14 @@ impl StorageModule {
                     }
                     Ok(Held::Kept)
                 } else if current.ledger_id.is_some() {
-                    self.leave_slot_locked(&mut assignment, next, height)
+                    self.leave_slot_locked(&mut assignment, next, height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
                         })
                         .map(Held::LeftSlot)
                 } else {
                     // Capacity gaining a ledger keeps the bytes.
-                    self.store_assignment(&mut assignment, Some(next), height)
+                    self.store_assignment(&mut assignment, Some(next), height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("store the capacity-to-ledger assignment", err)
                         })?;
@@ -4420,17 +4435,19 @@ impl StorageModule {
                     .filter(|params| params.partition_hash == Some(next.partition_hash));
                 match recorded {
                     Some(params) if params.records(&next) => {
-                        // Take back the recorded slot without a reset or a
-                        // write. Open refused submodule files that disagree.
-                        *assignment = Some(next);
+                        // Take back the recorded slot without a reset. Open
+                        // refused submodule files that disagree. A required
+                        // stamp installs `next` only once it is stored.
                         if stamp_v2 {
                             stamp(self, &mut assignment)?;
+                        } else {
+                            *assignment = Some(next);
                         }
                         Ok(Held::Adopted)
                     }
                     Some(params) if params.ledger.is_none() => {
                         // Capacity gaining a ledger keeps the bytes.
-                        self.store_assignment(&mut assignment, Some(next), height)
+                        self.store_assignment(&mut assignment, Some(next), height, stamp_v2)
                             .map_err(|err| {
                                 self.drive_fault("store the held partition's ledger slot", err)
                             })?;
@@ -4439,7 +4456,7 @@ impl StorageModule {
                     // Leaving a ledger: the data belongs to the old slot,
                     // the entropy to the partition.
                     Some(_) => self
-                        .leave_slot_locked(&mut assignment, next, height)
+                        .leave_slot_locked(&mut assignment, next, height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
                         })
@@ -4486,7 +4503,7 @@ impl StorageModule {
             held,
             next.partition_hash
         );
-        self.leave_slot_locked(&mut assignment, next, update_height)
+        self.leave_slot_locked(&mut assignment, next, update_height, true)
     }
 
     /// The caller holds the assignment write lock and has checked that `next`
@@ -4503,6 +4520,7 @@ impl StorageModule {
         assignment: &mut Option<PartitionAssignment>,
         next: PartitionAssignment,
         update_height: u64,
+        may_stamp: bool,
     ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
         #[cfg(test)]
         if let Some(hook) = BEFORE_KEEP_ENTROPY_RELABEL.with(std::cell::Cell::take) {
@@ -4517,7 +4535,7 @@ impl StorageModule {
         if let Some(hook) = AFTER_KEEP_ENTROPY_RELABEL.with(std::cell::Cell::take) {
             hook(self);
         }
-        self.store_assignment(assignment, Some(next), update_height)?;
+        self.store_assignment(assignment, Some(next), update_height, may_stamp)?;
         let (suspects, repairs, retries) = queued;
         let _sync = self.lock_sync();
         recover_mutex(&self.crc_suspects).retain(|offset| !suspects.contains(offset));
@@ -15226,6 +15244,88 @@ mod tests {
         assert!(matches!(storage.hold(Some(next), 8, false)?, Held::Adopted));
         assert_eq!(storage.partition_assignment(), Some(next));
         assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A parked drive whose file records the assignment but needs a v2 stamp
+    /// is not activated when the stamp fails: it stays parked, so nothing can
+    /// pack or mine it before the node stops on the fault.
+    #[test]
+    fn failed_adopt_stamp_leaves_the_drive_parked() -> eyre::Result<()> {
+        let (tmp, config, storage) = open_assigned_module("adopt_stamp_fails", 30)?;
+        drop(storage);
+        let mut info = crc_hold_info(tmp.path());
+        let held = info.partition_assignment.take().expect("assigned");
+        let storage = StorageModule::new(&info, &config)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        storage.fail_next_sync_at(SyncFailurePoint::AssignmentStore);
+        let err = storage
+            .hold(Some(held), 8, true)
+            .expect_err("the stamp fails");
+        assert!(
+            err.to_string().contains("rewrite packing params as v2"),
+            "{err}"
+        );
+        assert_eq!(
+            storage.partition_assignment(),
+            None,
+            "the drive stays parked"
+        );
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A slot exit at an out-of-sync epoch keeps a v1 file v1 and records no
+    /// trusted height, so a later out-of-sync epoch that drops the partition
+    /// cannot prove the drive released: it waits instead of being wiped.
+    #[test]
+    fn out_of_sync_slot_exit_keeps_a_v1_file_unreleasable() -> eyre::Result<()> {
+        use crate::models::drive_verdict::{
+            ChainIdentity, DriveFile, DriveVerdict, VerdictInputs, WaitReason, decide,
+        };
+        let (tmp, config, storage) = open_assigned_module("v1_out_of_sync_exit", 30)?;
+        drop(storage);
+        let mut info = crc_hold_info(tmp.path());
+        let held = info.partition_assignment.take().expect("assigned");
+        let storage = StorageModule::new(&info, &config)?;
+        let genesis = H256::repeat_byte(0x9E);
+        storage.set_chain_identity(genesis);
+        assert!(!storage.recorded_params().is_v2(), "the drive starts v1");
+        let capacity = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            ..held
+        };
+        assert!(matches!(
+            storage.hold(Some(capacity), 50, false)?,
+            Held::LeftSlot(_)
+        ));
+        let recorded = storage.recorded_params();
+        assert_eq!(
+            PackingParams::from_toml(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
+            recorded
+        );
+        assert!(recorded.records(&capacity));
+        assert!(!recorded.is_v2(), "out of sync, the file stays v1");
+        assert_eq!(recorded.assigned_height, None);
+        assert_eq!(recorded.last_updated_height, Some(50));
+
+        let identity = ChainIdentity::new(&config, genesis);
+        let drives = [(tmp.path().join("hdd0"), DriveFile::Recorded(recorded))];
+        let verdict = decide(&VerdictInputs {
+            drives: &drives,
+            assignments: &[],
+            epoch_height: 60,
+            in_sync: false,
+            identity: &identity,
+        });
+        assert_eq!(
+            verdict.decisions[0].verdict,
+            DriveVerdict::Wait(WaitReason::NotProvablyReleased)
+        );
         drop(storage);
         drop(tmp);
         Ok(())
