@@ -4643,7 +4643,7 @@ impl StorageModule {
         // on-disk mask). A failed publish restores the labels, and the
         // durable point must still own those bytes then.
         if !spans.is_empty() {
-            self.publish_uninitialized_spans(&sync, &spans)?;
+            self.publish_uninitialized_spans(&sync, &spans, &BTreeSet::new())?;
         }
         // Their offsets are now `Uninitialized` or were never written. The
         // generation bump stops a packed write started before this point.
@@ -8510,8 +8510,16 @@ impl StorageModule {
         #[cfg(test)]
         self.note_sync_lock_probe();
         let sync = self.lock_sync();
+        // Pending and written-ahead writes in the range lose their fence
+        // here. Their bytes may already be on disk over the old data, so a
+        // failed publish must not put the old `Data` label back on them.
+        let unfenced: BTreeSet<PartitionChunkOffset> = self
+            .snapshot_nondurable_offsets()
+            .into_iter()
+            .filter(|offset| start <= *offset && *offset <= end)
+            .collect();
         self.drop_pending_writes_in_range(start, end);
-        self.publish_uninitialized_spans(&sync, &[ii(start, end)])?;
+        self.publish_uninitialized_spans(&sync, &[ii(start, end)], &unfenced)?;
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AfterRollbackIntervalImage)?;
         self.clear_offset_index_in_range(start, end)?;
@@ -8522,7 +8530,9 @@ impl StorageModule {
 
     /// Label `spans` `Uninitialized` in the live map and replace every
     /// interval file with that map. `Ok` means the image is durable. An error
-    /// puts the previous map back, so the caller must not clear the index.
+    /// puts the previous map back, except that each `unfenced` offset (a
+    /// write whose fence the caller already dropped) stays `Uninitialized`,
+    /// so the caller must not clear the index.
     ///
     /// The caller holds the assignment write lock and `sync_in_progress`
     /// (`_sync` is that guard). This does not wait on the disk lane: the lane
@@ -8531,6 +8541,7 @@ impl StorageModule {
         &self,
         _sync: &std::sync::MutexGuard<'_, ()>,
         spans: &[Interval<PartitionChunkOffset>],
+        unfenced: &BTreeSet<PartitionChunkOffset>,
     ) -> eyre::Result<()> {
         let previous_map = {
             let mut guard = self.intervals.write().unwrap();
@@ -8574,13 +8585,13 @@ impl StorageModule {
             },
             true,
         ) {
-            self.restore_rollback_intervals(previous_map);
+            self.restore_rollback_intervals(previous_map, unfenced);
             return Err(err);
         }
         // `Ok` is also a snapshot that did not replace the file. Do not
         // clear proofs over the previous image.
         if !self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish) {
-            self.restore_rollback_intervals(previous_map);
+            self.restore_rollback_intervals(previous_map, unfenced);
             eyre::bail!("rollback interval image was not published");
         }
         self.install_authoritative_mask(
@@ -8606,10 +8617,26 @@ impl StorageModule {
     /// module still holds. Best effort: a failure there leaves
     /// `Uninitialized` on file, which open reconciles by dropping those rows
     /// (data that must be synced again, never stale data).
-    fn restore_rollback_intervals(&self, previous_map: StorageIntervals) {
+    ///
+    /// Each `unfenced` offset stays `Uninitialized`: its write lost its
+    /// fence, so its bytes may be a partial overwrite of the old data. It
+    /// must not read as `Data` over the old presence row, in memory or on
+    /// file.
+    fn restore_rollback_intervals(
+        &self,
+        previous_map: StorageIntervals,
+        unfenced: &BTreeSet<PartitionChunkOffset>,
+    ) {
         {
             let mut guard = self.intervals.write().unwrap();
             *guard = previous_map;
+            for offset in unfenced {
+                Self::cut_then_insert_interval_if_touching(
+                    &mut guard,
+                    *offset,
+                    ChunkType::Uninitialized,
+                );
+            }
             self.publish_generation.fetch_add(1, Ordering::SeqCst);
         }
         if let Err(err) = self.persist_intervals_authoritative(true) {
@@ -14609,6 +14636,51 @@ mod tests {
         intervals
             .iter()
             .any(|interval| interval.start().0 <= offset && offset <= interval.end().0)
+    }
+
+    /// A rollback whose image fails to publish drops the fence of a parked
+    /// overwrite at an offset the file says is `Data`. That offset must not
+    /// come back as `Data` over the old proof, in memory or on file.
+    #[test]
+    fn failed_rollback_publish_leaves_an_unfenced_overwrite_uninitialized() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("rollback_unfenced", 30)?;
+        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.is_data_chunk_durable_at(offset));
+        storage
+            .pending_writes
+            .write()
+            .unwrap()
+            .written_ahead
+            .insert(
+                offset,
+                WrittenAhead {
+                    bytes: vec![0xA1; 32],
+                    chunk_type: ChunkType::Data,
+                    priority: disk_lane::WritePriority::Ingress,
+                    queued_at: Instant::now(),
+                    pwrite_at: None,
+                    parked_at: Instant::now(),
+                },
+            );
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
+        let failed = storage
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .expect_err("the interval replace was injected to fail");
+        assert!(
+            format!("{failed:#}").contains("BeforeIntervalImageCommit"),
+            "{failed:#}"
+        );
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
+        assert!(
+            !storage.is_data_chunk_durable_at(offset),
+            "the unfenced overwrite reads as durable data"
+        );
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+        drop(tmp);
+        Ok(())
     }
 
     /// The interval replace fails before it commits. The proof index, the
