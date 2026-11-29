@@ -88,6 +88,26 @@ impl StorageSubmodulesConfig {
         Ok(self)
     }
 
+    /// Writes a new config with `count` submodules at
+    /// `storage_modules/submodule_N`, relative to `instance_dir`, and creates
+    /// each directory at the path that entry resolves to. Never used for an
+    /// existing config.
+    fn generate(instance_dir: &Path, count: usize) -> eyre::Result<()> {
+        let config = Self {
+            is_using_hardcoded_paths: true,
+            submodule_paths: (0..count)
+                .map(|i| PathBuf::from(format!("storage_modules/submodule_{i}")))
+                .collect(),
+        };
+        config.write_to(instance_dir)?;
+        for path in config.resolved(instance_dir)?.submodule_paths {
+            fs::create_dir_all(&path).map_err(|err| {
+                eyre::eyre!("failed to create submodule dir {}: {err}", path.display())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn load_for_test(instance_dir: PathBuf, num_submodules: usize) -> eyre::Result<Self> {
         let config_path_local = Path::new(&instance_dir).join(SUBMODULES_CONFIG_FILE_NAME);
 
@@ -96,24 +116,7 @@ impl StorageSubmodulesConfig {
             config_path_local,
             num_submodules
         );
-
-        let mut submodule_paths = Vec::new();
-        for i in 0..num_submodules {
-            submodule_paths
-                .push(Path::new(&instance_dir).join(format!("storage_modules/submodule_{}", i)));
-        }
-
-        let config = Self {
-            is_using_hardcoded_paths: true,
-            submodule_paths,
-        };
-        config
-            .write_to(&instance_dir)
-            .expect("test submodule config can be written");
-
-        for path in &config.submodule_paths {
-            fs::create_dir_all(path).expect("to create submodule dir");
-        }
+        Self::generate(&instance_dir, num_submodules)?;
 
         // Tests don't enforce genesis minimum — pass Miner to skip the check.
         Self::from_toml(config_path_local, NodeMode::Miner)?.resolved(&instance_dir)
@@ -150,9 +153,11 @@ impl StorageSubmodulesConfig {
             });
 
         if config_path_local.exists() {
-            let config = Self::from_toml(config_path_local, node_mode)?;
+            // Each entry names the directory open uses: the base joined with
+            // it. The symlinks point there too.
+            let config = Self::from_toml(config_path_local, node_mode)?.resolved(&instance_dir)?;
             if config.is_using_hardcoded_paths {
-                return config.resolved(&instance_dir);
+                return Ok(config);
             };
             let submodule_paths = &config.submodule_paths;
             for idx in 0..submodule_paths.len() {
@@ -177,25 +182,10 @@ impl StorageSubmodulesConfig {
                 }
             }
 
-            config.resolved(&instance_dir)
+            Ok(config)
         } else {
             tracing::info!("Creating default config at {:?}", config_path_local);
-            let config = Self {
-                is_using_hardcoded_paths: true,
-                submodule_paths: vec![
-                    Path::new(&instance_dir).join("storage_modules/submodule_0"),
-                    Path::new(&instance_dir).join("storage_modules/submodule_1"),
-                    Path::new(&instance_dir).join("storage_modules/submodule_2"),
-                ],
-            };
-            config
-                .write_to(&instance_dir)
-                .expect("default submodule config can be written");
-
-            for path in &config.submodule_paths {
-                fs::create_dir_all(path).expect("to create submodule dir");
-            }
-
+            Self::generate(&instance_dir, 3)?;
             Self::from_toml(config_path_local, node_mode)?.resolved(&instance_dir)
         }
     }
@@ -338,6 +328,53 @@ mod tests {
 
         assert_eq!(created, reloaded);
         assert_eq!(reloaded.submodule_paths.len(), 3);
+        Ok(())
+    }
+
+    /// A new config with a relative base directory records base-relative
+    /// entries and creates the directories those entries resolve to.
+    #[test]
+    fn generated_config_creates_the_resolved_directories() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new().build();
+        // Each nextest test runs in its own process.
+        std::env::set_current_dir(tmp.path())?;
+        let cwd = std::env::current_dir()?;
+        let config = StorageSubmodulesConfig::load(PathBuf::from("node"), NodeMode::Miner)?;
+        for (i, path) in config.submodule_paths.iter().enumerate() {
+            let expected = cwd.join(format!("node/storage_modules/submodule_{i}"));
+            assert_eq!(path, &expected);
+            assert!(expected.is_dir(), "{} was not created", expected.display());
+        }
+        assert!(
+            !cwd.join("node/node").exists(),
+            "no double-joined directory"
+        );
+        let written = fs::read_to_string(cwd.join("node").join(SUBMODULES_CONFIG_FILE_NAME))?;
+        assert!(
+            written.contains("\"storage_modules/submodule_0\""),
+            "{written}"
+        );
+        Ok(())
+    }
+
+    /// A relative symlink-mode entry names a directory under the base. The
+    /// link points there, and the loaded path is that directory.
+    #[test]
+    fn symlink_targets_resolve_against_the_base() -> eyre::Result<()> {
+        let base = TempDirBuilder::new().build();
+        let target = base.path().join("drives/d0");
+        fs::create_dir_all(&target)?;
+        StorageSubmodulesConfig {
+            is_using_hardcoded_paths: false,
+            submodule_paths: vec![PathBuf::from("drives/d0")],
+        }
+        .write_to(base.path())?;
+        let config = StorageSubmodulesConfig::load(base.path().to_path_buf(), NodeMode::Miner)?;
+        let resolved = std::path::absolute(base.path())?.join("drives/d0");
+        assert_eq!(config.submodule_paths, vec![resolved.clone()]);
+        let link = base.path().join("storage_modules/d0");
+        assert_eq!(fs::read_link(&link)?, resolved);
+        assert!(link.is_dir(), "the link resolves to the drive");
         Ok(())
     }
 }

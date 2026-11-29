@@ -366,10 +366,11 @@ mod relative_path_tests {
         });
         let config = Config::new_with_random_peer_id(node_config);
 
-        // The generated config records `node/storage_modules/submodule_N`,
-        // relative. Its data lives under the base directory joined with it.
+        // The generated config records `storage_modules/submodule_N`,
+        // relative to the base directory, and creates that directory.
         let submodules = StorageSubmodulesConfig::load(base, NodeMode::Miner)?;
-        let dir = cwd.join("node/node/storage_modules/submodule_0");
+        let dir = cwd.join("node/storage_modules/submodule_0");
+        assert!(dir.is_dir(), "the generated directory is the resolved one");
         assert_eq!(submodules.submodule_paths[0], dir);
         let paths = &submodules.submodule_paths[..1];
 
@@ -391,7 +392,7 @@ mod relative_path_tests {
         assert_eq!(stored.assigned_height, Some(7));
         assert_eq!(stored.last_updated_height, Some(7));
         assert!(
-            !cwd.join("node/storage_modules/submodule_0")
+            !cwd.join("storage_modules/submodule_0")
                 .join(PACKING_PARAMS_FILE_NAME)
                 .exists(),
             "no packing file is written beside the unjoined path"
