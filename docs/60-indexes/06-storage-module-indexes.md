@@ -110,9 +110,11 @@ id, another packing address), stops startup with an error that names the
 drive path and the reason. No drive is skipped: fix or clear that drive,
 or remove its path from `.irys_submodules.toml`, and start again.
 
-Open never changes what a drive holds. Startup opens every drive parked
-(no assignment: the file, the labels and the index are untouched, and
-the drive mines nothing). The storage module service then applies the
+Open never changes what a drive holds. Startup opens every drive parked:
+the recorded assignment is kept in the packing file but not taken, so
+the drive mines nothing. A parked open is not read-only: normal recovery
+and reconciliation still run and may update the labels and the index (for
+example, removing tx coverage over `Uninitialized` spans). The storage module service then applies the
 startup verdict from the first assignment update, through the same code
 as every later epoch. An open given an assignment the file does not
 record is refused, and so is a module whose submodule packing files do
@@ -154,9 +156,15 @@ a release wipe, a full reset, the keep-entropy slot exit, a term-slot
 expiry) logs the module id, its path, the operation and the error, and
 aborts the process at once: nothing can write to a drive after it.
 Nothing is retried. The abort leaves the drive as a crash at that point
-would, and the next start brings it to a consistent state: a full
-wipe's reset marker is finished at open, and the startup verdict
-repeats or completes the slot exit. Chunk data paths (mining reads,
+would. For a single-submodule drive the next start brings it to a
+consistent state: a full wipe's reset marker is finished at open, and
+the startup verdict repeats the slot exit (old slot still recorded) or
+adopts the new slot (the rename already happened). A module with several
+submodules writes each submodule's `packing_params.toml` in turn: a
+fault between two of those writes leaves them recording different
+assignments, and open refuses the module without reconciling it. Follow
+the procedure in that error: restore mutually consistent submodule
+metadata from a known-good state, or clear the whole module. Chunk data paths (mining reads,
 packing writes, sync and serving reads, checksum checks) are not
 changed by this.
 
