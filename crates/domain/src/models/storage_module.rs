@@ -4480,10 +4480,12 @@ impl StorageModule {
     ///
     /// No reset marker. The new assignment is stored after the
     /// `Uninitialized` image is durable and the old rows are gone, so the file
-    /// names the old slot until then. A crash before the store reopens with
-    /// the old slot recorded: open sees the same ledger exit and repeats this
-    /// reset, which is idempotent. A crash after the store reopens with the
-    /// old data already `Uninitialized`, and open drops any leftover rows.
+    /// names the old slot until then. A crash before the file names the new
+    /// slot reopens parked with the old slot recorded: the service repeats
+    /// the exit (idempotent) only if the startup verdict still asks for the
+    /// move. A crash after the rename leaves the new slot recorded: the
+    /// verdict adopts it without repeating the exit, the old data is already
+    /// `Uninitialized`, and open drops any leftover rows.
     ///
     /// Lock order matches [`Self::reset_with_assignment`].
     pub fn reset_keep_entropy_with_assignment(
@@ -4513,8 +4515,9 @@ impl StorageModule {
     /// the retries and checksum repairs queued before the exit, so those are
     /// removed. An entry queued during the exit stays queued for the service
     /// tick. An error is returned as is: the assignment paths stop the node
-    /// on it, and the next open repeats the exit (the file still names the
-    /// old slot until the store).
+    /// on it. If the file still names the old slot, the service repeats the
+    /// exit after restart when the verdict still asks for the move; if the
+    /// rename already named the new slot, the verdict adopts it.
     fn leave_slot_locked(
         &self,
         assignment: &mut Option<PartitionAssignment>,
@@ -15146,7 +15149,8 @@ mod tests {
 
         storage.abandon_on_drop_for_test();
         drop(storage);
-        // Startup opens parked; the service's verdict then repeats the exit.
+        // Startup opens parked. The file still names the old slot, so the
+        // service's verdict, still asking for the move, repeats the exit.
         let mut info = crc_hold_info(tmp.path());
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
@@ -21043,9 +21047,11 @@ mod tests {
     }
 
     /// Expiry uninitializes the expired slot's data, then stores capacity. A
-    /// store error after that writes no marker and leaves the file naming the
-    /// old slot, so a reopen repeats the slot exit. The retry still moves to
-    /// capacity.
+    /// store error before the file names capacity writes no marker and leaves
+    /// the old slot recorded, so after a restart the service repeats the slot
+    /// exit while the verdict still asks for capacity. (A store error after
+    /// the rename leaves capacity recorded, which the verdict adopts.) The
+    /// retry still moves to capacity.
     #[test]
     fn failed_expiry_store_keeps_the_old_slot_recorded() -> eyre::Result<()> {
         let tmp = TempDirBuilder::new()
