@@ -3097,11 +3097,13 @@ impl StorageModule {
     /// atomic file.
     ///
     /// A file already v2 of this chain is stamped with `update_height` (its
-    /// trusted assigned height). A v1 file, or one of another chain or
-    /// genesis, becomes v2 only when `may_stamp` (an in-sync epoch).
-    /// Otherwise it keeps its version and records only
-    /// `last_updated_height`, so a height from an epoch the node has not
-    /// verified never becomes a trusted one.
+    /// trusted assigned height), and so is a file that records no partition
+    /// (a fresh, empty or released drive): it holds nothing to protect, and
+    /// without the stamp a later release could never be proven. A v1 file
+    /// that records a partition, or one of another chain or genesis, becomes
+    /// v2 only when `may_stamp` (an in-sync epoch). Otherwise it keeps its
+    /// version and records only `last_updated_height`, so a height from an
+    /// epoch the node has not verified never vouches for that legacy content.
     fn store_assignment(
         &self,
         assignment: &mut Option<PartitionAssignment>,
@@ -3125,6 +3127,7 @@ impl StorageModule {
                     ..Default::default()
                 }
             };
+            let records_none = params.partition_hash.is_none();
             params.packing_address = self.config.node_config.miner_address();
             params.partition_hash = next.map(|assignment| assignment.partition_hash);
             params.ledger = next.and_then(|assignment| assignment.ledger_id);
@@ -3133,6 +3136,7 @@ impl StorageModule {
             match genesis_hash {
                 Some(genesis_hash)
                     if may_stamp
+                        || records_none
                         || (params.is_v2()
                             && params.chain_id == Some(chain_id)
                             && params.genesis_hash == Some(genesis_hash)) =>
@@ -15357,6 +15361,57 @@ mod tests {
             None,
             "the drive stays parked"
         );
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A partition placed on a fresh drive at an out-of-sync epoch (startup
+    /// always is) is stamped v2 with that epoch's height: the drive held
+    /// nothing. A later epoch that drops the partition can then release it.
+    #[test]
+    fn out_of_sync_placement_on_a_fresh_drive_is_releasable() -> eyre::Result<()> {
+        use crate::models::drive_verdict::{
+            ChainIdentity, DriveAction, DriveFile, DriveVerdict, VerdictInputs, decide,
+        };
+        let (tmp, config, storage) = open_assigned_module("fresh_out_of_sync_place", 30)?;
+        let placed = storage.partition_assignment().expect("assigned");
+        drop(storage);
+        // A fresh drive: no packing file, opened parked.
+        let dir = tmp.path().join("hdd0");
+        fs::remove_dir_all(&dir)?;
+        let mut info = crc_hold_info(tmp.path());
+        info.partition_assignment = None;
+        let storage = StorageModule::new(&info, &config)?;
+        let genesis = H256::repeat_byte(0x9E);
+        storage.set_chain_identity(genesis);
+        assert_eq!(storage.recorded_params().partition_hash, None);
+        assert!(!storage.recorded_params().is_v2(), "a fresh file is v1");
+        assert!(matches!(
+            storage.hold(Some(placed), 10, false)?,
+            Held::Reset(_)
+        ));
+        let recorded = storage.recorded_params();
+        assert_eq!(
+            PackingParams::from_toml(dir.join(PACKING_PARAMS_FILE_NAME))?,
+            recorded
+        );
+        assert!(recorded.records(&placed));
+        assert!(recorded.is_v2(), "the placement stamps this chain's v2");
+        assert_eq!(recorded.genesis_hash, Some(genesis));
+        assert_eq!(recorded.assigned_height, Some(10));
+
+        let identity = ChainIdentity::new(&config, genesis);
+        let drives = [(dir, DriveFile::Recorded(recorded))];
+        let verdict = decide(&VerdictInputs {
+            drives: &drives,
+            assignments: &[],
+            epoch_height: 20,
+            in_sync: false,
+            identity: &identity,
+        });
+        assert_eq!(verdict.decisions[0].verdict, DriveVerdict::Released);
+        assert_eq!(verdict.decisions[0].action, DriveAction::Clear);
         drop(storage);
         drop(tmp);
         Ok(())
