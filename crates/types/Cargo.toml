@@ -5,7 +5,14 @@ version = "0.1.0"
 
 [features]
 default = ["db"]
-test-utils = []
+test-utils = ["arbitrary"]
+# `Arbitrary` impls for fuzz and property tests. Off in release builds.
+arbitrary = [
+  "dep:arbitrary",
+  "dep:proptest",
+  "alloy-primitives/arbitrary",
+  "ruint/arbitrary",
+]
 # MDBX Compact/Encode, chainspec, and EVM gossip types. On by default so the
 # node workspace is unchanged. Gateway (and any other git consumer that only
 # needs DataTransaction / IrysSigner / chunks) should set
@@ -41,7 +48,7 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 tokio = { workspace = true, features = ["time", "sync", "rt"] }
 sha2.workspace = true
 tracing.workspace = true
-arbitrary.workspace = true
+arbitrary = { workspace = true, optional = true }
 nodit.workspace = true
 bytes.workspace = true
 modular-bitfield.workspace = true
@@ -71,7 +78,7 @@ futures.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 irys-macros-integer-tagged.workspace = true
-proptest.workspace = true
+proptest = { workspace = true, optional = true }
 chrono.workspace = true
 
 [dev-dependencies]

@@ -64,6 +64,7 @@ digest = { version = "0.10", features = ["mac", "oid", "std"] }
 ecdsa = { version = "0.16", default-features = false, features = ["pkcs8", "serde", "signing", "std", "verifying"] }
 either = { version = "1", features = ["serde", "use_std"] }
 elliptic-curve = { version = "0.13", default-features = false, features = ["arithmetic", "digest", "hazmat", "serde", "std"] }
+fastrand = { version = "2" }
 fixed-map = { version = "0.9", default-features = false, features = ["std"] }
 foldhash = { version = "0.1" }
 form_urlencoded = { version = "1" }
@@ -237,6 +238,7 @@ digest = { version = "0.10", features = ["mac", "oid", "std"] }
 ecdsa = { version = "0.16", default-features = false, features = ["pkcs8", "serde", "signing", "std", "verifying"] }
 either = { version = "1", features = ["serde", "use_std"] }
 elliptic-curve = { version = "0.13", default-features = false, features = ["arithmetic", "digest", "hazmat", "serde", "std"] }
+fastrand = { version = "2" }
 foldhash = { version = "0.1" }
 form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", features = ["sink", "unstable"] }

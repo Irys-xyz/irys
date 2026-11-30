@@ -110,7 +110,7 @@ irys-packing-worker = { path = "./crates/packing-worker" }
 irys-tui = { path = "./crates/tui" }
 irys-macros-integer-tagged = { path = "./crates/macros/integer-tagged" }
 irys-macros-diag-slow = { path = "./crates/macros/diag-slow" }
-ruint = { version = "1.12.3", features = ["alloc", "arbitrary"] }
+ruint = { version = "1.12.3", features = ["alloc"] }
 actix-web = "4.9.0"
 actix-http = "3.9.0"
 awc = "3.5.1"
@@ -212,7 +212,6 @@ alloy-dyn-abi = "1.5.6"
 alloy-evm = { version = "0.27.2", default-features = false }
 alloy-primitives = { version = "1.5.6", default-features = false, features = [
   "map-foldhash",
-  "arbitrary",
   "rlp",
   "getrandom",
 ] }

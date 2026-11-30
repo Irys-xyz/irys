@@ -1,6 +1,5 @@
 use crate::tables::{CompactRowCheck, require_min_compact_row_len};
 use alloy_primitives::aliases::U232;
-use arbitrary::Arbitrary;
 use bytes::Buf as _;
 use irys_types::{
     Base64, ChunkPathHash, Compact, H256, IrysAddress, TxChunkOffset, UnixTimestamp, UnpackedChunk,
@@ -24,10 +23,8 @@ pub struct DataRootLRUEntry {
 }
 
 // """constrained""" by PD: maximum addressable partitions: u200, with a u32 chunk offset
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize, Default, Arbitrary,
-)]
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct GlobalChunkOffset(U232);
 
 // 29 bytes, u232 -> 232 bits, 29 bytes
@@ -89,7 +86,8 @@ mod global_chunk_offset_tests {
     }
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Arbitrary, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedDataRoot {
     /// Total size (in bytes) of the data represented by the `data_root`
     pub data_size: u64,
@@ -159,7 +157,8 @@ pub struct CachedDataRoot {
     pub cached_at: UnixTimestamp,
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Arbitrary, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedChunk {
     // optional as the chunk's data can be in a partition
     pub chunk: Option<Base64>,
@@ -186,13 +185,15 @@ impl From<&UnpackedChunk> for CachedChunk {
     }
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Arbitrary)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedChunkIndexEntry {
     pub index: TxChunkOffset, // subkey
     pub meta: CachedChunkIndexMetadata,
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Arbitrary, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// structure containing any chunk cache index metadata, like the `chunk_path_hash` for chunk data lookups
 pub struct CachedChunkIndexMetadata {
     pub chunk_path_hash: ChunkPathHash,
@@ -205,7 +206,8 @@ pub struct CachedChunkIndexMetadata {
 /// A dupsort value begins with the big-endian transaction offset, preserving
 /// exact `(data_root, address, tx_offset)` ordering while allowing an O(1)
 /// count prefilter before the required gap-free verification walk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Arbitrary)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressLeafKey {
     pub data_root: H256,
     pub address: IrysAddress,
@@ -243,7 +245,8 @@ impl Decode for CachedIngressLeafKey {
 /// miner-specific data hash is unavailable after the cached body is reclaimed.
 /// Availability of this record says nothing about whether the chunk body is
 /// durably stored; reclamation is gated separately on storage-module state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Arbitrary)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressLeaf {
     pub tx_offset: TxChunkOffset,
     pub ingress_data_hash: H256,

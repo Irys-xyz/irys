@@ -241,11 +241,6 @@ fn is_test_only(feature: &str) -> bool {
 /// after review: it ships test code in the node. A version bump of a listed crate needs the new
 /// version here.
 const RELEASE_ALLOWED: &[(&str, &str)] = &[
-    // Several workspace crates turn on `alloy-primitives/arbitrary`.
-    ("alloy-primitives@1.5.7", "arbitrary"),
-    ("indexmap@2.13.0", "arbitrary"),
-    ("ruint@1.17.2", "arbitrary"),
-    ("ruint@1.17.2", "proptest"),
     // In quanta's own default features; it only gates quanta's tests.
     ("quanta@0.12.6", "flaky_tests"),
 ];
@@ -553,8 +548,8 @@ mod tests {
             ]
         );
         assert!(has_hack);
-        assert!(is_allowed(&("ruint@1.17.2".into(), "proptest".into())));
-        assert!(!is_allowed(&("ruint@1.16.0".into(), "proptest".into())));
+        assert!(is_allowed(&("quanta@0.12.6".into(), "flaky_tests".into())));
+        assert!(!is_allowed(&("quanta@0.12.5".into(), "flaky_tests".into())));
         assert!(!is_allowed(&(
             "irys-types@0.1.0".into(),
             "test-utils".into()
