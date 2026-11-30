@@ -10,7 +10,7 @@ Think from the perspective of a blockchain L1 protocol developer. Security guara
 ```sh
 cargo xtask check              # Quick compile check
 cargo xtask test               # Run tests via nextest with failure tracking
-cargo xtask prune              # Delete superseded artifacts recorded by earlier xtask runs
+cargo xtask prune              # Delete superseded artifacts recorded by earlier xtask runs, and old incremental caches
 cargo xtask test --rerun-failures  # Re-run only previously failed tests
 cargo xtask local-checks       # Run ~99% of CI checks (fmt, check, clippy, workspace-hack, unused-deps, typos)
 cargo xtask local-checks --fix # Auto-fix issues
@@ -76,10 +76,10 @@ Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang, gmp
   and a prune is skipped while another run holds it. `cargo xtask prune` takes that lock
   exclusively and leaves the directory alone when another run holds it. Plain `cargo` commands do
   not take the lock. `XTASK_NO_PRUNE=1` (or `--no-prune`) skips the prune on `test`, `check`,
-  `full-check` and `clippy`. `cargo xtask prune` ignores that switch. Set `XTASK_NO_PRUNE=1` for
+  `full-check` and `clippy`. `cargo xtask prune` does not read `XTASK_NO_PRUNE` and has no `--no-prune` flag. Set `XTASK_NO_PRUNE=1` for
   every agent that runs `test`, `check`, `full-check` or `clippy` in a target dir shared
   with others. Reflink worktrees are _not_ shared, and you should not disable pruning unless required. `RUST_LOG=xtask=debug` logs why each file was kept or removed; the rules are in
-  `xtask/src/prune.rs`. prefer using xtask instead of cargo/cargo subcommands where xtask has the required functionality.
+  `xtask/src/prune.rs` and `xtask/src/incremental.rs`. prefer using xtask instead of cargo/cargo subcommands where xtask has the required functionality.
   if you notice builds recompiling work for crates/code that was unchanged, report it.
 - Do not set `RUSTFLAGS`: that replaces `.cargo/config.toml`
   (`-C target-cpu=native`) and rebuilds the Reth graph. Warnings are denied by

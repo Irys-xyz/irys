@@ -8,8 +8,9 @@
 //! kache and from before it.
 //!
 //! rustc writes a new session directory into `<crate>-<hash>/` every time it compiles that unit,
-//! so the newest mtime of the directory and its entries is when the cache was last used. Deleting a
-//! cache never makes a build wrong; it only costs one non-incremental compile of that crate.
+//! so the newest mtime of the directory and its entries is when rustc last compiled it. A unit that
+//! cargo finds up to date does not touch it. Deleting a cache never makes a build wrong; it only
+//! costs one non-incremental compile of that crate.
 
 use std::fs;
 use std::io;
@@ -28,27 +29,37 @@ pub struct IncrementalPruneReport {
 /// `<profile>/incremental` and `<triple>/<profile>/incremental`) last written before
 /// `unused_before`.
 ///
-/// Symlinks are never followed: not at the triple, the profile, the `incremental` directory or a
-/// cache directory. `fs::remove_dir_all` does not follow symlinks inside the cache either.
+/// `target_dir` itself may be a symlink. Below it, no symlink found by the scan is followed: not at
+/// the triple, the profile, the `incremental` directory or a cache directory, and
+/// `fs::remove_dir_all` does not follow symlinks inside the cache. A directory swapped for a
+/// symlink after the scan is not detected.
 pub fn prune_incremental(
     target_dir: &Path,
     unused_before: SystemTime,
 ) -> io::Result<IncrementalPruneReport> {
     let mut report = IncrementalPruneReport::default();
-    for dir in incremental_dirs(target_dir)? {
+    let target_dir = match target_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(e),
+    };
+    for dir in incremental_dirs(&target_dir)? {
         for entry in fs::read_dir(&dir)? {
             let cache = entry?.path();
             if !is_real_dir(&cache)? {
                 continue;
             }
-            match last_written(&cache)? {
-                Some(written) if written > unused_before => continue,
-                // Already gone: a concurrent prune removed it.
-                None => continue,
-                Some(_) => {}
+            if !is_unused(&cache, unused_before)? {
+                tracing::debug!(cache = %cache.display(), "keeping incremental cache: written recently");
+                continue;
+            }
+            let bytes = tree_size(&cache);
+            // rustc can start a session in this cache while the size walk runs.
+            if !is_unused(&cache, unused_before)? {
+                tracing::debug!(cache = %cache.display(), "keeping incremental cache: written during the prune");
+                continue;
             }
             tracing::debug!(cache = %cache.display(), "removing incremental cache");
-            let bytes = tree_size(&cache);
             match fs::remove_dir_all(&cache) {
                 Ok(()) => {
                     report.removed_dirs += 1;
@@ -60,6 +71,12 @@ pub fn prune_incremental(
         }
     }
     Ok(report)
+}
+
+/// `true` when `cache` still exists and rustc last wrote it before `unused_before`. A cache that a
+/// concurrent prune already removed is not unused.
+fn is_unused(cache: &Path, unused_before: SystemTime) -> io::Result<bool> {
+    Ok(last_written(cache)?.is_some_and(|written| written < unused_before))
 }
 
 /// The real `incremental` directories one or two levels below `target_dir`.
@@ -148,8 +165,8 @@ fn tree_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use irys_testing_utils::TempDirBuilder;
     use std::time::Duration;
-    use tempfile::TempDir;
 
     const DAY: Duration = Duration::from_secs(86_400);
 
@@ -178,7 +195,7 @@ mod tests {
 
     #[test]
     fn removes_old_caches_and_keeps_recent_ones() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDirBuilder::new().build();
         let inc = tmp.path().join("debug/incremental");
         let old = cache(&inc, "irys_types-1abc", 3 * DAY);
         let recent = cache(&inc, "irys_types-2def", Duration::from_secs(60));
@@ -193,7 +210,7 @@ mod tests {
 
     #[test]
     fn a_new_session_keeps_an_old_cache_dir() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDirBuilder::new().build();
         let inc = tmp.path().join("debug/incremental");
         let dir = cache(&inc, "irys_actors-3ghi", 3 * DAY);
         // rustc compiled the unit again: a fresh session dir, while the cache dir's own mtime
@@ -209,7 +226,7 @@ mod tests {
 
     #[test]
     fn covers_target_triple_profiles() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDirBuilder::new().build();
         let inc = tmp
             .path()
             .join("wasm32-unknown-unknown/release/incremental");
@@ -223,8 +240,8 @@ mod tests {
 
     #[test]
     fn does_not_follow_symlinks() {
-        let tmp = TempDir::new().unwrap();
-        let elsewhere = TempDir::new().unwrap();
+        let tmp = TempDirBuilder::new().build();
+        let elsewhere = TempDirBuilder::new().build();
         let outside = cache(elsewhere.path(), "outside-5mno", 3 * DAY);
         let target = tmp.path().join("target");
         fs::create_dir_all(target.join("debug")).unwrap();
@@ -242,8 +259,8 @@ mod tests {
 
     #[test]
     fn does_not_follow_a_symlinked_target_triple_profile() {
-        let tmp = TempDir::new().unwrap();
-        let elsewhere = TempDir::new().unwrap();
+        let tmp = TempDirBuilder::new().build();
+        let elsewhere = TempDirBuilder::new().build();
         let outside = cache(
             &elsewhere.path().join("incremental"),
             "outside-7stu",
@@ -265,8 +282,22 @@ mod tests {
     }
 
     #[test]
+    fn follows_a_symlinked_target_dir_root() {
+        let tmp = TempDirBuilder::new().build();
+        let real = tmp.path().join("real-target");
+        let old = cache(&real.join("debug/incremental"), "irys_vdf-8vwx", 3 * DAY);
+        let link = tmp.path().join("target");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let report = prune_incremental(&link, SystemTime::now() - DAY).unwrap();
+
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!old.exists());
+    }
+
+    #[test]
     fn missing_target_dir_is_a_no_op() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = TempDirBuilder::new().build();
         let report =
             prune_incremental(&tmp.path().join("absent"), SystemTime::now() - DAY).unwrap();
         assert_eq!(report, IncrementalPruneReport::default());
