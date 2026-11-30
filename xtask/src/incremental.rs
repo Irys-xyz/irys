@@ -439,7 +439,8 @@ fn remove_session(cache: &OwnedFd, session: &Session, device: u64) -> io::Result
 /// inside `target` (`target/rust-analyzer`) is left alone: its builds are not xtask runs, so no
 /// usage record shows which of its units are in use.
 ///
-/// An entry of `target` that cannot be read goes into `failures`, and the scan continues.
+/// An entry of `target`, or a profile of a target triple, that cannot be read goes into
+/// `failures`, and the scan continues with the next one.
 fn incremental_dirs(
     target: &OwnedFd,
     target_dir: &Path,
@@ -449,7 +450,8 @@ fn incremental_dirs(
     let mut found = Vec::new();
     for name in entry_names(target)? {
         let path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
-        if let Err(e) = profile_incremental_dirs(target, &name, &path, device, &mut found) {
+        if let Err(e) = profile_incremental_dirs(target, &name, &path, device, &mut found, failures)
+        {
             failures.push(failure(&path, &e));
         }
     }
@@ -465,16 +467,8 @@ fn profile_incremental_dirs(
     path: &Path,
     device: u64,
     found: &mut Vec<(PathBuf, OwnedFd)>,
+    failures: &mut Vec<String>,
 ) -> io::Result<()> {
-    let has = |dir: &OwnedFd, name: &CStr| {
-        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
-    };
-    let mut add = |profile: &OwnedFd, path: PathBuf| -> io::Result<()> {
-        if let Some(incremental) = open_real_dir(profile, c"incremental", device)? {
-            found.push((path, incremental));
-        }
-        Ok(())
-    };
     let Some(level1) = open_real_dir(target, name, device)? else {
         return Ok(());
     };
@@ -483,15 +477,37 @@ fn profile_incremental_dirs(
         return Ok(());
     }
     if has(&level1, c".fingerprint") {
-        return add(&level1, path.to_path_buf());
+        return add_profile(&level1, path, device, found);
     }
     // `<triple>/<profile>` for `--target` builds.
     for name in entry_names(&level1)? {
-        if let Some(level2) = open_real_dir(&level1, &name, device)?
-            && has(&level2, c".fingerprint")
-        {
-            add(&level2, path.join(OsStr::from_bytes(name.to_bytes())))?;
+        let path = path.join(OsStr::from_bytes(name.to_bytes()));
+        let added = open_real_dir(&level1, &name, device).and_then(|level2| match level2 {
+            Some(level2) if has(&level2, c".fingerprint") => {
+                add_profile(&level2, &path, device, found)
+            }
+            _ => Ok(()),
+        });
+        if let Err(e) = added {
+            failures.push(failure(&path, &e));
         }
+    }
+    Ok(())
+}
+
+fn has(dir: &OwnedFd, name: &CStr) -> bool {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+}
+
+/// Add to `found` the `incremental` directory of the profile directory `profile` at `path`.
+fn add_profile(
+    profile: &OwnedFd,
+    path: &Path,
+    device: u64,
+    found: &mut Vec<(PathBuf, OwnedFd)>,
+) -> io::Result<()> {
+    if let Some(incremental) = open_real_dir(profile, c"incremental", device)? {
+        found.push((path.to_path_buf(), incremental));
     }
     Ok(())
 }
@@ -1122,6 +1138,32 @@ mod tests {
         assert!(failure.starts_with(named.to_str().unwrap()), "{failure}");
         assert_eq!(report.removed_dirs, 1);
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_profile_of_a_target_triple_that_cannot_be_read_does_not_skip_the_other_profiles() {
+        let tmp = TempDirBuilder::new().build();
+        let triple = tmp.path().join("wasm32-unknown-unknown");
+        let old = cache(&triple.join("release/incremental"), "bundles-4jkl", 3 * DAY);
+        let also_old = cache(&triple.join("debug/incremental"), "bundles-4jkl", 3 * DAY);
+        let closed = triple.join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&closed).is_ok() {
+            // This user (root) can read a directory without permissions.
+            return;
+        }
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        let [failure] = report.failures.as_slice() else {
+            panic!("expected one failure, got {:?}", report.failures);
+        };
+        let named = closed.canonicalize().unwrap();
+        assert!(failure.starts_with(named.to_str().unwrap()), "{failure}");
+        assert_eq!(report.removed_dirs, 2);
+        assert!(!old.exists() && !also_old.exists());
     }
 
     #[test]
