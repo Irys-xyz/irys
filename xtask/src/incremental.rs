@@ -22,7 +22,7 @@
 //! between the two. A cache is kept when a unit in use of the same crate has that time span around
 //! the last write of the cache. Two units of one crate that compiled at the same time keep the
 //! caches of each other; that only keeps more. The units in use are those of the unit prune
-//! ([`crate::prune::units_in_use`]). With no live usage record, only the age counts.
+//! (`prune::units_in_use`). With no live usage record, only the age counts.
 //!
 //! # Compilers that run during the prune
 //!
