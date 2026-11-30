@@ -745,9 +745,16 @@ impl StorageModuleServiceInner {
                     packing.spans = spans.len(),
                     "storage module left its ledger slot; entropy kept, old slot data uninitialized"
                 );
-                // Spans the channel did not accept belong to the old slot.
-                // The exit turned what still needs packing into Uninitialized.
-                self.pending_ranges.remove(&module.id);
+                // Repack spans the channel did not accept belong to the old
+                // slot: the exit turned what still needs packing into
+                // Uninitialized, sent below. A deferred checksum repair is
+                // for entropy the exit kept, so it stays.
+                if let Some(spans) = self.pending_ranges.get_mut(&module.id) {
+                    spans.retain(|span| !span.while_uninitialized);
+                    if spans.is_empty() {
+                        self.pending_ranges.remove(&module.id);
+                    }
+                }
                 self.enqueue_uninitialized(module);
             }
             Held::Reset(range) => self.enqueue_packing(module, PartitionChunkRange(range)),
@@ -1846,6 +1853,43 @@ mod assignment_reset_tests {
         assert_eq!(file_slot(&harness), before);
         assert_eq!(chunk_type(&harness.module), Some(ChunkType::Data));
         assert!(harness.inner.unindexed.is_none(), "not retried");
+    }
+
+    /// A slot exit keeps the entropy, so a checksum repair the channel had
+    /// deferred for it stays queued; a deferred repack of the old slot goes.
+    #[tokio::test]
+    async fn slot_exit_keeps_a_deferred_checksum_repair() {
+        let mut harness = harness(Some(DataLedger::Publish.into()));
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let repair = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(3, 4));
+        let repack = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(6, 7));
+        harness.inner.pending_ranges.insert(
+            0,
+            vec![
+                PendingSpan {
+                    range: repair,
+                    while_uninitialized: false,
+                },
+                PendingSpan {
+                    range: repack,
+                    while_uninitialized: true,
+                },
+            ],
+        );
+        apply_update(&mut harness, capacity_update(hash, miner), 4).await;
+        let kept: Vec<_> = harness
+            .inner
+            .pending_ranges
+            .get(&0)
+            .map(|spans| {
+                spans
+                    .iter()
+                    .map(|span| (span.range, span.while_uninitialized))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(kept.contains(&(repair, false)), "{kept:?}");
+        assert!(!kept.contains(&(repack, true)), "{kept:?}");
     }
 
     /// The update names its snapshot's epoch block. Startup sends the
