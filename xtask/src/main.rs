@@ -1449,22 +1449,28 @@ fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
         metadata.workspace_root.as_std_path(),
         metadata.target_directory.as_std_path(),
         window,
-    )
+    );
+    Ok(())
 }
 
 /// The two passes do not depend on each other: a failure in one does not stop the other, and
 /// each prints its report. A directory or file that a pass could not read or delete is a
-/// warning, not an error of the command: the rest of the work is done.
+/// warning, not an error of the command: the rest of the work is done. When the target dir
+/// cannot be locked, that is a warning too, and nothing is pruned.
 fn manual_prune(
     workspace_root: &std::path::Path,
     target_dir: &std::path::Path,
     window: &PruneWindow,
-) -> eyre::Result<()> {
-    let _prune_lock = match lock_for_prune(target_dir)? {
-        Some(lock) => lock,
-        None => {
+) {
+    let _prune_lock = match lock_for_prune(target_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
             skipped_prune(target_dir);
-            return Ok(());
+            return;
+        }
+        Err(e) => {
+            eprintln!("Warning: prune skipped, {e}");
+            return;
         }
     };
     let (keep_after, unused_before) = prune_deadlines(
@@ -1488,7 +1494,6 @@ fn manual_prune(
     if let Err(e) = recorded {
         eprintln!("Warning: unit prune failed: {e}");
     }
-    Ok(())
 }
 
 fn run_defects(action: DefectsAction) -> eyre::Result<()> {
@@ -2114,6 +2119,23 @@ mod coverage_mismatch_tests {
     }
 
     #[test]
+    fn manual_prune_prunes_nothing_when_it_cannot_lock_the_target_dir() {
+        let tmp = TempDirBuilder::new().build();
+        // The lock file cannot be made: a file is where the target dir must be.
+        let target = tmp.path().join("target");
+        fs::write(&target, b"").unwrap();
+        let window = PruneWindow {
+            prune_grace_minutes: DEFAULT_PRUNE_GRACE_MINUTES,
+            prune_unused_days: DEFAULT_PRUNE_UNUSED_DAYS,
+        };
+
+        // This is a warning: the call returns, and the command exits 0.
+        manual_prune(tmp.path(), &target, &window);
+
+        assert!(target.is_file());
+    }
+
+    #[test]
     fn manual_prune_runs_the_cache_pass_when_the_unit_pass_fails() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = TempDirBuilder::new().build();
@@ -2149,11 +2171,10 @@ mod coverage_mismatch_tests {
             prune_unused_days: DEFAULT_PRUNE_UNUSED_DAYS,
         };
 
-        let result = manual_prune(tmp.path(), &target, &window);
+        // The failure of the unit pass is a warning.
+        manual_prune(tmp.path(), &target, &window);
 
         fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
-        // The failure of the unit pass is a warning.
-        assert!(result.is_ok());
         assert!(unused.exists());
         assert!(!session.exists());
     }
