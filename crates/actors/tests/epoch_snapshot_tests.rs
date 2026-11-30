@@ -1033,6 +1033,26 @@ async fn epoch_blocks_reinitialization_test() {
 
     debug!("{:#?}", new_sm_infos);
 
+    // Every module the replayed snapshot places holds one of its assignments
+    // for this miner, and no assignment twice.
+    let replayed = epoch_service.get_partition_assignments(config.node_config.miner_address());
+    let placed: Vec<_> = new_sm_infos
+        .iter()
+        .filter_map(|info| info.partition_assignment)
+        .collect();
+    assert!(
+        !placed.is_empty(),
+        "the replayed snapshot places partitions"
+    );
+    for assignment in &placed {
+        assert!(
+            replayed.contains(assignment),
+            "{assignment:?} is not a replayed assignment"
+        );
+    }
+    let unique: std::collections::HashSet<_> = placed.iter().map(|a| a.partition_hash).collect();
+    assert_eq!(unique.len(), placed.len(), "an assignment placed twice");
+
     // Check partition hashes have not changed in storage modules
     {
         let mut storage_modules: StorageModuleVec = Vec::new();
