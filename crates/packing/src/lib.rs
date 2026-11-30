@@ -1,6 +1,6 @@
 use std::ops::BitXor as _;
 
-pub use irys_c::{capacity, capacity_single};
+pub use irys_c::{capacity, capacity_single, entropy_batch};
 
 use irys_types::{
     Base64, ChunkBytes, IrysAddress, PackedChunk, UnpackedChunk, partition::PartitionHash,

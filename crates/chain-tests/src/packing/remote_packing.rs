@@ -84,6 +84,7 @@ pub(crate) async fn packing_worker_full_node_test() -> eyre::Result<()> {
                 cpu_packing_concurrency: 0,
                 gpu_packing_batch_size: 0.into(),
                 cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
+                cpu_packing_impl: irys_types::CpuPackingImplConfig::Auto,
             },
             remote: vec![RemotePackingConfig {
                 url: format!("http://{}:{}", local_addr.ip(), local_addr.port()),

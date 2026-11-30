@@ -128,6 +128,11 @@ gpu_packing_batch_size = "auto"
 # { nice = N } sets nice level N, -20 (highest) to 19 (lowest); 0 is normal.
 # A negative N needs CAP_SYS_NICE or a matching RLIMIT_NICE.
 # cpu_packing_thread_priority = "idle"
+# SHA-256 implementation for CPU packing. "auto" (default) times every implementation this CPU
+# supports when CPU packing first runs (~10 s) and uses the fastest. Or pin one: "portable",
+# "sha-ni-x1", "sha-ni-x2", "sha-ni-x4", "sha-ni-x8", "avx512-x16", "avx512-x32", "avx2-x8",
+# "avx2-x16". All produce the same entropy.
+# cpu_packing_impl = "auto"
 
 [cache]
 cache_clean_lag = 2

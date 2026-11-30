@@ -9,6 +9,7 @@ const _: () = assert!(
 
 pub mod capacity;
 pub mod capacity_single;
+pub mod entropy_batch;
 
 #[cfg(feature = "nvidia")]
 pub mod capacity_cuda;

@@ -1124,6 +1124,10 @@ pub struct LocalPackingConfig {
 
     /// Scheduling priority of the CPU packing hash threads
     pub cpu_packing_thread_priority: CpuPackingThreadPriority,
+
+    /// SHA-256 implementation for CPU packing: `"auto"` times every implementation this CPU
+    /// supports when CPU packing first runs and uses the fastest; a name pins one.
+    pub cpu_packing_impl: CpuPackingImplConfig,
 }
 
 impl Default for LocalPackingConfig {
@@ -1132,8 +1136,33 @@ impl Default for LocalPackingConfig {
             cpu_packing_concurrency: 2, // TODO: default to something like numcpus - 4
             gpu_packing_batch_size: GpuPackingBatchSize::Fixed(0),
             cpu_packing_thread_priority: CpuPackingThreadPriority::Idle,
+            cpu_packing_impl: CpuPackingImplConfig::Auto,
         }
     }
+}
+
+/// CPU packing implementation (`irys_c::entropy_batch::CpuPackingImpl`). Every implementation
+/// produces the same entropy; they differ only in speed. A pinned implementation the CPU lacks
+/// falls back to `portable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CpuPackingImplConfig {
+    /// Time the available implementations on the packing threads and use the fastest.
+    #[default]
+    Auto,
+    /// One chunk at a time through the `sha2` crate; runs on any CPU.
+    Portable,
+    /// x86 SHA extensions, 1, 2, 4 or 8 chunks interleaved per thread.
+    ShaNiX1,
+    ShaNiX2,
+    ShaNiX4,
+    ShaNiX8,
+    /// AVX-512F, 16 or 32 chunks per thread.
+    Avx512X16,
+    Avx512X32,
+    /// AVX2, 8 or 16 chunks per thread (for CPUs without SHA-NI or AVX-512).
+    Avx2X8,
+    Avx2X16,
 }
 
 /// Chunks per GPU packing batch.
@@ -1916,6 +1945,7 @@ impl NodeConfig {
                     cpu_packing_concurrency: 4,
                     gpu_packing_batch_size: GpuPackingBatchSize::Fixed(1024),
                     cpu_packing_thread_priority: CpuPackingThreadPriority::Idle,
+                    cpu_packing_impl: CpuPackingImplConfig::Auto,
                 },
                 remote: Default::default(),
             },
@@ -2131,6 +2161,7 @@ impl NodeConfig {
                     cpu_packing_concurrency: 4,
                     gpu_packing_batch_size: GpuPackingBatchSize::Auto,
                     cpu_packing_thread_priority: CpuPackingThreadPriority::Idle,
+                    cpu_packing_impl: CpuPackingImplConfig::Auto,
                 },
                 remote: Default::default(),
             },
@@ -2717,6 +2748,7 @@ mod gpu_packing_batch_size_tests {
             cpu_packing_concurrency: 2,
             gpu_packing_batch_size: size,
             cpu_packing_thread_priority: CpuPackingThreadPriority::Idle,
+            cpu_packing_impl: CpuPackingImplConfig::Auto,
         };
         let text = toml::to_string(&config).unwrap();
         assert_eq!(toml::from_str::<LocalPackingConfig>(&text).unwrap(), config);

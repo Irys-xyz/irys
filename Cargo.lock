@@ -5030,11 +5030,17 @@ version = "0.1.0"
 dependencies = [
  "bindgen",
  "cc",
+ "irys-testing-utils",
  "irys-types",
  "proptest",
+ "rayon",
  "rstest",
+ "serde",
+ "serde_json",
  "sha2",
  "test-log",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

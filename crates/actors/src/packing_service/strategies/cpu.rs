@@ -9,14 +9,15 @@ use std::sync::{
 use async_trait::async_trait;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
 use irys_packing::capacity_single::compute_entropy_chunk;
+use irys_packing::entropy_batch::{self, CpuPackingImpl};
 use irys_types::IrysAddress;
 use irys_types::{
-    Config, CpuPackingThreadPriority, PartitionChunkOffset, PartitionChunkRange,
-    partition::PartitionHash,
+    Config, CpuPackingImplConfig, CpuPackingThreadPriority, PartitionChunkOffset,
+    PartitionChunkRange, partition::PartitionHash,
 };
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, yield_now};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Test gate. `pack` notifies `started`, then waits until `release` is
 /// notified. `notify_one` stores a permit, so the release can land first.
@@ -133,6 +134,12 @@ pub(crate) struct CpuPackingStrategy {
     /// A full partition is tens of millions of chunks; retaining one handle per
     /// chunk keeps every finished task alive until the range returns.
     concurrency: u16,
+    /// `cpu_packing_impl` from the config.
+    cpu_impl_config: CpuPackingImplConfig,
+    /// Resolved on first use; see `cpu_impl`.
+    cpu_impl: tokio::sync::OnceCell<CpuPackingImpl>,
+    /// Where `entropy_batch::tune` caches its timings: the node's base directory.
+    tune_cache_dir: std::path::PathBuf,
     #[cfg(test)]
     peak_retained_joins: AtomicUsize,
     #[cfg(test)]
@@ -180,6 +187,9 @@ impl CpuPackingStrategy {
             hash_pool,
             chain_id,
             concurrency,
+            cpu_impl_config: config.node_config.packing.local.cpu_packing_impl,
+            cpu_impl: tokio::sync::OnceCell::new(),
+            tune_cache_dir: config.node_config.base_directory.clone(),
             #[cfg(test)]
             peak_retained_joins: AtomicUsize::new(0),
             #[cfg(test)]
@@ -199,6 +209,159 @@ impl CpuPackingStrategy {
     #[cfg(test)]
     fn note_retained(&self, len: usize) {
         self.peak_retained_joins.fetch_max(len, Ordering::Relaxed);
+    }
+
+    /// The CPU packing implementation, resolved once per strategy from the config: pinned, or
+    /// timed on `hash_pool` (cached in the base directory) on first use.
+    async fn cpu_impl(&self) -> CpuPackingImpl {
+        *self
+            .cpu_impl
+            .get_or_init(|| async {
+                let pool = self.hash_pool.clone();
+                let config = self.cpu_impl_config;
+                let iterations = self.entropy_iterations;
+                let cache_dir = self.tune_cache_dir.clone();
+                let kind = self
+                    .runtime_handle
+                    .spawn_blocking(move || {
+                        entropy_batch::tune::resolve(config, &pool, iterations, &cache_dir)
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        warn!(
+                            target: "irys::packing",
+                            ?err,
+                            "CPU packing implementation selection failed; using the untuned default"
+                        );
+                        CpuPackingImpl::untuned_default()
+                    });
+                info!(
+                    target: "irys::packing",
+                    cpu_packing_impl = %kind,
+                    configured = ?config,
+                    chunks_per_task = kind.batch(),
+                    "CPU packing implementation"
+                );
+                kind
+            })
+            .await
+    }
+
+    /// Hashes the chunks at `offsets` on `hash_pool` (one task, one semaphore permit) and
+    /// writes each to the storage module. `cpu_impl` `None` hashes them one at a time with
+    /// `compute_entropy_chunk` (chunk sizes other than the consensus one).
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "the test-only write gate is the 8th"
+        )
+    )]
+    async fn spawn_batch(
+        &self,
+        offsets: Vec<u32>,
+        cpu_impl: Option<CpuPackingImpl>,
+        storage_module: &Arc<StorageModule>,
+        mining_address: IrysAddress,
+        partition_hash: PartitionHash,
+        storage_module_id: usize,
+        #[cfg(test)] write_gate: Option<Arc<WriteGate>>,
+    ) -> JoinHandle<Result<(), String>> {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("Failure acquiring a CPU packing semaphore");
+
+        let chunk_size = self.chunk_size;
+        let entropy_iterations = self.entropy_iterations;
+        let storage_module = storage_module.clone();
+        let chain_id = self.chain_id;
+        let notify = self.notify.clone();
+        let hash_pool = self.hash_pool.clone();
+
+        // Pack in blocking thread pool
+        self.runtime_handle.clone().spawn_blocking(move || {
+            let partition_chunks = storage_module.partition_chunks();
+            let offsets: Vec<u32> = offsets
+                .into_iter()
+                .filter(|&i| u64::from(i) < partition_chunks)
+                .collect();
+            let mut entropy: Vec<Vec<u8>> = (0..offsets.len())
+                .map(|_| Vec::with_capacity(chunk_size))
+                .collect();
+            hash_pool.install(|| match cpu_impl {
+                Some(kind) => {
+                    let ids: Vec<entropy_batch::ChunkId> = offsets
+                        .iter()
+                        .map(|&i| {
+                            entropy_batch::ChunkId::new(
+                                mining_address,
+                                partition_hash.0,
+                                chain_id,
+                                u64::from(i),
+                            )
+                        })
+                        .collect();
+                    kind.pack(&ids, entropy_iterations, &mut entropy);
+                }
+                None => {
+                    for (&i, out) in offsets.iter().zip(entropy.iter_mut()) {
+                        compute_entropy_chunk(
+                            mining_address,
+                            u64::from(i),
+                            partition_hash.0,
+                            entropy_iterations,
+                            chunk_size,
+                            out,
+                            chain_id,
+                        );
+                    }
+                }
+            });
+
+            let mut result = Ok(());
+            for (i, out) in offsets.into_iter().zip(entropy) {
+                debug!(
+                    target: "irys::packing::progress",
+                    "CPU Packing chunk offset {} for SM {} partition_hash {} mining_address {} iterations {}",
+                    &i,
+                    &storage_module_id,
+                    &partition_hash,
+                    &mining_address,
+                    entropy_iterations
+                );
+
+                // The label can change while this chunk is hashed. Data
+                // that landed in that window is not overwritten.
+                #[cfg(test)]
+                if let Some(gate) = &write_gate {
+                    gate.wait_turn();
+                }
+
+                let wrote = storage_module.write_entropy_chunk(
+                    PartitionChunkOffset::from(i),
+                    out,
+                    partition_hash,
+                );
+                match wrote {
+                    EntropyWrite::Queued
+                    | EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => {}
+                    EntropyWrite::Rejected(EntropyRejection::NotAssigned) => {
+                        // The partition was unassigned; the rest of the batch would be refused
+                        // too.
+                        result = Err(format!(
+                            "entropy write refused at offset {i} for SM {storage_module_id}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            drop(permit);
+            notify.notify_waiters();
+            result
+        })
     }
 
     /// `Ok` join handles are small, but the task stays allocated until the
@@ -279,6 +442,16 @@ impl super::PackingStrategy for CpuPackingStrategy {
             return Ok(());
         }
 
+        // The multi-chunk implementations pack the consensus chunk size only; other sizes (test
+        // configs) hash one chunk at a time with `compute_entropy_chunk`.
+        let cpu_impl = if self.chunk_size == entropy_batch::CHUNK_SIZE {
+            Some(self.cpu_impl().await)
+        } else {
+            None
+        };
+        let batch_len = cpu_impl.map_or(1, CpuPackingImpl::batch);
+        let mut batch = Vec::with_capacity(batch_len);
+
         'spans: for span in gaps {
             for i in span.start().0..=span.end().0 {
                 // Gaps ascend, so nothing past the logical partition end is left to pack.
@@ -304,84 +477,32 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     yield_now().await;
                 }
 
-                // Acquire permit for this chunk
-                let permit = self
-                    .semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("Failure acquiring a CPU packing semaphore");
-
-                let chunk_size = self.chunk_size;
-                let entropy_iterations = self.entropy_iterations;
-                let storage_module_clone = storage_module.clone();
-                let chain_id = self.chain_id;
-                let notify = self.notify.clone();
-                let hash_pool = self.hash_pool.clone();
-                #[cfg(test)]
-                let write_gate = write_gate.clone();
-
-                // Pack in blocking thread pool
-                let handle = self.runtime_handle
-                .clone()
-                .spawn_blocking(move || {
-                    if u64::from(i) >= storage_module_clone.partition_chunks() { return Ok(()); }
-                    let mut out = Vec::with_capacity(chunk_size);
-                    hash_pool.install(|| {
-                        compute_entropy_chunk(
+                batch.push(i);
+                if batch.len() == batch_len {
+                    let offsets = std::mem::replace(&mut batch, Vec::with_capacity(batch_len));
+                    let handle = self
+                        .spawn_batch(
+                            offsets,
+                            cpu_impl,
+                            storage_module,
                             mining_address,
-                            i as u64,
-                            partition_hash.0,
-                            entropy_iterations,
-                            chunk_size,
-                            &mut out,
-                            chain_id,
-                        );
-                    });
-
-                    debug!(
-                        target: "irys::packing::progress",
-                        "CPU Packing chunk offset {} for SM {} partition_hash {} mining_address {} iterations {}",
-                        &i,
-                        &storage_module_id,
-                        &partition_hash,
-                        &mining_address,
-                        entropy_iterations
-                    );
-
-                    // The label can change while this chunk is hashed. Data
-                    // that landed in that window is not overwritten.
+                            partition_hash,
+                            storage_module_id,
+                            #[cfg(test)]
+                            write_gate.clone(),
+                        )
+                        .await;
+                    handles.push_back(handle);
                     #[cfg(test)]
-                    if let Some(gate) = write_gate {
-                        gate.wait_turn();
-                    }
-
-                    let wrote = storage_module_clone.write_entropy_chunk(
-                        PartitionChunkOffset::from(i),
-                        out,
-                        partition_hash,
-                    );
-                    drop(permit);
-                    notify.notify_waiters();
-                    match wrote {
-                        EntropyWrite::Queued
-                        | EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => Ok(()),
-                        EntropyWrite::Rejected(EntropyRejection::NotAssigned) => Err(format!(
-                            "entropy write refused at offset {i} for SM {storage_module_id}"
-                        )),
-                    }
-                });
-
-                handles.push_back(handle);
-                #[cfg(test)]
-                self.note_retained(handles.len());
-                if handles.len() >= join_cap
-                    && let Some(oldest) = handles.pop_front()
-                {
-                    Self::collect_join(oldest, storage_module_id, &mut failed).await;
-                    if failed.is_some() {
-                        // A refused write fails the whole range. Do not hash the rest.
-                        break 'spans;
+                    self.note_retained(handles.len());
+                    if handles.len() >= join_cap
+                        && let Some(oldest) = handles.pop_front()
+                    {
+                        Self::collect_join(oldest, storage_module_id, &mut failed).await;
+                        if failed.is_some() {
+                            // A refused write fails the whole range. Do not hash the rest.
+                            break 'spans;
+                        }
                     }
                 }
 
@@ -395,6 +516,24 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     &mining_address,
                 );
             }
+        }
+        // The last, partial batch. Not after a failure: the range is requeued as a whole.
+        if failed.is_none() && !batch.is_empty() {
+            let handle = self
+                .spawn_batch(
+                    batch,
+                    cpu_impl,
+                    storage_module,
+                    mining_address,
+                    partition_hash,
+                    storage_module_id,
+                    #[cfg(test)]
+                    write_gate.clone(),
+                )
+                .await;
+            handles.push_back(handle);
+            #[cfg(test)]
+            self.note_retained(handles.len());
         }
 
         // A refused write or a panicked worker must fail the range so the
@@ -456,14 +595,28 @@ mod tests {
         Arc<StorageModule>,
         PartitionHash,
     ) {
+        test_module_sized(prefix, chunks, 32, 1)
+    }
+
+    fn test_module_sized(
+        prefix: &str,
+        chunks: u64,
+        chunk_size: u64,
+        entropy_packing_iterations: u32,
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        Arc<irys_types::Config>,
+        Arc<StorageModule>,
+        PartitionHash,
+    ) {
         let tmp_dir = TempDirBuilder::new().prefix(prefix).build();
         let mut node_config = NodeConfig::testing();
         node_config.base_directory = tmp_dir.path().to_path_buf();
         let consensus = node_config.consensus_config();
         node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
-            entropy_packing_iterations: 1,
+            entropy_packing_iterations,
             num_chunks_in_partition: chunks,
-            chunk_size: 32,
+            chunk_size,
             ..consensus
         });
         let config = Arc::new(irys_types::Config::new_with_random_peer_id(node_config));
@@ -496,6 +649,68 @@ mod tests {
             CONCURRENCY,
             Arc::new(std::sync::Mutex::new(None)),
         )
+    }
+
+    /// With the consensus chunk size the strategy packs whole batches with the multi-chunk
+    /// implementation, then the partial tail one chunk at a time. Every stored chunk must equal
+    /// `compute_entropy_chunk` byte for byte. 9 000 iterations is below the calibration length,
+    /// so this uses the untuned default and times nothing.
+    #[test_log::test(tokio::test)]
+    async fn cpu_pack_batches_match_compute_entropy_chunk() {
+        use irys_packing::capacity_single::compute_entropy_chunk;
+        use irys_packing::entropy_batch::{CHUNK_SIZE, CpuPackingImpl};
+
+        let iterations = 9_000;
+        let batch = CpuPackingImpl::untuned_default().batch();
+        let chunks = (2 * batch + 3) as u32;
+        let (_tmp, config, module, hash) = test_module_sized(
+            "cpu_pack_batches",
+            u64::from(chunks),
+            CHUNK_SIZE as u64,
+            iterations,
+        );
+        let packer = strategy(config.clone());
+        packer
+            .pack(
+                &module,
+                PartitionChunkRange(partition_chunk_offset_ii!(0, chunks - 1)),
+                config.node_config.miner_address(),
+                hash,
+                module.id,
+                100,
+            )
+            .await
+            .expect("pack");
+        assert_eq!(
+            packer.cpu_impl.get().copied(),
+            Some(CpuPackingImpl::untuned_default())
+        );
+        module
+            .force_sync_pending_chunks()
+            .expect("entropy is durable");
+
+        let stored = module
+            .read_chunks(irys_types::ie(
+                PartitionChunkOffset::from(0),
+                PartitionChunkOffset::from(chunks),
+            ))
+            .expect("read entropy");
+        assert_eq!(stored.len(), chunks as usize);
+        for i in 0..chunks {
+            let (bytes, kind) = &stored[&PartitionChunkOffset::from(i)];
+            assert_eq!(*kind, ChunkType::Entropy, "offset {i}");
+            let mut expected = Vec::new();
+            compute_entropy_chunk(
+                config.node_config.miner_address(),
+                u64::from(i),
+                hash.0,
+                iterations,
+                CHUNK_SIZE,
+                &mut expected,
+                config.consensus.chain_id,
+            );
+            assert!(*bytes == expected, "offset {i} differs");
+        }
     }
 
     /// Hash threads take the configured priority. The caller thread keeps its
