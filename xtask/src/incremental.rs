@@ -21,8 +21,11 @@
 //! before it starts rustc, and the fingerprint JSON after rustc ends, and rustc writes the cache
 //! between the two. A cache is kept when a unit in use of the same crate has that time span around
 //! the last write of the cache. Two units of one crate that compiled at the same time keep the
-//! caches of each other; that only keeps more. The units in use are those of the unit prune
-//! (`prune::units_in_use`). With no live usage record, only the age counts.
+//! caches of each other; that only keeps more. A unit in use whose last compile has no recorded
+//! end (it failed or still runs) keeps each cache of its crate: its cache can be from an earlier
+//! compile. The units in use are those of the unit prune (`prune::units_in_use`). With no live
+//! usage record, only the age counts. When the fingerprints of a profile cannot be read, the pass
+//! deletes nothing in that profile.
 //!
 //! # Compilers that run during the prune
 //!
@@ -132,7 +135,16 @@ fn prune_target(
         let compiles = in_use
             .get(&profile)
             .map(|units| compiles_in_use(&profile, units))
-            .unwrap_or_default();
+            .transpose();
+        let compiles = match compiles {
+            Ok(compiles) => compiles.unwrap_or_default(),
+            // Without them the pass cannot know which caches to keep.
+            Err(e) => {
+                let fingerprints = profile.join(".fingerprint");
+                report.failures.push(failure(&fingerprints, &e));
+                continue;
+            }
+        };
         let incremental_path = profile.join("incremental");
         let names = match entry_names(&incremental) {
             Ok(names) => names,
@@ -240,10 +252,12 @@ struct Compile {
 }
 
 impl Compile {
-    /// `true` when this compile can have written, at `written`, the cache of `crate_name`.
+    /// `true` when this compile can have written, at `written`, the cache of `crate_name`. A
+    /// compile with no recorded end gives no time span, and the cache of its unit can be from an
+    /// earlier compile, so it keeps each cache of the crate.
     fn wrote(&self, crate_name: &str, written: SystemTime) -> bool {
-        self.started <= written
-            && self.ended.is_none_or(|ended| written <= ended)
+        self.ended
+            .is_none_or(|ended| self.started <= written && written <= ended)
             && self.targets.iter().any(|target| {
                 target
                     .strip_suffix(crate_name)
@@ -253,35 +267,37 @@ impl Compile {
 }
 
 /// The last compile of each unit of `profile` whose hash is in `units`, from its `.fingerprint`
-/// directory. These files only decide that a cache is kept, so they are read by path. A unit
-/// whose files cannot be read keeps nothing.
-fn compiles_in_use(profile: &Path, units: &HashSet<String>) -> Vec<Compile> {
-    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+/// directory. These files only decide that a cache is kept, so they are read by path.
+fn compiles_in_use(profile: &Path, units: &HashSet<String>) -> io::Result<Vec<Compile>> {
+    let modified = |path: &Path| fs::metadata(path)?.modified();
     let mut compiles = Vec::new();
-    for unit in fs::read_dir(profile.join(".fingerprint"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for unit in fs::read_dir(profile.join(".fingerprint"))? {
+        let unit = unit?;
         let in_use = unit
             .file_name()
             .to_str()
             .and_then(|name| name.rsplit_once('-'))
             .is_some_and(|(_, hash)| units.contains(hash));
-        let Some(started) = modified(&unit.path().join("invoked.timestamp")).filter(|_| in_use)
-        else {
+        if !in_use {
             continue;
+        }
+        let started = match modified(&unit.path().join("invoked.timestamp")) {
+            Ok(started) => started,
+            // Cargo did not start rustc for this unit: it is the run of a build script.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
         let mut targets = Vec::new();
         let mut ended = None;
-        for file in fs::read_dir(unit.path()).into_iter().flatten().flatten() {
+        for file in fs::read_dir(unit.path())? {
+            let file = file?;
             if let Some(target) = file
                 .file_name()
                 .to_str()
                 .and_then(|n| n.strip_suffix(".json"))
             {
                 targets.push(target.replace('-', "_"));
-                ended = ended.max(modified(&file.path()));
+                ended = ended.max(Some(modified(&file.path())?));
             }
         }
         compiles.push(Compile {
@@ -290,7 +306,7 @@ fn compiles_in_use(profile: &Path, units: &HashSet<String>) -> Vec<Compile> {
             ended: ended.filter(|ended| *ended >= started),
         });
     }
-    compiles
+    Ok(compiles)
 }
 
 /// The directories of one rustc session in a cache, and its lock. rustc names a session
@@ -971,19 +987,50 @@ mod tests {
         assert!(records[0].exists());
     }
 
-    #[test]
-    fn keeps_an_old_cache_written_after_a_compile_that_did_not_end() {
+    #[rstest::rstest]
+    #[case::written_after_the_compile_started(2 * DAY)]
+    // The compile failed before rustc wrote the cache, so the cache is from an earlier compile.
+    #[case::written_before_the_compile_started(4 * DAY)]
+    fn keeps_each_old_cache_of_a_crate_whose_unit_in_use_did_not_end_its_last_compile(
+        #[case] written: Duration,
+    ) {
         let tmp = TempDirBuilder::new().build();
         let profile = tmp.path().join("debug");
         // The last compile failed: cargo started rustc after it last wrote the fingerprint.
         let artifact = unit(&profile, "lib-irys_types", 3 * DAY, 5 * DAY);
-        let dir = cache(&profile.join("incremental"), "irys_types-1abc", 2 * DAY);
+        let dir = cache(&profile.join("incremental"), "irys_types-1abc", written);
         crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
 
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(dir.join(SESSION).exists());
+    }
+
+    #[test]
+    fn deletes_nothing_in_a_profile_whose_fingerprints_cannot_be_read() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        let artifact = unit(&profile, "lib-irys_types", STARTED, ENDED);
+        let dir = cache(&profile.join("incremental"), "irys_actors-3ghi", 3 * DAY);
+        let other_profile = tmp.path().join("release/incremental");
+        let other = cache(&other_profile, "irys_actors-3ghi", 3 * DAY);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
+        let fingerprint = profile.join(format!(".fingerprint/irys-types-{UNIT_HASH}"));
+        fs::set_permissions(&fingerprint, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&fingerprint).is_ok() {
+            // This user (root) can read a directory without permissions.
+            return;
+        }
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        fs::set_permissions(&fingerprint, fs::Permissions::from_mode(0o755)).unwrap();
+        // The pass cannot know which caches the unit in use wrote, so it keeps them all.
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(dir.join(SESSION).exists());
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!other.exists());
     }
 
     /// The names belong to rustc. This test fails when a toolchain changes the layout that the
