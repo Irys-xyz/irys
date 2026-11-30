@@ -251,7 +251,10 @@ async fn heavy_test_commitments_3epochs_test() -> eyre::Result<()> {
         ));
 
         node.wait_until_height_confirmed(6, 10).await?;
-        live_before = live_assignments(&node);
+        // Block confirmation does not mean the storage module service has
+        // applied this epoch's update: wait until every module holds an
+        // assignment of the canonical epoch (bounded).
+        live_before = settled_live_assignments(&node).await;
         assert!(
             live_before
                 .iter()
@@ -1077,4 +1080,30 @@ fn live_assignments(
         .iter()
         .map(|sm| (sm.id, sm.partition_assignment()))
         .collect()
+}
+
+/// [`live_assignments`] once every module holds an assignment the canonical
+/// epoch gives this miner, polled for up to 10 s.
+async fn settled_live_assignments(
+    node: &IrysNodeTest<IrysNodeCtx>,
+) -> Vec<(usize, Option<irys_types::partition::PartitionAssignment>)> {
+    let miner = node.node_ctx.config.node_config.miner_address();
+    let mut live = live_assignments(node);
+    for _ in 0..20 {
+        let canonical = node
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .canonical_epoch_snapshot()
+            .get_partition_assignments(miner);
+        if live
+            .iter()
+            .all(|(_, assignment)| assignment.is_some_and(|a| canonical.contains(&a)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        live = live_assignments(node);
+    }
+    live
 }
