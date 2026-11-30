@@ -1463,23 +1463,17 @@ mod assignment_reset_tests {
         assert_eq!(chunk_type(&harness.module), Some(ChunkType::Uninitialized));
 
         restore_packing_params(&path, &saved);
-        let (_tmp, config, path, held) = close_for_reopen(harness);
+        let (tmp, config, path, held) = close_for_reopen(harness);
         assert_eq!(held.ledger_id, Some(DataLedger::Publish.into()));
-        let capacity = capacity_assignment(hash, miner);
         // Startup opens parked; the service's verdict then repeats the exit.
-        let reopened = StorageModule::new(
-            &StorageModuleInfo {
-                id: 0,
-                partition_assignment: None,
-                submodules: vec![(partition_chunk_offset_ie!(0, 10), path)],
-            },
-            &config,
-        )
-        .expect("reopen parked");
-        reopened.set_chain_identity(GENESIS);
-        reopened
-            .reset_keep_entropy_with_assignment(capacity, 5)
-            .expect("the exit repeats");
+        let reopened = open_module(&config, &path, None);
+        let mut harness = service_harness(tmp, config, reopened, path);
+        apply_update(&mut harness, capacity_update(hash, miner), 5).await;
+        let reopened = &harness.module;
+        assert_eq!(
+            reopened.partition_assignment(),
+            Some(capacity_assignment(hash, miner))
+        );
         assert_eq!(
             reopened.get_chunk_type(&PartitionChunkOffset::from(0)),
             Some(ChunkType::Uninitialized)
@@ -1491,7 +1485,7 @@ mod assignment_reset_tests {
         );
         let recorded = reopened.recorded_params();
         assert_eq!(recorded.ledger, None, "the reopen stores capacity");
-        assert!(!reset_marker(&reopened), "a slot exit writes no marker");
+        assert!(!reset_marker(reopened), "a slot exit writes no marker");
     }
 
     /// A repeated assignment is not a wipe.
