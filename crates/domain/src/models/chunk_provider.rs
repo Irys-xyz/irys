@@ -130,12 +130,7 @@ fn read_data_root_placements(
 
 fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<UnpackedChunk> {
     let consensus = &config.consensus;
-    irys_packing::unpack(
-        packed,
-        consensus.entropy_packing_iterations,
-        consensus.chunk_size as usize,
-        consensus.chain_id,
-    )
+    irys_packing::unpack(packed, consensus.chunk_size as usize, consensus.chain_id)
 }
 
 /// Provides chunks to `actix::web` front end (mostly)

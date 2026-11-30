@@ -227,7 +227,6 @@ struct DeliveryPipeline {
     ingress_permits: Arc<tokio::sync::Semaphore>,
     /// Delivered bodies whose task has not finished.
     held_bodies: Arc<AtomicUsize>,
-    entropy_packing_iterations: u32,
     chunk_size: u64,
     chain_id: u64,
     /// [`DELIVERY_TIMEOUT`] outside tests.
@@ -282,11 +281,10 @@ async fn unpack_off_loop(
         .acquire_owned()
         .await
         .map_err(|error| unpack_failed(error.to_string()))?;
-    let (iterations, chain_id) = (pipeline.entropy_packing_iterations, pipeline.chain_id);
-    let unpacked =
-        tokio::task::spawn_blocking(move || unpack(&packed, iterations, chunk_size, chain_id))
-            .await
-            .map_err(|error| unpack_failed(error.to_string()))?;
+    let chain_id = pipeline.chain_id;
+    let unpacked = tokio::task::spawn_blocking(move || unpack(&packed, chunk_size, chain_id))
+        .await
+        .map_err(|error| unpack_failed(error.to_string()))?;
     unpacked.map_err(|error| DeliveryError::InvalidBody(error.to_string()))
 }
 
@@ -775,7 +773,6 @@ impl DataSyncServiceInner {
             )),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(DATA_SYNC_INGRESS_PERMITS)),
             held_bodies: Arc::new(AtomicUsize::new(0)),
-            entropy_packing_iterations: config.consensus.entropy_packing_iterations,
             chunk_size: config.consensus.chunk_size,
             chain_id: config.consensus.chain_id,
             timeout: DELIVERY_TIMEOUT,
@@ -2465,7 +2462,6 @@ mod ingress_handoff_tests {
             unpack_permits: Arc::new(tokio::sync::Semaphore::new(unpack_permits)),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             held_bodies: Arc::default(),
-            entropy_packing_iterations: 1_000,
             chunk_size,
             chain_id: 7,
             timeout: Duration::from_secs(5),
@@ -2498,7 +2494,9 @@ mod ingress_handoff_tests {
             packing_address,
             partition_offset,
             partition_hash,
-            packing_iterations: 1_000,
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: 1_000,
+            },
         }
     }
 

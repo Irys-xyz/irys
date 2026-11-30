@@ -874,7 +874,9 @@ impl TestSetup {
             partition_offset,
             tx_offset: chunk.tx_offset,
             partition_hash: pa.partition_hash,
-            packing_iterations: consensus_config.entropy_packing_iterations,
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: consensus_config.entropy_packing_iterations,
+            },
         }
     }
 }

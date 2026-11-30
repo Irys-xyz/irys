@@ -31,6 +31,7 @@ use irys_types::{
     get_leaf_proof, ledger_chunk_offset_ie, max_chunk_offset,
     partition::{PartitionAssignment, PartitionHash},
     partition_chunk_offset_ii,
+    partition_packing::PartitionPacking,
 };
 use nodit::{
     DiscreteFinite as _, InclusiveInterval as _, Interval, NoditMap, NoditSet, interval::ii,
@@ -2922,6 +2923,12 @@ impl StorageModule {
     pub fn partition_hash(&self) -> Option<PartitionHash> {
         let pa = self.partition_assignment.read().unwrap();
         (*pa).map(|part_assign| part_assign.partition_hash)
+    }
+
+    /// Assignment packing. `None` when this module has no partition.
+    pub fn packing(&self) -> Option<PartitionPacking> {
+        self.partition_assignment()
+            .map(|assignment| assignment.packing)
     }
 
     pub fn partition_assignment(&self) -> Option<PartitionAssignment> {
@@ -8947,11 +8954,12 @@ impl StorageModule {
             partition_hash: self
                 .partition_hash()
                 .ok_or_eyre("storage module has no partition")?,
-            packing_iterations: self.config.consensus.entropy_packing_iterations,
+            packing: self
+                .packing()
+                .ok_or_eyre("storage module has no partition")?,
         };
         Ok(Some(unpack(
             &packed,
-            self.config.consensus.entropy_packing_iterations,
             chunk_size,
             self.config.consensus.chain_id,
         )?))
@@ -9091,9 +9099,11 @@ impl StorageModule {
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterServeBodyRead);
         let packing_address = self.config.node_config.miner_address();
-        let packing_iterations = self.config.consensus.entropy_packing_iterations;
         let partition_hash = self
             .partition_hash()
+            .ok_or_eyre("storage module has no partition")?;
+        let packing = self
+            .packing()
             .ok_or_eyre("storage module has no partition")?;
         let caller = index_read_metrics::caller();
         let mut out = BTreeMap::new();
@@ -9181,7 +9191,7 @@ impl StorageModule {
                                     tx_offset,
                                     packing_address,
                                     partition_hash,
-                                    packing_iterations,
+                                    packing,
                                 },
                             );
                             continue;
@@ -9227,7 +9237,7 @@ impl StorageModule {
                     tx_offset,
                     packing_address,
                     partition_hash,
-                    packing_iterations,
+                    packing,
                 },
             );
         }

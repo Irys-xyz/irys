@@ -4,6 +4,7 @@ pub use irys_c::{capacity, capacity_single};
 
 use irys_types::{
     Base64, ChunkBytes, IrysAddress, PackedChunk, UnpackedChunk, partition::PartitionHash,
+    partition_packing::PartitionPacking,
 };
 
 pub use crate::cuda_config::CUDAConfig;
@@ -17,23 +18,23 @@ pub use irys_c::capacity_cuda;
 
 use serde::{Deserialize, Serialize};
 
-/// Unpacks a PackedChunk into an UnpackedChunk by recomputing the required entropy,
-/// unpacking & trimming the data, and passing through metadata (size, tx_offset, etc).
+/// Unpacks a PackedChunk into an UnpackedChunk by recomputing the entropy
+/// named by `packed_chunk.packing`, unpacking and trimming the data, and
+/// passing through metadata (size, tx_offset, etc).
 ///
 /// Fails when the packed body is longer than the entropy buffer. The XOR indexes
 /// that buffer by the body length, so a longer body must not be read.
 pub fn unpack(
     packed_chunk: &PackedChunk,
-    entropy_packing_iterations: u32,
     chunk_size: usize,
     irys_chain_id: u64,
 ) -> eyre::Result<UnpackedChunk> {
     let mut entropy: Vec<u8> = Vec::with_capacity(chunk_size);
-    capacity_single::compute_entropy_chunk(
+    compute_entropy(
+        packed_chunk.packing,
         packed_chunk.packing_address,
         u64::from(*packed_chunk.partition_offset),
-        packed_chunk.partition_hash.0,
-        entropy_packing_iterations,
+        packed_chunk.partition_hash,
         chunk_size,
         &mut entropy,
         irys_chain_id,
@@ -48,6 +49,32 @@ pub fn unpack(
         bytes: Base64(unpacked_data),
         tx_offset: packed_chunk.tx_offset,
     })
+}
+
+/// Writes the entropy for `packing` into `out_entropy_chunk`.
+/// The format selects the algorithm.
+pub fn compute_entropy(
+    packing: PartitionPacking,
+    mining_address: IrysAddress,
+    partition_offset: u64,
+    partition_hash: PartitionHash,
+    chunk_size: usize,
+    out_entropy_chunk: &mut Vec<u8>,
+    chain_id: u64,
+) {
+    match packing {
+        PartitionPacking::Sha256Matrix { iterations } => {
+            capacity_single::compute_entropy_chunk(
+                mining_address,
+                partition_offset,
+                partition_hash.0,
+                iterations,
+                chunk_size,
+                out_entropy_chunk,
+                chain_id,
+            );
+        }
+    }
 }
 
 /// Unpacks a PackedChunk using the supplied entropy, returning *just the unpacked data*.
@@ -366,9 +393,48 @@ mod tests {
     use crate::capacity_single::SHA_HASH_SIZE;
     use crate::*;
     use irys_c::capacity::DATA_CHUNK_SIZE;
+    use irys_types::partition_packing::PartitionPacking;
     use irys_types::{ConsensusConfig, H256, PartitionChunkOffset, TxChunkOffset};
     use rand::{Rng as _, RngCore as _};
     use std::time::*;
+
+    /// Packing at 10 iterations unpacks only when the chunk names 10.
+    #[test]
+    fn unpack_uses_the_chunks_packing() {
+        let chunk_size = 32_usize;
+        let mining_address = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x44);
+        let chunk_offset = 3_u64;
+        let chain_id = 1_u64;
+        let original = vec![0xA5_u8; chunk_size];
+        let mut packed_bytes = vec![original.clone()];
+        capacity_pack_range_with_data(
+            &mut packed_bytes,
+            mining_address,
+            chunk_offset,
+            partition_hash,
+            chunk_size,
+            10,
+            chain_id,
+        );
+
+        let mut chunk = PackedChunk {
+            data_size: chunk_size as u64,
+            bytes: Base64(packed_bytes.remove(0)),
+            packing_address: mining_address,
+            partition_offset: PartitionChunkOffset::from(u32::try_from(chunk_offset).unwrap()),
+            partition_hash,
+            tx_offset: TxChunkOffset(0),
+            packing: PartitionPacking::Sha256Matrix { iterations: 10 },
+            ..Default::default()
+        };
+        let unpacked = unpack(&chunk, chunk_size, chain_id).expect("10 iterations unpack");
+        assert_eq!(unpacked.bytes.0, original);
+
+        chunk.packing = PartitionPacking::Sha256Matrix { iterations: 11 };
+        let unpacked = unpack(&chunk, chunk_size, chain_id).expect("11 iterations still unpacks");
+        assert_ne!(unpacked.bytes.0, original);
+    }
 
     // Ensures zero-size input doesn't underflow and returns untrimmed data
     #[test]
@@ -487,7 +553,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            unpack(&packed, 1, chunk_size, 1).is_err(),
+            unpack(&packed, chunk_size, 1).is_err(),
             "unpack rejects a body one byte past chunk_size"
         );
         let fitting = PackedChunk {
@@ -496,7 +562,7 @@ mod tests {
             tx_offset: TxChunkOffset(0),
             ..Default::default()
         };
-        let unpacked = unpack(&fitting, 1, chunk_size, 1).expect("chunk_size body unpacks");
+        let unpacked = unpack(&fitting, chunk_size, 1).expect("chunk_size body unpacks");
         assert_eq!(unpacked.bytes.0.len(), chunk_size);
         let short_body = PackedChunk {
             data_size: 10,
@@ -504,7 +570,7 @@ mod tests {
             tx_offset: TxChunkOffset(0),
             ..Default::default()
         };
-        let unpacked = unpack(&short_body, 1, chunk_size, 1).expect("short body unpacks");
+        let unpacked = unpack(&short_body, chunk_size, 1).expect("short body unpacks");
         assert_eq!(unpacked.bytes.0.len(), 10);
     }
 
@@ -871,16 +937,11 @@ mod tests {
             packing_address: mining_address,
             partition_offset: PartitionChunkOffset::from(chunk_offset as u32),
             partition_hash: H256::from(partition_hash),
-            packing_iterations: iterations,
+            packing: PartitionPacking::Sha256Matrix { iterations },
         };
 
-        let unpacked_chunk = unpack(
-            &packed_chunk,
-            iterations,
-            chunk_size,
-            testing_config.chain_id,
-        )
-        .expect("packed chunk fits the entropy buffer");
+        let unpacked_chunk = unpack(&packed_chunk, chunk_size, testing_config.chain_id)
+            .expect("packed chunk fits the entropy buffer");
 
         assert_eq!(unpacked_chunk.bytes.0, data_bytes);
     }
@@ -989,10 +1050,10 @@ mod tests {
                     packing_address: mining_address,
                     partition_offset: PartitionChunkOffset::from(u32::try_from(chunk_offset).unwrap()),
                     partition_hash: H256::from(partition_hash),
-                    packing_iterations: iterations,
+                    packing: PartitionPacking::Sha256Matrix { iterations },
                 };
 
-                let unpacked = unpack(&packed_chunk, iterations, chunk_size, chain_id)
+                let unpacked = unpack(&packed_chunk, chunk_size, chain_id)
                     .expect("packed chunk fits the entropy buffer");
                 prop_assert_eq!(unpacked.bytes.0, chunk_data);
             }
@@ -1038,10 +1099,10 @@ mod tests {
                     packing_address: mining_address,
                     partition_offset: PartitionChunkOffset::from(u32::try_from(chunk_offset).unwrap()),
                     partition_hash: H256::from(partition_hash),
-                    packing_iterations: iterations,
+                    packing: PartitionPacking::Sha256Matrix { iterations },
                 };
 
-                let unpacked = unpack(&packed_chunk, iterations, chunk_size, chain_id)
+                let unpacked = unpack(&packed_chunk, chunk_size, chain_id)
                     .expect("packed chunk fits the entropy buffer");
                 prop_assert_eq!(unpacked.bytes.0, chunk_data);
             }

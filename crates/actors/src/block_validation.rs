@@ -6721,14 +6721,11 @@ enum PackedUnpackError {
 /// A body longer than the entropy buffer is [`PackedUnpackError::BadBody`].
 async fn unpack_packed_chunk(
     packed: irys_types::PackedChunk,
-    iterations: u32,
     chunk_size: usize,
     chain_id: u64,
 ) -> Result<irys_types::UnpackedChunk, PackedUnpackError> {
-    match tokio::task::spawn_blocking(move || {
-        irys_packing::unpack(&packed, iterations, chunk_size, chain_id)
-    })
-    .await
+    match tokio::task::spawn_blocking(move || irys_packing::unpack(&packed, chunk_size, chain_id))
+        .await
     {
         Ok(Ok(unpacked)) => Ok(unpacked),
         Ok(Err(error)) => Err(PackedUnpackError::BadBody(error.to_string())),
@@ -6764,7 +6761,7 @@ mod peer_chunk_length_tests {
         };
         let format = irys_types::ChunkFormat::Packed(packed.clone());
         assert!(!peer_chunk_fits(&format, chunk_size));
-        let error = unpack_packed_chunk(packed, 1, chunk_size, 1)
+        let error = unpack_packed_chunk(packed, chunk_size, 1)
             .await
             .expect_err("oversized packed body");
         assert!(matches!(error, PackedUnpackError::BadBody(_)), "{error:?}");
@@ -6854,7 +6851,6 @@ async fn ingress_proof_chunk_bytes_from_local(
             };
             let unpacked = match unpack_packed_chunk(
                 packed,
-                config.consensus.entropy_packing_iterations,
                 config.consensus.chunk_size as usize,
                 config.consensus.chain_id,
             )
@@ -7460,7 +7456,6 @@ pub async fn data_txs_are_valid(
                                 irys_types::ChunkFormat::Packed(p) => {
                                     match unpack_packed_chunk(
                                         p,
-                                        config.consensus.entropy_packing_iterations,
                                         config.consensus.chunk_size as usize,
                                         config.consensus.chain_id,
                                     )

@@ -3414,7 +3414,6 @@ impl IrysNodeTest<IrysNodeCtx> {
 
         let unpacked_chunk = unpack(
             &packed_chunk,
-            self.node_ctx.config.consensus.entropy_packing_iterations,
             self.node_ctx.config.consensus.chunk_size as usize,
             self.node_ctx.config.consensus.chain_id,
         )
@@ -4859,7 +4858,6 @@ pub async fn verify_published_chunk<T, B>(
     if let Some(packed_chunk) = get_chunk(&app, DataLedger::Publish, chunk_offset).await {
         let unpacked_chunk = unpack(
             &packed_chunk,
-            config.consensus.entropy_packing_iterations,
             config.consensus.chunk_size as usize,
             config.consensus.chain_id,
         )

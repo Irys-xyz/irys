@@ -403,7 +403,6 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
         if let Some(packed) = genesis.get_chunk(DataLedger::Submit, offset).await {
             let unpacked = irys_packing::unpack(
                 &packed,
-                genesis.node_ctx.config.consensus.entropy_packing_iterations,
                 genesis.node_ctx.config.consensus.chunk_size as usize,
                 genesis.node_ctx.config.consensus.chain_id,
             )

@@ -1,6 +1,15 @@
 use crate::ConsensusConfig;
 use serde::{Deserialize, Serialize};
 
+/// Flat format tag shared by a packed chunk and a remote packing request.
+/// Absent on the wire reads as [`PackingFormatTag::Sha256Matrix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PackingFormatTag {
+    #[default]
+    Sha256Matrix,
+}
+
 /// A partition's packing algorithm and its difficulty. Each format names its own
 /// difficulty unit, so a value cannot be read in the wrong unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -15,6 +24,26 @@ impl PartitionPacking {
     pub fn legacy(config: &ConsensusConfig) -> Self {
         Self::Sha256Matrix {
             iterations: config.entropy_packing_iterations,
+        }
+    }
+
+    /// Tag written beside the difficulty on a flat wire.
+    pub fn format_tag(&self) -> PackingFormatTag {
+        match self {
+            Self::Sha256Matrix { .. } => PackingFormatTag::Sha256Matrix,
+        }
+    }
+
+    /// Rebuilds packing from the flat wire tag and difficulty.
+    /// `None` when `difficulty` is 0: a chunk with no iterations is not valid.
+    pub fn from_flat(tag: PackingFormatTag, difficulty: u32) -> Option<Self> {
+        if difficulty == 0 {
+            return None;
+        }
+        match tag {
+            PackingFormatTag::Sha256Matrix => Some(Self::Sha256Matrix {
+                iterations: difficulty,
+            }),
         }
     }
 }
