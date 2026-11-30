@@ -26,20 +26,30 @@
 //!
 //! # Compilers that run during the prune
 //!
-//! A plain `cargo` build or rust-analyzer does not take the xtask run lock, so rustc can use a
-//! cache while this pass runs. rustc holds a lock on `s-<session>.lock` while it writes the session
-//! directory `s-<session>-working`, and while it copies from a finished session
-//! (`rustc_incremental::persist::fs`). This pass takes the same locks, in the same way as rustc's
-//! own garbage collection: exclusive and without waiting. It leaves the cache alone when one is
-//! held, and holds them until the cache is gone.
+//! A plain `cargo` build does not take the xtask run lock, so rustc can use a cache while this
+//! pass runs. The pass follows the protocol of rustc's own garbage collection
+//! (`rustc_incremental::persist::fs`). rustc holds an exclusive lock on `s-<session>.lock` while
+//! it writes the session directory `s-<session>-working`, and a shared lock while it copies from a
+//! finished session `s-<session>-<hash>`.
 //!
-//! A cache is renamed to `<crate>-<hash>.xtask-prune` before its files are deleted. rustc never
-//! reads that name, so a compiler sees the full cache or no cache, also when the delete stops
-//! halfway. A later pass deletes a leftover of that name at any age.
+//! For an old cache, the pass takes each session lock, exclusive and without waiting. When a
+//! compiler holds one, or a new entry is there after the locks are taken, the pass deletes nothing
+//! in that cache. If not, it deletes each session while it holds the lock of that session: the
+//! session directory first, then the lock file, which is the order of rustc. A compiler that
+//! starts in that time cannot copy from a locked session. It makes its own session, and the pass
+//! does not touch that one.
 //!
-//! One window stays open: a compiler that has made the cache directory and has not yet made its
-//! session directory when the rename happens (a few system calls). That compile can fail with an
-//! incremental-compilation error; the next one works.
+//! A finished session is renamed to `s-<session>-working` before its files are deleted. rustc
+//! never copies from a `-working` directory, and its garbage collection removes one whose lock is
+//! free. So a delete that stops halfway cannot leave a session with missing files in use. The
+//! rest of that session makes the cache look new, so it stays for one more window unless a
+//! compiler removes it first.
+//!
+//! The cache directory is never renamed. It is removed last, with `rmdir`, which fails when a
+//! compiler made a new session in it. One window stays open: a compiler that has the cache
+//! directory and has not yet made its lock file when the empty directory is removed. That compile
+//! fails with an incremental-compilation error; the next one works. rustc has no lock for the
+//! cache directory, so the pass cannot close this window.
 //!
 //! # Symlinks
 //!
@@ -47,7 +57,7 @@
 //! check, rename and delete is relative to an open directory. A directory that is swapped for a
 //! symlink during the pass cannot move a delete to another tree.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
@@ -58,10 +68,6 @@ use std::time::{Duration, SystemTime};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
-
-/// The suffix of a cache that a prune renamed and has not fully deleted. A crate name has no `.`,
-/// so rustc never uses a directory with this name.
-const TOMBSTONE_SUFFIX: &str = ".xtask-prune";
 
 /// What one incremental prune pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -119,22 +125,19 @@ fn prune_target(
             .map(|units| compiles_in_use(&profile, units))
             .unwrap_or_default();
         let incremental_path = profile.join("incremental");
-        let mut names = match entry_names(&incremental) {
+        let names = match entry_names(&incremental) {
             Ok(names) => names,
             Err(e) => {
                 report.failures.push(failure(&incremental_path, &e));
                 continue;
             }
         };
-        // Leftovers first: a cache cannot take the name of a leftover that still exists.
-        names.sort_by_key(|name| !is_tombstone(name));
         for name in names {
-            match prune_entry(&incremental, &name, unused_before, &compiles) {
-                Ok(Some(bytes)) => {
-                    report.removed_dirs += 1;
+            match prune_cache(&incremental, &name, unused_before, &compiles) {
+                Ok((bytes, removed)) => {
+                    report.removed_dirs += usize::from(removed);
                     report.removed_bytes += bytes;
                 }
-                Ok(None) => {}
                 Err(e) => {
                     let cache = incremental_path.join(OsStr::from_bytes(name.to_bytes()));
                     report.failures.push(failure(&cache, &e));
@@ -145,58 +148,61 @@ fn prune_target(
     Ok(())
 }
 
-/// Remove the cache `name` in `incremental` when it is unused. Returns the bytes removed, or
-/// `None` when the entry was kept.
-fn prune_entry(
+/// Remove the sessions of the cache `name` in `incremental` when the cache is unused, and then
+/// the cache directory. Returns the bytes removed, and `true` when the cache directory is gone.
+fn prune_cache(
     incremental: &OwnedFd,
     name: &CStr,
     unused_before: SystemTime,
     compiles: &[Compile],
-) -> io::Result<Option<u64>> {
+) -> io::Result<(u64, bool)> {
+    const KEPT: (u64, bool) = (0, false);
     let Some(cache) = open_real_dir(incremental, name)? else {
-        return Ok(None);
+        return Ok(KEPT);
     };
-    if is_tombstone(name) {
-        tracing::debug!(cache = ?name, "removing the rest of a cache that a prune renamed");
-        return remove_dir(incremental, name, &cache).map(Some);
+    if !is_unused(&cache, name, unused_before, compiles)? {
+        return Ok(KEPT);
     }
-    let mut locks = SessionLocks::new();
-    if !is_unused(&cache, name, unused_before, compiles, &mut locks)? {
-        return Ok(None);
-    }
-    let mut tombstone = name.to_bytes().to_vec();
-    tombstone.extend_from_slice(TOMBSTONE_SUFFIX.as_bytes());
-    let tombstone = CString::new(tombstone).map_err(io::Error::other)?;
-    rustix::fs::renameat(incremental, name, incremental, &tombstone)?;
-    // A compiler that started between the checks and the rename has its session in the renamed
-    // directory, and its lock is not in `locks`. No compiler can start there after the rename.
-    if !is_unused(&cache, name, unused_before, compiles, &mut locks)? {
-        match rustix::fs::renameat(incremental, &tombstone, incremental, name) {
-            Ok(()) => return Ok(None),
-            // The compiler made the cache directory again after the rename. Nothing uses the
-            // renamed one.
-            Err(e) => tracing::debug!(cache = ?name, "renamed cache not put back: {e}"),
-        }
+    // The locks go after the age: a lock that this pass takes makes a compiler ignore that
+    // session, and a cache in use must not lose a session that way.
+    let Some(sessions) = lock_sessions(&cache)? else {
+        tracing::debug!(cache = ?name, "keeping incremental cache: a compiler uses it");
+        return Ok(KEPT);
+    };
+    // A compiler that started after the first look made a new entry, and this pass does not
+    // hold the lock of that session.
+    if last_written(&cache)? >= unused_before {
+        tracing::debug!(cache = ?name, "keeping incremental cache: written during the prune");
+        return Ok(KEPT);
     }
     tracing::debug!(cache = ?name, "removing incremental cache");
-    remove_dir(incremental, &tombstone, &cache).map(Some)
+    let mut bytes = 0;
+    for session in &sessions {
+        bytes += remove_session(&cache, session)?;
+    }
+    // The directory is removed by name, so make sure that the name is still the directory that
+    // was checked.
+    let checked = rustix::fs::fstat(&cache)?;
+    let same = rustix::fs::statat(incremental, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|named| named.st_ino == checked.st_ino && named.st_dev == checked.st_dev);
+    if !same {
+        return Ok((bytes, false));
+    }
+    match rustix::fs::unlinkat(incremental, name, AtFlags::REMOVEDIR) {
+        Ok(()) => Ok((bytes, true)),
+        // A compiler made a new session, or the cache has an entry that is not a session.
+        Err(Errno::NOTEMPTY | Errno::EXIST) => Ok((bytes, false)),
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// The session locks this pass holds on one cache, by lock file name. Closing a file releases
-/// its lock.
-type SessionLocks = HashMap<CString, OwnedFd>;
-
-/// `true` when rustc last wrote `cache` before `unused_before`, no unit in use wrote it and no
-/// compiler holds a session lock in it. Then `locks` holds every session lock of the cache.
+/// `true` when rustc last wrote `cache` before `unused_before` and no unit in use wrote it.
 fn is_unused(
     cache: &OwnedFd,
     name: &CStr,
     unused_before: SystemTime,
     compiles: &[Compile],
-    locks: &mut SessionLocks,
 ) -> io::Result<bool> {
-    // The locks go last: a lock that this pass takes makes a compiler ignore that session, and
-    // a cache in use must not lose a session that way.
     let written = last_written(cache)?;
     if written >= unused_before {
         tracing::debug!(cache = ?name, "keeping incremental cache: written recently");
@@ -208,16 +214,6 @@ fn is_unused(
     {
         tracing::debug!(cache = ?name, "keeping incremental cache: a unit in use wrote it");
         return Ok(false);
-    }
-    for lock_name in entry_names(cache)? {
-        if !is_session_lock(&lock_name) || locks.contains_key(&lock_name) {
-            continue;
-        }
-        let Some(lock) = try_lock_session(cache, &lock_name)? else {
-            tracing::debug!(cache = ?name, "keeping incremental cache: a compiler uses it");
-            return Ok(false);
-        };
-        locks.insert(lock_name, lock);
     }
     Ok(true)
 }
@@ -287,27 +283,92 @@ fn compiles_in_use(profile: &Path, units: &HashSet<String>) -> Vec<Compile> {
     compiles
 }
 
+/// The directories of one rustc session in a cache, and its lock. rustc names a session
+/// directory `s-<timestamp>-<random>-working`, or `s-<timestamp>-<random>-<hash>` when it is
+/// finished, and its lock file `s-<timestamp>-<random>.lock`.
+struct Session {
+    /// `s-<timestamp>-<random>`.
+    prefix: Vec<u8>,
+    dirs: Vec<CString>,
+    /// The locked lock file. `None` when the session has no lock file: rustc makes the lock file
+    /// first and removes it last, so no compiler uses that session.
+    lock: Option<OwnedFd>,
+}
+
+impl Session {
+    fn name(&self, suffix: &str) -> io::Result<CString> {
+        CString::new([&self.prefix, suffix.as_bytes()].concat()).map_err(io::Error::other)
+    }
+}
+
+const LOCK_SUFFIX: &str = ".lock";
+const WORKING_SUFFIX: &str = "-working";
+
 /// rustc names a session lock `s-<timestamp>-<random>.lock`.
 fn is_session_lock(name: &CStr) -> bool {
     let name = name.to_bytes();
-    name.starts_with(b"s-") && name.ends_with(b".lock")
+    name.starts_with(b"s-") && name.ends_with(LOCK_SUFFIX.as_bytes())
 }
 
-fn is_tombstone(name: &CStr) -> bool {
-    name.to_bytes().ends_with(TOMBSTONE_SUFFIX.as_bytes())
+/// The `s-<timestamp>-<random>` of a session directory name. `None` for a name that rustc does
+/// not give to a session directory.
+fn session_prefix(name: &[u8]) -> Option<&[u8]> {
+    let dashes: Vec<usize> = (0..name.len()).filter(|&i| name[i] == b'-').collect();
+    (name.starts_with(b"s-") && dashes.len() == 3).then(|| &name[..dashes[2]])
 }
 
-/// Take the exclusive lock on a session lock file without waiting. `None` when a compiler holds
-/// it, or removed the file after the directory was listed.
+/// Take the lock of each session in `cache`. `None` when a compiler holds one, or removed a lock
+/// file after the directory was listed: then a compiler uses the cache. An entry that is not a
+/// session or a session lock is not in the result.
+fn lock_sessions(cache: &OwnedFd) -> io::Result<Option<Vec<Session>>> {
+    let mut dirs_of: BTreeMap<Vec<u8>, Vec<CString>> = BTreeMap::new();
+    let mut with_lock_file = HashSet::new();
+    for name in entry_names(cache)? {
+        let bytes = name.to_bytes();
+        if is_session_lock(&name) {
+            let prefix = &bytes[..bytes.len() - LOCK_SUFFIX.len()];
+            dirs_of.entry(prefix.to_vec()).or_default();
+            with_lock_file.insert(prefix.to_vec());
+        } else if let Some(prefix) = session_prefix(bytes) {
+            dirs_of.entry(prefix.to_vec()).or_default().push(name);
+        }
+    }
+    let mut sessions = Vec::new();
+    for (prefix, dirs) in dirs_of {
+        let mut session = Session {
+            prefix,
+            dirs,
+            lock: None,
+        };
+        match try_lock_session(cache, &session.name(LOCK_SUFFIX)?)? {
+            SessionLock::Locked(lock) => session.lock = Some(lock),
+            SessionLock::Held => return Ok(None),
+            SessionLock::Missing if with_lock_file.contains(&session.prefix) => return Ok(None),
+            SessionLock::Missing => {}
+        }
+        sessions.push(session);
+    }
+    Ok(Some(sessions))
+}
+
+enum SessionLock {
+    Locked(OwnedFd),
+    /// A compiler holds the lock.
+    Held,
+    /// There is no lock file.
+    Missing,
+}
+
+/// Take the exclusive lock on a session lock file without waiting.
 ///
 /// rustc locks with `flock` on Linux and with `fcntl` on other Unix systems
 /// (`rustc_data_structures::flock`). On Linux the two kinds do not see each other, so this uses
 /// the kind that rustc uses.
-fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>> {
+fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<SessionLock> {
     let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = match rustix::fs::openat(cache, name, flags, Mode::empty()) {
         Ok(file) => file,
-        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::NOENT) => return Ok(SessionLock::Missing),
         Err(e) => return Err(e.into()),
     };
     #[cfg(target_os = "linux")]
@@ -315,10 +376,32 @@ fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>>
     #[cfg(not(target_os = "linux"))]
     let locked = rustix::fs::fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive);
     match locked {
-        Ok(()) => Ok(Some(file)),
-        Err(Errno::WOULDBLOCK | Errno::ACCESS) => Ok(None),
+        Ok(()) => Ok(SessionLock::Locked(file)),
+        Err(Errno::WOULDBLOCK | Errno::ACCESS) => Ok(SessionLock::Held),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Delete the directories of `session` in `cache`, and then its lock file. The caller holds the
+/// lock until this returns. Returns the bytes removed.
+fn remove_session(cache: &OwnedFd, session: &Session) -> io::Result<u64> {
+    let working = session.name(WORKING_SUFFIX)?;
+    let mut bytes = 0;
+    for dir in &session.dirs {
+        let Some(opened) = open_real_dir(cache, dir)? else {
+            continue;
+        };
+        // rustc never copies from a `-working` directory, so it cannot use this one when the
+        // delete stops halfway.
+        if *dir != working {
+            rustix::fs::renameat(cache, dir, cache, &working)?;
+        }
+        bytes += remove_dir(cache, &working, &opened)?;
+    }
+    if session.lock.is_some() {
+        rustix::fs::unlinkat(cache, session.name(LOCK_SUFFIX)?, AtFlags::empty())?;
+    }
+    Ok(bytes)
 }
 
 /// The `incremental` directory of each cargo profile directory of `target` (`<profile>` and
@@ -477,6 +560,14 @@ mod tests {
     const DURING: Duration = Duration::from_secs(3 * 86_400 + 60);
     const ENDED: Duration = Duration::from_secs(3 * 86_400);
 
+    /// The names that rustc gives to one finished session, to its lock file, and to the session
+    /// while a compiler writes it.
+    const SESSION: &str = "s-hond61b5m7-1ou68uz-ajen328gyqvjb4z2peu01exr6";
+    const SESSION_LOCK: &str = "s-hond61b5m7-1ou68uz.lock";
+    const SESSION_WORKING: &str = "s-hond61b5m7-1ou68uz-working";
+    /// A second session without a lock file.
+    const OTHER_SESSION: &str = "s-hond62nr19-01y6vbi-8c63iwk2ui4eebq61tv4p9tit";
+
     fn age(path: &Path, by: Duration) {
         let then = SystemTime::now() - by;
         // Opened read-only so a directory can be aged too.
@@ -486,21 +577,22 @@ mod tests {
             .unwrap();
     }
 
-    /// `incremental/<name>/s-session/query-cache.bin`, with the session, the cache dir and its
-    /// file all last written `by` ago. A directory named `incremental` gets the `.fingerprint`
-    /// directory that a cargo profile has next to it.
+    /// `incremental/<name>/` with one finished session (`query-cache.bin`, 1000 bytes) and its
+    /// lock file, all last written `by` ago. A directory named `incremental` gets the
+    /// `.fingerprint` directory that a cargo profile has next to it.
     fn cache(incremental: &Path, name: &str, by: Duration) -> PathBuf {
         if incremental.ends_with("incremental") {
             fs::create_dir_all(incremental.with_file_name(".fingerprint")).unwrap();
         }
         let dir = incremental.join(name);
-        let session = dir.join("s-session");
+        let session = dir.join(SESSION);
         fs::create_dir_all(&session).unwrap();
         let file = session.join("query-cache.bin");
         fs::write(&file, vec![0_u8; 1000]).unwrap();
-        age(&file, by);
-        age(&session, by);
-        age(&dir, by);
+        fs::write(dir.join(SESSION_LOCK), b"").unwrap();
+        for path in [&file, &session, &dir.join(SESSION_LOCK), &dir] {
+            age(path, by);
+        }
         dir
     }
 
@@ -520,8 +612,8 @@ mod tests {
         assert_eq!(report.removed_dirs, 1);
         assert_eq!(report.removed_bytes, 1000);
         assert!(!old.exists());
-        assert!(recent.exists());
-        assert!(!inc.join("irys_types-1abc.xtask-prune").exists());
+        assert!(recent.join(SESSION).join("query-cache.bin").exists());
+        assert!(recent.join(SESSION_LOCK).exists());
     }
 
     #[test]
@@ -530,17 +622,17 @@ mod tests {
         let inc = tmp.path().join("debug/incremental");
         let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
         // rustc hard-links the files of the old session into the new one.
-        fs::create_dir(dir.join("s-next")).unwrap();
+        let next = dir.join(OTHER_SESSION);
+        fs::create_dir(&next).unwrap();
         fs::hard_link(
-            dir.join("s-session/query-cache.bin"),
-            dir.join("s-next/query-cache.bin"),
+            dir.join(SESSION).join("query-cache.bin"),
+            next.join("query-cache.bin"),
         )
         .unwrap();
         // This file keeps a link outside the cache, so its bytes stay in use.
-        fs::write(dir.join("s-next/shared.o"), vec![0_u8; 500]).unwrap();
-        fs::hard_link(dir.join("s-next/shared.o"), tmp.path().join("shared.o")).unwrap();
-        age(&dir.join("s-session"), 3 * DAY);
-        age(&dir.join("s-next"), 3 * DAY);
+        fs::write(next.join("shared.o"), vec![0_u8; 500]).unwrap();
+        fs::hard_link(next.join("shared.o"), tmp.path().join("shared.o")).unwrap();
+        age(&next, 3 * DAY);
         age(&dir, 3 * DAY);
 
         let report = prune_incremental(tmp.path(), day_ago());
@@ -556,13 +648,13 @@ mod tests {
         let dir = cache(&inc, "irys_actors-3ghi", 3 * DAY);
         // rustc compiled the unit again: a fresh session dir, while the cache dir's own mtime
         // is aged back to before the cut-off.
-        fs::create_dir(dir.join("s-new-working")).unwrap();
+        fs::create_dir(dir.join("s-hond62nr19-01y6vbi-working")).unwrap();
         age(&dir, 3 * DAY);
 
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(dir.exists());
+        assert!(dir.join(SESSION).join("query-cache.bin").exists());
     }
 
     // rustc and this pass lock with `flock` on Linux. Elsewhere they use `fcntl` locks, which do
@@ -571,15 +663,15 @@ mod tests {
     #[rstest::rstest]
     #[case::a_compiler_that_writes_the_session(false)]
     #[case::a_compiler_that_copies_from_the_session(true)]
-    fn keeps_an_old_cache_while_a_session_lock_is_held(#[case] shared: bool) {
+    fn deletes_nothing_in_an_old_cache_while_a_session_lock_is_held(#[case] shared: bool) {
         let tmp = TempDirBuilder::new().build();
         let inc = tmp.path().join("debug/incremental");
         let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
-        let lock = dir.join("s-hond61b5m7-1ou68uz.lock");
-        fs::write(&lock, b"").unwrap();
-        age(&lock, 3 * DAY);
+        // A second session that no compiler uses.
+        fs::create_dir(dir.join(OTHER_SESSION)).unwrap();
+        age(&dir.join(OTHER_SESSION), 3 * DAY);
         age(&dir, 3 * DAY);
-        let held = fs::File::open(&lock).unwrap();
+        let held = fs::File::open(dir.join(SESSION_LOCK)).unwrap();
         if shared {
             held.lock_shared().unwrap();
         } else {
@@ -589,7 +681,8 @@ mod tests {
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(dir.join("s-session/query-cache.bin").exists());
+        assert!(dir.join(SESSION).join("query-cache.bin").exists());
+        assert!(dir.join(OTHER_SESSION).exists());
 
         drop(held);
         let report = prune_incremental(tmp.path(), day_ago());
@@ -599,35 +692,59 @@ mod tests {
     }
 
     #[test]
-    fn removes_a_renamed_cache_at_any_age() {
+    fn removes_a_session_without_a_lock_file_and_a_lock_file_without_a_session() {
         let tmp = TempDirBuilder::new().build();
         let inc = tmp.path().join("debug/incremental");
-        let leftover = cache(&inc, "irys_types-1abc.xtask-prune", Duration::from_secs(60));
+        let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
+        fs::remove_dir_all(dir.join(SESSION)).unwrap();
+        fs::create_dir(dir.join(OTHER_SESSION)).unwrap();
+        age(&dir.join(OTHER_SESSION), 3 * DAY);
+        age(&dir, 3 * DAY);
 
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
-        assert!(!leftover.exists());
+        assert!(!dir.exists());
     }
 
     #[test]
-    fn a_delete_that_fails_leaves_a_renamed_cache_for_the_next_pass() {
+    fn leaves_an_entry_that_is_not_a_session_and_keeps_its_cache_dir() {
+        let tmp = TempDirBuilder::new().build();
+        let inc = tmp.path().join("debug/incremental");
+        let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
+        fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        fs::create_dir(dir.join("s-unknown")).unwrap();
+        for entry in ["notes.txt", "s-unknown", "."] {
+            age(&dir.join(entry), 3 * DAY);
+        }
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        assert_eq!(report.removed_dirs, 0);
+        assert_eq!(report.removed_bytes, 1000);
+        assert!(report.failures.is_empty());
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("s-unknown").exists());
+        assert!(!dir.join(SESSION).exists());
+        assert!(!dir.join(SESSION_LOCK).exists());
+    }
+
+    #[test]
+    fn a_delete_that_fails_leaves_a_session_that_rustc_does_not_copy_from() {
         let tmp = TempDirBuilder::new().build();
         let inc = tmp.path().join("debug/incremental");
         let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
         let read_only = fs::Permissions::from_mode(0o555);
-        fs::set_permissions(dir.join("s-session"), read_only).unwrap();
-        if fs::write(dir.join("s-session/probe"), b"").is_ok() {
+        fs::set_permissions(dir.join(SESSION), read_only).unwrap();
+        if fs::write(dir.join(SESSION).join("probe"), b"").is_ok() {
             // This user (root) can write to a read-only directory, so the delete cannot fail.
             return;
         }
-
         let other = cache(&inc, "irys_actors-3ghi", 3 * DAY);
 
         let report = prune_incremental(tmp.path(), day_ago());
 
         // The pass names the cache that it could not delete, and still removes the other one.
-        let renamed = inc.join("irys_types-1abc.xtask-prune");
         let [failure] = report.failures.as_slice() else {
             panic!("expected one failure, got {:?}", report.failures);
         };
@@ -635,16 +752,20 @@ mod tests {
         assert!(failure.starts_with(named.to_str().unwrap()), "{failure}");
         assert_eq!(report.removed_dirs, 1);
         assert!(!other.exists());
-        // rustc does not read the renamed directory, so it cannot use a cache with missing files.
-        assert!(!dir.exists());
-        assert!(renamed.join("s-session/query-cache.bin").exists());
+        // The session has its `-working` name again, and its lock file is still there, so the
+        // garbage collection of rustc removes it.
+        assert!(!dir.join(SESSION).exists());
+        let working = dir.join(SESSION_WORKING);
+        assert!(working.join("query-cache.bin").exists());
+        assert!(dir.join(SESSION_LOCK).exists());
 
-        let writable = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(renamed.join("s-session"), writable).unwrap();
+        fs::set_permissions(&working, fs::Permissions::from_mode(0o755)).unwrap();
+        // The failed delete wrote to the cache directory.
+        age(&dir, 3 * DAY);
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
-        assert!(!renamed.exists());
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -652,25 +773,19 @@ mod tests {
         let tmp = TempDirBuilder::new().build();
         let elsewhere = TempDirBuilder::new().build();
         let target = tmp.path().join("target");
-        cache(
-            &target.join("debug/incremental"),
-            "irys_types-1abc",
-            3 * DAY,
-        );
-        let outside = cache(
-            &elsewhere.path().join("incremental"),
-            "irys_types-1abc",
-            3 * DAY,
-        );
+        let inside = target.join("debug/incremental");
+        cache(&inside, "irys_types-1abc", 3 * DAY);
+        let outside = elsewhere.path().join("incremental");
+        let outside = cache(&outside, "irys_types-1abc", 3 * DAY);
         let opened = open_real_dir(CWD, &target).unwrap().unwrap();
         let scanned = incremental_dirs(&opened, &target, &mut Vec::new()).unwrap();
         fs::rename(target.join("debug"), target.join("moved")).unwrap();
         symlink(elsewhere.path(), target.join("debug")).unwrap();
 
-        let removed = prune_entry(&scanned[0].1, c"irys_types-1abc", day_ago(), &[]).unwrap();
+        let removed = prune_cache(&scanned[0].1, c"irys_types-1abc", day_ago(), &[]).unwrap();
 
-        assert_eq!(removed, Some(1000));
-        assert!(outside.join("s-session/query-cache.bin").exists());
+        assert_eq!(removed, (1000, true));
+        assert!(outside.join(SESSION).join("query-cache.bin").exists());
         assert!(!target.join("moved/incremental/irys_types-1abc").exists());
     }
 
@@ -681,14 +796,14 @@ mod tests {
         let outside = cache(elsewhere.path(), "outside-5mno", 3 * DAY);
         let inc = tmp.path().join("debug/incremental");
         let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
-        symlink(&outside, dir.join("s-session/link")).unwrap();
-        age(&dir.join("s-session"), 3 * DAY);
+        symlink(&outside, dir.join(SESSION).join("link")).unwrap();
+        age(&dir.join(SESSION), 3 * DAY);
 
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!dir.exists());
-        assert!(outside.join("s-session/query-cache.bin").exists());
+        assert!(outside.join(SESSION).join("query-cache.bin").exists());
     }
 
     const UNIT_HASH: &str = "0123456789abcdef";
@@ -730,7 +845,7 @@ mod tests {
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(dir.exists());
+        assert!(dir.join(SESSION).exists());
     }
 
     #[test]
@@ -777,11 +892,11 @@ mod tests {
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(dir.exists());
+        assert!(dir.join(SESSION).exists());
     }
 
-    /// The names and the lock protocol belong to rustc. This test fails when a toolchain changes
-    /// the layout that the pass reads.
+    /// The names belong to rustc. This test fails when a toolchain changes the layout that the
+    /// pass reads.
     #[test]
     fn a_cache_that_rustc_wrote_has_the_layout_the_pass_reads() {
         let tmp = TempDirBuilder::new().build();
@@ -809,19 +924,21 @@ mod tests {
         };
         let name = cache.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("probe-") && !name.contains('.'), "{name}");
-        let mut locks = 0;
+        let (mut locks, mut sessions) = (Vec::new(), Vec::new());
         for entry in fs::read_dir(cache).unwrap() {
             let entry = entry.unwrap();
-            let name = CString::new(entry.file_name().into_encoded_bytes()).unwrap();
-            if is_session_lock(&name) {
-                locks += 1;
+            let name = entry.file_name().into_encoded_bytes();
+            if let Some(prefix) = name.strip_suffix(LOCK_SUFFIX.as_bytes()) {
+                locks.push(prefix.to_vec());
             } else {
-                assert!(entry.file_type().unwrap().is_dir(), "{name:?}");
-                assert!(name.to_bytes().starts_with(b"s-"), "{name:?}");
+                assert!(entry.file_type().unwrap().is_dir(), "{entry:?}");
+                assert!(!name.ends_with(WORKING_SUFFIX.as_bytes()), "{entry:?}");
+                sessions.push(session_prefix(&name).unwrap().to_vec());
             }
             age(&entry.path(), 3 * DAY);
         }
-        assert_eq!(locks, 1);
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks, sessions);
         age(cache, 3 * DAY);
 
         let report = prune_incremental(&tmp.path().join("target"), day_ago());
@@ -847,11 +964,8 @@ mod tests {
     #[test]
     fn a_directory_that_cannot_be_read_does_not_stop_the_pass() {
         let tmp = TempDirBuilder::new().build();
-        let old = cache(
-            &tmp.path().join("debug/incremental"),
-            "irys_types-1abc",
-            3 * DAY,
-        );
+        let inc = tmp.path().join("debug/incremental");
+        let old = cache(&inc, "irys_types-1abc", 3 * DAY);
         let closed = tmp.path().join("closed");
         fs::create_dir(&closed).unwrap();
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
@@ -877,17 +991,14 @@ mod tests {
         let tmp = TempDirBuilder::new().build();
         // rust-analyzer builds into its own target dir here, and never takes the xtask run lock.
         let nested = tmp.path().join("rust-analyzer");
-        let old = cache(
-            &nested.join("debug/incremental"),
-            "irys_types-1abc",
-            3 * DAY,
-        );
+        let inc = nested.join("debug/incremental");
+        let old = cache(&inc, "irys_types-1abc", 3 * DAY);
         fs::write(nested.join("CACHEDIR.TAG"), b"").unwrap();
 
         let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(old.exists());
+        assert!(old.join(SESSION).exists());
     }
 
     #[rstest::rstest]
@@ -924,18 +1035,15 @@ mod tests {
         let report = prune_incremental(&target, day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(outside.join("s-session/query-cache.bin").exists());
+        assert!(outside.join(SESSION).join("query-cache.bin").exists());
     }
 
     #[test]
     fn does_not_follow_a_symlinked_target_triple_profile() {
         let tmp = TempDirBuilder::new().build();
         let elsewhere = TempDirBuilder::new().build();
-        let outside = cache(
-            &elsewhere.path().join("incremental"),
-            "outside-7stu",
-            3 * DAY,
-        );
+        let outside = elsewhere.path().join("incremental");
+        let outside = cache(&outside, "outside-7stu", 3 * DAY);
         let target = tmp.path().join("target");
         fs::create_dir_all(target.join("x86_64-unknown-linux-gnu")).unwrap();
         // `<triple>/<profile>` is a symlink to a tree that has an old cache in `incremental/`.
@@ -948,7 +1056,7 @@ mod tests {
         let report = prune_incremental(&target, day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
-        assert!(outside.exists());
+        assert!(outside.join(SESSION).exists());
     }
 
     #[test]
