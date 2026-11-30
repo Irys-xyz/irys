@@ -80,7 +80,8 @@ Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang, gmp
   that cargo has not written for a day. It also deletes `incremental/<crate>-<hash>/` caches that
   rustc has not written for a day. The cache of a unit in use (a live usage record names the unit,
   or the latest plain `cargo build` / `cargo run` uses it) is kept at any age. With no live usage
-  record, the age alone decides (rules in
+  record, the age alone decides. Only the profile directories of this target dir are scanned: a
+  cargo target dir inside it, such as `target/rust-analyzer`, keeps its caches (rules in
   `xtask/src/incremental.rs`). A deleted cache costs one non-incremental compile of that crate; the
   build stays correct. If another build sharing this target dir fails on a
   missing artifact — nextest `No such file or directory` launching a test binary, rustc

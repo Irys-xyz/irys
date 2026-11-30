@@ -71,9 +71,10 @@ pub struct IncrementalPruneReport {
     pub removed_bytes: u64,
 }
 
-/// Remove every `incremental/<crate>-<hash>/` directory under `target_dir` (both
-/// `<profile>/incremental` and `<triple>/<profile>/incremental`) last written before
+/// Remove every `incremental/<crate>-<hash>/` directory of the cargo profiles of `target_dir`
+/// (both `<profile>/incremental` and `<triple>/<profile>/incremental`) last written before
 /// `unused_before`, unless a unit in use wrote it or a compiler holds one of its session locks.
+/// A cargo target directory inside `target_dir` is not scanned.
 ///
 /// `target_dir` itself may be a symlink. Below it, no symlink is followed: not at the triple, the
 /// profile, the `incremental` directory or a cache directory, and not inside a cache.
@@ -285,26 +286,47 @@ fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>>
     }
 }
 
-/// The `incremental` directories one or two levels below `target`, each with the path of its
-/// profile directory. `target_dir` is the path of `target`.
+/// The `incremental` directory of each cargo profile directory of `target` (`<profile>` and
+/// `<triple>/<profile>`), with the path of the profile directory. `target_dir` is the path of
+/// `target`.
+///
+/// A profile directory has a `.fingerprint` entry. Other directories named `incremental` are not
+/// caches, for example the rustdoc output of a module with that name. A cargo target directory
+/// inside `target` (`target/rust-analyzer`) is left alone: its builds are not xtask runs, so no
+/// usage record shows which of its units are in use.
 fn incremental_dirs(target: &OwnedFd, target_dir: &Path) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
+    let has = |dir: &OwnedFd, name: &CStr| {
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    };
     let mut found = Vec::new();
+    let mut add = |profile: &OwnedFd, path: PathBuf| -> io::Result<()> {
+        if let Some(incremental) = open_real_dir(profile, c"incremental")? {
+            found.push((path, incremental));
+        }
+        Ok(())
+    };
     for name in entry_names(target)? {
         let Some(level1) = open_real_dir(target, &name)? else {
             continue;
         };
         let level1_path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
-        if let Some(direct) = open_real_dir(&level1, c"incremental")? {
-            found.push((level1_path, direct));
+        if has(&level1, c"CACHEDIR.TAG") {
+            tracing::debug!(dir = %level1_path.display(), "not scanned: another cargo target dir");
             continue;
         }
-        // `<triple>/<profile>/incremental` for `--target` builds.
+        if has(&level1, c".fingerprint") {
+            add(&level1, level1_path)?;
+            continue;
+        }
+        // `<triple>/<profile>` for `--target` builds.
         for name in entry_names(&level1)? {
-            let Some(level2) = open_real_dir(&level1, &name)? else {
-                continue;
-            };
-            if let Some(nested) = open_real_dir(&level2, c"incremental")? {
-                found.push((level1_path.join(OsStr::from_bytes(name.to_bytes())), nested));
+            if let Some(level2) = open_real_dir(&level1, &name)?
+                && has(&level2, c".fingerprint")
+            {
+                add(
+                    &level2,
+                    level1_path.join(OsStr::from_bytes(name.to_bytes())),
+                )?;
             }
         }
     }
@@ -409,8 +431,12 @@ mod tests {
     }
 
     /// `incremental/<name>/s-session/query-cache.bin`, with the session, the cache dir and its
-    /// file all last written `by` ago.
+    /// file all last written `by` ago. A directory named `incremental` gets the `.fingerprint`
+    /// directory that a cargo profile has next to it.
     fn cache(incremental: &Path, name: &str, by: Duration) -> PathBuf {
+        if incremental.ends_with("incremental") {
+            fs::create_dir_all(incremental.with_file_name(".fingerprint")).unwrap();
+        }
         let dir = incremental.join(name);
         let session = dir.join("s-session");
         fs::create_dir_all(&session).unwrap();
@@ -671,6 +697,7 @@ mod tests {
         let source = tmp.path().join("probe.rs");
         fs::write(&source, "pub fn probe() {}\n").unwrap();
         let inc = tmp.path().join("target/debug/incremental");
+        fs::create_dir_all(inc.with_file_name(".fingerprint")).unwrap();
         let compiled = std::process::Command::new("rustc")
             .args(["--crate-type=lib", "--crate-name=probe", "--emit=metadata"])
             .arg("-C")
@@ -727,14 +754,51 @@ mod tests {
     }
 
     #[test]
+    fn leaves_a_cargo_target_dir_inside_the_target_dir_alone() {
+        let tmp = TempDirBuilder::new().build();
+        // rust-analyzer builds into its own target dir here, and never takes the xtask run lock.
+        let nested = tmp.path().join("rust-analyzer");
+        let old = cache(
+            &nested.join("debug/incremental"),
+            "irys_types-1abc",
+            3 * DAY,
+        );
+        fs::write(nested.join("CACHEDIR.TAG"), b"").unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(old.exists());
+    }
+
+    #[rstest::rstest]
+    // `target/doc/<crate>/incremental/` is the rustdoc output of a module named `incremental`.
+    #[case::rustdoc_module("doc/xtask/incremental")]
+    #[case::not_a_profile("tmp/incremental")]
+    #[case::inside_a_profile("debug/build/incremental")]
+    fn leaves_an_incremental_dir_that_is_not_in_a_profile_alone(#[case] incremental: &str) {
+        let tmp = TempDirBuilder::new().build();
+        fs::create_dir_all(tmp.path().join("debug/.fingerprint")).unwrap();
+        let dir = tmp.path().join(incremental).join("index-1abc");
+        fs::create_dir_all(&dir).unwrap();
+        age(&dir, 3 * DAY);
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(dir.exists());
+    }
+
+    #[test]
     fn does_not_follow_symlinks() {
         let tmp = TempDirBuilder::new().build();
         let elsewhere = TempDirBuilder::new().build();
         let outside = cache(elsewhere.path(), "outside-5mno", 3 * DAY);
         let target = tmp.path().join("target");
-        fs::create_dir_all(target.join("debug")).unwrap();
+        fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
         // A symlinked `incremental` dir and a symlinked cache dir are both left alone.
         symlink(elsewhere.path(), target.join("debug/incremental")).unwrap();
+        fs::create_dir_all(target.join("release/.fingerprint")).unwrap();
         fs::create_dir_all(target.join("release/incremental")).unwrap();
         symlink(&outside, target.join("release/incremental/linked-6pqr")).unwrap();
 
