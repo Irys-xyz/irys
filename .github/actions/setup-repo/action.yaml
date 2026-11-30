@@ -44,3 +44,9 @@ runs:
       run: |
         sccache --start-server
         sccache --zero-stats
+
+    # `cargo xtask` is `cargo run` without `--locked`, so it can update a stale Cargo.lock before
+    # the checks run and they then pass against a lock that is not committed. Fail here instead.
+    - name: Cargo.lock up to date
+      shell: bash
+      run: cargo metadata --locked --format-version 1 > /dev/null
