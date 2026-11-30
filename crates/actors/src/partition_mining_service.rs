@@ -11,7 +11,7 @@ use eyre::WrapErr as _;
 use irys_database::DatabaseProvider;
 use irys_domain::{ChunkType, RecallChunks, StorageModule};
 use irys_efficient_sampling::Ranges;
-use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_place};
+use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
 use irys_storage::ii;
 use irys_types::partition_resize::PartitionGeometry;
 use irys_types::{
@@ -921,12 +921,16 @@ impl PartitionMiningServiceInner {
         let Some(partition_hash) = self.storage_module.partition_hash() else {
             return false;
         };
+        // No assignment means no packing. The chunk cannot bind.
+        let Some(packing) = self.storage_module.packing() else {
+            return false;
+        };
         let mut entropy = Vec::with_capacity(chunk_size);
-        compute_entropy_chunk(
+        compute_entropy(
+            packing,
             self.config.node_config.miner_address(),
             u64::from(offset.0),
-            partition_hash.0,
-            self.config.consensus.entropy_packing_iterations,
+            partition_hash,
             chunk_size,
             &mut entropy,
             self.config.consensus.chain_id,
@@ -2869,6 +2873,150 @@ mod tests {
         assert!(
             inner.data_path_binds_chunk(offset, &past_span, &data_path),
             "a byte past the short span is not part of the leaf"
+        );
+    }
+
+    /// Recall binding uses the assignment's iterations. Bytes packed at the
+    /// consensus iteration count are a different entropy and do not bind.
+    #[test]
+    fn data_path_binds_chunk_uses_assignment_packing() {
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("assignment_packing_bind")
+            .build();
+        let chunks = 1_u64;
+        let chunk_size = 32_usize;
+        let node_config = NodeConfig {
+            consensus: ConsensusOptions::Custom(ConsensusConfig {
+                chunk_size: chunk_size as u64,
+                num_chunks_in_partition: chunks,
+                num_chunks_in_recall_range: chunks,
+                entropy_packing_iterations: 2,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let assignment_packing =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
+        assert_ne!(
+            assignment_packing,
+            irys_types::partition_packing::PartitionPacking::legacy(&config.consensus)
+        );
+        let partition_hash = H256::repeat_byte(0x11);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                packing: assignment_packing,
+            }),
+            submodules: vec![(partition_chunk_offset_ie!(0, chunks), "hdd0".into())],
+        };
+        let storage_module =
+            Arc::new(StorageModule::new(&info, &config).expect("test storage module"));
+        let mut entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            assignment_packing,
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            chunk_size,
+            &mut entropy,
+            config.consensus.chain_id,
+        );
+        assert!(storage_module.write_chunk(
+            PartitionChunkOffset::from(0),
+            entropy,
+            ChunkType::Entropy,
+        ));
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync entropy");
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .sign_transaction(
+                signer
+                    .create_transaction(vec![0x5A_u8; chunk_size], H256::zero())
+                    .expect("transaction"),
+            )
+            .expect("signed transaction");
+        let unpacked = tx.data_chunks().expect("data chunks");
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        storage_module
+            .index_transaction_data_in(
+                &tx.header,
+                &proofs[0].proof,
+                LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+                1,
+                Some(DataLedger::Submit),
+                Some(0),
+            )
+            .expect("index transaction");
+        storage_module
+            .write_data_chunk(&unpacked[0])
+            .expect("write data chunk");
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync data");
+
+        let vdf_state = Arc::new(RwLock::new(VdfState::new(
+            8,
+            0,
+            Arc::new(AtomicBool::new(false)),
+        )));
+        let (service_senders, _receivers) = ServiceSenders::new();
+        let inner = PartitionMiningServiceInner::new(
+            &config,
+            service_senders,
+            Arc::clone(&storage_module),
+            false,
+            VdfStateReadonly::new(vdf_state),
+            U256::zero(),
+            None,
+            None,
+        );
+        let offset = PartitionChunkOffset::from(0);
+        let read = storage_module
+            .read_chunks(partition_chunk_offset_ie!(0, 1))
+            .expect("read packed chunk");
+        let (chunk_bytes, _) = read.get(&offset).expect("offset 0");
+        let (_, data_path) = storage_module
+            .read_tx_data_path(LedgerChunkOffset::from(0))
+            .expect("path read");
+        let data_path = data_path.expect("data path");
+        assert!(
+            inner.data_path_binds_chunk(offset, chunk_bytes, &data_path),
+            "bytes packed at the assignment's iterations must bind"
+        );
+
+        let mut config_entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 2 },
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            chunk_size,
+            &mut config_entropy,
+            config.consensus.chain_id,
+        );
+        let packed_at_config =
+            irys_packing::packing_xor_vec_u8(config_entropy, &unpacked[0].bytes.0)
+                .expect("pack at the config iteration count");
+        assert!(storage_module.write_chunk(offset, packed_at_config.clone(), ChunkType::Data,));
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync config-packed bytes");
+        assert!(
+            !inner.data_path_binds_chunk(offset, &packed_at_config, &data_path),
+            "bytes packed at the consensus iteration count must not bind"
         );
     }
 

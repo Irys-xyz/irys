@@ -8,8 +8,9 @@ use std::sync::{
 
 use async_trait::async_trait;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
-use irys_packing::capacity_single::compute_entropy_chunk;
+use irys_packing::compute_entropy;
 use irys_types::IrysAddress;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
     Config, CpuPackingThreadPriority, PartitionChunkOffset, PartitionChunkRange,
     partition::PartitionHash,
@@ -119,7 +120,6 @@ fn set_current_thread_priority(priority: CpuPackingThreadPriority) {
 /// CPU-based packing strategy
 pub(crate) struct CpuPackingStrategy {
     chunk_size: usize,
-    entropy_iterations: u32,
     semaphore: Arc<Semaphore>,
     notify: Arc<Notify>,
     runtime_handle: tokio::runtime::Handle,
@@ -173,7 +173,6 @@ impl CpuPackingStrategy {
         );
         Self {
             chunk_size: config.consensus.chunk_size as usize,
-            entropy_iterations: config.consensus.entropy_packing_iterations,
             semaphore,
             notify,
             runtime_handle,
@@ -242,8 +241,12 @@ impl super::PackingStrategy for CpuPackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let range_start = *chunk_range.0.start();
+        let iterations = match packing {
+            PartitionPacking::Sha256Matrix { iterations } => iterations,
+        };
 
         #[cfg(test)]
         {
@@ -313,7 +316,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     .expect("Failure acquiring a CPU packing semaphore");
 
                 let chunk_size = self.chunk_size;
-                let entropy_iterations = self.entropy_iterations;
+                let entropy_iterations = iterations;
                 let storage_module_clone = storage_module.clone();
                 let chain_id = self.chain_id;
                 let notify = self.notify.clone();
@@ -328,11 +331,11 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     if u64::from(i) >= storage_module_clone.partition_chunks() { return Ok(()); }
                     let mut out = Vec::with_capacity(chunk_size);
                     hash_pool.install(|| {
-                        compute_entropy_chunk(
+                        compute_entropy(
+                            packing,
                             mining_address,
-                            i as u64,
-                            partition_hash.0,
-                            entropy_iterations,
+                            u64::from(i),
+                            partition_hash,
                             chunk_size,
                             &mut out,
                             chain_id,
@@ -414,7 +417,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
             &storage_module_id,
             &partition_hash,
             &mining_address,
-            self.entropy_iterations
+            iterations
         );
 
         Ok(())
@@ -553,6 +556,7 @@ mod tests {
                 PartitionHash::repeat_byte(0x11),
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(
@@ -599,6 +603,7 @@ mod tests {
                     hash,
                     module.id,
                     100,
+                    module.packing().expect("assigned"),
                 )
                 .await;
             assert_eq!(result.is_ok(), own_hash, "{message}, got {result:?}");
@@ -631,6 +636,7 @@ mod tests {
                 hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(
@@ -680,6 +686,7 @@ mod tests {
                 hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(
@@ -717,6 +724,7 @@ mod tests {
                     hash,
                     sm_id,
                     100,
+                    module_for_pack.packing().expect("assigned"),
                 )
                 .await
         });
@@ -767,6 +775,7 @@ mod tests {
                 hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(

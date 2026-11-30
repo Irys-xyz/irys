@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use irys_domain::StorageModule;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{PartitionChunkOffset, PartitionChunkRange, ii};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
@@ -13,6 +14,9 @@ use super::{PackingError, PackingResult, config::PackingConfig};
 pub struct PackingRequest {
     storage_module: Arc<StorageModule>,
     chunk_range: PartitionChunkRange,
+    /// Captured from the assignment in `new`. A later reassignment must not
+    /// change the entropy of a request already in flight.
+    packing: PartitionPacking,
 }
 
 impl PackingRequest {
@@ -22,11 +26,12 @@ impl PackingRequest {
         chunk_range: PartitionChunkRange,
     ) -> PackingResult<Self> {
         // Validate partition assignment exists
-        storage_module
-            .partition_assignment()
-            .ok_or(PackingError::InvalidAssignment {
-                sm_id: storage_module.id,
-            })?;
+        let assignment =
+            storage_module
+                .partition_assignment()
+                .ok_or(PackingError::InvalidAssignment {
+                    sm_id: storage_module.id,
+                })?;
 
         // Clamp the inclusive end to the logical partition size rather than
         // reject: the logical size can shrink between a caller's own clamp
@@ -46,7 +51,13 @@ impl PackingRequest {
         Ok(Self {
             storage_module,
             chunk_range: PartitionChunkRange(ii(start, end)),
+            packing: assignment.packing,
         })
+    }
+
+    /// Packing captured when this request was built.
+    pub fn packing(&self) -> PartitionPacking {
+        self.packing
     }
 
     /// Access storage module

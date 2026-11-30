@@ -4,6 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
     Config, IrysAddress, PartitionChunkOffset, PartitionChunkRange, RemotePackingConfig, ii,
     partition::PartitionHash,
@@ -165,6 +166,7 @@ impl RemotePackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<u32, String> {
         let partition_chunks = storage_module.partition_chunks();
         if u64::from(range_start) >= partition_chunks {
@@ -195,14 +197,17 @@ impl RemotePackingStrategy {
             ));
         }
 
-        // Prepare request
+        // The iteration count stays in the old field. `sha256Matrix` omits
+        // `packing_format` so an old worker still accepts the request.
+        let PartitionPacking::Sha256Matrix { iterations } = packing;
         let request = RemotePackingRequest {
             mining_address,
             partition_hash,
             chunk_range: current_chunk_range,
             chain_id: self.packing_config.chain_id,
             chunk_size: self.config.consensus.chunk_size,
-            entropy_packing_iterations: self.config.consensus.entropy_packing_iterations,
+            entropy_packing_iterations: iterations,
+            packing_format: packing.format_tag(),
         };
 
         // Send packing request
@@ -287,6 +292,7 @@ impl super::PackingStrategy for RemotePackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let range_start = *chunk_range.0.start();
         let range_end = *chunk_range.0.end();
@@ -306,6 +312,7 @@ impl super::PackingStrategy for RemotePackingStrategy {
                 partition_hash,
                 storage_module_id,
                 short_writes_before_sync,
+                packing,
             )
             .await?;
             window_start = match window_end.checked_add(1) {
@@ -327,6 +334,7 @@ impl RemotePackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let mut current_start = window_start;
 
@@ -342,6 +350,7 @@ impl RemotePackingStrategy {
                     partition_hash,
                     storage_module_id,
                     short_writes_before_sync,
+                    packing,
                 )
                 .await
             {
@@ -837,6 +846,7 @@ mod short_stream_tests {
                 partition_hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await
     }

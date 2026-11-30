@@ -368,6 +368,7 @@ impl PackingService {
                             partition_hash,
                             storage_module_id,
                             short_writes_before_sync,
+                            next_range.packing(),
                         )
                         .await
                         .is_ok()
@@ -385,6 +386,7 @@ impl PackingService {
                         partition_hash,
                         storage_module_id,
                         short_writes_before_sync,
+                        next_range.packing(),
                     )
                     .await
                 {
@@ -1441,6 +1443,98 @@ mod tests {
             assert_eq!(chunk.0.first(), out.first());
         }
 
+        Ok(())
+    }
+
+    /// The assignment's iteration count wins over the consensus constant.
+    /// A later reassignment must not change a request that is already in flight,
+    /// so the packed bytes are the assignment captured when the request was built.
+    #[test_log::test(tokio::test)]
+    async fn cpu_strategy_packs_with_assignment_packing() -> eyre::Result<()> {
+        let partition_hash = PartitionHash::zero();
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("cpu_assignment_packing")
+            .with_tracing()
+            .build();
+        let node_config = NodeConfig {
+            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
+                entropy_packing_iterations: 2,
+                num_chunks_in_partition: 4,
+                chunk_size: 32,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1,
+                max_pending_write_bytes: None,
+                entropy_sweep_interval_millis: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            packing: irys_types::PackingConfig {
+                local: irys_types::LocalPackingConfig {
+                    cpu_packing_concurrency: 1,
+                    gpu_packing_batch_size: 1.into(),
+                    cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
+                },
+                remote: Default::default(),
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let assignment_packing =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
+        assert_ne!(
+            assignment_packing,
+            irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            "the assignment must not use the consensus iteration count"
+        );
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: assignment_packing,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+
+        let packing = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        handle.send(request)?;
+        handle
+            .waiter()
+            .wait_for_idle(Some(Duration::from_secs(30)))
+            .await?;
+        storage_module.force_sync_pending_chunks()?;
+
+        let stored = storage_module.read_chunks(ie(
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(1),
+        ))?;
+        let (chunk, _) = stored
+            .get(&PartitionChunkOffset::from(0))
+            .expect("chunk 0 was packed");
+        let mut expected = Vec::with_capacity(config.consensus.chunk_size as usize);
+        irys_packing::compute_entropy(
+            assignment_packing,
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            config.consensus.chunk_size as usize,
+            &mut expected,
+            config.consensus.chain_id,
+        );
+        assert_eq!(chunk, &expected);
         Ok(())
     }
 

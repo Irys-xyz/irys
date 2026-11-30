@@ -11,6 +11,7 @@ use irys_packing::CUDAConfig;
 use irys_types::split_interval;
 
 use irys_packing::capacity_single::SHA_HASH_SIZE;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::remote_packing::REMOTE_PACK_WINDOW_CHUNKS;
 
 use crate::types::RemotePackingRequest;
@@ -64,7 +65,16 @@ impl PackingWorkerState {
             chain_id,
             chunk_size,
             entropy_packing_iterations,
+            packing_format,
         } = job;
+        // Zero iterations is not a packing. An unknown format never reaches here:
+        // serde rejects it before the worker builds a `PartitionPacking`.
+        let packing = PartitionPacking::from_flat(packing_format, entropy_packing_iterations)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "remote packing request has no valid packing (format {packing_format:?}, iterations {entropy_packing_iterations})"
+                )
+            })?;
 
         let start_value = *chunk_range.0.start();
         let end_value = *chunk_range.0.end();
@@ -92,11 +102,11 @@ impl PackingWorkerState {
 
                         let result = runtime_handle.spawn_blocking(move || {
                             let mut out = Vec::with_capacity(chunk_size_usize);
-                            irys_packing::capacity_single::compute_entropy_chunk(
+                            irys_packing::compute_entropy(
+                                packing,
                                 mining_address,
                                 u64::from(i),
-                                partition_hash.0,
-                                entropy_packing_iterations,
+                                partition_hash,
                                 chunk_size_usize,
                                 &mut out,
                                 chain_id,
@@ -141,6 +151,9 @@ impl PackingWorkerState {
                             .min(REMOTE_PACK_WINDOW_CHUNKS)
                     }
                 };
+                let iterations = match packing {
+                    PartitionPacking::Sha256Matrix { iterations } => iterations,
+                };
                 let split = split_interval(&chunk_range, batch_size)?;
                 let packers = self.0.cuda_packers.clone();
                 // Slabs stream to the client as the GPU produces them; two in flight (256 MiB),
@@ -173,7 +186,7 @@ impl PackingWorkerState {
                                         mining_address,
                                         u64::from(start),
                                         partition_hash,
-                                        entropy_packing_iterations,
+                                        iterations,
                                         chain_id,
                                         |_first, slab| {
                                             gpu_tx
@@ -199,7 +212,7 @@ impl PackingWorkerState {
                             packing_job.chunk_range = ?chunk_range,
                             packing_job.partition_hash = ?partition_hash,
                             packing_job.mining_address = ?mining_address,
-                            packing_job.entropy_packing_iterations = ?entropy_packing_iterations,
+                            packing_job.entropy_packing_iterations = ?iterations,
                             "CUDA Packed chunks"
                         );
                     }
@@ -230,6 +243,7 @@ mod tests {
             chain_id: 1,
             chunk_size,
             entropy_packing_iterations: 1,
+            packing_format: Default::default(),
         }
     }
 
