@@ -189,6 +189,11 @@ pub struct PackingService {
     /// is read and before the first write.
     #[cfg(all(test, not(feature = "nvidia")))]
     pack_pause: Arc<Mutex<Option<Arc<strategies::cpu::PackPause>>>>,
+
+    /// Jobs this process has finished after taking them, including a drop.
+    /// Idle can be true before the worker dequeues a request.
+    #[cfg(test)]
+    jobs_finished: Arc<AtomicUsize>,
 }
 
 impl PackingService {
@@ -272,7 +277,14 @@ impl PackingService {
             remote_strategy,
             #[cfg(all(test, not(feature = "nvidia")))]
             pack_pause,
+            #[cfg(test)]
+            jobs_finished: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    fn jobs_finished(&self) -> usize {
+        self.jobs_finished.load(Ordering::Relaxed)
     }
 
     #[cfg(all(test, not(feature = "nvidia")))]
@@ -324,6 +336,12 @@ impl PackingService {
                 Some(job) => job,
                 None => continue,
             };
+
+            // Drop order is reverse. This guard is declared before the
+            // active-worker guard, so the finished count moves after that
+            // worker leaves the active set. An empty poll does not count.
+            #[cfg(test)]
+            let _finished = JobFinishedGuard(Arc::clone(&self.jobs_finished));
 
             let _guard = ActiveWorkerGuard::new(self.active_workers.clone(), self.notify.clone());
             metrics::record_packing_workers(
@@ -601,6 +619,17 @@ impl PackingService {
     }
 }
 
+/// Counts one taken packing job when the worker finishes, including a drop.
+#[cfg(test)]
+struct JobFinishedGuard(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for JobFinishedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +648,19 @@ mod tests {
         partition::{PartitionAssignment, PartitionHash},
     };
     use tokio::sync::Semaphore;
+
+    /// `wait_for_idle` can return while the request is still on the ingress
+    /// channel. This waits until the worker has taken that request.
+    async fn wait_until_job_finished(service: &PackingService, finished_before: usize) {
+        let started = std::time::Instant::now();
+        while service.jobs_finished() == finished_before {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "packing request was not processed"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 
     #[test]
     fn short_writes_before_sync_saturates_past_u32() {
@@ -1527,11 +1569,9 @@ mod tests {
         let runtime_handle = tokio::runtime::Handle::current();
         let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
         let handle = packing.spawn_tokio_service(runtime_handle);
+        let finished_before = packing.jobs_finished();
         handle.send(request)?;
-        handle
-            .waiter()
-            .wait_for_idle(Some(Duration::from_secs(30)))
-            .await?;
+        wait_until_job_finished(&packing, finished_before).await;
         storage_module.force_sync_pending_chunks()?;
 
         let stored = storage_module.read_chunks(ie(
@@ -1634,11 +1674,9 @@ mod tests {
         let runtime_handle = tokio::runtime::Handle::current();
         let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
         let handle = packing.spawn_tokio_service(runtime_handle);
+        let finished_before = packing.jobs_finished();
         handle.send(request)?;
-        handle
-            .waiter()
-            .wait_for_idle(Some(Duration::from_secs(30)))
-            .await?;
+        wait_until_job_finished(&packing, finished_before).await;
         storage_module.force_sync_pending_chunks()?;
 
         assert_eq!(
