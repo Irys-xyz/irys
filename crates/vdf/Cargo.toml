@@ -35,6 +35,7 @@ thiserror.workspace = true
 sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

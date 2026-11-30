@@ -31,6 +31,7 @@ eyre.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-testing-utils.workspace = true
 test-log.workspace = true
 rstest.workspace = true

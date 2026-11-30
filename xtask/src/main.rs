@@ -181,6 +181,12 @@ enum Commands {
     UnusedDeps,
     /// Enforce the crate bans in `deny.toml`.
     Deny,
+    /// Check the `cargo hakari` workspace-hack crate: its contents are current, and every member
+    /// lists it under [dev-dependencies] only. `--fix` regenerates the contents.
+    WorkspaceHack {
+        #[clap(short, long, default_value_t = false)]
+        fix: bool,
+    },
     EmissionSimulation,
     LocalChecks {
         #[clap(short, long, default_value_t = false)]
@@ -834,12 +840,31 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
         Commands::UnusedDeps => {
             println!("unused deps");
             cmd!(sh, "cargo install --locked --version 0.8.0 cargo-machete").remove_and_run()?;
-            cmd!(sh, "cargo-machete").run()?;
+            // The workspace-hack crate's dependencies only unify features; no code uses them.
+            let metadata = MetadataCommand::new().no_deps().exec()?;
+            let member_dirs: Vec<String> = metadata
+                .workspace_packages()
+                .into_iter()
+                .filter(|package| package.name.as_str() != WORKSPACE_HACK)
+                .filter_map(|package| package.manifest_path.parent().map(ToString::to_string))
+                .collect();
+            cmd!(sh, "cargo-machete {member_dirs...}").run()?;
         }
         Commands::Deny => {
             println!("deny bans");
             cmd!(sh, "cargo install --locked --version 0.20.2 cargo-deny").remove_and_run()?;
             cmd!(sh, "cargo deny check bans").remove_and_run()?;
+        }
+        Commands::WorkspaceHack { fix } => {
+            println!("workspace-hack");
+            cmd!(sh, "cargo install --locked --version 0.9.39 cargo-hakari").remove_and_run()?;
+            if fix {
+                cmd!(sh, "cargo hakari generate").remove_and_run()?;
+            } else {
+                cmd!(sh, "cargo hakari generate --diff").remove_and_run()?;
+            }
+            cmd!(sh, "cargo hakari verify").remove_and_run()?;
+            check_workspace_hack_lines()?;
         }
         Commands::EmissionSimulation => {
             println!("block reward emission simulation");
@@ -874,6 +899,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 )?;
                 run_command(Args::try_parse_from(["xtask", "clippy"])?.command, sh)?;
             }
+            run_command(Commands::WorkspaceHack { fix }, sh)?;
             run_command(Commands::UnusedDeps, sh)?;
             run_command(Commands::Deny, sh)?;
             run_command(Commands::Typos, sh)?;
@@ -1136,6 +1162,36 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             )?;
         }
     };
+    Ok(())
+}
+
+const WORKSPACE_HACK: &str = "workspace-hack";
+
+/// Every member except the hack crate depends on it as a dev-dependency, and only as one. A
+/// missing line lets that member's tests build with their own feature set, which duplicates
+/// dependency builds. A normal or build dependency puts test-only features into release binaries.
+fn check_workspace_hack_lines() -> eyre::Result<()> {
+    let metadata = MetadataCommand::new().no_deps().exec()?;
+    let mut wrong = Vec::new();
+    for package in metadata.workspace_packages() {
+        if package.name.as_str() == WORKSPACE_HACK {
+            continue;
+        }
+        let kinds: Vec<_> = package
+            .dependencies
+            .iter()
+            .filter(|dep| dep.name == WORKSPACE_HACK)
+            .map(|dep| dep.kind)
+            .collect();
+        if kinds != [cargo_metadata::DependencyKind::Development] {
+            wrong.push(format!("{} {kinds:?}", package.name));
+        }
+    }
+    eyre::ensure!(
+        wrong.is_empty(),
+        "put `workspace-hack.workspace = true` under [dev-dependencies], and nowhere else, in: {}",
+        wrong.join(", ")
+    );
     Ok(())
 }
 

@@ -22,6 +22,7 @@ reth-db.workspace = true
 test-utils = []
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-testing-utils.workspace = true
 test-log.workspace = true
 proptest.workspace = true

@@ -29,6 +29,7 @@ irys-utils.workspace = true
 
 
 [dev-dependencies]
+workspace-hack.workspace = true
 reqwest.workspace = true
 proptest.workspace = true
 rstest.workspace = true

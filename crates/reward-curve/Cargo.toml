@@ -24,6 +24,7 @@ clap = { workspace = true, optional = true }
 csv = { workspace = true, optional = true }
 
 [dev-dependencies]
+workspace-hack.workspace = true
 rstest.workspace = true
 proptest.workspace = true
 test-log.workspace = true

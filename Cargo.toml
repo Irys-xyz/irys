@@ -13,6 +13,7 @@ members = [
   "crates/storage",
   "crates/config",
   "crates/efficient-sampling",
+  "crates/workspace-hack",
   "xtask",
   "crates/price-oracle",
   "crates/cli",
@@ -44,6 +45,8 @@ authors = []
 
 [workspace.dependencies]
 # Irys
+# Feature unification for every member, managed by `cargo hakari` (see .config/hakari.toml).
+workspace-hack = { path = "./crates/workspace-hack" }
 irys-database = { path = "./crates/database" }
 irys-data-tree = { path = "./crates/data-tree" }
 irys-domain = { path = "./crates/domain" }

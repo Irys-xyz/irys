@@ -26,6 +26,7 @@ reth = { workspace = true }
 chrono.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 tokio = { workspace = true }
 test-log = { workspace = true }
 proptest.workspace = true

@@ -54,6 +54,7 @@ alloy-contract.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-testing-utils.workspace = true
 proptest.workspace = true
 rstest.workspace = true

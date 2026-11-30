@@ -21,6 +21,7 @@ serde.workspace = true
 eyre.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 proptest.workspace = true
 rstest.workspace = true

@@ -14,6 +14,9 @@ rand.workspace = true
 irys-utils = { path = "../utils" }
 irys-types = { path = "../../types" }
 
+[dev-dependencies]
+workspace-hack.workspace = true
+
 [features]
 default = []
 telemetry = ["irys-utils/telemetry"]

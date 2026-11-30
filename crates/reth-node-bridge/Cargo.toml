@@ -34,6 +34,7 @@ alloy-genesis.workspace = true
 alloy-evm.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 jsonrpsee = { workspace = true, features = ["server"] }

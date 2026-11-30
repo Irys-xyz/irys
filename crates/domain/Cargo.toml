@@ -48,6 +48,7 @@ semver.workspace = true
 crc32c = "0.6.8"
 
 [dev-dependencies]
+workspace-hack.workspace = true
 test-log.workspace = true
 assert_matches = "1.5.0"
 rstest.workspace = true

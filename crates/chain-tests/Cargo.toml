@@ -46,6 +46,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 # Only needed by test modules themselves (gated behind #[cfg(test)])
 alloy-consensus.workspace = true
 alloy-contract.workspace = true

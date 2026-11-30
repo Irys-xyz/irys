@@ -29,5 +29,8 @@ tracing.workspace = true
 tracing-error.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+workspace-hack.workspace = true
+
 [lints]
 workspace = true

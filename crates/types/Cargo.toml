@@ -75,6 +75,7 @@ proptest.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 test-fuzz.workspace = true
 rstest.workspace = true
 pretty_assertions.workspace = true

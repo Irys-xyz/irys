@@ -43,6 +43,7 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 irys-testing-utils.workspace = true
 proptest.workspace = true
 rstest.workspace = true

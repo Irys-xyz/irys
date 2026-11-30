@@ -11,6 +11,7 @@ openssl.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
 rstest.workspace = true
 proptest.workspace = true
 test-log.workspace = true

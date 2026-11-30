@@ -313,6 +313,9 @@ jobs:
       - name: cargo unused deps
         run: cargo xtask unused-deps
 
+      - name: workspace-hack up to date
+        run: cargo xtask workspace-hack
+
       - name: sccache stats
         if: always()
         continue-on-error: true

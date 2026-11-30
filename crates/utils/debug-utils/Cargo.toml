@@ -15,6 +15,8 @@ irys-types = { workspace = true, features = ["test-utils"] }
 reth-node-core.workspace = true
 hex.workspace = true
 
+[dev-dependencies]
+workspace-hack.workspace = true
 
 [lints]
 workspace = true
