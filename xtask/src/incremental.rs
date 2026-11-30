@@ -24,8 +24,9 @@
 //! caches of each other; that only keeps more. A unit in use whose last compile has no recorded
 //! end (it failed or still runs) keeps each cache of its crate: its cache can be from an earlier
 //! compile. The units in use are those of the unit prune (`prune::units_in_use`). With no live
-//! usage record, only the age counts. When the fingerprints of a profile cannot be read, the pass
-//! deletes nothing in that profile.
+//! usage record, only the age counts. When the units in use of a profile are not known (a
+//! fingerprint cannot be read, or `.fingerprint` does not resolve inside the target directory),
+//! the pass deletes nothing in that profile.
 //!
 //! # Compilers that run during the prune
 //!
@@ -83,6 +84,8 @@ use std::time::{Duration, SystemTime};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
+
+use crate::prune::UnitsInUse;
 
 /// What one incremental prune pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -142,12 +145,14 @@ fn prune_target(
     for (profile, incremental) in
         incremental_dirs(&target, &target_dir, device, &mut report.failures)?
     {
-        let compiles = in_use
-            .get(&profile)
-            .map(|units| compiles_in_use(&profile, units))
-            .transpose();
+        let compiles = match in_use.get(&profile) {
+            // No live usage record names this profile.
+            None => Ok(Vec::new()),
+            Some(UnitsInUse::Known(units)) => compiles_in_use(&profile, units),
+            Some(UnitsInUse::Unknown) => Err(io::Error::other("the units in use are not known")),
+        };
         let compiles = match compiles {
-            Ok(compiles) => compiles.unwrap_or_default(),
+            Ok(compiles) => compiles,
             // Without them the pass cannot know which caches to keep.
             Err(e) => {
                 let fingerprints = profile.join(".fingerprint");
@@ -1090,6 +1095,26 @@ mod tests {
 
         assert_eq!(report.pruned_caches, 1);
         assert!(is_empty(&dir));
+    }
+
+    #[test]
+    fn deletes_nothing_in_a_profile_whose_fingerprints_are_outside_the_target_dir() {
+        let tmp = TempDirBuilder::new().build();
+        let elsewhere = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        // The unit prune does not read these fingerprints, so the units in use are not known.
+        symlink(elsewhere.path(), profile.join(".fingerprint")).unwrap();
+        let artifact = profile.join(format!("deps/libirys_types-{UNIT_HASH}.rmeta"));
+        fs::write(&artifact, b"").unwrap();
+        let dir = cache(&profile.join("incremental"), "irys_actors-3ghi", 3 * DAY);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        assert_eq!(report.pruned_caches, 0);
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(dir.join(SESSION).exists());
     }
 
     #[test]

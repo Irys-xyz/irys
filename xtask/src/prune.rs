@@ -403,7 +403,11 @@ pub fn prune_unused_units(
         return Ok(report);
     }
 
-    for (profile, uplifted) in recorded_profiles(&target_dir, &used)? {
+    for recorded in recorded_profiles(&target_dir, &used)? {
+        let profile = recorded.path;
+        let Some(uplifted) = recorded.uplifted else {
+            continue;
+        };
         for unit_dir in UNIT_DIRS {
             prune_deps_units(
                 &profile.join(unit_dir),
@@ -427,12 +431,22 @@ pub fn prune_unused_units(
     Ok(report)
 }
 
-/// Each profile directory that has a `deps/` file in `used`, with its uplifted closure. A profile
-/// that the unit prune must not touch is left out. `target_dir` is canonical.
+/// A profile directory that has a `deps/` file in a live usage record.
+struct RecordedProfile {
+    path: PathBuf,
+    /// The uplifted closure. `None` for a profile that the unit prune must not touch: the profile
+    /// or its `.fingerprint` does not resolve inside the target dir.
+    uplifted: Option<HashSet<String>>,
+    /// `true` when a file or directory of the closure could not be read, so `uplifted` can lack
+    /// units.
+    unread: bool,
+}
+
+/// Each profile directory that has a `deps/` file in `used`. `target_dir` is canonical.
 fn recorded_profiles(
     target_dir: &Path,
     used: &HashSet<PathBuf>,
-) -> io::Result<Vec<(PathBuf, HashSet<String>)>> {
+) -> io::Result<Vec<RecordedProfile>> {
     let deps_dirs: HashSet<&Path> = used
         .iter()
         .filter_map(|p| p.parent())
@@ -445,43 +459,68 @@ fn recorded_profiles(
         };
         // `dir` came from a resolved usage path, so this profile should already lie inside
         // the target. Resolve it again and refuse it when it does not.
+        let refused = |path: &Path| RecordedProfile {
+            path: path.to_path_buf(),
+            uplifted: None,
+            unread: false,
+        };
         let profile = match profile.canonicalize() {
             Ok(profile) if profile.starts_with(target_dir) => profile,
-            Ok(profile) => {
+            Ok(resolved) => {
                 tracing::debug!(
-                    profile = %profile.display(),
+                    profile = %resolved.display(),
                     "skip profile: resolves outside the target dir"
                 );
+                profiles.push(refused(profile));
                 continue;
             }
             Err(e) => {
                 tracing::debug!(profile = %profile.display(), "skip profile: {e}");
+                profiles.push(refused(profile));
                 continue;
             }
         };
         // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
         // the uplifted roots alone would drop dependency units the graph would have kept.
-        let Some(uplifted) = uplifted_closure(&profile, target_dir)? else {
+        let mut unread = false;
+        let Some(uplifted) = closure_of_uplifted(&profile, target_dir, &mut unread)? else {
             tracing::debug!(
                 profile = %profile.display(),
                 "skip profile: fingerprint dir is not inside the target"
             );
+            profiles.push(refused(&profile));
             continue;
         };
         tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
-        profiles.push((profile, uplifted));
+        profiles.push(RecordedProfile {
+            path: profile,
+            uplifted: Some(uplifted),
+            unread,
+        });
     }
     Ok(profiles)
+}
+
+/// What is known about the units in use in one profile directory.
+pub(crate) enum UnitsInUse {
+    /// The hashes of the units in use.
+    Known(HashSet<String>),
+    /// The units in use could not be read in full. A caller that keeps what is in use must keep
+    /// all of the profile.
+    Unknown,
 }
 
 /// The hashes of the units in use, for each profile directory: the units that a live usage record
 /// names, and the uplifted closure. These are the units the unit prune keeps without a look at
 /// their age. Empty when no usage record is live. `target_dir` is canonical. Nothing is deleted: the
 /// unit prune removes expired records.
+///
+/// A profile is [`UnitsInUse::Unknown`] when it is one that the unit prune does not touch, or
+/// when a file or directory of its uplifted closure could not be read.
 pub(crate) fn units_in_use(
     target_dir: &Path,
     unused_before: SystemTime,
-) -> io::Result<std::collections::HashMap<PathBuf, HashSet<String>>> {
+) -> io::Result<std::collections::HashMap<PathBuf, UnitsInUse>> {
     let used = live_usage(
         &target_dir.join(USAGE_DIR),
         target_dir,
@@ -489,15 +528,22 @@ pub(crate) fn units_in_use(
         false,
     )?;
     let mut in_use = std::collections::HashMap::new();
-    for (profile, mut hashes) in recorded_profiles(target_dir, &used)? {
-        hashes.extend(
-            used.iter()
-                .filter(|path| path.starts_with(&profile))
-                .filter_map(|path| path.file_name()?.to_str())
-                .filter_map(unit_id)
-                .map(|id| unit_hash(id).to_owned()),
-        );
-        in_use.insert(profile, hashes);
+    for recorded in recorded_profiles(target_dir, &used)? {
+        let profile = recorded.path;
+        let units = match recorded.uplifted.filter(|_| !recorded.unread) {
+            Some(mut hashes) => {
+                hashes.extend(
+                    used.iter()
+                        .filter(|path| path.starts_with(&profile))
+                        .filter_map(|path| path.file_name()?.to_str())
+                        .filter_map(unit_id)
+                        .map(|id| unit_hash(id).to_owned()),
+                );
+                UnitsInUse::Known(hashes)
+            }
+            None => UnitsInUse::Unknown,
+        };
+        in_use.insert(profile, units);
     }
     Ok(in_use)
 }
@@ -563,12 +609,39 @@ fn prune_orphan_fingerprints(
 /// roots would drop dependency units the graph would have kept. A symlink that resolves inside
 /// `target_dir` is walked. A missing fingerprint directory still returns only the uplifted roots.
 pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<HashSet<String>>> {
+    closure_of_uplifted(profile, target_dir, &mut false)
+}
+
+/// [`uplifted_closure`]. `unread` is set when a file or directory of the closure could not be
+/// read: the closure can then lack units.
+fn closure_of_uplifted(
+    profile: &Path,
+    target_dir: &Path,
+    unread: &mut bool,
+) -> io::Result<Option<HashSet<String>>> {
     use std::os::unix::fs::MetadataExt as _;
+    // A directory that is missing or is a symlink has no files to read.
+    let files_in = |dir: &Path, unread: &mut bool| match open_real_dir(dir) {
+        Ok(Some(entries)) => entries
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry.path()),
+                Err(_) => {
+                    *unread = true;
+                    None
+                }
+            })
+            .collect(),
+        Ok(None) => Vec::new(),
+        Err(_) => {
+            *unread = true;
+            Vec::new()
+        }
+    };
     let mut fingerprints = profile.join(".fingerprint");
     // Hashed unit files: libraries and binaries in `deps/`, examples in `examples/`.
     let mut by_inode = std::collections::HashMap::new();
     for dir in UNIT_DIRS {
-        for path in fingerprint_files(&profile.join(dir)) {
+        for path in files_in(&profile.join(dir), unread) {
             if let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(unit_id) {
                 let meta = fs::metadata(&path)?;
                 by_inode.insert((meta.dev(), meta.ino()), unit_hash(id).to_owned());
@@ -578,13 +651,18 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
     // Uplifted files are the unhashed names (`target/debug/irys`, `examples/dupsort`).
     let mut roots = Vec::new();
     for dir in [profile.to_path_buf(), profile.join("examples")] {
-        for path in fingerprint_files(&dir) {
+        for path in files_in(&dir, unread) {
             let uplifted_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| unit_id(n).is_none());
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    // A symlink to a file that is gone is not an uplifted file.
+                    *unread |= e.kind() != io::ErrorKind::NotFound;
+                    continue;
+                }
             };
             if uplifted_name
                 && meta.is_file()
@@ -633,13 +711,18 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
         unit_dirs.iter().map(|d| (unit_hash(d), d)).collect();
     let mut by_hash = std::collections::HashMap::new();
     for unit in &unit_dirs {
-        for file in fingerprint_files(&fingerprints.join(unit)) {
+        for file in files_in(&fingerprints.join(unit), unread) {
             let is_hash_file = file
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.contains('.') && !n.starts_with("dep-"));
-            if is_hash_file && let Ok(hash) = fs::read_to_string(&file) {
-                by_hash.insert(hash.trim().to_owned(), unit_hash(unit).to_owned());
+            if is_hash_file {
+                match fs::read_to_string(&file) {
+                    Ok(hash) => {
+                        by_hash.insert(hash.trim().to_owned(), unit_hash(unit).to_owned());
+                    }
+                    Err(_) => *unread = true,
+                }
             }
         }
     }
@@ -652,12 +735,15 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
         let Some(dir) = dir_of.get(unit.as_str()) else {
             continue;
         };
-        for file in fingerprint_files(&fingerprints.join(dir)) {
+        for file in files_in(&fingerprints.join(dir), unread) {
             if file.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let Ok(json) = fs::read(&file) else { continue };
-            let Ok(fingerprint) = serde_json::from_slice::<FingerprintDeps>(&json) else {
+            let fingerprint = fs::read(&file)
+                .ok()
+                .and_then(|json| serde_json::from_slice::<FingerprintDeps>(&json).ok());
+            let Some(fingerprint) = fingerprint else {
+                *unread = true;
                 continue;
             };
             for dep in fingerprint.deps {
