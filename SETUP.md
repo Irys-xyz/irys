@@ -33,7 +33,9 @@ Reth is a large git dependency. A few things make macOS in particular feel like 
 - **Local Reth checkout.** For Reth work, clone `irys-xyz/reth-irys` to `ext/reth`
   (gitignored) and uncomment the `path = "./ext/reth/..."` workspace deps in the
   root `Cargo.toml`. Path deps incrementally compile like workspace members; git
-  deps do not.
+  deps do not. `crates/workspace-hack` still names the git Reth, so with the
+  override test builds compile Reth twice and `cargo xtask workspace-hack` fails;
+  do not commit a workspace-hack regenerated with the override in place.
 
 `irys-types` does **not** depend on the umbrella `reth` crate. Its default `db`
 feature still pulls `reth-db` / mdbx-sys for Compact/Encode. Gateway (and any
@@ -57,7 +59,7 @@ You can optionally provide links to mounted filesystems, which will be automatic
 
 ## Logging
 The node supports [tracing_subscriber env_filter RUST_LOG directives](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives)\
-e.g `RUST_LOG="debug" cargo run --bin irys --release` will enable `debug` and higher level logging.
+e.g `RUST_LOG="debug" cargo run -p irys-node --bin irys --release` will enable `debug` and higher level logging.
 
 ## Notable configuration options
 These are the configuration options you *should* change when configuring a new node:

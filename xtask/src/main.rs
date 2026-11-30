@@ -1199,8 +1199,10 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
 const WORKSPACE_HACK: &str = "workspace-hack";
 
 /// Every member except the hack crate depends on it as a dev-dependency, and only as one. A
-/// missing line lets that member's tests build with their own feature set, which duplicates
-/// dependency builds. A normal or build dependency puts test-only features into release binaries.
+/// missing, optional or target-specific line lets that member's tests build with their own feature
+/// set, which duplicates dependency builds. A normal or build dependency puts test-only features
+/// into release binaries. The default members are all members but the hack crate, so a command
+/// without `-p` or `--workspace` does not put them into a binary either.
 fn check_workspace_hack_lines() -> eyre::Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
     let mut wrong = Vec::new();
@@ -1208,20 +1210,40 @@ fn check_workspace_hack_lines() -> eyre::Result<()> {
         if package.name.as_str() == WORKSPACE_HACK {
             continue;
         }
-        let kinds: Vec<_> = package
+        let lines: Vec<_> = package
             .dependencies
             .iter()
             .filter(|dep| dep.name == WORKSPACE_HACK)
-            .map(|dep| dep.kind)
             .collect();
-        if kinds != [cargo_metadata::DependencyKind::Development] {
-            wrong.push(format!("{} {kinds:?}", package.name));
+        let unifies = matches!(
+            lines.as_slice(),
+            [dep] if dep.kind == cargo_metadata::DependencyKind::Development
+                && dep.target.is_none()
+                && !dep.optional
+        );
+        if !unifies {
+            wrong.push(package.name.to_string());
         }
     }
     eyre::ensure!(
         wrong.is_empty(),
-        "put `workspace-hack.workspace = true` under [dev-dependencies], and nowhere else, in: {}",
+        "put `workspace-hack.workspace = true` under [dev-dependencies] (not optional, not \
+         target-specific), and nowhere else, in: {}",
         wrong.join(", ")
+    );
+    let not_default: Vec<String> = metadata
+        .workspace_packages()
+        .into_iter()
+        .filter(|package| {
+            let is_default = metadata.workspace_default_members.contains(&package.id);
+            is_default == (package.name.as_str() == WORKSPACE_HACK)
+        })
+        .map(|package| package.name.to_string())
+        .collect();
+    eyre::ensure!(
+        not_default.is_empty(),
+        "`default-members` in Cargo.toml must list every member but workspace-hack; fix: {}",
+        not_default.join(", ")
     );
     Ok(())
 }

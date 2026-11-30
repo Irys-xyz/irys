@@ -33,6 +33,44 @@ members = [
   "crates/tooling/multiversion-tests",
   "crates/tooling/sm-bench",
 ]
+# Every member but workspace-hack. A command without `-p` or `--workspace` (e.g. `cargo run --bin
+# irys`) then does not resolve the hack's test-only features into its binary.
+# `cargo xtask workspace-hack` checks this list.
+default-members = [
+  "crates/api-server",
+  "crates/domain",
+  "crates/vdf",
+  "crates/actors",
+  "crates/c",
+  "crates/chain",
+  "crates/node",
+  "crates/reth-node-bridge",
+  "crates/types",
+  "crates/packing",
+  "crates/database",
+  "crates/data-tree",
+  "crates/storage",
+  "crates/config",
+  "crates/efficient-sampling",
+  "xtask",
+  "crates/price-oracle",
+  "crates/cli",
+  "crates/p2p",
+  "crates/api-client",
+  "crates/reward-curve",
+  "crates/irys-reth",
+  "crates/utils/utils",
+  "crates/utils/debug-utils",
+  "crates/utils/testing-utils",
+  "crates/utils/nextest-monitor",
+  "crates/packing-worker",
+  "crates/tui",
+  "crates/macros/integer-tagged",
+  "crates/macros/diag-slow",
+  "crates/chain-tests",
+  "crates/tooling/multiversion-tests",
+  "crates/tooling/sm-bench",
+]
 resolver = "2"
 
 [workspace.package]
