@@ -8,7 +8,7 @@ rust-version.workspace = true
 nodit.workspace = true
 eyre.workspace = true
 serde_json.workspace = true
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 irys-database.workspace = true
@@ -22,6 +22,7 @@ reth-db.workspace = true
 test-utils = []
 
 [dev-dependencies]
+irys-types = { workspace = true, features = ["test-utils"] }
 workspace-hack.workspace = true
 irys-storage = { workspace = true, features = ["test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }

@@ -241,8 +241,6 @@ fn is_test_only(feature: &str) -> bool {
 /// after review: it ships test code in the node. A version bump of a listed crate needs the new
 /// version here.
 const RELEASE_ALLOWED: &[(&str, &str)] = &[
-    // irys-chain and irys-storage depend on irys-types with `test-utils`.
-    ("irys-types@0.1.0", "test-utils"),
     // Several workspace crates turn on `alloy-primitives/arbitrary`.
     ("alloy-primitives@1.5.7", "arbitrary"),
     ("indexmap@2.13.0", "arbitrary"),
@@ -555,12 +553,10 @@ mod tests {
             ]
         );
         assert!(has_hack);
-        assert!(is_allowed(&(
-            "irys-types@0.1.0".into(),
-            "test-utils".into()
-        )));
+        assert!(is_allowed(&("ruint@1.17.2".into(), "proptest".into())));
+        assert!(!is_allowed(&("ruint@1.16.0".into(), "proptest".into())));
         assert!(!is_allowed(&(
-            "irys-types@0.2.0".into(),
+            "irys-types@0.1.0".into(),
             "test-utils".into()
         )));
     }
