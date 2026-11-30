@@ -59,6 +59,9 @@ pub struct PartitionMiningServiceInner {
     should_mine: bool,
     difficulty: U256,
     ranges: Ranges,
+    /// The partition `ranges` was built for. A different partition (a reset
+    /// or a new assignment) starts a fresh rotation.
+    ranges_partition: Option<irys_types::H256>,
     steps_guard: VdfStateReadonly,
     /// Consensus database for a tx path the index does not store.
     tx_path_db: Option<DatabaseProvider>,
@@ -196,6 +199,7 @@ impl PartitionMiningServiceInner {
             should_mine: start_mining,
             difficulty: initial_difficulty,
             ranges: fresh_ranges(geometry),
+            ranges_partition: None,
             steps_guard,
             tx_path_db,
             tx_path_pool: tx_path_pool.map(TxPathPool),
@@ -291,6 +295,15 @@ impl PartitionMiningServiceInner {
         seed: &irys_types::H256,
         partition_hash: &irys_types::H256,
     ) -> eyre::Result<u64> {
+        // The rotation and its cache belong to one partition. After a change
+        // they would answer for the old one, so start over; the next step
+        // rebuilds from its reset step.
+        if self.ranges_partition != Some(*partition_hash) {
+            if self.ranges_partition.is_some() {
+                self.ranges = fresh_ranges(self.geometry);
+            }
+            self.ranges_partition = Some(*partition_hash);
+        }
         let next_ranges_step = self.ranges.last_step_num + 1; // next consecutive step expected to be calculated by ranges
         // Fast path only for the exact next step. A gap, or a step behind the
         // iterator, rebuilds the rotation. Advancing a rewound iterator mines a
@@ -1237,6 +1250,33 @@ mod tests {
             "post-reanchor recall range must equal a rebuild from the corrected steps"
         );
         assert_eq!(inner.ranges.last_step_num, 4);
+    }
+
+    /// A new partition on the module starts a fresh rotation: the next
+    /// consecutive step answers as a miner that only ever mined that
+    /// partition, not from the old partition's rotation or cache.
+    #[test]
+    fn partition_change_restarts_the_rotation() {
+        let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(1);
+        for step in 1..=3_u64 {
+            vdf_state
+                .write()
+                .unwrap()
+                .store_step(Seed(H256::repeat_byte(0xA0 + step as u8)), step);
+        }
+        let other = H256::repeat_byte(0x99);
+        assert_ne!(other, partition_hash);
+
+        let mut inner = recall_inner(&config, Arc::clone(&storage_module), Arc::clone(&vdf_state));
+        for step in 1..=3_u64 {
+            inner.test_get_recall_range(step, H256::repeat_byte(step as u8), partition_hash);
+        }
+        // A miner that starts on the new partition at step 3.
+        let mut oracle = recall_inner(&config, storage_module, Arc::clone(&vdf_state));
+        let expected = oracle.test_get_recall_range(3, H256::repeat_byte(3), other);
+
+        let got = inner.test_get_recall_range(3, H256::repeat_byte(3), other);
+        assert_eq!(got, expected, "the old partition's rotation answered");
     }
 
     /// A step behind the rotation iterator must rebuild. The oracle only
