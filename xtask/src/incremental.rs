@@ -72,6 +72,9 @@ pub struct IncrementalPruneReport {
     /// cache is not counted, and one with more links inside it is counted once. A file that shares
     /// blocks with another file (a reflink) is counted in full.
     pub removed_bytes: u64,
+    /// The directories that the pass could not read and the caches that it could not delete, each
+    /// with the error. The pass continued with the next one.
+    pub failures: Vec<String>,
 }
 
 /// Remove every `incremental/<crate>-<hash>/` directory of the cargo profiles of `target_dir`
@@ -81,36 +84,65 @@ pub struct IncrementalPruneReport {
 ///
 /// `target_dir` itself may be a symlink. Below it, no symlink is followed: not at the triple, the
 /// profile, the `incremental` directory or a cache directory, and not inside a cache.
-pub fn prune_incremental(
+///
+/// An error at one directory or cache goes into the report, and the pass continues with the next
+/// one. When the units in use cannot be read, the pass deletes nothing.
+pub fn prune_incremental(target_dir: &Path, unused_before: SystemTime) -> IncrementalPruneReport {
+    let mut report = IncrementalPruneReport::default();
+    if let Err(e) = prune_target(target_dir, unused_before, &mut report) {
+        report.failures.push(failure(target_dir, &e));
+    }
+    report
+}
+
+fn failure(path: &Path, error: &io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+fn prune_target(
     target_dir: &Path,
     unused_before: SystemTime,
-) -> io::Result<IncrementalPruneReport> {
-    let mut report = IncrementalPruneReport::default();
+    report: &mut IncrementalPruneReport,
+) -> io::Result<()> {
     let target_dir = match target_dir.canonicalize() {
         Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let Some(target) = open_real_dir(CWD, &target_dir)? else {
-        return Ok(report);
+        return Ok(());
     };
     let in_use = crate::prune::units_in_use(&target_dir, unused_before)?;
-    for (profile, incremental) in incremental_dirs(&target, &target_dir)? {
+    for (profile, incremental) in incremental_dirs(&target, &target_dir, &mut report.failures)? {
         let compiles = in_use
             .get(&profile)
             .map(|units| compiles_in_use(&profile, units))
             .unwrap_or_default();
-        let mut names = entry_names(&incremental)?;
+        let incremental_path = profile.join("incremental");
+        let mut names = match entry_names(&incremental) {
+            Ok(names) => names,
+            Err(e) => {
+                report.failures.push(failure(&incremental_path, &e));
+                continue;
+            }
+        };
         // Leftovers first: a cache cannot take the name of a leftover that still exists.
         names.sort_by_key(|name| !is_tombstone(name));
         for name in names {
-            if let Some(bytes) = prune_entry(&incremental, &name, unused_before, &compiles)? {
-                report.removed_dirs += 1;
-                report.removed_bytes += bytes;
+            match prune_entry(&incremental, &name, unused_before, &compiles) {
+                Ok(Some(bytes)) => {
+                    report.removed_dirs += 1;
+                    report.removed_bytes += bytes;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let cache = incremental_path.join(OsStr::from_bytes(name.to_bytes()));
+                    report.failures.push(failure(&cache, &e));
+                }
             }
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Remove the cache `name` in `incremental` when it is unused. Returns the bytes removed, or
@@ -297,43 +329,60 @@ fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>>
 /// caches, for example the rustdoc output of a module with that name. A cargo target directory
 /// inside `target` (`target/rust-analyzer`) is left alone: its builds are not xtask runs, so no
 /// usage record shows which of its units are in use.
-fn incremental_dirs(target: &OwnedFd, target_dir: &Path) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
+///
+/// An entry of `target` that cannot be read goes into `failures`, and the scan continues.
+fn incremental_dirs(
+    target: &OwnedFd,
+    target_dir: &Path,
+    failures: &mut Vec<String>,
+) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
+    let mut found = Vec::new();
+    for name in entry_names(target)? {
+        let path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
+        if let Err(e) = profile_incremental_dirs(target, &name, &path, &mut found) {
+            failures.push(failure(&path, &e));
+        }
+    }
+    Ok(found)
+}
+
+/// Add to `found` the `incremental` directory of the entry `name` of the target directory when it
+/// is a profile, or of each profile in it when it is a target triple. `path` is the path of the
+/// entry.
+fn profile_incremental_dirs(
+    target: &OwnedFd,
+    name: &CStr,
+    path: &Path,
+    found: &mut Vec<(PathBuf, OwnedFd)>,
+) -> io::Result<()> {
     let has = |dir: &OwnedFd, name: &CStr| {
         rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
     };
-    let mut found = Vec::new();
     let mut add = |profile: &OwnedFd, path: PathBuf| -> io::Result<()> {
         if let Some(incremental) = open_real_dir(profile, c"incremental")? {
             found.push((path, incremental));
         }
         Ok(())
     };
-    for name in entry_names(target)? {
-        let Some(level1) = open_real_dir(target, &name)? else {
-            continue;
-        };
-        let level1_path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
-        if has(&level1, c"CACHEDIR.TAG") {
-            tracing::debug!(dir = %level1_path.display(), "not scanned: another cargo target dir");
-            continue;
-        }
-        if has(&level1, c".fingerprint") {
-            add(&level1, level1_path)?;
-            continue;
-        }
-        // `<triple>/<profile>` for `--target` builds.
-        for name in entry_names(&level1)? {
-            if let Some(level2) = open_real_dir(&level1, &name)?
-                && has(&level2, c".fingerprint")
-            {
-                add(
-                    &level2,
-                    level1_path.join(OsStr::from_bytes(name.to_bytes())),
-                )?;
-            }
+    let Some(level1) = open_real_dir(target, name)? else {
+        return Ok(());
+    };
+    if has(&level1, c"CACHEDIR.TAG") {
+        tracing::debug!(dir = %path.display(), "not scanned: another cargo target dir");
+        return Ok(());
+    }
+    if has(&level1, c".fingerprint") {
+        return add(&level1, path.to_path_buf());
+    }
+    // `<triple>/<profile>` for `--target` builds.
+    for name in entry_names(&level1)? {
+        if let Some(level2) = open_real_dir(&level1, &name)?
+            && has(&level2, c".fingerprint")
+        {
+            add(&level2, path.join(OsStr::from_bytes(name.to_bytes())))?;
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// Open the directory `name` in `parent`. `None` when it is missing, is a symlink or is not a
@@ -466,7 +515,7 @@ mod tests {
         let old = cache(&inc, "irys_types-1abc", 3 * DAY);
         let recent = cache(&inc, "irys_types-2def", Duration::from_secs(60));
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert_eq!(report.removed_bytes, 1000);
@@ -494,7 +543,7 @@ mod tests {
         age(&dir.join("s-next"), 3 * DAY);
         age(&dir, 3 * DAY);
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert_eq!(report.removed_bytes, 1000);
@@ -510,7 +559,7 @@ mod tests {
         fs::create_dir(dir.join("s-new-working")).unwrap();
         age(&dir, 3 * DAY);
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(dir.exists());
@@ -537,13 +586,13 @@ mod tests {
             held.lock().unwrap();
         }
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(dir.join("s-session/query-cache.bin").exists());
 
         drop(held);
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!dir.exists());
@@ -555,7 +604,7 @@ mod tests {
         let inc = tmp.path().join("debug/incremental");
         let leftover = cache(&inc, "irys_types-1abc.xtask-prune", Duration::from_secs(60));
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!leftover.exists());
@@ -573,16 +622,26 @@ mod tests {
             return;
         }
 
-        prune_incremental(tmp.path(), day_ago()).unwrap_err();
+        let other = cache(&inc, "irys_actors-3ghi", 3 * DAY);
 
-        // rustc does not read the renamed directory, so it cannot use a cache with missing files.
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        // The pass names the cache that it could not delete, and still removes the other one.
         let renamed = inc.join("irys_types-1abc.xtask-prune");
+        let [failure] = report.failures.as_slice() else {
+            panic!("expected one failure, got {:?}", report.failures);
+        };
+        let named = inc.canonicalize().unwrap().join("irys_types-1abc: ");
+        assert!(failure.starts_with(named.to_str().unwrap()), "{failure}");
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!other.exists());
+        // rustc does not read the renamed directory, so it cannot use a cache with missing files.
         assert!(!dir.exists());
         assert!(renamed.join("s-session/query-cache.bin").exists());
 
         let writable = fs::Permissions::from_mode(0o755);
         fs::set_permissions(renamed.join("s-session"), writable).unwrap();
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!renamed.exists());
@@ -604,7 +663,7 @@ mod tests {
             3 * DAY,
         );
         let opened = open_real_dir(CWD, &target).unwrap().unwrap();
-        let scanned = incremental_dirs(&opened, &target).unwrap();
+        let scanned = incremental_dirs(&opened, &target, &mut Vec::new()).unwrap();
         fs::rename(target.join("debug"), target.join("moved")).unwrap();
         symlink(elsewhere.path(), target.join("debug")).unwrap();
 
@@ -625,7 +684,7 @@ mod tests {
         symlink(&outside, dir.join("s-session/link")).unwrap();
         age(&dir.join("s-session"), 3 * DAY);
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!dir.exists());
@@ -668,7 +727,7 @@ mod tests {
         let dir = cache(&profile.join("incremental"), cache_name, DURING);
         crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(dir.exists());
@@ -687,7 +746,7 @@ mod tests {
         let other_crate = cache(&inc, "irys_actors-3ghi", DURING);
         crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 3);
         assert!(!before.exists() && !after.exists() && !other_crate.exists());
@@ -700,7 +759,7 @@ mod tests {
         unit(&profile, "lib-irys_types", STARTED, ENDED);
         let dir = cache(&profile.join("incremental"), "irys_types-1abc", DURING);
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!dir.exists());
@@ -715,7 +774,7 @@ mod tests {
         let dir = cache(&profile.join("incremental"), "irys_types-1abc", 2 * DAY);
         crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(dir.exists());
@@ -765,7 +824,7 @@ mod tests {
         assert_eq!(locks, 1);
         age(cache, 3 * DAY);
 
-        let report = prune_incremental(&tmp.path().join("target"), day_ago()).unwrap();
+        let report = prune_incremental(&tmp.path().join("target"), day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!cache.exists());
@@ -779,8 +838,36 @@ mod tests {
             .join("wasm32-unknown-unknown/release/incremental");
         let old = cache(&inc, "bundles-4jkl", 3 * DAY);
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_does_not_stop_the_pass() {
+        let tmp = TempDirBuilder::new().build();
+        let old = cache(
+            &tmp.path().join("debug/incremental"),
+            "irys_types-1abc",
+            3 * DAY,
+        );
+        let closed = tmp.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&closed).is_ok() {
+            // This user (root) can read a directory without permissions.
+            return;
+        }
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        let [failure] = report.failures.as_slice() else {
+            panic!("expected one failure, got {:?}", report.failures);
+        };
+        let named = closed.canonicalize().unwrap();
+        assert!(failure.starts_with(named.to_str().unwrap()), "{failure}");
         assert_eq!(report.removed_dirs, 1);
         assert!(!old.exists());
     }
@@ -797,7 +884,7 @@ mod tests {
         );
         fs::write(nested.join("CACHEDIR.TAG"), b"").unwrap();
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(old.exists());
@@ -815,7 +902,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         age(&dir, 3 * DAY);
 
-        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+        let report = prune_incremental(tmp.path(), day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(dir.exists());
@@ -834,7 +921,7 @@ mod tests {
         fs::create_dir_all(target.join("release/incremental")).unwrap();
         symlink(&outside, target.join("release/incremental/linked-6pqr")).unwrap();
 
-        let report = prune_incremental(&target, day_ago()).unwrap();
+        let report = prune_incremental(&target, day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(outside.join("s-session/query-cache.bin").exists());
@@ -858,7 +945,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = prune_incremental(&target, day_ago()).unwrap();
+        let report = prune_incremental(&target, day_ago());
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(outside.exists());
@@ -872,7 +959,7 @@ mod tests {
         let link = tmp.path().join("target");
         symlink(&real, &link).unwrap();
 
-        let report = prune_incremental(&link, day_ago()).unwrap();
+        let report = prune_incremental(&link, day_ago());
 
         assert_eq!(report.removed_dirs, 1);
         assert!(!old.exists());
@@ -881,7 +968,7 @@ mod tests {
     #[test]
     fn missing_target_dir_is_a_no_op() {
         let tmp = TempDirBuilder::new().build();
-        let report = prune_incremental(&tmp.path().join("absent"), day_ago()).unwrap();
+        let report = prune_incremental(&tmp.path().join("absent"), day_ago());
         assert_eq!(report, IncrementalPruneReport::default());
     }
 }

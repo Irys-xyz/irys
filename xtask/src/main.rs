@@ -1343,6 +1343,9 @@ fn report_prune(
             caches.removed_bytes / (1024 * 1024)
         );
     }
+    for failure in &caches.failures {
+        eprintln!("Warning: incremental cache not pruned: {failure}");
+    }
 }
 
 /// The exclusive lock, or `None` when another xtask run holds the shared lock.
@@ -1405,13 +1408,7 @@ fn prune_after_run(
             prune::UnitPruneReport::default()
         }
     };
-    let caches = match incremental::prune_incremental(target_dir, unused_before) {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("Warning: incremental cache prune failed: {e}");
-            incremental::IncrementalPruneReport::default()
-        }
-    };
+    let caches = incremental::prune_incremental(target_dir, unused_before);
     report_prune(&executables, &units, &caches, true);
 }
 
@@ -1448,8 +1445,20 @@ fn run_cargo_then_prune(
 /// usage records; incremental caches by age, except those of the units in use. `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
 fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
-    let workspace_root = metadata.workspace_root.as_std_path();
-    let target_dir = metadata.target_directory.as_std_path();
+    manual_prune(
+        metadata.workspace_root.as_std_path(),
+        metadata.target_directory.as_std_path(),
+        window,
+    )
+}
+
+/// The two passes do not depend on each other: a failure in one does not stop the other, and
+/// each prints its report. The result is an error when a pass could not do all of its work.
+fn manual_prune(
+    workspace_root: &std::path::Path,
+    target_dir: &std::path::Path,
+    window: &PruneWindow,
+) -> eyre::Result<()> {
     let _prune_lock = match lock_for_prune(target_dir)? {
         Some(lock) => lock,
         None => {
@@ -1462,21 +1471,25 @@ fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
         window.prune_grace_minutes,
         window.prune_unused_days,
     );
-    let recorded = prune::prune_recorded(workspace_root, target_dir, keep_after, unused_before)?;
+    let recorded = prune::prune_recorded(workspace_root, target_dir, keep_after, unused_before);
     // Incremental caches are never needed for a correct build, so they go with or without records.
-    let caches = incremental::prune_incremental(target_dir, unused_before)?;
-    match recorded {
-        None => {
-            println!("No live usage records; no compilation units pruned.");
-            report_prune(
-                &prune::PruneReport::default(),
-                &prune::UnitPruneReport::default(),
-                &caches,
-                false,
-            );
-        }
-        Some(report) => report_prune(&report.executables, &report.units, &caches, false),
+    let caches = incremental::prune_incremental(target_dir, unused_before);
+    if matches!(recorded, Ok(None)) {
+        println!("No live usage records; no compilation units pruned.");
     }
+    let units = recorded.as_ref().ok().and_then(Option::as_ref);
+    report_prune(
+        units.map_or(&prune::PruneReport::default(), |report| &report.executables),
+        units.map_or(&prune::UnitPruneReport::default(), |report| &report.units),
+        &caches,
+        false,
+    );
+    recorded.map_err(|e| eyre::eyre!("unit prune failed: {e}"))?;
+    eyre::ensure!(
+        caches.failures.is_empty(),
+        "{} incremental cache(s) or directories not pruned",
+        caches.failures.len()
+    );
     Ok(())
 }
 
@@ -2100,6 +2113,48 @@ mod coverage_mismatch_tests {
             other => panic!("expected prune, got {other:?}"),
         }
         assert!(Args::try_parse_from(["xtask", "prune", "--no-prune"]).is_err());
+    }
+
+    #[test]
+    fn manual_prune_runs_the_cache_pass_when_the_unit_pass_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDirBuilder::new().build();
+        let target = tmp.path().join("target");
+        let deps = target.join("debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        let age = |path: &std::path::Path| {
+            let file = fs::File::open(path).unwrap();
+            file.set_modified(three_days_ago).unwrap();
+        };
+        let used = deps.join("libused-0123456789abcdef.rmeta");
+        let unused = deps.join("libunused-fedcba9876543210.rmeta");
+        for unit in [&used, &unused] {
+            fs::write(unit, b"").unwrap();
+            age(unit);
+        }
+        prune::record_usage(&target, "check", &[used]).unwrap();
+        fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+        let cache = target.join("debug/incremental/unused-1abc");
+        fs::create_dir_all(&cache).unwrap();
+        age(&cache);
+        // The unit pass cannot delete the unused unit from a read-only directory.
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(deps.join("probe"), b"").is_ok() {
+            // This user (root) can write to a read-only directory, so the unit pass cannot fail.
+            return;
+        }
+        let window = PruneWindow {
+            prune_grace_minutes: DEFAULT_PRUNE_GRACE_MINUTES,
+            prune_unused_days: DEFAULT_PRUNE_UNUSED_DAYS,
+        };
+
+        let result = manual_prune(tmp.path(), &target, &window);
+
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert!(unused.exists());
+        assert!(!cache.exists());
     }
 
     #[test]
