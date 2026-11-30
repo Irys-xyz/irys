@@ -12,6 +12,18 @@
 //! cargo finds up to date does not touch it. Deleting a cache never makes a build wrong; it only
 //! costs one non-incremental compile of that crate.
 //!
+//! # Caches of units in use
+//!
+//! A unit in use that stays up to date has an old cache, and its next edit needs that cache. So
+//! an old cache is kept when a unit in use wrote it. The cache name has rustc's hash of
+//! `-C metadata`, which is not the hash in cargo's file names, so the name does not show the
+//! unit. The times do: cargo writes `invoked.timestamp` in the unit's `.fingerprint` directory
+//! before it starts rustc, and the fingerprint JSON after rustc ends, and rustc writes the cache
+//! between the two. A cache is kept when a unit in use of the same crate has that time span around
+//! the last write of the cache. Two units of one crate that compiled at the same time keep the
+//! caches of each other; that only keeps more. The units in use are those of the unit prune
+//! ([`crate::prune::units_in_use`]). With no live usage record, only the age counts.
+//!
 //! # Compilers that run during the prune
 //!
 //! A plain `cargo` build or rust-analyzer does not take the xtask run lock, so rustc can use a
@@ -35,10 +47,12 @@
 //! check, rename and delete is relative to an open directory. A directory that is swapped for a
 //! symlink during the pass cannot move a delete to another tree.
 
-use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rustix::fd::{AsFd, OwnedFd};
@@ -59,7 +73,7 @@ pub struct IncrementalPruneReport {
 
 /// Remove every `incremental/<crate>-<hash>/` directory under `target_dir` (both
 /// `<profile>/incremental` and `<triple>/<profile>/incremental`) last written before
-/// `unused_before`, unless a compiler holds one of its session locks.
+/// `unused_before`, unless a unit in use wrote it or a compiler holds one of its session locks.
 ///
 /// `target_dir` itself may be a symlink. Below it, no symlink is followed: not at the triple, the
 /// profile, the `incremental` directory or a cache directory, and not inside a cache.
@@ -76,12 +90,17 @@ pub fn prune_incremental(
     let Some(target) = open_real_dir(CWD, &target_dir)? else {
         return Ok(report);
     };
-    for incremental in incremental_dirs(&target)? {
+    let in_use = crate::prune::units_in_use(&target_dir, unused_before)?;
+    for (profile, incremental) in incremental_dirs(&target, &target_dir)? {
+        let compiles = in_use
+            .get(&profile)
+            .map(|units| compiles_in_use(&profile, units))
+            .unwrap_or_default();
         let mut names = entry_names(&incremental)?;
         // Leftovers first: a cache cannot take the name of a leftover that still exists.
         names.sort_by_key(|name| !is_tombstone(name));
         for name in names {
-            if let Some(bytes) = prune_entry(&incremental, &name, unused_before)? {
+            if let Some(bytes) = prune_entry(&incremental, &name, unused_before, &compiles)? {
                 report.removed_dirs += 1;
                 report.removed_bytes += bytes;
             }
@@ -96,6 +115,7 @@ fn prune_entry(
     incremental: &OwnedFd,
     name: &CStr,
     unused_before: SystemTime,
+    compiles: &[Compile],
 ) -> io::Result<Option<u64>> {
     let Some(cache) = open_real_dir(incremental, name)? else {
         return Ok(None);
@@ -105,7 +125,7 @@ fn prune_entry(
         return remove_dir(incremental, name, &cache).map(Some);
     }
     let mut locks = SessionLocks::new();
-    if !is_unused(&cache, name, unused_before, &mut locks)? {
+    if !is_unused(&cache, name, unused_before, compiles, &mut locks)? {
         return Ok(None);
     }
     let mut tombstone = name.to_bytes().to_vec();
@@ -114,7 +134,7 @@ fn prune_entry(
     rustix::fs::renameat(incremental, name, incremental, &tombstone)?;
     // A compiler that started between the checks and the rename has its session in the renamed
     // directory, and its lock is not in `locks`. No compiler can start there after the rename.
-    if !is_unused(&cache, name, unused_before, &mut locks)? {
+    if !is_unused(&cache, name, unused_before, compiles, &mut locks)? {
         match rustix::fs::renameat(incremental, &tombstone, incremental, name) {
             Ok(()) => return Ok(None),
             // The compiler made the cache directory again after the rename. Nothing uses the
@@ -130,18 +150,27 @@ fn prune_entry(
 /// its lock.
 type SessionLocks = HashMap<CString, OwnedFd>;
 
-/// `true` when rustc last wrote `cache` before `unused_before` and no compiler holds a session
-/// lock in it. Then `locks` holds every session lock of the cache.
+/// `true` when rustc last wrote `cache` before `unused_before`, no unit in use wrote it and no
+/// compiler holds a session lock in it. Then `locks` holds every session lock of the cache.
 fn is_unused(
     cache: &OwnedFd,
     name: &CStr,
     unused_before: SystemTime,
+    compiles: &[Compile],
     locks: &mut SessionLocks,
 ) -> io::Result<bool> {
-    // The age goes first: a lock that this pass takes makes a compiler ignore that session, and
+    // The locks go last: a lock that this pass takes makes a compiler ignore that session, and
     // a cache in use must not lose a session that way.
-    if last_written(cache)? >= unused_before {
+    let written = last_written(cache)?;
+    if written >= unused_before {
         tracing::debug!(cache = ?name, "keeping incremental cache: written recently");
+        return Ok(false);
+    }
+    let crate_name = name.to_str().ok().and_then(|name| name.rsplit_once('-'));
+    if let Some((crate_name, _)) = crate_name
+        && compiles.iter().any(|c| c.wrote(crate_name, written))
+    {
+        tracing::debug!(cache = ?name, "keeping incremental cache: a unit in use wrote it");
         return Ok(false);
     }
     for lock_name in entry_names(cache)? {
@@ -155,6 +184,71 @@ fn is_unused(
         locks.insert(lock_name, lock);
     }
     Ok(true)
+}
+
+/// The last compile of one unit in use.
+struct Compile {
+    /// The fingerprint file stems of the unit (`lib-irys_types`, `bin-irys`), with `_` for `-`.
+    /// A stem ends with the crate name.
+    targets: Vec<String>,
+    /// When cargo started rustc.
+    started: SystemTime,
+    /// When cargo recorded the end of the compile. `None` when the compile failed or still runs.
+    ended: Option<SystemTime>,
+}
+
+impl Compile {
+    /// `true` when this compile can have written, at `written`, the cache of `crate_name`.
+    fn wrote(&self, crate_name: &str, written: SystemTime) -> bool {
+        self.started <= written
+            && self.ended.is_none_or(|ended| written <= ended)
+            && self.targets.iter().any(|target| {
+                target
+                    .strip_suffix(crate_name)
+                    .is_some_and(|kind| kind.is_empty() || kind.ends_with('_'))
+            })
+    }
+}
+
+/// The last compile of each unit of `profile` whose hash is in `units`, from its `.fingerprint`
+/// directory. These files only decide that a cache is kept, so they are read by path. A unit
+/// whose files cannot be read keeps nothing.
+fn compiles_in_use(profile: &Path, units: &HashSet<String>) -> Vec<Compile> {
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let mut compiles = Vec::new();
+    for unit in fs::read_dir(profile.join(".fingerprint"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let in_use = unit
+            .file_name()
+            .to_str()
+            .and_then(|name| name.rsplit_once('-'))
+            .is_some_and(|(_, hash)| units.contains(hash));
+        let Some(started) = modified(&unit.path().join("invoked.timestamp")).filter(|_| in_use)
+        else {
+            continue;
+        };
+        let mut targets = Vec::new();
+        let mut ended = None;
+        for file in fs::read_dir(unit.path()).into_iter().flatten().flatten() {
+            if let Some(target) = file
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+            {
+                targets.push(target.replace('-', "_"));
+                ended = ended.max(modified(&file.path()));
+            }
+        }
+        compiles.push(Compile {
+            targets,
+            started,
+            ended: ended.filter(|ended| *ended >= started),
+        });
+    }
+    compiles
 }
 
 /// rustc names a session lock `s-<timestamp>-<random>.lock`.
@@ -191,15 +285,17 @@ fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>>
     }
 }
 
-/// The `incremental` directories one or two levels below `target`.
-fn incremental_dirs(target: &OwnedFd) -> io::Result<Vec<OwnedFd>> {
+/// The `incremental` directories one or two levels below `target`, each with the path of its
+/// profile directory. `target_dir` is the path of `target`.
+fn incremental_dirs(target: &OwnedFd, target_dir: &Path) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
     let mut found = Vec::new();
     for name in entry_names(target)? {
         let Some(level1) = open_real_dir(target, &name)? else {
             continue;
         };
+        let level1_path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
         if let Some(direct) = open_real_dir(&level1, c"incremental")? {
-            found.push(direct);
+            found.push((level1_path, direct));
             continue;
         }
         // `<triple>/<profile>/incremental` for `--target` builds.
@@ -208,7 +304,7 @@ fn incremental_dirs(target: &OwnedFd) -> io::Result<Vec<OwnedFd>> {
                 continue;
             };
             if let Some(nested) = open_real_dir(&level2, c"incremental")? {
-                found.push(nested);
+                found.push((level1_path.join(OsStr::from_bytes(name.to_bytes())), nested));
             }
         }
     }
@@ -294,11 +390,14 @@ fn remove_entries(dir: &OwnedFd) -> io::Result<u64> {
 mod tests {
     use super::*;
     use irys_testing_utils::TempDirBuilder;
-    use std::fs;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-    use std::path::PathBuf;
 
     const DAY: Duration = Duration::from_secs(86_400);
+    /// The last compile of the unit in use started `STARTED` ago and ended `ENDED` ago. `DURING`
+    /// is between the two.
+    const STARTED: Duration = Duration::from_secs(3 * 86_400 + 120);
+    const DURING: Duration = Duration::from_secs(3 * 86_400 + 60);
+    const ENDED: Duration = Duration::from_secs(3 * 86_400);
 
     fn age(path: &Path, by: Duration) {
         let then = SystemTime::now() - by;
@@ -446,11 +545,12 @@ mod tests {
             "irys_types-1abc",
             3 * DAY,
         );
-        let scanned = incremental_dirs(&open_real_dir(CWD, &target).unwrap().unwrap()).unwrap();
+        let opened = open_real_dir(CWD, &target).unwrap().unwrap();
+        let scanned = incremental_dirs(&opened, &target).unwrap();
         fs::rename(target.join("debug"), target.join("moved")).unwrap();
         symlink(elsewhere.path(), target.join("debug")).unwrap();
 
-        let removed = prune_entry(&scanned[0], c"irys_types-1abc", day_ago()).unwrap();
+        let removed = prune_entry(&scanned[0].1, c"irys_types-1abc", day_ago(), &[]).unwrap();
 
         assert_eq!(removed, Some(1000));
         assert!(outside.join("s-session/query-cache.bin").exists());
@@ -472,6 +572,95 @@ mod tests {
         assert_eq!(report.removed_dirs, 1);
         assert!(!dir.exists());
         assert!(outside.join("s-session/query-cache.bin").exists());
+    }
+
+    const UNIT_HASH: &str = "0123456789abcdef";
+
+    /// A unit of package `irys-types` in `profile` with the fingerprint file `<target>.json`:
+    /// cargo started rustc `started` ago and the compile ended `finished` ago. Returns the
+    /// unit's file in `deps/`.
+    fn unit(profile: &Path, target: &str, started: Duration, finished: Duration) -> PathBuf {
+        let fingerprint = profile.join(format!(".fingerprint/irys-types-{UNIT_HASH}"));
+        fs::create_dir_all(&fingerprint).unwrap();
+        for (file, by) in [
+            ("invoked.timestamp".to_owned(), started),
+            (format!("{target}.json"), finished),
+        ] {
+            fs::write(fingerprint.join(&file), b"{}").unwrap();
+            age(&fingerprint.join(&file), by);
+        }
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        let artifact = profile.join(format!("deps/libirys_types-{UNIT_HASH}.rmeta"));
+        fs::write(&artifact, b"").unwrap();
+        artifact
+    }
+
+    #[rstest::rstest]
+    #[case::library("lib-irys_types", "irys_types-1abc")]
+    #[case::binary("bin-irys-node", "irys_node-1abc")]
+    #[case::build_script("build-script-build-script-build", "build_script_build-1abc")]
+    fn keeps_an_old_cache_of_a_unit_that_a_live_usage_record_names(
+        #[case] target: &str,
+        #[case] cache_name: &str,
+    ) {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        // The unit is up to date, so cargo has not started rustc for three days.
+        let artifact = unit(&profile, target, STARTED, ENDED);
+        let dir = cache(&profile.join("incremental"), cache_name, DURING);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn removes_an_old_cache_that_no_unit_in_use_wrote() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        let artifact = unit(&profile, "lib-irys_types", STARTED, ENDED);
+        let inc = profile.join("incremental");
+        // The same crate, but not written while the unit in use was compiled: units with another
+        // hash wrote these.
+        let before = cache(&inc, "irys_types-1abc", 5 * DAY);
+        let after = cache(&inc, "irys_types-2def", 2 * DAY);
+        let other_crate = cache(&inc, "irys_actors-3ghi", DURING);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report.removed_dirs, 3);
+        assert!(!before.exists() && !after.exists() && !other_crate.exists());
+    }
+
+    #[test]
+    fn removes_an_old_cache_when_no_usage_record_is_live() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        unit(&profile, "lib-irys_types", STARTED, ENDED);
+        let dir = cache(&profile.join("incremental"), "irys_types-1abc", DURING);
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn keeps_an_old_cache_written_after_a_compile_that_did_not_end() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        // The last compile failed: cargo started rustc after it last wrote the fingerprint.
+        let artifact = unit(&profile, "lib-irys_types", 3 * DAY, 5 * DAY);
+        let dir = cache(&profile.join("incremental"), "irys_types-1abc", 2 * DAY);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(dir.exists());
     }
 
     /// The names and the lock protocol belong to rustc. This test fails when a toolchain changes

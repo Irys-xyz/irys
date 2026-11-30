@@ -34,7 +34,8 @@ struct PruneWindow {
     prune_grace_minutes: u64,
     /// Keep a compilation unit that no recent xtask build recorded, and that the latest plain
     /// `cargo build` / `cargo run` does not use, for this many days after cargo last wrote it.
-    /// Also keep an incremental cache for this many days after rustc last wrote it.
+    /// Also keep an incremental cache for this many days after rustc last wrote it. The cache of
+    /// a unit in use is kept at any age.
     #[clap(long, env = "XTASK_PRUNE_UNUSED_DAYS", default_value_t = DEFAULT_PRUNE_UNUSED_DAYS)]
     prune_unused_days: u64,
 }
@@ -1444,7 +1445,7 @@ fn run_cargo_then_prune(
 }
 
 /// `cargo xtask prune`: the same deletion as a build command, with no compile. Units are pruned from
-/// usage records; incremental caches by age alone. `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
+/// usage records; incremental caches by age, except those of the units in use. `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
 fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
     let workspace_root = metadata.workspace_root.as_std_path();

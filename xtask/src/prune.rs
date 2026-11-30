@@ -393,41 +393,7 @@ pub fn prune_unused_units(
         return Ok(report);
     }
 
-    let deps_dirs: HashSet<&Path> = used
-        .iter()
-        .filter_map(|p| p.parent())
-        .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
-        .collect();
-    for dir in deps_dirs {
-        let Some(profile) = dir.parent() else {
-            continue;
-        };
-        // `dir` came from a resolved usage path, so this profile should already lie inside
-        // the target. Resolve it again and refuse it when it does not.
-        let profile = match profile.canonicalize() {
-            Ok(profile) if profile.starts_with(&target_dir) => profile,
-            Ok(profile) => {
-                tracing::debug!(
-                    profile = %profile.display(),
-                    "skip profile: resolves outside the target dir"
-                );
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(profile = %profile.display(), "skip profile: {e}");
-                continue;
-            }
-        };
-        // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
-        // the uplifted roots alone would drop dependency units the graph would have kept.
-        let Some(uplifted) = uplifted_closure(&profile, &target_dir)? else {
-            tracing::debug!(
-                profile = %profile.display(),
-                "skip profile: fingerprint dir is not inside the target"
-            );
-            continue;
-        };
-        tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
+    for (profile, uplifted) in recorded_profiles(&target_dir, &used)? {
         for unit_dir in UNIT_DIRS {
             prune_deps_units(
                 &profile.join(unit_dir),
@@ -449,6 +415,75 @@ pub fn prune_unused_units(
         prune_orphan_fingerprints(&profile, &target_dir, &uplifted, unused_before, &mut report)?;
     }
     Ok(report)
+}
+
+/// Each profile directory that has a `deps/` file in `used`, with its uplifted closure. A profile
+/// that the unit prune must not touch is left out. `target_dir` is canonical.
+fn recorded_profiles(
+    target_dir: &Path,
+    used: &HashSet<PathBuf>,
+) -> io::Result<Vec<(PathBuf, HashSet<String>)>> {
+    let deps_dirs: HashSet<&Path> = used
+        .iter()
+        .filter_map(|p| p.parent())
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
+        .collect();
+    let mut profiles = Vec::new();
+    for dir in deps_dirs {
+        let Some(profile) = dir.parent() else {
+            continue;
+        };
+        // `dir` came from a resolved usage path, so this profile should already lie inside
+        // the target. Resolve it again and refuse it when it does not.
+        let profile = match profile.canonicalize() {
+            Ok(profile) if profile.starts_with(target_dir) => profile,
+            Ok(profile) => {
+                tracing::debug!(
+                    profile = %profile.display(),
+                    "skip profile: resolves outside the target dir"
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!(profile = %profile.display(), "skip profile: {e}");
+                continue;
+            }
+        };
+        // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
+        // the uplifted roots alone would drop dependency units the graph would have kept.
+        let Some(uplifted) = uplifted_closure(&profile, target_dir)? else {
+            tracing::debug!(
+                profile = %profile.display(),
+                "skip profile: fingerprint dir is not inside the target"
+            );
+            continue;
+        };
+        tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
+        profiles.push((profile, uplifted));
+    }
+    Ok(profiles)
+}
+
+/// The hashes of the units in use, for each profile directory: the units that a live usage record
+/// names, and the uplifted closure. These are the units the unit prune keeps without a look at
+/// their age. Empty when no usage record is live. `target_dir` is canonical.
+pub(crate) fn units_in_use(
+    target_dir: &Path,
+    unused_before: SystemTime,
+) -> io::Result<std::collections::HashMap<PathBuf, HashSet<String>>> {
+    let used = live_usage(&target_dir.join(USAGE_DIR), target_dir, unused_before)?;
+    let mut in_use = std::collections::HashMap::new();
+    for (profile, mut hashes) in recorded_profiles(target_dir, &used)? {
+        hashes.extend(
+            used.iter()
+                .filter(|path| path.starts_with(&profile))
+                .filter_map(|path| path.file_name()?.to_str())
+                .filter_map(unit_id)
+                .map(|id| unit_hash(id).to_owned()),
+        );
+        in_use.insert(profile, hashes);
+    }
+    Ok(in_use)
 }
 
 /// Remove `.fingerprint` dirs whose unit has no files left in `deps/` or `build/`, such as those an
