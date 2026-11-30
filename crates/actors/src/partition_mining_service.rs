@@ -918,13 +918,13 @@ impl PartitionMiningServiceInner {
         let end = leaf.offset();
         let rem = end % chunk_size;
         let span = if rem == 0 { chunk_size } else { rem };
-        let Some(partition_hash) = self.storage_module.partition_hash() else {
+        // Hash and packing are one assignment. Two reads can pair a new
+        // hash with the packing of the assignment that was just replaced.
+        let Some(assignment) = self.storage_module.partition_assignment() else {
             return false;
         };
-        // No assignment means no packing. The chunk cannot bind.
-        let Some(packing) = self.storage_module.packing() else {
-            return false;
-        };
+        let partition_hash = assignment.partition_hash;
+        let packing = assignment.packing;
         let mut entropy = Vec::with_capacity(chunk_size);
         compute_entropy(
             packing,
