@@ -247,7 +247,7 @@ impl CpuPackingImpl {
 
     fn compute_each(self, ids: &[ChunkId], iterations: u32, out: &mut [Vec<u8>]) {
         for (id, buf) in ids.iter().zip(out.iter_mut()) {
-            capacity_single::compute_entropy_chunk(
+            capacity_single::compute_entropy_chunk_portable(
                 IrysAddress::from(id.mining_address),
                 id.partition_offset as std::ffi::c_ulong,
                 id.partition_hash,

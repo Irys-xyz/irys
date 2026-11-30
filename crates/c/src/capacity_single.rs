@@ -1,3 +1,4 @@
+use crate::entropy_batch::{self, ChunkId, CpuPackingImpl, Scratch};
 use irys_types::IrysAddress;
 use sha2::{
     Digest as _, Sha256, compress256,
@@ -62,8 +63,54 @@ pub fn compute_seed_hash(
 /// Performs the entropy packing for the specified chunk offset, partition, and mining address
 /// defaults to `[CONFIG.packing_sha_1_5_S]`, returns entropy chunk in `out_entropy_chunk` parameter.
 /// Precondition: `out_entropy_chunk` should have at least `chunk_size` capacity
+///
+/// Computes one chunk with the lowest latency this CPU allows, for callers that need a specific
+/// chunk now (block validation, unpacking, data sync): the single-chain SHA-NI path for the
+/// consensus chunk size when the CPU has SHA-NI, else [`compute_entropy_chunk_portable`]. Bulk
+/// packing, which wants throughput, uses `entropy_batch` with a tuned multi-chunk
+/// implementation instead.
 #[inline]
 pub fn compute_entropy_chunk(
+    mining_address: IrysAddress,
+    partition_chunk_offset: std::ffi::c_ulong,
+    partition_hash: [u8; SHA_HASH_SIZE],
+    iterations: u32,
+    chunk_size: usize,
+    out_entropy_chunk: &mut Vec<u8>,
+    irys_chain_id: u64,
+) {
+    let single = CpuPackingImpl::ShaNiX1;
+    if chunk_size == entropy_batch::CHUNK_SIZE && single.available() {
+        #[cfg_attr(
+            not(windows),
+            expect(clippy::useless_conversion, reason = "c_ulong is u32 on Windows")
+        )]
+        let offset = u64::from(partition_chunk_offset);
+        let id = ChunkId::new(mining_address, partition_hash, irys_chain_id, offset);
+        single.compute(
+            core::slice::from_ref(&id),
+            iterations,
+            core::slice::from_mut(out_entropy_chunk),
+            &mut Scratch::default(),
+        );
+        return;
+    }
+    compute_entropy_chunk_portable(
+        mining_address,
+        partition_chunk_offset,
+        partition_hash,
+        iterations,
+        chunk_size,
+        out_entropy_chunk,
+        irys_chain_id,
+    );
+}
+
+/// [`compute_entropy_chunk`] through `sha2` for any chunk size and CPU. `sha2` itself uses
+/// SHA-NI or the ARMv8 SHA instructions when present; the specialised paths are faster because
+/// they skip its per-hash byte-order and call overhead. Also the oracle the specialised paths
+/// are tested against.
+pub fn compute_entropy_chunk_portable(
     mining_address: IrysAddress,
     partition_chunk_offset: std::ffi::c_ulong,
     partition_hash: [u8; SHA_HASH_SIZE],
@@ -241,18 +288,24 @@ mod tests {
         #[case] expected: &str,
     ) {
         let chunk_size = 256 * 1024;
-        let mut chunk = Vec::with_capacity(chunk_size);
-        compute_entropy_chunk(
-            kat_address(),
-            offset as std::ffi::c_ulong,
-            kat_partition_hash(),
-            iterations,
-            chunk_size,
-            &mut chunk,
-            chain_id,
-        );
-        assert_eq!(chunk.len(), chunk_size);
-        assert_eq!(hex(&Sha256::digest(&chunk)), expected);
+        // The dispatched path (SHA-NI x1 where available) and the portable one.
+        for compute in [
+            compute_entropy_chunk,
+            capacity_single::compute_entropy_chunk_portable,
+        ] {
+            let mut chunk = Vec::with_capacity(chunk_size);
+            compute(
+                kat_address(),
+                offset as std::ffi::c_ulong,
+                kat_partition_hash(),
+                iterations,
+                chunk_size,
+                &mut chunk,
+                chain_id,
+            );
+            assert_eq!(chunk.len(), chunk_size);
+            assert_eq!(hex(&Sha256::digest(&chunk)), expected);
+        }
     }
 
     /// Chunk sizes that are not a multiple of 32 (test configs only) keep the original output:

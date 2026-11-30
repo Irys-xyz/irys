@@ -22,7 +22,7 @@ fn ids(n: usize) -> Vec<ChunkId> {
 
 fn reference(id: &ChunkId, iterations: u32) -> Vec<u8> {
     let mut out = Vec::new();
-    capacity_single::compute_entropy_chunk(
+    capacity_single::compute_entropy_chunk_portable(
         IrysAddress::from(id.mining_address),
         id.partition_offset as std::ffi::c_ulong,
         id.partition_hash,
