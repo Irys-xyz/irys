@@ -1472,10 +1472,27 @@ pub enum EntropyRejection {
 /// next open recovers exactly as from a crash. The operator must look at the
 /// drive before restarting. Tests assert the [`DriveFault`] error instead of
 /// reaching this.
+///
+/// The message goes to stderr in one non-blocking write: no tracing
+/// subscriber, lock or full pipe can delay the abort. A message that does
+/// not fit is lost; the abort is not.
 pub fn stop_node_for_drive_fault(message: &str) -> ! {
-    error!("{message}");
-    write_fault_message(&mut std::io::stderr(), message);
+    write_without_blocking(2, &format!("{message}\n"));
     std::process::abort()
+}
+
+/// One `write(2)` of `text` to `fd` after setting `O_NONBLOCK` on it. Never
+/// waits and never panics; a short or failed write is ignored.
+fn write_without_blocking(fd: libc::c_int, text: &str) {
+    // SAFETY: `fcntl` and `write` on a caller-provided descriptor with a
+    // valid buffer and length; their results are only inspected.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let _ = libc::write(fd, text.as_ptr().cast(), text.len());
+    }
 }
 
 /// Stops the node when a drive transition unwinds. One is declared right
@@ -1546,12 +1563,6 @@ type QueuedRepairs = (
     BTreeSet<PartitionChunkOffset>,
     Vec<Interval<PartitionChunkOffset>>,
 );
-
-/// Best effort: a failed write (a closed or full stderr) must not panic and
-/// unwind before the abort, which would run drop flushes on the faulted drive.
-fn write_fault_message(out: &mut impl std::io::Write, message: &str) {
-    let _ = writeln!(out, "{message}");
-}
 
 /// Defines how chunk data is processed and stored
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -15922,19 +15933,32 @@ mod tests {
         Ok(())
     }
 
-    /// A failed stderr write before the drive-fault abort does not panic.
+    /// The drive-fault message write returns at once when the descriptor
+    /// cannot take it (a full pipe nobody reads).
     #[test]
-    fn fault_message_ignores_a_failed_write() {
-        struct Broken;
-        impl std::io::Write for Broken {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    fn fault_message_write_never_blocks() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: a valid two-element array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let [read_end, write_end] = fds;
+        let chunk = "x".repeat(4096);
+        // Fill the pipe; nothing reads it.
+        write_without_blocking(write_end, "");
+        loop {
+            // SAFETY: valid buffer and length on an open descriptor.
+            let wrote = unsafe { libc::write(write_end, chunk.as_ptr().cast(), chunk.len()) };
+            if wrote < 0 {
+                break;
             }
         }
-        write_fault_message(&mut Broken, "storage module 0: drive fault");
+        let started = Instant::now();
+        write_without_blocking(write_end, "storage module 0: drive fault\n");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // SAFETY: closing descriptors this test opened.
+        unsafe {
+            libc::close(read_end);
+            libc::close(write_end);
+        }
     }
 
     /// A completion that copied the map before rollback must not write that
