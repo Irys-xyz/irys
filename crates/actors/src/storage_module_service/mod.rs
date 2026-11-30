@@ -576,16 +576,15 @@ impl StorageModuleServiceInner {
                 .map(|module| (module.id, module.clone()))
                 .collect()
         };
-        let indexed = self.block_index.read().get_item(update.epoch_height);
-        let epoch_indexed = indexed
-            .as_ref()
-            .is_some_and(|item| item.block_hash == update.epoch_block_hash);
         // Not indexed yet: apply it again once it is. Indexed under another
-        // hash: an orphaned branch, never applied destructively.
+        // hash: an orphaned branch, never applied destructively. Each drive's
+        // worker checks the index again under its recovery gate.
+        let indexed = self.block_index.read().get_item(update.epoch_height);
         self.unindexed = indexed.is_none().then(|| update.clone());
         let UnindexedUpdate {
             assignments,
             epoch_height,
+            epoch_block_hash,
             in_sync,
             ..
         } = update;
@@ -603,7 +602,7 @@ impl StorageModuleServiceInner {
 
         for decision in &verdict.decisions {
             let module = &modules[&ids[decision.id]];
-            self.apply_decision(module, decision, epoch_height, epoch_indexed)
+            self.apply_decision(module, decision, epoch_height, epoch_block_hash)
                 .await?;
         }
         self.warn_if_assigned_without_mining(&modules);
@@ -703,7 +702,7 @@ impl StorageModuleServiceInner {
         module: &Arc<StorageModule>,
         decision: &DriveDecision,
         epoch_height: u64,
-        epoch_indexed: bool,
+        epoch_block_hash: H256,
     ) -> Result<(), DriveFault> {
         let next = match &decision.action {
             DriveAction::Idle => {
@@ -715,9 +714,18 @@ impl StorageModuleServiceInner {
         };
         let stamp_v2 = decision.stamp_v2;
         let drive = Arc::clone(module);
+        let block_index = self.block_index.clone();
         // `hold` aborts on a panic before its lock is released. A cancelled
         // task is a drive fault the message boundary stops on.
         let held = match tokio::task::spawn_blocking(move || {
+            // The shared recovery gate keeps a partition recovery from
+            // truncating the block index until `hold` returns, so the epoch
+            // checked here is still indexed when a destructive move runs.
+            let _gate = drive.lock_index_recovery_shared();
+            let epoch_indexed = block_index
+                .read()
+                .get_item(epoch_height)
+                .is_some_and(|item| item.block_hash == epoch_block_hash);
             drive.hold(next, epoch_height, stamp_v2, epoch_indexed)
         })
         .await
