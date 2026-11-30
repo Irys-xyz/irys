@@ -68,6 +68,9 @@ const TOMBSTONE_SUFFIX: &str = ".xtask-prune";
 pub struct IncrementalPruneReport {
     /// `<crate>-<hash>` cache directories removed.
     pub removed_dirs: usize,
+    /// The sum of the lengths of the removed files. A file with a hard link outside the removed
+    /// cache is not counted, and one with more links inside it is counted once. A file that shares
+    /// blocks with another file (a reflink) is counted in full.
     pub removed_bytes: u64,
 }
 
@@ -387,8 +390,8 @@ fn remove_dir(parent: &OwnedFd, name: &CStr, dir: &OwnedFd) -> io::Result<u64> {
     Ok(bytes)
 }
 
-/// Delete everything in `dir`. A symlink is unlinked, not followed. Returns the sum of the file
-/// lengths.
+/// Delete everything in `dir`. A symlink is unlinked, not followed. Returns the sum of the lengths
+/// of the files whose last hard link this removed.
 fn remove_entries(dir: &OwnedFd) -> io::Result<u64> {
     let mut bytes = 0;
     for name in entry_names(dir)? {
@@ -402,7 +405,11 @@ fn remove_entries(dir: &OwnedFd) -> io::Result<u64> {
             bytes += remove_dir(dir, &name, &child)?;
         } else {
             rustix::fs::unlinkat(dir, &name, AtFlags::empty())?;
-            bytes += stat_int::<_, u64>(stat.st_size);
+            // The bytes of a file with another hard link stay in use. When all its links are in
+            // the cache, the last one to go has a link count of 1.
+            if stat_int::<_, u64>(stat.st_nlink) == 1 {
+                bytes += stat_int::<_, u64>(stat.st_size);
+            }
         }
     }
     Ok(bytes)
@@ -466,6 +473,31 @@ mod tests {
         assert!(!old.exists());
         assert!(recent.exists());
         assert!(!inc.join("irys_types-1abc.xtask-prune").exists());
+    }
+
+    #[test]
+    fn counts_a_hard_linked_file_once_and_only_when_its_last_link_goes() {
+        let tmp = TempDirBuilder::new().build();
+        let inc = tmp.path().join("debug/incremental");
+        let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
+        // rustc hard-links the files of the old session into the new one.
+        fs::create_dir(dir.join("s-next")).unwrap();
+        fs::hard_link(
+            dir.join("s-session/query-cache.bin"),
+            dir.join("s-next/query-cache.bin"),
+        )
+        .unwrap();
+        // This file keeps a link outside the cache, so its bytes stay in use.
+        fs::write(dir.join("s-next/shared.o"), vec![0_u8; 500]).unwrap();
+        fs::hard_link(dir.join("s-next/shared.o"), tmp.path().join("shared.o")).unwrap();
+        age(&dir.join("s-session"), 3 * DAY);
+        age(&dir.join("s-next"), 3 * DAY);
+        age(&dir, 3 * DAY);
+
+        let report = prune_incremental(tmp.path(), day_ago()).unwrap();
+
+        assert_eq!(report.removed_dirs, 1);
+        assert_eq!(report.removed_bytes, 1000);
     }
 
     #[test]
