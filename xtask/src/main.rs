@@ -1453,7 +1453,8 @@ fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
 }
 
 /// The two passes do not depend on each other: a failure in one does not stop the other, and
-/// each prints its report. The result is an error when a pass could not do all of its work.
+/// each prints its report. A directory or file that a pass could not read or delete is a
+/// warning, not an error of the command: the rest of the work is done.
 fn manual_prune(
     workspace_root: &std::path::Path,
     target_dir: &std::path::Path,
@@ -1484,12 +1485,9 @@ fn manual_prune(
         &caches,
         false,
     );
-    recorded.map_err(|e| eyre::eyre!("unit prune failed: {e}"))?;
-    eyre::ensure!(
-        caches.failures.is_empty(),
-        "{} incremental cache(s) or directories not pruned",
-        caches.failures.len()
-    );
+    if let Err(e) = recorded {
+        eprintln!("Warning: unit prune failed: {e}");
+    }
     Ok(())
 }
 
@@ -2152,7 +2150,8 @@ mod coverage_mismatch_tests {
         let result = manual_prune(tmp.path(), &target, &window);
 
         fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(result.is_err());
+        // The failure of the unit pass is a warning.
+        assert!(result.is_ok());
         assert!(unused.exists());
         assert!(!cache.exists());
     }

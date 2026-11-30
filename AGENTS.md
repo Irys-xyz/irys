@@ -84,8 +84,8 @@ Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang, gmp
   `target/rust-analyzer`, has no usage records, so its caches are deleted by age alone: a crate
   that rust-analyzer has not compiled for a day loses its cache there. A cache that a
   compiler uses during the prune is kept: the prune takes rustc's session locks (rules in
-  `xtask/src/incremental.rs`). `cargo xtask prune` exits with an error when it could not read or
-  delete something; it still does the rest of the work and prints what it removed. A deleted cache costs one non-incremental compile of that crate; the
+  `xtask/src/incremental.rs`). When a prune cannot read or delete something, it prints a
+  warning, does the rest of the work and prints what it removed; `cargo xtask prune` still exits 0. A deleted cache costs one non-incremental compile of that crate; the
   build stays correct. If another build sharing this target dir fails on a
   missing artifact — nextest `No such file or directory` launching a test binary, rustc
   `can't find crate` or `extern location ... does not exist`, or a build that keeps recompiling
