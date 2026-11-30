@@ -393,7 +393,7 @@ mod relative_path_tests {
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(3),
         };
-        module.hold(Some(next), 7, false)?;
+        module.hold(Some(next), 7, false, true)?;
         drop(module);
 
         let stored = PackingParams::from_toml(dir.join(PACKING_PARAMS_FILE_NAME))?;

@@ -53,6 +53,9 @@ pub enum StorageModuleServiceMessage {
         assignments: Arc<Vec<PartitionAssignment>>,
         /// The snapshot's epoch height. Verdicts are judged on it.
         epoch_height: u64,
+        /// The snapshot's epoch block. A destructive transition applies only
+        /// once the block index holds this block at `epoch_height`.
+        epoch_block_hash: H256,
         /// The node was in sync with the network head when the epoch was
         /// processed. Only then is the packing file of a drive that is ours
         /// stamped as v2 (a v1 file, another
@@ -82,6 +85,7 @@ impl StorageModuleServiceMessage {
         Self::PartitionAssignmentsUpdated {
             assignments: Arc::new(snapshot.get_partition_assignments(miner)),
             epoch_height: snapshot.epoch_height,
+            epoch_block_hash: snapshot.epoch_block.block_hash,
             in_sync,
             applied: None,
         }
@@ -95,11 +99,13 @@ impl StorageModuleServiceMessage {
             Self::PartitionAssignmentsUpdated {
                 assignments,
                 epoch_height,
+                epoch_block_hash,
                 in_sync,
                 ..
             } => Self::PartitionAssignmentsUpdated {
                 assignments,
                 epoch_height,
+                epoch_block_hash,
                 in_sync,
                 applied: Some(tx),
             },
@@ -138,6 +144,10 @@ pub struct StorageModuleServiceInner {
     /// The non-mining warning was logged (see
     /// [`Self::warn_if_assigned_without_mining`]).
     non_mining_warned: bool,
+    /// The last update, while its epoch block is not in the block index
+    /// yet. Its destructive transitions were deferred; each tick applies it
+    /// again once the block is indexed. A newer update replaces it.
+    unindexed: Option<UnindexedUpdate>,
     /// Spans the packing channel did not accept. `tick` sends them until the
     /// channel accepts. A range stays one interval, so a full partition is not
     /// expanded into one repair offset per chunk.
@@ -229,6 +239,16 @@ pub(crate) enum PackSend {
     Rejected,
 }
 
+/// An assignment update, kept while its epoch block is not in the block
+/// index.
+#[derive(Clone, Debug)]
+struct UnindexedUpdate {
+    assignments: Arc<Vec<PartitionAssignment>>,
+    epoch_height: u64,
+    epoch_block_hash: H256,
+    in_sync: bool,
+}
+
 /// One span `tick` still has to send.
 ///
 /// `while_uninitialized` is a rollback or assignment repack: only offsets
@@ -281,6 +301,7 @@ impl StorageModuleServiceInner {
             index_heal_needs_retry: true, // force heal until first pass reports clean
             identity,
             last_decisions: HashMap::new(),
+            unindexed: None,
             last_unplaced: Vec::new(),
             non_mining_warned: false,
             pending_ranges: HashMap::new(),
@@ -322,13 +343,17 @@ impl StorageModuleServiceInner {
             StorageModuleServiceMessage::PartitionAssignmentsUpdated {
                 assignments,
                 epoch_height,
+                epoch_block_hash,
                 in_sync,
                 applied,
             } => {
                 self.handle_partition_assignments_update(
-                    assignments,
-                    epoch_height,
-                    in_sync,
+                    UnindexedUpdate {
+                        assignments,
+                        epoch_height,
+                        epoch_block_hash,
+                        in_sync,
+                    },
                     applied,
                 )
                 .await?
@@ -530,13 +555,13 @@ impl StorageModuleServiceInner {
     }
 
     /// Runs the drive verdict over the open modules and applies it. Only what
-    /// differs from a module's in-memory state is changed.
-    #[tracing::instrument(level = "trace", skip_all, err, fields(epoch.height = epoch_height))]
+    /// differs from a module's in-memory state is changed. Destructive
+    /// transitions wait until the epoch block is in the block index (see
+    /// [`StorageModule::hold`]).
+    #[tracing::instrument(level = "trace", skip_all, err, fields(epoch.height = update.epoch_height))]
     async fn handle_partition_assignments_update(
         &mut self,
-        assignments: Arc<Vec<PartitionAssignment>>,
-        epoch_height: u64,
-        in_sync: bool,
+        update: UnindexedUpdate,
         applied: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> eyre::Result<()> {
         let modules: BTreeMap<usize, Arc<StorageModule>> = {
@@ -546,6 +571,19 @@ impl StorageModuleServiceInner {
                 .map(|module| (module.id, module.clone()))
                 .collect()
         };
+        let indexed = self.block_index.read().get_item(update.epoch_height);
+        let epoch_indexed = indexed
+            .as_ref()
+            .is_some_and(|item| item.block_hash == update.epoch_block_hash);
+        // Not indexed yet: apply it again once it is. Indexed under another
+        // hash: an orphaned branch, never applied destructively.
+        self.unindexed = indexed.is_none().then(|| update.clone());
+        let UnindexedUpdate {
+            assignments,
+            epoch_height,
+            in_sync,
+            ..
+        } = update;
         let identity = self.identity;
         let (drives, ids) = self.runtime_drives(&modules);
         let inputs = VerdictInputs {
@@ -560,7 +598,8 @@ impl StorageModuleServiceInner {
 
         for decision in &verdict.decisions {
             let module = &modules[&ids[decision.id]];
-            self.apply_decision(module, decision, epoch_height).await?;
+            self.apply_decision(module, decision, epoch_height, epoch_indexed)
+                .await?;
         }
         self.warn_if_assigned_without_mining(&modules);
         if let Some(applied) = applied {
@@ -659,6 +698,7 @@ impl StorageModuleServiceInner {
         module: &Arc<StorageModule>,
         decision: &DriveDecision,
         epoch_height: u64,
+        epoch_indexed: bool,
     ) -> Result<(), DriveFault> {
         let next = match &decision.action {
             DriveAction::Idle => {
@@ -672,19 +712,28 @@ impl StorageModuleServiceInner {
         let drive = Arc::clone(module);
         // `hold` aborts on a panic before its lock is released. A cancelled
         // task is a drive fault the message boundary stops on.
-        let held =
-            match tokio::task::spawn_blocking(move || drive.hold(next, epoch_height, stamp_v2))
-                .await
-            {
-                Ok(held) => held?,
-                Err(join) => {
-                    return Err(module.drive_fault(
-                        "apply the drive transition",
-                        eyre::eyre!("the blocking task did not finish: {join}"),
-                    ));
-                }
-            };
+        let held = match tokio::task::spawn_blocking(move || {
+            drive.hold(next, epoch_height, stamp_v2, epoch_indexed)
+        })
+        .await
+        {
+            Ok(held) => held?,
+            Err(join) => {
+                return Err(module.drive_fault(
+                    "apply the drive transition",
+                    eyre::eyre!("the blocking task did not finish: {join}"),
+                ));
+            }
+        };
         match held {
+            Held::Deferred => {
+                info!(
+                    storage_module.id = module.id,
+                    epoch.height = epoch_height,
+                    "drive transition deferred until its epoch block is in the block index; the module is parked"
+                );
+                self.idle_module(module);
+            }
             Held::Kept => {}
             Held::Adopted => self.enqueue_uninitialized(module),
             // Entropy and Data stay. Send only a span the channel has not
@@ -713,6 +762,35 @@ impl StorageModuleServiceInner {
             }
         }
         Ok(())
+    }
+
+    /// Apply the deferred update again once its epoch block is in the block
+    /// index. A different block at that height means the update came from
+    /// an orphaned branch: it is dropped, and the canonical update that
+    /// replaced it decides.
+    async fn retry_unindexed(&mut self) -> eyre::Result<()> {
+        let Some(update) = &self.unindexed else {
+            return Ok(());
+        };
+        let Some(item) = self.block_index.read().get_item(update.epoch_height) else {
+            return Ok(());
+        };
+        let update = self.unindexed.take().expect("checked above");
+        if item.block_hash != update.epoch_block_hash {
+            info!(
+                epoch.height = update.epoch_height,
+                "deferred assignment update is not the indexed epoch block; dropped"
+            );
+            return Ok(());
+        }
+        self.apply_assignment(StorageModuleServiceMessage::PartitionAssignmentsUpdated {
+            assignments: update.assignments,
+            epoch_height: update.epoch_height,
+            epoch_block_hash: update.epoch_block_hash,
+            in_sync: update.in_sync,
+            applied: None,
+        })
+        .await
     }
 
     /// Idle: no assignment in memory, file and bytes untouched.
@@ -1037,6 +1115,7 @@ impl StorageModuleService {
                     if let Some(probe) = &self.inner.heal_probe {
                         probe.record_fast_tick();
                     }
+                    self.inner.retry_unindexed().await?;
                     self.inner.tick().await;
                 }
             }
@@ -1173,7 +1252,32 @@ mod assignment_reset_tests {
         Arc::new(module)
     }
 
-    /// A service over `module` alone, with an empty block index and tree.
+    /// Epoch heights whose epoch block ([`epoch_hash`]) the harness block
+    /// index holds (with 1500, 2000 and 3000): every height the tests apply
+    /// at, so destructive transitions run. [`UNINDEXED_HEIGHT`] is not
+    /// among them.
+    const INDEXED_HEIGHTS: std::ops::RangeInclusive<u64> = 0..=100;
+    const UNINDEXED_HEIGHT: u64 = 500;
+
+    /// The epoch block the harness uses at `height`.
+    fn epoch_hash(height: u64) -> H256 {
+        H256::from_low_u64_be(0xE_0000 + height)
+    }
+
+    /// Put the epoch block at `height` in the block index, as migration does.
+    fn index_epoch(block_index: &BlockIndexReadGuard, height: u64) {
+        let item = irys_types::BlockIndexItem {
+            block_hash: epoch_hash(height),
+            ..Default::default()
+        };
+        block_index
+            .read()
+            .push_item(&item, height)
+            .expect("index item");
+    }
+
+    /// A service over `module` alone, with an empty block tree and a block
+    /// index that holds the epoch blocks at [`INDEXED_HEIGHTS`].
     fn service_harness(
         tmp: irys_testing_utils::tempfile::TempDir,
         config: Config,
@@ -1188,6 +1292,9 @@ mod assignment_reset_tests {
         let db_env =
             DatabaseProvider::for_testing(&db_dir, &db_dir.join("cache")).expect("chain db");
         let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db_env));
+        for height in INDEXED_HEIGHTS.chain([1500, 2000, 3000]) {
+            index_epoch(&block_index_guard, height);
+        }
         let block_tree = BlockTree::new(&new_mock_signed_header(), config.consensus.clone());
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
         let (service_senders, receivers) = ServiceSenders::new();
@@ -1625,6 +1732,145 @@ mod assignment_reset_tests {
         assert_eq!(spans, vec![irys_types::partition_chunk_offset_ii!(0, 4)]);
     }
 
+    /// The recorded partition, ledger and slot in the module's packing file.
+    fn file_slot(harness: &Harness) -> (Option<H256>, Option<u32>, Option<usize>) {
+        let params = irys_domain::PackingParams::from_toml(
+            harness.path.join(irys_domain::PACKING_PARAMS_FILE_NAME),
+        )
+        .expect("packing file");
+        (params.partition_hash, params.ledger, params.slot)
+    }
+
+    /// Leaving a ledger slot at an epoch whose block is not in the block
+    /// index yet parks the drive and changes nothing on it. Once migration
+    /// indexes that block, the next tick applies the exit.
+    #[tokio::test]
+    async fn slot_exit_waits_until_its_epoch_block_is_indexed() {
+        use irys_domain::storage_module::ChunkType;
+
+        let mut harness = harness(Some(DataLedger::Publish.into()));
+        write_synced_data(&harness.module, 0x44);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let before = file_slot(&harness);
+        apply_update(&mut harness, capacity_update(hash, miner), UNINDEXED_HEIGHT).await;
+        assert!(harness.module.partition_assignment().is_none(), "parked");
+        assert_eq!(file_slot(&harness), before, "the file still names the slot");
+        assert_eq!(chunk_type(&harness.module), Some(ChunkType::Data));
+        assert!(harness.receivers.packing.try_recv().is_err());
+
+        harness
+            .inner
+            .retry_unindexed()
+            .await
+            .expect("not indexed yet");
+        assert!(harness.module.partition_assignment().is_none());
+
+        index_epoch(&harness.inner.block_index, UNINDEXED_HEIGHT);
+        harness.inner.retry_unindexed().await.expect("indexed now");
+        assert_eq!(
+            harness.module.partition_assignment(),
+            Some(capacity_assignment(hash, miner))
+        );
+        assert_eq!(file_slot(&harness), (Some(hash), None, None));
+        assert_eq!(chunk_type(&harness.module), Some(ChunkType::Uninitialized));
+        assert!(harness.inner.unindexed.is_none());
+    }
+
+    /// A release, or a reset to another partition, at an unindexed epoch
+    /// waits the same way.
+    #[tokio::test]
+    async fn release_and_reset_wait_until_their_epoch_block_is_indexed() {
+        use irys_domain::storage_module::ChunkType;
+
+        for replace in [false, true] {
+            let mut harness = harness(Some(DataLedger::Publish.into()));
+            write_synced_data(&harness.module, 0x45);
+            let (hash, miner) = assigned_hash_and_miner(&harness.module);
+            let other = capacity_assignment(H256::repeat_byte(0x77), miner);
+            let update = if replace {
+                Arc::new(vec![other])
+            } else {
+                explicit_unassign()
+            };
+            apply_update(&mut harness, update, UNINDEXED_HEIGHT).await;
+            assert!(harness.module.partition_assignment().is_none(), "{replace}");
+            assert_eq!(file_slot(&harness).0, Some(hash), "{replace}");
+            assert_eq!(
+                chunk_type(&harness.module),
+                Some(ChunkType::Data),
+                "{replace}"
+            );
+            assert!(!reset_marker(&harness.module), "{replace}");
+
+            index_epoch(&harness.inner.block_index, UNINDEXED_HEIGHT);
+            harness.inner.retry_unindexed().await.expect("indexed now");
+            let expected = replace.then_some(other);
+            assert_eq!(harness.module.partition_assignment(), expected, "{replace}");
+            assert_eq!(
+                file_slot(&harness).0,
+                expected.map(|pa| pa.partition_hash),
+                "{replace}"
+            );
+            assert_eq!(
+                chunk_type(&harness.module),
+                Some(ChunkType::Uninitialized),
+                "{replace}"
+            );
+        }
+    }
+
+    /// An update whose epoch height is indexed under another block came from
+    /// an orphaned branch: the destructive transition only parks the drive,
+    /// and the update is not retried.
+    #[tokio::test]
+    async fn orphaned_epoch_update_only_parks() {
+        use irys_domain::storage_module::ChunkType;
+
+        let mut harness = harness(Some(DataLedger::Publish.into()));
+        write_synced_data(&harness.module, 0x46);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let before = file_slot(&harness);
+        let height = UNINDEXED_HEIGHT;
+        let item = irys_types::BlockIndexItem {
+            block_hash: H256::repeat_byte(0xAB),
+            ..Default::default()
+        };
+        harness
+            .inner
+            .block_index
+            .read()
+            .push_item(&item, height)
+            .expect("index item");
+        apply_update(&mut harness, capacity_update(hash, miner), height).await;
+        assert!(harness.module.partition_assignment().is_none(), "parked");
+        assert_eq!(file_slot(&harness), before);
+        assert_eq!(chunk_type(&harness.module), Some(ChunkType::Data));
+        assert!(harness.inner.unindexed.is_none(), "not retried");
+    }
+
+    /// Transitions that destroy nothing apply at once, indexed or not:
+    /// capacity gaining a ledger, and keeping the same slot.
+    #[tokio::test]
+    async fn non_destructive_transitions_apply_before_indexing() {
+        let mut harness = harness(None);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        apply_update(&mut harness, publish_update(hash, miner), UNINDEXED_HEIGHT).await;
+        let gained = harness.module.partition_assignment().expect("assigned");
+        assert_eq!(gained.ledger_id, Some(DataLedger::Publish.into()));
+        assert_eq!(
+            file_slot(&harness),
+            (Some(hash), gained.ledger_id, gained.slot_index)
+        );
+
+        apply_update(
+            &mut harness,
+            publish_update(hash, miner),
+            UNINDEXED_HEIGHT + 1,
+        )
+        .await;
+        assert_eq!(harness.module.partition_assignment(), Some(gained), "kept");
+    }
+
     /// An unassign at the stored height is not stale. It still clears and
     /// does not pack an unassigned module.
     #[tokio::test]
@@ -1936,6 +2182,7 @@ mod assignment_reset_tests {
         StorageModuleServiceMessage::PartitionAssignmentsUpdated {
             assignments,
             epoch_height: height,
+            epoch_block_hash: epoch_hash(height),
             in_sync: false,
             applied: None,
         }
@@ -2754,6 +3001,7 @@ mod assignment_reset_tests {
             .apply_assignment(StorageModuleServiceMessage::PartitionAssignmentsUpdated {
                 assignments: explicit_unassign(),
                 epoch_height: CANONICAL_EPOCH_HEIGHT,
+                epoch_block_hash: epoch_hash(CANONICAL_EPOCH_HEIGHT),
                 in_sync: true,
                 applied: None,
             })
@@ -2793,6 +3041,7 @@ mod assignment_reset_tests {
             StorageModuleServiceMessage::PartitionAssignmentsUpdated {
                 assignments: Arc::new(vec![held]),
                 epoch_height: 5,
+                epoch_block_hash: epoch_hash(5),
                 in_sync: true,
                 applied: None,
             },
@@ -2965,6 +3214,7 @@ mod assignment_reset_tests {
             .apply_assignment(StorageModuleServiceMessage::PartitionAssignmentsUpdated {
                 assignments: publish_update(hash, miner),
                 epoch_height: 7,
+                epoch_block_hash: epoch_hash(7),
                 in_sync: true,
                 applied: None,
             })
@@ -3003,6 +3253,7 @@ mod assignment_reset_tests {
             .apply_assignment(StorageModuleServiceMessage::PartitionAssignmentsUpdated {
                 assignments: capacity_update(hash, miner),
                 epoch_height: CANONICAL_EPOCH_HEIGHT,
+                epoch_block_hash: epoch_hash(CANONICAL_EPOCH_HEIGHT),
                 in_sync: true,
                 applied: None,
             })

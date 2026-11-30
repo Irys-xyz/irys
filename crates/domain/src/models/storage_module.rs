@@ -1533,6 +1533,10 @@ pub enum Held {
     Reset(Interval<PartitionChunkOffset>),
     /// Released: wiped, and the file records no partition.
     Released(Interval<PartitionChunkOffset>),
+    /// A destructive transition (a slot exit, a release, or a reset that
+    /// replaces a recorded partition) whose epoch block is not in the block
+    /// index yet. Nothing changed; the caller parks the module.
+    Deferred,
 }
 
 /// Checksum suspects, checksum repairs and packing retries, as one slot exit
@@ -4418,6 +4422,14 @@ impl StorageModule {
     /// - Another partition, or a file that records none: the full reset.
     /// - `None`: the full reset, recording no partition.
     ///
+    /// The destructive ones (a slot exit, a release, a reset that replaces a
+    /// recorded partition) run only when `epoch_indexed`: the epoch block is
+    /// in the block index, so a restart restores that epoch and its verdict
+    /// asks for the same move. Otherwise they return [`Held::Deferred`] and
+    /// change nothing. Keeping, taking back the recorded slot, capacity
+    /// gaining a ledger and a placement on a drive that records no partition
+    /// destroy nothing and always run.
+    ///
     /// Each error names the operation it failed in. A panic stops the node
     /// before the unwind releases the assignment lock (see
     /// [`AbortOnTransitionPanic`]).
@@ -4426,10 +4438,14 @@ impl StorageModule {
         next: Option<PartitionAssignment>,
         height: u64,
         stamp_v2: bool,
+        epoch_indexed: bool,
     ) -> Result<Held, DriveFault> {
         let mut assignment = self.partition_assignment.write().unwrap();
         let _abort = AbortOnTransitionPanic(self);
         let Some(next) = next else {
+            if !epoch_indexed {
+                return Ok(Held::Deferred);
+            }
             let interval = self
                 .reset_locked(&mut assignment, None, height, stamp_v2)
                 .map_err(|err| self.drive_fault("wipe a released partition", err))?;
@@ -4452,6 +4468,9 @@ impl StorageModule {
                     }
                     Ok(Held::Kept)
                 } else if current.ledger_id.is_some() {
+                    if !epoch_indexed {
+                        return Ok(Held::Deferred);
+                    }
                     self.leave_slot_locked(&mut assignment, next, height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
@@ -4466,7 +4485,8 @@ impl StorageModule {
                     Ok(Held::GainedLedger)
                 }
             }
-            // A released drive receiving another partition.
+            // Another partition replaces the one held.
+            Some(_) if !epoch_indexed => Ok(Held::Deferred),
             Some(_) => reset(self, &mut assignment),
             None => {
                 let recorded = Some(*self.recorded_params.read().unwrap())
@@ -4493,12 +4513,25 @@ impl StorageModule {
                     }
                     // Leaving a ledger: the data belongs to the old slot,
                     // the entropy to the partition.
+                    Some(_) if !epoch_indexed => Ok(Held::Deferred),
                     Some(_) => self
                         .leave_slot_locked(&mut assignment, next, height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
                         })
                         .map(Held::LeftSlot),
+                    // A file that records another partition loses it; one
+                    // that records none (an empty drive) loses nothing.
+                    None if !epoch_indexed
+                        && self
+                            .recorded_params
+                            .read()
+                            .unwrap()
+                            .partition_hash
+                            .is_some() =>
+                    {
+                        Ok(Held::Deferred)
+                    }
                     None => reset(self, &mut assignment),
                 }
             }
@@ -15357,7 +15390,10 @@ mod tests {
         let mut info = crc_hold_info(tmp.path());
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
-        assert!(matches!(storage.hold(Some(next), 8, false)?, Held::Adopted));
+        assert!(matches!(
+            storage.hold(Some(next), 8, false, true)?,
+            Held::Adopted
+        ));
         assert_eq!(storage.partition_assignment(), Some(next));
         assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
         drop(storage);
@@ -15378,7 +15414,7 @@ mod tests {
         storage.set_chain_identity(H256::repeat_byte(0x9E));
         storage.fail_next_sync_at(SyncFailurePoint::AssignmentStore);
         let err = storage
-            .hold(Some(held), 8, true)
+            .hold(Some(held), 8, true, true)
             .expect_err("the stamp fails");
         assert!(
             err.to_string().contains("rewrite packing params as v2"),
@@ -15416,7 +15452,7 @@ mod tests {
         assert_eq!(storage.recorded_params().partition_hash, None);
         assert!(!storage.recorded_params().is_v2(), "a fresh file is v1");
         assert!(matches!(
-            storage.hold(Some(placed), 10, false)?,
+            storage.hold(Some(placed), 10, false, true)?,
             Held::Reset(_)
         ));
         let recorded = storage.recorded_params();
@@ -15467,7 +15503,7 @@ mod tests {
             ..held
         };
         assert!(matches!(
-            storage.hold(Some(capacity), 50, false)?,
+            storage.hold(Some(capacity), 50, false, true)?,
             Held::LeftSlot(_)
         ));
         let recorded = storage.recorded_params();
