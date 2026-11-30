@@ -1,6 +1,12 @@
 //! Scaled partition-resize transition on actual node services. No data transaction spans slots.
 use crate::utils::IrysNodeTest;
-use irys_types::{NodeConfig, UnixTimestamp, hardfork_config::Fission};
+use actix_web::body::MessageBody;
+use actix_web::dev::{Service, ServiceResponse};
+use actix_web::http::StatusCode;
+use actix_web::test::{TestRequest, call_service, read_body_json};
+use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
+use irys_types::partition_packing::PartitionPacking;
+use irys_types::{H256, NodeConfig, UnixTimestamp, hardfork_config::Fission};
 use std::time::Duration;
 
 #[test_log::test(tokio::test)]
@@ -243,6 +249,171 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Assignments created before Fission activation keep the legacy iteration count.
+/// A pledge after activation packs and mines at the Fission count, and the
+/// genesis node accepts that block.
+#[test_log::test(tokio::test)]
+async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(4);
+    let peer_signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&peer_signer]);
+    let c = config.consensus.get_mut();
+    let legacy_iterations = c.entropy_packing_iterations;
+    let fission_iterations = legacy_iterations
+        .checked_mul(2)
+        .expect("twice the testing iterations fits in u32");
+    c.num_chunks_in_partition = 20;
+    c.num_chunks_in_recall_range = 10;
+    c.difficulty_adjustment.difficulty_adjustment_interval = 6;
+    c.block_migration_depth = 2;
+    c.block_tree_depth = 6;
+    c.epoch.submit_ledger_epoch_length = 100;
+    c.hardforks.fission = Some(Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+        entropy_packing_iterations: fission_iterations,
+    });
+
+    let genesis = IrysNodeTest::new_genesis(config)
+        .start_and_wait_for_packing("RESIZE_PACK", 30)
+        .await;
+    let before = genesis.get_canonical_epoch_snapshot();
+    let legacy = PartitionPacking::legacy(&before.config.consensus);
+    let fission = PartitionPacking::Sha256Matrix {
+        iterations: fission_iterations,
+    };
+    assert_eq!(
+        legacy,
+        PartitionPacking::Sha256Matrix {
+            iterations: legacy_iterations,
+        }
+    );
+    // The two counts must differ, or a legacy pack would satisfy the Fission assertions.
+    assert_ne!(legacy, fission);
+    assert!(before.partition_resize.is_none());
+    let pre_e = assigned_packings(&before);
+    assert!(
+        !pre_e.is_empty(),
+        "genesis has no partition assignments to keep"
+    );
+    assert!(
+        pre_e.iter().all(|(_, packing)| *packing == legacy),
+        "pre-activation assignments are not legacy: {pre_e:?}"
+    );
+
+    // Height 4 is E. The tip must move past it before any new pledge.
+    genesis.mine_blocks(5).await?;
+    let tip_height = genesis.get_canonical_chain_height().await;
+    assert!(tip_height > 4, "tip {tip_height} is not past activation");
+    let activation = genesis.get_block_by_height(4).await?;
+    let activated = genesis.get_canonical_epoch_snapshot();
+    let state = activated
+        .partition_resize
+        .expect("partition resize activates at height 4");
+    assert_eq!(state.activation_height, 4);
+    assert_eq!(state.activation_hash, activation.block_hash);
+    assert_eq!(
+        state.params.entropy_packing_iterations, fission_iterations,
+        "activation must carry the Fission iteration count"
+    );
+    assert_assignments_keep(&activated, &pre_e, legacy);
+    let partition_chunks = activated.partition_chunks();
+
+    let peer_address = peer_signer.address();
+    let peer = IrysNodeTest::new(genesis.testing_peer_with_signer(&peer_signer))
+        .start_with_name("RESIZE_PEER")
+        .await;
+    IrysNodeTest::announce_between(&genesis, &peer).await?;
+    peer.wait_until_height(tip_height, 30).await?;
+
+    let epoch_height = genesis.stake_and_pledge_peers(&[&peer], 30).await?;
+    assert!(
+        epoch_height > 4,
+        "assigning epoch {epoch_height} is not after activation"
+    );
+    let peer_assignments = genesis.get_partition_assignments(peer_address);
+    assert_eq!(
+        peer_assignments.len(),
+        1,
+        "one pledge assigns one partition, got {peer_assignments:?}"
+    );
+    let peer_assignment = peer_assignments[0];
+    assert_eq!(peer_assignment.packing, fission);
+    assert!(
+        !pre_e
+            .iter()
+            .any(|(hash, _)| *hash == peer_assignment.partition_hash),
+        "post-activation pledge reused pre-activation partition {}",
+        peer_assignment.partition_hash
+    );
+    assert_eq!(
+        peer.get_partition_assignments(peer_address),
+        peer_assignments,
+        "peer view of its assignment differs from genesis"
+    );
+    assert_assignments_keep(&genesis.get_canonical_epoch_snapshot(), &pre_e, legacy);
+
+    let peer_hash = peer_assignment.partition_hash;
+    if tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if peer_partition_is_packed(&peer, peer_hash, fission, partition_chunks) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        eyre::bail!(
+            "peer did not pack {peer_hash} at {fission:?}; storage modules {:?}",
+            peer_storage_assignments(&peer)
+        );
+    }
+    peer.wait_for_packing(30).await;
+    assert!(
+        peer_partition_is_packed(&peer, peer_hash, fission, partition_chunks),
+        "packing went idle before the Fission partition was fully packed"
+    );
+
+    let mined = peer.mine_block().await?;
+    assert_eq!(mined.miner_address, peer_address);
+    assert_eq!(mined.poa.partition_hash, peer_hash);
+    assert!(u64::from(mined.poa.partition_chunk_offset) < partition_chunks);
+
+    let canonical_hash = genesis.wait_until_height(mined.height, 30).await?;
+    assert_eq!(
+        canonical_hash, mined.block_hash,
+        "genesis canonical chain did not adopt the peer block"
+    );
+    let tip = genesis.get_max_difficulty_block();
+    assert_eq!(tip.block_hash, mined.block_hash);
+    assert_eq!(tip.height, mined.height);
+
+    let app = peer.start_public_api().await;
+    let body = get_json(&app, &format!("/v1/ledger/{peer_address}/assignments")).await;
+    let rows = body["assignments"].as_array().expect("assignments array");
+    let hash_json = serde_json::to_value(peer_hash).expect("partition hash json");
+    let row = rows
+        .iter()
+        .find(|row| row["partition_hash"] == hash_json)
+        .unwrap_or_else(|| panic!("ledger response missing partition {peer_hash}: {body}"));
+    assert_eq!(
+        row["packing"],
+        serde_json::json!({
+            "format": "sha256Matrix",
+            "iterations": fission_iterations,
+        })
+    );
+
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}
+
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Result<()> {
     use crate::utils::wait_for_block_event;
@@ -447,4 +618,91 @@ async fn heavy_partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Res
     );
     node.stop().await;
     Ok(())
+}
+
+fn assigned_packings(snapshot: &EpochSnapshot) -> Vec<(H256, PartitionPacking)> {
+    snapshot
+        .partition_assignments
+        .data_partitions
+        .values()
+        .chain(snapshot.partition_assignments.capacity_partitions.values())
+        .map(|assignment| (assignment.partition_hash, assignment.packing))
+        .collect()
+}
+
+fn assert_assignments_keep(
+    snapshot: &EpochSnapshot,
+    pre_activation: &[(H256, PartitionPacking)],
+    legacy: PartitionPacking,
+) {
+    for (hash, packing) in pre_activation {
+        assert_eq!(*packing, legacy);
+        let current = snapshot
+            .partition_assignments
+            .data_partitions
+            .get(hash)
+            .or_else(|| snapshot.partition_assignments.capacity_partitions.get(hash))
+            .unwrap_or_else(|| panic!("pre-activation partition {hash} is no longer assigned"));
+        assert_eq!(
+            current.packing, legacy,
+            "pre-activation partition {hash} changed packing"
+        );
+    }
+}
+
+fn peer_partition_is_packed(
+    peer: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+    partition_hash: H256,
+    packing: PartitionPacking,
+    chunks: u64,
+) -> bool {
+    let modules = peer.node_ctx.storage_modules_guard.read();
+    modules.iter().any(|module| {
+        module.partition_assignment().is_some_and(|assignment| {
+            assignment.partition_hash == partition_hash && assignment.packing == packing
+        }) && entropy_covers_partition(module, chunks)
+    })
+}
+
+fn peer_storage_assignments(
+    peer: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+) -> Vec<Option<irys_types::partition::PartitionAssignment>> {
+    peer.node_ctx
+        .storage_modules_guard
+        .read()
+        .iter()
+        .map(|module| module.partition_assignment())
+        .collect()
+}
+
+/// Every chunk of the post-activation partition is entropy.
+/// A prefix-only pack can miss the offset the miner later recalls.
+fn entropy_covers_partition(module: &StorageModule, chunks: u64) -> bool {
+    if chunks == 0 {
+        return false;
+    }
+    let mut covered = vec![false; chunks as usize];
+    for interval in module.get_intervals(ChunkType::Entropy) {
+        let start: u32 = interval.start().into();
+        let end: u32 = interval.end().into();
+        for offset in start..=end {
+            let offset = offset as usize;
+            if offset < covered.len() {
+                covered[offset] = true;
+            }
+        }
+    }
+    covered.iter().all(|packed| *packed)
+}
+
+async fn get_json<T, B>(app: &T, uri: &str) -> serde_json::Value
+where
+    T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
+    B: MessageBody,
+{
+    let req = TestRequest::get().uri(uri).to_request();
+    let resp = call_service(app, req).await;
+    let status = resp.status();
+    assert_eq!(status, StatusCode::OK, "GET {uri} should succeed");
+    read_body_json(resp).await
 }
