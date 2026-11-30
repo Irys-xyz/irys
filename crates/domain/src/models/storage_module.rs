@@ -1473,25 +1473,35 @@ pub enum EntropyRejection {
 /// drive before restarting. Tests assert the [`DriveFault`] error instead of
 /// reaching this.
 ///
-/// The message goes to stderr in one non-blocking write: no tracing
-/// subscriber, lock or full pipe can delay the abort. A message that does
-/// not fit is lost; the abort is not.
+/// The reason is logged as an ERROR, so the node's log pipeline and error
+/// alerts see why it stopped. Inside a transition the drive's locks are still
+/// held while that runs, so nothing can write the drive meanwhile. The same
+/// line then goes to stderr in one write that cannot wait on a full pipe. A
+/// message that does not fit is lost; the abort is not.
 pub fn stop_node_for_drive_fault(message: &str) -> ! {
+    error!("{message}");
     write_without_blocking(2, &format!("{message}\n"));
     std::process::abort()
 }
 
-/// One `write(2)` of `text` to `fd` after setting `O_NONBLOCK` on it. Never
-/// waits and never panics; a short or failed write is ignored.
+/// One `write(2)` of `text` to `fd`, only when `poll` says the descriptor can
+/// take a write right now. The descriptor's flags are not changed (stderr is
+/// often shared with the parent's terminal). At most `PIPE_BUF` bytes are
+/// written, which a writable pipe accepts without blocking. Never waits and
+/// never panics; a skipped, short or failed write is ignored.
 fn write_without_blocking(fd: libc::c_int, text: &str) {
-    // SAFETY: `fcntl` and `write` on a caller-provided descriptor with a
-    // valid buffer and length; their results are only inspected.
+    let len = text.len().min(libc::PIPE_BUF);
+    let mut ready = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` on one valid `pollfd`, and `write` with a valid buffer
+    // and a length within it; their results are only inspected.
     unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if libc::poll(&mut ready, 1, 0) == 1 && ready.revents & libc::POLLOUT != 0 {
+            let _ = libc::write(fd, text.as_ptr().cast(), len);
         }
-        let _ = libc::write(fd, text.as_ptr().cast(), text.len());
     }
 }
 
@@ -15942,8 +15952,9 @@ mod tests {
         Ok(())
     }
 
-    /// The drive-fault message write returns at once when the descriptor
-    /// cannot take it (a full pipe nobody reads).
+    /// The drive-fault message write returns at once when a blocking
+    /// descriptor cannot take it (a full pipe nobody reads), and it leaves
+    /// the descriptor's flags alone.
     #[test]
     fn fault_message_write_never_blocks() {
         let mut fds = [0 as libc::c_int; 2];
@@ -15951,8 +15962,10 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let [read_end, write_end] = fds;
         let chunk = "x".repeat(4096);
-        // Fill the pipe; nothing reads it.
-        write_without_blocking(write_end, "");
+        // SAFETY: flag reads and writes on a descriptor this test opened.
+        let flags = unsafe { libc::fcntl(write_end, libc::F_GETFL) };
+        // Fill the pipe without blocking the test; nothing reads it.
+        unsafe { libc::fcntl(write_end, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         loop {
             // SAFETY: valid buffer and length on an open descriptor.
             let wrote = unsafe { libc::write(write_end, chunk.as_ptr().cast(), chunk.len()) };
@@ -15960,9 +15973,19 @@ mod tests {
                 break;
             }
         }
+        // Back to blocking, as stderr is: a plain write would now hang.
+        // SAFETY: as above.
+        unsafe { libc::fcntl(write_end, libc::F_SETFL, flags) };
         let started = Instant::now();
         write_without_blocking(write_end, "storage module 0: drive fault\n");
         assert!(started.elapsed() < Duration::from_secs(1));
+        // SAFETY: as above.
+        let after = unsafe { libc::fcntl(write_end, libc::F_GETFL) };
+        assert_eq!(
+            after & libc::O_NONBLOCK,
+            0,
+            "the descriptor's flags are unchanged"
+        );
         // SAFETY: closing descriptors this test opened.
         unsafe {
             libc::close(read_end);
