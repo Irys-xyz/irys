@@ -60,6 +60,10 @@
 //! check, rename and delete is relative to an open directory. A directory that is swapped for a
 //! symlink during the pass cannot move a delete to another tree.
 //!
+//! This holds below the target directory. The target directory itself is opened by its resolved
+//! path, so the directories above it must not change during the pass. A directory that is moved
+//! to another place after the pass opened it is still deleted through the open directory.
+//!
 //! # Mount points
 //!
 //! The pass does not go into a directory on another device than the target directory, at any
@@ -85,7 +89,9 @@ pub struct IncrementalPruneReport {
     pub removed_dirs: usize,
     /// The sum of the lengths of the removed files. A file with a hard link outside the removed
     /// cache is not counted, and one with more links inside it is counted once. A file that shares
-    /// blocks with another file (a reflink) is counted in full.
+    /// blocks with another file (a reflink) is counted in full. The number is an estimate when
+    /// another process changes the files during the pass: the link count and the length are read
+    /// just before the file is removed.
     pub removed_bytes: u64,
     /// The directories that the pass could not read and the caches that it could not delete, each
     /// with the error. The pass continued with the next one.
