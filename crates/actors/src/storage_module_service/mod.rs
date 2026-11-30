@@ -581,6 +581,7 @@ impl StorageModuleServiceInner {
         // worker checks the index again under its recovery gate.
         let indexed = self.block_index.read().get_item(update.epoch_height);
         self.unindexed = indexed.is_none().then(|| update.clone());
+        let orphaned = indexed.is_some_and(|item| item.block_hash != update.epoch_block_hash);
         let UnindexedUpdate {
             assignments,
             epoch_height,
@@ -600,8 +601,29 @@ impl StorageModuleServiceInner {
         let verdict = drive_verdict::decide(&inputs);
         self.log_changed_decisions(&ids, &verdict, &inputs);
 
+        if orphaned {
+            warn!(
+                epoch.height = epoch_height,
+                epoch.block_hash = %epoch_block_hash,
+                "assignment update is from an orphaned branch: drives it would change are only parked"
+            );
+        }
         for decision in &verdict.decisions {
             let module = &modules[&ids[decision.id]];
+            if orphaned {
+                // An orphaned update places, moves, stamps and clears
+                // nothing. A drive already on its assignment stays; any
+                // other drive it would change is parked until the canonical
+                // update decides.
+                let stays = matches!(
+                    decision.action,
+                    DriveAction::Assign(next) if module.partition_assignment() == Some(next)
+                );
+                if !stays {
+                    self.idle_module(module);
+                }
+                continue;
+            }
             self.apply_decision(module, decision, epoch_height, epoch_block_hash)
                 .await?;
         }
@@ -1859,6 +1881,35 @@ mod assignment_reset_tests {
         assert!(harness.module.partition_assignment().is_none(), "parked");
         assert_eq!(file_slot(&harness), before);
         assert_eq!(chunk_type(&harness.module), Some(ChunkType::Data));
+        assert!(harness.inner.unindexed.is_none(), "not retried");
+    }
+
+    /// An orphaned update changes nothing non-destructive either: a capacity
+    /// module it would move onto a ledger is parked, not given the slot, and
+    /// its file keeps the capacity record.
+    #[tokio::test]
+    async fn orphaned_epoch_update_does_not_gain_a_ledger() {
+        let mut harness = harness(None);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let before = file_slot(&harness);
+        let height = UNINDEXED_HEIGHT;
+        let item = irys_types::BlockIndexItem {
+            block_hash: H256::repeat_byte(0xAC),
+            ..Default::default()
+        };
+        harness
+            .inner
+            .block_index
+            .read()
+            .push_item(&item, height)
+            .expect("index item");
+        apply_update(&mut harness, publish_update(hash, miner), height).await;
+        assert!(harness.module.partition_assignment().is_none(), "parked");
+        assert_eq!(
+            file_slot(&harness),
+            before,
+            "the file keeps the capacity record"
+        );
         assert!(harness.inner.unindexed.is_none(), "not retried");
     }
 
