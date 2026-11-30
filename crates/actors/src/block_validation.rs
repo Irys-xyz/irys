@@ -22,7 +22,7 @@ use irys_database::{
 use irys_domain::{
     BlockBounds, BlockBoundsError, BlockIndex, BlockIndexReadGuard, BlockTreeReadGuard,
     CommitmentSnapshot, CommitmentSnapshotStatus, EmaSnapshot, EpochSnapshot,
-    HardforkConfigExt as _, StorageModulesReadGuard,
+    HardforkConfigExt as _, StorageModulesReadGuard, check_peer_chunk_packing,
 };
 #[cfg(test)]
 use irys_packing::capacity_single::compute_entropy_chunk;
@@ -7659,6 +7659,12 @@ pub async fn data_txs_are_valid(
                             let unpacked = match chunk_format {
                                 irys_types::ChunkFormat::Unpacked(u) => u,
                                 irys_types::ChunkFormat::Packed(p) => {
+                                    // Same bound as data sync: do not unpack a packing
+                                    // the parent epoch did not assign.
+                                    if check_peer_chunk_packing(&p, &parent_epoch_snapshot).is_err()
+                                    {
+                                        continue;
+                                    }
                                     match unpack_packed_chunk(
                                         p,
                                         config.consensus.chunk_size as usize,

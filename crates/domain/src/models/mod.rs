@@ -12,6 +12,7 @@ pub use index_read_metrics::{
     trace_index_read, with_index_caller,
 };
 pub mod node_info;
+pub mod peer_chunk_packing;
 pub mod peer_events;
 pub mod peer_list;
 pub mod reth_provider;
@@ -25,6 +26,7 @@ pub use chunk_provider::*;
 pub use circular_buffer::*;
 pub use execution_payload_cache::*;
 pub use node_info::*;
+pub use peer_chunk_packing::*;
 pub use peer_events::*;
 pub use peer_list::*;
 pub use reth_provider::*;

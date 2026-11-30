@@ -19,7 +19,10 @@ use futures::FutureExt as _;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::ingress_proofs_by_data_root;
-use irys_domain::{BatchEnqueueItem, BlockTreeReadGuard, ChunkType, PeerList, StorageModule};
+use irys_domain::{
+    BatchEnqueueItem, BlockTreeReadGuard, ChunkType, PeerList, StorageModule,
+    check_peer_chunk_packing,
+};
 use irys_packing::unpack;
 use irys_types::{
     ChunkFormat, Config, DataLedger, DataRoot, IrysAddress, PartitionChunkOffset, SendTraced as _,
@@ -229,6 +232,9 @@ struct DeliveryPipeline {
     held_bodies: Arc<AtomicUsize>,
     chunk_size: u64,
     chain_id: u64,
+    /// Read per packed chunk. The canonical snapshot is the chain's assignment,
+    /// so a peer cannot choose the unpack cost.
+    block_tree: BlockTreeReadGuard,
     /// [`DELIVERY_TIMEOUT`] outside tests.
     timeout: Duration,
 }
@@ -273,6 +279,10 @@ async fn unpack_off_loop(
         ChunkFormat::Unpacked(unpacked) => return Ok(unpacked),
         ChunkFormat::Packed(packed) => packed,
     };
+    // The snapshot clone is one Arc. The tree lock is not held across unpack.
+    let epoch_snapshot = pipeline.block_tree.read().canonical_epoch_snapshot();
+    check_peer_chunk_packing(&packed, &epoch_snapshot)
+        .map_err(|error| DeliveryError::InvalidBody(error.to_string()))?;
     let unpack_failed =
         |error: String| DeliveryError::Local(format!("could not unpack the peer chunk: {error}"));
     // The semaphore is never closed. The permit is held until the blocking
@@ -775,6 +785,7 @@ impl DataSyncServiceInner {
             held_bodies: Arc::new(AtomicUsize::new(0)),
             chunk_size: config.consensus.chunk_size,
             chain_id: config.consensus.chain_id,
+            block_tree: block_tree.clone(),
             timeout: DELIVERY_TIMEOUT,
         };
         let mut data_sync = Self {
@@ -2449,13 +2460,52 @@ mod ingress_handoff_tests {
     };
     use crate::chunk_ingress_service::{ChunkIngressError, CriticalChunkIngressError};
     use crate::services::ServiceSenders;
+    use irys_domain::{BlockTree, BlockTreeReadGuard};
+    use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        Base64, ChunkFormat, H256, IrysAddress, PackedChunk, PartitionChunkOffset, TxChunkOffset,
-        UnpackedChunk,
+        Base64, ChunkFormat, ConsensusConfig, H256, IrysAddress, IrysBlockHeader, PackedChunk,
+        PartitionChunkOffset, TxChunkOffset, UnpackedChunk, partition::PartitionAssignment,
+        partition_packing::PartitionPacking,
     };
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
 
-    fn pipeline(unpack_permits: usize, chunk_size: u64) -> DeliveryPipeline {
+    /// Canonical snapshot with one assignment, so a packed body can pass the
+    /// pre-unpack check.
+    fn block_tree_with_assignment(
+        partition_hash: H256,
+        miner_address: IrysAddress,
+        iterations: u32,
+    ) -> BlockTreeReadGuard {
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.test_sign();
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        let mut snapshot = tree.canonical_epoch_snapshot().as_ref().clone();
+        // Capacity, so a data-map-only lookup cannot pass.
+        snapshot.partition_assignments.capacity_partitions.insert(
+            partition_hash,
+            PartitionAssignment {
+                partition_hash,
+                miner_address,
+                ledger_id: None,
+                slot_index: None,
+                packing: PartitionPacking::Sha256Matrix { iterations },
+            },
+        );
+        tree.blocks
+            .get_mut(&genesis.block_hash)
+            .expect("genesis block")
+            .epoch_snapshot = Arc::new(snapshot);
+        BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+    }
+
+    fn pipeline_for(
+        unpack_permits: usize,
+        chunk_size: u64,
+        block_tree: BlockTreeReadGuard,
+    ) -> DeliveryPipeline {
         let (service_senders, _receivers) = ServiceSenders::new();
         DeliveryPipeline {
             service_senders,
@@ -2464,8 +2514,22 @@ mod ingress_handoff_tests {
             held_bodies: Arc::default(),
             chunk_size,
             chain_id: 7,
+            block_tree,
             timeout: Duration::from_secs(5),
         }
+    }
+
+    /// Same partition, miner, and iterations as [`packed_chunk`].
+    fn pipeline(unpack_permits: usize, chunk_size: u64) -> DeliveryPipeline {
+        pipeline_for(
+            unpack_permits,
+            chunk_size,
+            block_tree_with_assignment(
+                H256::repeat_byte(0x21),
+                IrysAddress::from([3_u8; 20]),
+                1_000,
+            ),
+        )
     }
 
     fn packed_chunk(data: &[u8], chunk_size: usize) -> PackedChunk {
@@ -2577,6 +2641,44 @@ mod ingress_handoff_tests {
         .await
         .expect("an unpacked body needs no permit");
         assert_eq!(passed, already);
+    }
+
+    /// A packed body whose iterations the snapshot did not assign is an invalid
+    /// body. The check names both packings and returns before unpack: an unpack
+    /// at `u32::MAX` would not finish inside [`DELIVERY_TIMEOUT`].
+    #[tokio::test]
+    async fn peer_chunk_with_wrong_packing_is_rejected_before_unpack() {
+        let partition_hash = H256::repeat_byte(0x44);
+        let miner_a = IrysAddress::repeat_byte(0xA1);
+        let pipe = pipeline_for(
+            1,
+            32,
+            block_tree_with_assignment(partition_hash, miner_a, 3),
+        );
+        let packed = PackedChunk {
+            partition_hash,
+            packing_address: miner_a,
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            },
+            bytes: Base64(vec![1_u8; 32]),
+            data_size: 32,
+            ..PackedChunk::default()
+        };
+        let result = tokio::time::timeout(
+            super::DELIVERY_TIMEOUT,
+            unpack_off_loop(ChunkFormat::Packed(packed), &pipe),
+        )
+        .await
+        .expect("the packing check rejects the chunk inside the delivery timeout");
+        let Err(DeliveryError::InvalidBody(message)) = result else {
+            panic!("expected InvalidBody from the packing check, got {result:?}");
+        };
+        assert!(
+            message.contains("chunk packing Sha256Matrix { iterations: 4294967295 }")
+                && message.contains("assignment packing Sha256Matrix { iterations: 3 }"),
+            "packing check must name the mismatch, got {message}"
+        );
     }
 
     /// A packed body longer than a chunk would index past the entropy. It is
