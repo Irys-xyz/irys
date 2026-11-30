@@ -1,4 +1,5 @@
 use irys_chain::utils::load_config;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{Config, H256, NodeConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,22 +14,31 @@ pub(crate) enum PartitionAssignmentKindOutput {
     Data { ledger_id: u32, slot_index: usize },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PartitionAssignmentOutput {
     pub(crate) partition_hash: H256,
     pub(crate) kind: PartitionAssignmentKindOutput,
+    pub(crate) packing: PartitionPacking,
 }
 
 impl PartitionAssignmentOutput {
     fn detail_string(&self) -> String {
+        let packing = match self.packing {
+            PartitionPacking::Sha256Matrix { iterations } => {
+                format!("sha256Matrix {iterations}")
+            }
+        };
         match self.kind {
             PartitionAssignmentKindOutput::Capacity => {
-                format!("[capacity] {}", self.partition_hash)
+                format!("[capacity] {} {packing}", self.partition_hash)
             }
             PartitionAssignmentKindOutput::Data {
                 ledger_id,
                 slot_index,
-            } => format!("[data L{ledger_id} S{slot_index}] {}", self.partition_hash),
+            } => format!(
+                "[data L{ledger_id} S{slot_index}] {} {packing}",
+                self.partition_hash
+            ),
         }
     }
 }
@@ -65,6 +75,7 @@ impl SnapshotPartitionState {
                 .push(PartitionAssignmentOutput {
                     partition_hash: hash,
                     kind: PartitionAssignmentKindOutput::Capacity,
+                    packing: assignment.packing,
                 });
         }
 
@@ -85,6 +96,7 @@ impl SnapshotPartitionState {
                         ledger_id: assignment.ledger_id.unwrap_or(0),
                         slot_index: assignment.slot_index.unwrap_or(0),
                     },
+                    packing: assignment.packing,
                 });
         }
 
