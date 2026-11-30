@@ -7,9 +7,16 @@ version = "0.1.0"
 nvidia = ["irys-actors/nvidia"]
 telemetry = ["irys-utils/telemetry", "irys-testing-utils/telemetry"]
 
-[dependencies]
-# Test utilities (utils.rs) need to compile outside cfg(test)
-# so test modules can use them via `crate::utils`.
+# The library is empty outside `cfg(test)`, so every dependency is a dev-dependency. A non-test
+# build that selects this crate (e.g. `cargo run --bin irys` without `-p`) then does not get the
+# `test-utils` features below.
+[dev-dependencies]
+workspace-hack.workspace = true
+irys-vdf = { workspace = true, features = ["test-utils"] }
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["bench", "test-utils"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-api-client = { workspace = true, features = ["test-utils"] }
 actix-http.workspace = true
 actix-web.workspace = true
 alloy-core.workspace = true
@@ -19,20 +26,15 @@ alloy-rpc-types-eth.workspace = true
 eyre.workspace = true
 futures.workspace = true
 irys-actors = { workspace = true, features = ["test-utils"] }
-irys-api-client.workspace = true
 irys-api-server.workspace = true
 irys-chain.workspace = true
 irys-config.workspace = true
-irys-database.workspace = true
-irys-domain = { workspace = true, features = ["test-utils"] }
 irys-macros-diag-slow.workspace = true
 irys-p2p.workspace = true
 irys-packing.workspace = true
 irys-reth-node-bridge.workspace = true
-irys-storage.workspace = true
 irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
-irys-vdf.workspace = true
 itertools.workspace = true
 reth.workspace = true
 reth-db.workspace = true
@@ -44,15 +46,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-workspace-hack.workspace = true
-irys-vdf = { workspace = true, features = ["test-utils"] }
-irys-storage = { workspace = true, features = ["test-utils"] }
-irys-domain = { workspace = true, features = ["bench"] }
-irys-database = { workspace = true, features = ["test-utils"] }
-irys-api-client = { workspace = true, features = ["test-utils"] }
-# Only needed by test modules themselves (gated behind #[cfg(test)])
 alloy-consensus.workspace = true
 alloy-contract.workspace = true
 alloy-genesis.workspace = true

@@ -43,9 +43,10 @@ when you switch between check, build and clippy. Otherwise it is duplicate work:
 
 Run the node with `cargo run -p irys-node --bin irys`: the feature set of the release image. Builds
 without dev-dependencies do not share units with test builds, so the first run compiles its own
-dependencies. `cargo run --bin irys` (no `-p`) resolves the normal dependencies of every default
-member, including the `bench` and `test-utils` features that `irys-sm-bench` and `irys-chain-tests`
-turn on.
+dependencies. `cargo run --bin irys` (no `-p`) also resolves the normal dependencies of every other
+default member, e.g. `irys-domain/bench` from `irys-sm-bench`. The `irys-chain-tests` library is
+empty outside `cfg(test)`: give it dev-dependencies only, so its `test-utils` features stay out of
+such builds.
 
 With the local Reth checkout (the `[patch]` block in `Cargo.toml`, SETUP.md), `cargo xtask
 workspace-hack` fails and `Cargo.lock` changes. Do not commit `Cargo.lock` or `crates/workspace-hack`
