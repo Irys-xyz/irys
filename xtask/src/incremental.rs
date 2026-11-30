@@ -80,11 +80,16 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
+use rustix::fd::OwnedFd;
+use rustix::fs::{AtFlags, CWD, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
 use crate::prune::UnitsInUse;
+#[cfg(test)]
+use crate::target_fs::remove_entries;
+use crate::target_fs::{
+    device_of, entry_names, open_dir_nofollow, open_real_dir, remove_dir, stat_int,
+};
 
 /// What one incremental prune pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -561,56 +566,6 @@ fn add_profile(
     Ok(())
 }
 
-/// Open the directory `name` in `parent`. `None` when it is missing, is a symlink, is not a
-/// directory, or is on another device than `device` (a mount point).
-fn open_real_dir(
-    parent: impl AsFd,
-    name: impl rustix::path::Arg,
-    device: u64,
-) -> io::Result<Option<OwnedFd>> {
-    let Some(dir) = open_dir_nofollow(parent, name)? else {
-        return Ok(None);
-    };
-    if device_of(&dir)? != device {
-        tracing::debug!("not opened: a directory on another device");
-        return Ok(None);
-    }
-    Ok(Some(dir))
-}
-
-/// The device of the filesystem that holds `dir`.
-fn device_of(dir: &OwnedFd) -> io::Result<u64> {
-    Ok(stat_int(rustix::fs::fstat(dir)?.st_dev))
-}
-
-/// Open the directory `name` in `parent`. `None` when it is missing, is a symlink or is not a
-/// directory.
-fn open_dir_nofollow(
-    parent: impl AsFd,
-    name: impl rustix::path::Arg,
-) -> io::Result<Option<OwnedFd>> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match rustix::fs::openat(parent, name, flags, Mode::empty()) {
-        Ok(dir) => Ok(Some(dir)),
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// The names in `dir`, without `.` and `..`, in sorted order.
-fn entry_names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
-    let mut names = Vec::new();
-    for entry in Dir::read_from(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name != c"." && name != c".." {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
 /// The newest mtime of `dir` and its direct entries `entries` (rustc's session dirs and lock
 /// files).
 fn last_written(dir: &OwnedFd, entries: &[CString]) -> io::Result<SystemTime> {
@@ -627,45 +582,6 @@ fn last_written(dir: &OwnedFd, entries: &[CString]) -> io::Result<SystemTime> {
 
 fn modified(stat: &Stat) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::new(stat_int(stat.st_mtime), stat_int(stat.st_mtime_nsec))
-}
-
-/// A `Stat` field as the integer type the caller needs. The field types are not the same on
-/// every platform, so a cast would be a no-op on some of them.
-fn stat_int<T: TryInto<U>, U: Default>(field: T) -> U {
-    field.try_into().unwrap_or_default()
-}
-
-/// Delete the directory `name` in `parent`, which is open as `dir`. Returns the bytes removed.
-fn remove_dir(parent: &OwnedFd, name: &CStr, dir: &OwnedFd, device: u64) -> io::Result<u64> {
-    let bytes = remove_entries(dir, device)?;
-    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
-    Ok(bytes)
-}
-
-/// Delete everything in `dir`. A symlink is unlinked, not followed. A directory on another device
-/// than `device` is an error, and nothing in it is deleted. Returns the sum of the lengths of the
-/// files whose last hard link this removed.
-fn remove_entries(dir: &OwnedFd, device: u64) -> io::Result<u64> {
-    let mut bytes = 0;
-    for name in entry_names(dir)? {
-        let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            let Some(child) = open_real_dir(dir, &name, device)? else {
-                return Err(io::Error::other(format!(
-                    "{name:?} is a mount point, or is not a directory any more"
-                )));
-            };
-            bytes += remove_dir(dir, &name, &child, device)?;
-        } else {
-            rustix::fs::unlinkat(dir, &name, AtFlags::empty())?;
-            // The bytes of a file with another hard link stay in use. When all its links are in
-            // the cache, the last one to go has a link count of 1.
-            if stat_int::<_, u64>(stat.st_nlink) == 1 {
-                bytes += stat_int::<_, u64>(stat.st_size);
-            }
-        }
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

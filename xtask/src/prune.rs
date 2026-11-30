@@ -9,11 +9,15 @@
 //! in the `.d` dep-info file beside it. The stem alone is not enough: every crate's integration
 //! binary is named `it`.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use crate::target_fs::{TargetDir, entry_names};
 
 /// What one prune pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,6 +25,7 @@ pub struct PruneReport {
     /// Every file removed: executables plus their `.d` and `.dwo` siblings.
     pub removed_files: Vec<PathBuf>,
     pub removed_executables: usize,
+    /// The bytes whose last hard link the pass removed.
     pub removed_bytes: u64,
 }
 
@@ -48,6 +53,7 @@ pub fn prune_stale_executables(
         .filter_map(|exe| exe.parent())
         .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
         .collect();
+    let mut targets = HashMap::new();
 
     for dir in dirs {
         // `debug` or `release` may be a symlink while `deps` is a real directory.
@@ -64,8 +70,17 @@ pub fn prune_stale_executables(
             );
             continue;
         };
-        match dir.canonicalize() {
-            Ok(real) if real.starts_with(&target_dir) => {}
+        let target = match targets.entry(target_dir.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let Some(target) = TargetDir::open(&target_dir)? else {
+                    continue;
+                };
+                entry.insert(target)
+            }
+        };
+        let real_dir = match dir.canonicalize() {
+            Ok(real) if real.starts_with(target.path()) => real,
             Ok(real) => {
                 tracing::debug!(
                     deps = %real.display(),
@@ -77,11 +92,11 @@ pub fn prune_stale_executables(
                 tracing::debug!(deps = %dir.display(), "skip deps: {e}");
                 continue;
             }
-        }
-        let current: HashSet<&Path> = built
+        };
+        let current: HashSet<PathBuf> = built
             .iter()
             .filter(|exe| exe.parent() == Some(dir))
-            .map(PathBuf::as_path)
+            .filter_map(|exe| exe.canonicalize().ok())
             .collect();
         let mut keys = HashSet::new();
         for exe in &current {
@@ -95,7 +110,7 @@ pub fn prune_stale_executables(
             }
         }
 
-        let Some(entries) = open_real_dir(dir)? else {
+        let Some(entries) = open_real_dir(&real_dir)? else {
             continue;
         };
         for entry in entries {
@@ -127,9 +142,9 @@ pub fn prune_stale_executables(
                 continue;
             }
             tracing::debug!(exe = %path.display(), root = %key.root.display(), ?reason, "removing");
-            remove_with_siblings(dir, &path, &target_dir, &mut report)?;
+            remove_with_siblings(&real_dir, &path, target, &mut report)?;
             if let Some(id) = path.file_name().and_then(|n| n.to_str()) {
-                remove_fingerprint(dir, id, &target_dir);
+                remove_fingerprint(&real_dir, id, target);
             }
         }
     }
@@ -175,7 +190,7 @@ fn crate_root(dep_info: &str) -> Option<&Path> {
 fn remove_with_siblings(
     dir: &Path,
     exe: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     report: &mut PruneReport,
 ) -> io::Result<()> {
     let name = exe
@@ -196,13 +211,8 @@ fn remove_with_siblings(
     }
     let mut exe_removed = false;
     for path in doomed {
-        // `dir` may be reached through a profile symlink. Unlink only entries
-        // whose parent resolves inside the canonical target.
-        if !delete_inside(target_dir, &path) {
-            continue;
-        }
         // A file a concurrent prune already removed is skipped, not an error.
-        if let Some(len) = remove_path(&path)? {
+        if let Some(len) = target.delete(&path)? {
             exe_removed |= path == exe;
             report.removed_bytes += len;
             report.removed_files.push(path);
@@ -218,21 +228,21 @@ fn remove_with_siblings(
 /// exclusively: `cargo clean` would unlink the lock file too, and a run that started meanwhile
 /// would lock a new file and build into the directory being deleted.
 pub fn clean_target_dir(target_dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(target_dir)? {
-        let entry = entry?;
-        if entry.file_name() == RUN_LOCK {
+    let Some(target) = TargetDir::open(target_dir)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "target directory does not exist",
+        ));
+    };
+    for name in entry_names(target.fd())? {
+        if name.to_bytes() == RUN_LOCK.as_bytes() {
             continue;
         }
-        let removed = if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())
-        } else {
-            fs::remove_file(entry.path())
-        };
-        match removed {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        target.delete(
+            &target
+                .path()
+                .join(std::ffi::OsStr::from_bytes(name.to_bytes())),
+        )?;
     }
     Ok(())
 }
@@ -322,16 +332,16 @@ pub fn prune_recorded(
     keep_after: SystemTime,
     unused_before: SystemTime,
 ) -> io::Result<Option<RecordedPrune>> {
-    let target_dir = match target_dir.canonicalize() {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let target = match TargetDir::open(target_dir)? {
+        Some(target) => target,
+        None => return Ok(None),
     };
+    let target_dir = target.path();
     let used = live_usage(
         &target_dir.join(USAGE_DIR),
-        &target_dir,
+        target_dir,
         unused_before,
-        true,
+        Some(&target),
     )?;
     if used.is_empty() {
         return Ok(None);
@@ -347,7 +357,7 @@ pub fn prune_recorded(
         .collect();
     built.sort();
     let executables = prune_stale_executables(workspace_root, &built, keep_after)?;
-    let units = prune_unused_units(&target_dir, unused_before)?;
+    let units = prune_unused_units(target_dir, unused_before)?;
     Ok(Some(RecordedPrune { executables, units }))
 }
 
@@ -358,6 +368,7 @@ pub struct UnitPruneReport {
     pub removed_build_dirs: usize,
     /// `.fingerprint` dirs whose unit is already gone.
     pub removed_fingerprints: usize,
+    /// The bytes whose last hard link the pass removed.
     pub removed_bytes: u64,
 }
 
@@ -384,26 +395,26 @@ pub fn prune_unused_units(
     unused_before: SystemTime,
 ) -> io::Result<UnitPruneReport> {
     let mut report = UnitPruneReport::default();
-    let target_dir = match target_dir.canonicalize() {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+    let target = match TargetDir::open(target_dir)? {
+        Some(target) => target,
+        None => {
             tracing::debug!("target dir does not exist; unit prune skipped");
             return Ok(report);
         }
-        Err(e) => return Err(e),
     };
+    let target_dir = target.path();
     let used = live_usage(
         &target_dir.join(USAGE_DIR),
-        &target_dir,
+        target_dir,
         unused_before,
-        true,
+        Some(&target),
     )?;
     if used.is_empty() {
         tracing::debug!("no live usage record; unit prune skipped");
         return Ok(report);
     }
 
-    for recorded in recorded_profiles(&target_dir, &used)? {
+    for recorded in recorded_profiles(target_dir, &used)? {
         let profile = recorded.path;
         let Some(uplifted) = recorded.uplifted else {
             continue;
@@ -411,7 +422,7 @@ pub fn prune_unused_units(
         for unit_dir in UNIT_DIRS {
             prune_deps_units(
                 &profile.join(unit_dir),
-                &target_dir,
+                &target,
                 &used,
                 &uplifted,
                 unused_before,
@@ -420,13 +431,13 @@ pub fn prune_unused_units(
         }
         prune_build_dirs(
             &profile.join("build"),
-            &target_dir,
+            &target,
             &used,
             &uplifted,
             unused_before,
             &mut report,
         )?;
-        prune_orphan_fingerprints(&profile, &target_dir, &uplifted, unused_before, &mut report)?;
+        prune_orphan_fingerprints(&profile, &target, &uplifted, unused_before, &mut report)?;
     }
     Ok(report)
 }
@@ -521,12 +532,7 @@ pub(crate) fn units_in_use(
     target_dir: &Path,
     unused_before: SystemTime,
 ) -> io::Result<std::collections::HashMap<PathBuf, UnitsInUse>> {
-    let used = live_usage(
-        &target_dir.join(USAGE_DIR),
-        target_dir,
-        unused_before,
-        false,
-    )?;
+    let used = live_usage(&target_dir.join(USAGE_DIR), target_dir, unused_before, None)?;
     let mut in_use = std::collections::HashMap::new();
     for recorded in recorded_profiles(target_dir, &used)? {
         let profile = recorded.path;
@@ -553,7 +559,7 @@ pub(crate) fn units_in_use(
 /// `unused_before` rule like every other unit.
 fn prune_orphan_fingerprints(
     profile: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     uplifted: &HashSet<String>,
     unused_before: SystemTime,
     report: &mut UnitPruneReport,
@@ -578,17 +584,9 @@ fn prune_orphan_fingerprints(
         if touched > unused_before {
             continue;
         }
-        if !delete_inside(target_dir, &dir) {
-            continue;
-        }
-        let bytes = dir_size(&dir);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                report.removed_bytes += bytes;
-                report.removed_fingerprints += 1;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if let Some(bytes) = target.delete(&dir)? {
+            report.removed_bytes += bytes;
+            report.removed_fingerprints += 1;
         }
     }
     Ok(())
@@ -792,12 +790,12 @@ fn fingerprint_files(dir: &Path) -> Vec<PathBuf> {
 /// the directory it points at, and would let that directory name units to prune. Nothing is
 /// read and nothing is deleted.
 ///
-/// An expired record is not live. It is deleted only with `delete_expired`.
+/// An expired record is not live. It is deleted only when `target` is present.
 fn live_usage(
     usage_dir: &Path,
     target_dir: &Path,
     unused_before: SystemTime,
-    delete_expired: bool,
+    target: Option<&TargetDir>,
 ) -> io::Result<HashSet<PathBuf>> {
     let mut used = HashSet::new();
     let Some(entries) = open_real_dir(usage_dir)? else {
@@ -807,8 +805,8 @@ fn live_usage(
         let path = entry?.path();
         if fs::metadata(&path)?.modified()? < unused_before {
             tracing::debug!(record = %path.display(), "usage record expired");
-            if delete_expired {
-                fs::remove_file(&path)?;
+            if let Some(target) = target {
+                target.delete(&path)?;
             }
             continue;
         }
@@ -862,7 +860,7 @@ fn unit_id(name: &str) -> Option<&str> {
 
 fn prune_deps_units(
     dir: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     used: &HashSet<PathBuf>,
     uplifted: &HashSet<String>,
     unused_before: SystemTime,
@@ -896,10 +894,7 @@ fn prune_deps_units(
         tracing::debug!(unit = %id, "removing unit");
         let mut removed_any = false;
         for file in files {
-            if !delete_inside(target_dir, file) {
-                continue;
-            }
-            if let Some(len) = remove_path(file)? {
+            if let Some(len) = target.delete(file)? {
                 report.removed_bytes += len;
                 removed_any = true;
             }
@@ -908,7 +903,7 @@ fn prune_deps_units(
         // gone is left to the orphan sweep.
         if removed_any {
             report.removed_units += 1;
-            remove_fingerprint(dir, id, target_dir);
+            remove_fingerprint(dir, id, target);
         }
     }
     Ok(())
@@ -917,7 +912,7 @@ fn prune_deps_units(
 /// Remove the `.fingerprint` dir next to `deps` of the unit with id `id`. Without the unit's
 /// files it describes nothing, and cargo rebuilds a unit that has no fingerprint. The dir is found
 /// by hash, since it carries the package name and `id` the crate name.
-fn remove_fingerprint(deps: &Path, id: &str, target_dir: &Path) {
+fn remove_fingerprint(deps: &Path, id: &str, target: &TargetDir) {
     let Some(fingerprints) = deps.parent().map(|profile| profile.join(".fingerprint")) else {
         return;
     };
@@ -927,22 +922,16 @@ fn remove_fingerprint(deps: &Path, id: &str, target_dir: &Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| unit_hash(n) == hash)
+            && let Err(e) = target.delete(&dir)
         {
-            if !delete_inside(target_dir, &dir) {
-                continue;
-            }
-            if let Err(e) = fs::remove_dir_all(&dir)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                tracing::debug!(dir = %dir.display(), "fingerprint dir not removed: {e}");
-            }
+            tracing::debug!(dir = %dir.display(), "fingerprint dir not removed: {e}");
         }
     }
 }
 
 fn prune_build_dirs(
     build: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     used: &HashSet<PathBuf>,
     uplifted: &HashSet<String>,
     unused_before: SystemTime,
@@ -953,9 +942,6 @@ fn prune_build_dirs(
     };
     for entry in entries {
         let dir = entry?.path();
-        if !delete_inside(target_dir, &dir) {
-            continue;
-        }
         if !dir.is_dir()
             || used.iter().any(|p| p.starts_with(&dir))
             || dir
@@ -973,14 +959,9 @@ fn prune_build_dirs(
             continue;
         }
         tracing::debug!(dir = %dir.display(), "removing build-script dir");
-        let bytes = dir_size(&dir);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                report.removed_bytes += bytes;
-                report.removed_build_dirs += 1;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if let Some(bytes) = target.delete(&dir)? {
+            report.removed_bytes += bytes;
+            report.removed_build_dirs += 1;
         }
     }
     Ok(())
@@ -1040,68 +1021,6 @@ fn open_real_dir(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-/// `true` when `path`'s parent resolves inside the canonical `target_dir`.
-///
-/// The last component is not resolved, so a symlink there is unlinked and not followed.
-/// A parent outside the target is skipped and logged.
-fn delete_inside(target_dir: &Path, path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        tracing::debug!(path = %path.display(), "skip delete: path has no parent");
-        return false;
-    };
-    match parent.canonicalize() {
-        Ok(resolved) if resolved.starts_with(target_dir) => true,
-        Ok(resolved) => {
-            tracing::debug!(
-                path = %path.display(),
-                parent = %resolved.display(),
-                "skip delete: parent resolves outside the target dir"
-            );
-            false
-        }
-        Err(e) => {
-            tracing::debug!(
-                path = %path.display(),
-                "skip delete: parent does not resolve inside the target dir: {e}"
-            );
-            false
-        }
-    }
-}
-
-/// Remove a unit's file, or a directory such as the `<name>-<hash>.dSYM` bundle rustc writes on
-/// macOS with `split-debuginfo = "packed"`. Returns the bytes freed, or `None` when it was already
-/// gone (a concurrent prune).
-fn remove_path(path: &Path) -> io::Result<Option<u64>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let (len, removed) = if meta.is_dir() {
-        (dir_size(path), fs::remove_dir_all(path))
-    } else {
-        (meta.len(), fs::remove_file(path))
-    };
-    match removed {
-        Ok(()) => Ok(Some(len)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn dir_size(dir: &Path) -> u64 {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => dir_size(&e.path()),
-            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
-        })
-        .sum()
 }
 
 #[cfg(test)]
@@ -1191,8 +1110,12 @@ mod tests {
         fs::remove_file(&exe).unwrap();
 
         let mut report = PruneReport::default();
-        let target = f.root.path().join("target").canonicalize().unwrap();
-        remove_with_siblings(&f.deps(), &exe, &target, &mut report).unwrap();
+        let target = TargetDir::open(&f.root.path().join("target"))
+            .unwrap()
+            .unwrap();
+        let deps = target.path().join("debug/deps");
+        let exe = deps.join(exe.file_name().unwrap());
+        remove_with_siblings(&deps, &exe, &target, &mut report).unwrap();
 
         assert_eq!(report.removed_executables, 0);
         assert_eq!(report.removed_files.len(), 2);
