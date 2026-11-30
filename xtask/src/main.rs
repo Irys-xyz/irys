@@ -876,7 +876,9 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 cmd!(sh, "cargo hakari generate --diff").remove_and_run()?;
             }
             cmd!(sh, "cargo hakari verify").remove_and_run()?;
-            check_workspace_hack_lines()?;
+            let metadata = MetadataCommand::new().no_deps().exec()?;
+            check_workspace_hack_lines(&metadata)?;
+            check_test_only_members(&metadata)?;
         }
         Commands::BuildDups { release_guard } => {
             let metadata = MetadataCommand::new().no_deps().exec()?;
@@ -1219,8 +1221,7 @@ const WORKSPACE_HACK: &str = "workspace-hack";
 /// set, which duplicates dependency builds. A normal or build dependency puts test-only features
 /// into release binaries. The default members are all members but the hack crate, so a command
 /// without `-p` or `--workspace` does not put them into a binary either.
-fn check_workspace_hack_lines() -> eyre::Result<()> {
-    let metadata = MetadataCommand::new().no_deps().exec()?;
+fn check_workspace_hack_lines(metadata: &cargo_metadata::Metadata) -> eyre::Result<()> {
     let mut wrong = Vec::new();
     for package in metadata.workspace_packages() {
         if package.name.as_str() == WORKSPACE_HACK {
@@ -1260,6 +1261,31 @@ fn check_workspace_hack_lines() -> eyre::Result<()> {
         not_default.is_empty(),
         "`default-members` in Cargo.toml must list every member but workspace-hack; fix: {}",
         not_default.join(", ")
+    );
+    Ok(())
+}
+
+/// Default members whose library is empty outside `cfg(test)`. A normal or build dependency would
+/// put its features (`test-utils`) into every build that selects the workspace without `-p`, e.g.
+/// `cargo run --bin irys`.
+const TEST_ONLY_MEMBERS: [&str; 1] = ["irys-chain-tests"];
+
+fn check_test_only_members(metadata: &cargo_metadata::Metadata) -> eyre::Result<()> {
+    let mut wrong = Vec::new();
+    for package in metadata.workspace_packages() {
+        if !TEST_ONLY_MEMBERS.contains(&package.name.as_str()) {
+            continue;
+        }
+        for dep in &package.dependencies {
+            if dep.kind != cargo_metadata::DependencyKind::Development {
+                wrong.push(format!("{} -> {}", package.name, dep.name));
+            }
+        }
+    }
+    eyre::ensure!(
+        wrong.is_empty(),
+        "move these to [dev-dependencies] (the library is test-only): {}",
+        wrong.join(", ")
     );
     Ok(())
 }
