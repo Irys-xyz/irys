@@ -1848,6 +1848,35 @@ mod assignment_reset_tests {
         assert!(harness.inner.unindexed.is_none(), "not retried");
     }
 
+    /// The update names its snapshot's epoch block. Startup sends the
+    /// restored snapshot, whose epoch block is in the block index, so its
+    /// destructive transitions never wait.
+    #[test]
+    fn assignments_update_names_the_snapshot_epoch_block() {
+        let mut snapshot = irys_domain::EpochSnapshot {
+            epoch_height: 7,
+            ..Default::default()
+        };
+        snapshot.epoch_block.block_hash = H256::repeat_byte(0x5E);
+        let msg = StorageModuleServiceMessage::assignments_updated(
+            &snapshot,
+            irys_types::IrysAddress::default(),
+            false,
+        );
+        let StorageModuleServiceMessage::PartitionAssignmentsUpdated {
+            epoch_height,
+            epoch_block_hash,
+            ..
+        } = msg
+        else {
+            panic!("an assignments update");
+        };
+        assert_eq!(
+            (epoch_height, epoch_block_hash),
+            (7, H256::repeat_byte(0x5E))
+        );
+    }
+
     /// Transitions that destroy nothing apply at once, indexed or not:
     /// capacity gaining a ledger, and keeping the same slot.
     #[tokio::test]
