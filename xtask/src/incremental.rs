@@ -3,14 +3,12 @@
 //! Cargo keeps one `incremental/<crate>-<hash>/` per unit, and rustc only cleans inside the
 //! directory of a unit it is compiling. A directory whose unit changed hash, or whose unit the unit
 //! prune removed, is never deleted, so these caches grow without bound (tens of GiB per worktree).
-//! kache strips Cargo's incremental flag from cached builds and keeps its own state under
-//! `incremental.kache-auto`, which this pass never touches; caches here come from builds without
-//! kache and from before it.
 //!
 //! rustc writes a new session directory into `<crate>-<hash>/` every time it compiles that unit,
 //! so the newest mtime of the directory and its entries is when rustc last compiled it. A unit that
-//! cargo finds up to date does not touch it. Deleting a cache never makes a build wrong; it only
-//! costs one non-incremental compile of that crate.
+//! cargo finds up to date does not touch it. A deleted cache does not make a later build wrong:
+//! that build compiles the crate one time without a cache. A build that runs during the pass is
+//! protected by the session locks (see below), under the conditions that this text gives.
 //!
 //! # Caches of units in use
 //!
@@ -60,8 +58,9 @@
 //! # Symlinks
 //!
 //! Each directory below the target directory is opened without following a symlink, and each
-//! check, rename and delete is relative to an open directory. A directory that is swapped for a
-//! symlink during the pass cannot move a delete to another tree.
+//! lock, rename and delete is relative to an open directory. A directory that is swapped for a
+//! symlink during the pass cannot move a delete to another tree. The usage records and the
+//! fingerprints are read by path. They only decide that a cache is kept.
 //!
 //! This holds below the target directory. The target directory itself is opened by its resolved
 //! path, so the directories above it must not change during the pass. A directory that is moved
