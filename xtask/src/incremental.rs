@@ -56,6 +56,12 @@
 //! Each directory below the target directory is opened without following a symlink, and each
 //! check, rename and delete is relative to an open directory. A directory that is swapped for a
 //! symlink during the pass cannot move a delete to another tree.
+//!
+//! # Mount points
+//!
+//! The pass does not go into a directory on another device than the target directory, at any
+//! level, so it does not delete in a filesystem that is mounted below the target directory. A
+//! bind mount of a directory of the same filesystem has the same device and is not detected.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
@@ -115,11 +121,14 @@ fn prune_target(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let Some(target) = open_real_dir(CWD, &target_dir)? else {
+    let Some(target) = open_dir_nofollow(CWD, &target_dir)? else {
         return Ok(());
     };
+    let device = device_of(&target)?;
     let in_use = crate::prune::units_in_use(&target_dir, unused_before)?;
-    for (profile, incremental) in incremental_dirs(&target, &target_dir, &mut report.failures)? {
+    for (profile, incremental) in
+        incremental_dirs(&target, &target_dir, device, &mut report.failures)?
+    {
         let compiles = in_use
             .get(&profile)
             .map(|units| compiles_in_use(&profile, units))
@@ -133,7 +142,7 @@ fn prune_target(
             }
         };
         for name in names {
-            match prune_cache(&incremental, &name, unused_before, &compiles) {
+            match prune_cache(&incremental, &name, unused_before, &compiles, device) {
                 Ok((bytes, removed)) => {
                     report.removed_dirs += usize::from(removed);
                     report.removed_bytes += bytes;
@@ -155,9 +164,10 @@ fn prune_cache(
     name: &CStr,
     unused_before: SystemTime,
     compiles: &[Compile],
+    device: u64,
 ) -> io::Result<(u64, bool)> {
     const KEPT: (u64, bool) = (0, false);
-    let Some(cache) = open_real_dir(incremental, name)? else {
+    let Some(cache) = open_real_dir(incremental, name, device)? else {
         return Ok(KEPT);
     };
     if !is_unused(&cache, name, unused_before, compiles)? {
@@ -178,7 +188,7 @@ fn prune_cache(
     tracing::debug!(cache = ?name, "removing incremental cache");
     let mut bytes = 0;
     for session in &sessions {
-        bytes += remove_session(&cache, session)?;
+        bytes += remove_session(&cache, session, device)?;
     }
     // The directory is removed by name, so make sure that the name is still the directory that
     // was checked.
@@ -384,11 +394,11 @@ fn try_lock_session(cache: &OwnedFd, name: &CStr) -> io::Result<SessionLock> {
 
 /// Delete the directories of `session` in `cache`, and then its lock file. The caller holds the
 /// lock until this returns. Returns the bytes removed.
-fn remove_session(cache: &OwnedFd, session: &Session) -> io::Result<u64> {
+fn remove_session(cache: &OwnedFd, session: &Session, device: u64) -> io::Result<u64> {
     let working = session.name(WORKING_SUFFIX)?;
     let mut bytes = 0;
     for dir in &session.dirs {
-        let Some(opened) = open_real_dir(cache, dir)? else {
+        let Some(opened) = open_real_dir(cache, dir, device)? else {
             continue;
         };
         // rustc never copies from a `-working` directory, so it cannot use this one when the
@@ -396,7 +406,7 @@ fn remove_session(cache: &OwnedFd, session: &Session) -> io::Result<u64> {
         if *dir != working {
             rustix::fs::renameat(cache, dir, cache, &working)?;
         }
-        bytes += remove_dir(cache, &working, &opened)?;
+        bytes += remove_dir(cache, &working, &opened, device)?;
     }
     if session.lock.is_some() {
         rustix::fs::unlinkat(cache, session.name(LOCK_SUFFIX)?, AtFlags::empty())?;
@@ -417,12 +427,13 @@ fn remove_session(cache: &OwnedFd, session: &Session) -> io::Result<u64> {
 fn incremental_dirs(
     target: &OwnedFd,
     target_dir: &Path,
+    device: u64,
     failures: &mut Vec<String>,
 ) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
     let mut found = Vec::new();
     for name in entry_names(target)? {
         let path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
-        if let Err(e) = profile_incremental_dirs(target, &name, &path, &mut found) {
+        if let Err(e) = profile_incremental_dirs(target, &name, &path, device, &mut found) {
             failures.push(failure(&path, &e));
         }
     }
@@ -436,18 +447,19 @@ fn profile_incremental_dirs(
     target: &OwnedFd,
     name: &CStr,
     path: &Path,
+    device: u64,
     found: &mut Vec<(PathBuf, OwnedFd)>,
 ) -> io::Result<()> {
     let has = |dir: &OwnedFd, name: &CStr| {
         rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
     };
     let mut add = |profile: &OwnedFd, path: PathBuf| -> io::Result<()> {
-        if let Some(incremental) = open_real_dir(profile, c"incremental")? {
+        if let Some(incremental) = open_real_dir(profile, c"incremental", device)? {
             found.push((path, incremental));
         }
         Ok(())
     };
-    let Some(level1) = open_real_dir(target, name)? else {
+    let Some(level1) = open_real_dir(target, name, device)? else {
         return Ok(());
     };
     if has(&level1, c"CACHEDIR.TAG") {
@@ -459,7 +471,7 @@ fn profile_incremental_dirs(
     }
     // `<triple>/<profile>` for `--target` builds.
     for name in entry_names(&level1)? {
-        if let Some(level2) = open_real_dir(&level1, &name)?
+        if let Some(level2) = open_real_dir(&level1, &name, device)?
             && has(&level2, c".fingerprint")
         {
             add(&level2, path.join(OsStr::from_bytes(name.to_bytes())))?;
@@ -468,9 +480,34 @@ fn profile_incremental_dirs(
     Ok(())
 }
 
+/// Open the directory `name` in `parent`. `None` when it is missing, is a symlink, is not a
+/// directory, or is on another device than `device` (a mount point).
+fn open_real_dir(
+    parent: impl AsFd,
+    name: impl rustix::path::Arg,
+    device: u64,
+) -> io::Result<Option<OwnedFd>> {
+    let Some(dir) = open_dir_nofollow(parent, name)? else {
+        return Ok(None);
+    };
+    if device_of(&dir)? != device {
+        tracing::debug!("not opened: a directory on another device");
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
+/// The device of the filesystem that holds `dir`.
+fn device_of(dir: &OwnedFd) -> io::Result<u64> {
+    Ok(stat_int(rustix::fs::fstat(dir)?.st_dev))
+}
+
 /// Open the directory `name` in `parent`. `None` when it is missing, is a symlink or is not a
 /// directory.
-fn open_real_dir(parent: impl AsFd, name: impl rustix::path::Arg) -> io::Result<Option<OwnedFd>> {
+fn open_dir_nofollow(
+    parent: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> io::Result<Option<OwnedFd>> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match rustix::fs::openat(parent, name, flags, Mode::empty()) {
         Ok(dir) => Ok(Some(dir)),
@@ -516,25 +553,26 @@ fn stat_int<T: TryInto<U>, U: Default>(field: T) -> U {
 }
 
 /// Delete the directory `name` in `parent`, which is open as `dir`. Returns the bytes removed.
-fn remove_dir(parent: &OwnedFd, name: &CStr, dir: &OwnedFd) -> io::Result<u64> {
-    let bytes = remove_entries(dir)?;
+fn remove_dir(parent: &OwnedFd, name: &CStr, dir: &OwnedFd, device: u64) -> io::Result<u64> {
+    let bytes = remove_entries(dir, device)?;
     rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
     Ok(bytes)
 }
 
-/// Delete everything in `dir`. A symlink is unlinked, not followed. Returns the sum of the lengths
-/// of the files whose last hard link this removed.
-fn remove_entries(dir: &OwnedFd) -> io::Result<u64> {
+/// Delete everything in `dir`. A symlink is unlinked, not followed. A directory on another device
+/// than `device` is an error, and nothing in it is deleted. Returns the sum of the lengths of the
+/// files whose last hard link this removed.
+fn remove_entries(dir: &OwnedFd, device: u64) -> io::Result<u64> {
     let mut bytes = 0;
     for name in entry_names(dir)? {
         let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            let Some(child) = open_real_dir(dir, &name)? else {
+            let Some(child) = open_real_dir(dir, &name, device)? else {
                 return Err(io::Error::other(format!(
-                    "{name:?} is not a directory any more"
+                    "{name:?} is a mount point, or is not a directory any more"
                 )));
             };
-            bytes += remove_dir(dir, &name, &child)?;
+            bytes += remove_dir(dir, &name, &child, device)?;
         } else {
             rustix::fs::unlinkat(dir, &name, AtFlags::empty())?;
             // The bytes of a file with another hard link stay in use. When all its links are in
@@ -777,16 +815,47 @@ mod tests {
         cache(&inside, "irys_types-1abc", 3 * DAY);
         let outside = elsewhere.path().join("incremental");
         let outside = cache(&outside, "irys_types-1abc", 3 * DAY);
-        let opened = open_real_dir(CWD, &target).unwrap().unwrap();
-        let scanned = incremental_dirs(&opened, &target, &mut Vec::new()).unwrap();
+        let opened = open_dir_nofollow(CWD, &target).unwrap().unwrap();
+        let device = device_of(&opened).unwrap();
+        let scanned = incremental_dirs(&opened, &target, device, &mut Vec::new()).unwrap();
         fs::rename(target.join("debug"), target.join("moved")).unwrap();
         symlink(elsewhere.path(), target.join("debug")).unwrap();
 
-        let removed = prune_cache(&scanned[0].1, c"irys_types-1abc", day_ago(), &[]).unwrap();
+        let cache = &scanned[0].1;
+        let removed = prune_cache(cache, c"irys_types-1abc", day_ago(), &[], device).unwrap();
 
         assert_eq!(removed, (1000, true));
         assert!(outside.join(SESSION).join("query-cache.bin").exists());
         assert!(!target.join("moved/incremental/irys_types-1abc").exists());
+    }
+
+    /// A test cannot mount a filesystem, so the pass gets a device that is not the one of the
+    /// directory: each directory then looks like a mount point.
+    #[test]
+    fn does_not_go_into_a_directory_on_another_device() {
+        let tmp = TempDirBuilder::new().build();
+        let inc = tmp.path().join("debug/incremental");
+        let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
+        let file = dir.join(SESSION).join("query-cache.bin");
+        let opened = open_dir_nofollow(CWD, &inc).unwrap().unwrap();
+        let other_device = device_of(&opened).unwrap() + 1;
+
+        assert!(open_real_dir(CWD, &inc, other_device).unwrap().is_none());
+        let scanned = incremental_dirs(
+            &open_dir_nofollow(CWD, tmp.path()).unwrap().unwrap(),
+            tmp.path(),
+            other_device,
+            &mut Vec::new(),
+        );
+        assert!(scanned.unwrap().is_empty());
+        let kept = prune_cache(&opened, c"irys_types-1abc", day_ago(), &[], other_device);
+        assert_eq!(kept.unwrap(), (0, false));
+        // The session directory inside the cache is the mount point.
+        let cache = open_dir_nofollow(&opened, c"irys_types-1abc")
+            .unwrap()
+            .unwrap();
+        remove_entries(&cache, other_device).unwrap_err();
+        assert!(file.exists());
     }
 
     #[test]
