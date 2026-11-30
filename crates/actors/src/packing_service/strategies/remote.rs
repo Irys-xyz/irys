@@ -57,6 +57,7 @@ impl RemotePackingStrategy {
         partition_hash: PartitionHash,
         mining_address: IrysAddress,
         stream_budget: Duration,
+        packing: PartitionPacking,
     ) -> Result<u32, String> {
         let chunk_size = self.config.consensus.chunk_size as usize;
         // `read_timeout` resets after every read. This deadline does not.
@@ -82,11 +83,12 @@ impl RemotePackingStrategy {
                 ));
             }
             // The stream is positional. A Data or Entropy offset consumes its
-            // bytes and is not written. A hash change fails the body.
+            // bytes and is not written. A hash or packing change fails the body.
             match storage_module.write_entropy_chunk(
                 PartitionChunkOffset(range_start),
                 chunk_bytes.to_vec(),
                 partition_hash,
+                packing,
             ) {
                 EntropyWrite::Queued
                 | EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => {}
@@ -248,6 +250,7 @@ impl RemotePackingStrategy {
             partition_hash,
             mining_address,
             stream_budget,
+            packing,
         )
         .await
     }
@@ -886,6 +889,7 @@ mod short_stream_tests {
                 hash,
                 config.node_config.miner_address(),
                 Duration::from_secs(30),
+                module.packing().expect("assigned"),
             )
             .await;
         assert_eq!(result, Ok(4), "three chunks must be accepted: {result:?}");
@@ -938,6 +942,7 @@ mod short_stream_tests {
                 hash,
                 config.node_config.miner_address(),
                 Duration::from_millis(100),
+                module.packing().expect("assigned"),
             ),
         )
         .await;

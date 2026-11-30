@@ -363,6 +363,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
                         PartitionChunkOffset::from(i),
                         out,
                         partition_hash,
+                        packing,
                     );
                     drop(permit);
                     notify.notify_waiters();

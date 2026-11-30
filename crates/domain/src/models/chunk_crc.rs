@@ -846,9 +846,15 @@ mod tests {
             packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         module.assign_partition(assign(hash_a), 1)?;
+        let packing = irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
         let first = vec![0x11_u8; CHUNK];
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(0), first.clone(), hash_a),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(0),
+                first.clone(),
+                hash_a,
+                packing
+            ),
             EntropyWrite::Queued
         );
         module.sync_pending_chunks()?;
@@ -870,7 +876,12 @@ mod tests {
         );
 
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(0), vec![0x33_u8; CHUNK], hash_a),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(0),
+                vec![0x33_u8; CHUNK],
+                hash_a,
+                packing
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
         assert!(!module.has_pending_writes());
@@ -887,7 +898,12 @@ mod tests {
 
         let fresh = vec![0x44_u8; CHUNK];
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(0), fresh.clone(), hash_b),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(0),
+                fresh.clone(),
+                hash_b,
+                packing
+            ),
             EntropyWrite::Queued
         );
         module.sync_pending_chunks()?;
@@ -901,7 +917,12 @@ mod tests {
 
         module.reset_with_assignment(None, 3)?;
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(1), vec![0x55_u8; CHUNK], hash_b),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(1),
+                vec![0x55_u8; CHUNK],
+                hash_b,
+                packing
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
         assert!(!module.has_pending_writes());

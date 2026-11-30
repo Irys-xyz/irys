@@ -147,7 +147,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
                 });
 
                 // Write packed chunks. The module refuses a label that is not
-                // uninitialized, and a hash that is no longer this assignment.
+                // uninitialized, and a hash or packing that is no longer this assignment.
                 let mut written: u32 = 0;
                 while let Some(chunk) = rx.recv().await {
                     let i = written;
@@ -157,6 +157,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
                         offset,
                         chunk,
                         partition_hash,
+                        packing,
                     );
                     match wrote {
                         EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => continue,
