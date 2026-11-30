@@ -8943,6 +8943,10 @@ impl StorageModule {
         let Some((data_root, data_size, data_path, tx_offset, _crc)) = meta.cloned() else {
             return Ok(None);
         };
+        // Hash and packing are one assignment. Separate locks can pair two assignments.
+        let assignment = self
+            .partition_assignment()
+            .ok_or_eyre("storage module has no partition")?;
         let packed = PackedChunk {
             data_root,
             data_size,
@@ -8951,12 +8955,8 @@ impl StorageModule {
             partition_offset: offset,
             tx_offset,
             packing_address: self.config.node_config.miner_address(),
-            partition_hash: self
-                .partition_hash()
-                .ok_or_eyre("storage module has no partition")?,
-            packing: self
-                .packing()
-                .ok_or_eyre("storage module has no partition")?,
+            partition_hash: assignment.partition_hash,
+            packing: assignment.packing,
         };
         Ok(Some(unpack(
             &packed,
@@ -9099,12 +9099,12 @@ impl StorageModule {
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterServeBodyRead);
         let packing_address = self.config.node_config.miner_address();
-        let partition_hash = self
-            .partition_hash()
+        // Hash and packing are one assignment. Separate locks can pair two assignments.
+        let assignment = self
+            .partition_assignment()
             .ok_or_eyre("storage module has no partition")?;
-        let packing = self
-            .packing()
-            .ok_or_eyre("storage module has no partition")?;
+        let partition_hash = assignment.partition_hash;
+        let packing = assignment.packing;
         let caller = index_read_metrics::caller();
         let mut out = BTreeMap::new();
         for (offset, meta) in metas {
@@ -16048,6 +16048,71 @@ mod tests {
             error.to_string().contains("sweep"),
             "unexpected error: {error}"
         );
+        Ok(())
+    }
+
+    /// A served chunk carries the assignment's packing, including when that
+    /// iteration count is not the consensus config. Unpack uses that packing.
+    #[test]
+    fn served_chunk_carries_the_assignment_packing() -> eyre::Result<()> {
+        let (_tmp, config, storage) = durable_body_module("assignment_packing", 1, 256)?;
+        let packing = PartitionPacking::Sha256Matrix { iterations: 2 };
+        assert_ne!(
+            packing,
+            PartitionPacking::legacy(&config.consensus),
+            "assignment iterations must differ from consensus"
+        );
+        // `assign_partition` writes `submodule.path`. This fixture stores a
+        // relative name, so that write misses the temp dir. The serve path
+        // reads the in-memory assignment.
+        {
+            let mut slot = storage.partition_assignment.write().unwrap();
+            slot.as_mut().expect("assigned").packing = packing;
+        }
+        let partition_hash = storage.partition_hash().expect("assigned");
+        let chunk_size = usize::try_from(config.consensus.chunk_size)?;
+        let mut entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            packing,
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            chunk_size,
+            &mut entropy,
+            config.consensus.chain_id,
+        );
+        assert!(storage.write_chunk(PartitionChunkOffset::from(0), entropy, ChunkType::Entropy,));
+        storage.force_sync_pending_chunks()?;
+
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
+        let unpacked = tx.data_chunks()?;
+        assert_eq!(unpacked.len(), 1);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        storage.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )?;
+        storage.write_data_chunk(&unpacked[0])?;
+        storage.force_sync_pending_chunks()?;
+
+        let served = storage
+            .generate_full_chunks(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
+        let chunk = served
+            .get(&PartitionChunkOffset::from(0))
+            .expect("the offset is served");
+        assert_eq!(chunk.packing, packing);
+        assert_eq!(chunk.partition_hash, partition_hash);
+        let recovered = unpack(chunk, chunk_size, config.consensus.chain_id)?;
+        assert_eq!(recovered.bytes.0, unpacked[0].bytes.0);
+
+        let bodies = storage
+            .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
+        let body = bodies[0].as_ref().expect("durable body");
+        assert_eq!(body.bytes.0, unpacked[0].bytes.0);
         Ok(())
     }
 
