@@ -12900,6 +12900,7 @@ mod pending_resize_tests {
             params: Fission {
                 partition_chunks: resized_chunks,
                 recall_chunks: 1,
+                entropy_packing_iterations: snapshot.config.consensus.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             activation_height: snapshot.config.consensus.epoch.num_blocks_in_epoch,

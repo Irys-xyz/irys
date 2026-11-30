@@ -11,6 +11,7 @@ partition_chunks = 14500000
 recall_chunks = 80
 target_ingress_bytes_per_second = 20000000
 minimum_partition_ids = 0
+entropy_packing_iterations = 66000000
 ```
 
 The table path above is relative to the consensus configuration. `minimum_partition_ids = 0` means no additional configured floor; the protocol still preserves the entire pre-activation ID pool's nominal byte capacity automatically. Omitting `fission` leaves the fork disabled; Delta's slot seeding is unaffected either way. Do not choose a new timestamp independently of the network.

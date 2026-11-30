@@ -5,13 +5,6 @@ use std::time::Duration;
 
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
-    let resize = Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-    };
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
     c.num_chunks_in_partition = 20;
@@ -20,6 +13,14 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     c.block_migration_depth = 2;
     c.block_tree_depth = 6;
     c.epoch.submit_ledger_epoch_length = 100;
+    let resize = Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+        entropy_packing_iterations: c.entropy_packing_iterations,
+    };
     c.hardforks.fission = Some(resize);
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE", 30)
@@ -262,6 +263,7 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
+        entropy_packing_iterations: c.entropy_packing_iterations,
     });
     let resize = c.hardforks.fission.take().unwrap();
     let genesis = IrysNodeTest::new_genesis(config)
@@ -405,6 +407,7 @@ async fn heavy_partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Res
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
+        entropy_packing_iterations: c.entropy_packing_iterations,
     });
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_PENDING", 30)

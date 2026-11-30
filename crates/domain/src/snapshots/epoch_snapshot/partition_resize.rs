@@ -153,6 +153,7 @@ mod tests {
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
         });
         let mut snapshot = EpochSnapshot {
             config: Config::new_with_random_peer_id(node),

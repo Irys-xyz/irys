@@ -4838,6 +4838,8 @@ mod tests {
                 recall_chunks: 1,
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
+                // `assigned_module_with_fission` builds its consensus with this count.
+                entropy_packing_iterations: 1,
             }
         });
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();

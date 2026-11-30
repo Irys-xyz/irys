@@ -2619,19 +2619,20 @@ mod tests {
     #[test]
     fn handle_seeds_refreshes_fission_geometry_before_resolving_range() {
         let tmp_dir = TempDirBuilder::new().prefix("fission_seed_refresh").build();
-        let fission = irys_types::hardfork_config::Fission {
-            activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
-            partition_chunks: 8,
-            recall_chunks: 2,
-            target_ingress_bytes_per_second: 32,
-            minimum_partition_ids: 0,
-        };
         let mut node_config = NodeConfig::testing();
         node_config.base_directory = tmp_dir.path().to_path_buf();
         let c = node_config.consensus.get_mut();
         c.chunk_size = 32;
         c.num_chunks_in_partition = 20;
         c.num_chunks_in_recall_range = 4; // 5 legacy ranges vs 4 resized ranges
+        let fission = irys_types::hardfork_config::Fission {
+            activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
+            partition_chunks: 8,
+            recall_chunks: 2,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
+        };
         c.hardforks.fission = Some(fission);
         let config = Config::new_with_random_peer_id(node_config);
         let partition_hash = H256::repeat_byte(0x33);

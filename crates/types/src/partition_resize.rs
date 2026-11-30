@@ -63,6 +63,8 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
+    /// Iterations for partitions assigned from activation on; earlier assignments keep theirs.
+    pub entropy_packing_iterations: u32,
 }
 
 impl Fission {
@@ -76,6 +78,7 @@ impl Fission {
             recall_chunks: 80,
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: 66_000_000,
         }
     }
 
@@ -115,6 +118,10 @@ impl Fission {
         ensure!(
             self.target_ingress_bytes_per_second > 0,
             "partition resize ingress target must be nonzero"
+        );
+        ensure!(
+            self.entropy_packing_iterations > 0,
+            "partition resize packing iterations must be nonzero"
         );
         self.reserve_chunks(config)?;
         Ok(())
@@ -293,19 +300,38 @@ mod tests {
     }
 
     #[test]
+    fn fission_proposed_packs_at_66m() {
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        assert_eq!(fission.entropy_packing_iterations, 66_000_000);
+        assert!(fission.validate(&ConsensusConfig::mainnet()).is_ok());
+    }
+
+    #[test]
+    fn fission_rejects_zero_packing_iterations() {
+        let fission = Fission {
+            entropy_packing_iterations: 0,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        assert!(fission.validate(&ConsensusConfig::mainnet()).is_err());
+    }
+
+    #[test]
     fn partition_resize_rejects_invalid_geometry_and_overflow() {
         let config = ConsensusConfig::mainnet();
         for resize in [
             Fission {
                 recall_chunks: 0,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
                 partition_chunks: 1,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
                 target_ingress_bytes_per_second: 0,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
         ] {

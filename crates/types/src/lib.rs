@@ -28,6 +28,7 @@ pub mod ledger_expiry;
 mod merkle;
 pub mod node_version;
 pub mod partition;
+pub mod partition_packing;
 pub mod partition_resize;
 pub mod peer_list;
 pub mod peer_response;
