@@ -3207,7 +3207,7 @@ impl StorageModule {
                 Some(genesis_hash)
                     if may_stamp
                         || records_none
-                        || (params.is_v2()
+                        || (params.trusted_assigned_height().is_some()
                             && params.chain_id == Some(chain_id)
                             && params.genesis_hash == Some(genesis_hash)) =>
                 {
@@ -4529,7 +4529,9 @@ impl StorageModule {
         match *assignment {
             Some(current) if current.partition_hash == next.partition_hash => {
                 if (current.ledger_id, current.slot_index) == (next.ledger_id, next.slot_index) {
-                    if stamp_v2 {
+                    // A stamp records this epoch as the trusted height; an
+                    // epoch not in the index (or orphaned) must not.
+                    if stamp_v2 && epoch_indexed {
                         stamp(self, assignment)?;
                     }
                     Ok(Held::Kept)
@@ -4562,7 +4564,7 @@ impl StorageModule {
                         // Take back the recorded slot without a reset. Open
                         // refused submodule files that disagree. A required
                         // stamp installs `next` only once it is stored.
-                        if stamp_v2 {
+                        if stamp_v2 && epoch_indexed {
                             stamp(self, assignment)?;
                         } else {
                             *assignment = Some(next);
@@ -15567,6 +15569,74 @@ mod tests {
         ));
         assert_eq!(storage.partition_assignment(), Some(next));
         assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A same-slot keep at an epoch that is not indexed (or is orphaned)
+    /// does not stamp the file: the stamp would record that epoch as the
+    /// trusted height. Once the epoch is indexed the same keep stamps it.
+    #[test]
+    fn keep_stamps_v2_only_at_an_indexed_epoch() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("keep_stamp_indexed", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        assert!(!storage.recorded_params().is_v2());
+        assert!(matches!(
+            storage.hold(Some(held), 40, true, false)?,
+            Held::Kept
+        ));
+        assert!(
+            !storage.recorded_params().is_v2(),
+            "stamped at an unindexed epoch"
+        );
+        assert!(matches!(
+            storage.hold(Some(held), 40, true, true)?,
+            Held::Kept
+        ));
+        assert_eq!(
+            storage.recorded_params().trusted_assigned_height(),
+            Some(40)
+        );
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A v2 file of this chain with no trusted height is not stamped by a
+    /// store at an out-of-sync epoch: it keeps no trusted height.
+    #[test]
+    fn untrusted_v2_file_is_not_stamped_out_of_sync() -> eyre::Result<()> {
+        let (tmp, config, storage) = open_assigned_module("untrusted_v2_store", 30)?;
+        let genesis = H256::repeat_byte(0x9E);
+        drop(storage);
+        let path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        let mut params =
+            PackingParams::from_toml(&path)?.stamped(config.consensus.chain_id, genesis, 5);
+        params.assigned_height = None;
+        params.write_to_disk(&path)?;
+        let mut info = crc_hold_info(tmp.path());
+        let held = info.partition_assignment.take().expect("assigned");
+        let storage = StorageModule::new(&info, &config)?;
+        storage.set_chain_identity(genesis);
+        let capacity = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            ..held
+        };
+        assert!(matches!(
+            storage.hold(Some(capacity), 50, false, true)?,
+            Held::LeftSlot(_)
+        ));
+        let recorded = storage.recorded_params();
+        assert!(recorded.records(&capacity));
+        assert_eq!(
+            recorded.trusted_assigned_height(),
+            None,
+            "an unverified height was trusted"
+        );
+        assert_eq!(recorded.last_updated_height, Some(50));
         drop(storage);
         drop(tmp);
         Ok(())
