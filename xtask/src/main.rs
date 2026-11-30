@@ -195,7 +195,7 @@ enum Commands {
     /// other features than the workspace build, and check that release binaries get no new
     /// test-only features. Reads cargo's build plan; compiles nothing.
     BuildDups {
-        /// Only check the release binaries (fast; CI runs this).
+        /// Only check the release binaries (fast).
         #[clap(long, default_value_t = false)]
         release_guard: bool,
     },

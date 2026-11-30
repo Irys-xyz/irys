@@ -32,8 +32,9 @@ crate the dev-dependency line. Do not run `cargo hakari manage-deps`: it moves t
 The workspace build also gives workspace crates features that other members turn on (`test-utils`,
 `bench`). So each member's `[dev-dependencies]` also lists the workspace crates in its test graph with
 those features, for example `irys-types = { workspace = true, features = ["test-utils"] }` (a crate
-may list itself). `cargo xtask build-dups` prints the lines to add when they drift, and its
-`--release-guard` mode (run in CI) fails when a release binary gets a new test-only feature.
+may list itself). `cargo xtask build-dups` (run in CI) fails and prints the lines to add when they
+drift. It also fails when a release binary gets a new test-only feature; `--release-guard` runs only
+that check.
 
 `cargo xtask test`, `check`, `full-check` and `clippy` print `Rebuilt N dependency unit(s): ...` when
 they compiled dependencies again. That is expected on a cold target dir, after a dependency change, or
