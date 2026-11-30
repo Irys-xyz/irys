@@ -3173,7 +3173,16 @@ impl StorageModule {
                             && params.chain_id == Some(chain_id)
                             && params.genesis_hash == Some(genesis_hash)) =>
                 {
-                    params = params.stamped(chain_id, genesis_hash, update_height);
+                    // The trusted height never goes down: replaying an older
+                    // epoch must not lower the fence a newer one set.
+                    let fence = params
+                        .trusted_assigned_height()
+                        .filter(|_| {
+                            params.chain_id == Some(chain_id)
+                                && params.genesis_hash == Some(genesis_hash)
+                        })
+                        .map_or(update_height, |previous| previous.max(update_height));
+                    params = params.stamped(chain_id, genesis_hash, fence);
                 }
                 Some(_) => params.last_updated_height = Some(update_height),
                 None => params.record_height(update_height),
@@ -15396,6 +15405,38 @@ mod tests {
         ));
         assert_eq!(storage.partition_assignment(), Some(next));
         assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Storing an older epoch's assignment never lowers the trusted assigned
+    /// height a newer one recorded: that height is the release fence.
+    #[test]
+    fn store_never_lowers_the_trusted_height() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("height_fence_monotonic", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        storage.assign_partition(held, 50)?;
+        assert_eq!(
+            storage.recorded_params().trusted_assigned_height(),
+            Some(50)
+        );
+        let capacity = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            ..held
+        };
+        storage.assign_partition(capacity, 40)?;
+        let recorded = storage.recorded_params();
+        assert!(recorded.records(&capacity));
+        assert_eq!(recorded.trusted_assigned_height(), Some(50));
+        assert_eq!(recorded.last_updated_height, Some(50));
+        storage.assign_partition(held, 60)?;
+        assert_eq!(
+            storage.recorded_params().trusted_assigned_height(),
+            Some(60)
+        );
         drop(storage);
         drop(tmp);
         Ok(())
