@@ -86,7 +86,8 @@ Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang, gmp
   compiler uses during the prune is kept: the prune takes rustc's session locks (rules in
   `xtask/src/incremental.rs`). When a prune cannot read or delete something, it prints a
   warning, does the rest of the work and prints what it removed; `cargo xtask prune` still exits 0. A deleted cache costs one non-incremental compile of that crate; the
-  build stays correct. If another build sharing this target dir fails on a
+  build stays correct. The prune deletes the sessions in a cache and leaves the empty
+  `<crate>-<hash>` directory, because a compiler can start in it at any time. If another build sharing this target dir fails on a
   missing artifact — nextest `No such file or directory` launching a test binary, rustc
   `can't find crate` or `extern location ... does not exist`, or a build that keeps recompiling
   the same dependencies (e.g. Reth) — a prune removed something that build still used.

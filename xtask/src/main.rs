@@ -1336,10 +1336,10 @@ fn report_prune(
             units.removed_bytes / (1024 * 1024)
         );
     }
-    if caches.removed_dirs > 0 {
+    if caches.pruned_caches > 0 {
         println!(
-            "Pruned {} unused incremental cache dir(s), {} MiB{hint}",
-            caches.removed_dirs,
+            "Pruned {} unused incremental cache(s), {} MiB{hint}",
+            caches.pruned_caches,
             caches.removed_bytes / (1024 * 1024)
         );
     }
@@ -2134,7 +2134,9 @@ mod coverage_mismatch_tests {
         prune::record_usage(&target, "check", &[used]).unwrap();
         fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
         let cache = target.join("debug/incremental/unused-1abc");
-        fs::create_dir_all(&cache).unwrap();
+        let session = cache.join("s-hond61b5m7-1ou68uz-ajen328g");
+        fs::create_dir_all(&session).unwrap();
+        age(&session);
         age(&cache);
         // The unit pass cannot delete the unused unit from a read-only directory.
         fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).unwrap();
@@ -2153,7 +2155,7 @@ mod coverage_mismatch_tests {
         // The failure of the unit pass is a warning.
         assert!(result.is_ok());
         assert!(unused.exists());
-        assert!(!cache.exists());
+        assert!(!session.exists());
     }
 
     #[test]
