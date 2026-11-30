@@ -636,6 +636,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
         };
@@ -700,6 +701,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -769,6 +771,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -859,6 +862,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -896,6 +900,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             4,
         )?;
@@ -964,6 +969,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -1104,6 +1110,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, 4096),
@@ -1213,6 +1220,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -1344,6 +1352,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, num_chunks),
@@ -1826,6 +1835,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 ie(
@@ -1895,6 +1905,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 ie(PartitionChunkOffset(0), PartitionChunkOffset(4)),

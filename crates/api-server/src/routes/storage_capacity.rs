@@ -198,6 +198,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: Some(DataLedger::Submit as u32),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         epoch
             .partition_assignments

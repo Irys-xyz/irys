@@ -11187,6 +11187,7 @@ mod tests {
             miner_address: signer.address(),
             ledger_id: Some(DataLedger::Submit as u32),
             slot_index: Some(1),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         epoch_snapshot
             .partition_assignments
@@ -11387,6 +11388,9 @@ mod tests {
                 miner_address: signer.address(),
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11454,6 +11458,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11529,6 +11536,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11619,6 +11629,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11760,6 +11773,9 @@ mod tests {
             miner_address: IrysAddress::random(),
             ledger_id: Some(DataLedger::Submit as u32),
             slot_index: Some(1),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         };
         epoch_snapshot
             .partition_assignments
@@ -12885,6 +12901,9 @@ mod pending_resize_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &snapshot.config.consensus,
+                ),
             },
         );
         let legacy_chunks = snapshot.partition_chunks();

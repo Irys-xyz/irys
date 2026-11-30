@@ -441,6 +441,7 @@ mod short_stream_tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -482,6 +483,7 @@ mod short_stream_tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
         };

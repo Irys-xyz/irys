@@ -843,6 +843,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         module.assign_partition(assign(hash_a), 1)?;
         let first = vec![0x11_u8; CHUNK];
@@ -938,6 +939,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: config.node_config.miner_address(),
                     partition_hash: irys_types::H256::repeat_byte(0x11),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 7), "sub".into())],
             },

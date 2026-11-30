@@ -475,6 +475,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, chunks as u32),

@@ -504,6 +504,8 @@ async fn prevalidate(
 async fn ownership_is_the_only_rule_rejecting_unstaked_miner_over_invented_partition()
 -> eyre::Result<()> {
     let config = start_config(4);
+    let packing =
+        irys_types::partition_packing::PartitionPacking::legacy(&config.consensus_config());
     let unstaked = config.new_random_signer();
     let node = start_node(config).await;
     node.mine_block().await?;
@@ -542,6 +544,7 @@ async fn ownership_is_the_only_rule_rejecting_unstaked_miner_over_invented_parti
             miner_address: unstaked.address(),
             ledger_id: None,
             slot_index: None,
+            packing,
         },
     );
     let result = prevalidate(&node, &block, &parent, Arc::new(assigned), &parent_ema).await;

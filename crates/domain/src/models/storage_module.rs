@@ -4146,6 +4146,7 @@ impl StorageModule {
             miner_address: current.miner_address,
             ledger_id: None,
             slot_index: None,
+            packing: current.packing,
         };
         let interval = self.wipe_for_reset(false)?;
         self.store_assignment(&mut assignment, Some(capacity), notice_height)?;
@@ -10559,6 +10560,9 @@ mod tests {
             slot_index: Some(slot),
             miner_address: irys_types::IrysAddress::from([0xAA; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }
     }
 
@@ -11297,6 +11301,7 @@ mod tests {
             miner_address: miner,
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let before = read_module_on_disk(&sub)?;
         clear_submodule_open_order();
@@ -11383,6 +11388,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let storage = StorageModule::new(&one_span(3, "sub", Some(assignment)), &config)?;
         let full = config.consensus.chunk_size * config.consensus.num_chunks_in_partition;
@@ -13178,6 +13184,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ii!(0, 7), tmp.path().join("sub"))],
         };
@@ -13214,6 +13221,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ii!(0, 3), tmp.path().join("sub"))],
         };
@@ -13598,6 +13606,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: Some(DataLedger::Publish.into()),
                     slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 };
                 let storage = StorageModule::new(
                     &StorageModuleInfo {
@@ -13914,6 +13925,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let storage = StorageModule::new(
             &StorageModuleInfo {
@@ -14017,7 +14029,7 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path()), &config)?;
+        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path(), &config), &config)?;
         Ok((tmp_dir, config, storage))
     }
 
@@ -14049,7 +14061,7 @@ mod tests {
     }
 
     fn reopen_assigned(config: &Config, tmp: &std::path::Path) -> eyre::Result<StorageModule> {
-        StorageModule::new(&crc_hold_info(tmp), config)
+        StorageModule::new(&crc_hold_info(tmp, config), config)
     }
 
     fn span_covers(intervals: &[Interval<PartitionChunkOffset>], offset: u32) -> bool {
@@ -14848,6 +14860,9 @@ mod tests {
                     slot_index: Some(1),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![
                     (partition_chunk_offset_ii!(0, 4), "hdd0".into()),
@@ -15528,8 +15543,10 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let storage =
-            StorageModule::new(&one_span(3, "hdd0", Some(submit_assignment(0))), &config)?;
+        let mut assignment = submit_assignment(0);
+        assignment.packing =
+            irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
+        let storage = StorageModule::new(&one_span(3, "hdd0", Some(assignment)), &config)?;
         storage.pack_with_zeros();
         Ok((tmp_dir, storage))
     }
@@ -15616,6 +15633,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::repeat_byte(0x11),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 // Absolute. `assign_partition` writes `packing_params.toml` at
                 // `submodule.path`, and a relative name would miss this temp dir.
@@ -15863,6 +15883,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: config.node_config.miner_address(),
                     partition_hash,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(
                     ii(
@@ -17474,6 +17497,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: None,
                     slot_index: None,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
                 2,
             )
@@ -19240,6 +19266,7 @@ mod tests {
             slot_index: Some(0),
             miner_address: config.node_config.miner_address(),
             partition_hash: H256::repeat_byte(0x41),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let info = StorageModuleInfo {
             id: 0,
@@ -19475,6 +19502,7 @@ mod tests {
             miner_address: current.miner_address,
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let err = storage
             .reset_with_assignment(Some(next), 4)
@@ -21102,6 +21130,7 @@ mod tests {
             slot_index: Some(slot),
             miner_address: config.node_config.miner_address(),
             partition_hash: hash,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -21563,6 +21592,7 @@ mod tests {
             slot_index: slot,
             miner_address: config.node_config.miner_address(),
             partition_hash: hash,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -22504,6 +22534,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             };
             let info = |assignment| StorageModuleInfo {
                 id: 0,
@@ -22755,11 +22786,11 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path()), &config)?;
+        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path(), &config), &config)?;
         Ok((tmp_dir, config, storage))
     }
 
-    fn crc_hold_info(dir: &std::path::Path) -> StorageModuleInfo {
+    fn crc_hold_info(dir: &std::path::Path, config: &Config) -> StorageModuleInfo {
         StorageModuleInfo {
             id: 0,
             partition_assignment: Some(irys_types::partition::PartitionAssignment {
@@ -22767,6 +22798,7 @@ mod tests {
                 slot_index: Some(0),
                 miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                 partition_hash: H256::repeat_byte(0x11),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ii!(0, 3), dir.join("hdd0"))],
         }
@@ -23053,6 +23085,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: config.node_config.miner_address(),
                     partition_hash: H256::repeat_byte(0x11),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 3), tmp.path().join("hdd0"))],
             },
@@ -23372,7 +23407,7 @@ mod tests {
     }
 
     fn reopen_crc_module(tmp: &std::path::Path, config: &Config) -> eyre::Result<StorageModule> {
-        StorageModule::new(&crc_hold_info(tmp), config)
+        StorageModule::new(&crc_hold_info(tmp, config), config)
     }
 
     /// Reload must not treat the offset as durable data or serve a proof.
@@ -23901,12 +23936,13 @@ mod tests {
         Ok(())
     }
 
-    fn capacity_assignment() -> irys_types::partition::PartitionAssignment {
+    fn capacity_assignment(config: &Config) -> irys_types::partition::PartitionAssignment {
         irys_types::partition::PartitionAssignment {
             ledger_id: None,
             slot_index: None,
             miner_address: irys_types::IrysAddress::from([0xAA; 20]),
             partition_hash: H256::repeat_byte(0x11),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -23932,7 +23968,7 @@ mod tests {
     /// interval is still `Uninitialized`. That occupy must not queue `Data`.
     #[test]
     fn occupy_after_reset_does_not_pack_pending_entropy() -> eyre::Result<()> {
-        let (_tmp, _config, storage, unpacked, ..) = settle_data_offset("occupy_reset_pending", 0)?;
+        let (_tmp, config, storage, unpacked, ..) = settle_data_offset("occupy_reset_pending", 0)?;
         let offset = PartitionChunkOffset::from(0);
         let hash = H256::repeat_byte(0x11);
         storage.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
@@ -23944,7 +23980,7 @@ mod tests {
                 "occupy did not pause after resolving placements"
             );
             storage_ref
-                .reset_with_assignment(Some(capacity_assignment()), 1)
+                .reset_with_assignment(Some(capacity_assignment(&config)), 1)
                 .expect("reset");
             assert_eq!(
                 storage_ref.write_entropy_chunk(offset, vec![0x22; 32], hash),
@@ -23978,7 +24014,7 @@ mod tests {
     /// The index is gone. The occupy must not pack over that entropy.
     #[test]
     fn occupy_after_reset_does_not_pack_synced_entropy() -> eyre::Result<()> {
-        let (_tmp, _config, storage, unpacked, ..) = settle_data_offset("occupy_reset_synced", 0)?;
+        let (_tmp, config, storage, unpacked, ..) = settle_data_offset("occupy_reset_synced", 0)?;
         let offset = PartitionChunkOffset::from(0);
         let hash = H256::repeat_byte(0x11);
         storage.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
@@ -23990,7 +24026,7 @@ mod tests {
                 "occupy did not pause after resolving placements"
             );
             storage_ref
-                .reset_with_assignment(Some(capacity_assignment()), 1)
+                .reset_with_assignment(Some(capacity_assignment(&config)), 1)
                 .expect("reset");
             assert_eq!(
                 storage_ref.write_entropy_chunk(offset, vec![0x22; 32], hash),

@@ -1,16 +1,13 @@
-use alloy_rlp::{RlpDecodable, RlpEncodable};
 use serde::{Deserialize, Serialize};
 
+use crate::partition_packing::PartitionPacking;
 use crate::{DataLedger, H256, IrysAddress};
 
 /// A H256 hash that uniquely identifies a partition
 pub type PartitionHash = H256;
 
 /// Temporary struct tracking partition assignments to miners - will be moved to database
-#[derive(
-    Debug, PartialEq, Eq, Serialize, Deserialize, Clone, Copy, RlpDecodable, RlpEncodable, Hash,
-)]
-#[rlp(trailing)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone, Copy, Hash)]
 pub struct PartitionAssignment {
     /// Hash of the partition
     pub partition_hash: PartitionHash,
@@ -20,6 +17,9 @@ pub struct PartitionAssignment {
     pub ledger_id: Option<u32>,
     /// If assigned to a ledger, the index in the ledger
     pub slot_index: Option<usize>,
+    /// Packing this assignment was created with. Fixed for the assignment's lifetime:
+    /// the miner's packed bytes depend on it.
+    pub packing: PartitionPacking,
 }
 
 impl Default for PartitionAssignment {
@@ -29,6 +29,8 @@ impl Default for PartitionAssignment {
             miner_address: IrysAddress::ZERO,
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(0),
+            // Test placeholder, matching the other placeholder fields.
+            packing: PartitionPacking::Sha256Matrix { iterations: 1 },
         }
     }
 }

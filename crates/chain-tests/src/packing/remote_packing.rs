@@ -102,6 +102,7 @@ pub(crate) async fn packing_worker_full_node_test() -> eyre::Result<()> {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![(
             irys_types::partition_chunk_offset_ie!(0, num_chunks),

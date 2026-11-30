@@ -1367,6 +1367,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id,
                 slot_index,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, 10),
@@ -1457,6 +1458,9 @@ mod tests {
                     miner_address: miner,
                     ledger_id: Some(DataLedger::Publish.into()),
                     slot_index: Some(1),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
                 20,
             )
@@ -1745,6 +1749,9 @@ mod tests {
                     miner_address: miner,
                     ledger_id: Some(DataLedger::Publish.into()),
                     slot_index: Some(1),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
                 20,
             )
@@ -1793,6 +1800,9 @@ mod tests {
                     miner_address: miner,
                     ledger_id: Some(DataLedger::Publish.into()),
                     slot_index: Some(1),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
                 15,
             )
@@ -2053,6 +2063,9 @@ mod tests {
                     miner_address: miner,
                     ledger_id: Some(DataLedger::Publish.into()),
                     slot_index: Some(1),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
                 20,
             )
@@ -2106,6 +2119,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), "hdd0".into())],
         };
@@ -2365,6 +2379,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, chunks), "hdd0".into())],
         };
@@ -2643,6 +2658,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 20), "hdd0".into())],
         };
@@ -3219,6 +3235,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, CHUNKS),

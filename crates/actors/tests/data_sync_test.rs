@@ -461,24 +461,28 @@ impl TestSetup {
                 slot_index: Some(slot_index),
                 miner_address: slow_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
             PartitionAssignment {
                 ledger_id: Some(ledger_id),
                 slot_index: Some(slot_index),
                 miner_address: stable_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
             PartitionAssignment {
                 ledger_id: Some(ledger_id),
                 slot_index: Some(slot_index),
                 miner_address: fast_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
             PartitionAssignment {
                 ledger_id: Some(ledger_id),
                 slot_index: Some(slot_index),
                 miner_address: sync_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
         ];
 
@@ -989,6 +993,7 @@ async fn term_ledger_orchestrator_handles_block_without_ledger_entry() {
         slot_index: Some(0),
         miner_address: IrysAddress::from([9_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let storage_module_info = StorageModuleInfo {
         id: 0,

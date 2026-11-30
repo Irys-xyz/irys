@@ -2658,6 +2658,7 @@ mod storage_module_lookup_tests {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         });
         let info = StorageModuleInfo {
             id,
@@ -2742,6 +2743,7 @@ mod ingress_proof_peer_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -2930,6 +2932,7 @@ mod write_outcome_tests {
             slot_index: Some(0),
             miner_address: IrysAddress::from([7_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let info = StorageModuleInfo {
             id: 0,
@@ -2984,6 +2987,7 @@ mod write_outcome_tests {
                 slot_index: Some(0),
                 miner_address: IrysAddress::from([7_u8; 20]),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -3054,6 +3058,9 @@ mod body_migration_holes_routing_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3232,6 +3239,9 @@ mod peer_chunk_validation_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3389,6 +3399,9 @@ mod peer_chunk_validation_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3542,6 +3555,9 @@ mod peer_chunk_validation_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3881,6 +3897,7 @@ mod entropy_peer_sync_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::from([0x31; 32]),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -4137,6 +4154,7 @@ mod assignment_follow_tests {
             slot_index: Some(slot_index),
             miner_address: IrysAddress::from([0x11; 20]),
             partition_hash: H256::repeat_byte(0x44),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         Arc::new(
             StorageModule::new(
@@ -4331,6 +4349,7 @@ mod assignment_follow_tests {
     async fn peer_assignments_follow_the_current_epoch() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = test_config(tmp.path());
+        let packing = irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
         let assignee = IrysAddress::from([0xA5; 20]);
         let ledger = u32::from(DataLedger::Submit);
         let slot0 = PartitionAssignment {
@@ -4338,6 +4357,7 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x21),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -4391,6 +4411,7 @@ mod assignment_follow_tests {
             slot_index: Some(1),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x22),
+            packing,
         };
         install_epoch(&block_tree_guard, &[slot1]);
         inner
@@ -4463,6 +4484,7 @@ mod assignment_follow_tests {
     async fn ledger_change_releases_in_flight_peer_slots() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = test_config(tmp.path());
+        let packing = irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
         let assignee = IrysAddress::from([0xA6; 20]);
         let unknown = IrysAddress::from([0xA7; 20]);
         let submit = u32::from(DataLedger::Submit);
@@ -4472,6 +4494,7 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x31),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -4646,6 +4669,7 @@ mod assignment_follow_tests {
             slot_index: Some(1),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x32),
+            packing,
         };
         install_epoch(&block_tree_guard, &[publish_slot]);
         set_live_assignment(&sm, Some(publish), Some(1));
@@ -4792,6 +4816,7 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x51),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(

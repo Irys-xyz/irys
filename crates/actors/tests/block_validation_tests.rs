@@ -106,6 +106,7 @@ fn poa_chunk_offset_out_of_bounds_returns_error() {
             miner_address: IrysAddress::ZERO,
             ledger_id: Some(DataLedger::Publish as u32),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config),
         },
     );
 
@@ -338,6 +339,9 @@ fn capacity_assignment(partition_hash: H256, miner_address: IrysAddress) -> Part
         miner_address,
         ledger_id: None,
         slot_index: None,
+        packing: irys_types::partition_packing::PartitionPacking::legacy(
+            &irys_types::ConsensusConfig::testing(),
+        ),
     }
 }
 
@@ -351,6 +355,9 @@ fn data_assignment(
         miner_address,
         ledger_id: Some(ledger as u32),
         slot_index: Some(0),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(
+            &irys_types::ConsensusConfig::testing(),
+        ),
     }
 }
 

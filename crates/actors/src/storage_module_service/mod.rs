@@ -1359,6 +1359,9 @@ mod assignment_reset_tests {
                     miner_address: miner,
                     ledger_id,
                     slot_index: ledger_id.map(|_| id),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ie!(0, 10), path)],
             };
@@ -1413,6 +1416,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), path.to_path_buf())],
         }])
@@ -1476,6 +1482,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), path.to_path_buf())],
         }
@@ -2337,6 +2346,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Publish.into()),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), harness.path.clone())],
         }]);
@@ -2411,6 +2423,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Publish.into()),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), harness.path.clone())],
         }]);
@@ -2678,6 +2693,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Publish.into()),
                 slot_index: Some(slot),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), path.to_path_buf())],
         }])
@@ -3334,6 +3352,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Publish.into()),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), path.to_path_buf())],
         }])
@@ -3488,6 +3509,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Publish.into()),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, 10),
@@ -4433,6 +4457,9 @@ mod assignment_reset_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Publish.into()),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), harness.path.clone())],
         }]);
