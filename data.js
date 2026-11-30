@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795793252048,
+  "lastUpdate": 1795999630474,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -24451,6 +24451,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000115,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "37672ec362c9be7a020500189696dd59e29457e1",
+          "message": "fix(fission): post-finality submodule open, miner transition refresh, cumdiff saturation, label_runs clamping (#1853)\n\nfix(fission): clamp fresh post-finality opens, refresh miner geometry, saturate cumdiff, clamp label_runs\n\n- Pass finalized PartitionResizeState into StorageModule::new_with_finalized_resize so fresh submodule directories added after Fission finality reserve only the resized prefix instead of the legacy 19.8 TB size.\n- Refresh PartitionMiningService mining context before resolving recall ranges in handle_seeds (and re-resolve mid-batch if the tip crosses E or reorgs), skipping seeds before sampling_origin.\n- Use saturating_add in EpochConsensusContext::child_cumulative_diff to match next_cumulative_diff and prevent overflow panics.\n- Clamp StorageModule::label_runs() consumers in windowed storage intervals API and data_sync_service/chunk_orchestrator to storage_module.partition_chunks().",
+          "timestamp": "2026-11-29T16:26:37-08:00",
+          "tree_id": "a4192588ff2ee578ff9734c20a628e259bfbc75a",
+          "url": "https://github.com/Irys-xyz/irys/commit/37672ec362c9be7a020500189696dd59e29457e1"
+        },
+        "date": 1795999629046,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011957,
+            "range": "± 0.000089",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.119981,
+            "range": "± 0.001037",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.203028,
+            "range": "± 0.015061",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.958821,
+            "range": "± 0.182448",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065993,
+            "range": "± 0.000763",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.422046,
+            "range": "± 4.269811",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 904.19744,
+            "range": "± 39.96144",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.11752,
+            "range": "± 0.001824",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 1177.921777,
+            "range": "± 7.051992",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1543.474193,
+            "range": "± 8.068497",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027046,
+            "range": "± 0.001523",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.782901,
+            "range": "± 0.759889",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 181.263485,
+            "range": "± 1.357226",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000114,
+            "range": "± 0.000004",
             "unit": "ms/iter"
           }
         ]
