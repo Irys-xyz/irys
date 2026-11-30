@@ -881,6 +881,28 @@ mod tests {
     }
 
     #[test]
+    fn leaves_an_expired_usage_record_for_the_unit_prune() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        let artifact = unit(&profile, "lib-irys_types", STARTED, ENDED);
+        let dir = cache(&profile.join("incremental"), "irys_types-1abc", DURING);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
+        let records: Vec<PathBuf> = fs::read_dir(tmp.path().join("xtask-usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(records.len(), 1);
+        age(&records[0], 3 * DAY);
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        // An expired record keeps no cache, and this pass does not delete the record.
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!dir.exists());
+        assert!(records[0].exists());
+    }
+
+    #[test]
     fn keeps_an_old_cache_written_after_a_compile_that_did_not_end() {
         let tmp = TempDirBuilder::new().build();
         let profile = tmp.path().join("debug");

@@ -327,7 +327,12 @@ pub fn prune_recorded(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let used = live_usage(&target_dir.join(USAGE_DIR), &target_dir, unused_before)?;
+    let used = live_usage(
+        &target_dir.join(USAGE_DIR),
+        &target_dir,
+        unused_before,
+        true,
+    )?;
     if used.is_empty() {
         return Ok(None);
     }
@@ -387,7 +392,12 @@ pub fn prune_unused_units(
         }
         Err(e) => return Err(e),
     };
-    let used = live_usage(&target_dir.join(USAGE_DIR), &target_dir, unused_before)?;
+    let used = live_usage(
+        &target_dir.join(USAGE_DIR),
+        &target_dir,
+        unused_before,
+        true,
+    )?;
     if used.is_empty() {
         tracing::debug!("no live usage record; unit prune skipped");
         return Ok(report);
@@ -466,12 +476,18 @@ fn recorded_profiles(
 
 /// The hashes of the units in use, for each profile directory: the units that a live usage record
 /// names, and the uplifted closure. These are the units the unit prune keeps without a look at
-/// their age. Empty when no usage record is live. `target_dir` is canonical.
+/// their age. Empty when no usage record is live. `target_dir` is canonical. Nothing is deleted: the
+/// unit prune removes expired records.
 pub(crate) fn units_in_use(
     target_dir: &Path,
     unused_before: SystemTime,
 ) -> io::Result<std::collections::HashMap<PathBuf, HashSet<String>>> {
-    let used = live_usage(&target_dir.join(USAGE_DIR), target_dir, unused_before)?;
+    let used = live_usage(
+        &target_dir.join(USAGE_DIR),
+        target_dir,
+        unused_before,
+        false,
+    )?;
     let mut in_use = std::collections::HashMap::new();
     for (profile, mut hashes) in recorded_profiles(target_dir, &used)? {
         hashes.extend(
@@ -689,10 +705,13 @@ fn fingerprint_files(dir: &Path) -> Vec<PathBuf> {
 /// A symlink at `usage_dir` is not a usage directory. Following it would delete aged files in
 /// the directory it points at, and would let that directory name units to prune. Nothing is
 /// read and nothing is deleted.
+///
+/// An expired record is not live. It is deleted only with `delete_expired`.
 fn live_usage(
     usage_dir: &Path,
     target_dir: &Path,
     unused_before: SystemTime,
+    delete_expired: bool,
 ) -> io::Result<HashSet<PathBuf>> {
     let mut used = HashSet::new();
     let Some(entries) = open_real_dir(usage_dir)? else {
@@ -702,7 +721,9 @@ fn live_usage(
         let path = entry?.path();
         if fs::metadata(&path)?.modified()? < unused_before {
             tracing::debug!(record = %path.display(), "usage record expired");
-            fs::remove_file(&path)?;
+            if delete_expired {
+                fs::remove_file(&path)?;
+            }
             continue;
         }
         let body = fs::read_to_string(&path)?;
