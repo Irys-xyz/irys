@@ -333,17 +333,36 @@ impl PackingService {
 
             let storage_module = next_range.storage_module().clone();
             let job_chunk_range = *next_range.chunk_range();
-
-            let assignment = match storage_module.partition_assignment() {
+            // One snapshot. Entropy is the hash, miner, and packing captured
+            // with the request. A later assignment is a different identity, so
+            // this request must not write its bytes. The update that installed
+            // the new assignment queues its own pack.
+            let captured = next_range.assignment();
+            let current = match storage_module.partition_assignment() {
                 Some(v) => v,
                 None => {
                     warn!(target:"irys::packing", "Partition assignment for storage module {} is `None`, cannot pack requested range {:?}", &storage_module.id, &job_chunk_range);
                     continue;
                 }
             };
+            if current.partition_hash != captured.partition_hash
+                || current.miner_address != captured.miner_address
+                || current.packing != captured.packing
+            {
+                debug!(
+                    target: "irys::packing",
+                    storage_module_id = storage_module.id,
+                    chunk_range = ?job_chunk_range,
+                    captured_assignment = ?captured,
+                    current_assignment = ?current,
+                    "dropping packing request because the module assignment changed"
+                );
+                continue;
+            }
 
-            let mining_address = assignment.miner_address;
-            let partition_hash = assignment.partition_hash;
+            let mining_address = captured.miner_address;
+            let partition_hash = captured.partition_hash;
+            let packing = captured.packing;
             let storage_module_id = storage_module.id;
 
             // Re-check labels before this attempt. A retry of the original
@@ -368,7 +387,7 @@ impl PackingService {
                             partition_hash,
                             storage_module_id,
                             short_writes_before_sync,
-                            next_range.packing(),
+                            packing,
                         )
                         .await
                         .is_ok()
@@ -386,7 +405,7 @@ impl PackingService {
                         partition_hash,
                         storage_module_id,
                         short_writes_before_sync,
-                        next_range.packing(),
+                        packing,
                     )
                     .await
                 {
@@ -1447,8 +1466,6 @@ mod tests {
     }
 
     /// The assignment's iteration count wins over the consensus constant.
-    /// A later reassignment must not change a request that is already in flight,
-    /// so the packed bytes are the assignment captured when the request was built.
     #[test_log::test(tokio::test)]
     async fn cpu_strategy_packs_with_assignment_packing() -> eyre::Result<()> {
         let partition_hash = PartitionHash::zero();
@@ -1535,6 +1552,104 @@ mod tests {
             config.consensus.chain_id,
         );
         assert_eq!(chunk, &expected);
+        Ok(())
+    }
+
+    /// A request keeps the assignment it was built for. Once the module's
+    /// hash, miner, or packing changes, that request must not write entropy.
+    /// The assignment update queues a new request for the new assignment.
+    #[test_log::test(tokio::test)]
+    async fn reassigned_request_writes_no_entropy() -> eyre::Result<()> {
+        let partition_hash = PartitionHash::zero();
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("reassigned_request")
+            .with_tracing()
+            .build();
+        let node_config = NodeConfig {
+            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
+                entropy_packing_iterations: 2,
+                num_chunks_in_partition: 4,
+                chunk_size: 32,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1,
+                max_pending_write_bytes: None,
+                entropy_sweep_interval_millis: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            packing: irys_types::PackingConfig {
+                local: irys_types::LocalPackingConfig {
+                    cpu_packing_concurrency: 1,
+                    gpu_packing_batch_size: 1.into(),
+                    cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
+                },
+                remote: Default::default(),
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let assignment_a =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
+        // Absolute. `assign_partition` writes `packing_params.toml` on this path.
+        let submodule_dir = tmp_dir.path().join("hdd0");
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: assignment_a,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+        assert_eq!(request.packing(), assignment_a);
+
+        let assignment_b_hash = PartitionHash::repeat_byte(1);
+        let assignment_b_packing =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 };
+        assert_ne!(assignment_b_hash, partition_hash);
+        assert_ne!(assignment_b_packing, assignment_a);
+        storage_module.assign_partition(
+            PartitionAssignment {
+                partition_hash: assignment_b_hash,
+                miner_address: irys_types::IrysAddress::repeat_byte(0x11),
+                ledger_id: None,
+                slot_index: None,
+                packing: assignment_b_packing,
+            },
+            2,
+        )?;
+        assert_eq!(request.packing(), assignment_a);
+
+        let packing = PackingService::new(Arc::new(config));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        handle.send(request)?;
+        handle
+            .waiter()
+            .wait_for_idle(Some(Duration::from_secs(30)))
+            .await?;
+        storage_module.force_sync_pending_chunks()?;
+
+        assert_eq!(
+            storage_module.get_chunk_type(&PartitionChunkOffset::from(0)),
+            Some(ChunkType::Uninitialized),
+            "a request built for assignment A must not write entropy after reassignment to B"
+        );
+        assert!(
+            storage_module.get_intervals(ChunkType::Entropy).is_empty(),
+            "the range must stay free of entropy"
+        );
         Ok(())
     }
 

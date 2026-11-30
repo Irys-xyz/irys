@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use irys_domain::StorageModule;
+use irys_types::partition::PartitionAssignment;
 use irys_types::partition_packing::PartitionPacking;
 use irys_types::{PartitionChunkOffset, PartitionChunkRange, ii};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -14,9 +15,10 @@ use super::{PackingError, PackingResult, config::PackingConfig};
 pub struct PackingRequest {
     storage_module: Arc<StorageModule>,
     chunk_range: PartitionChunkRange,
-    /// Captured from the assignment in `new`. A later reassignment must not
-    /// change the entropy of a request already in flight.
-    packing: PartitionPacking,
+    /// Assignment this request was built for. Entropy uses its hash, miner,
+    /// and packing. Ledger and slot are not part of that identity: a
+    /// capacity-to-ledger move keeps the same packed bytes.
+    assignment: PartitionAssignment,
 }
 
 impl PackingRequest {
@@ -51,13 +53,18 @@ impl PackingRequest {
         Ok(Self {
             storage_module,
             chunk_range: PartitionChunkRange(ii(start, end)),
-            packing: assignment.packing,
+            assignment,
         })
     }
 
     /// Packing captured when this request was built.
     pub fn packing(&self) -> PartitionPacking {
-        self.packing
+        self.assignment.packing
+    }
+
+    /// Assignment captured when this request was built.
+    pub(super) fn assignment(&self) -> PartitionAssignment {
+        self.assignment
     }
 
     /// Access storage module

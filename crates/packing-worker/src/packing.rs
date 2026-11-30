@@ -282,4 +282,42 @@ mod tests {
         assert!(validate_request(&request(chunk_size, 0, REMOTE_PACK_WINDOW_CHUNKS)).is_err());
         assert!(validate_request(&request(chunk_size, 0, u32::MAX)).is_err());
     }
+
+    /// Zero iterations is not a packing. The worker must refuse the request
+    /// before it builds a chunk stream.
+    #[tokio::test]
+    async fn zero_entropy_iterations_errors_before_a_stream() {
+        use std::num::NonZero;
+        use std::sync::Arc;
+
+        use irys_types::remote_packing::PackingWorkerConfig;
+        use tokio::{runtime::Handle, sync::Semaphore};
+
+        use crate::worker::{PackingWorkerState, PackingWorkerStateInner};
+
+        let state = PackingWorkerState(Arc::new(PackingWorkerStateInner {
+            config: PackingWorkerConfig {
+                bind_port: 0,
+                bind_addr: "127.0.0.1".to_string(),
+                cpu_packing_concurrency: 1,
+                gpu_packing_batch_size: 1.into(),
+                max_pending: NonZero::new(1).unwrap(),
+            },
+            runtime_handle: Handle::current(),
+            packing_semaphore: Arc::new(Semaphore::new(1)),
+            #[cfg(feature = "nvidia")]
+            cuda_packers: Default::default(),
+        }));
+        let mut job = request(32, 0, 0);
+        job.entropy_packing_iterations = 0;
+
+        let message = match state.pack(job) {
+            Ok(_stream) => panic!("zero iterations must not produce a stream"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(
+            message.contains("no valid packing"),
+            "the error must refuse the packing, got {message}"
+        );
+    }
 }
