@@ -31,11 +31,12 @@ Reth is a large git dependency. A few things make macOS in particular feel like 
   driver than rustc, so a clippy run will rebuild Reth relative to `cargo test`
   — that is inherent, not a config bug.
 - **Local Reth checkout.** For Reth work, clone `irys-xyz/reth-irys` to `ext/reth`
-  (gitignored) and uncomment the `path = "./ext/reth/..."` workspace deps in the
-  root `Cargo.toml`. Path deps incrementally compile like workspace members; git
-  deps do not. `crates/workspace-hack` still names the git Reth, so with the
-  override test builds compile Reth twice and `cargo xtask workspace-hack` fails;
-  do not commit a workspace-hack regenerated with the override in place.
+  (gitignored), check out the `rev` that the root `Cargo.toml` pins, and uncomment
+  the `[patch."https://github.com/irys-xyz/reth-irys"]` block there. Path deps
+  incrementally compile like workspace members; git deps do not. The patch also
+  replaces the Reth that `crates/workspace-hack` names, so the graph has one Reth.
+  While the patch is active, `Cargo.lock` changes and `cargo xtask workspace-hack`
+  fails: do not commit `Cargo.lock` or `crates/workspace-hack` then.
 
 `irys-types` does **not** depend on the umbrella `reth` crate. Its default `db`
 feature still pulls `reth-db` / mdbx-sys for Compact/Encode. Gateway (and any

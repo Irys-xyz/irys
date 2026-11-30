@@ -46,9 +46,9 @@ dependencies. `cargo run --bin irys` (no `-p`) resolves the normal dependencies 
 member, including the `bench` and `test-utils` features that `irys-sm-bench` and `irys-chain-tests`
 turn on.
 
-With the local Reth checkout (SETUP.md), workspace-hack still names the git Reth: test builds compile
-Reth twice and `cargo xtask workspace-hack` fails. Do not commit a workspace-hack regenerated with the
-override in place.
+With the local Reth checkout (the `[patch]` block in `Cargo.toml`, SETUP.md), `cargo xtask
+workspace-hack` fails and `Cargo.lock` changes. Do not commit `Cargo.lock` or `crates/workspace-hack`
+while the patch is active.
 
 Run a single test:
 ```sh
