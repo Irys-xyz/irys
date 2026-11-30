@@ -16,6 +16,7 @@ cargo xtask local-checks       # Run ~99% of CI checks (fmt, check, clippy, work
 cargo xtask local-checks --fix # Auto-fix issues
 cargo xtask flaky -i 5         # Nextest flaky detection: full suite ×5, then stress + isolate failures
 cargo xtask workspace-hack --fix  # Regenerate crates/workspace-hack after a dependency change
+cargo xtask build-dups         # Find units a single-crate test build compiles again (no compile)
 ```
 
 ### Workspace-hack (feature unification)
@@ -26,6 +27,18 @@ With it, `cargo test -p <crate>` builds the same dependency units as `--workspac
 rebuild Reth or RocksDB. It is a dev-dependency only, so release binaries do not get test-only features.
 After you add, remove or change a dependency, run `cargo xtask workspace-hack --fix`. Give a new
 crate the dev-dependency line. Do not run `cargo hakari manage-deps`: it moves the line to `[dependencies]`.
+
+The workspace build also gives workspace crates features that other members turn on (`test-utils`,
+`bench`). So each member's `[dev-dependencies]` also lists the workspace crates in its test graph with
+those features, for example `irys-types = { workspace = true, features = ["test-utils"] }` (a crate
+may list itself). `cargo xtask build-dups` prints the lines to add when they drift, and its
+`--release-guard` mode (run in CI) fails when a release binary gets a new test-only feature.
+
+Every xtask build prints `Rebuilt N dependency unit(s): ...` when it compiled dependencies again. With
+no dependency or feature change, that is duplicate work: run `cargo xtask build-dups` and report it.
+Builds without dev-dependencies do not share these units: run the node with `cargo run --bin irys`
+(selects the workspace, so that binary has the test-only features too), not `cargo run -p irys-node`,
+which rebuilds about 460 dependency units. Release builds use `-p` and are not affected.
 
 Run a single test:
 ```sh

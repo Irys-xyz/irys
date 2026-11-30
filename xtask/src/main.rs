@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use xshell::{Shell, cmd};
 
+use xtask::build_dups;
 use xtask::defects;
 use xtask::failures::{
     self, FailuresFile, RunResults, generate_nextest_config, get_failures_file_path,
@@ -189,6 +190,14 @@ enum Commands {
     WorkspaceHack {
         #[clap(short, long, default_value_t = false)]
         fix: bool,
+    },
+    /// Find units that `cargo check|build -p <member> --tests` builds again because it resolved
+    /// other features than the workspace build, and check that release binaries get no new
+    /// test-only features. Reads cargo's build plan; compiles nothing.
+    BuildDups {
+        /// Only check the release binaries (fast; CI runs this).
+        #[clap(long, default_value_t = false)]
+        release_guard: bool,
     },
     EmissionSimulation,
     LocalChecks {
@@ -868,6 +877,25 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             }
             cmd!(sh, "cargo hakari verify").remove_and_run()?;
             check_workspace_hack_lines()?;
+        }
+        Commands::BuildDups { release_guard } => {
+            let metadata = MetadataCommand::new().no_deps().exec()?;
+            let root = metadata.workspace_root.as_std_path();
+            build_dups::check_release(root)?;
+            if !release_guard {
+                let members: Vec<(String, String)> = metadata
+                    .workspace_packages()
+                    .into_iter()
+                    .map(|package| {
+                        let manifest = package
+                            .manifest_path
+                            .strip_prefix(&metadata.workspace_root)
+                            .unwrap_or(&package.manifest_path);
+                        (package.name.to_string(), manifest.to_string())
+                    })
+                    .collect();
+                build_dups::check_members(root, &members)?;
+            }
         }
         Commands::EmissionSimulation => {
             println!("block reward emission simulation");

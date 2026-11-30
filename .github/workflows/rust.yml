@@ -316,6 +316,9 @@ jobs:
       - name: workspace-hack up to date
         run: cargo xtask workspace-hack
 
+      - name: no test-only features in release binaries
+        run: cargo xtask build-dups --release-guard
+
       - name: sccache stats
         if: always()
         continue-on-error: true

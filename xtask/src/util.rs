@@ -1,6 +1,6 @@
 //! Shared helpers used across xtask commands.
 
-use crate::prune;
+use crate::{build_dups, prune};
 use cargo_metadata::{Message, MetadataCommand, TargetKind};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
@@ -114,6 +114,8 @@ pub struct Collected {
     /// Cargo reported a successful build. A failed build lists only the units it reached, so its
     /// artifacts must not replace a complete usage record.
     pub build_succeeded: bool,
+    /// Package of each dependency unit (not a workspace crate) that cargo compiled, not reused.
+    pub rebuilt_dependencies: Vec<String>,
 }
 
 /// Run a cargo command with its JSON on stdout: echo every other stdout line, and collect what
@@ -145,6 +147,11 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
         }
         match serde_json::from_slice::<Message>(&line) {
             Ok(Message::CompilerArtifact(artifact)) => {
+                if !artifact.fresh && !build_dups::is_workspace_package(&artifact.package_id.repr) {
+                    collected
+                        .rebuilt_dependencies
+                        .push(build_dups::package_name(&artifact.package_id.repr).to_string());
+                }
                 let test_exe = artifact.profile.test && !artifact.target.is_kind(TargetKind::Bin);
                 if let Some(exe) = artifact.executable {
                     if test_exe {
@@ -174,12 +181,37 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
         }
     }
     let status = child.wait()?;
+    report_rebuilt_dependencies(&collected.rebuilt_dependencies);
     let result = if status.success() {
         Ok(())
     } else {
         Err(eyre::eyre!("command exited with {status}: {display}"))
     };
     Ok((collected, result))
+}
+
+/// Say which dependency units a build compiled. After a dependency or feature change this is
+/// expected; otherwise it is duplicate work, and `cargo xtask build-dups` shows its cause.
+fn report_rebuilt_dependencies(packages: &[String]) {
+    if packages.is_empty() {
+        return;
+    }
+    let mut names: Vec<&str> = packages.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    const SHOWN: usize = 10;
+    let more = names.len().saturating_sub(SHOWN);
+    let suffix = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "Rebuilt {} dependency unit(s): {}{suffix}. If no dependency or feature changed, \
+         `cargo xtask build-dups` shows why.",
+        packages.len(),
+        names[..names.len().min(SHOWN)].join(", ")
+    );
 }
 
 /// Run a cargo build command through [`run_collecting`] and record what it used, so the unit
