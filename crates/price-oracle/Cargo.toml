@@ -27,6 +27,7 @@ chrono.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true }
 test-log = { workspace = true }
 proptest.workspace = true

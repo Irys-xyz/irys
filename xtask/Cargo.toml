@@ -30,6 +30,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
 rstest.workspace = true
 

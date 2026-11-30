@@ -76,6 +76,7 @@ chrono.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["test-utils"] }
 test-fuzz.workspace = true
 rstest.workspace = true
 pretty_assertions.workspace = true

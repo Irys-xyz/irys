@@ -16,6 +16,7 @@ irys-types = { path = "../../types" }
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["test-utils"] }
 
 [features]
 default = []

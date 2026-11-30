@@ -36,6 +36,11 @@ sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-vdf = { workspace = true, features = ["test-utils"] }
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["bench", "test-utils"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-config = { workspace = true, features = ["test-utils"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

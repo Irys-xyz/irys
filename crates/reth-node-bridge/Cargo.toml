@@ -35,6 +35,8 @@ alloy-evm.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-config = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 jsonrpsee = { workspace = true, features = ["server"] }

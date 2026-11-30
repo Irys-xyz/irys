@@ -47,6 +47,11 @@ tracing.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-vdf = { workspace = true, features = ["test-utils"] }
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["bench"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-api-client = { workspace = true, features = ["test-utils"] }
 # Only needed by test modules themselves (gated behind #[cfg(test)])
 alloy-consensus.workspace = true
 alloy-contract.workspace = true

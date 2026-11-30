@@ -23,6 +23,9 @@ test-utils = []
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-config = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
 test-log.workspace = true
 proptest.workspace = true

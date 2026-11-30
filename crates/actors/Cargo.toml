@@ -55,13 +55,14 @@ libc = "0.2"
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-actors = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-storage = { workspace = true, features = ["test-utils"] }
 irys-api-client = { workspace = true, features = ["test-utils"] }
-irys-domain = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["test-utils", "bench"] }
 irys-vdf = { workspace = true, features = ["test-utils"] }
 test-log.workspace = true
 rstest.workspace = true

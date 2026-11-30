@@ -17,6 +17,7 @@ alloy-primitives.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-config = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 proptest.workspace = true

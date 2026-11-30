@@ -37,6 +37,7 @@ tracing-error.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["test-utils"] }
 proptest.workspace = true
 serial_test = "3"
 tokio = { workspace = true, features = ["rt", "macros"] }
