@@ -4473,7 +4473,17 @@ impl StorageModule {
     /// recorded partition) run only when `epoch_indexed`: the epoch block is
     /// in the block index, so a restart restores that epoch and its verdict
     /// asks for the same move. Otherwise they return [`Held::Deferred`] and
-    /// change nothing. Keeping, taking back the recorded slot, capacity
+    /// change nothing.
+    ///
+    /// Known gap, tied to finality: an indexed block stays inside the reorg
+    /// window until it leaves the block tree (`block_tree_depth`). A partition
+    /// recovery deeper than `block_migration_depth` that truncates the index
+    /// below an epoch this module already applied does not undo the move. The
+    /// file keeps that epoch's trusted height, so the drive parks (the older
+    /// canonical epoch waits on it) until an epoch at or above that height,
+    /// and the canonical slot's data, already uninitialized or wiped, must be
+    /// fetched again. A restart after such a recovery restores the truncated
+    /// index, not the epoch the drive moved under. Keeping, taking back the recorded slot, capacity
     /// gaining a ledger and a placement on a drive that records no partition
     /// destroy nothing and always run.
     ///

@@ -150,6 +150,20 @@ and the canonical chain says the slot is this drive's. Every store the
 service makes, the startup verdict's included, records that epoch as the
 file's assigned height, so the guard keeps working after a restart.
 
+A slot exit, a release, or a reset that replaces a recorded partition
+runs only once its epoch block is in the block index, so a restart
+restores that epoch and asks for the same move. Until then the drive is
+parked and the update is applied again once migration indexes the block.
+Known gap, tied to finality: an indexed block stays inside the reorg
+window until it leaves the block tree (`block_tree_depth` blocks; 100 on
+mainnet, while migration is 6 blocks behind the tip). A partition
+recovery of 7 to 100 blocks that truncates the index below an epoch a
+drive already applied does not undo that move. The packing file keeps
+that epoch's assigned height, so the drive parks until an epoch at or
+above it, and the canonical slot's data, already uninitialized or wiped,
+must be fetched again. A restart after such a recovery restores the
+truncated index, not the epoch the drive moved under.
+
 While the node runs, a drive I/O error on a path that changes what a
 drive holds (storing an assignment or the packing params, the v2 stamp,
 a release wipe, a full reset, the keep-entropy slot exit, a term-slot
