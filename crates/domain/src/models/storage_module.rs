@@ -9095,6 +9095,12 @@ impl StorageModule {
             return Ok(BTreeMap::new());
         }
 
+        // Capture before the body read yields. These bytes belong to this
+        // assignment. A later assignment must not label them.
+        let assignment = self
+            .partition_assignment()
+            .ok_or_eyre("storage module has no partition")?;
+
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
         let (mut bodies, _) =
@@ -9104,11 +9110,12 @@ impl StorageModule {
         // checksum under `sync_in_progress` before it serves the old bytes.
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterServeBodyRead);
+        // Full equality, including a cleared assignment. The bytes were read
+        // for the assignment captured above.
+        if self.partition_assignment().as_ref() != Some(&assignment) {
+            return Ok(BTreeMap::new());
+        }
         let packing_address = self.config.node_config.miner_address();
-        // Hash and packing are one assignment. Separate locks can pair two assignments.
-        let assignment = self
-            .partition_assignment()
-            .ok_or_eyre("storage module has no partition")?;
         let partition_hash = assignment.partition_hash;
         let packing = assignment.packing;
         let caller = index_read_metrics::caller();
@@ -23180,6 +23187,62 @@ mod tests {
                     .0,
             "a later serve did not return the committed bytes"
         );
+        Ok(())
+    }
+
+    /// Bytes copied before a packing change are not served under the new packing.
+    /// Same hash and miner. The pause is after the body read, so the assignment
+    /// can change before the serve labels those bytes.
+    #[test]
+    fn serve_drops_chunks_when_the_assignment_changes_during_the_read() -> eyre::Result<()> {
+        let (tmp, _config, storage, ..) = settle_data_offset("serve_packing_change", 0)?;
+        let _tmp = tmp;
+        let storage = Arc::new(storage);
+        let offset = PartitionChunkOffset::from(0);
+        let before = storage.partition_assignment().expect("assigned");
+        let next_packing = match before.packing {
+            PartitionPacking::Sha256Matrix { iterations } => PartitionPacking::Sha256Matrix {
+                iterations: iterations + 1,
+            },
+        };
+        assert_ne!(next_packing, before.packing);
+
+        storage.pause_next_serve_after_body_read();
+        let reading = Arc::clone(&storage);
+        let (tx_serve, rx_serve) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> eyre::Result<()> {
+            let _release = SyncPauseRelease(&storage);
+            scope.spawn(move || {
+                let _ = tx_serve.send(reading.generate_full_chunks(offset, offset));
+            });
+            eyre::ensure!(
+                storage.wait_for_sync_pause(Duration::from_secs(5)),
+                "serve did not pause after the body read"
+            );
+            storage.assign_partition(
+                PartitionAssignment {
+                    packing: next_packing,
+                    ..before
+                },
+                2,
+            )?;
+            assert_eq!(
+                storage
+                    .partition_assignment()
+                    .map(|assignment| assignment.packing),
+                Some(next_packing),
+                "the assignment packing did not change before the serve continued"
+            );
+            drop(_release);
+            let served = rx_serve
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("serve did not finish"))??;
+            eyre::ensure!(
+                served.is_empty(),
+                "bytes read before the packing change were labeled with the new packing: {served:?}"
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 
