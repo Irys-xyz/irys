@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795999630474,
+  "lastUpdate": 1796039781995,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -24559,6 +24559,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000114,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8d81031d9e247bd3209ff928464dd679f6c897f0",
+          "message": "test(p2p): non-canonical header twin must not block the honest copy (#1854)\n\nRLP encodes `poa.ledger_id: None` and `Some(0)` the same when `tx_path`\nfollows, so a relayer can alter an honest data-PoA header and keep its\nsignature and block hash. The gossip handler rejects the twin with the\ncanonical-field check before it records the hash as seen, so the honest\ncopy is still processed.\n\nNo test pinned that order: with `record_seen` moved ahead of the check,\nthe irys-p2p suite still passed. This test sends the twin first, checks\nthat the hash is not marked seen and no body pull starts, then checks\nthat the honest copy reaches the body pull.",
+          "timestamp": "2026-11-30T11:41:39Z",
+          "tree_id": "78465405c1e8c8ae08417e7b0f3de1fc42518a35",
+          "url": "https://github.com/Irys-xyz/irys/commit/8d81031d9e247bd3209ff928464dd679f6c897f0"
+        },
+        "date": 1796039780271,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.015516,
+            "range": "± 0.001189",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.161227,
+            "range": "± 0.010521",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.619443,
+            "range": "± 0.124838",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 11.158129,
+            "range": "± 0.564243",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.072141,
+            "range": "± 0.001675",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 730.165075,
+            "range": "± 8.265551",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 874.640079,
+            "range": "± 50.909415",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.117362,
+            "range": "± 0.000224",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 1183.070949,
+            "range": "± 9.757067",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1566.883599,
+            "range": "± 193.092895",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027308,
+            "range": "± 0.000667",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.375569,
+            "range": "± 0.844503",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.506709,
+            "range": "± 0.587885",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000112,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
