@@ -4701,10 +4701,6 @@ impl StorageModule {
         // Checksum suspects, repairs and packing retries stay queued until
         // the caller has stored the new assignment: a failed exit must not
         // lose them.
-        //
-        // Uninitialized offsets lose their checksums. A later scan sets the
-        // flag again once the module is settled.
-        self.clear_chunk_crc_complete()?;
 
         // Touching spans and doubtful offsets merge, so each run is cleared
         // in grouped index updates rather than one commit per offset.
@@ -4741,6 +4737,10 @@ impl StorageModule {
         if !spans.is_empty() {
             self.publish_uninitialized_spans(&sync, &spans, &BTreeSet::new())?;
         }
+        // The new `Uninitialized` offsets lose their checksums below. Clear
+        // the flag only now: a failed publish changed nothing and keeps the
+        // module strict. A later scan sets the flag again.
+        self.clear_chunk_crc_complete()?;
         // Their offsets are now `Uninitialized` or were never written. The
         // generation bump stops a packed write started before this point.
         self.clear_pending_for_reset();
@@ -15643,10 +15643,19 @@ mod tests {
             ChunkType::Data
         ));
         assert!(storage.has_pending_writes());
+        for (_, submodule) in storage.submodules.iter() {
+            submodule.db.set_chunk_crc_complete(true)?;
+            submodule.crc_complete.store(true, Ordering::SeqCst);
+        }
+        assert!(storage.chunk_crc_complete_for_test());
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let err = storage
             .reset_keep_entropy_with_assignment(publish_slot_one(&storage), 7)
             .expect_err("the interval publish fails");
+        assert!(
+            storage.chunk_crc_complete_for_test(),
+            "a failed publish turned off strict checksum checks"
+        );
         assert!(
             format!("{err:#}").contains("BeforeIntervalImageCommit"),
             "{err:#}"
