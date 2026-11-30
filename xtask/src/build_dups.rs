@@ -5,6 +5,9 @@
 //! dependencies differ gets another hash, so `cargo test -p <crate>` can rebuild units that
 //! `--workspace` already built. This reads cargo's build plan (`--unit-graph`, unstable, enabled
 //! with `RUSTC_BOOTSTRAP=1`) and compiles nothing.
+//!
+//! The plan does not show every input of a unit's hash: check units built with and without
+//! `--test` both read `"check"`. Compare commands of the same kind (`--tests` with `--tests`).
 
 use eyre::{WrapErr as _, bail};
 use serde::Deserialize;
@@ -25,6 +28,8 @@ struct Unit {
     target: UnitTarget,
     profile: serde_json::Value,
     platform: Option<String>,
+    #[serde(default)]
+    is_std: bool,
     mode: String,
     features: Vec<String>,
     dependencies: Vec<UnitDep>,
@@ -41,39 +46,48 @@ struct UnitDep {
     index: usize,
 }
 
-/// `name` from a cargo package id `<source>#name@version`. Cargo writes `<source>#version` when
-/// the name is the last path segment of the source.
-pub fn package_name(pkg_id: &str) -> &str {
+/// `(name, version)` from a cargo package id `<source>#name@version`. Cargo writes
+/// `<source>#version` when the name is the last path segment of the source.
+fn package_name_version(pkg_id: &str) -> (&str, &str) {
     let (source, fragment) = pkg_id.rsplit_once('#').unwrap_or(("", pkg_id));
     match fragment.split_once('@') {
-        Some((name, _)) => name,
-        None => source.rsplit('/').next().unwrap_or(fragment),
+        Some((name, version)) => (name, version),
+        None => {
+            let path = source.split('?').next().unwrap_or(source);
+            (path.rsplit('/').next().unwrap_or(fragment), fragment)
+        }
     }
 }
 
-/// Workspace members (and other path dependencies) have a `path+file://` package id.
-pub fn is_workspace_package(pkg_id: &str) -> bool {
-    pkg_id.starts_with("path+file://")
+pub fn package_name(pkg_id: &str) -> &str {
+    package_name_version(pkg_id).0
 }
+
+/// Package ids of the workspace members, as `cargo metadata` and cargo's JSON messages write them.
+/// A path dependency that is not a member (a local Reth checkout) is not in it.
+pub type MemberIds = HashSet<String>;
 
 impl Unit {
     fn package_name(&self) -> &str {
         package_name(&self.pkg_id)
     }
 
-    fn is_workspace(&self) -> bool {
-        is_workspace_package(&self.pkg_id)
+    fn is_member(&self, members: &MemberIds) -> bool {
+        members.contains(&self.pkg_id)
     }
 
     fn is_lib(&self) -> bool {
-        self.target.kind.iter().any(|kind| kind == "lib")
+        self.target
+            .kind
+            .iter()
+            .any(|kind| kind == "lib" || kind == "proc-macro")
     }
 }
 
 impl UnitGraph {
     /// One key per unit: equal keys mean cargo builds the unit once. The key covers what cargo
-    /// hashes into a unit's metadata: package, target, mode, profile, features, platform and the
-    /// keys of its dependencies.
+    /// hashes into a unit's metadata: package, target, mode, profile (not its name, which cargo
+    /// leaves out), features, platform, std flag and the keys of its dependencies.
     fn unit_keys(&self) -> Vec<u64> {
         fn key(graph: &UnitGraph, index: usize, memo: &mut Vec<Option<u64>>) -> u64 {
             if let Some(key) = memo[index] {
@@ -93,9 +107,14 @@ impl UnitGraph {
             unit.target.name.hash(&mut hasher);
             unit.target.kind.hash(&mut hasher);
             unit.mode.hash(&mut hasher);
-            unit.profile.to_string().hash(&mut hasher);
+            let mut profile = unit.profile.clone();
+            if let Some(fields) = profile.as_object_mut() {
+                fields.remove("name");
+            }
+            profile.to_string().hash(&mut hasher);
             features.hash(&mut hasher);
             unit.platform.hash(&mut hasher);
+            unit.is_std.hash(&mut hasher);
             deps.hash(&mut hasher);
             let value = hasher.finish();
             memo[index] = Some(value);
@@ -107,11 +126,15 @@ impl UnitGraph {
             .collect()
     }
 
-    /// Features of each workspace library in `mode`, keyed by package name.
-    fn workspace_lib_features(&self, mode: &str) -> BTreeMap<String, BTreeSet<String>> {
+    /// Features of each member library in `mode`, keyed by package name.
+    fn member_lib_features(
+        &self,
+        mode: &str,
+        members: &MemberIds,
+    ) -> BTreeMap<String, BTreeSet<String>> {
         let mut features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for unit in &self.units {
-            if unit.is_workspace() && unit.is_lib() && unit.mode == mode {
+            if unit.is_member(members) && unit.is_lib() && unit.mode == mode {
                 features
                     .entry(unit.package_name().to_string())
                     .or_default()
@@ -137,17 +160,21 @@ impl ExtraUnits {
     }
 }
 
-pub fn extra_units(graph: &UnitGraph, references: &[&UnitGraph]) -> ExtraUnits {
-    let known: HashSet<u64> = references
+/// The unit keys of the reference commands.
+pub fn known_units(references: &[&UnitGraph]) -> HashSet<u64> {
+    references
         .iter()
         .flat_map(|reference| reference.unit_keys())
-        .collect();
+        .collect()
+}
+
+pub fn extra_units(graph: &UnitGraph, known: &HashSet<u64>, members: &MemberIds) -> ExtraUnits {
     let mut extra = ExtraUnits::default();
     for (unit, key) in graph.units.iter().zip(graph.unit_keys()) {
         if known.contains(&key) {
             continue;
         }
-        if unit.is_workspace() {
+        if unit.is_member(members) {
             extra.workspace_units += 1;
         } else {
             extra.dependency_units += 1;
@@ -159,15 +186,16 @@ pub fn extra_units(graph: &UnitGraph, references: &[&UnitGraph]) -> ExtraUnits {
     extra
 }
 
-/// Workspace features that `reference` gives a library and `graph` does not.
-pub fn missing_workspace_features(
+/// Member features that `reference` gives a library and `graph` does not.
+pub fn missing_member_features(
     graph: &UnitGraph,
     reference: &UnitGraph,
     mode: &str,
+    members: &MemberIds,
 ) -> BTreeMap<String, BTreeSet<String>> {
-    let reference_features = reference.workspace_lib_features(mode);
+    let reference_features = reference.member_lib_features(mode, members);
     graph
-        .workspace_lib_features(mode)
+        .member_lib_features(mode, members)
         .into_iter()
         .filter_map(|(name, features)| {
             let missing: BTreeSet<String> = reference_features
@@ -180,11 +208,12 @@ pub fn missing_workspace_features(
         .collect()
 }
 
-/// `cargo <args> --unit-graph`, run in `workspace_root`.
+/// `cargo <args> --locked --unit-graph`, run in `workspace_root`. `--locked`: the plan of the
+/// committed lock file, as the `--locked` image builds use it.
 pub fn unit_graph(workspace_root: &Path, args: &[&str]) -> eyre::Result<UnitGraph> {
     let output = Command::new("cargo")
         .args(args)
-        .args(["--unit-graph", "-Z", "unstable-options"])
+        .args(["--locked", "--unit-graph", "-Z", "unstable-options"])
         .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(workspace_root)
         .output()
@@ -199,80 +228,131 @@ pub fn unit_graph(workspace_root: &Path, args: &[&str]) -> eyre::Result<UnitGrap
     serde_json::from_slice(&output.stdout).wrap_err("parse cargo --unit-graph output")
 }
 
-/// Features that only tests or fuzzing should turn on.
-const TEST_ONLY_FEATURES: &[&str] = &["test-utils", "test-util", "testing", "arbitrary"];
-
-/// Test-only features the release binaries had when this guard was added. Remove an entry once
-/// its cause is gone. Add one only after review: it ships test code in the node.
-const RELEASE_ALLOWED: &[(&str, &str)] = &[
-    // irys-chain and irys-storage depend on irys-types with `test-utils`.
-    ("irys-types", "test-utils"),
-    // Several workspace crates turn on `alloy-primitives/arbitrary`.
-    ("alloy-primitives", "arbitrary"),
-    ("indexmap", "arbitrary"),
-    ("ruint", "arbitrary"),
-];
-
-/// `(package, binary)` built for release.
-pub const RELEASE_BINARIES: &[(&str, &str)] = &[("irys-node", "irys"), ("irys-cli", "irys-cli")];
-
-/// Test-only features in a release build that `RELEASE_ALLOWED` does not list, and whether the
-/// workspace-hack crate is in the build.
-pub fn release_violations(graph: &UnitGraph) -> Vec<String> {
-    let mut violations = BTreeSet::new();
-    for unit in &graph.units {
-        let package = unit.package_name();
-        if package == "workspace-hack" {
-            violations.insert("workspace-hack is in the build".to_string());
-        }
-        for feature in &unit.features {
-            if TEST_ONLY_FEATURES.contains(&feature.as_str())
-                && !RELEASE_ALLOWED.contains(&(package, feature.as_str()))
-            {
-                violations.insert(format!("{package}/{feature}"));
-            }
-        }
-    }
-    violations.into_iter().collect()
+/// A feature name that only tests, benches or fuzzing should turn on.
+fn is_test_only(feature: &str) -> bool {
+    feature == "arbitrary"
+        || ["test", "bench", "fuzz", "mock"]
+            .iter()
+            .any(|word| feature.contains(word))
 }
 
-/// Release binaries contain no test-only feature beyond `RELEASE_ALLOWED`.
+/// Test-only `(package@version, feature)` pairs the release binaries had when this guard was
+/// added. Remove an entry once its cause is gone (the guard fails on a stale entry). Add one only
+/// after review: it ships test code in the node. A version bump of a listed crate needs the new
+/// version here.
+const RELEASE_ALLOWED: &[(&str, &str)] = &[
+    // irys-chain and irys-storage depend on irys-types with `test-utils`.
+    ("irys-types@0.1.0", "test-utils"),
+    // Several workspace crates turn on `alloy-primitives/arbitrary`.
+    ("alloy-primitives@1.5.7", "arbitrary"),
+    ("indexmap@2.13.0", "arbitrary"),
+    ("ruint@1.17.2", "arbitrary"),
+    ("ruint@1.17.2", "proptest"),
+    // In quanta's own default features; it only gates quanta's tests.
+    ("quanta@0.12.6", "flaky_tests"),
+];
+
+/// `(package, binary)` built for release, each checked with default and with all features
+/// (`docker/Dockerfile.debug` accepts `CARGO_FEATURES`).
+pub const RELEASE_BINARIES: &[(&str, &str)] = &[("irys-node", "irys"), ("irys-cli", "irys-cli")];
+
+/// The test-only `(package@version, feature)` pairs in a build, and whether workspace-hack is in it.
+pub fn test_only_features(graph: &UnitGraph) -> (BTreeSet<(String, String)>, bool) {
+    let mut found = BTreeSet::new();
+    let mut has_hack = false;
+    for unit in &graph.units {
+        let (name, version) = package_name_version(&unit.pkg_id);
+        has_hack |= name == "workspace-hack";
+        for feature in unit.features.iter().filter(|f| is_test_only(f)) {
+            found.insert((format!("{name}@{version}"), feature.clone()));
+        }
+    }
+    (found, has_hack)
+}
+
+fn is_allowed((package, feature): &(String, String)) -> bool {
+    RELEASE_ALLOWED.contains(&(package.as_str(), feature.as_str()))
+}
+
+/// Release binaries contain no test-only feature beyond `RELEASE_ALLOWED`, and every entry there
+/// is still needed.
 pub fn check_release(workspace_root: &Path) -> eyre::Result<()> {
     let mut failed = Vec::new();
+    let mut seen_allowed = BTreeSet::new();
     for (package, binary) in RELEASE_BINARIES {
-        let graph = unit_graph(
-            workspace_root,
-            &["build", "--release", "--bin", binary, "-p", package],
-        )?;
-        let violations = release_violations(&graph);
-        if violations.is_empty() {
-            println!("release {binary}: no new test-only features");
-        } else {
-            failed.push(format!("{binary}: {}", violations.join(", ")));
+        for extra in [&[][..], &["--all-features"][..]] {
+            let mut args = vec!["build", "--release", "--bin", binary, "-p", package];
+            args.extend_from_slice(extra);
+            let (found, has_hack) = test_only_features(&unit_graph(workspace_root, &args)?);
+            let mut violations: Vec<String> = found
+                .iter()
+                .filter(|pair| !is_allowed(pair))
+                .map(|(package, feature)| format!("{package}/{feature}"))
+                .collect();
+            if has_hack {
+                violations.push("workspace-hack is in the build".to_string());
+            }
+            seen_allowed.extend(found.into_iter().filter(is_allowed));
+            let label = format!(
+                "{binary}{}",
+                if extra.is_empty() {
+                    ""
+                } else {
+                    " --all-features"
+                }
+            );
+            if violations.is_empty() {
+                println!("release {label}: no new test-only features");
+            } else {
+                failed.push(format!("{label}: {}", violations.join(", ")));
+            }
         }
     }
     if !failed.is_empty() {
         bail!(
             "release binaries get test-only features. A normal dependency turns them on; move it \
              to [dev-dependencies]. `cargo tree -p <package> -e features -i <crate>` shows which \
-             one.\n{}",
+             one. After a version bump of an allowed crate, update RELEASE_ALLOWED.\n{}",
             failed.join("\n")
+        );
+    }
+    let stale: Vec<String> = RELEASE_ALLOWED
+        .iter()
+        .filter(|(package, feature)| {
+            !seen_allowed.contains(&(package.to_string(), feature.to_string()))
+        })
+        .map(|(package, feature)| format!("{package}/{feature}"))
+        .collect();
+    if !stale.is_empty() {
+        bail!(
+            "remove from RELEASE_ALLOWED in xtask/src/build_dups.rs, no release build has them: {}",
+            stale.join(", ")
         );
     }
     Ok(())
 }
 
+/// The workspace as [`check_members`] needs it.
+pub struct Workspace {
+    /// `(package name, manifest path relative to the root)` of each member.
+    pub members: Vec<(String, String)>,
+    pub member_ids: MemberIds,
+    /// Keys of `[workspace.dependencies]`: a hint says `workspace = true` only for these.
+    pub dependency_keys: BTreeSet<String>,
+}
+
 /// Compare `cargo check|build -p <member> --tests` with the workspace build, for every member.
-pub fn check_members(workspace_root: &Path, members: &[(String, String)]) -> eyre::Result<()> {
+pub fn check_members(workspace_root: &Path, workspace: &Workspace) -> eyre::Result<()> {
     let mut found = false;
     let mut hints: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut third_party = BTreeSet::new();
     for mode in ["check", "build"] {
         let tests = unit_graph(workspace_root, &[mode, "--workspace", "--tests"])?;
         let all_targets = unit_graph(workspace_root, &[mode, "--workspace", "--all-targets"])?;
-        for (member, manifest) in members {
+        let known = known_units(&[&tests, &all_targets]);
+        for (member, manifest) in &workspace.members {
             let graph = unit_graph(workspace_root, &[mode, "-p", member, "--tests"])?;
-            let extra = extra_units(&graph, &[&tests, &all_targets]);
+            let extra = extra_units(&graph, &known, &workspace.member_ids);
             if extra.is_empty() {
                 continue;
             }
@@ -291,7 +371,8 @@ pub fn check_members(workspace_root: &Path, members: &[(String, String)]) -> eyr
             if extra.dependency_units > 0 {
                 third_party.insert(member.clone());
             }
-            for (crate_name, features) in missing_workspace_features(&graph, &tests, mode) {
+            let missing = missing_member_features(&graph, &tests, mode, &workspace.member_ids);
+            for (crate_name, features) in missing {
                 hints
                     .entry(manifest.clone())
                     .or_default()
@@ -306,13 +387,17 @@ pub fn check_members(workspace_root: &Path, members: &[(String, String)]) -> eyr
         return Ok(());
     }
     for (manifest, crates) in &hints {
-        println!("Add under [dev-dependencies] in {manifest}:");
+        println!("In {manifest} [dev-dependencies] (merge into an existing entry for the crate):");
         for (crate_name, features) in crates {
             let list: Vec<String> = features.iter().map(|f| format!("\"{f}\"")).collect();
-            println!(
-                "  {crate_name} = {{ workspace = true, features = [{}] }}",
-                list.join(", ")
-            );
+            if workspace.dependency_keys.contains(crate_name) {
+                println!(
+                    "  {crate_name} = {{ workspace = true, features = [{}] }}",
+                    list.join(", ")
+                );
+            } else {
+                println!("  {crate_name}: add features [{}]", list.join(", "));
+            }
         }
     }
     if !third_party.is_empty() {
@@ -353,19 +438,28 @@ mod tests {
 
     const SERDE: &str = "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0";
     const TYPES: &str = "path+file:///ws/crates/types#irys-types@0.1.0";
+    const LOCAL_RETH: &str = "path+file:///ws/ext/reth/crates/db#reth-db@1.11.1";
+
+    fn members() -> MemberIds {
+        MemberIds::from([TYPES.to_string()])
+    }
+
+    fn extra(narrow: &UnitGraph, reference: &UnitGraph) -> ExtraUnits {
+        extra_units(narrow, &known_units(&[reference]), &members())
+    }
 
     #[test]
-    fn package_name_reads_both_pkg_id_forms() {
-        let named = graph(vec![unit(SERDE, "lib", "build", &[], &[])]);
-        let unnamed = graph(vec![unit(
-            "path+file:///ws/crates/workspace-hack#0.1.0",
-            "lib",
-            "build",
-            &[],
-            &[],
-        )]);
-        assert_eq!(named.units[0].package_name(), "serde");
-        assert_eq!(unnamed.units[0].package_name(), "workspace-hack");
+    fn package_name_reads_every_pkg_id_form() {
+        assert_eq!(package_name(SERDE), "serde");
+        assert_eq!(
+            package_name("path+file:///ws/crates/workspace-hack#0.1.0"),
+            "workspace-hack"
+        );
+        assert_eq!(
+            package_name("git+https://github.com/foo/serde?rev=abc#1.0.0"),
+            "serde"
+        );
+        assert_eq!(package_name_version(TYPES), ("irys-types", "0.1.0"));
     }
 
     #[test]
@@ -379,22 +473,32 @@ mod tests {
             unit(TYPES, "lib", "build", &[], &[0]),
         ]);
 
-        let extra = extra_units(&narrow, &[&reference]);
+        let found = extra(&narrow, &reference);
 
-        assert_eq!(extra.dependency_units, 1);
-        assert_eq!(extra.workspace_units, 1);
-        assert!(extra_units(&reference, &[&reference]).is_empty());
+        assert_eq!(found.dependency_units, 1);
+        assert_eq!(found.workspace_units, 1);
+        assert!(extra(&reference, &reference).is_empty());
     }
 
     #[test]
-    fn feature_order_does_not_make_a_unit_extra() {
+    fn a_path_dependency_that_is_not_a_member_counts_as_a_dependency() {
+        let reference = graph(vec![unit(LOCAL_RETH, "lib", "build", &["std"], &[])]);
+        let narrow = graph(vec![unit(LOCAL_RETH, "lib", "build", &[], &[])]);
+        assert_eq!(extra(&narrow, &reference).dependency_units, 1);
+    }
+
+    #[test]
+    fn feature_order_and_profile_name_do_not_make_a_unit_extra() {
         let reference = graph(vec![unit(SERDE, "lib", "build", &["rc", "std"], &[])]);
-        let narrow = graph(vec![unit(SERDE, "lib", "build", &["std", "rc"], &[])]);
-        assert!(extra_units(&narrow, &[&reference]).is_empty());
+        let mut narrow_unit = unit(SERDE, "lib", "build", &["std", "rc"], &[]);
+        // `cargo test` names the profile "test", `cargo build --tests` names it "dev"; cargo
+        // reuses the artifact.
+        narrow_unit["profile"]["name"] = json!("test");
+        assert!(extra(&graph(vec![narrow_unit]), &reference).is_empty());
     }
 
     #[test]
-    fn reports_missing_workspace_features_and_build_scripts() {
+    fn reports_missing_member_features_and_build_scripts() {
         let reference = graph(vec![
             unit(TYPES, "lib", "check", &["test-utils"], &[]),
             unit(SERDE, "custom-build", "run-custom-build", &["std"], &[]),
@@ -404,24 +508,29 @@ mod tests {
             unit(SERDE, "custom-build", "run-custom-build", &[], &[]),
         ]);
 
-        let missing = missing_workspace_features(&narrow, &reference, "check");
-        let extra = extra_units(&narrow, &[&reference]);
+        let missing = missing_member_features(&narrow, &reference, "check", &members());
 
         assert_eq!(
             missing["irys-types"],
             BTreeSet::from(["test-utils".to_string()])
         );
-        assert_eq!(extra.build_scripts, BTreeSet::from(["serde".to_string()]));
+        assert_eq!(
+            extra(&narrow, &reference).build_scripts,
+            BTreeSet::from(["serde".to_string()])
+        );
     }
 
     #[test]
-    fn release_guard_allows_the_listed_features_only() {
-        let allowed = graph(vec![
-            unit(TYPES, "lib", "build", &["test-utils"], &[]),
-            unit(SERDE, "lib", "build", &["std"], &[]),
-        ]);
-        let leaked = graph(vec![
-            unit(SERDE, "lib", "build", &["arbitrary"], &[]),
+    fn finds_test_only_features_and_the_hack_crate() {
+        let build = graph(vec![
+            unit(TYPES, "lib", "build", &["test-utils", "db"], &[]),
+            unit(
+                SERDE,
+                "lib",
+                "build",
+                &["std", "arbitrary", "bench-hooks"],
+                &[],
+            ),
             unit(
                 "path+file:///ws/crates/workspace-hack#0.1.0",
                 "lib",
@@ -431,10 +540,28 @@ mod tests {
             ),
         ]);
 
-        assert!(release_violations(&allowed).is_empty());
+        let (found, has_hack) = test_only_features(&build);
+
+        let pairs: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(p, f)| (p.as_str(), f.as_str()))
+            .collect();
         assert_eq!(
-            release_violations(&leaked),
-            vec!["serde/arbitrary", "workspace-hack is in the build"]
+            pairs,
+            vec![
+                ("irys-types@0.1.0", "test-utils"),
+                ("serde@1.0.0", "arbitrary"),
+                ("serde@1.0.0", "bench-hooks"),
+            ]
         );
+        assert!(has_hack);
+        assert!(is_allowed(&(
+            "irys-types@0.1.0".into(),
+            "test-utils".into()
+        )));
+        assert!(!is_allowed(&(
+            "irys-types@0.2.0".into(),
+            "test-utils".into()
+        )));
     }
 }

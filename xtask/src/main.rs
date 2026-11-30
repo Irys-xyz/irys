@@ -883,7 +883,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             let root = metadata.workspace_root.as_std_path();
             build_dups::check_release(root)?;
             if !release_guard {
-                let members: Vec<(String, String)> = metadata
+                let members = metadata
                     .workspace_packages()
                     .into_iter()
                     .map(|package| {
@@ -894,7 +894,23 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                         (package.name.to_string(), manifest.to_string())
                     })
                     .collect();
-                build_dups::check_members(root, &members)?;
+                let manifest: toml::Table = fs::read_to_string(root.join("Cargo.toml"))?.parse()?;
+                let dependency_keys = manifest
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("dependencies"))
+                    .and_then(toml::Value::as_table)
+                    .map(|table| table.keys().cloned().collect())
+                    .unwrap_or_default();
+                let workspace = build_dups::Workspace {
+                    members,
+                    member_ids: metadata
+                        .workspace_members
+                        .iter()
+                        .map(|id| id.repr.clone())
+                        .collect(),
+                    dependency_keys,
+                };
+                build_dups::check_members(root, &workspace)?;
             }
         }
         Commands::EmissionSimulation => {

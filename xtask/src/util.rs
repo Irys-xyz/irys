@@ -2,6 +2,7 @@
 
 use crate::{build_dups, prune};
 use cargo_metadata::{Message, MetadataCommand, TargetKind};
+use std::collections::HashSet;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -114,8 +115,8 @@ pub struct Collected {
     /// Cargo reported a successful build. A failed build lists only the units it reached, so its
     /// artifacts must not replace a complete usage record.
     pub build_succeeded: bool,
-    /// Package of each dependency unit (not a workspace crate) that cargo compiled, not reused.
-    pub rebuilt_dependencies: Vec<String>,
+    /// Package id of each unit that cargo compiled, not reused.
+    pub rebuilt_units: Vec<String>,
 }
 
 /// Run a cargo command with its JSON on stdout: echo every other stdout line, and collect what
@@ -147,10 +148,10 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
         }
         match serde_json::from_slice::<Message>(&line) {
             Ok(Message::CompilerArtifact(artifact)) => {
-                if !artifact.fresh && !build_dups::is_workspace_package(&artifact.package_id.repr) {
+                if !artifact.fresh {
                     collected
-                        .rebuilt_dependencies
-                        .push(build_dups::package_name(&artifact.package_id.repr).to_string());
+                        .rebuilt_units
+                        .push(artifact.package_id.repr.clone());
                 }
                 let test_exe = artifact.profile.test && !artifact.target.is_kind(TargetKind::Bin);
                 if let Some(exe) = artifact.executable {
@@ -181,7 +182,7 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
         }
     }
     let status = child.wait()?;
-    report_rebuilt_dependencies(&collected.rebuilt_dependencies);
+    report_rebuilt_dependencies(&collected.rebuilt_units);
     let result = if status.success() {
         Ok(())
     } else {
@@ -190,26 +191,48 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
     Ok((collected, result))
 }
 
-/// Say which dependency units a build compiled. After a dependency or feature change this is
-/// expected; otherwise it is duplicate work, and `cargo xtask build-dups` shows its cause.
-fn report_rebuilt_dependencies(packages: &[String]) {
-    if packages.is_empty() {
+/// Say which dependency units (not workspace members) a build compiled. Expected on a cold target
+/// dir, after a dependency change, and between check, build and clippy; otherwise it is duplicate
+/// work.
+fn report_rebuilt_dependencies(rebuilt_units: &[String]) {
+    if rebuilt_units.is_empty() {
         return;
     }
-    let mut names: Vec<&str> = packages.iter().map(String::as_str).collect();
+    // Members by id: a local Reth checkout is a path dependency, not a member, and stays listed.
+    let members: HashSet<String> = match MetadataCommand::new().no_deps().exec() {
+        Ok(metadata) => metadata
+            .workspace_members
+            .into_iter()
+            .map(|id| id.repr)
+            .collect(),
+        Err(e) => {
+            tracing::debug!("rebuild report skipped: {e}");
+            return;
+        }
+    };
+    let rebuilt: Vec<&str> = rebuilt_units
+        .iter()
+        .filter(|id| !members.contains(*id))
+        .map(|id| build_dups::package_name(id))
+        .collect();
+    if rebuilt.is_empty() {
+        return;
+    }
+    let mut names = rebuilt.clone();
     names.sort_unstable();
     names.dedup();
     const SHOWN: usize = 10;
     let more = names.len().saturating_sub(SHOWN);
     let suffix = if more > 0 {
-        format!(" and {more} more")
+        format!(" and {more} more packages")
     } else {
         String::new()
     };
     eprintln!(
-        "Rebuilt {} dependency unit(s): {}{suffix}. If no dependency or feature changed, \
-         `cargo xtask build-dups` shows why.",
-        packages.len(),
+        "Rebuilt {} dependency unit(s): {}{suffix}. Expected on a cold target dir, after a \
+         dependency change, or between check, build and clippy; otherwise \
+         `cargo xtask build-dups` finds feature differences.",
+        rebuilt.len(),
         names[..names.len().min(SHOWN)].join(", ")
     );
 }
