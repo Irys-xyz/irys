@@ -24,7 +24,9 @@ use irys_domain::{
     CommitmentSnapshot, CommitmentSnapshotStatus, EmaSnapshot, EpochSnapshot,
     HardforkConfigExt as _, StorageModulesReadGuard,
 };
-use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_place};
+#[cfg(test)]
+use irys_packing::capacity_single::compute_entropy_chunk;
+use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
 use irys_reth::shadow_tx::{ShadowTransaction, ShadowTxError, detect_and_decode};
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reward_curve::HalvingCurve;
@@ -46,6 +48,7 @@ use irys_types::{
     consensus_context::EpochConsensusContext,
     ensure_proof_layout, expected_chunk_byte_range,
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
+    partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
     validate_path, validate_path_byte_range,
@@ -3831,6 +3834,196 @@ mod poa_bounds_snapshot_tests {
 }
 
 #[cfg(test)]
+mod poa_assignment_packing_tests {
+    use super::*;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::BlockTree;
+    use irys_testing_utils::new_mock_signed_header;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::Base64;
+    use irys_types::hardfork_config::Echo;
+    use irys_types::partition::PartitionAssignment;
+    use irys_types::partition_packing::PartitionPacking;
+    use std::sync::{Arc, RwLock};
+
+    fn guards(
+        config: &ConsensusConfig,
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        DatabaseProvider,
+        BlockIndexReadGuard,
+        BlockTreeReadGuard,
+    ) {
+        let tmp = TempDirBuilder::new()
+            .prefix("poa-assignment-packing")
+            .build();
+        let db =
+            DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache")).expect("open db");
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &new_mock_signed_header(),
+            config.clone(),
+        ))));
+        (tmp, db, block_index_guard, block_tree_guard)
+    }
+
+    fn entropy_at(
+        config: &ConsensusConfig,
+        miner: IrysAddress,
+        partition_hash: H256,
+        iterations: u32,
+    ) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        compute_entropy_chunk(
+            miner,
+            0,
+            partition_hash.into(),
+            iterations,
+            config.chunk_size as usize,
+            &mut chunk,
+            config.chain_id,
+        );
+        chunk
+    }
+
+    fn capacity_poa(partition_hash: H256, chunk: Vec<u8>) -> PoaData {
+        PoaData {
+            partition_chunk_offset: 0,
+            partition_hash,
+            chunk: Some(Base64(chunk)),
+            ledger_id: None,
+            tx_path: None,
+            data_path: None,
+        }
+    }
+
+    fn validate_capacity(
+        config: &ConsensusConfig,
+        epoch_snapshot: &EpochSnapshot,
+        miner: IrysAddress,
+        poa: &PoaData,
+        block_height: u64,
+    ) -> Result<(), PreValidationError> {
+        let (_tmp, db, block_index_guard, block_tree_guard) = guards(config);
+        poa_is_valid(
+            poa,
+            &block_index_guard,
+            &block_tree_guard,
+            &db,
+            H256::zero(),
+            0,
+            epoch_snapshot,
+            config,
+            &miner,
+            block_height,
+        )
+    }
+
+    /// A capacity PoA is valid only for the packing stamped on its assignment.
+    /// The consensus constant is a different value and must not validate.
+    #[test]
+    fn capacity_poa_uses_assignment_packing() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x11);
+        let mut epoch_snapshot = EpochSnapshot::default();
+        epoch_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .insert(
+                partition_hash,
+                PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: PartitionPacking::Sha256Matrix { iterations: 3 },
+                },
+            );
+
+        let with_assignment = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 3),
+            ),
+            0,
+        );
+        let with_constant = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 2),
+            ),
+            0,
+        );
+
+        assert!(
+            with_assignment.is_ok()
+                && matches!(
+                    with_constant,
+                    Err(PreValidationError::PoACapacityChunkMismatch { .. })
+                ),
+            "assignment packing: {with_assignment:?}; consensus constant: {with_constant:?}"
+        );
+    }
+
+    /// Before Echo, a capacity PoA may name a partition with no assignment.
+    /// That PoA stays valid when its entropy uses the legacy packing.
+    #[test]
+    fn pre_echo_unassigned_capacity_poa_uses_legacy_packing() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        config.hardforks.echo = Some(Echo {
+            activation_height: 10,
+        });
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x22);
+        let epoch_snapshot = EpochSnapshot::default();
+
+        let legacy = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(
+                    &config,
+                    miner,
+                    partition_hash,
+                    config.entropy_packing_iterations,
+                ),
+            ),
+            0,
+        );
+        let other = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 3),
+            ),
+            0,
+        );
+
+        assert!(
+            legacy.is_ok()
+                && matches!(
+                    other,
+                    Err(PreValidationError::PoACapacityChunkMismatch { .. })
+                ),
+            "legacy: {legacy:?}; other iterations: {other:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod perm_fee_threshold_tests {
     use super::*;
     use irys_types::U256;
@@ -4840,7 +5033,10 @@ fn poa_chunk_within_configured_len(
     block.miner_address = ?miner_address,
     poa.chunk_offset = ?poa.partition_chunk_offset,
     poa.partition_hash = ?poa.partition_hash,
-    config.entropy_packing_iterations = ?config.entropy_packing_iterations,
+    packing = ?epoch_snapshot
+        .partition_assignments
+        .get_assignment(poa.partition_hash)
+        .map_or_else(|| PartitionPacking::legacy(config), |assignment| assignment.packing),
     config.chunk_size = ?config.chunk_size
 ), err)]
 pub fn poa_is_valid(
@@ -5007,11 +5203,11 @@ pub fn poa_is_valid(
             .map_err(out_of_chunk)?;
 
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        compute_entropy_chunk(
+        compute_entropy(
+            partition_assignment.packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
-            poa.partition_hash.into(),
-            config.entropy_packing_iterations,
+            poa.partition_hash,
             config.chunk_size as usize,
             &mut entropy_chunk,
             config.chain_id,
@@ -5048,11 +5244,20 @@ pub fn poa_is_valid(
         }
     } else {
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        compute_entropy_chunk(
+        // The fallback is reachable only before Echo, where ownership was not
+        // checked; it keeps historical blocks valid.
+        let packing = epoch_snapshot
+            .partition_assignments
+            .get_assignment(poa.partition_hash)
+            .map_or_else(
+                || PartitionPacking::legacy(config),
+                |assignment| assignment.packing,
+            );
+        compute_entropy(
+            packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
-            poa.partition_hash.into(),
-            config.entropy_packing_iterations,
+            poa.partition_hash,
             config.chunk_size as usize,
             &mut entropy_chunk,
             config.chain_id,
@@ -10009,6 +10214,57 @@ mod tests {
         )
     }
 
+    /// A data PoA is valid only for the packing stamped on its assignment.
+    /// The consensus constant is a different value and must not validate.
+    #[tokio::test]
+    async fn data_poa_uses_assignment_packing() {
+        use irys_types::partition_packing::PartitionPacking;
+
+        let (_tmp, _cache_tmp, mut context) = init().await;
+        let partition_hash = context.partition_hash;
+        let assignment = context
+            .epoch_snapshot
+            .partition_assignments
+            .data_partitions
+            .get_mut(&partition_hash)
+            .expect("submit partition is a data assignment");
+        assignment.packing = PartitionPacking::Sha256Matrix { iterations: 3 };
+        context.partition_assignment.packing = assignment.packing;
+
+        let raw = vec![0x11_u8; context.consensus_config.chunk_size as usize];
+        context.consensus_config.entropy_packing_iterations = 3;
+        let built = index_submit_poas(&mut context, std::slice::from_ref(&raw));
+        context.consensus_config.entropy_packing_iterations = 2;
+
+        let with_assignment = validate_indexed_poa(&context, &built, &built.poas[0]);
+
+        let chunk_size = context.consensus_config.chunk_size as usize;
+        let mut packed = raw;
+        let mut entropy = Vec::with_capacity(chunk_size);
+        compute_entropy_chunk(
+            context.miner_address,
+            0,
+            partition_hash.into(),
+            2,
+            chunk_size,
+            &mut entropy,
+            context.consensus_config.chain_id,
+        );
+        xor_vec_u8_arrays_in_place(&mut packed, &entropy);
+        let mut with_constant_poa = built.poas[0].clone();
+        with_constant_poa.poa.chunk = Some(Base64(packed));
+        let with_constant = validate_indexed_poa(&context, &built, &with_constant_poa);
+
+        assert!(
+            with_assignment.is_ok()
+                && matches!(
+                    with_constant,
+                    Err(PreValidationError::PoAChunkHashMismatch { .. })
+                ),
+            "assignment packing: {with_assignment:?}; consensus constant: {with_constant:?}"
+        );
+    }
+
     /// Submit block that lives only in the block tree. `height` is absent from
     /// the block index. `parent_hash` is the sealed block `poa_is_valid` anchors
     /// on, so the bounds walk and the owning-tx walk both read this block.
@@ -12194,6 +12450,9 @@ mod ingress_proof_local_bytes_tests {
         let assignment = PartitionAssignment {
             partition_hash: H256::repeat_byte(u8::try_from(id).unwrap_or(1).saturating_add(1)),
             miner_address: config.node_config.miner_address(),
+            // The module unpacks with the assignment's packing. The entropy
+            // written below uses the consensus iteration count, which is legacy.
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             ..PartitionAssignment::default()
         };
         let sm = StorageModule::new(
