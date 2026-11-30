@@ -1473,32 +1473,46 @@ pub enum EntropyRejection {
 /// drive before restarting. Tests assert the [`DriveFault`] error instead of
 /// reaching this.
 ///
-/// The reason is logged as an ERROR, so the node's log pipeline and error
-/// alerts see why it stopped. Inside a transition the drive's locks are still
-/// held while that runs, so nothing can write the drive meanwhile. The same
-/// line then goes to stderr in one write that cannot wait on a full pipe. A
-/// message that does not fit is lost; the abort is not.
+/// Nothing here can wait: no tracing call (a subscriber writes stdout on this
+/// thread and can block on a full pipe or its writer lock), and one
+/// non-blocking write of the message to stderr. The ERROR line for the log
+/// pipeline and alerts is emitted by the caller while the transition's lock
+/// is still held: [`StorageModule::hold`] before it returns a [`DriveFault`],
+/// and [`AbortOnTransitionPanic`] before it calls this. If that log blocks,
+/// the drive stays locked. A message that does not fit is lost; the abort is
+/// not.
 pub fn stop_node_for_drive_fault(message: &str) -> ! {
-    error!("{message}");
     write_without_blocking(2, &format!("{message}\n"));
     std::process::abort()
 }
 
-/// One `write(2)` of `text` to `fd`, only when `poll` says the descriptor can
-/// take a write right now. The descriptor's flags are not changed (stderr is
-/// often shared with the parent's terminal). At most `PIPE_BUF` bytes are
-/// written, which a writable pipe accepts without blocking. Never waits and
-/// never panics; a skipped, short or failed write is ignored.
+/// One write of `text` to `fd` that cannot wait, without changing the
+/// descriptor's flags (stderr's open file description is shared with the
+/// parent, and a `dup` shares it too). A socket (journald) gets one
+/// `send(MSG_DONTWAIT | MSG_NOSIGNAL)`. Anything else gets one `write(2)` of
+/// at most `PIPE_BUF` bytes, only when `poll` says it is writable now, which
+/// a pipe accepts without blocking. A skipped, short or failed write is
+/// ignored. Never panics.
 fn write_without_blocking(fd: libc::c_int, text: &str) {
     let len = text.len().min(libc::PIPE_BUF);
-    let mut ready = libc::pollfd {
-        fd,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: `poll` on one valid `pollfd`, and `write` with a valid buffer
-    // and a length within it; their results are only inspected.
+    // SAFETY: `fstat` into a zeroed `stat`, `send`/`poll`/`write` with a
+    // valid buffer and a length within it; results are only inspected.
     unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat) == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+            let _ = libc::send(
+                fd,
+                text.as_ptr().cast(),
+                len,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            );
+            return;
+        }
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
         if libc::poll(&mut ready, 1, 0) == 1 && ready.revents & libc::POLLOUT != 0 {
             let _ = libc::write(fd, text.as_ptr().cast(), len);
         }
@@ -1520,11 +1534,14 @@ struct AbortOnTransitionPanic<'a>(&'a StorageModule);
 impl Drop for AbortOnTransitionPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            stop_node_for_drive_fault(&format!(
+            let message = format!(
                 "storage module {} ({}): the drive transition panicked; stopping the node",
                 self.0.id,
                 self.0.display_paths()
-            ));
+            );
+            // The lock this guard follows is still held.
+            error!("{message}");
+            stop_node_for_drive_fault(&message);
         }
     }
 }
@@ -4472,12 +4489,31 @@ impl StorageModule {
     ) -> Result<Held, DriveFault> {
         let mut assignment = self.partition_assignment.write().unwrap();
         let _abort = AbortOnTransitionPanic(self);
+        let held = self.hold_locked(&mut assignment, next, height, stamp_v2, epoch_indexed);
+        // Logged while the assignment lock is still held: the service stops
+        // the node on this fault without logging again, and a log write that
+        // blocks keeps the drive locked rather than open to other writers.
+        if let Err(fault) = &held {
+            error!("{fault}; stopping the node");
+        }
+        held
+    }
+
+    /// [`Self::hold`] under its assignment write lock.
+    fn hold_locked(
+        &self,
+        assignment: &mut Option<PartitionAssignment>,
+        next: Option<PartitionAssignment>,
+        height: u64,
+        stamp_v2: bool,
+        epoch_indexed: bool,
+    ) -> Result<Held, DriveFault> {
         let Some(next) = next else {
             if !epoch_indexed {
                 return Ok(Held::Deferred);
             }
             let interval = self
-                .reset_locked(&mut assignment, None, height, stamp_v2)
+                .reset_locked(assignment, None, height, stamp_v2)
                 .map_err(|err| self.drive_fault("wipe a released partition", err))?;
             return Ok(Held::Released(interval));
         };
@@ -4494,21 +4530,21 @@ impl StorageModule {
             Some(current) if current.partition_hash == next.partition_hash => {
                 if (current.ledger_id, current.slot_index) == (next.ledger_id, next.slot_index) {
                     if stamp_v2 {
-                        stamp(self, &mut assignment)?;
+                        stamp(self, assignment)?;
                     }
                     Ok(Held::Kept)
                 } else if current.ledger_id.is_some() {
                     if !epoch_indexed {
                         return Ok(Held::Deferred);
                     }
-                    self.leave_slot_locked(&mut assignment, next, height, stamp_v2)
+                    self.leave_slot_locked(assignment, next, height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
                         })
                         .map(Held::LeftSlot)
                 } else {
                     // Capacity gaining a ledger keeps the bytes.
-                    self.store_assignment(&mut assignment, Some(next), height, stamp_v2)
+                    self.store_assignment(assignment, Some(next), height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("store the capacity-to-ledger assignment", err)
                         })?;
@@ -4517,7 +4553,7 @@ impl StorageModule {
             }
             // Another partition replaces the one held.
             Some(_) if !epoch_indexed => Ok(Held::Deferred),
-            Some(_) => reset(self, &mut assignment),
+            Some(_) => reset(self, assignment),
             None => {
                 let recorded = Some(*self.recorded_params.read().unwrap())
                     .filter(|params| params.partition_hash == Some(next.partition_hash));
@@ -4527,7 +4563,7 @@ impl StorageModule {
                         // refused submodule files that disagree. A required
                         // stamp installs `next` only once it is stored.
                         if stamp_v2 {
-                            stamp(self, &mut assignment)?;
+                            stamp(self, assignment)?;
                         } else {
                             *assignment = Some(next);
                         }
@@ -4535,7 +4571,7 @@ impl StorageModule {
                     }
                     Some(params) if params.ledger.is_none() => {
                         // Capacity gaining a ledger keeps the bytes.
-                        self.store_assignment(&mut assignment, Some(next), height, stamp_v2)
+                        self.store_assignment(assignment, Some(next), height, stamp_v2)
                             .map_err(|err| {
                                 self.drive_fault("store the held partition's ledger slot", err)
                             })?;
@@ -4545,7 +4581,7 @@ impl StorageModule {
                     // the entropy to the partition.
                     Some(_) if !epoch_indexed => Ok(Held::Deferred),
                     Some(_) => self
-                        .leave_slot_locked(&mut assignment, next, height, stamp_v2)
+                        .leave_slot_locked(assignment, next, height, stamp_v2)
                         .map_err(|err| {
                             self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
                         })
@@ -4562,7 +4598,7 @@ impl StorageModule {
                     {
                         Ok(Held::Deferred)
                     }
-                    None => reset(self, &mut assignment),
+                    None => reset(self, assignment),
                 }
             }
         }
@@ -15950,6 +15986,52 @@ mod tests {
         drop(storage);
         drop(tmp);
         Ok(())
+    }
+
+    /// On a socket (stderr to journald) the drive-fault message is one
+    /// `send` that returns at once when the peer's buffer is full.
+    #[test]
+    fn fault_message_send_never_blocks_on_a_full_socket() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: a valid two-element array for `socketpair`.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let [ours, peer] = fds;
+        let chunk = "x".repeat(4096);
+        // Fill the socket without blocking the test; nobody reads the peer.
+        loop {
+            // SAFETY: valid buffer and length on an open socket.
+            let sent = unsafe {
+                libc::send(
+                    ours,
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if sent < 0 {
+                break;
+            }
+        }
+        // SAFETY: flag read on a descriptor this test opened.
+        let flags = unsafe { libc::fcntl(ours, libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "the socket is blocking");
+        let started = Instant::now();
+        write_without_blocking(ours, "storage module 0: drive fault\n");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::fcntl(ours, libc::F_GETFL) },
+            flags,
+            "flags unchanged"
+        );
+        // SAFETY: closing descriptors this test opened.
+        unsafe {
+            libc::close(ours);
+            libc::close(peer);
+        }
     }
 
     /// The drive-fault message write returns at once when a blocking

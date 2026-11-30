@@ -399,6 +399,11 @@ impl StorageModuleServiceInner {
 
     /// Apply one assignment update. A drive fault stops the node here, the
     /// one place it is handled. Any other error aborts the service.
+    ///
+    /// No ERROR is logged here: a fault from `hold` was logged inside it,
+    /// under the drive's lock. The only other fault, a blocking task that
+    /// was cancelled (runtime shutdown) before `hold` ran, held no lock and
+    /// is stopped with the stderr line only.
     async fn apply_assignment(&mut self, msg: StorageModuleServiceMessage) -> eyre::Result<()> {
         let result = self.handle_message(msg).await;
         if let Err(err) = &result
