@@ -52,7 +52,10 @@ Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang, gmp
   build. `cargo xtask prune` runs that same deletion from the usage records, with no build. The
   prune deletes superseded test executables, and compilation units (binaries included) that no
   recent xtask run recorded, that the latest plain `cargo build` / `cargo run` does not use, and
-  that cargo has not written for a day. If another build sharing this target dir fails on a
+  that cargo has not written for a day. It also deletes `incremental/<crate>-<hash>/` caches that
+  rustc has not written for a day, also when no usage record is live (rules in
+  `xtask/src/incremental.rs`). A deleted cache costs one non-incremental compile of that crate; the
+  build stays correct. If another build sharing this target dir fails on a
   missing artifact — nextest `No such file or directory` launching a test binary, rustc
   `can't find crate` or `extern location ... does not exist`, or a build that keeps recompiling
   the same dependencies (e.g. Reth) — a prune removed something that build still used.

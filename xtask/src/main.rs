@@ -33,6 +33,7 @@ struct PruneWindow {
     prune_grace_minutes: u64,
     /// Keep a compilation unit that no recent xtask build recorded, and that the latest plain
     /// `cargo build` / `cargo run` does not use, for this many days after cargo last wrote it.
+    /// Also keep an incremental cache for this many days after rustc last wrote it.
     #[clap(long, env = "XTASK_PRUNE_UNUSED_DAYS", default_value_t = DEFAULT_PRUNE_UNUSED_DAYS)]
     prune_unused_days: u64,
 }
@@ -40,9 +41,9 @@ struct PruneWindow {
 // Not on `cargo xtask prune`: that command ignores `XTASK_NO_PRUNE`.
 #[derive(clap::Args, Debug, Clone)]
 struct PruneArgs {
-    /// Keep old copies. By default a successful run deletes superseded test executables and
-    /// compilation units no live usage record still needs. `RUST_LOG=xtask=debug` logs each
-    /// decision.
+    /// Keep old copies. By default a successful run deletes superseded test executables,
+    /// compilation units no live usage record still needs, and old incremental caches.
+    /// `RUST_LOG=xtask=debug` logs each decision.
     #[clap(
         long,
         env = "XTASK_NO_PRUNE",
@@ -166,9 +167,11 @@ enum Commands {
         #[clap(last = true)]
         args: Vec<String>,
     },
-    /// Delete superseded test executables and unused compilation units recorded by earlier xtask runs.
+    /// Delete superseded test executables and unused compilation units recorded by earlier xtask
+    /// runs, and old incremental caches.
     ///
-    /// No compile. `XTASK_NO_PRUNE` does not apply.
+    /// No compile. `XTASK_NO_PRUNE` does not apply. Incremental caches are deleted also when no
+    /// usage record is live.
     Prune {
         #[clap(flatten)]
         window: PruneWindow,
@@ -1348,8 +1351,8 @@ fn run_cargo_then_prune(
     result
 }
 
-/// `cargo xtask prune`: the same deletion as a build command, using usage records, with no compile.
-/// `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
+/// `cargo xtask prune`: the same deletion as a build command, with no compile. Units are pruned from
+/// usage records; incremental caches by age alone. `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
 fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
     let workspace_root = metadata.workspace_root.as_std_path();

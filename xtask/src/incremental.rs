@@ -28,8 +28,8 @@ pub struct IncrementalPruneReport {
 /// `<profile>/incremental` and `<triple>/<profile>/incremental`) last written before
 /// `unused_before`.
 ///
-/// Symlinks are never followed: not at the profile, the `incremental` directory or a cache
-/// directory. `fs::remove_dir_all` does not follow symlinks inside the cache either.
+/// Symlinks are never followed: not at the triple, the profile, the `incremental` directory or a
+/// cache directory. `fs::remove_dir_all` does not follow symlinks inside the cache either.
 pub fn prune_incremental(
     target_dir: &Path,
     unused_before: SystemTime,
@@ -78,9 +78,14 @@ fn incremental_dirs(target_dir: &Path) -> io::Result<Vec<PathBuf>> {
             found.push(direct);
             continue;
         }
-        // `<triple>/<profile>/incremental` for `--target` builds.
+        // `<triple>/<profile>/incremental` for `--target` builds. `symlink_metadata` follows every
+        // component but the last, so the profile is checked before `incremental` is appended.
         for entry in fs::read_dir(&level1)? {
-            let nested = entry?.path().join("incremental");
+            let level2 = entry?.path();
+            if !is_real_dir(&level2)? {
+                continue;
+            }
+            let nested = level2.join("incremental");
             if is_real_dir(&nested)? {
                 found.push(nested);
             }
@@ -233,6 +238,30 @@ mod tests {
 
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(outside.join("s-session/query-cache.bin").exists());
+    }
+
+    #[test]
+    fn does_not_follow_a_symlinked_target_triple_profile() {
+        let tmp = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let outside = cache(
+            &elsewhere.path().join("incremental"),
+            "outside-7stu",
+            3 * DAY,
+        );
+        let target = tmp.path().join("target");
+        fs::create_dir_all(target.join("x86_64-unknown-linux-gnu")).unwrap();
+        // `<triple>/<profile>` is a symlink to a tree that has an old cache in `incremental/`.
+        std::os::unix::fs::symlink(
+            elsewhere.path(),
+            target.join("x86_64-unknown-linux-gnu/debug"),
+        )
+        .unwrap();
+
+        let report = prune_incremental(&target, SystemTime::now() - DAY).unwrap();
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(outside.exists());
     }
 
     #[test]
