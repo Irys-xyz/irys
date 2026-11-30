@@ -1,6 +1,6 @@
 use eyre::Result;
 use irys_types::{ConsensusConfig, H256, H256List, SimpleRNG};
-use openssl::sha;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use tracing::{debug, info};
 
@@ -79,11 +79,11 @@ impl Ranges {
             return Ok(range);
         }
 
-        let mut hasher = sha::Sha256::new();
-        hasher.update(&seed.0);
-        hasher.update(&partition_hash.0);
+        let mut hasher = Sha256::new();
+        hasher.update(seed.0);
+        hasher.update(partition_hash.0);
         let rng_seed: u32 = u32::from_be_bytes(
-            hasher.finish()[28..32]
+            hasher.finalize()[28..32]
                 .try_into()
                 .map_err(|_| eyre::eyre!("SHA256 slice [28..32] was not 4 bytes"))?,
         );

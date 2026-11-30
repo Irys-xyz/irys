@@ -25,8 +25,7 @@ A mainnet partition is one file of 18.01 TiB. ext4's maximum file size is 16 TiB
 # Building from source
 First download the source for the latest tagged release at https://github.com/Irys-xyz/irys/releases (tagged mainnet-\*, DO NOT use the testnet-\* tagged releases!)
 ## Dependencies
-* clang & a C/C++ build toolchain (some of the packing routines are written in C/C++)
-* gmp
+* clang & a C/C++ build toolchain (the GPU packing kernel is written in CUDA C++, and some dependencies build C code)
 * pkg-config
 
 To build and enable NVIDIA GPU accelerated matrix packing you must have the latest CUDA toolkit (12.6+) and gcc-13 as well as g++ 13

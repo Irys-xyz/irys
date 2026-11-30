@@ -7,7 +7,6 @@ Supported platforms: Linux, MacOS \
 Rust version: 1.86+ (stable)\
 Other dependencies:
  - clang & a C/C++ build toolchain
- - gmp
  - pkg-config
 
 The NVIDIA feature flag/CUDA accelerated matrix packing requires the latest CUDA toolkit (12.6+)\
@@ -39,10 +38,10 @@ Reth is a large git dependency. A few things make macOS in particular feel like 
 feature still pulls `reth-db` / mdbx-sys for Compact/Encode. Gateway (and any
 other git consumer that only needs `DataTransaction` / `IrysSigner` / chunks)
 should take `irys-types` with `default-features = false` — that leaves
-`reth-codecs` + ethereum primitives (no mdbx, no vendored OpenSSL).
+`reth-codecs` + ethereum primitives (no mdbx).
 
-On macOS, Gatekeeper scanning newly linked native artifacts (`reth-mdbx-sys`,
-vendored OpenSSL) is a separate cost on top of rustc.
+On macOS, Gatekeeper scanning newly linked native artifacts (`reth-mdbx-sys`)
+is a separate cost on top of rustc.
 
 
 # Configuring

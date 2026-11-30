@@ -35,9 +35,9 @@ use irys_types::{
 use nodit::{
     DiscreteFinite as _, InclusiveInterval as _, Interval, NoditMap, NoditSet, interval::ii,
 };
-#[cfg(test)]
-use openssl::sha;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use sha2::{Digest as _, Sha256};
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::Condvar;
 use std::{
@@ -11595,7 +11595,7 @@ mod tests {
             }
             let meta = entry.metadata()?;
             let mut file = File::open(&path)?;
-            let mut hasher = sha::Sha256::new();
+            let mut hasher = Sha256::new();
             let mut buf = [0_u8; 64 * 1024];
             loop {
                 let n = file.read(&mut buf)?;
@@ -11606,7 +11606,7 @@ mod tests {
             }
             out.insert(
                 entry.file_name().to_string_lossy().into_owned(),
-                (meta.len(), hasher.finish()),
+                (meta.len(), hasher.finalize().into()),
             );
         }
         Ok(out)
