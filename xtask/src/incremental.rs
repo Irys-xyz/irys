@@ -1123,6 +1123,78 @@ mod tests {
         assert!(!cache.exists());
     }
 
+    /// rustc holds the lock of its session in another process. This test fails when a toolchain
+    /// changes the lock that rustc takes, or when the pass does not see that lock.
+    #[test]
+    fn deletes_nothing_in_a_cache_while_rustc_compiles_into_it() {
+        let tmp = TempDirBuilder::new().build();
+        // rustc reads this pipe when it expands the macro, after it made its session. It waits
+        // there until the test writes to the pipe.
+        let pipe = tmp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        if !made.is_ok_and(|status| status.success()) {
+            // No `mkfifo` on this system.
+            return;
+        }
+        let source = tmp.path().join("probe.rs");
+        fs::write(
+            &source,
+            format!("pub const WAIT: &str = include_str!({pipe:?});\n"),
+        )
+        .unwrap();
+        let inc = tmp.path().join("target/debug/incremental");
+        fs::create_dir_all(inc.with_file_name(".fingerprint")).unwrap();
+        let mut rustc = std::process::Command::new("rustc")
+            .args(["--crate-type=lib", "--crate-name=probe", "--emit=metadata"])
+            .arg("-C")
+            .arg(format!("incremental={}", inc.display()))
+            .arg("--out-dir")
+            .arg(tmp.path().join("out"))
+            .arg(&source)
+            .spawn()
+            .unwrap();
+        // Wait for the session directory and its lock file.
+        let entries = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+                .unwrap_or_default()
+        };
+        let waited = std::time::Instant::now();
+        let (cache, session) = loop {
+            let caches = entries(&inc);
+            let session = caches.first().map(|cache| entries(cache));
+            if let Some(session) = session.filter(|session| session.len() == 2) {
+                break (caches[0].clone(), session);
+            }
+            if waited.elapsed() > Duration::from_secs(60) || rustc.try_wait().unwrap().is_some() {
+                rustc.kill().unwrap();
+                panic!("rustc made no session in {}", inc.display());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for path in session.iter().chain([&cache]) {
+            age(path, 3 * DAY);
+        }
+
+        let report = prune_incremental(&tmp.path().join("target"), day_ago());
+
+        // Let rustc continue before the asserts, so that a failure does not leave it there.
+        fs::write(&pipe, "text").unwrap();
+        let compiled = rustc.wait().unwrap();
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(compiled.success());
+        // rustc finished the session that it started before the prune.
+        let finished = entries(&cache);
+        assert_eq!(finished.len(), 2, "{finished:?}");
+        for path in &session {
+            let name = path.file_name().unwrap().as_encoded_bytes();
+            if !name.ends_with(LOCK_SUFFIX.as_bytes()) {
+                assert!(name.ends_with(WORKING_SUFFIX.as_bytes()), "{path:?}");
+                assert!(!path.exists());
+            }
+        }
+    }
+
     #[test]
     fn covers_target_triple_profiles() {
         let tmp = TempDirBuilder::new().build();
