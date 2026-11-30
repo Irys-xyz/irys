@@ -2484,17 +2484,30 @@ impl StorageModule {
     }
 
     /// Every submodule file of a module must record the same partition,
-    /// ledger and slot: open never reconciles files that disagree, and a
-    /// file that records nothing (or is missing) beside one that records a
-    /// partition disagrees too. A module whose files are all missing is
-    /// fresh. The error names each file and what it records. Production
+    /// ledger, slot, genesis and trusted assigned height: open never
+    /// reconciles files that disagree, and a file that records nothing (or
+    /// is missing) beside one that records a partition disagrees too. Files
+    /// that record no partition and missing files are alike: a module whose
+    /// files are all of those is fresh, and the missing ones are written at
+    /// open. The error names each file and what it records. Production
     /// modules have one submodule; a split store needs the operator.
     fn refuse_disagreeing_files(
         module_id: usize,
         files: &[(PathBuf, Option<PackingParams>)],
     ) -> eyre::Result<()> {
-        let record =
-            |params: &Option<PackingParams>| params.map(|p| (p.partition_hash, p.ledger, p.slot));
+        let record = |params: &Option<PackingParams>| {
+            params.and_then(|p| {
+                p.partition_hash.map(|hash| {
+                    (
+                        hash,
+                        p.ledger,
+                        p.slot,
+                        p.genesis_hash,
+                        p.trusted_assigned_height(),
+                    )
+                })
+            })
+        };
         let first = files.first().map(|(_, params)| record(params));
         if files
             .iter()
@@ -2505,10 +2518,11 @@ impl StorageModule {
         let listed: Vec<String> = files
             .iter()
             .map(|(path, params)| match record(params) {
-                Some((hash, ledger, slot)) => format!(
-                    "{} records partition {hash:?} ledger {ledger:?} slot {slot:?}",
+                Some((hash, ledger, slot, genesis, height)) => format!(
+                    "{} records partition {hash:?} ledger {ledger:?} slot {slot:?} genesis {genesis:?} trusted height {height:?}",
                     path.display()
                 ),
+                None if params.is_some() => format!("{} records no partition", path.display()),
                 None => format!("{} is missing", path.display()),
             })
             .collect();
@@ -2576,6 +2590,20 @@ impl StorageModule {
             })
             .collect::<eyre::Result<Vec<_>>>()?;
         Self::refuse_disagreeing_files(storage_module_info.id, &files)?;
+        // A bench split writes its own labels before the first open.
+        #[cfg(feature = "bench")]
+        let check_labels = split.is_none();
+        #[cfg(not(feature = "bench"))]
+        let check_labels = true;
+        // Every missing file is checked before any submodule is touched, so
+        // a refusal leaves every directory as it was.
+        if check_labels {
+            for (path, params) in &files {
+                if params.is_none() {
+                    refuse_labels_without_packing_params(path)?;
+                }
+            }
+        }
         let mut initial_recorded = None;
 
         // Initialize the submodules from the StorageModuleInfo
@@ -2604,14 +2632,6 @@ impl StorageModule {
                     pa.ledger_id,
                     pa.slot_index
                 );
-            }
-            // A bench split writes its own labels before the first open.
-            #[cfg(feature = "bench")]
-            let check_labels = split.is_none();
-            #[cfg(not(feature = "bench"))]
-            let check_labels = true;
-            if existing_params.is_none() && check_labels {
-                refuse_labels_without_packing_params(&params_path)?;
             }
 
             tracing::info!(custom.sub_base_path = ?sub_base_path);
@@ -16003,9 +16023,14 @@ mod tests {
     /// parked or assigned. Open never reconciles them.
     #[test]
     fn open_refuses_disagreeing_submodule_files() -> eyre::Result<()> {
-        let edits: [(&str, fn(&mut PackingParams)); 3] = [
+        let edits: [(&str, fn(&mut PackingParams)); 4] = [
             ("other_hash", |p| {
                 p.partition_hash = Some(H256::repeat_byte(0x60))
+            }),
+            ("other_trusted_height", |p| {
+                p.version = Some(PACKING_PARAMS_VERSION);
+                p.genesis_hash = Some(H256::repeat_byte(0x9E));
+                p.assigned_height = Some(7);
             }),
             ("other_slot", |p| p.slot = Some(1)),
             ("no_hash", |p| {
@@ -16068,6 +16093,54 @@ mod tests {
             );
             drop(tmp);
         }
+        Ok(())
+    }
+
+    /// A missing file beside one that records no partition is a fresh
+    /// submodule, not a disagreement: the parked open writes it.
+    #[test]
+    fn missing_file_beside_an_empty_record_opens() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_missing_beside_empty")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        drop(two_submodules(tmp.path(), &config, None)?);
+        let path = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        fs::remove_file(&path)?;
+        drop(two_submodules(tmp.path(), &config, None)?);
+        assert_eq!(PackingParams::from_toml(&path)?.partition_hash, None);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Every missing packing file is checked for stored labels before any
+    /// submodule is touched: a refusal on the second leaves the first as it
+    /// was (its checksum sidecar is still there).
+    #[test]
+    fn open_checks_every_missing_file_before_touching_a_submodule() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new().prefix("open_label_preflight").build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let slot = submit_slot(&config, H256::repeat_byte(0x5F), 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        seed_two_submodules(&storage, H256::repeat_byte(0x49))?;
+        drop(storage);
+        let first = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        let mut params = PackingParams::from_toml(&first)?;
+        params.partition_hash = None;
+        params.ledger = None;
+        params.slot = None;
+        params.write_to_disk(&first)?;
+        fs::remove_file(tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME))?;
+        let sidecar = tmp.path().join("hdd0").join("chunks.crc");
+        fs::write(&sidecar, b"sidecar")?;
+        let err = two_submodules(tmp.path(), &config, None)
+            .expect_err("labels without a packing file are refused");
+        assert!(err.to_string().contains("is missing"), "{err}");
+        assert!(
+            sidecar.exists(),
+            "the first submodule was touched before the refusal"
+        );
+        drop(tmp);
         Ok(())
     }
 
