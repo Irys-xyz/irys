@@ -34,3 +34,24 @@ impl Default for PartitionAssignment {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_assignment_json_round_trips_packing() {
+        let assignment = PartitionAssignment {
+            partition_hash: H256::repeat_byte(0x11),
+            miner_address: IrysAddress::repeat_byte(0x22),
+            ledger_id: None,
+            slot_index: None,
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: 66_000_000,
+            },
+        };
+        let json = serde_json::to_string(&assignment).expect("serialize");
+        let parsed: PartitionAssignment = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, assignment);
+    }
+}

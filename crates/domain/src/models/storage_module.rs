@@ -19772,6 +19772,47 @@ mod tests {
         Ok(())
     }
 
+    /// Expiry back to capacity keeps the packing the ledger assignment had.
+    /// A non-legacy count must not fall back to the consensus count.
+    #[test]
+    fn expiry_back_to_capacity_keeps_non_legacy_packing() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("expiry_keeps_packing")
+            .with_tracing()
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let legacy = PartitionPacking::legacy(&config.consensus);
+        let packing = PartitionPacking::Sha256Matrix {
+            iterations: 66_000_000,
+        };
+        assert_ne!(packing, legacy);
+        let hash = H256::repeat_byte(0x44);
+        let miner = config.node_config.miner_address();
+        let current = PartitionAssignment {
+            partition_hash: hash,
+            miner_address: miner,
+            ledger_id: Some(DataLedger::Publish.into()),
+            slot_index: Some(3),
+            packing,
+        };
+        let storage = StorageModule::new(
+            &one_span(3, tmp.path().join("chunks"), Some(current)),
+            &config,
+        )?;
+        let reset = storage
+            .reset_expired_to_capacity(hash, 1)?
+            .expect("a file stored before the notice resets to capacity");
+        assert_eq!(reset, partition_chunk_offset_ii!(0, 3));
+        let after = storage.partition_assignment().expect("capacity assignment");
+        assert_eq!(after.partition_hash, hash);
+        assert_eq!(after.miner_address, miner);
+        assert_eq!(after.ledger_id, None);
+        assert_eq!(after.slot_index, None);
+        assert_eq!(after.packing, packing);
+        assert_ne!(after.packing, legacy);
+        Ok(())
+    }
+
     fn recall_flush_fixture(
         prefix: &str,
     ) -> eyre::Result<(irys_testing_utils::tempfile::TempDir, StorageModule)> {
