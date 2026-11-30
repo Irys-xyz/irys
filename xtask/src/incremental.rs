@@ -95,7 +95,8 @@ pub struct IncrementalPruneReport {
 /// Remove every `incremental/<crate>-<hash>/` directory of the cargo profiles of `target_dir`
 /// (both `<profile>/incremental` and `<triple>/<profile>/incremental`) last written before
 /// `unused_before`, unless a unit in use wrote it or a compiler holds one of its session locks.
-/// A cargo target directory inside `target_dir` is not scanned.
+/// The same goes for a cargo target directory that is directly inside `target_dir`, such as
+/// `target/rust-analyzer`. No usage record names its units, so there only the age counts.
 ///
 /// `target_dir` itself may be a symlink. Below it, no symlink is followed: not at the triple, the
 /// profile, the `incremental` directory or a cache directory, and not inside a cache.
@@ -435,11 +436,13 @@ fn remove_session(cache: &OwnedFd, session: &Session, device: u64) -> io::Result
 /// `target`.
 ///
 /// A profile directory has a `.fingerprint` entry. Other directories named `incremental` are not
-/// caches, for example the rustdoc output of a module with that name. A cargo target directory
-/// inside `target` (`target/rust-analyzer`) is left alone: its builds are not xtask runs, so no
-/// usage record shows which of its units are in use.
+/// caches, for example the rustdoc output of a module with that name.
 ///
-/// An entry of `target`, or a profile of a target triple, that cannot be read goes into
+/// A directory in `target` with `CACHEDIR.TAG` is another cargo target directory, for example
+/// `target/rust-analyzer`. Its profiles are found in the same way. A target directory inside that
+/// one is not scanned.
+///
+/// An entry of a target directory, or a profile of a target triple, that cannot be read goes into
 /// `failures`, and the scan continues with the next one.
 fn incremental_dirs(
     target: &OwnedFd,
@@ -448,24 +451,40 @@ fn incremental_dirs(
     failures: &mut Vec<String>,
 ) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
     let mut found = Vec::new();
-    for name in entry_names(target)? {
-        let path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
-        if let Err(e) = profile_incremental_dirs(target, &name, &path, device, &mut found, failures)
-        {
-            failures.push(failure(&path, &e));
-        }
-    }
+    target_incremental_dirs(target, target_dir, device, false, &mut found, failures)?;
     Ok(found)
 }
 
+/// Add to `found` the `incremental` directories of the target directory `target` at `target_dir`.
+/// `inside_target` is `true` when `target` is a target directory inside the one that is pruned.
+fn target_incremental_dirs(
+    target: &OwnedFd,
+    target_dir: &Path,
+    device: u64,
+    inside_target: bool,
+    found: &mut Vec<(PathBuf, OwnedFd)>,
+    failures: &mut Vec<String>,
+) -> io::Result<()> {
+    for name in entry_names(target)? {
+        let path = target_dir.join(OsStr::from_bytes(name.to_bytes()));
+        let scanned =
+            profile_incremental_dirs(target, &name, &path, device, inside_target, found, failures);
+        if let Err(e) = scanned {
+            failures.push(failure(&path, &e));
+        }
+    }
+    Ok(())
+}
+
 /// Add to `found` the `incremental` directory of the entry `name` of the target directory when it
-/// is a profile, or of each profile in it when it is a target triple. `path` is the path of the
-/// entry.
+/// is a profile, or of each profile in it when it is a target triple or, without `inside_target`,
+/// another target directory. `path` is the path of the entry.
 fn profile_incremental_dirs(
     target: &OwnedFd,
     name: &CStr,
     path: &Path,
     device: u64,
+    inside_target: bool,
     found: &mut Vec<(PathBuf, OwnedFd)>,
     failures: &mut Vec<String>,
 ) -> io::Result<()> {
@@ -473,8 +492,11 @@ fn profile_incremental_dirs(
         return Ok(());
     };
     if has(&level1, c"CACHEDIR.TAG") {
-        tracing::debug!(dir = %path.display(), "not scanned: another cargo target dir");
-        return Ok(());
+        if inside_target {
+            tracing::debug!(dir = %path.display(), "not scanned: a target dir two levels down");
+            return Ok(());
+        }
+        return target_incremental_dirs(&level1, path, device, true, found, failures);
     }
     if has(&level1, c".fingerprint") {
         return add_profile(&level1, path, device, found);
@@ -1166,13 +1188,35 @@ mod tests {
         assert!(!old.exists() && !also_old.exists());
     }
 
-    #[test]
-    fn leaves_a_cargo_target_dir_inside_the_target_dir_alone() {
+    #[rstest::rstest]
+    #[case::profile("rust-analyzer/debug/incremental")]
+    #[case::target_triple("rust-analyzer/wasm32-unknown-unknown/release/incremental")]
+    fn removes_old_caches_of_a_cargo_target_dir_inside_the_target_dir(#[case] incremental: &str) {
         let tmp = TempDirBuilder::new().build();
-        // rust-analyzer builds into its own target dir here, and never takes the xtask run lock.
-        let nested = tmp.path().join("rust-analyzer");
-        let inc = nested.join("debug/incremental");
+        // rust-analyzer builds into its own target dir here.
+        fs::create_dir(tmp.path().join("rust-analyzer")).unwrap();
+        fs::write(tmp.path().join("rust-analyzer/CACHEDIR.TAG"), b"").unwrap();
+        let inc = tmp.path().join(incremental);
         let old = cache(&inc, "irys_types-1abc", 3 * DAY);
+        let recent = cache(&inc, "irys_types-2def", Duration::from_secs(60));
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        assert_eq!(report.removed_dirs, 1);
+        assert!(!old.exists());
+        assert!(recent.join(SESSION).exists());
+    }
+
+    #[test]
+    fn leaves_a_cargo_target_dir_two_levels_down_alone() {
+        let tmp = TempDirBuilder::new().build();
+        let nested = tmp.path().join("rust-analyzer/deeper");
+        let old = cache(
+            &nested.join("debug/incremental"),
+            "irys_types-1abc",
+            3 * DAY,
+        );
+        fs::write(tmp.path().join("rust-analyzer/CACHEDIR.TAG"), b"").unwrap();
         fs::write(nested.join("CACHEDIR.TAG"), b"").unwrap();
 
         let report = prune_incremental(tmp.path(), day_ago());
