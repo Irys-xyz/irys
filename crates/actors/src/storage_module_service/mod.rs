@@ -410,27 +410,12 @@ impl StorageModuleServiceInner {
             return Ok(());
         }
         let epoch = self.block_tree.read().canonical_epoch_snapshot();
-        let Some(resize) = epoch.partition_resize else {
+        let Some(resize) = epoch.finalized_partition_resize(self.block_index.read())? else {
             return Ok(());
         };
         if self.resize_done == Some(resize.activation_hash) {
             return Ok(());
         }
-        let index = self.block_index.read();
-        let finalized = irys_domain::forkchoice_markers::finalized_height(
-            index.latest_height(),
-            self.config.consensus.block_tree_depth,
-            u64::from(self.config.consensus.block_migration_depth),
-        );
-        if finalized < resize.activation_height {
-            return Ok(());
-        }
-        eyre::ensure!(
-            index
-                .get_item(resize.activation_height)
-                .is_some_and(|b| b.block_hash == resize.activation_hash),
-            "finalized partition resize activation differs from canonical branch"
-        );
         // Finality is irreversible. The block index is a shared read handle;
         // clone modules out of the registry lock before any disk IO and run
         // migration on the blocking pool rather than on this service's tick.
