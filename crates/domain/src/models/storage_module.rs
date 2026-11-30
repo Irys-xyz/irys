@@ -8648,6 +8648,64 @@ impl StorageModule {
         data_roots: &[H256],
     ) -> eyre::Result<()> {
         let _assignment = self.lock_assignment_for_rollback();
+        self.rollback_range_locked(start, end, data_roots)
+    }
+
+    /// Network-partition rollback of the orphaned `range` of `ledger` on this
+    /// module: the part of it inside the ledger slot the module holds is
+    /// re-marked `Uninitialized` and its index rows cleared, as
+    /// [`Self::rollback_unassigned_range`] does. A parked module (no
+    /// in-memory assignment) still holds the bytes and rows of the slot its
+    /// packing file records, so that slot is rolled back too; the module
+    /// stays parked, and a later adopt packs the `Uninitialized` spans so
+    /// canonical migration can write them. Returns the partition span it
+    /// re-marked, or `None` when the module holds none of `range`.
+    ///
+    /// The slot is read under the same assignment write lock and
+    /// `sync_in_progress` the rollback runs under.
+    pub fn rollback_ledger_range(
+        &self,
+        ledger: DataLedger,
+        range: &LedgerChunkRange,
+        data_roots: &[H256],
+    ) -> eyre::Result<Option<PartitionChunkRange>> {
+        let assignment = self.lock_assignment_for_rollback();
+        let slot = assignment.or_else(|| {
+            let recorded = *self.recorded_params.read().unwrap();
+            Some(PartitionAssignment {
+                partition_hash: recorded.partition_hash?,
+                miner_address: recorded.packing_address,
+                ledger_id: recorded.ledger,
+                slot_index: recorded.slot,
+            })
+        });
+        let Some(slot) = slot.filter(|slot| slot.ledger_id == Some(ledger as u32)) else {
+            return Ok(None);
+        };
+        let Ok(module_range) = self.ledger_range_for_assignment(&slot) else {
+            return Ok(None);
+        };
+        let Some(overlap) = nodit::InclusiveInterval::intersection(&module_range, range) else {
+            return Ok(None);
+        };
+        let start = *(overlap.start() - module_range.start());
+        let end = *(overlap.end() - module_range.start());
+        let start = PartitionChunkOffset(
+            u32::try_from(start).wrap_err("partition start does not fit in u32")?,
+        );
+        let end =
+            PartitionChunkOffset(u32::try_from(end).wrap_err("partition end does not fit in u32")?);
+        self.rollback_range_locked(start, end, data_roots)?;
+        Ok(Some(PartitionChunkRange(ii(start, end))))
+    }
+
+    /// [`Self::rollback_unassigned_range`] under the assignment write lock.
+    fn rollback_range_locked(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+        data_roots: &[H256],
+    ) -> eyre::Result<()> {
         let _ = self.rollback_generation.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         self.note_sync_lock_probe();
@@ -14778,6 +14836,53 @@ mod tests {
         intervals
             .iter()
             .any(|interval| interval.start().0 <= offset && offset <= interval.end().0)
+    }
+
+    /// Network-partition rollback reaches a parked drive through the slot its
+    /// packing file records: the orphaned range is uninitialized and its rows
+    /// cleared, the drive stays parked, and a later adopt of that slot finds
+    /// `Uninitialized` offsets that canonical migration can write.
+    #[test]
+    fn rollback_reaches_a_parked_drive_through_its_recorded_slot() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("rollback_parked", 30)?;
+        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let held = storage.park_assignment().expect("assigned");
+        let ledger = DataLedger::try_from(held.ledger_id.expect("ledger")).expect("ledger id");
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
+
+        let orphaned = LedgerChunkRange(ii(LedgerChunkOffset::from(0), LedgerChunkOffset::from(3)));
+        let rolled = storage.rollback_ledger_range(ledger, &orphaned, &[data_root])?;
+        assert_eq!(
+            rolled,
+            Some(PartitionChunkRange(partition_chunk_offset_ii!(0, 3)))
+        );
+        assert_eq!(
+            storage.partition_assignment(),
+            None,
+            "the drive stays parked"
+        );
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
+        assert!(
+            data_path_at(&storage, 0)?.is_none(),
+            "the orphaned row stayed"
+        );
+
+        // Another ledger is not this drive's: nothing to roll back.
+        let other = if ledger == DataLedger::Publish {
+            DataLedger::Submit
+        } else {
+            DataLedger::Publish
+        };
+        assert_eq!(storage.rollback_ledger_range(other, &orphaned, &[])?, None);
+
+        assert!(matches!(
+            storage.hold(Some(held), 0, false, true)?,
+            Held::Adopted
+        ));
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
+        drop(storage);
+        drop(tmp);
+        Ok(())
     }
 
     /// A rollback whose image fails to publish drops the fence of a parked
