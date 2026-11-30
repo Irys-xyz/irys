@@ -251,7 +251,8 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
 
 /// Assignments created before Fission activation keep the legacy iteration count.
 /// A pledge after activation packs and mines at the Fission count, and the
-/// genesis node accepts that block.
+/// genesis node accepts that block. The peer's capacity PoA chunk is the
+/// entropy at that count, and it is not the entropy at the legacy count.
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
@@ -259,6 +260,8 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     config.fund_genesis_accounts(vec![&peer_signer]);
     let c = config.consensus.get_mut();
     let legacy_iterations = c.entropy_packing_iterations;
+    let chunk_size = c.chunk_size as usize;
+    let chain_id = c.chain_id;
     let fission_iterations = legacy_iterations
         .checked_mul(2)
         .expect("twice the testing iterations fits in u32");
@@ -383,6 +386,53 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     assert_eq!(mined.miner_address, peer_address);
     assert_eq!(mined.poa.partition_hash, peer_hash);
     assert!(u64::from(mined.poa.partition_chunk_offset) < partition_chunks);
+    // Assignment metadata and block acceptance do not store the iteration
+    // count. A capacity PoA chunk is the entropy, so the bytes must match
+    // the Fission count and must not match the legacy count.
+    assert!(
+        !mined.poa.is_data_poa(),
+        "peer block is a data PoA, so poa.chunk is not entropy"
+    );
+    let poa_chunk = mined
+        .poa
+        .chunk
+        .as_ref()
+        .expect("capacity PoA includes the chunk")
+        .0
+        .clone();
+    let offset = u64::from(mined.poa.partition_chunk_offset);
+    let mut fission_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        PartitionPacking::Sha256Matrix {
+            iterations: fission_iterations,
+        },
+        peer_address,
+        offset,
+        mined.poa.partition_hash,
+        chunk_size,
+        &mut fission_entropy,
+        chain_id,
+    );
+    assert_eq!(
+        poa_chunk, fission_entropy,
+        "PoA chunk is not entropy at the Fission iteration count"
+    );
+    let mut legacy_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        PartitionPacking::Sha256Matrix {
+            iterations: legacy_iterations,
+        },
+        peer_address,
+        offset,
+        mined.poa.partition_hash,
+        chunk_size,
+        &mut legacy_entropy,
+        chain_id,
+    );
+    assert_ne!(
+        poa_chunk, legacy_entropy,
+        "PoA chunk matches entropy at the legacy iteration count"
+    );
 
     let canonical_hash = genesis.wait_until_height(mined.height, 30).await?;
     assert_eq!(
