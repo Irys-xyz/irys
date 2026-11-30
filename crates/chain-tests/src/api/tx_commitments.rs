@@ -254,7 +254,7 @@ async fn heavy_test_commitments_3epochs_test() -> eyre::Result<()> {
         // Block confirmation does not mean the storage module service has
         // applied this epoch's update: wait until every module holds an
         // assignment of the canonical epoch (bounded).
-        live_before = settled_live_assignments(&node).await;
+        live_before = settled_live_assignments(&node).await?;
         assert!(
             live_before
                 .iter()
@@ -1083,10 +1083,11 @@ fn live_assignments(
 }
 
 /// [`live_assignments`] once every module holds an assignment the canonical
-/// epoch gives this miner, polled for up to 10 s.
+/// epoch gives this miner, polled for up to 10 s. An error when they never
+/// settle.
 async fn settled_live_assignments(
     node: &IrysNodeTest<IrysNodeCtx>,
-) -> Vec<(usize, Option<irys_types::partition::PartitionAssignment>)> {
+) -> eyre::Result<Vec<(usize, Option<irys_types::partition::PartitionAssignment>)>> {
     let miner = node.node_ctx.config.node_config.miner_address();
     let mut live = live_assignments(node);
     for _ in 0..20 {
@@ -1100,10 +1101,12 @@ async fn settled_live_assignments(
             .iter()
             .all(|(_, assignment)| assignment.is_some_and(|a| canonical.contains(&a)))
         {
-            break;
+            return Ok(live);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         live = live_assignments(node);
     }
-    live
+    Err(eyre!(
+        "storage modules did not settle on the canonical epoch's assignments: {live:?}"
+    ))
 }
