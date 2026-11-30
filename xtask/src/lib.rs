@@ -6,5 +6,6 @@
 pub mod defects;
 pub mod failures;
 pub mod flaky;
+pub mod incremental;
 pub mod prune;
 pub mod util;

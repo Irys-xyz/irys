@@ -13,6 +13,7 @@ use xtask::failures::{
     get_stats_file_path,
 };
 use xtask::flaky::{FlakyOptions, run_flaky};
+use xtask::incremental;
 use xtask::prune;
 use xtask::util::{
     CmdExt as _, NEXTEST_VERSION, RING_ENV_VARS, build_wrapper, lock_target_dir, record_run,
@@ -1155,7 +1156,12 @@ fn prune_deadlines(
     (keep_after, unused_before)
 }
 
-fn report_prune(executables: &prune::PruneReport, units: &prune::UnitPruneReport, keep_hint: bool) {
+fn report_prune(
+    executables: &prune::PruneReport,
+    units: &prune::UnitPruneReport,
+    caches: &incremental::IncrementalPruneReport,
+    keep_hint: bool,
+) {
     let hint = if keep_hint {
         " (XTASK_NO_PRUNE=1 keeps them)"
     } else {
@@ -1176,6 +1182,13 @@ fn report_prune(executables: &prune::PruneReport, units: &prune::UnitPruneReport
             units.removed_build_dirs,
             units.removed_fingerprints,
             units.removed_bytes / (1024 * 1024)
+        );
+    }
+    if caches.removed_dirs > 0 {
+        println!(
+            "Pruned {} unused incremental cache dir(s), {} MiB{hint}",
+            caches.removed_dirs,
+            caches.removed_bytes / (1024 * 1024)
         );
     }
 }
@@ -1240,7 +1253,14 @@ fn prune_after_run(
             prune::UnitPruneReport::default()
         }
     };
-    report_prune(&executables, &units, true);
+    let caches = match incremental::prune_incremental(target_dir, unused_before) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("Warning: incremental cache prune failed: {e}");
+            incremental::IncrementalPruneReport::default()
+        }
+    };
+    report_prune(&executables, &units, &caches, true);
 }
 
 /// Record a successful cargo build, then prune. The shared lock covers the build. The prune takes
@@ -1290,9 +1310,20 @@ fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
         window.prune_grace_minutes,
         window.prune_unused_days,
     );
-    match prune::prune_recorded(workspace_root, target_dir, keep_after, unused_before)? {
-        None => println!("No live usage records; nothing pruned."),
-        Some(report) => report_prune(&report.executables, &report.units, false),
+    let recorded = prune::prune_recorded(workspace_root, target_dir, keep_after, unused_before)?;
+    // Incremental caches are never needed for a correct build, so they go with or without records.
+    let caches = incremental::prune_incremental(target_dir, unused_before)?;
+    match recorded {
+        None => {
+            println!("No live usage records; no compilation units pruned.");
+            report_prune(
+                &prune::PruneReport::default(),
+                &prune::UnitPruneReport::default(),
+                &caches,
+                false,
+            );
+        }
+        Some(report) => report_prune(&report.executables, &report.units, &caches, false),
     }
     Ok(())
 }
