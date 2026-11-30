@@ -156,7 +156,7 @@ impl EpochConsensusContext {
         // `(factor * (MAX - D) + factor - 1) / factor == MAX - D`, so E weighs
         // exactly what its legacy sibling would.
         let target = ((U256::MAX - diff) / U256::from(factor)).max(U256::from(1));
-        previous.cumulative_diff + U256::MAX / target
+        previous.cumulative_diff.saturating_add(U256::MAX / target)
     }
 
     /// Height within the difficulty window: from genesis before activation,
@@ -305,6 +305,35 @@ mod tests {
         assert_eq!(
             unconfigured.child_cumulative_diff(6, at_e, &parent, parent.diff),
             next_cumulative_diff(parent.cumulative_diff, parent.diff)
+        );
+    }
+
+    #[test]
+    fn child_cumulative_diff_saturates_at_max() {
+        let config = config();
+        let activated = EpochConsensusContext::new(
+            &config,
+            Some(PartitionResizeState {
+                params: config.hardforks.fission.unwrap(),
+                activation_height: 6,
+                activation_hash: H256::repeat_byte(7),
+                sampling_origin: 32,
+                preserved_id_floor: 8,
+                reference_partition_chunks: 100,
+            }),
+        );
+        let mut parent = IrysBlockHeader::default();
+        parent.height = 6;
+        parent.cumulative_diff = U256::from(42);
+        let ts = UnixTimestampMs::from_millis(11_000);
+        assert_eq!(
+            activated.child_cumulative_diff(7, ts, &parent, U256::MAX),
+            U256::MAX
+        );
+        parent.cumulative_diff = U256::MAX;
+        assert_eq!(
+            activated.child_cumulative_diff(7, ts, &parent, U256::MAX - U256::from(999)),
+            U256::MAX
         );
     }
 }

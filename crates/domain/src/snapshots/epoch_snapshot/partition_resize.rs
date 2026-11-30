@@ -25,6 +25,32 @@ impl EpochSnapshot {
         self.geometry().partition_chunks
     }
 
+    /// Returns this snapshot's partition-resize activation once `block_index` has
+    /// finalized its activation block; `Ok(None)` before activation or before finality.
+    pub fn finalized_partition_resize(
+        &self,
+        block_index: &crate::BlockIndex,
+    ) -> eyre::Result<Option<PartitionResizeState>> {
+        let Some(resize) = self.partition_resize else {
+            return Ok(None);
+        };
+        let finalized = crate::forkchoice_markers::finalized_height(
+            block_index.latest_height(),
+            self.config.consensus.block_tree_depth,
+            u64::from(self.config.consensus.block_migration_depth),
+        );
+        if finalized < resize.activation_height {
+            return Ok(None);
+        }
+        eyre::ensure!(
+            block_index
+                .get_item(resize.activation_height)
+                .is_some_and(|b| b.block_hash == resize.activation_hash),
+            "finalized partition resize activation differs from canonical branch"
+        );
+        Ok(Some(resize))
+    }
+
     pub(super) fn activate_partition_resize(
         &mut self,
         block: &IrysBlockHeader,
