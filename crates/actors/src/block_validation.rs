@@ -7659,9 +7659,11 @@ pub async fn data_txs_are_valid(
                             let unpacked = match chunk_format {
                                 irys_types::ChunkFormat::Unpacked(u) => u,
                                 irys_types::ChunkFormat::Packed(p) => {
-                                    // Same bound as data sync: do not unpack a packing
-                                    // the parent epoch did not assign.
-                                    if check_peer_chunk_packing(&p, &parent_epoch_snapshot).is_err()
+                                    // The peer's chunk is packed under the peer's current assignment.
+                                    let canonical_epoch_snapshot =
+                                        block_tree_guard.read().canonical_epoch_snapshot();
+                                    if check_peer_chunk_packing(&p, &canonical_epoch_snapshot)
+                                        .is_err()
                                     {
                                         continue;
                                     }
@@ -12585,12 +12587,39 @@ mod ingress_proof_local_bytes_tests {
         assert_eq!(got.0.as_deref(), Some(data.as_slice()));
     }
 
+    /// Which peer bodies [`validate_full_ingress_case`] serves.
+    #[derive(Clone, Copy)]
+    enum IngressPeers {
+        None,
+        /// One unpacked body of the publish bytes.
+        OneUnpacked,
+        /// First body: packing the canonical snapshot does not assign.
+        /// Second: the publish bytes packed under the canonical assignment.
+        /// The parent snapshot has no assignment.
+        CanonicalAfterUnassigned,
+    }
+
     /// A publish block with one chunk. `peer` serves that chunk over HTTP and
     /// the ingress handler writes it back into the cache, which is what a
     /// successful peer fetch does before the second local read.
     async fn validate_full_ingress(
         local: LocalBytes,
         peer: bool,
+    ) -> Result<(), PreValidationError> {
+        validate_full_ingress_case(
+            local,
+            if peer {
+                IngressPeers::OneUnpacked
+            } else {
+                IngressPeers::None
+            },
+        )
+        .await
+    }
+
+    async fn validate_full_ingress_case(
+        local: LocalBytes,
+        peer_case: IngressPeers,
     ) -> Result<(), PreValidationError> {
         let tmp = TempDirBuilder::new()
             .prefix("ingress-full-validation")
@@ -12712,15 +12741,36 @@ mod ingress_proof_local_bytes_tests {
             ..Default::default()
         });
 
-        let peer_body = serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
-            data_root: tx.header.data_root,
-            data_size: tx.header.data_size,
-            data_path: Base64(tx.proofs[0].proof.clone()),
-            bytes: Base64(data.clone()),
-            tx_offset: TxChunkOffset::from(0_u32),
-        }))
-        .unwrap();
-        let peers = peer_list(peer.then(|| serve_chunk(peer_body)), &config);
+        let (peer_bodies, canonical_assignment) =
+            ingress_peer_bodies(peer_case, &config, &tx, &data);
+        if let Some(assignment) = canonical_assignment {
+            assert!(
+                parent_epoch
+                    .partition_assignments
+                    .get_assignment(assignment.partition_hash)
+                    .is_none(),
+                "the parent snapshot must not assign the partition"
+            );
+            let tip = block_tree_guard.read().tip;
+            let mut tree = block_tree_guard.write();
+            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+            let mut snapshot = EpochSnapshot::default();
+            // Capacity, so a data-map-only lookup cannot pass.
+            snapshot
+                .partition_assignments
+                .capacity_partitions
+                .insert(assignment.partition_hash, assignment);
+            entry.epoch_snapshot = Arc::new(snapshot);
+        }
+        let peers = match peer_bodies.as_slice() {
+            [] => peer_list(None, &config),
+            [body] => peer_list(Some(serve_chunk(body.clone())), &config),
+            bodies => peers_sharing_api(
+                serve_chunks_in_order(bodies.to_vec()),
+                bodies.len(),
+                &config,
+            ),
+        };
 
         let (service_senders, mut receivers) = ServiceSenders::new();
         let tree_guard = block_tree_guard.clone();
@@ -12742,17 +12792,23 @@ mod ingress_proof_local_bytes_tests {
         let cache_db = db.clone();
         let cached_tx = tx.clone();
         let cached_data = data.clone();
+        // The shared local-miss tests write the publish bytes. This case
+        // writes the peer body, so an unassigned packing that is not skipped
+        // fails the ingress proof.
+        let persist_peer_bytes = matches!(peer_case, IngressPeers::CanonicalAfterUnassigned);
         tokio::spawn(async move {
             while let Some(msg) = receivers.chunk_ingress.recv().await {
-                let crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(
-                    _chunk,
-                    reply,
-                    _,
-                ) = msg.inner
+                let crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(chunk, reply, _) =
+                    msg.inner
                 else {
                     continue;
                 };
-                put_cached_body(&cache_db, &cached_tx, &cached_data);
+                let bytes = if persist_peer_bytes {
+                    chunk.bytes.0
+                } else {
+                    cached_data.clone()
+                };
+                put_cached_body(&cache_db, &cached_tx, &bytes);
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(()));
                 }
@@ -12917,6 +12973,178 @@ mod ingress_proof_local_bytes_tests {
         addr
     }
 
+    /// Serves `bodies` in order, one HTTP response per connection.
+    /// `accept` gives up after a few seconds so a client that stops early
+    /// does not leave the test process waiting on this thread.
+    fn serve_chunks_in_order(bodies: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            for body in bodies {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        addr
+    }
+
+    fn peers_sharing_api(
+        api: std::net::SocketAddr,
+        count: usize,
+        config: &Config,
+    ) -> Arc<
+        RwLock<
+            HashMap<
+                IrysAddress,
+                crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager,
+            >,
+        >,
+    > {
+        use crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager;
+        use irys_types::{PeerAddress, PeerListItem};
+
+        let mut map = HashMap::new();
+        for index in 0..count {
+            let miner = IrysAddress::repeat_byte(u8::try_from(index + 1).expect("peer index"));
+            let item = PeerListItem {
+                mining_address: miner,
+                address: PeerAddress {
+                    api,
+                    gossip: api,
+                    ..Default::default()
+                },
+                is_online: true,
+                ..Default::default()
+            };
+            map.insert(miner, PeerBandwidthManager::new(&miner, &item, config));
+        }
+        Arc::new(RwLock::new(map))
+    }
+
+    fn ingress_peer_bodies(
+        peer_case: IngressPeers,
+        config: &Config,
+        tx: &DataTransaction,
+        data: &[u8],
+    ) -> (Vec<Vec<u8>>, Option<PartitionAssignment>) {
+        match peer_case {
+            IngressPeers::None => (Vec::new(), None),
+            IngressPeers::OneUnpacked => (
+                vec![
+                    serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
+                        data_root: tx.header.data_root,
+                        data_size: tx.header.data_size,
+                        data_path: Base64(tx.proofs[0].proof.clone()),
+                        bytes: Base64(data.to_vec()),
+                        tx_offset: TxChunkOffset::from(0_u32),
+                    }))
+                    .unwrap(),
+                ],
+                None,
+            ),
+            IngressPeers::CanonicalAfterUnassigned => {
+                let miner = IrysAddress::repeat_byte(0xA1);
+                let partition_hash = H256::repeat_byte(0x11);
+                let assigned = PartitionPacking::Sha256Matrix { iterations: 3 };
+                let assignment = PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: assigned,
+                };
+                let wrong = PartitionPacking::Sha256Matrix { iterations: 1 };
+                let wrong_plain = vec![0xAB_u8; data.len()];
+                assert_ne!(wrong_plain, data);
+                let chain_id = config.consensus.chain_id;
+                (
+                    vec![
+                        packed_ingress_body(
+                            tx,
+                            &wrong_plain,
+                            miner,
+                            partition_hash,
+                            wrong,
+                            chain_id,
+                        ),
+                        packed_ingress_body(tx, data, miner, partition_hash, assigned, chain_id),
+                    ],
+                    Some(assignment),
+                )
+            }
+        }
+    }
+
+    fn packed_ingress_body(
+        tx: &DataTransaction,
+        plain: &[u8],
+        miner: IrysAddress,
+        partition_hash: H256,
+        packing: PartitionPacking,
+        chain_id: u64,
+    ) -> Vec<u8> {
+        let mut entropy = Vec::new();
+        irys_packing::compute_entropy(
+            packing,
+            miner,
+            0,
+            partition_hash,
+            plain.len(),
+            &mut entropy,
+            chain_id,
+        );
+        let packed =
+            irys_packing::packing_xor_vec_u8(entropy, plain).expect("plain fits the entropy");
+        serde_json::to_vec(&irys_types::ChunkFormat::Packed(irys_types::PackedChunk {
+            data_root: tx.header.data_root,
+            data_size: tx.header.data_size,
+            data_path: Base64(tx.proofs[0].proof.clone()),
+            bytes: Base64(packed),
+            tx_offset: TxChunkOffset::from(0_u32),
+            packing_address: miner,
+            partition_offset: PartitionChunkOffset::from(0_u32),
+            partition_hash,
+            packing,
+        }))
+        .unwrap()
+    }
+
     enum LocalBytes {
         ReadError,
         IndexedNoBody,
@@ -13025,6 +13253,17 @@ mod ingress_proof_local_bytes_tests {
             !err.is_node_fault(),
             "an unmigrated body must not abort the node, got {err:?}"
         );
+    }
+
+    /// The first peer body names a packing the canonical snapshot does not
+    /// assign, so it is skipped. The next body is packed under that assignment
+    /// and is the chunk the proof checks. The parent snapshot has no
+    /// assignment, so a check against the parent rejects the valid body too.
+    #[tokio::test]
+    async fn unassigned_peer_packing_is_skipped_and_canonical_chunk_is_used() {
+        validate_full_ingress_case(LocalBytes::NoModule, IngressPeers::CanonicalAfterUnassigned)
+            .await
+            .expect("canonical packing is used after an unassigned packing is skipped");
     }
 }
 
