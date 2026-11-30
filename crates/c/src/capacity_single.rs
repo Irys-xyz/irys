@@ -98,6 +98,13 @@ pub fn compute_entropy_chunk(
         hash_count, 0,
         "0 2D packing iterations - is your chunk_size < 32?"
     );
+    if !chunk_size.is_multiple_of(SHA_HASH_SIZE) {
+        // The wrap-around read starts at `chunk_size - 32` and runs to the end of the shorter
+        // buffer, so that hash's message is under 64 bytes. Only test configs use such chunk
+        // sizes; hash them with the streaming hasher exactly as before.
+        phase2_unaligned(out, chunk_size, hash_count, iterations);
+        return;
+    }
     let mut blocks = [Block::default(), padding_block_for_64_byte_message()];
     while hash_count < iterations as usize {
         let i = (hash_count % segments) * SHA_HASH_SIZE;
@@ -110,6 +117,24 @@ pub fn compute_entropy_chunk(
         blocks[0][SHA_HASH_SIZE..].copy_from_slice(&out[i..i + SHA_HASH_SIZE]);
         sha256_blocks(&blocks, &mut out[i..i + SHA_HASH_SIZE]);
 
+        hash_count += 1
+    }
+}
+
+/// Phase 2 for a `chunk_size` that is not a multiple of 32: `out` holds the whole segments
+/// only, and the wrap-around hash reads `out[chunk_size - 32..]`, which is shorter than 32 bytes.
+fn phase2_unaligned(out: &mut [u8], chunk_size: usize, mut hash_count: usize, iterations: u32) {
+    let segments = out.len() / SHA_HASH_SIZE;
+    while hash_count < iterations as usize {
+        let i = (hash_count % segments) * SHA_HASH_SIZE;
+        let mut hasher = Sha256::new();
+        if i == 0 {
+            hasher.update(&out[chunk_size - SHA_HASH_SIZE..]);
+        } else {
+            hasher.update(&out[i - SHA_HASH_SIZE..i]);
+        }
+        hasher.update(&out[i..i + SHA_HASH_SIZE]);
+        out[i..i + SHA_HASH_SIZE].copy_from_slice(&hasher.finalize());
         hash_count += 1
     }
 }
@@ -228,6 +253,39 @@ mod tests {
         );
         assert_eq!(chunk.len(), chunk_size);
         assert_eq!(hex(&Sha256::digest(&chunk)), expected);
+    }
+
+    /// Chunk sizes that are not a multiple of 32 (test configs only) keep the original output:
+    /// whole segments only, and a wrap-around hash over a message shorter than 64 bytes.
+    /// Generated with a Python model of the original algorithm, which also reproduces the
+    /// 256 KiB known answers above.
+    #[rstest]
+    #[case(
+        48,
+        1000,
+        "bdafd6cc9cf42c12d1e7f04c1e4c7856a8ad6d6bcbbe74cebcd299db5f593d9c"
+    )]
+    #[case(
+        80,
+        1001,
+        "a0a4d99399520e38b50bd1dc557c056f1fd49c6094cd395db20b3bf3a3a92d2ee423529a89db08d223e4ffa213b9f1b659e342c1f6554aaf8cf2493f70ff5f99"
+    )]
+    fn unaligned_chunk_size_known_answers(
+        #[case] chunk_size: usize,
+        #[case] iterations: u32,
+        #[case] expected: &str,
+    ) {
+        let mut chunk = Vec::new();
+        compute_entropy_chunk(
+            kat_address(),
+            7,
+            kat_partition_hash(),
+            iterations,
+            chunk_size,
+            &mut chunk,
+            1270,
+        );
+        assert_eq!(hex(&chunk), expected);
     }
 
     /// The block-level hashing matches the streaming hasher, segment by segment, for a small
