@@ -148,6 +148,7 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
                 .read()
                 .canonical_epoch_snapshot(),
             &peer1_node.submodule_paths(),
+            peer1_node.node_ctx.genesis_hash,
         );
 
         assert!(peer_sm_infos_before[0].partition_assignment.is_some());
@@ -271,6 +272,7 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
             .read()
             .canonical_epoch_snapshot(),
         &restarted_node.submodule_paths(),
+        restarted_node.node_ctx.genesis_hash,
     );
 
     let peer_assignment_before = peer_sm_infos_before[0].partition_assignment.unwrap();

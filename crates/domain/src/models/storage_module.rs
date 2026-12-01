@@ -1177,9 +1177,15 @@ pub const PACKING_PARAMS_VERSION: u32 = 2;
 
 impl PackingParams {
     /// Why this file is not this node's to manage: a newer file version,
-    /// another chain id, or another packing address. Such a drive stops the
-    /// node; it is never skipped or rewritten.
-    pub fn foreign_reason(&self, chain_id: u64, miner: IrysAddress) -> Option<String> {
+    /// another chain id, another genesis hash, or another packing address.
+    /// Such a drive stops the node; it is never skipped or rewritten. A
+    /// missing expected genesis skips only that check.
+    pub fn foreign_reason(
+        &self,
+        chain_id: u64,
+        genesis_hash: Option<H256>,
+        miner: IrysAddress,
+    ) -> Option<String> {
         if self.version.is_some_and(|v| v > PACKING_PARAMS_VERSION) {
             return Some(format!(
                 "newer file version {:?} (this node supports {PACKING_PARAMS_VERSION})",
@@ -1188,6 +1194,11 @@ impl PackingParams {
         }
         if self.chain_id.is_some_and(|c| c != chain_id) {
             return Some(format!("other chain id {:?}", self.chain_id));
+        }
+        if let Some(genesis_hash) = genesis_hash
+            && self.genesis_hash.is_some_and(|g| g != genesis_hash)
+        {
+            return Some(format!("other genesis hash {:?}", self.genesis_hash));
         }
         if self.packing_address != miner {
             return Some(format!("other packing address {}", self.packing_address));
@@ -1374,7 +1385,9 @@ fn refuse_labels_without_packing_params(params_path: &Path) -> eyre::Result<()> 
 }
 
 /// Ownership and packing identity for an existing `packing_params.toml`.
-/// This does not create, resize, or rewrite anything.
+/// This does not create, resize, or rewrite anything. Open does not yet know
+/// the actual genesis hash, so this checks the version, chain id and miner.
+/// Startup checks the genesis hash before open.
 ///
 /// `Ok(None)` is a fresh module: the file is not there yet, and the caller
 /// writes it. A file that omits iterations or chunk size is filled in memory
@@ -1397,6 +1410,7 @@ fn validate_existing_packing_params(
     // file changes, on every submodule. Startup runs the same check.
     if let Some(why) = params.foreign_reason(
         config.consensus.chain_id,
+        None,
         config.node_config.miner_address(),
     ) {
         eyre::bail!(
@@ -3203,8 +3217,8 @@ impl StorageModule {
     /// trusted assigned height), and so is a file that records no partition
     /// (a fresh, empty or released drive): it holds nothing to protect, and
     /// without the stamp a later release could never be proven. A v1 file
-    /// that records a partition, or one of another chain or genesis, becomes
-    /// v2 only when `may_stamp` (an in-sync epoch). Otherwise it keeps its
+    /// that records a partition becomes v2 only when `may_stamp` (an in-sync
+    /// epoch). Otherwise it keeps its
     /// version and records only `last_updated_height`, so a height from an
     /// epoch the node has not verified never vouches for that legacy content.
     fn store_assignment(
@@ -3248,10 +3262,6 @@ impl StorageModule {
                     // epoch must not lower the fence a newer one set.
                     let fence = params
                         .trusted_assigned_height()
-                        .filter(|_| {
-                            params.chain_id == Some(chain_id)
-                                && params.genesis_hash == Some(genesis_hash)
-                        })
                         .map_or(update_height, |previous| previous.max(update_height));
                     params = params.stamped(chain_id, genesis_hash, fence);
                 }

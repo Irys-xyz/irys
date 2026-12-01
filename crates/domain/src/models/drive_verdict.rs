@@ -180,17 +180,22 @@ impl DriveAction {
 }
 
 /// An error naming the first drive whose recorded file is foreign (newer
-/// version, other chain id, other packing address). The node does not start
-/// with such a drive, and no drive is skipped. Open runs the same check, and
-/// every runtime store records this node's miner and chain, so [`decide`]
-/// never sees a foreign file.
+/// version, other chain id, other genesis hash, or other packing address).
+/// The node does not start with such a drive, and no drive is skipped. Open
+/// runs the checks it can before the actual genesis hash is installed, and
+/// every runtime store records this node's identity, so [`decide`] never sees
+/// a foreign file.
 pub fn refuse_foreign_drives(
     drives: &[(PathBuf, DriveFile)],
     identity: &ChainIdentity,
 ) -> eyre::Result<()> {
     for (path, file) in drives {
         if let DriveFile::Recorded(p) = file
-            && let Some(why) = p.foreign_reason(identity.chain_id, identity.miner)
+            && let Some(why) = p.foreign_reason(
+                identity.chain_id,
+                Some(identity.genesis_hash),
+                identity.miner,
+            )
         {
             eyre::bail!(
                 "drive {} is not this node's: {why} (packing params at {})",
@@ -261,13 +266,11 @@ fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
 /// takes it: a reorg made that epoch canonical again, the slot is this
 /// drive's on that chain, and gaining a slot destroys nothing (data is
 /// written over entropy only where data goes). Leaving would relabel and
-/// repack the slot's data, so it is held back. A height recorded on another
-/// genesis says nothing about this chain's epochs and never makes a drive
-/// wait.
+/// repack the slot's data, so it is held back. Foreign genesis files are
+/// refused before verdicts are computed.
 fn recorded_newer(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
-    p.genesis_hash == Some(inputs.identity.genesis_hash)
-        && p.trusted_assigned_height()
-            .is_some_and(|h| h > inputs.epoch_height)
+    p.trusted_assigned_height()
+        .is_some_and(|h| h > inputs.epoch_height)
 }
 
 /// Every drive's decision, in id order, and the assignments no drive holds
@@ -367,7 +370,6 @@ fn classify(
     holders: &HashMap<H256, usize>,
     by_hash: &HashMap<H256, PartitionAssignment>,
 ) -> Classified {
-    let ident = inputs.identity;
     let Some(hash) = p.partition_hash else {
         return Classified::new(DriveVerdict::Empty, DriveAction::Idle);
     };
@@ -379,11 +381,12 @@ fn classify(
         if p.leaves_ledger_for(&new) && recorded_newer {
             return Classified::wait(WaitReason::RecordedNewerThanEpoch);
         }
-        // A v1 file, a file of another genesis, or a v2 file with no trusted
-        // height is stamped, only at an in-sync epoch: at startup or while
-        // catching up the epoch may not be the network's.
+        // A v1 file or a v2 file with incomplete trusted identity is stamped
+        // only at an in-sync epoch: at startup or while catching up the epoch
+        // may not be the network's. Another genesis was refused at startup.
         let needs_stamp = !p.is_v2()
-            || p.genesis_hash != Some(ident.genesis_hash)
+            || p.chain_id.is_none()
+            || p.genesis_hash.is_none()
             || p.trusted_assigned_height().is_none();
         return Classified {
             verdict: DriveVerdict::Ours,
@@ -398,9 +401,9 @@ fn classify(
         };
     }
     // Not assigned to this miner.
-    let same_chain = p.is_v2()
-        && p.chain_id == Some(ident.chain_id)
-        && p.genesis_hash == Some(ident.genesis_hash);
+    // A different recorded identity was refused before this function. A v2
+    // file is trusted here only when it records a complete chain identity.
+    let same_chain = p.is_v2() && p.chain_id.is_some() && p.genesis_hash.is_some();
     if !same_chain {
         return Classified::wait(WaitReason::NotProvablyReleased);
     }
@@ -502,19 +505,19 @@ pub fn read_startup_drives(
 /// For tests without a running node or service: [`read_startup_drives`],
 /// then the startup verdict for `snapshot`'s assignments to this miner
 /// applied to each parked module (`None` for a drive that waits, idles or is
-/// cleared). It judges with no genesis hash, so no unassigned v2 drive is
-/// provably released. Open accepts such an assignment only for a fresh drive
-/// or one whose file already records it. Panics where startup would fail.
+/// cleared). Open accepts such an assignment only for a fresh drive or one
+/// whose file already records it. Panics where startup would fail.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn startup_storage_module_infos(
     snapshot: &crate::EpochSnapshot,
     paths: &[PathBuf],
+    genesis_hash: H256,
 ) -> Vec<StorageModuleInfo> {
     let StartupDrives {
         identity,
         drives,
         mut parked,
-    } = read_startup_drives(&snapshot.config, paths, H256::zero())
+    } = read_startup_drives(&snapshot.config, paths, genesis_hash)
         .expect("drive files are readable and this node's");
     let assignments = snapshot.get_partition_assignments(identity.miner);
     let verdict = decide(&VerdictInputs {
@@ -611,9 +614,9 @@ mod tests {
         d.action.assignment().map(|p| p.partition_hash)
     }
 
-    /// A foreign drive file (other miner, other chain, newer version) is an
-    /// error naming the drive: the node does not start with it, and no drive
-    /// is skipped.
+    /// A foreign drive file (other miner, other chain, other genesis, or newer
+    /// version) is an error naming the drive: the node does not start with it,
+    /// and no drive is skipped.
     #[test]
     fn foreign_drive_is_an_error_naming_the_drive() {
         let mut other_miner = v2(1, Some(DataLedger::Publish), Some(0), 10);
@@ -622,9 +625,12 @@ mod tests {
         other_chain.chain_id = Some(CHAIN + 1);
         let mut newer = v2(1, Some(DataLedger::Publish), Some(0), 10);
         newer.version = Some(3);
+        let mut other_genesis = v2(1, Some(DataLedger::Publish), Some(0), 10);
+        other_genesis.genesis_hash = Some(H256::from([0x11; 32]));
         for (params, why) in [
             (other_miner, "other packing address"),
             (other_chain, "other chain id"),
+            (other_genesis, "other genesis hash"),
             (newer, "newer file version"),
         ] {
             let drives = [drive(0, DriveFile::Missing), drive(1, rec(params))];
@@ -736,26 +742,6 @@ mod tests {
             }
         );
         assert!(u.is_empty());
-    }
-
-    #[test]
-    fn genesis_mismatch_assigned_is_ours_and_restamped() {
-        let mut p = v2(1, Some(DataLedger::Publish), Some(0), 10);
-        p.genesis_hash = Some(H256::from([0x11; 32]));
-        let a = [pa(1, Some(DataLedger::Publish), Some(0))];
-        let (d, _) = run(&[drive(0, rec(p))], &a, true);
-        assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Keep(a[0]));
-        assert!(d[0].stamp_v2);
-    }
-
-    #[test]
-    fn genesis_mismatch_unassigned_waits() {
-        let mut p = v2(1, Some(DataLedger::Publish), Some(0), 10);
-        p.genesis_hash = Some(H256::from([0x11; 32]));
-        let (d, _) = run(&[drive(0, rec(p))], &[], true);
-        assert!(matches!(d[0].verdict, DriveVerdict::Wait(_)));
-        assert_eq!(d[0].action, DriveAction::Idle);
     }
 
     /// A drive holding a partition this epoch does not assign (old format with
@@ -1109,19 +1095,6 @@ mod tests {
             err.contains(&format!("drive {}", linked.display())),
             "{err}"
         );
-    }
-
-    /// A newer assigned height recorded on another genesis does not hold a
-    /// drive back: it leaves its recorded slot for the assigned one.
-    #[test]
-    fn newer_height_of_another_genesis_does_not_wait() {
-        let mut other = v2(1, Some(DataLedger::Publish), Some(1), 150);
-        other.genesis_hash = Some(H256::from([0x11; 32]));
-        let a = [pa(1, Some(DataLedger::Publish), Some(0))];
-        let (d, u) = run(&[drive(0, rec(other))], &a, false);
-        assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::LeaveSlot(a[0]));
-        assert!(u.is_empty());
     }
 
     #[test]

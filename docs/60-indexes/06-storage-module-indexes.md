@@ -106,9 +106,10 @@ dominate the first open. `EOPNOTSUPP` leaves the file sparse. Any other
 Startup reads every configured drive's `packing_params.toml` before it
 opens any. A missing file is a fresh, empty drive. A file that cannot be
 read or parsed, or that is foreign (a newer file version, another chain
-id, another packing address), stops startup with an error that names the
-drive path and the reason. No drive is skipped: fix or clear that drive,
-or remove its path from `.irys_submodules.toml`, and start again.
+id, another genesis hash, or another packing address), stops startup with
+an error that names the drive path and the reason. No drive is skipped:
+fix or clear that drive, or remove its path from
+`.irys_submodules.toml`, and start again.
 
 A drive whose packing file was written before format v2 (a v1 file)
 records no chain and no trusted assigned height. While this miner is
@@ -117,10 +118,10 @@ in-sync epoch rewrites the file as v2. When that partition is no longer
 assigned to this miner, the node cannot prove that the drive was released
 on this chain, so it never wipes the drive: the drive stays idle and keeps
 its bytes. The log shows the verdict `wait` with the reason `unassigned,
-but not provably released on this chain`. A v2 file of another genesis
-waits the same way, and so does an unassigned v2 file with no trusted
-assigned height. To use such a drive again, remove everything in its
-directory and restart: the node then sees a fresh, empty drive.
+but not provably released on this chain`. An unassigned v2 file with no
+trusted assigned height also waits. To use such a drive again, remove
+everything in its directory and restart: the node then sees a fresh,
+empty drive.
 
 Open never changes what a drive holds. Startup opens every drive parked:
 the recorded assignment is kept in the packing file but not taken, so
