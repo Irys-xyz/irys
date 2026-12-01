@@ -599,12 +599,15 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             let run_started = SystemTime::now();
             let test_result = if collect {
                 let (collected, result) = run_collecting(cmd!(sh, "cargo {nextest_args...}"))?;
-                if prune && collected.build_succeeded {
+                if collected.build_succeeded {
                     // Keyed by what selects the build, not by the generated config file's path.
+                    // Also with the prune off: the record keeps another run's prune off these units.
                     record_run(
                         &format!("test {} {}", heap_profile, args.join(" ")),
                         &collected.artifacts,
                     );
+                }
+                if prune && collected.build_succeeded {
                     let (keep_after, unused_before) =
                         prune_deadlines(run_started, prune_grace_minutes, prune_unused_days);
                     // `cargo xtask` is `cargo run -p xtask`, a build nothing else records; without
@@ -1442,8 +1445,11 @@ fn run_cargo_then_prune(
         return cmd.remove_and_run().map_err(eyre::Report::from);
     }
     let (collected, result) = run_collecting(cmd)?;
-    if collected.build_succeeded && !prune_args.no_prune {
+    if collected.build_succeeded {
+        // Also with the prune off: the record keeps another run's prune off these units.
         record_run(invocation, &collected.artifacts);
+    }
+    if collected.build_succeeded && !prune_args.no_prune {
         let (keep_after, unused_before) = prune_deadlines(
             run_started,
             prune_args.window.prune_grace_minutes,
