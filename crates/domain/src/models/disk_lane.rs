@@ -419,8 +419,8 @@ pub(super) struct DiskGate {
     disk_ops: AtomicUsize,
     /// Bytes in those calls. The service-time budget weighs this with `disk_ops`.
     inflight_bytes: AtomicU64,
-    /// Callers that hold `chunks.dat` for the whole syscall. Inflight ops dup
-    /// the fd and do not take this.
+    /// Callers that hold `chunks.dat` for the whole syscall. In-flight ops
+    /// pass the file barrier and do not take this.
     io_exclusive: AtomicUsize,
     /// A packed-write window is owed before the next recall may take the disk.
     recall_flush_owed: AtomicBool,
@@ -656,10 +656,40 @@ struct OpGuard<'a> {
     bytes: u64,
 }
 
-/// File guard drops first, then the exclusive count. A new op must not start
-/// while this guard still holds the mutex.
+/// Stable chunk file with a barrier for exclusive operations.
+#[derive(Debug)]
+pub(crate) struct SharedChunkFile {
+    file: File,
+    exclusive: Mutex<()>,
+}
+
+impl SharedChunkFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file,
+            exclusive: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, ()>> {
+        self.exclusive.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<MutexGuard<'_, ()>> {
+        self.exclusive.try_lock()
+    }
+}
+
+/// The file lock drops before the exclusive count. A new operation must not
+/// start while this guard holds the mutex.
 pub(super) struct ChunkFile<'a> {
-    file: MutexGuard<'a, File>,
+    file: &'a File,
+    _lock: MutexGuard<'a, ()>,
     _exclusive: ClearExclusive<'a>,
 }
 
@@ -761,7 +791,7 @@ impl Deref for ChunkFile<'_> {
     type Target = File;
 
     fn deref(&self) -> &Self::Target {
-        &self.file
+        self.file
     }
 }
 
@@ -1227,12 +1257,12 @@ impl DiskGate {
         self.wake.notify_locked();
     }
 
-    /// Dup is not enough for paths that keep the mutex across the syscall.
-    /// The mutex is taken only after inflight calls have returned.
-    pub(super) fn lock_chunks<'a>(&'a self, file: &'a Arc<Mutex<File>>) -> ChunkFile<'a> {
+    /// The mutex is taken only after in-flight calls have returned.
+    pub(super) fn lock_chunks<'a>(&'a self, file: &'a Arc<SharedChunkFile>) -> ChunkFile<'a> {
         self.begin_exclusive_io();
         ChunkFile {
-            file: file.lock().unwrap_or_else(PoisonError::into_inner),
+            file: file.file(),
+            _lock: file.lock().unwrap_or_else(PoisonError::into_inner),
             _exclusive: ClearExclusive { disk: self },
         }
     }
@@ -2285,19 +2315,12 @@ impl StorageModule {
             .map_err(WriteDataChunkError::Other)
             .map(|(file, offset, _)| (file, offset))?;
         let mut buf = vec![0_u8; span_chunks.saturating_mul(chunk_len)];
-        let cloned = {
-            let guard = file.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.try_clone().map_err(|error| {
-                WriteDataChunkError::Other(eyre::eyre!(
-                    "entropy sweep at offset {start} count {span_chunks}: {error}"
-                ))
-            })?
-        };
+        drop(file.lock().unwrap_or_else(PoisonError::into_inner));
         self.note_issued_entropy_pread(span.len(), buf.len() as u64);
-        // The cloned fd does not hold the chunk-file lock. Capture the epoch
-        // before the read so a pwrite that lands during it is visible.
+        // The positional read does not hold the chunk-file lock. Capture the
+        // epoch first so a pwrite that lands during the read is visible.
         let entropy_epoch = self.entropy_write_epoch.load(Ordering::SeqCst);
-        cloned
+        file.file()
             .read_exact_at(&mut buf, file_offset)
             .map_err(|error| {
                 WriteDataChunkError::Other(eyre::eyre!(
@@ -3444,10 +3467,10 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Kernel write on a dup'd fd. The mutex is held only to dup, and this
-    /// call is already counted in `disk_ops`, so it must not take the
-    /// exclusive lock or wait for a recall. The count drops before the
-    /// interval update, which does not touch the chunk file.
+    /// Kernel write after the file barrier. This call is already counted in
+    /// `disk_ops`, so it must not take the exclusive lock or wait for a
+    /// recall. The count drops before the interval update, which does not
+    /// touch the chunk file.
     fn pwrite_run_inflight(&self, run: &WriteRun, guard: OpGuard<'_>) -> eyre::Result<()> {
         #[cfg(test)]
         if self.pwrite_panic_once.swap(false, Ordering::SeqCst) {
@@ -3469,20 +3492,11 @@ impl StorageModule {
         let start_time = Instant::now();
         let write_result = {
             let _guard = guard;
-            let cloned = {
-                let file = file_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                file.try_clone()
-            };
-            match cloned {
-                Ok(file) => file
-                    .write_all_at(run.bytes.as_slice(), file_offset)
-                    .map_err(|error| Self::chunk_write_report(run.start, submodule_offset, &error)),
-                Err(error) => Err(Self::chunk_write_report(
-                    run.start,
-                    submodule_offset,
-                    &error,
-                )),
-            }
+            drop(file_arc.lock().unwrap_or_else(PoisonError::into_inner));
+            file_arc
+                .file()
+                .write_all_at(run.bytes.as_slice(), file_offset)
+                .map_err(|error| Self::chunk_write_report(run.start, submodule_offset, &error))
         };
         self.note_write_run(run, start_time, write_result)
     }

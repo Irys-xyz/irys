@@ -67,7 +67,7 @@ Always run these checks and fix any issues:
 
 ### Toolchain
 
-Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang, gmp, pkg-config for OpenSSL build.
+Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang and pkg-config.
 
 ### Environment Notes
 
@@ -183,7 +183,7 @@ Never add "Co-Authored-By" lines to commit messages.
 - `NodeConfig::testing()` / `ConsensusConfig::testing()` for test configurations
 - `rstest` for parameterized tests, `proptest` for property-based tests
 - Failure tracking: `cargo xtask test` records failures to `target/nextest-failure-tracking/failures.json`
-- Crypto crates (`irys-vdf`, `irys-packing`, `irys-c`, `sha2`, `openssl`) are always compiled with `opt-level = 3`, even in dev builds
+- Crypto crates (`irys-vdf`, `irys-packing`, `irys-c`, `sha2`) are always compiled with `opt-level = 3`, even in dev builds
 - Use `irys_testing_utils::TempDirBuilder` for temp dirs in tests — never use `tempfile::tempdir()` or `std::env::temp_dir()` directly, so all test dirs go through `.tmp/`
 
 ### Skills & Commands

@@ -84,56 +84,6 @@ pub fn unpack_with_entropy(
     Ok(unpacked_data)
 }
 
-/// Performs the entropy packing for the specified chunk offset, partition, and mining address
-/// returns the computed entropy chunk by overwriting the out_entropy_chunk parameter.
-/// Precondition: `out_entropy_chunk` should have at least DATA_CONFIG.chunk_size = 256KB (defined in capacity.h file) capacity (asserted)
-/// Panics if the C implementation reports an error
-/// Uses C 2D Packing implementation
-pub fn capacity_pack_range_c(
-    mining_address: IrysAddress,
-    chunk_offset: std::ffi::c_ulong,
-    partition_hash: PartitionHash,
-    out_entropy_chunk: &mut Vec<u8>,
-    entropy_packing_iterations: u32,
-    irys_chain_id: u64,
-) {
-    let mining_addr_len = mining_address.len(); // note: might not line up with capacity? that should be fine...
-    let partition_hash_len = partition_hash.0.len();
-    let mining_addr = mining_address.as_ptr() as *const std::os::raw::c_uchar;
-    let partition_hash = partition_hash.as_ptr() as *const std::os::raw::c_uchar;
-    let entropy_chunk_ptr = out_entropy_chunk.as_mut_ptr();
-
-    let iterations: u32 = entropy_packing_iterations;
-
-    let chunk_size = irys_types::ConsensusConfig::CHUNK_SIZE as usize;
-    assert!(
-        out_entropy_chunk.capacity() >= chunk_size,
-        "entropy buffer capacity must be at least CHUNK_SIZE ({}), got {}",
-        chunk_size,
-        out_entropy_chunk.capacity()
-    );
-
-    unsafe {
-        let result = capacity::compute_entropy_chunk(
-            mining_addr,
-            mining_addr_len,
-            chunk_offset,
-            irys_chain_id,
-            partition_hash,
-            partition_hash_len,
-            entropy_chunk_ptr,
-            iterations,
-        );
-        assert_eq!(
-            result,
-            capacity::entropy_chunk_errors_NO_ERROR,
-            "C entropy chunk computation failed"
-        );
-        // we need to move the `len` ptr so rust picks up on the data the C fn wrote to the vec
-        out_entropy_chunk.set_len(chunk_size);
-    }
-}
-
 #[cfg(feature = "nvidia")]
 /// 2D Packing CUDA C implementation
 pub fn capacity_pack_range_cuda_c(
@@ -242,34 +192,6 @@ pub fn capacity_pack_range_with_data(
             iterations,
             chunk_size,
             &mut entropy_chunk,
-            irys_chain_id,
-        );
-        xor_vec_u8_arrays_in_place(chunk, &entropy_chunk);
-    })
-}
-
-/// 2D Packing C implementation
-pub fn capacity_pack_range_with_data_c(
-    data: &mut [ChunkBytes],
-    mining_address: IrysAddress,
-    chunk_offset: std::ffi::c_ulong,
-    partition_hash: PartitionHash,
-    entropy_packing_iterations: u32,
-    irys_chain_id: u64,
-    chunk_size: usize,
-) {
-    let mut entropy_chunk = Vec::<u8>::with_capacity(chunk_size);
-    data.iter_mut().enumerate().for_each(|(pos, chunk)| {
-        let pos = u64::try_from(pos).expect("chunk position exceeds u64");
-        let offset = chunk_offset
-            .checked_add(pos)
-            .expect("chunk offset overflow");
-        capacity_pack_range_c(
-            mining_address,
-            offset,
-            partition_hash,
-            &mut entropy_chunk,
-            entropy_packing_iterations,
             irys_chain_id,
         );
         xor_vec_u8_arrays_in_place(chunk, &entropy_chunk);
@@ -508,20 +430,6 @@ mod tests {
         assert_eq!(unpacked.bytes.0.len(), 10);
     }
 
-    #[test]
-    #[should_panic(expected = "entropy buffer capacity must be at least CHUNK_SIZE")]
-    fn capacity_pack_range_c_rejects_undersized_buffer() {
-        let mut undersized = Vec::<u8>::with_capacity(1024);
-        capacity_pack_range_c(
-            IrysAddress::random(),
-            0,
-            PartitionHash::zero(),
-            &mut undersized,
-            1,
-            1,
-        );
-    }
-
     // Enable with CUDA hardware
     #[cfg(feature = "nvidia")]
     #[test]
@@ -565,34 +473,6 @@ mod tests {
 
         let elapsed = now.elapsed();
         println!("Rust implementation: {:.2?}", elapsed);
-
-        let mut c_chunk = Vec::<u8>::with_capacity(testing_config.chunk_size as usize);
-        let mut c_chunk2 = Vec::<u8>::with_capacity(testing_config.chunk_size as usize);
-        let now = Instant::now();
-
-        capacity_pack_range_c(
-            mining_address,
-            chunk_offset,
-            partition_hash.into(),
-            &mut c_chunk,
-            testing_config.entropy_packing_iterations,
-            testing_config.chain_id,
-        );
-
-        capacity_pack_range_c(
-            mining_address,
-            chunk_offset + 1,
-            partition_hash.into(),
-            &mut c_chunk2,
-            testing_config.entropy_packing_iterations,
-            testing_config.chain_id,
-        );
-
-        let elapsed = now.elapsed();
-        println!("C implementation: {:.2?}", elapsed);
-
-        assert_eq!(chunk, c_chunk, "C chunks should be equal");
-        assert_eq!(chunk2, c_chunk2, "Second C chunks should be equal");
 
         let mut c_chunk_cuda = Vec::<u8>::with_capacity(2 * testing_config.chunk_size as usize);
         let now = Instant::now();
@@ -639,16 +519,12 @@ mod tests {
 
         let num_chunks: usize = 4;
         let mut chunks: Vec<ChunkBytes> = Vec::with_capacity(num_chunks);
-        let mut chunks_rust: Vec<ChunkBytes> = Vec::with_capacity(num_chunks);
 
         for _i in 0..num_chunks {
-            let mut chunk = [0_u8; ConsensusConfig::CHUNK_SIZE as usize]; // do not change it for CONFIG.chunk_size this is hardcoded in C implementation
+            let mut chunk = [0_u8; ConsensusConfig::CHUNK_SIZE as usize];
             rng.fill_bytes(&mut chunk);
             chunks.push(chunk.to_vec());
-            chunks_rust.push(chunk.to_vec());
         }
-
-        assert_eq!(chunks, chunks_rust, "Rust and C packing should start equal");
 
         // pick random chunk to verify later
         let rnd_chunk_pos = rng.gen_range(0..num_chunks);
@@ -656,23 +532,8 @@ mod tests {
 
         let now = Instant::now();
 
-        capacity_pack_range_with_data_c(
-            &mut chunks,
-            mining_address,
-            chunk_offset,
-            partition_hash.into(),
-            testing_config.entropy_packing_iterations,
-            testing_config.chain_id,
-            testing_config.chunk_size as usize,
-        );
-
-        let elapsed = now.elapsed();
-        println!("C implementation: {:.2?}", elapsed);
-
-        let now = Instant::now();
-
         capacity_pack_range_with_data(
-            &mut chunks_rust,
+            &mut chunks,
             mining_address,
             chunk_offset,
             partition_hash.into(),
@@ -684,17 +545,16 @@ mod tests {
         let elapsed = now.elapsed();
         println!("Rust implementation: {:.2?}", elapsed);
 
-        assert_eq!(chunks, chunks_rust, "Rust and C packing should be equal");
-
         // calculate entropy for chosen random chunk
         let mut entropy_chunk =
             Vec::<u8>::with_capacity(testing_config.chunk_size.try_into().unwrap());
-        capacity_pack_range_c(
+        capacity_single::compute_entropy_chunk(
             mining_address,
             chunk_offset + rnd_chunk_pos as u64,
-            partition_hash.into(),
-            &mut entropy_chunk,
+            partition_hash,
             testing_config.entropy_packing_iterations,
+            testing_config.chunk_size as usize,
+            &mut entropy_chunk,
             testing_config.chain_id,
         );
 

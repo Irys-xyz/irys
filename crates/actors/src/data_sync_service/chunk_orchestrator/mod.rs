@@ -2841,6 +2841,18 @@ fn entropy_scan_runs(
     reverse: bool,
     max_offsets: usize,
 ) -> EntropyScan {
+    let Some(last_valid) = storage_module
+        .partition_chunks()
+        .checked_sub(1)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+    else {
+        return EntropyScan {
+            runs: Vec::new(),
+            visited_edge: None,
+            interval_budget_spent: false,
+        };
+    };
+    let range_end = range_end.min(last_valid);
     if max_offsets == 0 || range_start > range_end {
         return EntropyScan {
             runs: Vec::new(),
@@ -2960,16 +2972,22 @@ fn clip_entropy_run(
 fn entropy_interval_fingerprint(storage_module: &StorageModule) -> u64 {
     #[cfg(test)]
     ENTROPY_FINGERPRINT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    let Some(last_valid) = storage_module.partition_chunks().checked_sub(1) else {
+        return 0;
+    };
     let intervals = storage_module.label_runs();
     let mut mixed = 0_u64;
     let mut count = 0_u64;
     for (interval, chunk_type) in intervals.iter() {
+        let start = u64::from(*interval.start());
+        if start > last_valid {
+            break;
+        }
         if *chunk_type != ChunkType::Entropy {
             continue;
         }
         count += 1;
-        let start = u64::from(*interval.start());
-        let end = u64::from(*interval.end());
+        let end = u64::from(*interval.end()).min(last_valid);
         mixed = mixed
             .wrapping_mul(0x9E37_79B1_85EB_CA87)
             .wrapping_add(start)

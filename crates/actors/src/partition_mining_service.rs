@@ -22,7 +22,6 @@ use irys_types::{
 };
 use irys_vdf::state::VdfStateReadonly;
 use nodit::Interval;
-use openssl::sha;
 use reth::tasks::shutdown::Shutdown;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -936,7 +935,7 @@ impl PartitionMiningServiceInner {
         }
         let mut unpacked = chunk_bytes.to_vec();
         xor_vec_u8_arrays_in_place(&mut unpacked, &entropy);
-        sha::sha256(&unpacked[..span]) == leaf_hash
+        irys_types::hash_sha256(&unpacked[..span]) == leaf_hash
     }
 
     /// Queued recall ranges kept while the miner is busy. Matches the
@@ -959,6 +958,12 @@ impl PartitionMiningServiceInner {
             );
             return;
         };
+
+        // Refresh geometry and difficulty before resolving recall ranges so a
+        // transition across Fission activation E (or a reorg) never resolves
+        // `recall_range_index` under the old rotation and reads it under the new one.
+        self.refresh_mining_context();
+        let batch_geometry = self.geometry;
 
         // `seeds` arrives in step order. Keep only the newest
         // `MAX_PENDING_RECALLS`, evicting the oldest, so a slow recall read
@@ -986,6 +991,12 @@ impl PartitionMiningServiceInner {
         // resolving a step behind it rebuilds it from the reset step.
         let mut resolved = Vec::with_capacity(pending.len());
         for msg in &pending {
+            if self
+                .resize
+                .is_some_and(|r| msg.global_step < r.sampling_origin)
+            {
+                continue;
+            }
             match self.get_recall_range(msg.global_step, &msg.seed.0, &partition_hash) {
                 Ok(recall_range_index) => resolved.push((*msg, recall_range_index)),
                 Err(err) => error!(
@@ -997,7 +1008,7 @@ impl PartitionMiningServiceInner {
 
         // Read newest first. Newer ranges are worth more; each costs a full
         // recall read.
-        for (msg, recall_range_index) in resolved.into_iter().rev() {
+        for (msg, mut recall_range_index) in resolved.into_iter().rev() {
             // A recall read can lag the VDF by several steps. Each range's
             // lag is measured at its own mining time, not at the batch head.
             let current_step = self.steps_guard.current_step();
@@ -1008,6 +1019,28 @@ impl PartitionMiningServiceInner {
                     self.storage_module.id, lag, msg.global_step
                 );
                 continue;
+            }
+
+            // The tip may have crossed activation E (or reorged) during an
+            // earlier recall read in this batch; re-resolve under the live geometry.
+            self.refresh_mining_context();
+            if self
+                .resize
+                .is_some_and(|r| msg.global_step < r.sampling_origin)
+            {
+                continue;
+            }
+            if self.geometry != batch_geometry {
+                match self.get_recall_range(msg.global_step, &msg.seed.0, &partition_hash) {
+                    Ok(updated) => recall_range_index = updated,
+                    Err(err) => {
+                        error!(
+                            "Error re-resolving recall range for storage_module {} partition_hash {} step {}: {:?}",
+                            self.storage_module.id, partition_hash, msg.global_step, err
+                        );
+                        continue;
+                    }
+                }
             }
 
             debug!(
@@ -2576,6 +2609,138 @@ mod tests {
             "a broadcast after the tip was paired must not outlive the tip's target"
         );
         assert_eq!(inner.difficulty, U256::zero());
+    }
+
+    /// When the tip has already activated Fission, `handle_seeds` must refresh
+    /// geometry before resolving `recall_range_index`, otherwise the first step
+    /// after activation resolves under the legacy rotation and reads under the
+    /// resized one.
+    #[test]
+    fn handle_seeds_refreshes_fission_geometry_before_resolving_range() {
+        let tmp_dir = TempDirBuilder::new().prefix("fission_seed_refresh").build();
+        let fission = irys_types::hardfork_config::Fission {
+            activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
+            partition_chunks: 8,
+            recall_chunks: 2,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+        };
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp_dir.path().to_path_buf();
+        let c = node_config.consensus.get_mut();
+        c.chunk_size = 32;
+        c.num_chunks_in_partition = 20;
+        c.num_chunks_in_recall_range = 4; // 5 legacy ranges vs 4 resized ranges
+        c.hardforks.fission = Some(fission);
+        let config = Config::new_with_random_peer_id(node_config);
+        let partition_hash = H256::repeat_byte(0x33);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+            }),
+            submodules: vec![(partition_chunk_offset_ie!(0, 20), "hdd0".into())],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config).expect("storage module"));
+        for offset in 0..20_u32 {
+            assert!(storage_module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![offset as u8; 32],
+                ChunkType::Entropy,
+            ));
+        }
+        storage_module.force_sync_pending_chunks().expect("sync");
+
+        let seed1 = H256::repeat_byte(0x11);
+        // Pick a step-2 seed where legacy 5-range rotation (origin 1) picks a
+        // different recall range than the resized 4-range rotation (origin 2).
+        let (seed2, expected_resized_range) = (1_u8..=255)
+            .find_map(|b| {
+                let s2 = H256::repeat_byte(b);
+                let legacy = irys_efficient_sampling::get_recall_range(
+                    5,
+                    &H256List(vec![seed1, s2]),
+                    &partition_hash,
+                )
+                .unwrap();
+                let resized = irys_efficient_sampling::get_recall_range(
+                    4,
+                    &H256List(vec![s2]),
+                    &partition_hash,
+                )
+                .unwrap();
+                (legacy != resized).then_some((s2, resized as u32))
+            })
+            .expect("divergent seed");
+
+        let mut vdf = VdfState::new(8, 0, Arc::new(AtomicBool::new(false)));
+        vdf.store_step(Seed(seed1), 1);
+        vdf.store_step(Seed(seed2), 2);
+        let vdf_guard = VdfStateReadonly::new(Arc::new(RwLock::new(vdf)));
+
+        let mut tip = irys_types::IrysBlockHeader::new_mock_header();
+        tip.height = config.consensus.epoch.num_blocks_in_epoch;
+        tip.diff = U256::zero();
+        irys_testing_utils::IrysBlockHeaderTestExt::test_sign(&mut tip);
+        let mut tree = irys_domain::BlockTree::new(&tip, config.consensus.clone());
+        let mut snapshot = irys_domain::EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        snapshot.partition_resize = Some(irys_types::partition_resize::PartitionResizeState {
+            params: fission,
+            activation_height: tip.height,
+            activation_hash: tip.block_hash,
+            sampling_origin: 2,
+            preserved_id_floor: 0,
+            reference_partition_chunks: 20,
+        });
+        tree.blocks.get_mut(&tip.block_hash).unwrap().epoch_snapshot = Arc::new(snapshot);
+
+        let (service_senders, mut receivers) = ServiceSenders::new();
+        let mut inner = PartitionMiningServiceInner::new(
+            &config,
+            service_senders,
+            Arc::clone(&storage_module),
+            true,
+            vdf_guard,
+            U256::MAX,
+            None,
+            None,
+        )
+        .with_block_tree(irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(
+            tree,
+        ))));
+
+        // Miner starts on legacy geometry (20 chunks / 4 recall); tip is already
+        // on the activated epoch with sampling_origin = 2. Step 1 precedes origin
+        // and must be skipped; step 2 must resolve under the resized 4-range pass.
+        let msg1 = BroadcastMiningSeed {
+            seed: Seed(seed1),
+            checkpoints: H256List::default(),
+            global_step: 1,
+        };
+        let msg2 = BroadcastMiningSeed {
+            seed: Seed(seed2),
+            checkpoints: H256List::default(),
+            global_step: 2,
+        };
+        inner.handle_seeds(&[&msg1, &msg2]);
+
+        let (cmd, _span) = receivers
+            .block_producer
+            .try_recv()
+            .expect("resized step-2 seed must emit a solution")
+            .into_inner();
+        let BlockProducerCommand::SolutionFound { solution, .. } = cmd else {
+            panic!("expected SolutionFound");
+        };
+        assert_eq!(solution.vdf_step, 2);
+        assert_eq!(solution.chunk_offset / 2, expected_resized_range);
+        assert!(solution.chunk_offset < 8);
     }
 
     #[test]
