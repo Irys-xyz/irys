@@ -88,7 +88,7 @@ use crate::prune::UnitsInUse;
 #[cfg(test)]
 use crate::target_fs::remove_entries;
 use crate::target_fs::{
-    device_of, entry_names, open_dir_nofollow, open_real_dir, remove_dir, stat_int,
+    device_of, entry_names, failure, open_dir_nofollow, open_real_dir, remove_dir, stat_int,
 };
 
 /// What one incremental prune pass removed.
@@ -125,10 +125,6 @@ pub fn prune_incremental(target_dir: &Path, unused_before: SystemTime) -> Increm
         report.failures.push(failure(target_dir, &e));
     }
     report
-}
-
-fn failure(path: &Path, error: &io::Error) -> String {
-    format!("{}: {error}", path.display())
 }
 
 fn prune_target(
@@ -173,13 +169,21 @@ fn prune_target(
             }
         };
         for name in names {
-            match prune_cache(&incremental, &name, unused_before, &compiles, device) {
+            let cache = incremental_path.join(OsStr::from_bytes(name.to_bytes()));
+            match prune_cache(
+                &incremental,
+                &name,
+                unused_before,
+                &compiles,
+                device,
+                &cache,
+                &mut report.failures,
+            ) {
                 Ok((bytes, pruned)) => {
                     report.pruned_caches += usize::from(pruned);
                     report.removed_bytes += bytes;
                 }
                 Err(e) => {
-                    let cache = incremental_path.join(OsStr::from_bytes(name.to_bytes()));
                     report.failures.push(failure(&cache, &e));
                 }
             }
@@ -196,6 +200,8 @@ fn prune_cache(
     unused_before: SystemTime,
     compiles: &[Compile],
     device: u64,
+    path: &Path,
+    failures: &mut Vec<String>,
 ) -> io::Result<(u64, bool)> {
     const KEPT: (u64, bool) = (0, false);
     let Some(cache) = open_real_dir(incremental, name, device)? else {
@@ -219,10 +225,17 @@ fn prune_cache(
     }
     tracing::debug!(cache = ?name, "removing the sessions of an incremental cache");
     let mut bytes = 0;
+    let mut pruned = false;
     for session in &sessions {
-        bytes += remove_session(&cache, session, device)?;
+        match remove_session(&cache, session, device) {
+            Ok(removed) => {
+                bytes += removed;
+                pruned = true;
+            }
+            Err(e) => failures.push(failure(&path.join(OsStr::from_bytes(&session.prefix)), &e)),
+        }
     }
-    Ok((bytes, !sessions.is_empty()))
+    Ok((bytes, pruned))
 }
 
 /// `true` when `cache` still has exactly the entries `entries`, all last written before
@@ -831,6 +844,37 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_session_keeps_other_sessions_removed_and_their_bytes() {
+        for failed in [SESSION, OTHER_SESSION] {
+            let tmp = TempDirBuilder::new().build();
+            let inc = tmp.path().join("debug/incremental");
+            let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
+            fs::create_dir(dir.join(OTHER_SESSION)).unwrap();
+            fs::write(dir.join(OTHER_SESSION).join("data"), vec![0; 1000]).unwrap();
+            // A file with a session name cannot be opened as a session directory.
+            fs::remove_dir_all(dir.join(failed)).unwrap();
+            fs::write(dir.join(failed), b"keep").unwrap();
+            for entry in fs::read_dir(&dir).unwrap() {
+                age(&entry.unwrap().path(), 3 * DAY);
+            }
+            age(&dir, 3 * DAY);
+
+            let report = prune_incremental(tmp.path(), day_ago());
+
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert_eq!(report.pruned_caches, 1);
+            assert_eq!(report.removed_bytes, 1000);
+            assert!(dir.join(failed).exists());
+            let removed = if failed == SESSION {
+                OTHER_SESSION
+            } else {
+                SESSION
+            };
+            assert!(!dir.join(removed).exists());
+        }
+    }
+
+    #[test]
     fn a_delete_that_fails_leaves_a_session_that_rustc_does_not_copy_from() {
         let tmp = TempDirBuilder::new().build();
         let inc = tmp.path().join("debug/incremental");
@@ -849,7 +893,10 @@ mod tests {
         let [failure] = report.failures.as_slice() else {
             panic!("expected one failure, got {:?}", report.failures);
         };
-        let named = inc.canonicalize().unwrap().join("irys_types-1abc: ");
+        let named = inc
+            .canonicalize()
+            .unwrap()
+            .join("irys_types-1abc/s-hond61b5m7-1ou68uz: ");
         assert!(failure.starts_with(named.to_str().unwrap()), "{failure}");
         assert_eq!(report.pruned_caches, 1);
         assert!(is_empty(&other));
@@ -885,7 +932,16 @@ mod tests {
         symlink(elsewhere.path(), target.join("debug")).unwrap();
 
         let cache = &scanned[0].1;
-        let removed = prune_cache(cache, c"irys_types-1abc", day_ago(), &[], device).unwrap();
+        let removed = prune_cache(
+            cache,
+            c"irys_types-1abc",
+            day_ago(),
+            &[],
+            device,
+            &inside,
+            &mut Vec::new(),
+        )
+        .unwrap();
 
         assert_eq!(removed, (1000, true));
         assert!(outside.join(SESSION).join("query-cache.bin").exists());
@@ -911,7 +967,15 @@ mod tests {
             &mut Vec::new(),
         );
         assert!(scanned.unwrap().is_empty());
-        let kept = prune_cache(&opened, c"irys_types-1abc", day_ago(), &[], other_device);
+        let kept = prune_cache(
+            &opened,
+            c"irys_types-1abc",
+            day_ago(),
+            &[],
+            other_device,
+            &dir,
+            &mut Vec::new(),
+        );
         assert_eq!(kept.unwrap(), (0, false));
         // The session directory inside the cache is the mount point.
         let cache = open_dir_nofollow(&opened, c"irys_types-1abc")

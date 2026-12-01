@@ -1343,8 +1343,13 @@ fn report_prune(
             caches.removed_bytes / (1024 * 1024)
         );
     }
-    for failure in &caches.failures {
-        eprintln!("Warning: incremental cache not pruned: {failure}");
+    for failure in executables
+        .failures
+        .iter()
+        .chain(&units.failures)
+        .chain(&caches.failures)
+    {
+        eprintln!("Warning: {failure}");
     }
 }
 
@@ -1394,20 +1399,13 @@ fn prune_after_run(
             return;
         }
     };
-    let executables = match prune::prune_stale_executables(workspace_root, built, keep_after) {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("Warning: stale executable prune failed: {e}");
-            prune::PruneReport::default()
+    let executables = prune::prune_stale_executables(workspace_root, built, keep_after);
+    let units = prune::prune_unused_units(target_dir, unused_before).unwrap_or_else(|e| {
+        prune::UnitPruneReport {
+            failures: vec![format!("{}: {e}", target_dir.display())],
+            ..prune::UnitPruneReport::default()
         }
-    };
-    let units = match prune::prune_unused_units(target_dir, unused_before) {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("Warning: unused unit prune failed: {e}");
-            prune::UnitPruneReport::default()
-        }
-    };
+    });
     let caches = incremental::prune_incremental(target_dir, unused_before);
     report_prune(&executables, &units, &caches, true);
 }

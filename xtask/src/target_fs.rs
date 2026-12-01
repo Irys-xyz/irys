@@ -208,6 +208,11 @@ pub(crate) fn remove_entries(dir: &OwnedFd, device: u64) -> io::Result<u64> {
     Ok(bytes)
 }
 
+/// A failed filesystem operation with its path.
+pub(crate) fn failure(path: &Path, error: &io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
