@@ -589,13 +589,17 @@ pub(crate) fn units_in_use(
         let profile = recorded.path;
         let units = match recorded.uplifted.filter(|_| !recorded.unread) {
             Some(mut hashes) => {
-                hashes.extend(
-                    used.iter()
-                        .filter(|path| path.starts_with(&profile))
-                        .filter_map(|path| path.file_name()?.to_str())
-                        .filter_map(unit_id)
-                        .map(|id| unit_hash(id).to_owned()),
-                );
+                hashes.extend(used.iter().filter_map(|path| {
+                    let mut parts = path.strip_prefix(&profile).ok()?.iter();
+                    // A build script's executable (`build/<package>-<hash>/build-script-build`)
+                    // has no hash in its file name: its directory names the unit.
+                    let id = if parts.next()? == "build" {
+                        parts.next()?.to_str()?
+                    } else {
+                        unit_id(path.file_name()?.to_str()?)?
+                    };
+                    Some(unit_hash(id).to_owned())
+                }));
                 UnitsInUse::Known(hashes)
             }
             None => UnitsInUse::Unknown,

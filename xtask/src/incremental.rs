@@ -1095,6 +1095,41 @@ mod tests {
     }
 
     #[test]
+    fn keeps_an_old_cache_of_a_build_script_that_a_live_usage_record_names() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        let library = unit(&profile, "lib-irys_types", STARTED, ENDED);
+        // Cargo reports a build script's executable by its unhashed name, in the unit's dir.
+        let script_unit = "irys-types-fedcba9876543210";
+        let fingerprint = profile.join(".fingerprint").join(script_unit);
+        fs::create_dir_all(&fingerprint).unwrap();
+        for (file, by) in [
+            ("invoked.timestamp", STARTED),
+            ("build-script-build-script-build.json", ENDED),
+        ] {
+            fs::write(fingerprint.join(file), b"{}").unwrap();
+            age(&fingerprint.join(file), by);
+        }
+        let script = profile
+            .join("build")
+            .join(script_unit)
+            .join("build-script-build");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, b"").unwrap();
+        let dir = cache(
+            &profile.join("incremental"),
+            "build_script_build-1abc",
+            DURING,
+        );
+        crate::prune::record_usage(tmp.path(), "check", &[library, script]).unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(dir.join(SESSION).exists());
+    }
+
+    #[test]
     fn removes_an_old_cache_that_no_unit_in_use_wrote() {
         let tmp = TempDirBuilder::new().build();
         let profile = tmp.path().join("debug");
