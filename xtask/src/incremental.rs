@@ -387,10 +387,12 @@ fn is_session_lock(name: &CStr) -> bool {
 }
 
 /// The `s-<timestamp>-<random>` of a session directory name. `None` for a name that rustc does
-/// not give to a session directory.
+/// not give to a session directory: rustc writes each part after `s-` in base 36.
 fn session_prefix(name: &[u8]) -> Option<&[u8]> {
-    let dashes: Vec<usize> = (0..name.len()).filter(|&i| name[i] == b'-').collect();
-    (name.starts_with(b"s-") && dashes.len() == 3).then(|| &name[..dashes[2]])
+    let parts: Vec<&[u8]> = name.strip_prefix(b"s-")?.split(|&b| b == b'-').collect();
+    let base_36 = |part: &&[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_alphanumeric);
+    (parts.len() == 3 && parts.iter().all(base_36))
+        .then(|| &name[..2 + parts[0].len() + 1 + parts[1].len()])
 }
 
 /// Take the lock of each session of `cache` that has a session directory in `entries`. `None`
@@ -880,7 +882,13 @@ mod tests {
         let dir = cache(&inc, "irys_types-1abc", 3 * DAY);
         fs::write(dir.join("notes.txt"), b"keep").unwrap();
         fs::create_dir(dir.join("s-unknown")).unwrap();
-        for entry in ["notes.txt", "s-unknown", "."] {
+        fs::create_dir(dir.join("s-not_a_timestamp-local-backup")).unwrap();
+        for entry in [
+            "notes.txt",
+            "s-unknown",
+            "s-not_a_timestamp-local-backup",
+            ".",
+        ] {
             age(&dir.join(entry), 3 * DAY);
         }
 
@@ -891,6 +899,7 @@ mod tests {
         assert!(report.failures.is_empty());
         assert!(dir.join("notes.txt").exists());
         assert!(dir.join("s-unknown").exists());
+        assert!(dir.join("s-not_a_timestamp-local-backup").exists());
         assert!(!dir.join(SESSION).exists());
         assert!(!dir.join(SESSION_LOCK).exists());
     }
