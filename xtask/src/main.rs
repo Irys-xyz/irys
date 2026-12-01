@@ -1405,7 +1405,7 @@ fn prune_after_run(
             return;
         }
     };
-    let executables = prune::prune_stale_executables(workspace_root, built, keep_after);
+    let executables = prune::prune_stale_executables(workspace_root, target_dir, built, keep_after);
     let units = prune::prune_unused_units(target_dir, unused_before).unwrap_or_else(|e| {
         prune::UnitPruneReport {
             failures: vec![format!("{}: {e}", target_dir.display())],

@@ -9,8 +9,7 @@
 //! in the `.d` dep-info file beside it. The stem alone is not enough: every crate's integration
 //! binary is named `it`.
 
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
@@ -46,6 +45,7 @@ enum Stale {
 /// after `keep_after` is kept: a concurrent or recent run may still use it.
 pub fn prune_stale_executables(
     workspace_root: &Path,
+    target_dir: &Path,
     built: &[PathBuf],
     keep_after: SystemTime,
 ) -> PruneReport {
@@ -55,56 +55,36 @@ pub fn prune_stale_executables(
         .filter_map(|exe| exe.parent())
         .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
         .collect();
-    let mut targets = HashMap::new();
+    let target = match TargetDir::open(target_dir) {
+        Ok(Some(target)) => target,
+        Ok(None) => return report,
+        Err(e) => {
+            report.failures.push(failure(target_dir, &e));
+            return report;
+        }
+    };
 
     for dir in dirs {
-        if let Err(e) = prune_stale_in(
-            workspace_root,
-            built,
-            keep_after,
-            dir,
-            &mut targets,
-            &mut report,
-        ) {
+        if let Err(e) = prune_stale_in(workspace_root, built, keep_after, dir, &target, &mut report)
+        {
             report.failures.push(failure(dir, &e));
         }
     }
     report
 }
 
-/// Remove the stale executables in one `deps/` directory `dir`. `targets` caches the open target
-/// dirs.
+/// Remove the stale executables in one `deps/` directory `dir`.
 fn prune_stale_in(
     workspace_root: &Path,
     built: &[PathBuf],
     keep_after: SystemTime,
     dir: &Path,
-    targets: &mut HashMap<PathBuf, TargetDir>,
+    target: &TargetDir,
     report: &mut PruneReport,
 ) -> io::Result<()> {
     // `debug` or `release` may be a symlink while `deps` is a real directory.
     // Refuse that `deps` unless it resolves inside the canonical target, so
     // the deletes below cannot unlink files in the tree the profile points at.
-    let Some(target_dir) = dir
-        .parent()
-        .and_then(|profile| profile.parent())
-        .and_then(|target| target.canonicalize().ok())
-    else {
-        tracing::debug!(
-            deps = %dir.display(),
-            "executable prune skipped: target dir does not resolve"
-        );
-        return Ok(());
-    };
-    let target = match targets.entry(target_dir.clone()) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
-            let Some(target) = TargetDir::open(&target_dir)? else {
-                return Ok(());
-            };
-            entry.insert(target)
-        }
-    };
     let real_dir = match dir.canonicalize() {
         Ok(real) if real.starts_with(target.path()) => real,
         Ok(real) => {
@@ -384,7 +364,7 @@ pub fn prune_recorded(
         .cloned()
         .collect();
     built.sort();
-    let executables = prune_stale_executables(workspace_root, &built, keep_after);
+    let executables = prune_stale_executables(workspace_root, target_dir, &built, keep_after);
     let units = prune_unused_units(target_dir, unused_before).unwrap_or_else(|e| UnitPruneReport {
         failures: vec![failure(target_dir, &e)],
         ..UnitPruneReport::default()
@@ -1141,7 +1121,12 @@ mod tests {
 
         fn prune(&self, built: &[PathBuf]) -> PruneReport {
             let later = SystemTime::now() + Duration::from_secs(60);
-            prune_stale_executables(self.root.path(), built, later)
+            prune_stale_executables(
+                self.root.path(),
+                &self.root.path().join("target"),
+                built,
+                later,
+            )
         }
 
         fn names(&self) -> Vec<String> {
@@ -1258,7 +1243,12 @@ mod tests {
         f.exe("it-00000000000000bb", CDN);
 
         let keep_after = SystemTime::now() - Duration::from_secs(60);
-        let report = prune_stale_executables(f.root.path(), &[current], keep_after);
+        let report = prune_stale_executables(
+            f.root.path(),
+            &f.root.path().join("target"),
+            &[current],
+            keep_after,
+        );
 
         assert_eq!(report, PruneReport::default());
     }
@@ -1281,7 +1271,12 @@ mod tests {
             .unwrap();
 
         let keep_after = now - Duration::from_secs(3600);
-        let report = prune_stale_executables(f.root.path(), &[current], keep_after);
+        let report = prune_stale_executables(
+            f.root.path(),
+            &f.root.path().join("target"),
+            &[current],
+            keep_after,
+        );
 
         assert_eq!(report, PruneReport::default());
     }
@@ -1333,6 +1328,34 @@ mod tests {
                 .exists()
         );
         assert!(current.exists());
+        assert_eq!(report, PruneReport::default());
+    }
+
+    #[test]
+    fn does_not_delete_executables_through_a_symlinked_target_triple() {
+        let f = Fixture::new();
+        f.source(CDN);
+        let current = f.exe("it-00000000000000aa", CDN);
+        let stale = f.exe("it-00000000000000bb", CDN);
+        let outside = TempDirBuilder::new().build();
+        fs::rename(
+            f.root.path().join("target/debug"),
+            outside.path().join("debug"),
+        )
+        .unwrap();
+        let triple = f.root.path().join("target/x86_64-unknown-linux-gnu");
+        std::os::unix::fs::symlink(outside.path(), &triple).unwrap();
+        let current = triple.join("debug/deps").join(current.file_name().unwrap());
+
+        let report = f.prune(&[current]);
+
+        assert!(
+            outside
+                .path()
+                .join("debug/deps")
+                .join(stale.file_name().unwrap())
+                .exists()
+        );
         assert_eq!(report, PruneReport::default());
     }
 
