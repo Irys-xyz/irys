@@ -15811,9 +15811,9 @@ mod tests {
         Ok(())
     }
 
-    /// A slot exit at an out-of-sync epoch keeps a v1 file v1 and records no
-    /// trusted height, so a later out-of-sync epoch that drops the partition
-    /// cannot prove the drive released: it waits instead of being wiped.
+    /// The hold layer keeps a direct out-of-sync v1 slot exit untrusted. The
+    /// verdict layer does not request this exit while the node is out of sync.
+    /// A later release therefore still waits instead of wiping the drive.
     #[test]
     fn out_of_sync_slot_exit_keeps_a_v1_file_unreleasable() -> eyre::Result<()> {
         use crate::models::drive_verdict::{

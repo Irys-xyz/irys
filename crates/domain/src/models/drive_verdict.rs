@@ -72,9 +72,9 @@ pub enum WaitReason {
     /// is judged on (for example a reorg that orphaned the epoch the drive
     /// applied). Only a later epoch can change that.
     RecordedNewerThanEpoch,
-    /// The drive is unassigned and its v2 file records no trusted assigned
-    /// height, so a release cannot be proven. An in-sync epoch that assigns
-    /// it to this miner stamps one.
+    /// The file records no trusted assigned height. An out-of-sync epoch
+    /// cannot make it leave a slot, and an unassigned release cannot be
+    /// proven. An in-sync assigned epoch stamps one.
     NoTrustedHeight,
     /// The drive is unassigned and its file is v1 or names another chain.
     NotProvablyReleased,
@@ -85,7 +85,9 @@ impl std::fmt::Display for WaitReason {
         match self {
             Self::DuplicateHolder(hash) => write!(f, "duplicate holder of {hash}"),
             Self::RecordedNewerThanEpoch => f.write_str("recorded state is newer than the epoch"),
-            Self::NoTrustedHeight => f.write_str("no trusted assigned height"),
+            Self::NoTrustedHeight => {
+                f.write_str("no trusted assigned height; waiting for an in-sync epoch")
+            }
             Self::NotProvablyReleased => {
                 f.write_str("unassigned, but not provably released on this chain")
             }
@@ -224,10 +226,10 @@ fn placement_key(a: &PartitionAssignment) -> (u32, H256) {
 /// First holder (in id order) of each assigned hash.
 ///
 /// A drive that could take the assignment at this epoch is preferred over one
-/// that must wait because it leaves its recorded ledger slot with a record
-/// newer than the epoch: otherwise the first drive in config order would
-/// wait and leave the partition unserved, and reversing the order would serve
-/// it. Among the drives that can take it, one whose recorded slot already
+/// that must wait before it can leave its recorded ledger slot: otherwise the
+/// first drive in config order would wait and leave the partition unserved,
+/// and reversing the order would serve it. Among the drives that can take it,
+/// one whose recorded slot already
 /// matches the assignment is preferred: another holder would have to leave
 /// its slot and repack its data first. Config order only breaks ties.
 fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
@@ -245,7 +247,7 @@ fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
             && let Some(new) = by_hash.get(&h)
         {
             first.entry(h).or_insert(i);
-            if !(p.leaves_ledger_for(new) && recorded_newer(inputs, p)) {
+            if !(p.leaves_ledger_for(new) && slot_exit_must_wait(inputs, p)) {
                 eligible.entry(h).or_insert(i);
                 if (p.ledger, p.slot) == (new.ledger_id, new.slot_index) {
                     exact.entry(h).or_insert(i);
@@ -271,6 +273,12 @@ fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
 fn recorded_newer(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
     p.trusted_assigned_height()
         .is_some_and(|h| h > inputs.epoch_height)
+}
+
+/// Whether leaving the recorded ledger slot must wait for a later epoch.
+fn slot_exit_must_wait(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
+    recorded_newer(inputs, p)
+        || (!inputs.in_sync && p.trusted_assigned_height().is_none())
 }
 
 /// Every drive's decision, in id order, and the assignments no drive holds
@@ -380,6 +388,12 @@ fn classify(
         }
         if p.leaves_ledger_for(&new) && recorded_newer {
             return Classified::wait(WaitReason::RecordedNewerThanEpoch);
+        }
+        if p.leaves_ledger_for(&new)
+            && !inputs.in_sync
+            && p.trusted_assigned_height().is_none()
+        {
+            return Classified::wait(WaitReason::NoTrustedHeight);
         }
         // A v1 file or a v2 file with incomplete trusted identity is stamped
         // only at an in-sync epoch: at startup or while catching up the epoch
@@ -804,6 +818,44 @@ mod tests {
     }
 
     #[test]
+    fn out_of_sync_v1_slot_exit_waits_for_a_trusted_height() {
+        let f = rec(v1(1, Some(DataLedger::Publish), Some(1)));
+        let a = [pa(1, Some(DataLedger::Publish), Some(0))];
+        let (d, _) = run(&[drive(0, f)], &a, false);
+        assert_eq!(
+            d[0].verdict,
+            DriveVerdict::Wait(WaitReason::NoTrustedHeight)
+        );
+        assert_eq!(d[0].action, DriveAction::Idle);
+    }
+
+    #[test]
+    fn in_sync_v1_slot_exit_applies_and_stamps() {
+        let f = rec(v1(1, Some(DataLedger::Publish), Some(1)));
+        let a = [pa(1, Some(DataLedger::Publish), Some(0))];
+        let (d, _) = run(&[drive(0, f)], &a, true);
+        assert_eq!(d[0].verdict, DriveVerdict::Ours);
+        assert_eq!(d[0].action, DriveAction::LeaveSlot(a[0]));
+        assert!(d[0].stamp_v2);
+    }
+
+    #[test]
+    fn duplicate_that_can_leave_its_slot_wins_over_waiting_v1() {
+        let waiting = rec(v1(1, Some(DataLedger::Submit), Some(1)));
+        let eligible = rec(v2(1, Some(DataLedger::Publish), Some(2), 10));
+        let a = [pa(1, Some(DataLedger::Publish), Some(0))];
+        let (d, u) = run(&[drive(0, waiting), drive(1, eligible)], &a, false);
+        assert_eq!(
+            d[0].verdict,
+            DriveVerdict::Wait(WaitReason::DuplicateHolder(h(1)))
+        );
+        assert_eq!(d[0].action, DriveAction::Idle);
+        assert_eq!(d[1].verdict, DriveVerdict::Ours);
+        assert_eq!(d[1].action, DriveAction::LeaveSlot(a[0]));
+        assert!(u.is_empty());
+    }
+
+    #[test]
     fn capacity_gaining_ledger_applies_now() {
         let f = rec(v2(1, None, None, 10));
         let a = [pa(1, Some(DataLedger::Publish), Some(3))];
@@ -941,7 +993,10 @@ mod tests {
             d[0].verdict,
             DriveVerdict::Wait(WaitReason::NoTrustedHeight)
         );
-        assert_eq!(d[0].verdict.reason(), "no trusted assigned height");
+        assert_eq!(
+            d[0].verdict.reason(),
+            "no trusted assigned height; waiting for an in-sync epoch"
+        );
         assert_eq!(d[0].action, DriveAction::Idle);
     }
 
