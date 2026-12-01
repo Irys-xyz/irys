@@ -3241,14 +3241,7 @@ impl StorageModule {
         let mut updated = Vec::new();
         for (_, submodule) in self.submodules.iter() {
             let params_path = submodule.path.join(PACKING_PARAMS_FILE_NAME);
-            let mut params = if params_path.exists() {
-                PackingParams::from_toml(&params_path)?
-            } else {
-                PackingParams {
-                    packing_address: self.config.node_config.miner_address(),
-                    ..Default::default()
-                }
-            };
+            let mut params = PackingParams::from_toml(&params_path)?;
             let records_none = params.partition_hash.is_none();
             params.packing_address = self.config.node_config.miner_address();
             params.partition_hash = next.map(|assignment| assignment.partition_hash);
@@ -19604,6 +19597,32 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains(&path.display().to_string()), "{message}");
         assert!(storage.partition_assignment().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_packing_params_fail_assignment_store() -> eyre::Result<()> {
+        let (tmp, config, storage) = interval_batch_module("missing_packing_store", 0)?;
+        let path = tmp.path().join("sub").join(PACKING_PARAMS_FILE_NAME);
+        fs::remove_file(&path)?;
+
+        let err = storage
+            .assign_partition(
+                PartitionAssignment {
+                    partition_hash: H256::repeat_byte(0x44),
+                    miner_address: config.node_config.miner_address(),
+                    ledger_id: None,
+                    slot_index: None,
+                },
+                2,
+            )
+            .expect_err("a missing packing_params.toml must fail the assignment store");
+
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "{err}"
+        );
+        assert!(!path.exists(), "the missing file must not be recreated");
         Ok(())
     }
 
