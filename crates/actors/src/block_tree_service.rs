@@ -214,9 +214,9 @@ struct TipMove {
     /// The epoch blocks among the new canonical blocks, oldest first.
     epoch_blocks: Vec<Arc<IrysBlockHeader>>,
     /// Set on a reorg whose old fork has an epoch block and whose new fork has
-    /// none: the highest epoch height on the old fork. The storage modules
-    /// applied that epoch's assignments, so the new tip's assignments are sent
-    /// to supersede them.
+    /// none: the highest epoch height on the old fork. The new tip's canonical
+    /// snapshot is sent again. A drive whose file records a higher height stays
+    /// parked until the canonical chain reaches that height.
     orphaned_epoch_height: Option<u64>,
     /// The new canonical blocks after the fork point, oldest first.
     blocks_to_confirm: Vec<Arc<SealedBlock>>,
@@ -4086,9 +4086,9 @@ mod tests {
 
     /// A reorg orphans the only epoch block on the old fork. The new fork is heavier
     /// but does not reach the epoch height (a difficulty adjustment inside the fork
-    /// can make a shorter fork heavier). The storage modules applied the orphaned
-    /// epoch block's assignments, so the tip move must send the new tip's
-    /// assignments, which supersede those writes.
+    /// can make a shorter fork heavier). The tip move must resend the new tip's
+    /// canonical snapshot. A drive whose file records a higher height stays
+    /// parked until the canonical chain reaches that height.
     #[tokio::test]
     async fn reorg_orphaning_the_only_epoch_block_resends_canonical_assignments() {
         let mut h = DiscardHarness::new_with_config(|c| {

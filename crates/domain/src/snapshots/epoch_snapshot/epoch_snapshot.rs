@@ -545,9 +545,9 @@ impl EpochSnapshot {
             return;
         }
 
-        // Expired partitions return to this miner's capacity set. The storage
-        // module service sees them as capacity in the next assignment update
-        // and leaves the ledger slot, keeping the entropy.
+        // Expired partitions return to the snapshot's global capacity set.
+        // The storage module service sees them as capacity in the next
+        // assignment update and leaves the ledger slot, keeping the entropy.
         for partition_info in expired_partitions.iter() {
             self.return_expired_partition_to_capacity(partition_info.partition_hash);
         }

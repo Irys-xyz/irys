@@ -2163,12 +2163,15 @@ impl IrysNode {
         );
 
         // The storage module service applies every assignment change. Every
-        // module opened parked, so it applies the startup verdict now and
-        // startup waits until every drive's decision is applied: nothing that
-        // can move the tip, migrate chunks or prune the cache (gossip, p2p,
-        // sync, the API, mining) starts before the drives hold what the
-        // canonical epoch assigns. Startup is never in sync, so no file is
-        // stamped v2.
+        // module opened parked, so it applies the startup verdict now.
+        // Startup waits until every decision is applied. A waiting or deferred
+        // drive is only parked; the acknowledgement does not mean every drive
+        // holds its epoch assignment. Nothing that can move the tip, migrate
+        // chunks or prune the cache (gossip, p2p, sync, the API, mining) starts
+        // before this point. Here `in_sync` is false, which only disables
+        // `decide`'s stamp flag for a v1 or incomplete file. A store still
+        // records the height when the file records no partition or is already
+        // trusted v2 for this chain.
         debug!("Starting StorageModuleService");
         let storage_module_handle = StorageModuleService::spawn_service(
             receivers.storage_modules,

@@ -4685,9 +4685,10 @@ impl StorageModule {
 
     /// Leave a ledger slot and keep the partition: ledger to capacity, or
     /// ledger to another ledger or slot. Entropy depends on the packing
-    /// address, the partition hash and the chunk offset, not on the ledger or
-    /// slot, so `Entropy` spans keep their bytes and checksum-only rows. Every
-    /// other span becomes `Uninitialized` and loses the old slot's index rows.
+    /// address, partition hash, chunk offset, chain id, packing iteration
+    /// count and chunk size. Ledger and slot are not inputs. Therefore,
+    /// `Entropy` spans keep their bytes and checksum-only rows. Every other
+    /// span becomes `Uninitialized` and loses the old slot's index rows.
     /// Returns the module's `Uninitialized` spans: the only offsets to pack.
     ///
     /// No reset marker. The new assignment is stored after the
@@ -25941,11 +25942,7 @@ mod tests {
 
     #[test]
     fn record_height_never_lowers_a_v2_height() {
-        let mut params = PackingParams::default().stamped(
-            1270,
-            H256::repeat_byte(0x33),
-            50,
-        );
+        let mut params = PackingParams::default().stamped(1270, H256::repeat_byte(0x33), 50);
         params.record_height(40);
         assert_eq!(params.assigned_height, Some(50));
         assert_eq!(params.last_updated_height, Some(50));

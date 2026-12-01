@@ -93,7 +93,7 @@ impl std::fmt::Display for WaitReason {
             Self::NoTrustedHeight(hash) => {
                 write!(
                     f,
-                    "recorded partition {hash} has no trusted assigned height; waiting for an in-sync epoch"
+                    "recorded partition {hash} has no trusted assigned height; it cannot leave its slot out of sync or prove release"
                 )
             }
             Self::NotProvablyReleased(hash) => {
@@ -288,8 +288,7 @@ fn recorded_newer(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
 
 /// Whether leaving the recorded ledger slot must wait for a later epoch.
 fn slot_exit_must_wait(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
-    recorded_newer(inputs, p)
-        || (!inputs.in_sync && p.trusted_assigned_height().is_none())
+    recorded_newer(inputs, p) || (!inputs.in_sync && p.trusted_assigned_height().is_none())
 }
 
 /// Every drive's decision, in id order, and the assignments no drive holds
@@ -400,10 +399,7 @@ fn classify(
         if p.leaves_ledger_for(&new) && recorded_newer {
             return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
         }
-        if p.leaves_ledger_for(&new)
-            && !inputs.in_sync
-            && p.trusted_assigned_height().is_none()
-        {
+        if p.leaves_ledger_for(&new) && !inputs.in_sync && p.trusted_assigned_height().is_none() {
             return Classified::wait(WaitReason::NoTrustedHeight(hash));
         }
         // A v1 file or a v2 file with incomplete trusted identity is stamped
@@ -1027,7 +1023,7 @@ mod tests {
         assert_eq!(
             d[0].verdict.reason(),
             format!(
-                "recorded partition {} has no trusted assigned height; waiting for an in-sync epoch",
+                "recorded partition {} has no trusted assigned height; it cannot leave its slot out of sync or prove release",
                 h(1)
             )
         );

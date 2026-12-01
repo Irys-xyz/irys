@@ -1065,7 +1065,7 @@ async fn epoch_blocks_reinitialization_test() {
     let unique: std::collections::HashSet<_> = placed.iter().map(|a| a.partition_hash).collect();
     assert_eq!(unique.len(), placed.len(), "an assignment placed twice");
 
-    // Check partition hashes have not changed in storage modules
+    // Check that modules from the original startup information still open.
     {
         let mut storage_modules: StorageModuleVec = Vec::new();
 

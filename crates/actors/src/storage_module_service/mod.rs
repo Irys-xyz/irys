@@ -58,11 +58,11 @@ pub enum StorageModuleServiceMessage {
         epoch_block_hash: H256,
         /// The node was in sync with the network head when the epoch was
         /// processed. Only then is the packing file of a drive that is ours
-        /// stamped as v2 (a v1 file, another
-        /// genesis, or no trusted assigned height).
+        /// stamped as v2 when it is v1 or has no trusted identity.
         in_sync: bool,
-        /// Signalled once every drive's decision is applied (every `hold`
-        /// done), before the index heal. Startup waits on it.
+        /// Signalled after every drive decision is applied, before index heal.
+        /// A waiting or deferred drive is only parked. The signal does not
+        /// mean every drive holds an epoch assignment. Startup waits on it.
         applied: Option<tokio::sync::oneshot::Sender<()>>,
     },
     /// Rollback marked this span `Uninitialized` and the packing channel did
@@ -91,8 +91,9 @@ impl StorageModuleServiceMessage {
         }
     }
 
-    /// This update, with a receiver that resolves once every drive's
-    /// decision is applied. Dropped unresolved if the service fails first.
+    /// This update, with a receiver that resolves after every drive decision
+    /// is applied. A waiting or deferred drive is only parked. Dropped
+    /// unresolved if the service fails first.
     pub fn with_applied_ack(self) -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let msg = match self {
@@ -3417,9 +3418,7 @@ mod assignment_reset_tests {
                 .last_decisions
                 .get(&0)
                 .map(|(v, _)| v.reason()),
-            Some(format!(
-                "recorded partition {hash} is newer than the epoch"
-            ))
+            Some(format!("recorded partition {hash} is newer than the epoch"))
         );
     }
 

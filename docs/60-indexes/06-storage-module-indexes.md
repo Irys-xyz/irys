@@ -117,11 +117,11 @@ assigned the partition the file records, the drive keeps it, and the first
 in-sync epoch rewrites the file as v2. When that partition is no longer
 assigned to this miner, the node cannot prove that the drive was released
 on this chain, so it never wipes the drive: the drive stays idle and keeps
-its bytes. The log shows the verdict `wait` with the reason `unassigned,
-but not provably released on this chain`. An unassigned v2 file with no
-trusted assigned height also waits. To use such a drive again, remove
-everything in its directory and restart: the node then sees a fresh,
-empty drive.
+its bytes. The log shows the verdict `wait`. Its reason names the recorded
+partition and says it is not provably released on this chain. An unassigned
+v2 file with no trusted assigned height also waits. To use such a drive
+again, remove everything in its directory and restart: the node then sees
+a fresh, empty drive.
 
 Open never changes what a drive holds. Startup opens every drive parked:
 the recorded assignment is kept in the packing file but not taken, so
@@ -139,16 +139,16 @@ full wipe is still finished at open from its reset marker.
 The service keeps the stored bytes when the drive keeps its partition on
 the same ledger slot, and when capacity gains a ledger. Leaving a ledger
 (another ledger, another slot, or capacity) keeps the partition's
-entropy: entropy depends on the packing address, the partition hash and
-the chunk offset, not on the ledger or the slot. `Entropy` spans keep
-their bytes and checksum-only rows. Every other span is rewritten to
-`Uninitialized`, and the old slot's tx coverage, data-root placements
-and body jobs are dropped, before the file names the new slot. No reset
-marker is written: a crash before the file names the new slot restarts
-with the old slot recorded. The next startup verdict repeats the exit
-when its epoch still asks for another slot. When it asks for the
-recorded slot again, the drive keeps that slot, and what the interrupted
-exit already did stays done: the spans it rewrote stay `Uninitialized`
+entropy. Entropy depends on the packing address, partition hash, chunk
+offset, chain id, packing iteration count and chunk size. Ledger and slot
+are not inputs. `Entropy` spans keep their bytes and checksum-only rows.
+Every other span is rewritten to `Uninitialized`, and the old slot's tx
+coverage, data-root placements and body jobs are dropped, before the file
+names the new slot. No reset marker is written: a crash before the file
+names the new slot restarts with the old slot recorded. The next startup
+verdict repeats the exit when its epoch still asks for another slot. When
+it asks for the recorded slot again, the drive keeps that slot, and what
+the interrupted exit already did stays done: the spans it rewrote stay `Uninitialized`
 and the rows it dropped are not restored (the data is packed and synced
 again). Only the `Uninitialized` spans are packed. A different partition
 clears the whole index and rewrites every interval to `Uninitialized`.
@@ -160,9 +160,10 @@ later epoch. Gaining a slot is not held back the same way. When a reorg
 makes an older epoch canonical again and that epoch puts a capacity
 partition back on a ledger slot, the drive takes the slot at once: that
 destroys nothing (data is written over entropy only where data goes),
-and the canonical chain says the slot is this drive's. Every store the
-service makes, the startup verdict's included, records that epoch as the
-file's assigned height, so the guard keeps working after a restart.
+and the canonical chain says the slot is this drive's. When a store
+records a trusted assigned height, it keeps the higher of the existing
+height and the epoch height. The trusted height never decreases, so the
+guard keeps working after a restart.
 
 A slot exit, a release, or a reset that replaces a recorded partition
 runs only once its epoch block is in the block index, so a restart
