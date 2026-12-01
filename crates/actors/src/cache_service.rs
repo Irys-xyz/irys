@@ -909,66 +909,65 @@ impl InnerCacheTask {
             if !held.is_empty() {
                 let chunk_size = self.config.consensus.chunk_size;
                 let max_cache_size_bytes = self.config.node_config.cache.max_cache_size_bytes;
-                if chunk_size > 0 {
-                    let mut ordered: Option<Vec<(DataRoot, TxChunkOffset)>> = None;
-                    let mut cursor = 0_usize;
-                    let mut pressure_pruned = 0_u64;
-                    loop {
-                        // Re-read occupancy before each batch so concurrent
-                        // reclamation stops eviction as soon as the cache is
-                        // below `max_cache_size_bytes`, while exact capacity
-                        // (`==`) still budgets one deletion.
-                        let (_, current_cache_size) = self.db.view_cache_eyre(|tx| {
-                            get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)
-                        })?;
-                        if current_cache_size < max_cache_size_bytes {
-                            break;
-                        }
-                        let excess_bytes = current_cache_size.saturating_sub(max_cache_size_bytes);
-                        let remaining_needed =
-                            usize::try_from((excess_bytes / chunk_size).saturating_add(1))
-                                .unwrap_or(usize::MAX);
-                        let ordered_list = ordered.get_or_insert_with(|| {
-                            warn!(
-                                chunk_cache_size = current_cache_size,
-                                max_cache_size_bytes,
-                                needed_deletions = remaining_needed,
-                                held_total = held.len(),
-                                "Cache at or above max capacity; releasing oldest held unplaced bodies to relieve CacheFull pressure"
-                            );
-                            self.replica_custody.oldest_held(&held, &unknown_placement)
-                        });
-                        if cursor >= ordered_list.len() {
-                            break;
-                        }
-                        let step = remaining_needed.min(256).min(ordered_list.len() - cursor);
-                        let slice = &ordered_list[cursor..cursor + step];
-                        cursor += step;
-                        pressure_attempted += slice.len();
-                        tally.unplaced_attempted += u64::try_from(slice.len())?;
-
-                        let mut by_root: BTreeMap<DataRoot, BTreeSet<TxChunkOffset>> =
-                            BTreeMap::new();
-                        for &(root, offset) in slice {
-                            by_root.entry(root).or_default().insert(offset);
-                        }
-                        let pressure_batches: Vec<(DataRoot, BTreeSet<TxChunkOffset>)> =
-                            by_root.into_iter().collect();
-                        let (step_pruned, step_deleted) = self.prune_unprotected_batches(
-                            &pressure_batches,
-                            &storage_modules,
-                            migration_height,
-                            local_address,
-                            delete_chunks_older_than,
-                            &mut span_cache,
-                            &mut tally,
-                        )?;
-                        pressure_pruned = pressure_pruned.saturating_add(step_pruned);
-                        pressure_deleted.extend(step_deleted);
+                let mut ordered: Option<Vec<(DataRoot, TxChunkOffset)>> = None;
+                let mut cursor = 0_usize;
+                let mut pressure_pruned = 0_u64;
+                loop {
+                    // Re-read occupancy before each batch so concurrent
+                    // reclamation stops eviction as soon as the cache is
+                    // below `max_cache_size_bytes`, while exact capacity
+                    // (`==`) still budgets one deletion.
+                    let (_, current_cache_size) = self.db.view_cache_eyre(|tx| {
+                        get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)
+                    })?;
+                    if current_cache_size < max_cache_size_bytes {
+                        break;
                     }
-                    pruned_chunks = pruned_chunks.saturating_add(pressure_pruned);
-                    tally.deleted_unplaced += pressure_pruned;
+                    let excess_bytes = current_cache_size.saturating_sub(max_cache_size_bytes);
+                    let Some(excess_chunks) = excess_bytes.checked_div(chunk_size) else {
+                        break;
+                    };
+                    let remaining_needed =
+                        usize::try_from(excess_chunks.saturating_add(1)).unwrap_or(usize::MAX);
+                    let ordered_list = ordered.get_or_insert_with(|| {
+                        warn!(
+                            chunk_cache_size = current_cache_size,
+                            max_cache_size_bytes,
+                            needed_deletions = remaining_needed,
+                            held_total = held.len(),
+                            "Cache at or above max capacity; releasing oldest held unplaced bodies to relieve CacheFull pressure"
+                        );
+                        self.replica_custody.oldest_held(&held, &unknown_placement)
+                    });
+                    if cursor >= ordered_list.len() {
+                        break;
+                    }
+                    let step = remaining_needed.min(256).min(ordered_list.len() - cursor);
+                    let slice = &ordered_list[cursor..cursor + step];
+                    cursor += step;
+                    pressure_attempted += slice.len();
+                    tally.unplaced_attempted += u64::try_from(slice.len())?;
+
+                    let mut by_root: BTreeMap<DataRoot, BTreeSet<TxChunkOffset>> = BTreeMap::new();
+                    for &(root, offset) in slice {
+                        by_root.entry(root).or_default().insert(offset);
+                    }
+                    let pressure_batches: Vec<(DataRoot, BTreeSet<TxChunkOffset>)> =
+                        by_root.into_iter().collect();
+                    let (step_pruned, step_deleted) = self.prune_unprotected_batches(
+                        &pressure_batches,
+                        &storage_modules,
+                        migration_height,
+                        local_address,
+                        delete_chunks_older_than,
+                        &mut span_cache,
+                        &mut tally,
+                    )?;
+                    pressure_pruned = pressure_pruned.saturating_add(step_pruned);
+                    pressure_deleted.extend(step_deleted);
                 }
+                pruned_chunks = pruned_chunks.saturating_add(pressure_pruned);
+                tally.deleted_unplaced += pressure_pruned;
             }
 
             // Announce after all deletions so no body is announced and then
