@@ -7,15 +7,17 @@
 
 use std::fs::File;
 use std::os::unix::io::AsRawFd as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eyre::{ensure, eyre};
+
+use super::disk_lane::SharedChunkFile;
 
 /// Two files that stand in for one `chunks.dat` during a storage-module bench.
 #[derive(Debug)]
 pub struct SplitBacking {
-    pub(crate) recall: Arc<Mutex<File>>,
-    pub(crate) write: Arc<Mutex<File>>,
+    pub(crate) recall: Arc<SharedChunkFile>,
+    pub(crate) write: Arc<SharedChunkFile>,
     /// `O_DIRECT` descriptor for the same bytes as `recall`. Mining recall
     /// uses it. `None` when the bench did not request it, or when the open
     /// failed.
@@ -39,8 +41,8 @@ impl SplitBacking {
         ensure_recall_rdonly(&recall)?;
         ensure!(write_chunks > 0, "write region has no chunks");
         Ok(Self {
-            recall: Arc::new(Mutex::new(recall)),
-            write: Arc::new(Mutex::new(write)),
+            recall: Arc::new(SharedChunkFile::new(recall)),
+            write: Arc::new(SharedChunkFile::new(write)),
             recall_direct: None,
             write_origin,
             write_chunks,
