@@ -772,7 +772,9 @@ impl StorageModuleServiceInner {
                     "apply the drive transition",
                     eyre::eyre!("the blocking task did not finish: {join}"),
                 );
-                stop_node_for_drive_fault(&format!("{fault}; stopping the node"));
+                let message = format!("{fault}; stopping the node");
+                error!("{message}");
+                stop_node_for_drive_fault(&message);
             }
         };
         match held {
