@@ -210,6 +210,10 @@ pub(crate) struct PruneTally {
     /// Offered to the unplaced path. What it did not delete was placed or
     /// updated since the scan.
     pub unplaced_attempted: u64,
+    /// Offered to the unplaced path, then skipped at write time because a tx
+    /// of its root was no longer migrated (already counted in
+    /// `root_not_migrated`, so excluded from `unplaced_kept()`).
+    pub unplaced_unmigrated: u64,
     /// Kept: not stored, proven or owed here, held in replica custody (not
     /// attested, not released by the custody hold limit, and not offered to
     /// `CacheFull` pressure eviction).
@@ -238,6 +242,7 @@ impl PruneTally {
     pub(crate) fn unplaced_kept(&self) -> u64 {
         self.unplaced_attempted
             .saturating_sub(self.deleted_unplaced)
+            .saturating_sub(self.unplaced_unmigrated)
     }
 }
 /// Maximum ingress proofs to scan per pruning invocation.
@@ -904,27 +909,40 @@ impl InnerCacheTask {
             if !held.is_empty() {
                 let chunk_size = self.config.consensus.chunk_size;
                 let max_cache_size_bytes = self.config.node_config.cache.max_cache_size_bytes;
-                let (_, current_cache_size) = self.db.view_cache_eyre(|tx| {
-                    get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)
-                })?;
-                if current_cache_size >= max_cache_size_bytes && chunk_size > 0 {
-                    let excess_bytes = current_cache_size.saturating_sub(max_cache_size_bytes);
-                    let needed = (excess_bytes / chunk_size).saturating_add(1);
-                    let ordered = self.replica_custody.oldest_held(&held, &unknown_placement);
-                    warn!(
-                        chunk_cache_size = current_cache_size,
-                        max_cache_size_bytes,
-                        needed_deletions = needed,
-                        held_total = held.len(),
-                        "Cache at or above max capacity; releasing oldest held unplaced bodies to relieve CacheFull pressure"
-                    );
+                if chunk_size > 0 {
+                    let mut ordered: Option<Vec<(DataRoot, TxChunkOffset)>> = None;
                     let mut cursor = 0_usize;
                     let mut pressure_pruned = 0_u64;
-                    while pressure_pruned < needed && cursor < ordered.len() {
+                    loop {
+                        // Re-read occupancy before each batch so concurrent
+                        // reclamation stops eviction as soon as the cache is
+                        // below `max_cache_size_bytes`, while exact capacity
+                        // (`==`) still budgets one deletion.
+                        let (_, current_cache_size) = self.db.view_cache_eyre(|tx| {
+                            get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)
+                        })?;
+                        if current_cache_size < max_cache_size_bytes {
+                            break;
+                        }
+                        let excess_bytes = current_cache_size.saturating_sub(max_cache_size_bytes);
                         let remaining_needed =
-                            usize::try_from(needed - pressure_pruned).unwrap_or(usize::MAX);
-                        let step = remaining_needed.min(256).min(ordered.len() - cursor);
-                        let slice = &ordered[cursor..cursor + step];
+                            usize::try_from((excess_bytes / chunk_size).saturating_add(1))
+                                .unwrap_or(usize::MAX);
+                        let ordered_list = ordered.get_or_insert_with(|| {
+                            warn!(
+                                chunk_cache_size = current_cache_size,
+                                max_cache_size_bytes,
+                                needed_deletions = remaining_needed,
+                                held_total = held.len(),
+                                "Cache at or above max capacity; releasing oldest held unplaced bodies to relieve CacheFull pressure"
+                            );
+                            self.replica_custody.oldest_held(&held, &unknown_placement)
+                        });
+                        if cursor >= ordered_list.len() {
+                            break;
+                        }
+                        let step = remaining_needed.min(256).min(ordered_list.len() - cursor);
+                        let slice = &ordered_list[cursor..cursor + step];
                         cursor += step;
                         pressure_attempted += slice.len();
                         tally.unplaced_attempted += u64::try_from(slice.len())?;
@@ -1093,7 +1111,9 @@ impl InnerCacheTask {
                             migration_height,
                         )?;
                         if migration != RootMigration::Migrated {
-                            tally.record_unmigrated(migration, u64::try_from(offsets.len())?, 0);
+                            let count = u64::try_from(offsets.len())?;
+                            tally.record_unmigrated(migration, count, 0);
+                            tally.unplaced_unmigrated += count;
                             continue;
                         }
                         // A proof generated since the scan protects the root.
@@ -4415,6 +4435,66 @@ mod tests {
         assert_eq!(
             announced(&mut fixture),
             vec![(tx.data_root, TxChunkOffset::from(0_u32))]
+        );
+        Ok(())
+    }
+
+    /// Test coverage hook that removes `CachedDataRoots` for a target root
+    /// between the scan and write phases so `prune_unprotected_batches` skips
+    /// it via the write-time migration check.
+    #[derive(Debug)]
+    struct UnmigrateOnCoverageHook {
+        db: DatabaseProvider,
+        target_root: Mutex<Option<DataRoot>>,
+    }
+
+    impl replica_custody::ReplicaCoverage for UnmigrateOnCoverageHook {
+        fn released(
+            &self,
+            candidates: &[CoverageCandidate],
+        ) -> BTreeSet<(DataRoot, TxChunkOffset)> {
+            if let Some(root) = self.target_root.lock().unwrap().take() {
+                self.db
+                    .update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(root, None)?;
+                        Ok(())
+                    })
+                    .expect("remove CachedDataRoots in hook");
+            }
+            candidates
+                .iter()
+                .map(|c| (c.data_root, c.tx_offset))
+                .collect()
+        }
+    }
+
+    /// An unplaced candidate skipped at write time because its root lost
+    /// migrated status is counted in `root_not_migrated` and excluded from
+    /// `unplaced_kept()`.
+    #[tokio::test]
+    async fn migration_skipped_unplaced_candidate_is_not_double_counted_in_unplaced_kept()
+    -> eyre::Result<()> {
+        let mut fixture = empty_cache_task(ReplicaCustody::all_replicated())?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let hook = Arc::new(UnmigrateOnCoverageHook {
+            db: fixture.db.clone(),
+            target_root: Mutex::new(None),
+        });
+        fixture.task.replica_custody = ReplicaCustody::new(hook.clone());
+
+        let tx = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![tx.id])?;
+        *hook.target_root.lock().unwrap() = Some(tx.data_root);
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert!(root_survives(&fixture.db, tx.data_root)?);
+        assert_eq!(tally.deleted_unplaced, 0);
+        assert_eq!(tally.root_not_migrated, 1);
+        assert_eq!(tally.unplaced_unmigrated, 1);
+        assert_eq!(
+            tally.unplaced_kept(),
+            0,
+            "migration-skipped unplaced candidate must not also count in unplaced_kept"
         );
         Ok(())
     }

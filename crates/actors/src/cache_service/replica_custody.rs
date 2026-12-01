@@ -550,6 +550,13 @@ impl ReannounceSchedule {
         }
         eligible.into_iter().map(|(_, key)| key).collect()
     }
+
+    /// Whether any previously-announced offset is due for re-announcement at `now`.
+    pub(super) fn has_due(&self, now: Instant) -> bool {
+        self.last
+            .values()
+            .any(|at| now.saturating_duration_since(*at) >= self.interval)
+    }
 }
 
 /// What one capacity-prune pass may do.
@@ -764,12 +771,26 @@ impl ReplicaCustody {
     }
 
     /// Mode for a pass at `now`. A `HoldOnly` answer records `now`.
+    ///
+    /// Below the threshold, a `HoldOnly` pass runs at most once per
+    /// `HOLD_ONLY_INTERVAL`, unless an already-announced key (for example from
+    /// an earlier `Reclaim` pass) has become due for re-announcement sooner.
     pub(super) fn next_pass_mode(&self, above_threshold: bool, now: Instant) -> Option<PassMode> {
+        let due_announcement = !above_threshold
+            && self
+                .reannounce
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_due(now);
         let mut last = self
             .last_hold_only
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mode = pass_mode(above_threshold, *last, now, HOLD_ONLY_INTERVAL);
+        let mode = if due_announcement {
+            Some(PassMode::HoldOnly)
+        } else {
+            pass_mode(above_threshold, *last, now, HOLD_ONLY_INTERVAL)
+        };
         if mode == Some(PassMode::HoldOnly) {
             *last = Some(now);
         }
@@ -1425,6 +1446,49 @@ mod tests {
         assert_eq!(
             clone.next_pass_mode(true, start + Duration::from_secs(1)),
             Some(PassMode::Reclaim)
+        );
+    }
+
+    /// When a `Reclaim` pass announces a held key at `t0` and a later `HoldOnly`
+    /// pass runs at `t0 + 270s` (not yet due), the next `HoldOnly` pass is still
+    /// admitted at `t0 + 300s` when the key becomes due rather than stalling
+    /// until `t0 + 570s`.
+    #[test]
+    fn hold_only_runs_when_earlier_reclaim_announcement_becomes_due() {
+        let custody = ReplicaCustody::new(Arc::new(stubs::ReleasedOnly::default()));
+        let held = BTreeSet::from([key(0xA, 0)]);
+        let t0 = Instant::now();
+
+        // Reclaim at t0 announces the held key.
+        assert_eq!(custody.next_pass_mode(true, t0), Some(PassMode::Reclaim));
+        assert_eq!(custody.due_reannouncements(&held, t0), vec![key(0xA, 0)]);
+
+        // Cache drops below threshold at t0 + 270s: HoldOnly runs, nothing due.
+        let t270 = t0 + Duration::from_secs(270);
+        assert_eq!(
+            custody.next_pass_mode(false, t270),
+            Some(PassMode::HoldOnly)
+        );
+        assert!(custody.due_reannouncements(&held, t270).is_empty());
+
+        // At t0 + 299s: still inside both intervals -> skipped.
+        assert_eq!(
+            custody.next_pass_mode(false, t0 + Duration::from_secs(299)),
+            None
+        );
+
+        // At t0 + 300s: key announced at t0 is due -> HoldOnly admitted on time.
+        let t300 = t0 + Duration::from_secs(300);
+        assert_eq!(
+            custody.next_pass_mode(false, t300),
+            Some(PassMode::HoldOnly)
+        );
+        assert_eq!(custody.due_reannouncements(&held, t300), vec![key(0xA, 0)]);
+
+        // Immediately after re-announcing at t300, HoldOnly goes quiet again.
+        assert_eq!(
+            custody.next_pass_mode(false, t0 + Duration::from_secs(301)),
+            None
         );
     }
 
