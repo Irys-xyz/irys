@@ -270,34 +270,49 @@ fn is_allowed((package, feature): &(String, String)) -> bool {
 /// Release binaries contain no test-only feature beyond `RELEASE_ALLOWED`, and every entry there
 /// is still needed.
 pub fn check_release(workspace_root: &Path) -> eyre::Result<()> {
+    #[derive(Deserialize)]
+    struct Platforms {
+        platforms: Vec<String>,
+    }
+    // Use Hakari's list so the release guard covers the same platforms.
+    let config: Platforms = toml::from_str(&std::fs::read_to_string(
+        workspace_root.join(".config/hakari.toml"),
+    )?)?;
     let mut failed = Vec::new();
     let mut seen_allowed = BTreeSet::new();
     for (package, binary) in RELEASE_BINARIES {
-        for extra in [&[][..], &["--all-features"][..]] {
-            let mut args = vec!["build", "--release", "--bin", binary, "-p", package];
-            args.extend_from_slice(extra);
-            let (found, has_hack) = test_only_features(&unit_graph(workspace_root, &args)?);
-            let mut violations: Vec<String> = found
-                .iter()
-                .filter(|pair| !is_allowed(pair))
-                .map(|(package, feature)| format!("{package}/{feature}"))
-                .collect();
-            if has_hack {
-                violations.push("workspace-hack is in the build".to_string());
-            }
-            seen_allowed.extend(found.into_iter().filter(is_allowed));
-            let label = format!(
-                "{binary}{}",
-                if extra.is_empty() {
-                    ""
-                } else {
-                    " --all-features"
+        for all_features in [false, true] {
+            // `None`: the host build, as the release image builds it.
+            for target in std::iter::once(None).chain(config.platforms.iter().map(Some)) {
+                let mut options = Vec::new();
+                if all_features {
+                    options.push("--all-features");
                 }
-            );
-            if violations.is_empty() {
-                println!("release {label}: no new test-only features");
-            } else {
-                failed.push(format!("{label}: {}", violations.join(", ")));
+                if let Some(target) = target {
+                    options.extend(["--target", target.as_str()]);
+                }
+                let mut args = vec!["build", "--release", "--bin", binary, "-p", package];
+                args.extend(&options);
+                let (found, has_hack) = test_only_features(&unit_graph(workspace_root, &args)?);
+                let mut violations: Vec<String> = found
+                    .iter()
+                    .filter(|pair| !is_allowed(pair))
+                    .map(|(package, feature)| format!("{package}/{feature}"))
+                    .collect();
+                if has_hack {
+                    violations.push("workspace-hack is in the build".to_string());
+                }
+                seen_allowed.extend(found.into_iter().filter(is_allowed));
+                let label = [*binary]
+                    .into_iter()
+                    .chain(options)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if violations.is_empty() {
+                    println!("release {label}: no new test-only features");
+                } else {
+                    failed.push(format!("{label}: {}", violations.join(", ")));
+                }
             }
         }
     }
