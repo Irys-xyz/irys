@@ -48,6 +48,21 @@ const FAILED_HEADER_FETCH_CAPACITY: u64 = 10_000;
 /// Header fetches for pushed bodies above this number wait for a permit.
 const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 
+/// Spreads concurrent receivers' initial fetch delay across `[0.5x, 1.5x]` of
+/// `base` so peers that receive the same announcement simultaneously do not
+/// stampede the announcer's serve permits. A zero delay stays zero so fast
+/// deterministic tests remain immediate.
+fn jittered_fetch_delay(base: Duration) -> Duration {
+    use rand::Rng as _;
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let half_ms = base_ms / 2;
+    let max_ms = base_ms.saturating_add(half_ms);
+    Duration::from_millis(rand::thread_rng().gen_range(half_ms..=max_ms))
+}
+
 /// A fetched body answers a claim when it names the same chunk.
 /// `data_size` is not compared: the source stamps its live cached root
 /// size, which any later header can raise while that size is unconfirmed.
@@ -65,6 +80,10 @@ enum SourceOutcome {
     Held,
     /// The source had no usable body; a backlog announcer may take its slot.
     Failed,
+    /// The source answered `RateLimited`: rotate it to the back of the backlog
+    /// so a waiting announcer gets a turn this round while keeping the busy
+    /// source eligible for later rounds.
+    RateLimited,
     /// The body was valid but no row exists yet (parked, still committing);
     /// the source is not at fault. Try the next source.
     NextSource,
@@ -322,8 +341,11 @@ where
     async fn run_chunk_fetch(self: Arc<Self>, guard: crate::chunk_announce::ClaimGuard) {
         let claim = *guard.announcement();
         let limits = self.chunk_announce.limits();
+        let initial_delay = jittered_fetch_delay(Duration::from_millis(
+            self.config.node_config.p2p_gossip.chunk_fetch_delay_ms,
+        ));
         let delays = [
-            Duration::from_millis(self.config.node_config.p2p_gossip.chunk_fetch_delay_ms),
+            initial_delay,
             limits.later_round_delays[0],
             limits.later_round_delays[1],
         ];
@@ -369,6 +391,9 @@ where
                 match self.fetch_from_source(claim, source).await {
                     SourceOutcome::Held => return true,
                     SourceOutcome::Failed => self.chunk_announce.source_failed(claim, source),
+                    SourceOutcome::RateLimited => {
+                        self.chunk_announce.source_rate_limited(claim, source);
+                    }
                     SourceOutcome::NextSource => {}
                     SourceOutcome::RetryLocal => {
                         let _phase = crate::metrics::ChunkFetchPhase::start("cooldown");
@@ -423,6 +448,17 @@ where
         };
         let body = match fetched {
             Ok(Some(body)) => body,
+            // Transient serve-permit saturation on the remote peer: rotate to
+            // the back of the backlog so waiting announcers get tried in this
+            // round while keeping this source eligible for later rounds.
+            Err(GossipError::RateLimited) => {
+                debug!(
+                    peer = ?source,
+                    chunk.path_hash = %hash,
+                    "chunk fetch source rate limited; rotating to backlog for next round"
+                );
+                return SourceOutcome::RateLimited;
+            }
             Ok(None) | Err(_) => return SourceOutcome::Failed,
         };
         if !body_matches_claim(&body, claim)
@@ -493,13 +529,11 @@ where
 
     /// Serve an announced chunk from the local chunk cache. `data_size` comes
     /// from local `CachedDataRoots`; a hash mismatch or reclaimed body is `None`.
-    pub(crate) fn handle_chunk_fetch(
+    pub(crate) fn handle_chunk_fetch_with_permit(
         &self,
         request: &crate::wire_types::ChunkAnnouncement,
+        _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> GossipResult<Option<UnpackedChunk>> {
-        let Ok(_permit) = Arc::clone(&self.chunk_announce.serve_permits).try_acquire_owned() else {
-            return Err(GossipError::RateLimited);
-        };
         let chunk_size = self.config.consensus.chunk_size;
         let cached = self
             .block_pool
@@ -3492,5 +3526,22 @@ mod tests {
         let mut c = claim;
         c.chunk_path_hash = H256::random();
         assert!(!body_matches_claim(&chunk, &c));
+    }
+
+    #[test]
+    fn jittered_fetch_delay_preserves_zero_and_bounds_nonzero() {
+        use super::jittered_fetch_delay;
+        use std::time::Duration;
+
+        assert_eq!(jittered_fetch_delay(Duration::ZERO), Duration::ZERO);
+
+        let base = Duration::from_millis(500);
+        for _ in 0..100 {
+            let delay = jittered_fetch_delay(base);
+            assert!(
+                delay >= Duration::from_millis(250) && delay <= Duration::from_millis(750),
+                "unexpected jittered delay: {delay:?}"
+            );
+        }
     }
 }
