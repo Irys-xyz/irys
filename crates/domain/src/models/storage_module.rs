@@ -24310,9 +24310,9 @@ mod tests {
     }
 
     /// An open with no assignment parks the module, as startup opens every
-    /// drive: the partition it holds may still be the miner's. The packing file, labels and index stay. Opening again
-    /// with the same partition keeps them; a different partition is refused
-    /// and changes nothing.
+    /// drive: the partition it holds may still be the miner's. The packing
+    /// file, labels and index stay. Opening again with the same partition
+    /// keeps them; a different partition is refused and changes nothing.
     #[test]
     fn open_without_assignment_parks_the_held_partition() -> eyre::Result<()> {
         {

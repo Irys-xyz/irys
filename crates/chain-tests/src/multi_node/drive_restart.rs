@@ -1,6 +1,7 @@
 //! Restarting with a changed `.irys_submodules.toml` must not change what any
-//! drive holds (mainnet node-1, 2026-11-06: removing one dead drive's path
-//! moved 30 other drives onto new partitions and wiped them).
+//! drive holds. Placement keyed on the configured path order let the removal
+//! of one dead drive's path move every later drive onto a new partition and
+//! wipe it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

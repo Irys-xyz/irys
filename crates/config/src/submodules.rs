@@ -22,9 +22,10 @@ use tracing::{debug, info};
 /// mounted as submodules. An absolute entry names its directory as is; a relative
 /// entry is relative to the node's `base_directory` (the directory this file lives
 /// in), and loading resolves it to `base_directory.join(entry)`. A newly generated
-/// file records relative entries (`storage_modules/submodule_N`). The number of paths in `submodule_paths` must exactly
-/// match the number of expected submodules based on the current storage config,
-/// or an error will be thrown and the process will abort.
+/// file records relative entries (`storage_modules/submodule_N`). The number
+/// of paths in `submodule_paths` must exactly match the number of expected
+/// submodules based on the current storage config, or an error will be thrown
+/// and the process will abort.
 /// During storage initialization - if `is_using_hardcoded_paths` is false -
 /// symlinks will be created within the `storage_modules` directory,
 /// linking the folder to each path in the config sequentially.

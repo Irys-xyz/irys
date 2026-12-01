@@ -49,9 +49,10 @@ async fn create_pledge_commitment_transaction(
 /// A vector of commitment transactions (one stake + multiple pledges)
 ///
 /// # Note
-/// This function has the same configuration dependency as `drive_verdict::decide` (storage module placement).
-/// When updating configuration related to StorageModule/submodule functionality, both functions
-/// will need corresponding updates.
+/// This function has the same configuration dependency as
+/// `drive_verdict::decide` (storage module placement). When updating
+/// configuration related to StorageModule/submodule functionality, both
+/// functions will need corresponding updates.
 ///
 /// # Panics
 /// Panics if fewer than 3 storage submodules are configured, as this is below

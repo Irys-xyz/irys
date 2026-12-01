@@ -110,12 +110,25 @@ id, another packing address), stops startup with an error that names the
 drive path and the reason. No drive is skipped: fix or clear that drive,
 or remove its path from `.irys_submodules.toml`, and start again.
 
+A drive whose packing file was written before format v2 (a v1 file)
+records no chain and no trusted assigned height. While this miner is
+assigned the partition the file records, the drive keeps it, and the first
+in-sync epoch rewrites the file as v2. When that partition is no longer
+assigned to this miner, the node cannot prove that the drive was released
+on this chain, so it never wipes the drive: the drive stays idle and keeps
+its bytes. The log shows the verdict `wait` with the reason `unassigned,
+but not provably released on this chain`. A v2 file of another genesis
+waits the same way, and so does an unassigned v2 file with no trusted
+assigned height. To use such a drive again, remove everything in its
+directory and restart: the node then sees a fresh, empty drive.
+
 Open never changes what a drive holds. Startup opens every drive parked:
 the recorded assignment is kept in the packing file but not taken, so
 the drive mines nothing. A parked open is not read-only: normal recovery
 and reconciliation still run and may update the labels and the index (for
-example, removing tx coverage over `Uninitialized` spans). The storage module service then applies the
-startup verdict from the first assignment update, through the same code
+example, removing tx coverage over `Uninitialized` spans). The storage
+module service then applies the startup verdict from the first assignment
+update, through the same code
 as every later epoch. An open given an assignment the file does not
 record is refused, and so is a module whose submodule packing files do
 not all record the same partition, ledger and slot (a file that records
