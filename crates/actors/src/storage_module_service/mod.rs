@@ -397,21 +397,11 @@ impl StorageModuleServiceInner {
         }
     }
 
-    /// Apply one assignment update. A drive fault stops the node here, the
-    /// one place it is handled. Any other error aborts the service.
-    ///
-    /// No ERROR is logged here: a fault from `hold` was logged inside it,
-    /// under the drive's lock. The only other fault, a blocking task that
-    /// was cancelled (runtime shutdown) before `hold` ran, held no lock and
-    /// is stopped with the stderr line only.
+    /// Apply one assignment update. A drive transition fault stops the node
+    /// inside `hold`, while its transition lock is held. Tests can opt in to
+    /// receiving that fault here. Any other error aborts the service.
     async fn apply_assignment(&mut self, msg: StorageModuleServiceMessage) -> eyre::Result<()> {
-        let result = self.handle_message(msg).await;
-        if let Err(err) = &result
-            && let Some(fault) = err.downcast_ref::<DriveFault>()
-        {
-            stop_node_for_drive_fault(&format!("{fault}; stopping the node"));
-        }
-        result
+        self.handle_message(msg).await
     }
 
     fn spawn_disk_lanes(&self) -> DiskLaneSet {
@@ -561,8 +551,7 @@ impl StorageModuleServiceInner {
 
     /// Runs the drive verdict over the open modules and applies it. Only what
     /// differs from a module's in-memory state is changed. Destructive
-    /// transitions wait until the epoch block is in the block index (see
-    /// [`StorageModule::hold`]).
+    /// transitions wait until the epoch block is in the block index.
     #[tracing::instrument(level = "trace", skip_all, err, fields(epoch.height = update.epoch_height))]
     async fn handle_partition_assignments_update(
         &mut self,
@@ -615,10 +604,10 @@ impl StorageModuleServiceInner {
                 // nothing. A drive already on its assignment stays; any
                 // other drive it would change is parked until the canonical
                 // update decides.
-                let stays = matches!(
-                    decision.action,
-                    DriveAction::Assign(next) if module.partition_assignment() == Some(next)
-                );
+                let stays = decision
+                    .action
+                    .assignment()
+                    .is_some_and(|next| module.partition_assignment() == Some(next));
                 if !stays {
                     self.idle_module(module);
                 }
@@ -657,10 +646,7 @@ impl StorageModuleServiceInner {
             if self.last_decisions.get(&id) == Some(&now) {
                 continue;
             }
-            let target = match &decision.action {
-                DriveAction::Assign(assignment) => Some(*assignment),
-                DriveAction::Idle | DriveAction::Clear => None,
-            };
+            let target = decision.action.assignment();
             info!(
                 storage_module.id = id,
                 storage_module.path = %decision.path.display(),
@@ -714,11 +700,10 @@ impl StorageModuleServiceInner {
         }
     }
 
-    /// Apply one drive's decision to its open module. The module picks the
-    /// transition ([`StorageModule::hold`]); the service packs what it says.
-    /// A drive fault is returned as is: the message boundary stops the node
-    /// on it, and there is no retry. The transition (a wipe or slot exit
-    /// writes the whole drive) runs on the blocking pool.
+    /// Apply one drive's selected transition and pack what the module says.
+    /// `hold` stops the node on a drive fault while the transition lock is
+    /// held. Tests can opt in to receiving the fault. The transition runs on
+    /// the blocking pool because a wipe or slot exit writes the whole drive.
     async fn apply_decision(
         &mut self,
         module: &Arc<StorageModule>,
@@ -726,19 +711,16 @@ impl StorageModuleServiceInner {
         epoch_height: u64,
         epoch_block_hash: H256,
     ) -> Result<(), DriveFault> {
-        let next = match &decision.action {
-            DriveAction::Idle => {
-                self.idle_module(module);
-                return Ok(());
-            }
-            DriveAction::Clear => None,
-            DriveAction::Assign(assignment) => Some(*assignment),
-        };
+        if decision.action == DriveAction::Idle {
+            self.idle_module(module);
+            return Ok(());
+        }
+        let action = decision.action.clone();
         let stamp_v2 = decision.stamp_v2;
         let drive = Arc::clone(module);
         let block_index = self.block_index.clone();
-        // `hold` aborts on a panic before its lock is released. A cancelled
-        // task is a drive fault the message boundary stops on.
+        // `hold` aborts on a fault or panic before its transition lock is
+        // released. A cancelled task held no drive lock, so stop here.
         let held = match tokio::task::spawn_blocking(move || {
             // The shared recovery gate keeps a partition recovery from
             // truncating the block index until `hold` returns, so the epoch
@@ -748,16 +730,21 @@ impl StorageModuleServiceInner {
                 .read()
                 .get_item(epoch_height)
                 .is_some_and(|item| item.block_hash == epoch_block_hash);
-            drive.hold(next, epoch_height, stamp_v2, epoch_indexed)
+            if action.is_destructive() && !epoch_indexed {
+                Ok(Held::Deferred)
+            } else {
+                drive.hold(action, epoch_height, stamp_v2 && epoch_indexed)
+            }
         })
         .await
         {
             Ok(held) => held?,
             Err(join) => {
-                return Err(module.drive_fault(
+                let fault = module.drive_fault(
                     "apply the drive transition",
                     eyre::eyre!("the blocking task did not finish: {join}"),
-                ));
+                );
+                stop_node_for_drive_fault(&format!("{fault}; stopping the node"));
             }
         };
         match held {
@@ -1630,6 +1617,7 @@ mod assignment_reset_tests {
 
     /// Handle `message` and return the drive fault it returns, as text.
     async fn message_fault(harness: &mut Harness, message: StorageModuleServiceMessage) -> String {
+        harness.module.return_drive_faults_for_test(true);
         let err = harness
             .inner
             .handle_message(message)

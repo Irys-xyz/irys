@@ -3,7 +3,10 @@ use irys_database::{
     DatabaseProviderTestExt as _, add_genesis_commitments, add_test_commitments,
     add_test_commitments_for_signer, db::IrysDatabaseExt as _,
 };
-use irys_domain::{BlockIndex, EpochBlockData, EpochSnapshot, StorageModule, StorageModuleVec};
+use irys_domain::drive_verdict::DriveAction;
+use irys_domain::{
+    BlockIndex, EpochBlockData, EpochSnapshot, Held, StorageModule, StorageModuleVec,
+};
 use irys_testing_utils::utils::TempDirBuilder;
 use irys_types::Config;
 use irys_types::UnixTimestampMs;
@@ -848,9 +851,13 @@ async fn partition_expiration_and_repacking_test() {
         .iter()
         .find(|sm| sm.partition_hash() == Some(submit_partition_hash))
         .expect("a storage module holds the expired partition");
-    let spans = module
-        .reset_keep_entropy_with_assignment(next, new_epoch_block.height)
-        .expect("slot exit");
+    let spans = match module
+        .hold(DriveAction::LeaveSlot(next), new_epoch_block.height, true)
+        .expect("slot exit")
+    {
+        Held::LeftSlot(spans) => spans,
+        held => panic!("slot exit returned {held:?}"),
+    };
     assert_eq!(
         spans,
         vec![partition_chunk_offset_ie!(0, chunk_count as u32)],

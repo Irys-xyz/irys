@@ -97,10 +97,19 @@ impl std::fmt::Display for WaitReason {
 pub enum DriveAction {
     /// Open (or keep) with no assignment; file untouched.
     Idle,
-    /// Hold this partition (same hash: keep bytes; Empty/Released: wipe and bind).
-    Assign(PartitionAssignment),
+    /// The file records this assignment exactly. Keep the bytes.
+    Keep(PartitionAssignment),
+    /// The file records this partition as capacity. Add its ledger slot.
+    GainLedger(PartitionAssignment),
+    /// The file records this partition on another ledger slot. Keep entropy.
+    LeaveSlot(PartitionAssignment),
+    /// Wipe and install this assignment. `replaces` says the file records a partition.
+    Reset {
+        assignment: PartitionAssignment,
+        replaces: bool,
+    },
     /// Released and receiving nothing: wipe, file becomes v2 with no partition.
-    Clear,
+    Release,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,9 +151,31 @@ impl DriveAction {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::Assign(_) => "assign",
-            Self::Clear => "clear",
+            Self::Keep(_) => "keep",
+            Self::GainLedger(_) => "gain-ledger",
+            Self::LeaveSlot(_) => "leave-slot",
+            Self::Reset { .. } => "reset",
+            Self::Release => "release",
         }
+    }
+
+    /// The assignment this move leaves in memory, if any.
+    pub fn assignment(&self) -> Option<PartitionAssignment> {
+        match self {
+            Self::Keep(assignment)
+            | Self::GainLedger(assignment)
+            | Self::LeaveSlot(assignment)
+            | Self::Reset { assignment, .. } => Some(*assignment),
+            Self::Idle | Self::Release => None,
+        }
+    }
+
+    /// Whether this move destroys bytes or relabels data from a ledger slot.
+    pub fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            Self::LeaveSlot(_) | Self::Release | Self::Reset { replaces: true, .. }
+        )
     }
 }
 
@@ -290,7 +321,14 @@ pub fn decide(inputs: &VerdictInputs<'_>) -> Verdict {
     for want in [DriveVerdict::Empty, DriveVerdict::Released] {
         for d in decisions.iter_mut().filter(|d| d.verdict == want) {
             if let Some(a) = queue.next() {
-                d.action = DriveAction::Assign(a);
+                let replaces = matches!(
+                    inputs.drives[d.id].1,
+                    DriveFile::Recorded(params) if params.partition_hash.is_some()
+                );
+                d.action = DriveAction::Reset {
+                    assignment: a,
+                    replaces,
+                };
                 d.stamp_v2 = inputs.in_sync;
             }
         }
@@ -349,7 +387,13 @@ fn classify(
             || p.trusted_assigned_height().is_none();
         return Classified {
             verdict: DriveVerdict::Ours,
-            action: DriveAction::Assign(new),
+            action: if p.records(&new) {
+                DriveAction::Keep(new)
+            } else if p.leaves_ledger_for(&new) {
+                DriveAction::LeaveSlot(new)
+            } else {
+                DriveAction::GainLedger(new)
+            },
             stamp_v2: inputs.in_sync && needs_stamp,
         };
     }
@@ -366,7 +410,7 @@ fn classify(
     if recorded_newer {
         return Classified::wait(WaitReason::RecordedNewerThanEpoch);
     }
-    Classified::new(DriveVerdict::Released, DriveAction::Clear)
+    Classified::new(DriveVerdict::Released, DriveAction::Release)
 }
 
 /// Reads each configured drive's `packing_params.toml`, in configured order
@@ -481,7 +525,7 @@ pub fn startup_storage_module_infos(
         identity: &identity,
     });
     for (info, decision) in parked.iter_mut().zip(&verdict.decisions) {
-        if let DriveAction::Assign(assignment) = decision.action {
+        if let Some(assignment) = decision.action.assignment() {
             info.partition_assignment = Some(assignment);
         }
     }
@@ -564,10 +608,7 @@ mod tests {
         (verdict.decisions, verdict.unplaced)
     }
     fn assigned_hash(d: &DriveDecision) -> Option<H256> {
-        match &d.action {
-            DriveAction::Assign(p) => Some(p.partition_hash),
-            _ => None,
-        }
+        d.action.assignment().map(|p| p.partition_hash)
     }
 
     /// A foreign drive file (other miner, other chain, newer version) is an
@@ -634,7 +675,7 @@ mod tests {
         assert_eq!(base.len(), 4);
         assert_eq!(base, by_path(&[5, 4, 3, 2, 1, 0]));
         assert_eq!(base, by_path(&[2, 5, 4, 0, 3, 1]));
-        assert_eq!(base[0].2, DriveAction::Assign(a[0]));
+        assert_eq!(base[0].2, DriveAction::Keep(a[0]));
     }
 
     fn node1(orphan: PartitionAssignment) -> (Vec<(PathBuf, DriveFile)>, Vec<PartitionAssignment>) {
@@ -687,7 +728,13 @@ mod tests {
             assert_eq!(assigned_hash(x), Some(h(100 + i as u32)));
         }
         assert_eq!(d[43].verdict, DriveVerdict::Empty);
-        assert_eq!(d[43].action, DriveAction::Assign(orphan));
+        assert_eq!(
+            d[43].action,
+            DriveAction::Reset {
+                assignment: orphan,
+                replaces: false,
+            }
+        );
         assert!(u.is_empty());
     }
 
@@ -698,7 +745,7 @@ mod tests {
         let a = [pa(1, Some(DataLedger::Publish), Some(0))];
         let (d, _) = run(&[drive(0, rec(p))], &a, true);
         assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Assign(a[0]));
+        assert_eq!(d[0].action, DriveAction::Keep(a[0]));
         assert!(d[0].stamp_v2);
     }
 
@@ -737,8 +784,14 @@ mod tests {
                         DriveVerdict::Wait(WaitReason::NotProvablyReleased),
                         DriveAction::Idle,
                     ),
-                    "/d3" => (DriveVerdict::Ours, DriveAction::Assign(a[1])),
-                    "/d4" => (DriveVerdict::Empty, DriveAction::Assign(a[0])),
+                    "/d3" => (DriveVerdict::Ours, DriveAction::Keep(a[1])),
+                    "/d4" => (
+                        DriveVerdict::Empty,
+                        DriveAction::Reset {
+                            assignment: a[0],
+                            replaces: false,
+                        },
+                    ),
                     other => panic!("unexpected drive {other}"),
                 };
                 assert_eq!((&x.verdict, &x.action), (&verdict, &action), "{order:?}");
@@ -752,7 +805,7 @@ mod tests {
         let f = rec(v2(1, Some(DataLedger::Publish), Some(0), 10));
         let (d, _) = run(&[drive(0, f)], &[], true);
         assert_eq!(d[0].verdict, DriveVerdict::Released);
-        assert_eq!(d[0].action, DriveAction::Clear);
+        assert_eq!(d[0].action, DriveAction::Release);
     }
 
     #[test]
@@ -761,7 +814,7 @@ mod tests {
         let a = [pa(1, Some(DataLedger::Publish), Some(0))];
         let (d, _) = run(&[drive(0, f)], &a, true);
         assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Assign(a[0]));
+        assert_eq!(d[0].action, DriveAction::LeaveSlot(a[0]));
     }
 
     #[test]
@@ -770,7 +823,7 @@ mod tests {
         let a = [pa(1, Some(DataLedger::Publish), Some(3))];
         let (d, _) = run(&[drive(0, f)], &a, true);
         assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Assign(a[0]));
+        assert_eq!(d[0].action, DriveAction::GainLedger(a[0]));
     }
 
     #[test]
@@ -814,9 +867,21 @@ mod tests {
         ];
         let (d, u) = run(&drives, &a, true);
         assert_eq!(d[1].verdict, DriveVerdict::Empty);
-        assert_eq!(d[1].action, DriveAction::Assign(a[1]));
+        assert_eq!(
+            d[1].action,
+            DriveAction::Reset {
+                assignment: a[1],
+                replaces: false,
+            }
+        );
         assert_eq!(d[0].verdict, DriveVerdict::Released);
-        assert_eq!(d[0].action, DriveAction::Assign(a[0]));
+        assert_eq!(
+            d[0].action,
+            DriveAction::Reset {
+                assignment: a[0],
+                replaces: true,
+            }
+        );
         assert!(u.is_empty());
     }
 
@@ -826,7 +891,7 @@ mod tests {
         let a = [pa(1, Some(DataLedger::Publish), Some(0))];
         let (d, u) = run(&[drive(0, f.clone()), drive(1, f)], &a, true);
         assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Assign(a[0]));
+        assert_eq!(d[0].action, DriveAction::LeaveSlot(a[0]));
         assert_eq!(
             d[1].verdict,
             DriveVerdict::Wait(WaitReason::DuplicateHolder(h(1)))
@@ -870,7 +935,7 @@ mod tests {
         let keep = [pa(1, Some(DataLedger::Publish), Some(1))];
         let (d, _) = run(&[drive(0, newer)], &keep, true);
         assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Assign(keep[0]));
+        assert_eq!(d[0].action, DriveAction::Keep(keep[0]));
     }
 
     /// A v2 file that records no trusted assigned height (open rebound it) is
@@ -983,7 +1048,7 @@ mod tests {
             let (on, off) = if on_slot_first { (0, 1) } else { (1, 0) };
             let (d, u) = run(&drives, &a, true);
             assert_eq!(d[on].verdict, DriveVerdict::Ours, "{on_slot_first}");
-            assert_eq!(d[on].action, DriveAction::Assign(a[0]), "{on_slot_first}");
+            assert_eq!(d[on].action, DriveAction::Keep(a[0]), "{on_slot_first}");
             assert_eq!(
                 d[off].verdict,
                 DriveVerdict::Wait(WaitReason::DuplicateHolder(h(1))),
@@ -1055,8 +1120,36 @@ mod tests {
         let a = [pa(1, Some(DataLedger::Publish), Some(0))];
         let (d, u) = run(&[drive(0, rec(other))], &a, false);
         assert_eq!(d[0].verdict, DriveVerdict::Ours);
-        assert_eq!(d[0].action, DriveAction::Assign(a[0]));
+        assert_eq!(d[0].action, DriveAction::LeaveSlot(a[0]));
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn destructive_classification_covers_every_action() {
+        let assignment = pa(1, Some(DataLedger::Publish), Some(0));
+        for (action, destructive) in [
+            (DriveAction::Idle, false),
+            (DriveAction::Keep(assignment), false),
+            (DriveAction::GainLedger(assignment), false),
+            (DriveAction::LeaveSlot(assignment), true),
+            (
+                DriveAction::Reset {
+                    assignment,
+                    replaces: false,
+                },
+                false,
+            ),
+            (
+                DriveAction::Reset {
+                    assignment,
+                    replaces: true,
+                },
+                true,
+            ),
+            (DriveAction::Release, true),
+        ] {
+            assert_eq!(action.is_destructive(), destructive, "{action:?}");
+        }
     }
 
     /// Startup opens every drive parked, with its path index as module id.

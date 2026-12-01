@@ -54,7 +54,10 @@ use std::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::index_read_metrics::{self, METADATA, MIGRATION, RECALL};
+use super::{
+    drive_verdict::DriveAction,
+    index_read_metrics::{self, METADATA, MIGRATION, RECALL},
+};
 use crate::{CircularBuffer, StorageModulesReadGuard};
 
 #[path = "disk_lane.rs"]
@@ -927,6 +930,9 @@ pub struct StorageModule {
     reset_incomplete: AtomicBool,
     #[cfg(any(test, feature = "test-utils"))]
     reset_fail_next: AtomicBool,
+    /// Return a drive transition fault instead of aborting. Tests opt in.
+    #[cfg(any(test, feature = "test-utils"))]
+    return_drive_faults: AtomicBool,
     /// `partition_offsets_for_data_root_chunk` fails while this is set.
     #[cfg(any(test, feature = "test-utils"))]
     fail_data_root_index_read: AtomicBool,
@@ -1470,17 +1476,17 @@ pub enum EntropyRejection {
 /// once, as a crash would: nothing (disk lane, chunk migration, data sync,
 /// packing, a module's drop flush) can write to a drive after it, and the
 /// next open recovers exactly as from a crash. The operator must look at the
-/// drive before restarting. Tests assert the [`DriveFault`] error instead of
-/// reaching this.
+/// drive before restarting. Tests can opt in on a module to receive the
+/// [`DriveFault`] instead.
 ///
 /// Nothing here can wait: no tracing call (a subscriber writes stdout on this
 /// thread and can block on a full pipe or its writer lock), and one
 /// non-blocking write of the message to stderr. The ERROR line for the log
-/// pipeline and alerts is emitted by the caller while the transition's lock
-/// is still held: [`StorageModule::hold`] before it returns a [`DriveFault`],
-/// and [`AbortOnTransitionPanic`] before it calls this. If that log blocks,
-/// the drive stays locked. A message that does not fit is lost; the abort is
-/// not.
+/// pipeline and alerts is emitted by the caller while the relevant transition
+/// lock is still held: a sync-section fault under `sync_in_progress`, any
+/// other fault under the assignment write lock, and a panic under the lock
+/// followed by [`AbortOnTransitionPanic`]. If that log blocks, the drive stays
+/// locked. A message that does not fit is lost; the abort is not.
 pub fn stop_node_for_drive_fault(message: &str) -> ! {
     write_without_blocking(2, &format!("{message}\n"));
     std::process::abort()
@@ -1519,16 +1525,15 @@ fn write_without_blocking(fd: libc::c_int, text: &str) {
     }
 }
 
-/// Stops the node when a drive transition unwinds. One is declared right
-/// after each lock a transition holds: the assignment write lock in
-/// [`StorageModule::hold`], and `sync_in_progress` in each sync section of a
-/// wipe, a reset-marker drop and a keep-entropy slot exit. Locals drop in
-/// reverse order, so it aborts while that lock is still held: no
-/// registration, mining read or disk-lane flush can reach the
-/// half-transitioned drive. Those sections run only inside a transition (or
-/// a test's `reset`), so it never fires elsewhere. On a normal return (`Ok`
-/// or a [`DriveFault`] error) the thread is not panicking and it does
-/// nothing, so the fault reaches the service boundary.
+/// Stops the node when a drive transition unwinds. One follows the assignment
+/// write lock in [`StorageModule::hold`]. Another follows `sync_in_progress`
+/// in each sync section of a wipe, reset-marker drop, or keep-entropy slot
+/// exit. Locals drop in reverse order, so the guard aborts before its lock is
+/// released. The assignment lock blocks assignment readers and registration
+/// commits. The sync lock blocks disk-lane flushes and conflicting raw writes.
+/// These sections run only inside a transition or a test's `reset`. On a
+/// normal return the thread is not panicking, so this guard does nothing;
+/// production faults use the same under-lock abort directly.
 struct AbortOnTransitionPanic<'a>(&'a StorageModule);
 
 impl Drop for AbortOnTransitionPanic<'_> {
@@ -1546,10 +1551,10 @@ impl Drop for AbortOnTransitionPanic<'_> {
     }
 }
 
-/// A drive fault on a path that changes what a drive holds: an I/O error,
-/// or a broken drive-state invariant. It is not survived: the service's
-/// message boundary stops the node on it with [`stop_node_for_drive_fault`],
-/// which leaves the drive as a crash would.
+/// A drive fault on a path that changes what a drive holds: an I/O error or a
+/// broken drive-state invariant. Production [`StorageModule::hold`] logs it
+/// and stops the node while the relevant transition lock is held. Tests can
+/// opt in on the module to receive it instead.
 #[derive(Debug, thiserror::Error)]
 #[error("{subject}: {operation} failed: {cause:#}")]
 pub struct DriveFault {
@@ -2868,6 +2873,8 @@ impl StorageModule {
             #[cfg(any(test, feature = "test-utils"))]
             reset_fail_next: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
+            return_drive_faults: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-utils"))]
             fail_data_root_index_read: AtomicBool::new(false),
             #[cfg(test)]
             fail_entropy_read_nth: AtomicU64::new(0),
@@ -3279,6 +3286,19 @@ impl StorageModule {
         }
     }
 
+    /// Abort on `fault` while the lock that blocks the drive's writers is
+    /// still held: the assignment write lock, and `sync_in_progress` inside a
+    /// sync section. Tests can opt in to receiving the fault instead.
+    fn drive_fault_under_lock<T>(&self, fault: DriveFault) -> Result<T, DriveFault> {
+        let message = format!("{fault}; stopping the node");
+        error!("{message}");
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.return_drive_faults.load(Ordering::SeqCst) {
+            return Err(fault);
+        }
+        stop_node_for_drive_fault(&message)
+    }
+
     /// The submodule directories, joined for messages.
     pub fn display_paths(&self) -> String {
         self.submodules
@@ -3611,6 +3631,13 @@ impl StorageModule {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_next_reset_for_test(&self) {
         self.reset_fail_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Let tests inspect a drive fault instead of aborting the process. This
+    /// switch is off by default.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn return_drive_faults_for_test(&self, enabled: bool) {
+        self.return_drive_faults.store(enabled, Ordering::SeqCst);
     }
 
     /// `partition_offsets_for_data_root_chunk` returns an error while `fail` is set.
@@ -4308,6 +4335,14 @@ impl StorageModule {
         self.note_sync_lock_probe();
         let _sync_guard = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
+        self.wipe_for_reset_in_sync(drop_marker)
+    }
+
+    /// Wipe while the caller holds `sync_in_progress`.
+    fn wipe_for_reset_in_sync(
+        &self,
+        drop_marker: bool,
+    ) -> eyre::Result<Interval<PartitionChunkOffset>> {
         #[cfg(any(test, feature = "test-utils"))]
         if self.reset_fail_next.swap(false, Ordering::SeqCst) {
             self.reset_incomplete.store(true, Ordering::SeqCst);
@@ -4409,13 +4444,6 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Drop the reset marker after the assignment store has succeeded.
-    fn drop_reset_marker(&self) -> eyre::Result<()> {
-        let _sync_guard = self.lock_sync();
-        let _abort = AbortOnTransitionPanic(self);
-        self.clear_reset_marker_in_sync()
-    }
-
     /// Clear the in-memory reset flag when no durable marker exists.
     ///
     /// Returns `Ok(true)` when the flag is cleared and nothing was wiped.
@@ -4440,7 +4468,8 @@ impl StorageModule {
     /// cleared module under the old assignment.
     ///
     /// Lock order, outer to inner: `partition_assignment` write, then
-    /// `sync_in_progress` (inside [`Self::reset`]), then `pending_writes`
+    /// `sync_in_progress` (held across the wipe, the store and the marker
+    /// clear), then `pending_writes`
     /// and the interval map. A registration holds the assignment read lock
     /// only across its equality check and commit, and it does not take
     /// `sync_in_progress`. No holder of `sync_in_progress` takes
@@ -4459,41 +4488,36 @@ impl StorageModule {
         update_height: u64,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
         let mut assignment = self.partition_assignment.write().unwrap();
-        self.reset_locked(&mut assignment, next, update_height, true)
+        #[cfg(test)]
+        self.note_sync_lock_probe();
+        let _sync = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
+        self.reset_in_sync(&mut assignment, next, update_height, true)
     }
 
-    /// [`Self::reset_with_assignment`] under a held assignment write lock.
-    fn reset_locked(
+    /// Wipe, store `next`, then drop the reset marker. The caller holds the
+    /// assignment write lock and `sync_in_progress`.
+    fn reset_in_sync(
         &self,
         assignment: &mut Option<PartitionAssignment>,
         next: Option<PartitionAssignment>,
         update_height: u64,
         may_stamp: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        let interval = self.wipe_for_reset(false)?;
+        let interval = self.wipe_for_reset_in_sync(false)?;
         self.store_assignment(assignment, next, update_height, may_stamp)?;
-        self.drop_reset_marker()?;
+        self.clear_reset_marker_in_sync()?;
         Ok(interval)
     }
 
-    /// Make this module hold `next` (`None`: release it), under one write
-    /// lock, and say what the caller packs. The one place that picks the
-    /// transition from what the module holds: its in-memory assignment, or
-    /// what its file records when it is parked.
+    /// Run `action` under one assignment write lock and say what the caller packs.
+    /// [`crate::drive_verdict::decide`] is the one place that chooses the
+    /// transition. This method checks the recorded partition and slot before
+    /// it runs that transition. A mismatch is a drive fault.
     ///
-    /// - Same partition, same ledger slot: keep the bytes (and stamp the file
-    ///   v2 when `stamp_v2`).
-    /// - Parked, and the file records `next`: take it back without a reset.
-    /// - Capacity gaining a ledger: store it, keep the bytes.
-    /// - Same partition leaving a ledger slot: the keep-entropy slot exit.
-    /// - Another partition, or a file that records none: the full reset.
-    /// - `None`: the full reset, recording no partition.
-    ///
-    /// The destructive ones (a slot exit, a release, a reset that replaces a
-    /// recorded partition) run only when `epoch_indexed`: the epoch block is
-    /// in the block index, so a restart restores that epoch and its verdict
-    /// asks for the same move. Otherwise they return [`Held::Deferred`] and
-    /// change nothing.
+    /// The caller defers destructive actions until the epoch block is indexed.
+    /// It passes `stamp_v2` only when that epoch is indexed. A stamp records
+    /// `height` as the trusted assignment height.
     ///
     /// Known gap, tied to finality: an indexed block stays inside the reorg
     /// window until it leaves the block tree (`block_tree_depth`). A partition
@@ -4503,136 +4527,138 @@ impl StorageModule {
     /// canonical epoch waits on it) until an epoch at or above that height,
     /// and the canonical slot's data, already uninitialized or wiped, must be
     /// fetched again. A restart after such a recovery restores the truncated
-    /// index, not the epoch the drive moved under. Keeping, taking back the recorded slot, capacity
-    /// gaining a ledger and a placement on a drive that records no partition
-    /// destroy nothing and always run.
+    /// index, not the epoch the drive moved under. Keeping, taking back the
+    /// recorded slot, capacity gaining a ledger, and placement on a drive that
+    /// records no partition destroy nothing and always run.
     ///
-    /// Each error names the operation it failed in. A panic stops the node
-    /// before the unwind releases the assignment lock (see
-    /// [`AbortOnTransitionPanic`]).
+    /// A drive fault or panic stops the node before the lock that blocks the
+    /// affected writers is released. Tests can opt in to receiving the fault
+    /// instead.
     pub fn hold(
         &self,
-        next: Option<PartitionAssignment>,
+        action: DriveAction,
         height: u64,
         stamp_v2: bool,
-        epoch_indexed: bool,
     ) -> Result<Held, DriveFault> {
         let mut assignment = self.partition_assignment.write().unwrap();
         let _abort = AbortOnTransitionPanic(self);
-        let held = self.hold_locked(&mut assignment, next, height, stamp_v2, epoch_indexed);
-        // Logged while the assignment lock is still held: the service stops
-        // the node on this fault without logging again, and a log write that
-        // blocks keeps the drive locked rather than open to other writers.
-        if let Err(fault) = &held {
-            error!("{fault}; stopping the node");
+        match self.hold_locked(&mut assignment, action, height, stamp_v2) {
+            Ok(held) => Ok(held),
+            Err(fault) => self.drive_fault_under_lock(fault),
         }
-        held
     }
 
     /// [`Self::hold`] under its assignment write lock.
     fn hold_locked(
         &self,
         assignment: &mut Option<PartitionAssignment>,
+        action: DriveAction,
+        height: u64,
+        stamp_v2: bool,
+    ) -> Result<Held, DriveFault> {
+        let parked = assignment.is_none();
+        let recorded = *self.recorded_params.read().unwrap();
+        let current_matches_record = assignment
+            .as_ref()
+            .is_none_or(|current| recorded.records(current));
+        let action_matches_record = match &action {
+            DriveAction::Idle => false,
+            DriveAction::Keep(next) => recorded.records(next),
+            DriveAction::GainLedger(next) => {
+                recorded.partition_hash == Some(next.partition_hash)
+                    && recorded.ledger.is_none()
+                    && !recorded.records(next)
+            }
+            DriveAction::LeaveSlot(next) => {
+                recorded.partition_hash == Some(next.partition_hash)
+                    && recorded.leaves_ledger_for(next)
+            }
+            DriveAction::Reset {
+                assignment: next,
+                replaces,
+            } => {
+                recorded.partition_hash != Some(next.partition_hash)
+                    && recorded.partition_hash.is_some() == *replaces
+            }
+            DriveAction::Release => recorded.partition_hash.is_some(),
+        };
+        if !current_matches_record || !action_matches_record {
+            return Err(self.drive_fault(
+                "verify the drive action",
+                eyre!(
+                    "action {action:?} does not match assignment {assignment:?} and recorded \
+                     partition/slot ({:?}, {:?}, {:?})",
+                    recorded.partition_hash,
+                    recorded.ledger,
+                    recorded.slot
+                ),
+            ));
+        }
+
+        match action {
+            DriveAction::Idle => unreachable!("rejected above"),
+            DriveAction::Keep(next) => {
+                if stamp_v2 {
+                    self.store_assignment(assignment, Some(next), height, true)
+                        .map_err(|cause| self.drive_fault("rewrite packing params as v2", cause))?;
+                } else {
+                    *assignment = Some(next);
+                }
+                Ok(if parked { Held::Adopted } else { Held::Kept })
+            }
+            DriveAction::GainLedger(next) => {
+                self.store_assignment(assignment, Some(next), height, stamp_v2)
+                    .map_err(|cause| {
+                        self.drive_fault("store the capacity-to-ledger assignment", cause)
+                    })?;
+                Ok(if parked {
+                    Held::Adopted
+                } else {
+                    Held::GainedLedger
+                })
+            }
+            DriveAction::LeaveSlot(next) => self
+                .leave_slot_locked(assignment, next, height, stamp_v2)
+                .map(Held::LeftSlot),
+            DriveAction::Reset {
+                assignment: next, ..
+            } => self
+                .reset_drive_transition(
+                    assignment,
+                    Some(next),
+                    height,
+                    stamp_v2,
+                    "wipe and install a new partition",
+                )
+                .map(Held::Reset),
+            DriveAction::Release => self
+                .reset_drive_transition(
+                    assignment,
+                    None,
+                    height,
+                    stamp_v2,
+                    "wipe a released partition",
+                )
+                .map(Held::Released),
+        }
+    }
+
+    /// Reset and store an action selected by the verdict.
+    fn reset_drive_transition(
+        &self,
+        assignment: &mut Option<PartitionAssignment>,
         next: Option<PartitionAssignment>,
         height: u64,
         stamp_v2: bool,
-        epoch_indexed: bool,
-    ) -> Result<Held, DriveFault> {
-        let Some(next) = next else {
-            if !epoch_indexed {
-                return Ok(Held::Deferred);
-            }
-            let interval = self
-                .reset_locked(assignment, None, height, stamp_v2)
-                .map_err(|err| self.drive_fault("wipe a released partition", err))?;
-            return Ok(Held::Released(interval));
-        };
-        let reset = |this: &Self, assignment: &mut Option<PartitionAssignment>| {
-            this.reset_locked(assignment, Some(next), height, stamp_v2)
-                .map_err(|err| this.drive_fault("wipe and install a new partition", err))
-                .map(Held::Reset)
-        };
-        let stamp = |this: &Self, assignment: &mut Option<PartitionAssignment>| {
-            this.store_assignment(assignment, Some(next), height, true)
-                .map_err(|err| this.drive_fault("rewrite packing params as v2", err))
-        };
-        match *assignment {
-            Some(current) if current.partition_hash == next.partition_hash => {
-                if (current.ledger_id, current.slot_index) == (next.ledger_id, next.slot_index) {
-                    // A stamp records this epoch as the trusted height; an
-                    // epoch not in the index (or orphaned) must not.
-                    if stamp_v2 && epoch_indexed {
-                        stamp(self, assignment)?;
-                    }
-                    Ok(Held::Kept)
-                } else if current.ledger_id.is_some() {
-                    if !epoch_indexed {
-                        return Ok(Held::Deferred);
-                    }
-                    self.leave_slot_locked(assignment, next, height, stamp_v2)
-                        .map_err(|err| {
-                            self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
-                        })
-                        .map(Held::LeftSlot)
-                } else {
-                    // Capacity gaining a ledger keeps the bytes.
-                    self.store_assignment(assignment, Some(next), height, stamp_v2)
-                        .map_err(|err| {
-                            self.drive_fault("store the capacity-to-ledger assignment", err)
-                        })?;
-                    Ok(Held::GainedLedger)
-                }
-            }
-            // Another partition replaces the one held.
-            Some(_) if !epoch_indexed => Ok(Held::Deferred),
-            Some(_) => reset(self, assignment),
-            None => {
-                let recorded = Some(*self.recorded_params.read().unwrap())
-                    .filter(|params| params.partition_hash == Some(next.partition_hash));
-                match recorded {
-                    Some(params) if params.records(&next) => {
-                        // Take back the recorded slot without a reset. Open
-                        // refused submodule files that disagree. A required
-                        // stamp installs `next` only once it is stored.
-                        if stamp_v2 && epoch_indexed {
-                            stamp(self, assignment)?;
-                        } else {
-                            *assignment = Some(next);
-                        }
-                        Ok(Held::Adopted)
-                    }
-                    Some(params) if params.ledger.is_none() => {
-                        // Capacity gaining a ledger keeps the bytes.
-                        self.store_assignment(assignment, Some(next), height, stamp_v2)
-                            .map_err(|err| {
-                                self.drive_fault("store the held partition's ledger slot", err)
-                            })?;
-                        Ok(Held::Adopted)
-                    }
-                    // Leaving a ledger: the data belongs to the old slot,
-                    // the entropy to the partition.
-                    Some(_) if !epoch_indexed => Ok(Held::Deferred),
-                    Some(_) => self
-                        .leave_slot_locked(assignment, next, height, stamp_v2)
-                        .map_err(|err| {
-                            self.drive_fault("leave the ledger slot (keep-entropy reset)", err)
-                        })
-                        .map(Held::LeftSlot),
-                    // A file that records another partition loses it; one
-                    // that records none (an empty drive) loses nothing.
-                    None if !epoch_indexed
-                        && self
-                            .recorded_params
-                            .read()
-                            .unwrap()
-                            .partition_hash
-                            .is_some() =>
-                    {
-                        Ok(Held::Deferred)
-                    }
-                    None => reset(self, assignment),
-                }
-            }
+        operation: &'static str,
+    ) -> Result<Interval<PartitionChunkOffset>, DriveFault> {
+        #[cfg(test)]
+        self.note_sync_lock_probe();
+        let _sync = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
+        match self.reset_in_sync(assignment, next, height, stamp_v2) {
+            Ok(interval) => Ok(interval),
+            Err(cause) => self.drive_fault_under_lock(self.drive_fault(operation, cause)),
         }
     }
 
@@ -4643,10 +4669,6 @@ impl StorageModule {
     /// other span becomes `Uninitialized` and loses the old slot's index rows.
     /// Returns the module's `Uninitialized` spans: the only offsets to pack.
     ///
-    /// Refuses, changing nothing, when `next` names another partition than
-    /// the one this module holds in memory or, when parked, records in its
-    /// file. A different partition takes [`Self::reset_with_assignment`].
-    ///
     /// No reset marker. The new assignment is stored after the
     /// `Uninitialized` image is durable and the old rows are gone, so the file
     /// names the old slot until then. A crash before the file names the new
@@ -4656,36 +4678,15 @@ impl StorageModule {
     /// verdict adopts it without repeating the exit, the old data is already
     /// `Uninitialized`, and open drops any leftover rows.
     ///
-    /// Lock order matches [`Self::reset_with_assignment`].
-    pub fn reset_keep_entropy_with_assignment(
-        &self,
-        next: PartitionAssignment,
-        update_height: u64,
-    ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
-        let mut assignment = self.partition_assignment.write().unwrap();
-        let held = match *assignment {
-            Some(current) => Some(current.partition_hash),
-            None => self.recorded_params.read().unwrap().partition_hash,
-        };
-        ensure!(
-            held == Some(next.partition_hash),
-            "keep-entropy reset refused: module {} holds partition {:?}, not {}",
-            self.id,
-            held,
-            next.partition_hash
-        );
-        self.leave_slot_locked(&mut assignment, next, update_height, true)
-    }
-
     /// The caller holds the assignment write lock and has checked that `next`
     /// keeps the partition.
     ///
     /// On success the caller packs every `Uninitialized` span, which covers
     /// the retries and checksum repairs queued before the exit, so those are
     /// removed. An entry queued during the exit stays queued for the service
-    /// tick. An error is returned as is: the assignment paths stop the node
-    /// on it. If the file still names the old slot, the service repeats the
-    /// exit after restart when the verdict still asks for the move; if the
+    /// tick. A fault stops the node under the lock that blocks the affected
+    /// writers. If the file still names the old slot, the service repeats the
+    /// exit after restart when the verdict still asks for the move. If the
     /// rename already named the new slot, the verdict adopts it.
     fn leave_slot_locked(
         &self,
@@ -4693,24 +4694,41 @@ impl StorageModule {
         next: PartitionAssignment,
         update_height: u64,
         may_stamp: bool,
-    ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
+    ) -> Result<Vec<Interval<PartitionChunkOffset>>, DriveFault> {
         #[cfg(test)]
         if let Some(hook) = BEFORE_KEEP_ENTROPY_RELABEL.with(std::cell::Cell::take) {
             hook(self);
         }
-        // `queued` is what the relabel read, in its own sync section: those
+        // `queued` is what the relabel reads in the sync section: those
         // offsets are now `Uninitialized` and packed by the caller. An entry
         // queued outside it (drained and requeued by a checksum confirm, a
         // cut or a failed pack after the relabel) is not, so it stays queued.
-        let (spans, queued) = self.uninitialize_keeping_entropy()?;
+        #[cfg(test)]
+        self.note_sync_lock_probe();
+        let sync = self.lock_sync();
+        let _abort = AbortOnTransitionPanic(self);
+        let queued = match self.uninitialize_keeping_entropy_in_sync(&sync) {
+            Ok(queued) => queued,
+            Err(cause) => self.drive_fault_under_lock(
+                self.drive_fault("leave the ledger slot (keep-entropy reset)", cause),
+            )?,
+        };
+        let uninitialized = {
+            let intervals = recover_read(&self.intervals);
+            self.intervals_matching(&intervals, ChunkType::Uninitialized)
+        };
+        let spans = self.clamp_spans_to_partition(uninitialized);
         #[cfg(test)]
         if let Some(hook) = AFTER_KEEP_ENTROPY_RELABEL.with(std::cell::Cell::take) {
             hook(self);
         }
-        self.store_assignment(assignment, Some(next), update_height, may_stamp)?;
+        if let Err(cause) = self.store_assignment(assignment, Some(next), update_height, may_stamp)
+        {
+            self.drive_fault_under_lock(
+                self.drive_fault("leave the ledger slot (keep-entropy reset)", cause),
+            )?;
+        }
         let (suspects, repairs, retries) = queued;
-        let _sync = self.lock_sync();
-        let _abort = AbortOnTransitionPanic(self);
         recover_mutex(&self.crc_suspects).retain(|offset| !suspects.contains(offset));
         recover_mutex(&self.crc_repairs).retain(|offset| !repairs.contains(offset));
         let mut packing = recover_mutex(&self.packing_retries);
@@ -4742,7 +4760,8 @@ impl StorageModule {
     ///    point writes a proof row and flips the label to `Data` under that
     ///    same lock. Open's `reconcile_presence` still checks this on every
     ///    load; it is not repeated here, where it would scan every entropy
-    ///    row while the assignment and sync locks block mining and the lane.
+    ///    row while the assignment and sync locks block new mining work and
+    ///    the lane.
     /// 4. Tx coverage, data-root placements and infos, and body jobs are
     ///    dropped over the whole module, `Entropy` included: a row under
     ///    `Entropy` names the old slot's tx, and a data write funded by it
@@ -4751,16 +4770,11 @@ impl StorageModule {
     ///    from the old rows before step 4 cannot commit; one that starts
     ///    after finds no row.
     ///
-    /// Also returns the checksum suspects, repairs and packing retries this
-    /// call read in its sync section, for the caller to drop once the new
-    /// assignment is stored.
-    fn uninitialize_keeping_entropy(
+    /// Keep entropy while the caller holds `sync_in_progress`.
+    fn uninitialize_keeping_entropy_in_sync(
         &self,
-    ) -> eyre::Result<(Vec<Interval<PartitionChunkOffset>>, QueuedRepairs)> {
-        #[cfg(test)]
-        self.note_sync_lock_probe();
-        let sync = self.lock_sync();
-        let _abort = AbortOnTransitionPanic(self);
+        sync: &std::sync::MutexGuard<'_, ()>,
+    ) -> eyre::Result<QueuedRepairs> {
         // Nothing is changed yet, so a failure here leaves no flag behind.
         #[cfg(any(test, feature = "test-utils"))]
         if self.reset_fail_next.swap(false, Ordering::SeqCst) {
@@ -4813,7 +4827,7 @@ impl StorageModule {
         // on-disk mask). A failed publish restores the labels, and the
         // durable point must still own those bytes then.
         if !spans.is_empty() {
-            self.publish_uninitialized_spans(&sync, &spans, &BTreeSet::new())?;
+            self.publish_uninitialized_spans(sync, &spans, &BTreeSet::new())?;
         }
         // The new `Uninitialized` offsets lose their checksums below. Clear
         // the flag only now: a failed publish changed nothing and keeps the
@@ -4852,15 +4866,7 @@ impl StorageModule {
 
         self.clear_pending_for_reset();
         self.fail_queued_sweeps();
-        drop(sync);
-
-        // Before finality the physical suffix remains available for a reorg,
-        // but a new packing job must use the current logical partition size.
-        let uninitialized = {
-            let intervals = recover_read(&self.intervals);
-            self.intervals_matching(&intervals, ChunkType::Uninitialized)
-        };
-        Ok((self.clamp_spans_to_partition(uninitialized), queued))
+        Ok(queued)
     }
 
     /// Returns whether the given chunk offset falls within this StorageModules assigned range
@@ -11375,6 +11381,18 @@ mod tests {
         }
     }
 
+    fn leave_slot(
+        module: &StorageModule,
+        next: PartitionAssignment,
+        height: u64,
+    ) -> Result<Vec<Interval<PartitionChunkOffset>>, DriveFault> {
+        module.return_drive_faults_for_test(true);
+        match module.hold(DriveAction::LeaveSlot(next), height, true)? {
+            Held::LeftSlot(spans) => Ok(spans),
+            held => panic!("leave-slot action returned {held:?}"),
+        }
+    }
+
     fn one_span(
         last: u32,
         path: impl Into<PathBuf>,
@@ -14908,7 +14926,7 @@ mod tests {
         assert_eq!(storage.rollback_ledger_range(other, &orphaned, &[])?, None);
 
         assert!(matches!(
-            storage.hold(Some(held), 0, false, true)?,
+            storage.hold(DriveAction::Keep(held), 0, false)?,
             Held::Adopted
         ));
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
@@ -15275,7 +15293,7 @@ mod tests {
         let mut metas = metas;
         let next = publish_slot_one(&storage);
 
-        let spans = storage.reset_keep_entropy_with_assignment(next, 7)?;
+        let spans = leave_slot(&storage, next, 7)?;
         assert_eq!(
             spans,
             vec![
@@ -15340,8 +15358,7 @@ mod tests {
         let intervals_before = fs::read(tmp.path().join("hdd0").join("intervals.json"))?;
         let params_before = fs::read(&params_path)?;
         let publish_before = storage.publish_generation.load(Ordering::SeqCst);
-        let again = storage.reset_keep_entropy_with_assignment(next, 7)?;
-        assert_eq!(again, spans);
+        assert_eq!(storage.hold(DriveAction::Keep(next), 7, false)?, Held::Kept);
         assert_eq!(
             storage.publish_generation.load(Ordering::SeqCst),
             publish_before,
@@ -15358,8 +15375,8 @@ mod tests {
         Ok(())
     }
 
-    /// A keep-entropy reset for another partition is refused and changes
-    /// nothing: that takes the full wipe.
+    /// A leave-slot action for another partition is a broken drive-state
+    /// invariant and changes nothing. Another partition needs a full wipe.
     #[test]
     fn keep_entropy_slot_exit_refuses_another_partition() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_refuse", 30)?;
@@ -15372,11 +15389,9 @@ mod tests {
         let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
         let params_before = fs::read(&params_path)?;
-        let err = storage
-            .reset_keep_entropy_with_assignment(other, 7)
-            .expect_err("another partition is refused");
+        let err = leave_slot(&storage, other, 7).expect_err("another partition is refused");
         assert!(
-            err.to_string().contains("keep-entropy reset refused"),
+            err.to_string().contains("verify the drive action failed"),
             "{err}"
         );
         assert_eq!(storage.partition_assignment(), Some(held));
@@ -15406,9 +15421,7 @@ mod tests {
         let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AfterKeepEntropyImage);
-        let err = storage
-            .reset_keep_entropy_with_assignment(next, 7)
-            .expect_err("the injected crash point");
+        let err = leave_slot(&storage, next, 7).expect_err("the injected crash point");
         assert!(
             format!("{err:#}").contains("AfterKeepEntropyImage"),
             "{err:#}"
@@ -15430,7 +15443,7 @@ mod tests {
         let mut info = crc_hold_info(tmp.path());
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
-        storage.reset_keep_entropy_with_assignment(next, 8)?;
+        leave_slot(&storage, next, 8)?;
         assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
         assert_eq!(
             storage.get_intervals(ChunkType::Uninitialized),
@@ -15453,7 +15466,7 @@ mod tests {
             slot_index: None,
             ..held
         };
-        let spans = storage.reset_keep_entropy_with_assignment(capacity, 100)?;
+        let spans = leave_slot(&storage, capacity, 100)?;
         assert_eq!(spans, vec![partition_chunk_offset_ii!(0, 0)]);
         assert_slot_exited(&storage, &entropy, &metas, data_root, capacity)?;
         drop(storage);
@@ -15471,7 +15484,7 @@ mod tests {
         mark_interrupted(&storage, 3);
         assert_eq!(live_label(&storage, 3), Some(ChunkType::Interrupted));
         let next = publish_slot_one(&storage);
-        let spans = storage.reset_keep_entropy_with_assignment(next, 7)?;
+        let spans = leave_slot(&storage, next, 7)?;
         assert_eq!(
             spans,
             vec![
@@ -15499,8 +15512,8 @@ mod tests {
         );
     }
 
-    /// A parked module (no assignment in memory) leaves its slot for the
-    /// partition its file records. Another partition is refused.
+    /// A parked module leaves its slot for the partition its file records.
+    /// Another partition is a broken drive-state invariant.
     #[test]
     fn parked_module_slot_exit_uses_the_recorded_partition() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_parked", 30)?;
@@ -15511,17 +15524,15 @@ mod tests {
             partition_hash: H256::repeat_byte(0x98),
             ..next
         };
-        let err = storage
-            .reset_keep_entropy_with_assignment(other, 7)
-            .expect_err("another partition is refused");
+        let err = leave_slot(&storage, other, 7).expect_err("another partition is refused");
         assert!(
-            err.to_string().contains("keep-entropy reset refused"),
+            err.to_string().contains("verify the drive action failed"),
             "{err}"
         );
         assert_eq!(storage.partition_assignment(), None);
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
 
-        let spans = storage.reset_keep_entropy_with_assignment(next, 7)?;
+        let spans = leave_slot(&storage, next, 7)?;
         assert_eq!(spans, vec![partition_chunk_offset_ii!(0, 0)]);
         assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
         drop(storage);
@@ -15576,9 +15587,7 @@ mod tests {
         let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AssignmentFileWritten);
-        let err = storage
-            .reset_keep_entropy_with_assignment(next, 7)
-            .expect_err("the store fails after the rename");
+        let err = leave_slot(&storage, next, 7).expect_err("the store fails after the rename");
         assert!(
             format!("{err:#}").contains("AssignmentFileWritten"),
             "{err:#}"
@@ -15594,7 +15603,7 @@ mod tests {
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
         assert!(matches!(
-            storage.hold(Some(next), 8, false, true)?,
+            storage.hold(DriveAction::Keep(next), 8, false)?,
             Held::Adopted
         ));
         assert_eq!(storage.partition_assignment(), Some(next));
@@ -15614,7 +15623,7 @@ mod tests {
         let held = storage.partition_assignment().expect("assigned");
         assert!(!storage.recorded_params().is_v2());
         assert!(matches!(
-            storage.hold(Some(held), 40, true, false)?,
+            storage.hold(DriveAction::Keep(held), 40, false)?,
             Held::Kept
         ));
         assert!(
@@ -15622,7 +15631,7 @@ mod tests {
             "stamped at an unindexed epoch"
         );
         assert!(matches!(
-            storage.hold(Some(held), 40, true, true)?,
+            storage.hold(DriveAction::Keep(held), 40, true)?,
             Held::Kept
         ));
         assert_eq!(
@@ -15656,7 +15665,7 @@ mod tests {
             ..held
         };
         assert!(matches!(
-            storage.hold(Some(capacity), 50, false, true)?,
+            storage.hold(DriveAction::LeaveSlot(capacity), 50, false)?,
             Held::LeftSlot(_)
         ));
         let recorded = storage.recorded_params();
@@ -15716,8 +15725,9 @@ mod tests {
         let storage = StorageModule::new(&info, &config)?;
         storage.set_chain_identity(H256::repeat_byte(0x9E));
         storage.fail_next_sync_at(SyncFailurePoint::AssignmentStore);
+        storage.return_drive_faults_for_test(true);
         let err = storage
-            .hold(Some(held), 8, true, true)
+            .hold(DriveAction::Keep(held), 8, true)
             .expect_err("the stamp fails");
         assert!(
             err.to_string().contains("rewrite packing params as v2"),
@@ -15755,7 +15765,14 @@ mod tests {
         assert_eq!(storage.recorded_params().partition_hash, None);
         assert!(!storage.recorded_params().is_v2(), "a fresh file is v1");
         assert!(matches!(
-            storage.hold(Some(placed), 10, false, true)?,
+            storage.hold(
+                DriveAction::Reset {
+                    assignment: placed,
+                    replaces: false,
+                },
+                10,
+                false,
+            )?,
             Held::Reset(_)
         ));
         let recorded = storage.recorded_params();
@@ -15778,7 +15795,7 @@ mod tests {
             identity: &identity,
         });
         assert_eq!(verdict.decisions[0].verdict, DriveVerdict::Released);
-        assert_eq!(verdict.decisions[0].action, DriveAction::Clear);
+        assert_eq!(verdict.decisions[0].action, DriveAction::Release);
         drop(storage);
         drop(tmp);
         Ok(())
@@ -15806,7 +15823,7 @@ mod tests {
             ..held
         };
         assert!(matches!(
-            storage.hold(Some(capacity), 50, false, true)?,
+            storage.hold(DriveAction::LeaveSlot(capacity), 50, false)?,
             Held::LeftSlot(_)
         ));
         let recorded = storage.recorded_params();
@@ -15857,7 +15874,7 @@ mod tests {
             slot_index: None,
             ..held
         };
-        let spans = storage.reset_keep_entropy_with_assignment(capacity, 100)?;
+        let spans = leave_slot(&storage, capacity, 100)?;
         assert!(
             span_covers(&spans, 1),
             "the earlier repair is in the exit's spans: {spans:?}"
@@ -15900,8 +15917,7 @@ mod tests {
         }
         assert!(storage.chunk_crc_complete_for_test());
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
-        let err = storage
-            .reset_keep_entropy_with_assignment(publish_slot_one(&storage), 7)
+        let err = leave_slot(&storage, publish_slot_one(&storage), 7)
             .expect_err("the interval publish fails");
         assert!(
             storage.chunk_crc_complete_for_test(),
@@ -15947,8 +15963,7 @@ mod tests {
         storage.force_sync_pending_chunks()?;
         let row_before = storage.offset_meta_for_test(PartitionChunkOffset::from(0))?;
         storage.fail_sync_after(SyncFailurePoint::BeforeIntervalImageCommit, 1);
-        let err = storage
-            .reset_keep_entropy_with_assignment(submit_slot(&config, hash, 1), 7)
+        let err = leave_slot(&storage, submit_slot(&config, hash, 1), 7)
             .expect_err("the second interval commit fails");
         assert!(
             format!("{err:#}").contains("BeforeIntervalImageCommit"),
@@ -15987,9 +16002,7 @@ mod tests {
         let _ = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AfterKeepEntropyImage);
-        let err = storage
-            .reset_keep_entropy_with_assignment(next, 7)
-            .expect_err("the exit stops after its image");
+        let err = leave_slot(&storage, next, 7).expect_err("the exit stops after its image");
         assert!(
             format!("{err:#}").contains("AfterKeepEntropyImage"),
             "{err:#}"
@@ -16000,7 +16013,7 @@ mod tests {
             "the row clear ran early"
         );
 
-        storage.reset_keep_entropy_with_assignment(next, 8)?;
+        leave_slot(&storage, next, 8)?;
         assert!(
             data_path_at(&storage, 0)?.is_none(),
             "the retry left the proof row"
@@ -16235,7 +16248,7 @@ mod tests {
         recover_mutex(&storage.crc_suspects).insert(PartitionChunkOffset::from(1));
         BEFORE_KEEP_ENTROPY_RELABEL.with(|hook| hook.set(Some(drain_suspects)));
         AFTER_KEEP_ENTROPY_RELABEL.with(|hook| hook.set(Some(requeue_suspect)));
-        storage.reset_keep_entropy_with_assignment(publish_slot_one(&storage), 7)?;
+        leave_slot(&storage, publish_slot_one(&storage), 7)?;
         assert_eq!(live_label(&storage, 1), Some(ChunkType::Entropy));
         assert!(
             recover_mutex(&storage.crc_suspects).contains(&PartitionChunkOffset::from(1)),
@@ -21640,8 +21653,7 @@ mod tests {
             ..current
         };
 
-        let err = storage
-            .reset_keep_entropy_with_assignment(capacity, 9)
+        let err = leave_slot(&storage, capacity, 9)
             .expect_err("the capacity store is the injected failure");
         assert!(err.to_string().contains("AssignmentStore"), "{err}");
         assert!(!storage.reset_incomplete(), "a slot exit sets no wipe flag");
@@ -21663,7 +21675,7 @@ mod tests {
             Some(ChunkType::Uninitialized)
         );
 
-        let finished = storage.reset_keep_entropy_with_assignment(capacity, 9)?;
+        let finished = leave_slot(&storage, capacity, 9)?;
         assert_eq!(finished, vec![partition_chunk_offset_ii!(0, 3)]);
         assert!(!storage.reset_incomplete());
         let (_, submodule) = storage.get_submodule_for_offset(offset)?;
@@ -23378,7 +23390,7 @@ mod tests {
                 &module_info(&sub, Some(submit_slot(&config, hash, 0))),
                 &config,
             )?;
-            exited.reset_keep_entropy_with_assignment(leave_ledger(&config, hash), 0)?;
+            leave_slot(&exited, leave_ledger(&config, hash), 0)?;
             assert_eq!(
                 exited.get_chunk_type(&PartitionChunkOffset::from(0)),
                 Some(ChunkType::Entropy),
@@ -23458,7 +23470,7 @@ mod tests {
             &module_info(&sub, Some(submit_slot(&config, hash, 0))),
             &config,
         )?;
-        exited.reset_keep_entropy_with_assignment(leave_ledger(&config, hash), 0)?;
+        leave_slot(&exited, leave_ledger(&config, hash), 0)?;
         assert_eq!(
             exited.get_chunk_type(&PartitionChunkOffset::from(0)),
             Some(ChunkType::Entropy),
@@ -23679,10 +23691,7 @@ mod tests {
             seed_labeled_data(&config, &sub, assignment(&config, hash, submit, Some(0)))?;
             // Open never changes what a drive holds; the runtime exit does.
             let opened = StorageModule::new(&one_span(3, &sub, None), &config)?;
-            opened.reset_keep_entropy_with_assignment(
-                assignment(&config, hash, submit, Some(1)),
-                0,
-            )?;
+            leave_slot(&opened, assignment(&config, hash, submit, Some(1)), 0)?;
             assert_wiped(&opened, &sub, "same hash, new slot")?;
             let loaded = PackingParams::from_toml(sub.join(PACKING_PARAMS_FILE_NAME))?;
             assert_eq!(loaded.slot, Some(1));
@@ -23694,10 +23703,7 @@ mod tests {
             seed_labeled_data(&config, &sub, assignment(&config, hash, submit, Some(0)))?;
             // Open never changes what a drive holds; the runtime exit does.
             let opened = StorageModule::new(&one_span(3, &sub, None), &config)?;
-            opened.reset_keep_entropy_with_assignment(
-                assignment(&config, hash, publish, Some(0)),
-                0,
-            )?;
+            leave_slot(&opened, assignment(&config, hash, publish, Some(0)), 0)?;
             assert_wiped(&opened, &sub, "submit to publish")?;
             drop(opened);
 
@@ -23705,7 +23711,7 @@ mod tests {
             seed_labeled_data(&config, &sub, assignment(&config, hash, submit, Some(0)))?;
             // Open never changes what a drive holds; the runtime exit does.
             let opened = StorageModule::new(&one_span(3, &sub, None), &config)?;
-            opened.reset_keep_entropy_with_assignment(assignment(&config, hash, None, None), 0)?;
+            leave_slot(&opened, assignment(&config, hash, None, None), 0)?;
             assert_wiped(&opened, &sub, "ledger to capacity")?;
             let loaded = PackingParams::from_toml(sub.join(PACKING_PARAMS_FILE_NAME))?;
             assert_eq!(loaded.ledger, None);
@@ -23765,10 +23771,7 @@ mod tests {
             seed_labeled_data(&config, &sub, assignment(&config, hash, submit, Some(0)))?;
             // Open never changes what a drive holds; the runtime exit does.
             let opened = StorageModule::new(&one_span(3, &sub, None), &config)?;
-            opened.reset_keep_entropy_with_assignment(
-                assignment(&config, hash, submit, Some(1)),
-                0,
-            )?;
+            leave_slot(&opened, assignment(&config, hash, submit, Some(1)), 0)?;
             assert_wiped(&opened, &sub, "same-hash slot change")?;
             assert!(
                 !opened.is_data_chunk_persisted_at(offset),
