@@ -107,9 +107,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
             let storage_module_clone = storage_module.clone();
             let stop_flag = Arc::clone(&stop);
             let chain_id = self.packing_config.chain_id;
-            let entropy_iterations = match packing {
-                PartitionPacking::Sha256Matrix { iterations } => iterations,
-            };
+            let entropy_iterations = packing.iterations();
             let runtime_handle = self.runtime_handle.clone();
             let packers = Arc::clone(&self.packers);
             let packer_capacity = self.packing_config.max_chunks;

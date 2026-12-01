@@ -201,14 +201,13 @@ impl RemotePackingStrategy {
 
         // The iteration count stays in the old field. `sha256Matrix` omits
         // `packing_format` so an old worker still accepts the request.
-        let PartitionPacking::Sha256Matrix { iterations } = packing;
         let request = RemotePackingRequest {
             mining_address,
             partition_hash,
             chunk_range: current_chunk_range,
             chain_id: self.packing_config.chain_id,
             chunk_size: self.config.consensus.chunk_size,
-            entropy_packing_iterations: iterations,
+            entropy_packing_iterations: packing.iterations(),
             packing_format: packing.format_tag(),
         };
 

@@ -202,9 +202,6 @@ impl TryFrom<PackedChunkWire> for PackedChunk {
 
 impl From<PackedChunk> for PackedChunkWire {
     fn from(chunk: PackedChunk) -> Self {
-        let PartitionPacking::Sha256Matrix {
-            iterations: packing_iterations,
-        } = chunk.packing;
         Self {
             data_root: chunk.data_root,
             data_size: chunk.data_size,
@@ -215,7 +212,7 @@ impl From<PackedChunk> for PackedChunkWire {
             tx_offset: chunk.tx_offset,
             partition_hash: chunk.partition_hash,
             packing_format: Some(chunk.packing.format_tag()),
-            packing_iterations,
+            packing_iterations: chunk.packing.iterations(),
         }
     }
 }

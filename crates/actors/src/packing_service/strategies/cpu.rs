@@ -244,9 +244,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
         packing: PartitionPacking,
     ) -> Result<(), String> {
         let range_start = *chunk_range.0.start();
-        let iterations = match packing {
-            PartitionPacking::Sha256Matrix { iterations } => iterations,
-        };
+        let iterations = packing.iterations();
 
         #[cfg(test)]
         {

@@ -62,19 +62,15 @@ pub fn compute_entropy(
     out_entropy_chunk: &mut Vec<u8>,
     chain_id: u64,
 ) {
-    match packing {
-        PartitionPacking::Sha256Matrix { iterations } => {
-            capacity_single::compute_entropy_chunk(
-                mining_address,
-                partition_offset,
-                partition_hash.0,
-                iterations,
-                chunk_size,
-                out_entropy_chunk,
-                chain_id,
-            );
-        }
-    }
+    capacity_single::compute_entropy_chunk(
+        mining_address,
+        partition_offset,
+        partition_hash.0,
+        packing.iterations(),
+        chunk_size,
+        out_entropy_chunk,
+        chain_id,
+    );
 }
 
 /// Unpacks a PackedChunk using the supplied entropy, returning *just the unpacked data*.

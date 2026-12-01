@@ -46,6 +46,13 @@ impl PartitionPacking {
             }),
         }
     }
+
+    /// Difficulty of this packing. The inverse of [`Self::from_flat`].
+    pub fn iterations(&self) -> u32 {
+        match self {
+            Self::Sha256Matrix { iterations } => *iterations,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +78,14 @@ mod tests {
     fn partition_packing_rejects_unknown_format() {
         let value = json!({"format": "vde", "layers": 264});
         assert!(serde_json::from_value::<PartitionPacking>(value).is_err());
+    }
+
+    #[test]
+    fn iterations_is_the_flat_difficulty() {
+        let packing = PartitionPacking::from_flat(PackingFormatTag::Sha256Matrix, 66_000_000)
+            .expect("non-zero difficulty");
+        assert_eq!(packing.iterations(), 66_000_000);
+        assert_eq!(packing.format_tag(), PackingFormatTag::Sha256Matrix);
     }
 
     #[test]
