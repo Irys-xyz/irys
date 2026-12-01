@@ -186,23 +186,37 @@ pub(crate) fn remove_dir(
 /// than `device` is an error, and nothing in it is deleted. Returns the sum of the lengths of the
 /// files whose last hard link this removed.
 pub(crate) fn remove_entries(dir: &OwnedFd, device: u64) -> io::Result<u64> {
+    remove_listed_entries(dir, device, entry_names(dir)?)
+}
+
+fn remove_listed_entries(dir: &OwnedFd, device: u64, names: Vec<CString>) -> io::Result<u64> {
     let mut bytes = 0;
-    for name in entry_names(dir)? {
-        let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            let Some(child) = open_real_dir(dir, &name, device)? else {
-                return Err(io::Error::other(format!(
-                    "{name:?} is a mount point, or is not a directory any more"
-                )));
-            };
-            bytes += remove_dir(dir, &name, &child, device)?;
-        } else {
-            rustix::fs::unlinkat(dir, &name, AtFlags::empty())?;
-            // The bytes of a file with another hard link stay in use. When all its links are in
-            // the cache, the last one to go has a link count of 1.
-            if stat_int::<_, u64>(stat.st_nlink) == 1 {
-                bytes += stat_int::<_, u64>(stat.st_size);
+    for name in names {
+        let result = (|| -> io::Result<u64> {
+            let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                let Some(child) = open_real_dir(dir, &name, device)? else {
+                    // A missing entry is harmless; a changed type or device is not.
+                    rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    return Err(io::Error::other(format!(
+                        "{name:?} is a mount point, or is not a directory any more"
+                    )));
+                };
+                remove_dir(dir, &name, &child, device)
+            } else {
+                rustix::fs::unlinkat(dir, &name, AtFlags::empty())?;
+                // Count bytes only when the last hard link goes.
+                Ok(if stat_int::<_, u64>(stat.st_nlink) == 1 {
+                    stat_int::<_, u64>(stat.st_size)
+                } else {
+                    0
+                })
             }
+        })();
+        match result {
+            Ok(removed) => bytes += removed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(bytes)
@@ -269,6 +283,24 @@ mod tests {
 
         assert_eq!(target.delete(&outside).unwrap(), None);
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn a_missing_listed_entry_does_not_stop_the_delete() {
+        let tmp = TempDirBuilder::new().build();
+        let target = TargetDir::open(tmp.path()).unwrap().unwrap();
+        let gone = tmp.path().join("a-gone");
+        let next = tmp.path().join("b-next");
+        fs::write(&gone, b"gone").unwrap();
+        fs::write(&next, b"next").unwrap();
+        let names = entry_names(target.fd()).unwrap();
+        fs::remove_file(&gone).unwrap();
+
+        assert_eq!(
+            remove_listed_entries(target.fd(), target.device, names).unwrap(),
+            4
+        );
+        assert!(!next.exists());
     }
 
     #[test]
