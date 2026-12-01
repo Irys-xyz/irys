@@ -1942,14 +1942,25 @@ where
             return error_response;
         }
         server.peer_list.set_is_online(&request.miner_address, true);
-        // Offload synchronous MDBX cache lookup (`chunk_is_held`) off the Actix worker thread.
+        // Acquire an announce permit on the async worker before queueing onto
+        // Actix's shared blocking threadpool so announcement bursts reject
+        // immediately instead of queuing behind blocking DB work.
+        let Ok(permit) =
+            Arc::clone(&server.data_handler.chunk_announce.announce_permits).try_acquire_owned()
+        else {
+            crate::metrics::record_chunk_announcement_capacity("concurrency");
+            crate::metrics::record_chunk_announcement_received("over_capacity");
+            return HttpResponse::Ok()
+                .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+        };
+        // Offload synchronous MDBX cache lookup (`announcement_is_held`) off the Actix worker thread.
         let data_handler = Arc::clone(&server.data_handler);
         let peer_id = request.peer_id;
         let announcement = request.data;
         let span = tracing::Span::current();
         let outcome = web::block(move || {
             let _entered = span.enter();
-            data_handler.handle_chunk_announcement(peer_id, announcement)
+            data_handler.handle_chunk_announcement_with_permit(peer_id, announcement, permit)
         })
         .await;
         match outcome {
