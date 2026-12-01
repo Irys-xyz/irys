@@ -68,7 +68,7 @@ Always run these checks and fix any issues:
 
 ### Toolchain
 
-Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang and pkg-config.
+Rust 1.97.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang and pkg-config.
 
 ### Environment Notes
 
@@ -78,8 +78,8 @@ Rust 1.93.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang and 
   build. `cargo xtask prune` runs that same deletion from the usage records, with no build. The
   prune deletes superseded test executables, and compilation units (binaries included) that no
   recent xtask run recorded, that the latest plain `cargo build` / `cargo run` does not use, and
-  that cargo has not written for a day. It also deletes `incremental/<crate>-<hash>/` caches that
-  rustc has not written for a day. The cache of a unit in use (a live usage record names the unit,
+  that cargo has not written for a day. It also deletes the sessions in `incremental/<crate>-<hash>/`
+  caches that rustc has not written for a day. The cache of a unit in use (a live usage record names the unit,
   or the latest plain `cargo build` / `cargo run` uses it) is kept at any age. With no live usage
   record, the age alone decides. A cargo target dir directly inside this one, such as
   `target/rust-analyzer`, has no usage records, so its caches are deleted by age alone: a crate
