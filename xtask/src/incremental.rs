@@ -275,7 +275,6 @@ fn is_unused(
 /// The last compile of one unit in use.
 struct Compile {
     /// The fingerprint file stems of the unit (`lib-irys_types`, `bin-irys`), with `_` for `-`.
-    /// A stem ends with the crate name.
     targets: Vec<String>,
     /// When cargo started rustc.
     started: SystemTime,
@@ -291,9 +290,26 @@ impl Compile {
         self.ended
             .is_none_or(|ended| self.started <= written && written <= ended)
             && self.targets.iter().any(|target| {
-                target
-                    .strip_suffix(crate_name)
-                    .is_some_and(|kind| kind.is_empty() || kind.ends_with('_'))
+                // Strip the full kind: a crate name can contain another crate's name.
+                const KINDS: &[&str] = &[
+                    "test_integration_test_",
+                    "test_example_",
+                    "test_bench_",
+                    "test_lib_",
+                    "test_bin_",
+                    "run_build_script_",
+                    "build_script_",
+                    "integration_test_",
+                    "example_",
+                    "bench_",
+                    "lib_",
+                    "bin_",
+                ];
+                KINDS
+                    .iter()
+                    .find_map(|kind| target.strip_prefix(kind))
+                    // An unknown cargo name cannot rule out this cache.
+                    .is_none_or(|name| name == crate_name)
             })
     }
 }
@@ -653,6 +669,40 @@ mod tests {
 
     fn day_ago() -> SystemTime {
         SystemTime::now() - DAY
+    }
+
+    #[test]
+    fn fingerprint_targets_match_the_whole_crate_name() {
+        let written = SystemTime::now();
+        for kind in [
+            "lib",
+            "bin",
+            "test-lib",
+            "test-bin",
+            "test-integration-test",
+            "test-bench",
+            "test-example",
+            "bench",
+            "example",
+            "build-script",
+            "run-build-script",
+        ] {
+            let compile = Compile {
+                targets: vec![format!("{kind}-irys_testing_utils").replace('-', "_")],
+                started: written,
+                ended: Some(written),
+            };
+            assert!(compile.wrote("irys_testing_utils", written), "{kind}");
+            assert!(!compile.wrote("irys_utils", written), "{kind}");
+            assert!(!compile.wrote("testing_utils", written), "{kind}");
+            assert!(!compile.wrote("utils", written), "{kind}");
+        }
+        let unknown = Compile {
+            targets: vec!["unknown_irys_testing_utils".into()],
+            started: written,
+            ended: Some(written),
+        };
+        assert!(unknown.wrote("irys_utils", written));
     }
 
     #[test]
