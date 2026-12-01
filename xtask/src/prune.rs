@@ -406,7 +406,7 @@ pub struct UnitPruneReport {
 /// rlib, rmeta, proc-macro shared object or executable, its `.d` and its `.dwo` files, plus its
 /// `.fingerprint/<name>-<hash>` dir. A unit is in use when a live usage record names one of its
 /// files, or when it is in the dependency closure of an artifact cargo uplifted into the profile
-/// dir (see [`uplifted_closure`]): that closure is what the latest plain `cargo build` or
+/// dir (see `closure_of_uplifted`): that closure is what the latest plain `cargo build` or
 /// `cargo run` uses, which no record covers. Any other unit is removed once cargo last wrote it, and
 /// any executable of it last ran, before `unused_before`. A build-script directory under `build/` follows the same rules.
 ///
@@ -442,7 +442,7 @@ pub fn prune_unused_units(
         return Ok(report);
     }
 
-    for recorded in recorded_profiles(target_dir, &used)? {
+    for recorded in recorded_profiles(target_dir, &used) {
         let profile = recorded.path;
         if recorded.unread {
             tracing::debug!(profile = %profile.display(), "skip profile: uplifted closure could not be read");
@@ -508,10 +508,7 @@ struct RecordedProfile {
 }
 
 /// Each profile directory that has a `deps/` file in `used`. `target_dir` is canonical.
-fn recorded_profiles(
-    target_dir: &Path,
-    used: &HashSet<PathBuf>,
-) -> io::Result<Vec<RecordedProfile>> {
+fn recorded_profiles(target_dir: &Path, used: &HashSet<PathBuf>) -> Vec<RecordedProfile> {
     let deps_dirs: HashSet<&Path> = used
         .iter()
         .filter_map(|p| p.parent())
@@ -548,7 +545,7 @@ fn recorded_profiles(
         // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
         // the uplifted roots alone would drop dependency units the graph would have kept.
         let mut unread = false;
-        let Some(uplifted) = closure_of_uplifted(&profile, target_dir, &mut unread)? else {
+        let Some(uplifted) = closure_of_uplifted(&profile, target_dir, &mut unread) else {
             tracing::debug!(
                 profile = %profile.display(),
                 "skip profile: fingerprint dir is not inside the target"
@@ -563,7 +560,7 @@ fn recorded_profiles(
             unread,
         });
     }
-    Ok(profiles)
+    profiles
 }
 
 /// What is known about the units in use in one profile directory.
@@ -588,7 +585,7 @@ pub(crate) fn units_in_use(
 ) -> io::Result<std::collections::HashMap<PathBuf, UnitsInUse>> {
     let used = live_usage(&target_dir.join(USAGE_DIR), target_dir, unused_before, None)?;
     let mut in_use = std::collections::HashMap::new();
-    for recorded in recorded_profiles(target_dir, &used)? {
+    for recorded in recorded_profiles(target_dir, &used) {
         let profile = recorded.path;
         let units = match recorded.uplifted.filter(|_| !recorded.unread) {
             Some(mut hashes) => {
@@ -660,17 +657,14 @@ fn prune_orphan_fingerprints(
 /// not resolve. The caller skips unit deletion for that profile: a closure of only the uplifted
 /// roots would drop dependency units the graph would have kept. A symlink that resolves inside
 /// `target_dir` is walked. A missing fingerprint directory still returns only the uplifted roots.
-pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<HashSet<String>>> {
-    closure_of_uplifted(profile, target_dir, &mut false)
-}
-
-/// [`uplifted_closure`]. `unread` is set when a file or directory of the closure could not be
-/// read: the closure can then lack units.
+///
+/// `unread` is set when a file or directory of the closure could not be read: the closure can then
+/// lack units.
 fn closure_of_uplifted(
     profile: &Path,
     target_dir: &Path,
     unread: &mut bool,
-) -> io::Result<Option<HashSet<String>>> {
+) -> Option<HashSet<String>> {
     use std::os::unix::fs::MetadataExt as _;
     // A directory that is missing or is a symlink has no files to read.
     let files_in = |dir: &Path, unread: &mut bool| match read_real_dir(dir) {
@@ -695,7 +689,13 @@ fn closure_of_uplifted(
     for dir in UNIT_DIRS {
         for path in files_in(&profile.join(dir), unread) {
             if let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(unit_id) {
-                let meta = fs::metadata(&path)?;
+                let meta = match fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        *unread |= e.kind() != io::ErrorKind::NotFound;
+                        continue;
+                    }
+                };
                 by_inode.insert((meta.dev(), meta.ino()), unit_hash(id).to_owned());
             }
         }
@@ -733,30 +733,37 @@ fn closure_of_uplifted(
                     fingerprints = %real.display(),
                     "fingerprint dir resolves outside the target dir"
                 );
-                return Ok(None);
+                return None;
             }
             Err(e) => {
                 tracing::debug!(
                     fingerprints = %fingerprints.display(),
                     "fingerprint dir does not resolve: {e}"
                 );
-                return Ok(None);
+                return None;
             }
         },
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // Without fingerprints cargo rebuilds everything anyway; still keep the roots.
-            return Ok(Some(roots.into_iter().collect()));
+            return Some(roots.into_iter().collect());
         }
-        Err(e) => return Err(e),
+        Err(_) => {
+            *unread = true;
+            return Some(roots.into_iter().collect());
+        }
     }
 
-    let unit_dirs: Vec<String> = match read_real_dir(&fingerprints)? {
-        Some(entries) => entries
+    let unit_dirs: Vec<String> = match read_real_dir(&fingerprints) {
+        Ok(Some(entries)) => entries
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect(),
         // The directory disappeared after the metadata check. Keep the roots.
-        None => return Ok(Some(roots.into_iter().collect())),
+        Ok(None) => return Some(roots.into_iter().collect()),
+        Err(_) => {
+            *unread = true;
+            return Some(roots.into_iter().collect());
+        }
     };
     // Unit hash -> its fingerprint dir, and fingerprint hash (as cargo writes it) -> unit hash.
     let dir_of: std::collections::HashMap<&str, &String> =
@@ -807,7 +814,7 @@ fn closure_of_uplifted(
             }
         }
     }
-    Ok(Some(closure))
+    Some(closure)
 }
 
 /// The `<hash>` of a `<name>-<hash>` unit id or dir name.
@@ -1662,6 +1669,33 @@ mod tests {
             assert!(!old.exists());
             assert!(!t.fingerprints().join("my-gw-00000000000000bb").exists());
             assert!(recent.exists());
+        }
+
+        #[test]
+        fn an_unreadable_fingerprint_dir_does_not_stop_the_next_profile() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let used = t.lib("used-00000000000000aa", "used.rs", HOUR);
+            let old = t.lib("old-00000000000000bb", "old.rs", 48 * HOUR);
+            let release = t.target().join("release/deps");
+            fs::create_dir_all(&release).unwrap();
+            let release_used = release.join(used.file_name().unwrap());
+            let release_old = release.join(old.file_name().unwrap());
+            fs::copy(&used, &release_used).unwrap();
+            fs::copy(&old, &release_old).unwrap();
+            age_file(&release_old, 48 * HOUR);
+            t.record(&[used, release_used]);
+            fs::create_dir_all(t.fingerprints()).unwrap();
+            fs::set_permissions(t.fingerprints(), fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = fs::read_dir(t.fingerprints()).is_err();
+            let report = unreadable.then(|| t.prune());
+            fs::set_permissions(t.fingerprints(), fs::Permissions::from_mode(0o755)).unwrap();
+            // Root can read mode 000 directories.
+            if let Some(report) = report {
+                assert_eq!(report.removed_units, 1);
+                assert!(old.exists());
+                assert!(!release_old.exists());
+            }
         }
 
         #[test]
