@@ -573,7 +573,8 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             // Coverage builds into llvm-cov's own target dir and cleans it on every run.
             let user_has_message_format =
                 args.iter().any(|a| a.starts_with("--cargo-message-format"));
-            let prune = !no_prune && !coverage && !user_has_message_format;
+            let collect = !coverage && !user_has_message_format;
+            let prune = !no_prune && collect;
             if !prune {
                 tracing::debug!(
                     no_prune,
@@ -582,7 +583,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                     "stale executable prune skipped"
                 );
             }
-            if prune {
+            if collect {
                 // Cargo's JSON names every executable this run built; diagnostics stay human.
                 nextest_args.push("--cargo-message-format".to_string());
                 nextest_args.push("json-render-diagnostics".to_string());
@@ -596,9 +597,9 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
 
             // Run nextest
             let run_started = SystemTime::now();
-            let test_result = if prune {
+            let test_result = if collect {
                 let (collected, result) = run_collecting(cmd!(sh, "cargo {nextest_args...}"))?;
-                if collected.build_succeeded {
+                if prune && collected.build_succeeded {
                     // Keyed by what selects the build, not by the generated config file's path.
                     record_run(
                         &format!("test {} {}", heap_profile, args.join(" ")),
@@ -624,7 +625,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                         unused_before,
                         run_lock,
                     );
-                } else {
+                } else if prune {
                     // A failed build reached only part of the graph: its record would be partial,
                     // and a prune against it would delete units the next build needs.
                     tracing::debug!("build did not succeed; usage record and prune skipped");
@@ -768,13 +769,12 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             let invocation = format!("check {}", args.join(" "));
             let args = with_workspace(args);
             println!("cargo check {}", args.join(" "));
+            let (args, collect) = with_cargo_json(args);
             run_cargo_then_prune(
-                cmd!(
-                    sh,
-                    "cargo check --message-format json-render-diagnostics {args...}"
-                ),
+                cmd!(sh, "cargo check {args...}"),
                 &invocation,
                 &prune,
+                collect,
             )?;
         }
         Commands::FullCheck { args, prune } => {
@@ -784,13 +784,12 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 "cargo check --all-features --all-targets {}",
                 args.join(" ")
             );
+            let (args, collect) = with_cargo_json(args);
             run_cargo_then_prune(
-                cmd!(
-                    sh,
-                    "cargo check --message-format json-render-diagnostics --all-features --all-targets {args...}"
-                ),
+                cmd!(sh, "cargo check --all-features --all-targets {args...}"),
                 &invocation,
                 &prune,
+                collect,
             )?;
         }
         Commands::FullBacon { args } => {
@@ -802,13 +801,15 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             println!("cargo clippy");
             let args = with_deny_warnings(args);
             let invocation = format!("clippy {}", args.join(" "));
+            let (args, collect) = with_cargo_json(args);
             run_cargo_then_prune(
                 cmd!(
                     sh,
-                    "cargo clippy --message-format json-render-diagnostics --workspace --tests --all-targets --locked {args...}"
+                    "cargo clippy --workspace --tests --all-targets --locked {args...}"
                 ),
                 &invocation,
                 &prune,
+                collect,
             )?;
         }
         Commands::Prune { window } => run_manual_prune(&window)?,
@@ -1410,31 +1411,48 @@ fn prune_after_run(
     report_prune(&executables, &units, &caches, true);
 }
 
+/// Collect cargo artifacts unless the user chose a message format.
+fn with_cargo_json(mut args: Vec<String>) -> (Vec<String>, bool) {
+    let collect = !args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--message-format" || arg.starts_with("--message-format="));
+    if collect {
+        args.splice(
+            0..0,
+            ["--message-format".into(), "json-render-diagnostics".into()],
+        );
+    }
+    (args, collect)
+}
+
 /// Record a successful cargo build, then prune. The shared lock covers the build. The prune takes
 /// the exclusive lock after that, same as [`prune_after_run`].
 fn run_cargo_then_prune(
     cmd: xshell::Cmd<'_>,
     invocation: &str,
     prune_args: &PruneArgs,
+    collect: bool,
 ) -> eyre::Result<()> {
     let run_started = SystemTime::now();
     let run_lock = lock_target_dir();
+    if !collect {
+        return cmd.remove_and_run().map_err(eyre::Report::from);
+    }
     let (collected, result) = run_collecting(cmd)?;
-    if collected.build_succeeded {
+    if collected.build_succeeded && !prune_args.no_prune {
         record_run(invocation, &collected.artifacts);
-        if !prune_args.no_prune {
-            let (keep_after, unused_before) = prune_deadlines(
-                run_started,
-                prune_args.window.prune_grace_minutes,
-                prune_args.window.prune_unused_days,
-            );
-            prune_after_run(
-                &collected.test_executables,
-                keep_after,
-                unused_before,
-                run_lock,
-            );
-        }
+        let (keep_after, unused_before) = prune_deadlines(
+            run_started,
+            prune_args.window.prune_grace_minutes,
+            prune_args.window.prune_unused_days,
+        );
+        prune_after_run(
+            &collected.test_executables,
+            keep_after,
+            unused_before,
+            run_lock,
+        );
     }
     result
 }
@@ -2175,6 +2193,27 @@ mod coverage_mismatch_tests {
         fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(unused.exists());
         assert!(!session.exists());
+    }
+
+    #[test]
+    fn cargo_json_collection_preserves_user_message_formats() {
+        for args in [
+            vec!["--message-format", "short"],
+            vec!["--message-format=json"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let (forwarded, collect) = with_cargo_json(args.clone());
+            assert!(!collect);
+            assert_eq!(forwarded, args);
+        }
+        let (args, collect) = with_cargo_json(vec!["--tests".into()]);
+        assert!(collect);
+        assert_eq!(
+            args,
+            ["--message-format", "json-render-diagnostics", "--tests"]
+        );
+        let (_, collect) = with_cargo_json(vec!["--".into(), "--message-format=short".into()]);
+        assert!(collect);
     }
 
     #[test]
