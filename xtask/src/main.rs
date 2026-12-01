@@ -1274,10 +1274,12 @@ const TEST_ONLY_MEMBERS: [&str; 1] = ["irys-chain-tests"];
 
 fn check_test_only_members(metadata: &cargo_metadata::Metadata) -> eyre::Result<()> {
     let mut wrong = Vec::new();
-    for package in metadata.workspace_packages() {
-        if !TEST_ONLY_MEMBERS.contains(&package.name.as_str()) {
-            continue;
-        }
+    let members = metadata.workspace_packages();
+    for name in TEST_ONLY_MEMBERS {
+        let package = members
+            .iter()
+            .find(|package| package.name.as_str() == name)
+            .ok_or_else(|| eyre::eyre!("test-only package is not a workspace member: {name}"))?;
         for dep in &package.dependencies {
             if dep.kind != cargo_metadata::DependencyKind::Development {
                 wrong.push(format!("{} -> {}", package.name, dep.name));
@@ -2193,6 +2195,29 @@ mod coverage_mismatch_tests {
         fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(unused.exists());
         assert!(!session.exists());
+    }
+
+    #[test]
+    fn test_only_packages_must_be_workspace_members() {
+        let id = "path+file:///workspace/tests#irys-chain-tests@0.1.0";
+        let mut metadata: cargo_metadata::Metadata = serde_json::from_value(serde_json::json!({
+            "packages": [{
+                "name": "irys-chain-tests", "version": "0.1.0", "id": id,
+                "dependencies": [], "targets": [], "features": {},
+                "manifest_path": "/workspace/tests/Cargo.toml"
+            }],
+            "workspace_members": [id], "workspace_root": "/workspace",
+            "target_directory": "/workspace/target", "version": 1
+        }))
+        .unwrap();
+        assert!(check_test_only_members(&metadata).is_ok());
+        // A dependency with this name is not enough.
+        metadata.workspace_members.clear();
+        let error = check_test_only_members(&metadata).unwrap_err().to_string();
+        assert!(error.contains("irys-chain-tests"), "{error}");
+        assert!(error.contains("not a workspace member"), "{error}");
+        metadata.packages.clear();
+        assert!(check_test_only_members(&metadata).is_err());
     }
 
     #[test]
