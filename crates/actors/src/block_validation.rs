@@ -5033,10 +5033,7 @@ fn poa_chunk_within_configured_len(
     block.miner_address = ?miner_address,
     poa.chunk_offset = ?poa.partition_chunk_offset,
     poa.partition_hash = ?poa.partition_hash,
-    packing = ?epoch_snapshot
-        .partition_assignments
-        .get_assignment(poa.partition_hash)
-        .map_or_else(|| PartitionPacking::legacy(config), |assignment| assignment.packing),
+    packing = tracing::field::Empty,
     config.chunk_size = ?config.chunk_size
 ), err)]
 pub fn poa_is_valid(
@@ -5203,8 +5200,10 @@ pub fn poa_is_valid(
             .map_err(out_of_chunk)?;
 
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
+        let packing = partition_assignment.packing;
+        tracing::Span::current().record("packing", tracing::field::debug(&packing));
         compute_entropy(
-            partition_assignment.packing,
+            packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
             poa.partition_hash,
@@ -5253,6 +5252,7 @@ pub fn poa_is_valid(
                 || PartitionPacking::legacy(config),
                 |assignment| assignment.packing,
             );
+        tracing::Span::current().record("packing", tracing::field::debug(&packing));
         compute_entropy(
             packing,
             *miner_address,
