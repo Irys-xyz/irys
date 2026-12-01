@@ -8,7 +8,8 @@ use irys_actors::{
 };
 use irys_database::DatabaseProviderTestExt as _;
 use irys_domain::{
-    BlockTree, BlockTreeReadGuard, ChunkType, PeerList, StorageModule, StorageModuleInfo,
+    BlockTree, BlockTreeReadGuard, ChainSyncState, ChunkType, PeerList, StorageModule,
+    StorageModuleInfo,
 };
 use irys_packing::{capacity_single::compute_entropy_chunk, packing_xor_vec_u8};
 use irys_testing_utils::TempDirBuilder;
@@ -188,6 +189,7 @@ impl DataSyncServiceTestHarness {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            ChainSyncState::new(false, false),
         );
 
         Self { inner, msg_rx: rx }
