@@ -1394,19 +1394,20 @@ fn refuse_labels_without_packing_params(params_path: &Path) -> eyre::Result<()> 
 /// the actual genesis hash, so this checks the version, chain id and miner.
 /// Startup checks the genesis hash before open.
 ///
-/// `Ok(None)` is a fresh module: the file is not there yet, and the caller
-/// writes it. A file that omits iterations or chunk size is filled in memory
-/// from consensus so the identity check can run. The caller writes that fill
-/// only after this returns. A mismatch leaves the directory unchanged.
+/// `Ok(None)` is a fresh module: the path has no directory entry yet, and the
+/// caller writes it. A file that omits iterations or chunk size is filled in
+/// memory from consensus so the identity check can run. The caller writes
+/// that fill only after this returns. A mismatch leaves the directory unchanged.
 fn validate_existing_packing_params(
     params_path: &Path,
     config: &Config,
 ) -> eyre::Result<Option<PackingParams>> {
-    if !params_path
-        .try_exists()
-        .wrap_err_with(|| format!("stat {}", params_path.display()))?
-    {
-        return Ok(None);
+    match fs::symlink_metadata(params_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {}
+        Err(err) => {
+            return Err(err).wrap_err_with(|| format!("stat {}", params_path.display()));
+        }
     }
     // A short or corrupt file is an open error. It must not abort the
     // process, and it must not follow a change to this directory.
@@ -19555,6 +19556,29 @@ mod tests {
             message.contains(&params_path.display().to_string()),
             "{message}"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_packing_params_symlink_is_an_error() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("dangling_packing_params")
+            .build();
+        let params_path = tmp.path().join(PACKING_PARAMS_FILE_NAME);
+        let target = tmp.path().join("missing_params.toml");
+        std::os::unix::fs::symlink(&target, &params_path)?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+
+        let err = validate_existing_packing_params(&params_path, &config)
+            .expect_err("a dangling packing params symlink must fail open");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&params_path.display().to_string()),
+            "{message}"
+        );
+        assert!(!target.exists(), "open must not create the symlink target");
+        assert!(fs::symlink_metadata(&params_path)?.file_type().is_symlink());
         Ok(())
     }
 
