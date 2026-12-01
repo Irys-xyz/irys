@@ -4029,22 +4029,47 @@ mod tests {
     /// The snapshot epoch heights of the partition assignment updates the
     /// storage modules received.
     fn drain_assignment_epoch_heights(h: &mut DiscardHarness) -> Vec<u64> {
-        let mut heights = vec![];
+        drain_assignment_epochs(h)
+            .into_iter()
+            .map(|(height, _)| height)
+            .collect()
+    }
+
+    /// The epoch height and epoch block hash of each assignment update sent.
+    fn drain_assignment_epochs(h: &mut DiscardHarness) -> Vec<(u64, BlockHash)> {
+        let mut epochs = vec![];
         while let Ok(message) = h.storage_modules_rx.try_recv() {
             let (
-                StorageModuleServiceMessage::PartitionAssignmentsUpdated { epoch_height, .. },
+                StorageModuleServiceMessage::PartitionAssignmentsUpdated {
+                    epoch_height,
+                    epoch_block_hash,
+                    ..
+                },
                 _span,
             ) = message.into_parts()
             else {
                 panic!("block tree sends only partition assignment updates");
             };
-            heights.push(epoch_height);
+            epochs.push((epoch_height, epoch_block_hash));
         }
-        heights
+        epochs
     }
 
-    /// Give a cached block an epoch snapshot at `epoch_height`.
+    /// Give a cached epoch block its own epoch snapshot at `epoch_height`.
     fn set_epoch_snapshot(h: &mut DiscardHarness, block_hash: BlockHash, epoch_height: u64) {
+        set_epoch_snapshot_of(h, block_hash, epoch_height, block_hash);
+    }
+
+    /// Give a cached block the epoch snapshot of the epoch block
+    /// `epoch_block_hash` at `epoch_height`.
+    fn set_epoch_snapshot_of(
+        h: &mut DiscardHarness,
+        block_hash: BlockHash,
+        epoch_height: u64,
+        epoch_block_hash: BlockHash,
+    ) {
+        let mut epoch_block = IrysBlockHeader::new_mock_header();
+        epoch_block.block_hash = epoch_block_hash;
         h.inner
             .cache
             .write()
@@ -4054,6 +4079,7 @@ mod tests {
             .expect("block in cache")
             .epoch_snapshot = Arc::new(irys_domain::EpochSnapshot {
             epoch_height,
+            epoch_block,
             ..Default::default()
         });
     }
@@ -4083,14 +4109,14 @@ mod tests {
             .expect("validation result handled");
         assert_eq!(h.tip(), old_epoch_block.block_hash);
         assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            vec![old_epoch_block.height],
+            drain_assignment_epochs(&mut h),
+            vec![(old_epoch_block.height, old_epoch_block.block_hash)],
             "the storage modules apply the old fork's epoch block"
         );
 
         let new_tip = h.add_child_block(&genesis, 5_300, true);
         // The new fork has no epoch block: its tip's snapshot is genesis's.
-        set_epoch_snapshot(&mut h, new_tip.block_hash, 0);
+        set_epoch_snapshot_of(&mut h, new_tip.block_hash, 0, genesis.block_hash);
         h.inner
             .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
             .await
@@ -4110,10 +4136,10 @@ mod tests {
         );
 
         assert_eq!(
-            drain_assignment_epoch_heights(&mut h),
-            vec![0],
+            drain_assignment_epochs(&mut h),
+            vec![(0, genesis.block_hash)],
             "a reorg that orphans the only epoch block must send the new tip's \
-             snapshot (its epoch height) once"
+             snapshot (its epoch height and epoch block) once"
         );
     }
 
