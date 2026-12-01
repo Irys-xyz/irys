@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796039781995,
+  "lastUpdate": 1796120174039,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -24666,6 +24666,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000112,
+            "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3f5111f6273cdfe868e07340e253ed9bebb7cd37",
+          "message": "feat: drop OpenSSL; hash with sha2 and pack on the CPU in Rust (#1856)\n\n* build: drop OpenSSL; hash with sha2 and pack on the CPU in Rust\n\n- openssl::sha -> sha2 everywhere; irys_types::hash_sha256 for one-shot hashes\n- CPU packing hashes whole blocks with sha2::compress256 (SHA-NI / ARMv8 SHA at\n  runtime): 1.39x single-thread, 1.41x all threads vs OpenSSL at 1M iterations\n- remove the C CPU packer, its bindings and the vendored openssl-src build;\n  known-answer tests pin the output generated from the C implementation\n- irys-c build script and build deps only for the nvidia feature; no gmp\n- reqwest uses rustls, so nothing links OpenSSL\n\n* fix(packing): keep the original output for chunk sizes that are not a multiple of 32",
+          "timestamp": "2026-12-01T09:57:20Z",
+          "tree_id": "4180f19d6aaae667f11ba313fb9fde70809e0d3b",
+          "url": "https://github.com/Irys-xyz/irys/commit/3f5111f6273cdfe868e07340e253ed9bebb7cd37"
+        },
+        "date": 1796120171615,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.01208,
+            "range": "± 0.00092",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.104763,
+            "range": "± 0.014077",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.000618,
+            "range": "± 0.026786",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.514744,
+            "range": "± 0.115008",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.06597,
+            "range": "± 0.001546",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 669.054582,
+            "range": "± 13.945001",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 862.052158,
+            "range": "± 23.07674",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.118821,
+            "range": "± 0.007335",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 1195.23531,
+            "range": "± 129.67042",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1230.939797,
+            "range": "± 5.659942",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027968,
+            "range": "± 0.001461",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.08164,
+            "range": "± 1.02438",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.493865,
+            "range": "± 0.711378",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000096,
             "range": "± 0.000003",
             "unit": "ms/iter"
           }
