@@ -416,6 +416,10 @@ pub fn prune_unused_units(
 
     for recorded in recorded_profiles(target_dir, &used)? {
         let profile = recorded.path;
+        if recorded.unread {
+            tracing::debug!(profile = %profile.display(), "skip profile: uplifted closure could not be read");
+            continue;
+        }
         let Some(uplifted) = recorded.uplifted else {
             continue;
         };
@@ -1608,6 +1612,29 @@ mod tests {
             assert!(!old.exists());
             assert!(!t.fingerprints().join("my-gw-00000000000000bb").exists());
             assert!(recent.exists());
+        }
+
+        #[test]
+        fn keeps_old_units_when_an_uplifted_fingerprint_is_unreadable() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let bin = t.exe("gateway-00000000000000b1", 48 * HOUR);
+            fs::hard_link(&bin, t.target().join("debug/gateway")).unwrap();
+            t.fingerprint("gateway-00000000000000b1", "bin-gateway", 0xb1, &[]);
+            let old = t.lib("old-00000000000000e1", "crates/old/src/lib.rs", 48 * HOUR);
+            t.record(&[bin]);
+            let fingerprint = t
+                .fingerprints()
+                .join("gateway-00000000000000b1/bin-gateway");
+            fs::set_permissions(&fingerprint, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = fs::read(&fingerprint).is_err();
+            let report = unreadable.then(|| t.prune());
+            fs::set_permissions(&fingerprint, fs::Permissions::from_mode(0o644)).unwrap();
+            // Root can read mode 000 files.
+            if let Some(report) = report {
+                assert_eq!(report, UnitPruneReport::default());
+                assert!(old.exists());
+            }
         }
 
         #[test]
