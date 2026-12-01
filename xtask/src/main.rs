@@ -355,6 +355,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                         },
                 },
         } => {
+            let track = supports_prune(&args);
             if coverage && heap_profile {
                 return Err(eyre::eyre!(
                     "--coverage and --heap-profile cannot be used together"
@@ -574,7 +575,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             let user_has_message_format =
                 args.iter().any(|a| a.starts_with("--cargo-message-format"));
             let collect = !coverage && !user_has_message_format;
-            let prune = !no_prune && collect;
+            let prune = !no_prune && collect && track;
             if !prune {
                 tracing::debug!(
                     no_prune,
@@ -593,13 +594,13 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             nextest_args.extend(args.iter().cloned());
 
             // Held until the prune: a concurrent run's prune must not remove what this run uses.
-            let run_lock = lock_target_dir();
+            let run_lock = track.then(lock_target_dir).flatten();
 
             // Run nextest
             let run_started = SystemTime::now();
             let test_result = if collect {
                 let (collected, result) = run_collecting(cmd!(sh, "cargo {nextest_args...}"))?;
-                if collected.build_succeeded {
+                if track && collected.build_succeeded {
                     // Keyed by what selects the build, not by the generated config file's path.
                     // Also with the prune off: the record keeps another run's prune off these units.
                     record_run(
@@ -769,6 +770,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             test_result?;
         }
         Commands::Check { args, prune } => {
+            let track = supports_prune(&args);
             let invocation = format!("check {}", args.join(" "));
             let args = with_workspace(args);
             println!("cargo check {}", args.join(" "));
@@ -778,9 +780,11 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 &invocation,
                 &prune,
                 collect,
+                track,
             )?;
         }
         Commands::FullCheck { args, prune } => {
+            let track = supports_prune(&args);
             let invocation = format!("full-check {}", args.join(" "));
             let args = with_workspace(args);
             println!(
@@ -793,6 +797,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 &invocation,
                 &prune,
                 collect,
+                track,
             )?;
         }
         Commands::FullBacon { args } => {
@@ -801,6 +806,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             cmd!(sh, "bacon check-all {args...}").remove_and_run()?;
         }
         Commands::Clippy { args, prune } => {
+            let track = supports_prune(&args);
             println!("cargo clippy");
             let args = with_deny_warnings(args);
             let invocation = format!("clippy {}", args.join(" "));
@@ -813,6 +819,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 &invocation,
                 &prune,
                 collect,
+                track,
             )?;
         }
         Commands::Prune { window } => run_manual_prune(&window)?,
@@ -1416,6 +1423,20 @@ fn prune_after_run(
     report_prune(&executables, &units, &caches, true);
 }
 
+/// Whether the metadata target directory applies to the forwarded cargo arguments.
+fn supports_prune(args: &[String]) -> bool {
+    let supported = !args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--target-dir" || arg.starts_with("--target-dir="));
+    if !supported {
+        eprintln!(
+            "Warning: --target-dir is not supported by the prune; use CARGO_TARGET_DIR. Run lock, usage record and prune skipped."
+        );
+    }
+    supported
+}
+
 /// Collect cargo artifacts unless the user chose a message format.
 fn with_cargo_json(mut args: Vec<String>) -> (Vec<String>, bool) {
     let collect = !args
@@ -1438,18 +1459,19 @@ fn run_cargo_then_prune(
     invocation: &str,
     prune_args: &PruneArgs,
     collect: bool,
+    track: bool,
 ) -> eyre::Result<()> {
     let run_started = SystemTime::now();
-    let run_lock = lock_target_dir();
+    let run_lock = track.then(lock_target_dir).flatten();
     if !collect {
         return cmd.remove_and_run().map_err(eyre::Report::from);
     }
     let (collected, result) = run_collecting(cmd)?;
-    if collected.build_succeeded {
+    if track && collected.build_succeeded {
         // Also with the prune off: the record keeps another run's prune off these units.
         record_run(invocation, &collected.artifacts);
     }
-    if collected.build_succeeded && !prune_args.no_prune {
+    if track && collected.build_succeeded && !prune_args.no_prune {
         let (keep_after, unused_before) = prune_deadlines(
             run_started,
             prune_args.window.prune_grace_minutes,
@@ -2224,6 +2246,22 @@ mod coverage_mismatch_tests {
         assert!(error.contains("not a workspace member"), "{error}");
         metadata.packages.clear();
         assert!(check_test_only_members(&metadata).is_err());
+    }
+
+    #[test]
+    fn target_dir_arguments_disable_prune_support() {
+        for args in [
+            vec!["--target-dir", "elsewhere"],
+            vec!["--target-dir=elsewhere"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert!(!supports_prune(&args));
+        }
+        assert!(supports_prune(&[]));
+        assert!(supports_prune(
+            &["--target=x86_64-unknown-linux-gnu".into()]
+        ));
+        assert!(supports_prune(&["--".into(), "--target-dir=filter".into()]));
     }
 
     #[test]
