@@ -111,8 +111,13 @@ impl PeerStats {
     /// completed request clears the streak. A 404 does not: it is not a
     /// transport failure.
     pub fn available_concurrency(&self) -> u32 {
+        self.available_concurrency_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn available_concurrency_at(&self, now: Instant) -> u32 {
         let expected_bytes_per_sec = self.expected_bandwidth_bps();
-        let observed_bytes_per_sec = self.short_term_bandwidth_bps() as f64;
+        let observed_bytes_per_sec = self.short_term_bandwidth_bps_at(now) as f64;
 
         let total_capacity = if observed_bytes_per_sec > 0.0 {
             // If peer is performing better than expected, allow more concurrency
@@ -146,8 +151,17 @@ impl PeerStats {
 
     /// A request delivered a body that was then accepted.
     pub fn record_request_completed(&mut self, chunk_time_record: ChunkTimeRecord) {
+        self.record_request_completed_at(chunk_time_record, Instant::now());
+    }
+
+    #[doc(hidden)]
+    pub fn record_request_completed_at(
+        &mut self,
+        chunk_time_record: ChunkTimeRecord,
+        now: Instant,
+    ) {
         self.record_request_delivered(chunk_time_record);
-        self.record_delivery_accepted();
+        self.record_delivery_accepted_at(now);
     }
 
     /// The body arrived. Frees the slot and records the latency. Data sync
@@ -162,8 +176,13 @@ impl PeerStats {
     /// The delivered body passed validation and ingress. Clears the failure
     /// streak and counts the bytes.
     pub fn record_delivery_accepted(&mut self) {
+        self.record_delivery_accepted_at(Instant::now());
+    }
+
+    #[doc(hidden)]
+    pub fn record_delivery_accepted_at(&mut self, now: Instant) {
         self.consecutive_failures = 0;
-        self.bandwidth_window.add_bytes(self.chunk_size);
+        self.bandwidth_window.add_bytes_at(self.chunk_size, now);
     }
 
     pub fn record_request_failed(&mut self) {
@@ -235,35 +254,60 @@ impl PeerStats {
 
     /// Get short-term bandwidth throughput (10s window)
     pub fn short_term_bandwidth_bps(&self) -> u64 {
+        self.short_term_bandwidth_bps_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn short_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
         self.bandwidth_window
-            .bytes_per_second_in_window(Duration::from_secs(10))
+            .bytes_per_second_in_window_at(Duration::from_secs(10), now)
     }
 
     /// Get medium-term bandwidth throughput (30s window)
     pub fn medium_term_bandwidth_bps(&self) -> u64 {
+        self.medium_term_bandwidth_bps_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn medium_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
         self.bandwidth_window
-            .bytes_per_second_in_window(Duration::from_secs(30))
+            .bytes_per_second_in_window_at(Duration::from_secs(30), now)
     }
 
     /// Get long-term bandwidth throughput (300s window)
     pub fn long_term_bandwidth_bps(&self) -> u64 {
+        self.long_term_bandwidth_bps_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn long_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
         self.bandwidth_window
-            .bytes_per_second_in_window(Duration::from_secs(300))
+            .bytes_per_second_in_window_at(Duration::from_secs(300), now)
     }
 
     /// Check if bandwidth throughput is currently trending upward
     pub fn is_throughput_improving(&self) -> bool {
-        let short = self.short_term_bandwidth_bps();
-        let medium = self.medium_term_bandwidth_bps();
-        let long = self.long_term_bandwidth_bps();
+        self.is_throughput_improving_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn is_throughput_improving_at(&self, now: Instant) -> bool {
+        let short = self.short_term_bandwidth_bps_at(now);
+        let medium = self.medium_term_bandwidth_bps_at(now);
+        let long = self.long_term_bandwidth_bps_at(now);
 
         short > medium && medium >= long && short > 0
     }
 
     /// Check if bandwidth throughput is stable (not fluctuating much)
     pub fn is_throughput_stable(&self) -> bool {
-        let short = self.short_term_bandwidth_bps();
-        let medium = self.medium_term_bandwidth_bps();
+        self.is_throughput_stable_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn is_throughput_stable_at(&self, now: Instant) -> bool {
+        let short = self.short_term_bandwidth_bps_at(now);
+        let medium = self.medium_term_bandwidth_bps_at(now);
 
         if medium == 0 {
             return false;
@@ -295,11 +339,14 @@ impl BandwidthWindow {
     }
 
     pub fn add_bytes(&mut self, bytes: u64) {
-        let now = Instant::now();
+        self.add_bytes_at(bytes, Instant::now());
+    }
 
+    #[doc(hidden)]
+    pub fn add_bytes_at(&mut self, bytes: u64, now: Instant) {
         // Remove expired buckets from the front
         while let Some((timestamp, _)) = self.buckets.front() {
-            if now.duration_since(*timestamp) > self.window_duration {
+            if now.saturating_duration_since(*timestamp) > self.window_duration {
                 self.buckets.pop_front();
             } else {
                 break;
@@ -308,7 +355,7 @@ impl BandwidthWindow {
 
         // Add to current bucket or create new one
         if let Some((last_timestamp, last_bytes)) = self.buckets.back_mut() {
-            if now.duration_since(*last_timestamp) < self.bucket_duration {
+            if now.saturating_duration_since(*last_timestamp) < self.bucket_duration {
                 // Add to current bucket (within the same 1-second period)
                 *last_bytes += bytes;
             } else {
@@ -323,16 +370,25 @@ impl BandwidthWindow {
 
     /// Get bytes per second for the full window duration
     pub fn bytes_per_second(&self) -> u64 {
-        self.bytes_per_second_in_window(self.window_duration)
+        self.bytes_per_second_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn bytes_per_second_at(&self, now: Instant) -> u64 {
+        self.bytes_per_second_in_window_at(self.window_duration, now)
     }
 
     /// Get bytes per second for the specified time window (must be <= window_duration)
     pub fn bytes_per_second_in_window(&self, window: Duration) -> u64 {
+        self.bytes_per_second_in_window_at(window, Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn bytes_per_second_in_window_at(&self, window: Duration, now: Instant) -> u64 {
         if self.buckets.is_empty() {
             return 0;
         }
 
-        let now = Instant::now();
         // `checked_sub` is `None` when the window reaches past the monotonic
         // origin (the machine has been up for less than the window). Every
         // bucket is then inside the window. Elapsed time starts at the oldest.
@@ -353,7 +409,7 @@ impl BandwidthWindow {
             .iter()
             .find(|(timestamp, _)| in_window(*timestamp))
         {
-            let elapsed = now.duration_since(*oldest_timestamp);
+            let elapsed = now.saturating_duration_since(*oldest_timestamp);
             let elapsed_secs = elapsed.as_secs_f64();
 
             if elapsed_secs > 0.001 {

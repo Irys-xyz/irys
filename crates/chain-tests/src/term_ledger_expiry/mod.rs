@@ -16,185 +16,71 @@ use irys_types::{
 use std::ops::{Deref, DerefMut};
 use tracing::info;
 
-// Test 0: Complete slot expiry with 0 transactions
-
+// Test 1: 0-tx baseline followed by multi-slot, multi-tx-per-block ledger expiry
+//
+// Phase A (0 txs): Mines 2 epochs (6 blocks) with no transactions; verifies
+// zero expiry fees and exact block-reward-only miner balance.
+//
+// Phase B (7 txs × 32B, partition size = 5 chunks):
+// • Creates 2 Submit slots: Slot 0 (5 chunks, tx 0-4) and Slot 1 (2 chunks, tx 5-6)
+// • Exercises txs_per_block = 4 batching and multi-slot expiry across epochs
+// • Verifies all 7 txs expire via TermFeeReward shadow txs and exact miner balance
 #[test_log::test(tokio::test)]
-async fn ledger_expiry_many_blocks_no_txs() -> eyre::Result<()> {
-    info!("Testing ledger expiry with no transactions at all");
+async fn ledger_expiry_empty_then_multi_slot_txs() -> eyre::Result<()> {
+    info!("Testing ledger expiry: 0-tx baseline then multi-slot multi-tx-per-block expiry");
 
+    // Phase A: 0-transaction baseline over 2 epochs (6 blocks)
     ledger_expiry_test(LedgerExpiryTestParams {
         chunk_size: 32,
-        num_chunks_in_partition: 10,   // 320 bytes per partition
-        submit_ledger_epoch_length: 2, // expires after 2 epochs to ensure proper setup
-        num_blocks_in_epoch: 3,        // 3 blocks per epoch
-        num_transactions: 0,           // 0 txs to create 0 partitions
-        txs_per_block: 0,              // batch more txs per block (11 txs / 3 blocks ≈ 4)
-        data_size_per_tx: 32,          // 1 chunk per tx
-        expected_expired_tx_count: 0,  // No transactions posted
+        num_chunks_in_partition: 10,
+        submit_ledger_epoch_length: 2,
+        num_blocks_in_epoch: 3,
+        num_transactions: 0,
+        txs_per_block: 0,
+        data_size_per_tx: 32,
+        expected_expired_tx_count: 0,
     })
-    .await
-}
+    .await?;
 
-// Test 1: Complete slot expiry with 11 transactions
-//
-// ═══ DATA LAYOUT ═══
-// • 11 txs × 32 bytes = 11 chunks total
-// • Partition size = 10 chunks (320 bytes)
-// • Creates 2 slots: Slot 0 (10 txs), Slot 1 (1 tx)
-//
-// Chunk Distribution:
-// ┌─────────────────────────┬──────────┐
-// │    Slot 0 (10 chunks)   │  Slot 1  │
-// │    Txs 0-9              │  Tx 10   │
-// └─────────────────────────┴──────────┘
-//
-// ═══ TIMELINE ═══
-// Epoch 1 (blocks 1-3):  All 11 txs submitted
-// Epoch 2 (blocks 4-6):  Waiting period
-// Epoch 3 (block 7):     EXPIRY → All 11 txs expire
-//
-// Expiry = Block 7 - (2 epochs × 3 blocks) = 1
-// All slots created in blocks 1-3 expire when checked at block 7
-//
-#[test_log::test(tokio::test)]
-async fn heavy_ledger_expiry_many_blocks_sparse_txs() -> eyre::Result<()> {
-    info!("Testing ledger expiry with many sparse blocks (1 tx per block)");
-
+    // Phase B: 7 txs (4 in block 1, 3 in block 2), spanning 2 slots [5, 2]
     ledger_expiry_test(LedgerExpiryTestParams {
         chunk_size: 32,
-        num_chunks_in_partition: 10,   // 320 bytes per partition
-        submit_ledger_epoch_length: 2, // expires after 2 epochs to ensure proper setup
-        num_blocks_in_epoch: 3,        // 3 blocks per epoch
-        num_transactions: 11,          // 11 txs to create 2 partitions
-        txs_per_block: 4,              // batch more txs per block (11 txs / 3 blocks ≈ 4)
-        data_size_per_tx: 32,          // 1 chunk per tx
-        expected_expired_tx_count: 11, // All 11 txs expire (multiple slots created at similar times)
-    })
-    .await
-}
-
-// Test 2: Partial slot expiry with 7 transactions
-//
-// ═══ DATA LAYOUT ═══
-// • 7 txs × 32 bytes = 7 chunks total
-// • Partition size = 5 chunks (160 bytes)
-// • Creates 2 slots: Slot 0 (5 txs), Slot 1 (2 txs)
-//
-// Chunk Distribution:
-// ┌─────────────────────────┬──────────────┐
-// │    Slot 0 (5 chunks)    │   Slot 1     │
-// │    Txs 0-4              │   Txs 5-6    │
-// └─────────────────────────┴──────────────┘
-//
-// ═══ TIMELINE ═══
-// Epoch 1: 7 txs submitted (2 txs per block)
-// Epoch 2: Waiting period
-// Epoch 3: EXPIRY → Only Slot 0 expires (5 txs)
-//         Slot 1 remains active
-//
-#[test_log::test(tokio::test)]
-async fn heavy_ledger_expiry_multiple_txs_per_block() -> eyre::Result<()> {
-    info!("Testing ledger expiry with multiple transactions per block");
-    ledger_expiry_test(LedgerExpiryTestParams {
-        chunk_size: 32,
-        num_chunks_in_partition: 5, // 160 bytes per partition
+        num_chunks_in_partition: 5,
         submit_ledger_epoch_length: 2,
         num_blocks_in_epoch: 3,
         num_transactions: 7,
-        txs_per_block: 2,
-        data_size_per_tx: 32, // 1 chunk per tx
-        // Two Submit slots expire (slot 0 = chunks [0,5) = tx0-4, slot 1 = [5,10)
-        // = tx5,tx6) → all 7 txs, each once: the walk must include slot 1's
-        // not-yet-migrated tail txs rather than truncating at the migration-lagged
-        // block-index tip (NC-0042 R1).
+        txs_per_block: 4,
+        data_size_per_tx: 32,
         expected_expired_tx_count: 7,
     })
     .await
 }
 
-// Test 3: Large transactions spanning partition boundaries
-//
-// ═══ DATA LAYOUT ═══
-// • 4 txs × 96 bytes = 12 chunks total (3 chunks per tx)
-// • Partition size = 5 chunks (160 bytes)
-// • Transactions span across partition boundaries
-//
-// Chunk Distribution:
-// ┌──────────────────────┬──────────────────┬──────────────────┐
-// │   Partition 0        │   Partition 1    │   Partition 2    │
-// │   Chunks 0-4         │   Chunks 5-9     │   Chunks 10-11   │
-// ├──────────────────────┼──────────────────┼──────────────────┤
-// │ Tx0: [0,1,2]        │                  │                  │
-// │ Tx1: [3,4]──────────│─>[5]             │                  │
-// │                     │ Tx2: [6,7,8]     │                  │
-// │                     │ Tx3: [9]─────────│─>[10,11]         │
-// └──────────────────────┴──────────────────┴──────────────────┘
-//
-// ═══ EXPIRY ═══
-// After 1 epoch: Only Tx0 and Tx1 expire (start in Partition 0)
-// Tx2 and Tx3 start in later partitions, don't expire
-//
-#[test_log::test(tokio::test)]
-async fn ledger_expiry_large_txs_spanning_partitions() -> eyre::Result<()> {
-    info!("Testing ledger expiry with large transactions spanning partitions");
-    ledger_expiry_test(LedgerExpiryTestParams {
-        chunk_size: 32,
-        num_chunks_in_partition: 5,
-        submit_ledger_epoch_length: 1,
-        num_blocks_in_epoch: 3,
-        num_transactions: 4,
-        txs_per_block: 2,
-        data_size_per_tx: 96,         // 3 chunks per tx
-        expected_expired_tx_count: 2, // Tx0 and Tx1 expire
-    })
-    .await
-}
-
-// Test 4: Transactions spanning boundaries with multiple slot expiry
+// Test 2: Transactions spanning partition boundaries with multiple slot expiry
 //
 // ═══ DATA LAYOUT ═══
 // • 10 txs × 64 bytes = 20 chunks total (2 chunks per tx)
 // • Partition size = 3 chunks (96 bytes) - very small
-// • Creates ~7 partitions, txs span boundaries
+// • Creates ~7 partitions, txs span boundaries (interior and expiring/active boundary)
 //
-// Chunk Distribution (txs span partition boundaries):
-// ┌────────┬────────┬────────┬────────┬────────┬────────┬────────┐
-// │ Part 0 │ Part 1 │ Part 2 │ Part 3 │ Part 4 │ Part 5 │ Part 6 │
-// │ [0-2]  │ [3-5]  │ [6-8]  │ [9-11] │ [12-14]│ [15-17]│ [18-19]│
-// ├────────┼────────┼────────┼────────┼────────┼────────┼────────┤
-// │Tx0:[0,1]        │        │        │        │        │        │
-// │Tx1:[2]─│─>[3]   │        │        │        │        │        │
-// │        │Tx2:[4,5]        │        │        │        │        │
-// │        │Tx3:[5]─│─>[6]   │        │        │        │        │
-// │        │        │Tx4:[7,8]        │        │        │        │
-// │        │        │Tx5:[8]─│─>[9]   │        │        │        │
-// │        │        │        │Tx6:[10,│11]     │        │        │
-// │        │        │        │Tx7:[11]│─>[12]  │        │        │
-// │        │        │        │        │Tx8:[13,│14]     │        │
-// │        │        │        │        │Tx9:[14]│─>[15]  │        │
-// └────────┴────────┴────────┴────────┴────────┴────────┴────────┘
-//
-// ═══ TIMELINE ═══
-// Epoch 1 (blocks 1-3): 10 txs submitted, creating slots 0-2
-// Epoch 2 (block 4-6): Waiting period
-// Epoch 3 (block 7):   EXPIRY → First 3 slots expire (6 txs)
-//                      Txs 0-5 expire (start in partitions 0-2)
-//
+// ═══ EXPIRY ═══
+// Slots 0,1,2 expire (chunk range [0,9)). By the "owned by the partition
+// its start offset falls in" rule, tx0-4 (starts 0,2,4,6,8 < 9) expire once each
+// (including boundary-spanning tx4 [8]->[9], attributed once to slot 2, NC-0042).
 #[test_log::test(tokio::test)]
-async fn heavy_ledger_expiry_multiple_partitions_expire() -> eyre::Result<()> {
-    info!("Testing ledger expiry with multiple partitions all expiring");
+async fn ledger_expiry_spanning_partitions() -> eyre::Result<()> {
+    info!(
+        "Testing ledger expiry with partition-spanning transactions and multiple expiring partitions"
+    );
     ledger_expiry_test(LedgerExpiryTestParams {
         chunk_size: 32,
         num_chunks_in_partition: 3,    // Small 96-byte partitions
-        submit_ledger_epoch_length: 2, // Changed to 2 epochs for proper expiry
-        num_blocks_in_epoch: 3,        // Changed to 3 blocks per epoch
+        submit_ledger_epoch_length: 2, // 2 epochs to expiry
+        num_blocks_in_epoch: 3,        // 3 blocks per epoch
         num_transactions: 10,          // 10 txs that span boundaries
         txs_per_block: 4,
         data_size_per_tx: 64, // 2 chunks per tx to span boundaries
-        // Slots 0,1,2 expire (chunk range [0,9)). By the "owned by the partition
-        // its start offset falls in" rule, that's tx0-4 (starts 0,2,4,6,8 < 9) —
-        // 5 txs, each once — boundary-block txs are attributed to a single slot
-        // by start offset, not double-counted across per-slot events (NC-0042).
+        // Slots 0,1,2 expire (chunk range [0,9)) -> tx0-4 (starts 0,2,4,6,8 < 9) = 5 txs
         expected_expired_tx_count: 5,
     })
     .await

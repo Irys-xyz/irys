@@ -78,6 +78,7 @@ struct PeerNetworkService {
     shutdown: Shutdown,
     msg_rx: UnboundedReceiver<PeerNetworkServiceMessage>,
     inner: Arc<PeerNetworkServiceInner>,
+    flush_interval: Duration,
 }
 
 struct PeerNetworkServiceInner {
@@ -354,7 +355,14 @@ impl PeerNetworkService {
             shutdown,
             msg_rx,
             inner,
+            flush_interval: FLUSH_INTERVAL,
         }
+    }
+
+    #[cfg(test)]
+    fn with_flush_interval(mut self, flush_interval: Duration) -> Self {
+        self.flush_interval = flush_interval;
+        self
     }
 
     async fn start(mut self) -> EyreResult<()> {
@@ -373,7 +381,7 @@ impl PeerNetworkService {
             .collect();
         Self::spawn_announce_yourself_to_all_peers_task(initial_peers, sender.clone());
 
-        let mut flush_interval = interval(FLUSH_INTERVAL);
+        let mut flush_interval = interval(self.flush_interval);
         flush_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut health_interval = interval(INACTIVE_PEERS_HEALTH_CHECK_INTERVAL);
         health_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1307,6 +1315,55 @@ pub fn spawn_peer_network_service_with_circuit_breaker(
     runtime_handle: Handle,
     circuit_breaker: CircuitBreakerManager<IrysPeerId>,
 ) -> (TokioServiceHandle, PeerList) {
+    spawn_peer_network_service_inner(
+        db,
+        config,
+        reth_peer_sender,
+        service_receiver,
+        service_sender,
+        peer_events,
+        runtime_handle,
+        circuit_breaker,
+        FLUSH_INTERVAL,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_peer_network_service_with_flush_interval(
+    db: DatabaseProvider,
+    config: &Config,
+    reth_peer_sender: RethPeerSender,
+    service_receiver: UnboundedReceiver<PeerNetworkServiceMessage>,
+    service_sender: PeerNetworkSender,
+    peer_events: broadcast::Sender<PeerEvent>,
+    runtime_handle: Handle,
+    flush_interval: Duration,
+) -> (TokioServiceHandle, PeerList) {
+    spawn_peer_network_service_inner(
+        db,
+        config,
+        reth_peer_sender,
+        service_receiver,
+        service_sender,
+        peer_events,
+        runtime_handle,
+        CircuitBreakerManager::new(CircuitBreakerConfig::p2p_defaults()),
+        flush_interval,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn spawn_peer_network_service_inner(
+    db: DatabaseProvider,
+    config: &Config,
+    reth_peer_sender: RethPeerSender,
+    service_receiver: UnboundedReceiver<PeerNetworkServiceMessage>,
+    service_sender: PeerNetworkSender,
+    peer_events: broadcast::Sender<PeerEvent>,
+    runtime_handle: Handle,
+    circuit_breaker: CircuitBreakerManager<IrysPeerId>,
+    flush_interval: Duration,
+) -> (TokioServiceHandle, PeerList) {
     let peer_list = PeerList::new(config, &db, service_sender.clone(), peer_events)
         .expect("Failed to load peer list data");
 
@@ -1322,6 +1379,10 @@ pub fn spawn_peer_network_service_with_circuit_breaker(
 
     let (shutdown_tx, shutdown_rx) = signal();
     let service = PeerNetworkService::new(shutdown_rx, service_receiver, inner);
+    #[cfg(test)]
+    let service = service.with_flush_interval(flush_interval);
+    #[cfg(not(test))]
+    let _ = flush_interval;
 
     let handle = runtime_handle.spawn(async move {
         if let Err(err) = service.start().await {
@@ -1967,7 +2028,7 @@ mod tests {
             })
         };
         let runtime_handle = tokio::runtime::Handle::current();
-        let (service_handle, peer_list) = spawn_peer_network_service(
+        let (service_handle, peer_list) = spawn_peer_network_service_with_flush_interval(
             db.clone(),
             &config,
             reth_sender,
@@ -1975,6 +2036,7 @@ mod tests {
             sender,
             tokio::sync::broadcast::channel::<PeerEvent>(100).0,
             runtime_handle,
+            Duration::from_millis(20),
         );
         let (_addr, peer) = create_test_peer(
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1983,7 +2045,7 @@ mod tests {
             None,
         );
         peer_list.add_or_update_peer(peer.clone(), true);
-        sleep(FLUSH_INTERVAL + Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(80)).await;
         let TokioServiceHandle {
             shutdown_signal,
             handle,
@@ -2009,7 +2071,7 @@ mod tests {
         let (sender, receiver) = PeerNetworkSender::new_with_receiver();
         let runtime_handle = tokio::runtime::Handle::current();
         let reth_sender = { Arc::new(move |_info: RethPeerInfo| async {}.boxed()) };
-        let (service_handle, peer_list) = spawn_peer_network_service(
+        let (service_handle, peer_list) = spawn_peer_network_service_with_flush_interval(
             db.clone(),
             &config,
             reth_sender.clone(),
@@ -2017,6 +2079,7 @@ mod tests {
             sender,
             tokio::sync::broadcast::channel::<PeerEvent>(100).0,
             runtime_handle.clone(),
+            Duration::from_millis(20),
         );
         let (_addr1, peer1) = create_test_peer(
             "0x1111111111111111111111111111111111111111",
@@ -2032,7 +2095,7 @@ mod tests {
         );
         peer_list.add_or_update_peer(peer1.clone(), true);
         peer_list.add_or_update_peer(peer2.clone(), true);
-        sleep(FLUSH_INTERVAL + Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(80)).await;
         let TokioServiceHandle {
             shutdown_signal,
             handle,

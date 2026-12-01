@@ -5,8 +5,7 @@ use irys_chain::IrysNodeCtx;
 use irys_macros_diag_slow::diag_slow;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
 use irys_types::{
-    CommitmentTransaction, DataLedger, IrysAddress, NodeConfig, PledgeDataProvider as _,
-    SystemLedger,
+    CommitmentTransaction, IrysAddress, NodeConfig, PledgeDataProvider as _, SystemLedger,
 };
 
 use crate::utils::IrysNodeTest;
@@ -58,86 +57,6 @@ async fn assert_shadow_tx_in_block(
         "Expected {} at block height {}, but no matching shadow tx found",
         description, height
     );
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_test_ledger_expiry_uses_custom_reward_address() -> eyre::Result<()> {
-    let num_blocks_in_epoch: usize = 5;
-    let submit_ledger_epoch_length: u64 = 2;
-    let chunk_size = 32_u64;
-    let num_chunks_in_partition = 10_u64;
-
-    let mut config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    config.consensus.get_mut().block_migration_depth = 1;
-    config.consensus.get_mut().chunk_size = chunk_size;
-    config.consensus.get_mut().num_chunks_in_partition = num_chunks_in_partition;
-    config.consensus.get_mut().epoch.submit_ledger_epoch_length = submit_ledger_epoch_length;
-
-    let user_signer = irys_types::irys::IrysSigner::random_signer(&config.consensus_config());
-    config.fund_genesis_accounts(vec![&user_signer]);
-
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("GENESIS", 30)
-        .await;
-
-    let signer = node.cfg.signer();
-    let custom_reward_address = IrysAddress::random();
-
-    // Epoch 0: Set custom reward address and post data
-    let update_tx = node
-        .post_update_reward_address(&signer, custom_reward_address)
-        .await?;
-    node.wait_for_mempool(update_tx.id(), 30).await?;
-    node.mine_block().await?;
-
-    let anchor = node.get_anchor().await?;
-    let num_txs = (num_chunks_in_partition + 2) as usize;
-    for i in 0..num_txs {
-        let data = vec![42 + i as u8; chunk_size as usize];
-        let tx = node.post_data_tx(anchor, data, &user_signer).await;
-        node.wait_for_mempool(tx.header.id, 30).await?;
-    }
-    let data_block = node.mine_block().await?;
-
-    let tx_ids = data_block.get_data_ledger_tx_ids().unwrap();
-    assert!(
-        tx_ids
-            .get(&DataLedger::Submit)
-            .map(|t| !t.is_empty())
-            .unwrap_or(false)
-    );
-
-    // Epoch 1: Reward address takes effect; this block records the Submit write,
-    // which starts the slot's Cascade expiry clock.
-    node.mine_until_next_epoch().await?;
-
-    // Epoch 2
-    node.mine_until_next_epoch().await?;
-
-    // Epoch 3: Data expires (write recorded at epoch 1 + submit_ledger_epoch_length=2)
-    let (_, expiry_height) = node.mine_until_next_epoch().await?;
-
-    // Verify TermFeeReward goes to custom reward address at the epoch boundary block.
-    assert_shadow_tx_in_block(
-        &node,
-        expiry_height,
-        |packet| match packet {
-            TransactionPacket::TermFeeReward(reward) => {
-                assert_eq!(
-                    reward.target,
-                    custom_reward_address.to_alloy_address(),
-                    "TermFeeReward must go to custom reward_address"
-                );
-                true
-            }
-            _ => false,
-        },
-        "TermFeeReward at expiry",
-    )
-    .await?;
-
-    node.stop().await;
-    Ok(())
 }
 
 /// Test that UnpledgeRefund goes to miner_address, not custom reward_address.

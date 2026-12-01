@@ -1427,7 +1427,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     receiver.chunk_announce_limits = Some(crate::chunk_announce::ChunkAnnounceLimits {
         max_concurrent_fetches: 1,
         ingest_timeout: Duration::from_millis(100),
-        local_retry_delay: Duration::from_secs(5),
+        local_retry_delay: Duration::from_millis(500),
         ..fast_limits()
     });
     cache_root(&receiver, &first);

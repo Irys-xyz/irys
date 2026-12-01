@@ -6,7 +6,7 @@ use irys_types::{DataLedger, H256, NodeConfig};
 /// fee priority order, and the ready candidates above the cap stay eligible for
 /// the next block.
 #[test_log::test(tokio::test)]
-async fn heavy_publish_selection_stops_at_cap() -> eyre::Result<()> {
+async fn publish_selection_stops_at_cap() -> eyre::Result<()> {
     let seconds_to_wait = 30;
     // Three ready candidates with distinct term fees; the cap takes two.
     let publish_cap = 2;

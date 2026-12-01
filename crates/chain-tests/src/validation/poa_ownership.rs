@@ -97,136 +97,6 @@ fn assert_not_owned(
     );
 }
 
-/// Re-signing with an unstaked key keeps the genesis partition and must fail
-/// ownership. The canonical tip stays put, and a later honest block extends it.
-#[test_log::test(tokio::test)]
-async fn block_mined_by_unstaked_key_over_owned_partition_gets_rejected() -> eyre::Result<()> {
-    let config = start_config(4);
-    let unstaked = config.new_random_signer();
-    let genesis_miner = config.miner_address();
-    let node = start_node(config).await;
-    node.mine_block().await?;
-
-    let block = produce_block(&node).await?;
-    let owned_partition = block.header().poa.partition_hash;
-    let mut header = (**block.header()).clone();
-    unstaked.sign_block_header(&mut header)?;
-    let tampered = reseal(&block, header)?;
-
-    let tip = node.get_max_difficulty_block();
-    let facade = discovery(&node);
-    let result = facade.handle_block(tampered, false).await;
-    assert_not_owned(
-        &result,
-        owned_partition,
-        unstaked.address(),
-        Some(genesis_miner),
-    );
-    assert_eq!(
-        node.get_max_difficulty_block().block_hash,
-        tip.block_hash,
-        "rejected block must not move the canonical tip"
-    );
-
-    let mined = node.mine_block().await?;
-    assert_eq!(mined.previous_block_hash, tip.block_hash);
-    assert_eq!(mined.height, tip.height + 1);
-
-    node.stop().await;
-    Ok(())
-}
-
-/// A zero partition hash is unassigned. Re-signing with the genesis key still
-/// fails ownership, and the canonical tip stays put.
-#[test_log::test(tokio::test)]
-async fn block_over_unassigned_partition_gets_rejected() -> eyre::Result<()> {
-    let config = start_config(4);
-    let genesis_miner = config.miner_address();
-    let signer = config.signer();
-    let node = start_node(config).await;
-    node.mine_block().await?;
-
-    let block = produce_block(&node).await?;
-    let mut header = (**block.header()).clone();
-    header.poa.partition_hash = H256::zero();
-    signer.sign_block_header(&mut header)?;
-    let tampered = reseal(&block, header)?;
-
-    let tip_hash = node.get_max_difficulty_block().block_hash;
-    let facade = discovery(&node);
-    let result = facade.handle_block(tampered, false).await;
-    assert_not_owned(&result, H256::zero(), genesis_miner, None);
-    assert_eq!(node.get_max_difficulty_block().block_hash, tip_hash);
-
-    node.stop().await;
-    Ok(())
-}
-
-/// Trusted sync skips `poa_is_valid`, so prevalidation alone must reject a data
-/// PoA naming a ledger other than the one its partition is assigned to.
-#[test_log::test(tokio::test)]
-async fn data_poa_ledger_mismatch_rejected_when_poa_validation_skipped() -> eyre::Result<()> {
-    let config = start_config(4);
-    let genesis_miner = config.miner_address();
-    let signer = config.signer();
-    let node = start_node(config).await;
-    node.mine_block().await?;
-
-    let block = produce_block(&node).await?;
-    let (data_partition, assigned_ledger) = {
-        let tree = node.node_ctx.block_tree_guard.read();
-        let snapshot = tree
-            .get_epoch_snapshot(&block.header().previous_block_hash)
-            .expect("parent epoch snapshot");
-        let assignment = snapshot
-            .partition_assignments
-            .data_partitions
-            .values()
-            .find(|assignment| assignment.miner_address == genesis_miner)
-            .expect("genesis owns a data partition");
-        (
-            assignment.partition_hash,
-            assignment.ledger_id.expect("data partition has a ledger"),
-        )
-    };
-    let other_ledger = if assigned_ledger == DataLedger::Publish as u32 {
-        DataLedger::Submit as u32
-    } else {
-        DataLedger::Publish as u32
-    };
-
-    let mut header = (**block.header()).clone();
-    header.poa.partition_hash = data_partition;
-    header.poa.ledger_id = Some(other_ledger);
-    header.poa.tx_path = Some(Base64(vec![]));
-    header.poa.data_path = Some(Base64(vec![]));
-    signer.sign_block_header(&mut header)?;
-    let tampered = reseal(&block, header)?;
-
-    let tip_hash = node.get_max_difficulty_block().block_hash;
-    let skip_vdf = true;
-    let result = discovery(&node).handle_block(tampered, skip_vdf).await;
-    assert!(
-        matches!(
-            &result,
-            Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::PoALedgerMismatch {
-                    partition_hash,
-                    poa_ledger_id,
-                    assigned_ledger_id,
-                }
-            )) if *partition_hash == data_partition
-                && *poa_ledger_id == other_ledger
-                && *assigned_ledger_id == Some(assigned_ledger)
-        ),
-        "{result:?}"
-    );
-    assert_eq!(node.get_max_difficulty_block().block_hash, tip_hash);
-
-    node.stop().await;
-    Ok(())
-}
-
 async fn assert_skipped(node: &IrysNodeTest<IrysNodeCtx>, solution: &SolutionContext) {
     let prod = producer(node);
     match prod.fully_produce_new_block_without_gossip(solution).await {
@@ -234,33 +104,6 @@ async fn assert_skipped(node: &IrysNodeTest<IrysNodeCtx>, solution: &SolutionCon
         Ok(Some(_)) => panic!("unowned partition must be skipped"),
         Err(err) => panic!("production error is not a skip: {err:?}"),
     }
-}
-
-/// A solution whose partition the parent snapshot does not assign to the miner
-/// is discarded. The same solution, unchanged, still produces a block.
-#[test_log::test(tokio::test)]
-async fn producer_skips_solution_over_unowned_partition() -> eyre::Result<()> {
-    let node = start_node(start_config(4)).await;
-    node.mine_block().await?;
-    let solution = solution_context(&node.node_ctx).await?;
-
-    let mut unknown_partition = solution.clone();
-    unknown_partition.partition_hash = H256::random();
-    assert_skipped(&node, &unknown_partition).await;
-
-    let mut unknown_miner = solution.clone();
-    unknown_miner.mining_address = IrysAddress::random();
-    assert_skipped(&node, &unknown_miner).await;
-
-    let prod = producer(&node);
-    match prod.fully_produce_new_block_without_gossip(&solution).await {
-        Ok(Some(_)) => {}
-        Ok(None) => eyre::bail!("owned solution must produce a block"),
-        Err(err) => eyre::bail!("owned solution failed: {err:?}"),
-    }
-
-    node.stop().await;
-    Ok(())
 }
 
 async fn mine_into_block(
@@ -349,35 +192,6 @@ async fn produce_over_partition(
         Ok(None) => eyre::bail!("solution over {partition_hash} must produce a block"),
         Err(err) => eyre::bail!("block production failed: {err:?}"),
     }
-}
-
-/// The partition a pledge receives exists only on the assigning epoch snapshot.
-/// A block whose parent is that epoch block may use it. The hash is absent from
-/// the previous epoch snapshot, so a block with that parent could not.
-#[test_log::test(tokio::test)]
-async fn ownership_uses_parent_epoch_snapshot() -> eyre::Result<()> {
-    let node = start_node(start_config(4)).await;
-    let inclusion = mine_pledge_into_block(&node).await?;
-    let (parent, epoch_block) = mine_assigning_epoch(&node, inclusion.height).await?;
-    let new_partition = new_partition_at_epoch(&node, &parent.block_hash, &epoch_block.block_hash);
-
-    let block = produce_over_partition(&node, new_partition).await?;
-    assert_eq!(block.header().previous_block_hash, epoch_block.block_hash);
-    assert_eq!(block.header().poa.partition_hash, new_partition);
-
-    let event_rx = node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    let facade = discovery(&node);
-    let result = facade.handle_block(Arc::clone(&block), false).await;
-    assert!(matches!(&result, Ok(())), "{result:?}");
-
-    let outcome = read_block_from_state(&node.node_ctx, &block.header().block_hash, event_rx).await;
-    assert!(matches!(outcome, BlockValidationOutcome::StoredOnNode(_)));
-
-    node.stop().await;
-    Ok(())
 }
 
 /// Produces without the ownership skip, so a test can hand validators a block
@@ -496,63 +310,301 @@ async fn prevalidate(
     .await
 }
 
-/// Only ownership rejects this block. The signer is an unstaked key with entropy
-/// packed for its own address, a valid recall range, and the reward address
-/// the snapshot resolves for it. Prevalidation accepts the same block once the
-/// partition is assigned to that key, and rejects it with the real snapshot.
+/// Validates PoA partition ownership and ledger matching across a single node's
+/// epoch lifecycle:
+/// 1. Unstaked key over owned partition -> `PoAPartitionNotOwned`, tip preserved, honest block extends
+/// 2. Zero (unassigned) partition hash -> `PoAPartitionNotOwned`
+/// 3. Data PoA ledger mismatch with `skip_vdf=true` -> `PoALedgerMismatch`
+/// 4. Producer skips unknown partition and unknown miner, accepts valid solution
+/// 5. Invented partition with unstaked key fails prevalidation only on ownership (passes with cloned assigned snapshot), fails `handle_block`
+/// 6. Newly pledged partition rejected on assigning epoch block (pre-epoch parent snapshot), producer skips, accepted on child of assigning epoch
+/// 7. Unpledged partition gone on unpledge epoch snapshot, producer skips and validator rejects on child
 #[test_log::test(tokio::test)]
-async fn ownership_is_the_only_rule_rejecting_unstaked_miner_over_invented_partition()
--> eyre::Result<()> {
+async fn poa_ownership_and_epoch_lifecycle() -> eyre::Result<()> {
     let config = start_config(4);
     let unstaked = config.new_random_signer();
+    let genesis_miner = config.miner_address();
+    let signer = config.signer();
     let node = start_node(config).await;
     node.mine_block().await?;
 
-    let partition_hash = H256::random();
-    let solution =
-        solution_context_for_miner_partition(&node.node_ctx, unstaked.address(), partition_hash)
-            .await?;
+    // 1. Re-signing with unstaked key keeps genesis partition -> PoAPartitionNotOwned
+    {
+        let block = produce_block(&node).await?;
+        let owned_partition = block.header().poa.partition_hash;
+        let mut header = (**block.header()).clone();
+        unstaked.sign_block_header(&mut header)?;
+        let tampered = reseal(&block, header)?;
+
+        let tip = node.get_max_difficulty_block();
+        let result = discovery(&node).handle_block(tampered, false).await;
+        assert_not_owned(
+            &result,
+            owned_partition,
+            unstaked.address(),
+            Some(genesis_miner),
+        );
+        assert_eq!(
+            node.get_max_difficulty_block().block_hash,
+            tip.block_hash,
+            "rejected block must not move the canonical tip"
+        );
+
+        let mined = node.mine_block().await?;
+        assert_eq!(mined.previous_block_hash, tip.block_hash);
+        assert_eq!(mined.height, tip.height + 1);
+    }
+
+    // 2. Zero partition hash -> PoAPartitionNotOwned
+    {
+        let block = produce_block(&node).await?;
+        let mut header = (**block.header()).clone();
+        header.poa.partition_hash = H256::zero();
+        signer.sign_block_header(&mut header)?;
+        let tampered = reseal(&block, header)?;
+
+        let tip_hash = node.get_max_difficulty_block().block_hash;
+        let result = discovery(&node).handle_block(tampered, false).await;
+        assert_not_owned(&result, H256::zero(), genesis_miner, None);
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip_hash);
+    }
+
+    // 3. Data PoA ledger mismatch rejected even when poa_validation skipped (skip_vdf = true)
+    {
+        let block = produce_block(&node).await?;
+        let (data_partition, assigned_ledger) = {
+            let tree = node.node_ctx.block_tree_guard.read();
+            let snapshot = tree
+                .get_epoch_snapshot(&block.header().previous_block_hash)
+                .expect("parent epoch snapshot");
+            let assignment = snapshot
+                .partition_assignments
+                .data_partitions
+                .values()
+                .find(|assignment| assignment.miner_address == genesis_miner)
+                .expect("genesis owns a data partition");
+            (
+                assignment.partition_hash,
+                assignment.ledger_id.expect("data partition has a ledger"),
+            )
+        };
+        let other_ledger = if assigned_ledger == DataLedger::Publish as u32 {
+            DataLedger::Submit as u32
+        } else {
+            DataLedger::Publish as u32
+        };
+
+        let mut header = (**block.header()).clone();
+        header.poa.partition_hash = data_partition;
+        header.poa.ledger_id = Some(other_ledger);
+        header.poa.tx_path = Some(Base64(vec![]));
+        header.poa.data_path = Some(Base64(vec![]));
+        signer.sign_block_header(&mut header)?;
+        let tampered = reseal(&block, header)?;
+
+        let tip_hash = node.get_max_difficulty_block().block_hash;
+        let skip_vdf = true;
+        let result = discovery(&node).handle_block(tampered, skip_vdf).await;
+        assert!(
+            matches!(
+                &result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::PoALedgerMismatch {
+                        partition_hash,
+                        poa_ledger_id,
+                        assigned_ledger_id,
+                    }
+                )) if *partition_hash == data_partition
+                    && *poa_ledger_id == other_ledger
+                    && *assigned_ledger_id == Some(assigned_ledger)
+            ),
+            "{result:?}"
+        );
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip_hash);
+    }
+
+    // 4. Producer skips solution over unknown partition or unknown miner, accepts valid solution
+    {
+        let solution = solution_context(&node.node_ctx).await?;
+
+        let mut unknown_partition = solution.clone();
+        unknown_partition.partition_hash = H256::random();
+        assert_skipped(&node, &unknown_partition).await;
+
+        let mut unknown_miner = solution.clone();
+        unknown_miner.mining_address = IrysAddress::random();
+        assert_skipped(&node, &unknown_miner).await;
+
+        let prod = producer(&node);
+        match prod.fully_produce_new_block_without_gossip(&solution).await {
+            Ok(Some(_)) => {}
+            Ok(None) => eyre::bail!("owned solution must produce a block"),
+            Err(err) => eyre::bail!("owned solution failed: {err:?}"),
+        }
+    }
+
+    // 5. Ownership is the only rule rejecting unstaked miner over invented partition
+    {
+        let partition_hash = H256::random();
+        let solution = solution_context_for_miner_partition(
+            &node.node_ctx,
+            unstaked.address(),
+            partition_hash,
+        )
+        .await?;
+        let (block, _stats, _payload) = unowned_strategy(&node)
+            .fully_produce_new_block_without_gossip(&solution)
+            .await
+            .map_err(|err| eyre::eyre!("block production failed: {err:?}"))?
+            .ok_or_else(|| eyre::eyre!("evil producer must build the block"))?;
+        let mut header = (**block.header()).clone();
+        assert_eq!(header.poa.partition_hash, partition_hash);
+        unstaked.sign_block_header(&mut header)?;
+        assert_eq!(header.miner_address, unstaked.address());
+        let block = reseal(&block, header)?;
+
+        let (parent, parent_snapshot, parent_ema) =
+            parent_snapshots(&node, &block.header().previous_block_hash);
+        let result =
+            prevalidate(&node, &block, &parent, parent_snapshot.clone(), &parent_ema).await;
+        assert!(
+            matches!(
+                &result,
+                Err(PreValidationError::PoAPartitionNotOwned { owner: None, .. })
+            ),
+            "{result:?}"
+        );
+
+        let mut assigned = (*parent_snapshot).clone();
+        assigned.partition_assignments.capacity_partitions.insert(
+            partition_hash,
+            PartitionAssignment {
+                partition_hash,
+                miner_address: unstaked.address(),
+                ledger_id: None,
+                slot_index: None,
+            },
+        );
+        let result = prevalidate(&node, &block, &parent, Arc::new(assigned), &parent_ema).await;
+        assert!(
+            matches!(&result, Ok(())),
+            "block must pass every other prevalidation rule: {result:?}"
+        );
+
+        let tip = node.get_max_difficulty_block();
+        let result = discovery(&node).handle_block(block, false).await;
+        assert_not_owned(&result, partition_hash, unstaked.address(), None);
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip.block_hash);
+    }
+
+    // 6. Pledge assignment boundary: rejected at assigning epoch (parent = pre-epoch),
+    //    accepted on child of assigning epoch.
+    let inclusion = mine_pledge_into_block(&node).await?;
+    let (before_assign, assign_epoch) = mine_assigning_epoch(&node, inclusion.height).await?;
+    let new_partition =
+        new_partition_at_epoch(&node, &before_assign.block_hash, &assign_epoch.block_hash);
+    {
+        let (parent_hdr, _parent_snapshot, parent_ema) =
+            parent_snapshots(&node, &before_assign.block_hash);
+        let epoch_solution = solution_context_for_partition(&node.node_ctx, new_partition).await?;
+
+        let default_result = producer(&node)
+            .produce_block_with_parent(&epoch_solution, parent_hdr.clone(), parent_ema.clone())
+            .await;
+        assert!(
+            matches!(&default_result, Ok(None)),
+            "producer must skip: {:?}",
+            default_result.as_ref().map(|_| ())
+        );
+
+        let (block, _stats, _payload) = unowned_strategy(&node)
+            .produce_block_with_parent(&epoch_solution, parent_hdr, parent_ema)
+            .await
+            .map_err(|err| eyre::eyre!("block production failed: {err:?}"))?
+            .ok_or_else(|| eyre::eyre!("evil producer must build the block"))?;
+        assert_eq!(block.header().height, assign_epoch.height);
+        assert_eq!(
+            block.header().previous_block_hash,
+            assign_epoch.previous_block_hash
+        );
+
+        let tip = node.get_max_difficulty_block();
+        let result = discovery(&node).handle_block(block, false).await;
+        assert_not_owned(&result, new_partition, genesis_miner, None);
+        assert_eq!(node.get_max_difficulty_block().block_hash, tip.block_hash);
+    }
+    {
+        let block = produce_over_partition(&node, new_partition).await?;
+        assert_eq!(block.header().previous_block_hash, assign_epoch.block_hash);
+        assert_eq!(block.header().poa.partition_hash, new_partition);
+
+        let event_rx = node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        let result = discovery(&node)
+            .handle_block(Arc::clone(&block), false)
+            .await;
+        assert!(matches!(&result, Ok(())), "{result:?}");
+
+        let outcome =
+            read_block_from_state(&node.node_ctx, &block.header().block_hash, event_rx).await;
+        assert!(matches!(outcome, BlockValidationOutcome::StoredOnNode(_)));
+    }
+
+    // 7. Unpledged partition rejected on child of unpledge epoch
+    {
+        let tree = node.node_ctx.block_tree_guard.read();
+        let snapshot = tree
+            .get_epoch_snapshot(&assign_epoch.block_hash)
+            .expect("epoch snapshot");
+        eyre::ensure!(
+            snapshot
+                .partition_assignments
+                .capacity_partitions
+                .contains_key(&new_partition),
+            "only a capacity partition can be unpledged"
+        );
+    }
+
+    let mut unpledge = CommitmentTransaction::new_unpledge(
+        &node.node_ctx.config.consensus,
+        node.get_anchor().await?,
+        node.node_ctx.mempool_pledge_provider.as_ref(),
+        genesis_miner,
+        new_partition,
+    )
+    .await;
+    signer.sign_commitment(&mut unpledge)?;
+    node.post_commitment_tx(&unpledge).await?;
+    let unpledge_inclusion = mine_into_block(&node, unpledge.id()).await?;
+    let (before_unpledge, unpledge_epoch) =
+        mine_assigning_epoch(&node, unpledge_inclusion.height).await?;
+
+    assert!(
+        miner_partitions(&node, &before_unpledge.block_hash).contains(&new_partition),
+        "partition must be owned on the epoch block's parent snapshot"
+    );
+    assert!(
+        !miner_partitions(&node, &unpledge_epoch.block_hash).contains(&new_partition),
+        "partition must be gone on the epoch block's own snapshot"
+    );
+
+    let solution = solution_context_for_partition(&node.node_ctx, new_partition).await?;
+    assert_skipped(&node, &solution).await;
+
     let (block, _stats, _payload) = unowned_strategy(&node)
         .fully_produce_new_block_without_gossip(&solution)
         .await
         .map_err(|err| eyre::eyre!("block production failed: {err:?}"))?
         .ok_or_else(|| eyre::eyre!("evil producer must build the block"))?;
-    let mut header = (**block.header()).clone();
-    assert_eq!(header.poa.partition_hash, partition_hash);
-    unstaked.sign_block_header(&mut header)?;
-    assert_eq!(header.miner_address, unstaked.address());
-    let block = reseal(&block, header)?;
-
-    let (parent, parent_snapshot, parent_ema) =
-        parent_snapshots(&node, &block.header().previous_block_hash);
-    let result = prevalidate(&node, &block, &parent, parent_snapshot.clone(), &parent_ema).await;
-    assert!(
-        matches!(
-            &result,
-            Err(PreValidationError::PoAPartitionNotOwned { owner: None, .. })
-        ),
-        "{result:?}"
+    assert_eq!(
+        block.header().previous_block_hash,
+        unpledge_epoch.block_hash
     );
-
-    let mut assigned = (*parent_snapshot).clone();
-    assigned.partition_assignments.capacity_partitions.insert(
-        partition_hash,
-        PartitionAssignment {
-            partition_hash,
-            miner_address: unstaked.address(),
-            ledger_id: None,
-            slot_index: None,
-        },
-    );
-    let result = prevalidate(&node, &block, &parent, Arc::new(assigned), &parent_ema).await;
-    assert!(
-        matches!(&result, Ok(())),
-        "block must pass every other prevalidation rule: {result:?}"
-    );
-
     let tip = node.get_max_difficulty_block();
     let result = discovery(&node).handle_block(block, false).await;
-    assert_not_owned(&result, partition_hash, unstaked.address(), None);
+    assert_not_owned(&result, new_partition, genesis_miner, None);
     assert_eq!(node.get_max_difficulty_block().block_hash, tip.block_hash);
 
     node.stop().await;
@@ -589,122 +641,6 @@ async fn before_echo_unstaked_miner_over_invented_partition_passes_prevalidation
         parent_snapshots(&node, &block.header().previous_block_hash);
     let result = prevalidate(&node, &block, &parent, parent_snapshot, &parent_ema).await;
     assert!(matches!(&result, Ok(())), "{result:?}");
-
-    node.stop().await;
-    Ok(())
-}
-
-/// The epoch block assigns the partition, but a block at the epoch height has the
-/// pre-epoch block as parent and is checked against the pre-epoch snapshot. The
-/// producer skips the solution there too.
-#[test_log::test(tokio::test)]
-async fn epoch_block_over_partition_first_assigned_at_that_epoch_gets_rejected() -> eyre::Result<()>
-{
-    let node = start_node(start_config(4)).await;
-    let inclusion = mine_pledge_into_block(&node).await?;
-    let (parent, epoch_block) = mine_assigning_epoch(&node, inclusion.height).await?;
-    let new_partition = new_partition_at_epoch(&node, &parent.block_hash, &epoch_block.block_hash);
-    let miner = node.node_ctx.config.node_config.miner_address();
-
-    let (parent, _parent_snapshot, parent_ema) = parent_snapshots(&node, &parent.block_hash);
-    let solution = solution_context_for_partition(&node.node_ctx, new_partition).await?;
-
-    let default_result = producer(&node)
-        .produce_block_with_parent(&solution, parent.clone(), parent_ema.clone())
-        .await;
-    assert!(
-        matches!(&default_result, Ok(None)),
-        "producer must skip: {:?}",
-        default_result.as_ref().map(|_| ())
-    );
-
-    let (block, _stats, _payload) = unowned_strategy(&node)
-        .produce_block_with_parent(&solution, parent, parent_ema)
-        .await
-        .map_err(|err| eyre::eyre!("block production failed: {err:?}"))?
-        .ok_or_else(|| eyre::eyre!("evil producer must build the block"))?;
-    assert_eq!(block.header().height, epoch_block.height);
-    assert_eq!(
-        block.header().previous_block_hash,
-        epoch_block.previous_block_hash
-    );
-
-    let tip = node.get_max_difficulty_block();
-    let result = discovery(&node).handle_block(block, false).await;
-    assert_not_owned(&result, new_partition, miner, None);
-    assert_eq!(node.get_max_difficulty_block().block_hash, tip.block_hash);
-
-    node.stop().await;
-    Ok(())
-}
-
-/// An unpledge takes effect at the epoch block, so the partition is still owned
-/// on that block's parent snapshot and gone on the epoch block's own snapshot.
-/// A block whose parent is the epoch block cannot use it: the producer skips the
-/// solution and validators reject a block built anyway.
-#[test_log::test(tokio::test)]
-async fn partition_unpledged_at_epoch_is_rejected_on_the_epoch_block_child() -> eyre::Result<()> {
-    let node = start_node(start_config(4)).await;
-    let miner = node.node_ctx.config.node_config.miner_address();
-
-    let pledge_inclusion = mine_pledge_into_block(&node).await?;
-    let (before_assign, assign_epoch) =
-        mine_assigning_epoch(&node, pledge_inclusion.height).await?;
-    let partition_hash =
-        new_partition_at_epoch(&node, &before_assign.block_hash, &assign_epoch.block_hash);
-    {
-        let tree = node.node_ctx.block_tree_guard.read();
-        let snapshot = tree
-            .get_epoch_snapshot(&assign_epoch.block_hash)
-            .expect("epoch snapshot");
-        eyre::ensure!(
-            snapshot
-                .partition_assignments
-                .capacity_partitions
-                .contains_key(&partition_hash),
-            "only a capacity partition can be unpledged"
-        );
-    }
-
-    let mut unpledge = CommitmentTransaction::new_unpledge(
-        &node.node_ctx.config.consensus,
-        node.get_anchor().await?,
-        node.node_ctx.mempool_pledge_provider.as_ref(),
-        miner,
-        partition_hash,
-    )
-    .await;
-    node.cfg.signer().sign_commitment(&mut unpledge)?;
-    node.post_commitment_tx(&unpledge).await?;
-    let unpledge_inclusion = mine_into_block(&node, unpledge.id()).await?;
-    let (before_unpledge, unpledge_epoch) =
-        mine_assigning_epoch(&node, unpledge_inclusion.height).await?;
-
-    assert!(
-        miner_partitions(&node, &before_unpledge.block_hash).contains(&partition_hash),
-        "partition must be owned on the epoch block's parent snapshot"
-    );
-    assert!(
-        !miner_partitions(&node, &unpledge_epoch.block_hash).contains(&partition_hash),
-        "partition must be gone on the epoch block's own snapshot"
-    );
-
-    let solution = solution_context_for_partition(&node.node_ctx, partition_hash).await?;
-    assert_skipped(&node, &solution).await;
-
-    let (block, _stats, _payload) = unowned_strategy(&node)
-        .fully_produce_new_block_without_gossip(&solution)
-        .await
-        .map_err(|err| eyre::eyre!("block production failed: {err:?}"))?
-        .ok_or_else(|| eyre::eyre!("evil producer must build the block"))?;
-    assert_eq!(
-        block.header().previous_block_hash,
-        unpledge_epoch.block_hash
-    );
-    let tip = node.get_max_difficulty_block();
-    let result = discovery(&node).handle_block(block, false).await;
-    assert_not_owned(&result, partition_hash, miner, None);
-    assert_eq!(node.get_max_difficulty_block().block_hash, tip.block_hash);
 
     node.stop().await;
     Ok(())

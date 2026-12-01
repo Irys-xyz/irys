@@ -257,6 +257,116 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         "signer B should have 1 proof per data root"
     );
 
+    // Block validation path: an evil block carrying two proofs from the same
+    // signer (proof_1a1 & proof_1a2 for data_tx_1) must be rejected in prevalidation
+    // with DuplicateIngressProofSigner.
+    {
+        use crate::utils::solution_context;
+        use irys_actors::{
+            BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
+            block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
+            block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
+            shadow_tx_generator::PublishLedgerWithTxs,
+        };
+        use irys_types::{IngressProofsList, IrysBlockHeader, ingress::CachedIngressProof};
+
+        struct EvilDupProofStrategy {
+            pub prod: ProductionStrategy,
+            pub data_tx: DataTransactionHeader,
+            pub duplicate_proofs: Vec<CachedIngressProof>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilDupProofStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+
+            async fn get_mempool_txs(
+                &self,
+                _prev_block_header: &IrysBlockHeader,
+                _block_timestamp: irys_types::UnixTimestampMs,
+            ) -> Result<
+                irys_actors::block_producer::MempoolTxsBundle,
+                irys_actors::tx_selector::TxSelectorError,
+            > {
+                let proofs = IngressProofsList(
+                    self.duplicate_proofs
+                        .iter()
+                        .map(|p| p.proof.clone())
+                        .collect(),
+                );
+                Ok(irys_actors::block_producer::MempoolTxsBundle {
+                    commitment_txs: vec![],
+                    commitment_txs_to_bill: vec![],
+                    submit_txs: vec![],
+                    one_year_txs: vec![],
+                    thirty_day_txs: vec![],
+                    publish_txs: PublishLedgerWithTxs {
+                        txs: vec![self.data_tx.clone()],
+                        proofs: Some(proofs),
+                    },
+                    aggregated_miner_fees: LedgerExpiryBalanceDelta {
+                        reward_balance_increment: std::collections::BTreeMap::new(),
+                        user_perm_fee_refunds: Vec::new(),
+                    },
+                    commitment_refund_events: vec![],
+                    unstake_refund_events: vec![],
+                    epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+                })
+            }
+        }
+
+        assert_eq!(proof_1a1.data_root, data_root_1);
+        assert_eq!(proof_1a2.data_root, data_root_1);
+        assert_eq!(proof_1a1.recover_signer()?, signer_a.address());
+        assert_eq!(proof_1a2.recover_signer()?, signer_a.address());
+
+        let duplicate_proofs = vec![
+            CachedIngressProof {
+                address: signer_a.address(),
+                proof: proof_1a1,
+            },
+            CachedIngressProof {
+                address: signer_a.address(),
+                proof: proof_1a2,
+            },
+        ];
+
+        let block_prod_strategy = EvilDupProofStrategy {
+            data_tx: data_tx_1,
+            duplicate_proofs,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+
+        let block_discovery = BlockDiscoveryFacadeImpl::new(
+            genesis_node
+                .node_ctx
+                .service_senders
+                .block_discovery
+                .clone(),
+        );
+        let result = block_discovery.handle_block(block, false).await;
+        assert!(
+            result.is_err(),
+            "Expected block to be rejected but it succeeded"
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("DuplicateIngressProofSigner"),
+            "Expected DuplicateIngressProofSigner error, got: {}",
+            err_msg
+        );
+    }
+
     genesis_node.stop().await;
     Ok(())
 }

@@ -51,8 +51,10 @@ pub struct DataRequestRecord {
 
 impl DataRequestRecord {
     pub fn new(duplicate_request_window: Duration) -> Self {
-        let now = Instant::now();
+        Self::new_at(duplicate_request_window, Instant::now())
+    }
 
+    fn new_at(duplicate_request_window: Duration, now: Instant) -> Self {
         Self {
             window_start: now,
             request_count: 1,
@@ -64,18 +66,28 @@ impl DataRequestRecord {
 
     /// Check if the tracking window has expired
     pub fn is_window_expired(&self) -> bool {
-        self.window_start.elapsed() > WINDOW_DURATION
+        self.is_window_expired_at(Instant::now())
+    }
+
+    fn is_window_expired_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.window_start) > WINDOW_DURATION
     }
 
     /// Check if enough time has passed since last request (deduplication window)
     pub fn is_duplicate_request(&self) -> bool {
-        self.last_request.elapsed() < self.duplicate_request_window
+        self.is_duplicate_request_at(Instant::now())
+    }
+
+    fn is_duplicate_request_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_request) < self.duplicate_request_window
     }
 
     /// Reset for new tracking window
     pub fn reset_window(&mut self) {
-        let now = Instant::now();
+        self.reset_window_at(Instant::now());
+    }
 
+    fn reset_window_at(&mut self, now: Instant) {
         self.window_start = now;
         self.request_count = 1;
         self.score_given = 0;
@@ -84,8 +96,12 @@ impl DataRequestRecord {
 
     /// Update for new request
     pub fn update_request(&mut self) {
+        self.update_request_at(Instant::now());
+    }
+
+    fn update_request_at(&mut self, now: Instant) {
         self.request_count += 1;
-        self.last_request = Instant::now();
+        self.last_request = now;
     }
 }
 
@@ -121,25 +137,34 @@ impl DataRequestTracker {
         peer_id: &IrysPeerId,
         duplicate_request_window: Duration,
     ) -> RequestCheckResult {
+        self.check_request_at(peer_id, duplicate_request_window, Instant::now())
+    }
+
+    fn check_request_at(
+        &self,
+        peer_id: &IrysPeerId,
+        duplicate_request_window: Duration,
+        now: Instant,
+    ) -> RequestCheckResult {
         // Perform cleanup if needed
-        self.cleanup_if_needed();
+        self.cleanup_if_needed_at(now);
 
         // Get or create record for this peer
         let mut entry = self
             .request_history
             .entry(*peer_id)
-            .or_insert_with(|| DataRequestRecord::new(duplicate_request_window));
+            .or_insert_with(|| DataRequestRecord::new_at(duplicate_request_window, now));
 
         // If this is the first request ever for this peer, allow score update immediately
         let is_first_request = entry.request_count == 1 && entry.score_given == 0;
 
         // Check if tracking window expired
-        if entry.is_window_expired() {
+        if entry.is_window_expired_at(now) {
             debug!(
                 "Request tracking window expired for peer {:?}, resetting",
                 peer_id
             );
-            entry.reset_window();
+            entry.reset_window_at(now);
             entry.score_given = 1;
             return RequestCheckResult::GrantScoreAndServe;
         }
@@ -155,7 +180,7 @@ impl DataRequestTracker {
         }
 
         // Check for duplicate request (deduplication)
-        if entry.is_duplicate_request() {
+        if entry.is_duplicate_request_at(now) {
             trace!(
                 "Duplicate request from peer {:?} within deduplication window",
                 peer_id
@@ -164,7 +189,7 @@ impl DataRequestTracker {
         }
 
         // Update request tracking
-        entry.update_request();
+        entry.update_request_at(now);
 
         // Check if peer exceeded request limit
         if entry.request_count > self.max_requests_per_minute {
@@ -204,14 +229,19 @@ impl DataRequestTracker {
     }
 
     /// Cleanup expired entries to prevent memory growth
+    #[cfg(test)]
     fn cleanup_expired_entries(&self) {
+        self.cleanup_expired_entries_at(Instant::now());
+    }
+
+    fn cleanup_expired_entries_at(&self, now: Instant) {
         let _before = self.request_history.len();
         let mut removed_count = 0;
 
         // Collect keys to remove (can't remove while iterating)
         let mut keys_to_remove = Vec::new();
         for entry in self.request_history.iter() {
-            if entry.window_start.elapsed() > ENTRY_EXPIRY {
+            if now.saturating_duration_since(entry.window_start) > ENTRY_EXPIRY {
                 keys_to_remove.push(*entry.key());
             }
         }
@@ -230,15 +260,19 @@ impl DataRequestTracker {
     }
 
     /// Check if cleanup is needed and perform it
+    #[cfg(test)]
     fn cleanup_if_needed(&self) {
-        let now = Instant::now();
+        self.cleanup_if_needed_at(Instant::now());
+    }
+
+    fn cleanup_if_needed_at(&self, now: Instant) {
         let Ok(mut last) = self.last_cleanup.lock() else {
             return;
         };
         if now.saturating_duration_since(*last) > self.cleanup_interval {
             *last = now;
             drop(last);
-            self.cleanup_expired_entries();
+            self.cleanup_expired_entries_at(now);
         }
     }
 }
@@ -256,17 +290,19 @@ mod tests {
     use rstest::rstest;
 
     const TEST_DEDUP_WINDOW: Duration = Duration::from_millis(10_000);
-    const TEST_SLEEP_MS: u64 = 11_000;
-    #[tokio::test]
-    async fn slow_test_data_request_tracker_score_limiting() {
+    const TEST_STEP_MS: u64 = 11_000;
+
+    #[test]
+    fn test_data_request_tracker_score_limiting() {
         let tracker = DataRequestTracker::new();
         let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
+        let mut now = Instant::now();
 
         // First 5 requests should allow score updates
         for i in 1..=5 {
-            // Wait a bit to avoid deduplication window
-            tokio::time::sleep(Duration::from_millis(TEST_SLEEP_MS)).await;
-            let result = tracker.check_request(&peer_id, TEST_DEDUP_WINDOW);
+            // Advance past deduplication window without sleeping
+            now += Duration::from_millis(TEST_STEP_MS);
+            let result = tracker.check_request_at(&peer_id, TEST_DEDUP_WINDOW, now);
             assert!(result.should_serve(), "Should serve data for request {}", i);
             if i == 1 {
                 // First request always updates score
@@ -284,8 +320,8 @@ mod tests {
         }
 
         // Nth request should not update score but still serve
-        tokio::time::sleep(Duration::from_millis(TEST_SLEEP_MS)).await;
-        let result = tracker.check_request(&peer_id, TEST_DEDUP_WINDOW);
+        now += Duration::from_millis(TEST_STEP_MS);
+        let result = tracker.check_request_at(&peer_id, TEST_DEDUP_WINDOW, now);
         assert!(
             !result.should_update_score(),
             "Should not update score after cap"
@@ -301,18 +337,19 @@ mod tests {
         assert!(stats.request_count >= 6);
     }
 
-    #[tokio::test]
-    async fn test_data_request_deduplication() {
+    #[test]
+    fn test_data_request_deduplication() {
         let tracker = DataRequestTracker::new();
         let peer_id = IrysPeerId::from(IrysAddress::from([2_u8; 20]));
+        let mut now = Instant::now();
 
         // First request
-        let result1 = tracker.check_request(&peer_id, TEST_DEDUP_WINDOW);
+        let result1 = tracker.check_request_at(&peer_id, TEST_DEDUP_WINDOW, now);
         assert!(result1.should_update_score());
         assert!(result1.should_serve());
 
         // Immediate second request should be deduplicated
-        let result2 = tracker.check_request(&peer_id, TEST_DEDUP_WINDOW);
+        let result2 = tracker.check_request_at(&peer_id, TEST_DEDUP_WINDOW, now);
         assert!(
             !result2.should_update_score(),
             "Should not update score for duplicate"
@@ -323,8 +360,8 @@ mod tests {
         );
 
         // After deduplication window, should allow score update
-        tokio::time::sleep(Duration::from_millis(TEST_SLEEP_MS)).await;
-        let result3 = tracker.check_request(&peer_id, TEST_DEDUP_WINDOW);
+        now += Duration::from_millis(TEST_STEP_MS);
+        let result3 = tracker.check_request_at(&peer_id, TEST_DEDUP_WINDOW, now);
         assert!(
             result3.should_update_score(),
             "Should update score after dedup window"

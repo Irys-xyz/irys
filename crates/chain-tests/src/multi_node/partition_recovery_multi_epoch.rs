@@ -1,5 +1,6 @@
 use crate::utils::IrysNodeTest;
 use irys_config::submodules::StorageSubmodulesConfig;
+use irys_domain::ChunkType;
 use irys_types::NodeConfig;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
@@ -216,6 +217,24 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
         "Should find 2 fork-only partition hashes for genesis_pledge2 and genesis_pledge3"
     );
 
+    // Capture any physical storage modules holding fork-only partitions so we can
+    // verify after reorg + re-packing that they are cleared, reassigned, and re-packed.
+    let affected_modules: Vec<(usize, irys_types::H256)> = {
+        let sms = genesis_node.node_ctx.storage_modules_guard.read();
+        sms.iter()
+            .filter_map(|sm| {
+                let pa = sm.partition_assignment()?;
+                genesis_fork_only_hashes
+                    .contains(&pa.partition_hash)
+                    .then_some((sm.id, pa.partition_hash))
+            })
+            .collect()
+    };
+    info!(
+        ?affected_modules,
+        "Identified genesis fork-only storage modules"
+    );
+
     // Verify peer has 3 assignments on its own fork
     let peer_fork_assignments = peer_node.get_partition_assignments(peer_signer.address());
     assert_eq!(
@@ -414,6 +433,55 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
                     "No storage module should be assigned to reverted fork-only partitions"
                 );
             }
+        }
+    }
+
+    // H. Wait for packing after reorg and verify all storage modules are reassigned
+    //    and any module previously holding a fork-only partition has Entropy intervals.
+    genesis_node.wait_for_packing(seconds_to_wait).await;
+    {
+        let sms = genesis_node.node_ctx.storage_modules_guard.read();
+        let assigned_count = sms
+            .iter()
+            .filter(|sm| sm.partition_assignment().is_some())
+            .count();
+        debug!(
+            assigned_count,
+            total = sms.len(),
+            "Storage modules after re-packing"
+        );
+        assert_eq!(
+            assigned_count,
+            sms.len(),
+            "All storage modules should have partition assignments after re-packing"
+        );
+        for (module_id, reverted_hash) in &affected_modules {
+            let affected_module = sms
+                .iter()
+                .find(|sm| sm.id == *module_id)
+                .expect("Affected module should still exist");
+            let new_assignment = affected_module
+                .partition_assignment()
+                .expect("Affected module should have a new assignment after re-packing");
+            assert_ne!(
+                new_assignment.partition_hash, *reverted_hash,
+                "Affected module (id={module_id}) should have been reassigned to a canonical partition, not the reverted fork-only one"
+            );
+            assert!(
+                genesis_initial_partition_hashes.contains(&new_assignment.partition_hash),
+                "Affected module (id={module_id}) should be assigned to one of the original canonical partitions after reorg"
+            );
+            let entropy_intervals = affected_module.get_intervals(ChunkType::Entropy);
+            assert!(
+                !entropy_intervals.is_empty(),
+                "Affected module (id={module_id}) should have Entropy intervals after re-packing, proving the PackingRequest was executed"
+            );
+            info!(
+                module_id,
+                new_hash = %new_assignment.partition_hash,
+                entropy_intervals = entropy_intervals.len(),
+                "Affected module successfully cleared, reassigned, and re-packed"
+            );
         }
     }
 

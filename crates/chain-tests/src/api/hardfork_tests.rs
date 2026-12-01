@@ -19,7 +19,6 @@ const ACTIVATION_DELAY_SECS: u64 = 10;
 // account for node startup time under parallel CI load (can exceed 10s).
 const PRE_ACTIVATION_WINDOW_SECS: u64 = 45;
 const AURORA_MIN_VERSION: u8 = 2;
-const MAX_ACTIVATION_BLOCKS: u32 = 50;
 const MAX_BLOCKS_TO_SEARCH: u64 = 5;
 const POLL_INTERVAL_MS: u64 = 100;
 
@@ -101,44 +100,6 @@ fn default_test_frontier() -> FrontierParams {
     }
 }
 
-fn create_test_config(aurora: Option<Aurora>) -> NodeConfig {
-    let mut config = NodeConfig::testing();
-    config.consensus.get_mut().hardforks = IrysHardforkConfig {
-        frontier: default_test_frontier(),
-        aurora,
-        borealis: None,
-        cascade: None,
-        delta: None,
-        echo: None,
-        fission: None,
-    };
-    config
-}
-
-fn aurora_config_with_timestamp(activation_secs: u64) -> NodeConfig {
-    create_test_config(Some(Aurora {
-        activation_timestamp: UnixTimestamp::from_secs(activation_secs),
-        minimum_commitment_tx_version: AURORA_MIN_VERSION,
-    }))
-}
-
-fn aurora_config_with_offset(offset_secs: i64) -> NodeConfig {
-    let timestamp = if offset_secs >= 0 {
-        now_secs().saturating_add(offset_secs as u64)
-    } else {
-        now_secs().saturating_sub(offset_secs.unsigned_abs())
-    };
-    aurora_config_with_timestamp(timestamp)
-}
-
-fn aurora_config_future() -> NodeConfig {
-    aurora_config_with_offset(ONE_HOUR_SECS as i64)
-}
-
-fn aurora_config_past() -> NodeConfig {
-    aurora_config_with_offset(-(ONE_HOUR_SECS as i64))
-}
-
 fn create_funded_signer(config: &mut NodeConfig) -> IrysSigner {
     let signer = IrysSigner::random_signer(&config.consensus_config());
     config.fund_genesis_accounts(vec![&signer]);
@@ -178,23 +139,6 @@ async fn find_tx_in_blocks(
         "tx not found in {scanned} blocks ({skipped} heights failed to load)"
     );
     None
-}
-
-async fn wait_until_activation(node: &IrysNodeTest<IrysNodeCtx>, activation_timestamp: u64) {
-    info!("Waiting for Aurora activation...");
-    let mut last_block_timestamp = 0_u64;
-    for _ in 0..MAX_ACTIVATION_BLOCKS {
-        let block = node.mine_block().await.expect("mining should succeed");
-        last_block_timestamp = block.timestamp_secs().as_secs();
-        if last_block_timestamp >= activation_timestamp {
-            info!("Aurora activated at block {}", block.height);
-            return;
-        }
-    }
-    panic!(
-        "Failed to reach activation timestamp {} after {} blocks (last block timestamp: {})",
-        activation_timestamp, MAX_ACTIVATION_BLOCKS, last_block_timestamp
-    );
 }
 
 async fn wait_for_wallclock(activation_timestamp: u64) {
@@ -249,326 +193,6 @@ async fn wait_for_wallclock(activation_timestamp: u64) {
 }
 
 #[cfg(test)]
-mod single_version_acceptance {
-    use super::*;
-
-    #[rstest]
-    #[case::pre_activation_v1_accepted(true, TxVersion::V1, true)]
-    #[case::pre_activation_v2_accepted(true, TxVersion::V2, true)]
-    #[case::post_activation_v1_rejected(false, TxVersion::V1, false)]
-    #[case::post_activation_v2_accepted(false, TxVersion::V2, true)]
-    #[test_log::test(tokio::test)]
-    async fn test_aurora_tx_acceptance(
-        #[case] pre_activation: bool,
-        #[case] version: TxVersion,
-        #[case] expect_accepted: bool,
-    ) -> eyre::Result<()> {
-        initialize_tracing();
-
-        let mut config = if pre_activation {
-            aurora_config_future()
-        } else {
-            aurora_config_past()
-        };
-
-        let signer = create_funded_signer(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        let tx = create_stake_tx(&node, &signer, version).await;
-        let result = node.post_commitment_tx(&tx).await;
-
-        if expect_accepted {
-            assert!(
-                result.is_ok(),
-                "{:?} should be accepted (pre_activation={}): {:?}",
-                version,
-                pre_activation,
-                result.err()
-            );
-        } else {
-            assert!(
-                result.is_err(),
-                "{:?} should be rejected after Aurora",
-                version
-            );
-            assert_http_bad_request(&result.unwrap_err());
-        }
-
-        node.stop().await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod mixed_versions {
-    use super::*;
-
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_pre_activation_mixed_versions_in_block() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let mut config = aurora_config_future();
-        let [signer1, signer2] = create_funded_signers(&mut config);
-
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        let v1_tx = create_stake_tx(&node, &signer1, TxVersion::V1).await;
-        let v2_tx = create_stake_tx(&node, &signer2, TxVersion::V2).await;
-
-        node.post_commitment_tx(&v1_tx).await?;
-        node.post_commitment_tx(&v2_tx).await?;
-
-        node.mine_blocks(1).await?;
-
-        let block = node.get_block_by_height(1).await?;
-        let commitments = block.commitment_tx_ids();
-
-        assert!(commitments.contains(&v1_tx.id()), "Block should contain V1");
-        assert!(commitments.contains(&v2_tx.id()), "Block should contain V2");
-
-        node.stop().await;
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_post_activation_only_v2_in_block() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let mut config = aurora_config_past();
-        let [signer1, signer2] = create_funded_signers(&mut config);
-
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        let v1_tx = create_stake_tx(&node, &signer1, TxVersion::V1).await;
-        let v2_tx = create_stake_tx(&node, &signer2, TxVersion::V2).await;
-
-        let result_v1 = node.post_commitment_tx(&v1_tx).await;
-        assert!(result_v1.is_err(), "V1 should be rejected");
-
-        node.post_commitment_tx(&v2_tx).await?;
-        node.mine_blocks(1).await?;
-
-        let block = node.get_block_by_height(1).await?;
-        let commitments = block.commitment_tx_ids();
-
-        assert!(
-            !commitments.contains(&v1_tx.id()),
-            "V1 should not be in block"
-        );
-        assert!(commitments.contains(&v2_tx.id()), "V2 should be in block");
-
-        node.stop().await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod boundary_crossing {
-    use super::*;
-
-    #[test_log::test(tokio::test)]
-    async fn slow_test_boundary_crossing_v1_behavior() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let aurora_activation = now_secs().saturating_add(PRE_ACTIVATION_WINDOW_SECS);
-        let mut config = aurora_config_with_timestamp(aurora_activation);
-        let [signer1, signer2] = create_funded_signers(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        let genesis_block = node.get_block_by_height(0).await?;
-        assert!(genesis_block.timestamp_secs().as_secs() < aurora_activation);
-
-        let v1_before = create_stake_tx(&node, &signer1, TxVersion::V1).await;
-        let result_before = node.post_commitment_tx(&v1_before).await;
-        assert!(result_before.is_ok(), "V1 should be accepted before Aurora");
-
-        wait_until_activation(&node, aurora_activation).await;
-
-        // Verify the pre-activation V1 tx was actually mined
-        let found_height = find_tx_in_blocks(&node, &v1_before.id(), MAX_BLOCKS_TO_SEARCH).await;
-        assert!(
-            found_height.is_some(),
-            "V1 submitted before activation should be mined in a pre-activation block"
-        );
-
-        wait_for_wallclock(aurora_activation).await;
-        let v1_after = create_stake_tx(&node, &signer2, TxVersion::V1).await;
-        let result_after = node.post_commitment_tx(&v1_after).await;
-        assert!(result_after.is_err(), "V1 should be rejected after Aurora");
-
-        node.stop().await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod configuration {
-    use super::*;
-
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_aurora_disabled_accepts_all_versions() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let mut config = create_test_config(None);
-        let [signer1, signer2] = create_funded_signers(&mut config);
-
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        let v1_tx = create_stake_tx(&node, &signer1, TxVersion::V1).await;
-        let v2_tx = create_stake_tx(&node, &signer2, TxVersion::V2).await;
-
-        let result_v1 = node.post_commitment_tx(&v1_tx).await;
-        assert!(
-            result_v1.is_ok(),
-            "V1 should be accepted when Aurora disabled: {:?}",
-            result_v1.err()
-        );
-
-        let result_v2 = node.post_commitment_tx(&v2_tx).await;
-        assert!(
-            result_v2.is_ok(),
-            "V2 should be accepted when Aurora disabled: {:?}",
-            result_v2.err()
-        );
-
-        node.mine_blocks(1).await?;
-
-        let block = node.get_block_by_height(1).await?;
-        let commitments = block.commitment_tx_ids();
-
-        assert!(commitments.contains(&v1_tx.id()), "V1 should be in block");
-        assert!(commitments.contains(&v2_tx.id()), "V2 should be in block");
-
-        node.stop().await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod edge_cases {
-    use super::*;
-
-    /// V1 transactions in the mempool before Aurora activation must NOT be mined after
-    /// activation. Block producers must filter out invalid versions based on block timestamp,
-    /// and validators must reject blocks containing V1 transactions post-activation.
-    /// This ensures consensus - all nodes agree on block validity.
-    #[test_log::test(tokio::test)]
-    async fn slow_test_v1_in_mempool_before_activation_filtered_after() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let aurora_activation = now_secs().saturating_add(PRE_ACTIVATION_WINDOW_SECS);
-        let mut config = aurora_config_with_timestamp(aurora_activation);
-        let signer = create_funded_signer(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        let v1_tx = create_stake_tx(&node, &signer, TxVersion::V1).await;
-        let result = node.post_commitment_tx(&v1_tx).await;
-        assert!(
-            result.is_ok(),
-            "V1 should be accepted into mempool before activation: {:?}",
-            result.err()
-        );
-
-        // Wait for wall clock to reach activation WITHOUT mining blocks
-        // This ensures the V1 tx stays in mempool until after activation
-        wait_for_wallclock(aurora_activation).await;
-
-        // Now mine blocks - these are all post-activation blocks
-        // The V1 tx should be filtered out by the block producer
-        node.mine_blocks(3).await?;
-
-        let found_height = find_tx_in_blocks(&node, &v1_tx.id(), MAX_BLOCKS_TO_SEARCH).await;
-        assert!(
-            found_height.is_none(),
-            "V1 tx must NOT be mined after activation (consensus requirement)"
-        );
-        info!("V1 tx correctly filtered out of post-activation blocks");
-
-        node.stop().await;
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn slow_test_v2_accepted_at_exact_activation_boundary() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let aurora_activation = now_secs().saturating_add(ACTIVATION_DELAY_SECS);
-        let mut config = aurora_config_with_timestamp(aurora_activation);
-        let signer = create_funded_signer(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        wait_for_wallclock(aurora_activation).await;
-
-        let v2_tx = create_stake_tx(&node, &signer, TxVersion::V2).await;
-        let result = node.post_commitment_tx(&v2_tx).await;
-        assert!(
-            result.is_ok(),
-            "V2 should be accepted at/after activation boundary: {:?}",
-            result.err()
-        );
-
-        node.mine_blocks(1).await?;
-
-        let found_height = find_tx_in_blocks(&node, &v2_tx.id(), MAX_BLOCKS_TO_SEARCH).await;
-        assert!(
-            found_height.is_some(),
-            "V2 tx should be mined after activation"
-        );
-
-        node.stop().await;
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn slow_test_v1_rejected_at_exact_activation_boundary() -> eyre::Result<()> {
-        initialize_tracing();
-
-        let aurora_activation = now_secs().saturating_add(ACTIVATION_DELAY_SECS);
-        let mut config = aurora_config_with_timestamp(aurora_activation);
-        let signer = create_funded_signer(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        wait_for_wallclock(aurora_activation).await;
-
-        let v1_tx = create_stake_tx(&node, &signer, TxVersion::V1).await;
-        let result = node.post_commitment_tx(&v1_tx).await;
-        assert!(
-            result.is_err(),
-            "V1 should be rejected at/after activation boundary"
-        );
-
-        assert_http_bad_request(&result.unwrap_err());
-
-        node.stop().await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
 mod epoch_block_filtering {
     use super::*;
     use irys_types::SystemLedger;
@@ -614,13 +238,13 @@ mod epoch_block_filtering {
     /// Test epoch block commitment filtering across different aurora states.
     /// - Disabled: both V1 and V2 included
     /// - PreActivation: both V1 and V2 included
-    /// - PostActivation: only V2 included (V1 rejected at mempool)
+    /// - PostActivation: only V2 included (V1 rejected at mempool with 400 Bad Request)
     #[rstest]
     #[case::aurora_disabled_includes_all(AuroraState::Disabled, true, true)]
     #[case::pre_activation_includes_all(AuroraState::PreActivation, true, true)]
     #[case::post_activation_v2_only(AuroraState::PostActivation, false, true)]
     #[test_log::test(tokio::test)]
-    async fn heavy_test_epoch_block_commitment_filtering(
+    async fn test_epoch_block_commitment_filtering(
         #[case] aurora_state: AuroraState,
         #[case] v1_in_epoch: bool,
         #[case] v2_in_epoch: bool,
@@ -645,6 +269,9 @@ mod epoch_block_filtering {
         // Mine to epoch block
         node.mine_blocks(NUM_BLOCKS_IN_EPOCH).await?;
 
+        let block1 = node.get_block_by_height(1).await?;
+        let block1_commitments = block1.commitment_tx_ids();
+
         let epoch_block = node.get_block_by_height(NUM_BLOCKS_IN_EPOCH as u64).await?;
         assert_eq!(
             epoch_block.height % NUM_BLOCKS_IN_EPOCH as u64,
@@ -659,11 +286,16 @@ mod epoch_block_filtering {
             .cloned()
             .unwrap_or_default();
 
-        // Verify V1 presence based on expectation
+        // Verify V1 presence in mempool, non-epoch block 1, and epoch block
         if v1_in_epoch {
             assert!(
                 v1_result.is_ok(),
                 "{:?}: V1 should be accepted into mempool",
+                aurora_state
+            );
+            assert!(
+                block1_commitments.contains(&v1_tx.id()),
+                "{:?}: block 1 should contain V1 commitment",
                 aurora_state
             );
             assert!(
@@ -672,9 +304,14 @@ mod epoch_block_filtering {
                 aurora_state
             );
         } else {
-            assert!(
-                v1_result.is_err(),
+            let err = v1_result.expect_err(&format!(
                 "{:?}: V1 should be rejected by mempool",
+                aurora_state
+            ));
+            assert_http_bad_request(&err);
+            assert!(
+                !block1_commitments.contains(&v1_tx.id()),
+                "{:?}: block 1 should NOT contain V1 commitment",
                 aurora_state
             );
             assert!(
@@ -684,8 +321,13 @@ mod epoch_block_filtering {
             );
         }
 
-        // Verify V2 presence
+        // Verify V2 presence in block 1 and epoch block
         if v2_in_epoch {
+            assert!(
+                block1_commitments.contains(&v2_tx.id()),
+                "{:?}: block 1 should contain V2 commitment",
+                aurora_state
+            );
             assert!(
                 commitment_tx_ids.contains(&v2_tx.id()),
                 "{:?}: epoch block should contain V2 commitment",
@@ -697,10 +339,13 @@ mod epoch_block_filtering {
         Ok(())
     }
 
-    /// Epoch block at hardfork boundary: V1 commitments accepted pre-activation
-    /// should NOT be filtered out when the epoch block falls post-activation.
+    /// Wall-clock boundary crossing & epoch-block filtering:
+    /// - Pre-activation V1 & V2 accepted and mined in block 1
+    /// - Pre-activation V1 left in mempool across activation is filtered out of post-activation blocks
+    /// - Post-activation V1 is rejected with 400 Bad Request; post-activation V2 is accepted and mined
+    /// - Epoch block falling post-activation still rolls up pre-activation V1 from block 1
     #[test_log::test(tokio::test)]
-    async fn slow_test_epoch_at_hardfork_boundary_doesnt_filter_v1() -> eyre::Result<()> {
+    async fn slow_test_aurora_activation_boundary_and_epoch_filtering() -> eyre::Result<()> {
         initialize_tracing();
 
         // This test submits V1/V2 commitments BEFORE activation, so it needs the
@@ -720,27 +365,72 @@ mod epoch_block_filtering {
             echo: None,
             fission: None,
         };
-        let [signer1, signer2] = create_funded_signers(&mut config);
+        let [signer1, signer2, signer3, signer4, signer5] = create_funded_signers(&mut config);
         let node = IrysNodeTest::new_genesis(config)
             .with_time_mode(TimeMode::Real)
             .start()
             .await;
 
-        // Before activation: submit both V1 and V2
-        let v1_tx = create_stake_tx(&node, &signer1, TxVersion::V1).await;
-        let v2_tx = create_stake_tx(&node, &signer2, TxVersion::V2).await;
+        let genesis_block = node.get_block_by_height(0).await?;
+        assert!(genesis_block.timestamp_secs().as_secs() < aurora_activation);
 
-        node.post_commitment_tx(&v1_tx).await?;
-        node.post_commitment_tx(&v2_tx).await?;
+        // Before activation: submit V1 & V2 to be mined in block 1
+        let v1_mined = create_stake_tx(&node, &signer1, TxVersion::V1).await;
+        let v2_mined = create_stake_tx(&node, &signer2, TxVersion::V2).await;
 
-        // Mine first block (pre-activation) - should include both
+        let res_v1_mined = node.post_commitment_tx(&v1_mined).await;
+        assert!(
+            res_v1_mined.is_ok(),
+            "V1 should be accepted before Aurora: {:?}",
+            res_v1_mined.err()
+        );
+        node.post_commitment_tx(&v2_mined).await?;
+
+        // Mine first block (pre-activation) - should include both v1_mined and v2_mined
         let block1 = node.mine_block().await?;
         let block1_timestamp = block1.timestamp_secs().as_secs();
+        if block1_timestamp < aurora_activation {
+            let block1_commitments = block1.commitment_tx_ids();
+            assert!(
+                block1_commitments.contains(&v1_mined.id()),
+                "V1 submitted before activation should be mined in pre-activation block 1"
+            );
+            assert!(
+                block1_commitments.contains(&v2_mined.id()),
+                "V2 submitted before activation should be mined in pre-activation block 1"
+            );
+        }
 
-        // Wait for activation
+        // Still pre-activation: submit a V1 tx into mempool and leave it unmined across activation
+        let v1_mempool = create_stake_tx(&node, &signer3, TxVersion::V1).await;
+        let res_v1_mempool = node.post_commitment_tx(&v1_mempool).await;
+        assert!(
+            res_v1_mempool.is_ok(),
+            "V1 should be accepted into mempool before activation: {:?}",
+            res_v1_mempool.err()
+        );
+
+        // Wait for wall clock to stably pass activation
         wait_for_wallclock(aurora_activation).await;
 
-        // Mine epoch block (post-activation)
+        // Post-activation: new V1 rejected with 400 Bad Request; new V2 accepted
+        let v1_after = create_stake_tx(&node, &signer4, TxVersion::V1).await;
+        let res_v1_after = node.post_commitment_tx(&v1_after).await;
+        assert!(
+            res_v1_after.is_err(),
+            "V1 should be rejected at/after activation boundary"
+        );
+        assert_http_bad_request(&res_v1_after.unwrap_err());
+
+        let v2_after = create_stake_tx(&node, &signer5, TxVersion::V2).await;
+        let res_v2_after = node.post_commitment_tx(&v2_after).await;
+        assert!(
+            res_v2_after.is_ok(),
+            "V2 should be accepted at/after activation boundary: {:?}",
+            res_v2_after.err()
+        );
+
+        // Mine epoch block 2 (post-activation)
         let epoch_block = node.mine_block().await?;
         assert_eq!(
             epoch_block.height % NUM_BLOCKS_IN_EPOCH as u64,
@@ -760,20 +450,39 @@ mod epoch_block_filtering {
             .cloned()
             .unwrap_or_default();
 
-        // If block1 was pre-activation, it may contain both V1 and V2.
-        // But epoch block (post-activation) should contain both V1 and V2
+        // The epoch rollup should NOT filter out V1 mined before activation,
+        // and must NOT include v1_mempool which stayed in mempool past activation.
         if block1_timestamp < aurora_activation {
-            // The epoch rollup should NOT filter out V1 even if the epoch block is post-activation
             assert!(
-                commitment_tx_ids.contains(&v1_tx.id()),
-                "Epoch block (post-activation) include V1 from epoch commitments"
+                commitment_tx_ids.contains(&v1_mined.id()),
+                "Epoch block (post-activation) should include V1 from pre-activation block 1"
             );
         }
+        assert!(
+            commitment_tx_ids.contains(&v2_mined.id()),
+            "Epoch block should contain pre-activation V2 commitment"
+        );
+        assert!(
+            !commitment_tx_ids.contains(&v1_mempool.id()),
+            "Epoch block must NOT include V1 that stayed in mempool past activation"
+        );
+
+        // Mine 2 more post-activation blocks so v2_after is mined and v1_mempool remains excluded
+        node.mine_blocks(2).await?;
 
         assert!(
-            commitment_tx_ids.contains(&v2_tx.id()),
-            "Epoch block should contain V2 commitment"
+            find_tx_in_blocks(&node, &v1_mempool.id(), MAX_BLOCKS_TO_SEARCH)
+                .await
+                .is_none(),
+            "V1 tx left in mempool before activation must NOT be mined after activation"
         );
+        assert!(
+            find_tx_in_blocks(&node, &v2_after.id(), MAX_BLOCKS_TO_SEARCH)
+                .await
+                .is_some(),
+            "V2 tx submitted after activation should be mined"
+        );
+        info!("Aurora boundary crossing and epoch filtering verified");
 
         node.stop().await;
         Ok(())
@@ -799,84 +508,12 @@ mod borealis_hardfork {
         config
     }
 
-    fn borealis_config_with_timestamp(activation_secs: u64) -> NodeConfig {
-        // Aurora required for V2 transactions
-        let aurora = Some(Aurora {
-            activation_timestamp: UnixTimestamp::from_secs(0),
-            minimum_commitment_tx_version: AURORA_MIN_VERSION,
-        });
-        create_borealis_config(
-            Some(Borealis {
-                activation_timestamp: UnixTimestamp::from_secs(activation_secs),
-            }),
-            aurora,
-        )
-    }
-
-    fn borealis_config_future() -> NodeConfig {
-        borealis_config_with_timestamp(now_secs().saturating_add(ONE_HOUR_SECS))
-    }
-
-    fn borealis_config_past() -> NodeConfig {
-        borealis_config_with_timestamp(now_secs().saturating_sub(ONE_HOUR_SECS))
-    }
-
-    /// Test that UpdateRewardAddress is rejected before Borealis activation.
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_borealis_rejects_update_reward_address_pre_activation() -> eyre::Result<()>
-    {
-        let mut config = borealis_config_future();
-        let signer = create_funded_signer(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        node.post_stake_commitment_with_signer(&signer).await?;
-        node.mine_block().await?;
-
-        let new_address = IrysAddress::random();
-        let result = node.post_update_reward_address(&signer, new_address).await;
-
-        assert!(result.is_err());
-        assert_http_bad_request(&result.unwrap_err());
-
-        node.stop().await;
-        Ok(())
-    }
-
-    /// Test that UpdateRewardAddress is accepted and mined after Borealis activation.
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_borealis_accepts_update_reward_address_post_activation() -> eyre::Result<()>
-    {
-        let mut config = borealis_config_past();
-        let signer = create_funded_signer(&mut config);
-        let node = IrysNodeTest::new_genesis(config)
-            .with_time_mode(TimeMode::Real)
-            .start()
-            .await;
-
-        node.post_stake_commitment_with_signer(&signer).await?;
-        node.mine_block().await?;
-
-        let new_address = IrysAddress::random();
-        let tx = node
-            .post_update_reward_address(&signer, new_address)
-            .await?;
-
-        node.mine_blocks(2).await?;
-        let found = find_tx_in_blocks(&node, &tx.id(), MAX_BLOCKS_TO_SEARCH).await;
-        assert!(found.is_some(), "UpdateRewardAddress should be mined");
-
-        node.stop().await;
-        Ok(())
-    }
-
     /// Test that Borealis activation is epoch-aligned: even after wall clock passes
     /// the activation timestamp, the hardfork only enables once an epoch block is
-    /// created with timestamp >= activation.
+    /// created with timestamp >= activation. Also verifies UpdateRewardAddress is
+    /// rejected with 400 Bad Request pre-activation and mined post-activation.
     #[test_log::test(tokio::test)]
-    async fn heavy_test_borealis_epoch_boundary_activation() -> eyre::Result<()> {
+    async fn test_borealis_epoch_boundary_activation() -> eyre::Result<()> {
         let borealis_activation = now_secs().saturating_add(ACTIVATION_DELAY_SECS);
         let mut config = NodeConfig::testing_with_epochs(2);
         // Set up Aurora (already active) and Borealis (activating soon)
@@ -905,7 +542,7 @@ mod borealis_hardfork {
         node.post_stake_commitment_with_signer(&signer).await?;
         node.mine_block().await?;
 
-        // Before activation timestamp: UpdateRewardAddress should be rejected
+        // Before activation timestamp: UpdateRewardAddress should be rejected with 400
         let new_reward_address = IrysAddress::random();
         let result_pre = node
             .post_update_reward_address(&signer, new_reward_address)
@@ -914,6 +551,7 @@ mod borealis_hardfork {
             result_pre.is_err(),
             "UpdateRewardAddress should be rejected before activation timestamp"
         );
+        assert_http_bad_request(&result_pre.unwrap_err());
 
         // Wait for wall clock to pass activation timestamp
         wait_for_wallclock(borealis_activation).await;
@@ -929,6 +567,7 @@ mod borealis_hardfork {
             "UpdateRewardAddress should still be rejected after wall clock passes activation \
              but before epoch block with timestamp >= activation is mined"
         );
+        assert_http_bad_request(&result_after_wallclock.unwrap_err());
 
         // Mine to next epoch boundary - this creates a new epoch block with timestamp >= activation
         node.mine_until_next_epoch().await?;
@@ -943,13 +582,18 @@ mod borealis_hardfork {
             result_post.err()
         );
 
+        let tx_post = result_post?;
+        node.mine_blocks(2).await?;
+        let found = find_tx_in_blocks(&node, &tx_post.id(), MAX_BLOCKS_TO_SEARCH).await;
+        assert!(found.is_some(), "UpdateRewardAddress should be mined");
+
         node.stop().await;
         Ok(())
     }
 
     /// Test that Borealis disabled (None) rejects UpdateRewardAddress.
     #[test_log::test(tokio::test)]
-    async fn heavy_test_borealis_disabled_rejects_update_reward_address() -> eyre::Result<()> {
+    async fn test_borealis_disabled_rejects_update_reward_address() -> eyre::Result<()> {
         // Aurora active (V2 required), but Borealis disabled
         let mut config = create_borealis_config(
             None,

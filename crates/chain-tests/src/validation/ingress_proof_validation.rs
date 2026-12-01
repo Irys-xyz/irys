@@ -15,12 +15,13 @@ use irys_types::{
     NodeConfig, irys::IrysSigner,
 };
 
-/// This test verifies that blocks containing ingress proofs from unstaked nodes are rejected.
-/// It creates an EvilBlockProdStrategy that replaces real ingress proofs with proofs
-/// signed by an unstaked signer, and asserts that block validation fails with
-/// PreValidationError::UnstakedIngressProofSigner.
+/// Verifies on a single node:
+/// 1. Mempool rejects ingress proofs from completely unstaked signers.
+/// 2. Block validation rejects blocks carrying an ingress proof from an unstaked signer
+///    with `PreValidationError::UnstakedIngressProofSigner`.
+/// 3. Once the signer posts a pending stake commitment, mempool accepts their ingress proof.
 #[test_log::test(tokio::test)]
-async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()> {
+async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<()> {
     struct EvilBlockProdStrategy {
         pub prod: ProductionStrategy,
         pub data_tx: DataTransactionHeader,
@@ -41,8 +42,6 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
             irys_actors::block_producer::MempoolTxsBundle,
             irys_actors::tx_selector::TxSelectorError,
         > {
-            // The tx is already confirmed in a previous block's submit ledger,
-            // so we only include it in publish_txs (not submit_txs).
             Ok(irys_actors::block_producer::MempoolTxsBundle {
                 commitment_txs: vec![],
                 commitment_txs_to_bill: vec![],
@@ -61,38 +60,52 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
         }
     }
 
-    // 1. Configure test network
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing();
     genesis_config.consensus.get_mut().chunk_size = 32;
 
     let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
+    let pending_stake_signer = genesis_config.new_random_signer();
+    genesis_config.fund_genesis_accounts(vec![&test_signer, &pending_stake_signer]);
 
     let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
     genesis_node.mine_block().await?;
 
-    // 2. Create an UNSTAKED signer (not in genesis commitments)
-    let unstaked_signer = genesis_config.new_random_signer();
-
-    // 3. Create and post a valid data transaction
+    // Post tx, upload chunks, mine submit block, wait for valid ingress proof
     let data = vec![42_u8; 96]; // 3 chunks of 32 bytes
     let tx = genesis_node
-        .post_publish_data_tx(&test_signer, data)
+        .post_publish_data_tx(&test_signer, data.clone())
         .await?;
-
-    // 4. Upload chunks so ingress proofs can be generated
     genesis_node.upload_chunks(&tx).await?;
-
-    // 5. Mine a block to confirm tx in submit ledger, triggering ingress proof generation
+    genesis_node.wait_for_chunk_cache_count(3, 10).await?;
     genesis_node.mine_block().await?;
     genesis_node
         .wait_for_ingress_proofs_no_mining(vec![tx.header.id], seconds_to_wait)
         .await?;
 
-    // 6. Retrieve a valid ingress proof to use as template
+    let consensus = genesis_config.consensus_config();
+    let chunk_size = consensus.chunk_size as usize;
+    let chunks: Vec<Vec<u8>> = data.chunks(chunk_size).map(Vec::from).collect();
+    let make_proof = |signer: &IrysSigner, anchor| {
+        generate_ingress_proof(
+            signer,
+            tx.header.data_root,
+            chunks.iter().map(|c| Ok(c.as_slice())),
+            consensus.chain_id,
+            anchor,
+        )
+    };
+
+    // 1. Unstaked signer's proof is rejected by mempool
+    let anchor = genesis_node.get_anchor().await?;
+    let result = genesis_node
+        .ingest_ingress_proof(make_proof(&pending_stake_signer, anchor)?)
+        .await;
+    assert!(result.is_err(), "Should reject proof from unstaked signer");
+
+    // 2. Block carrying proof signed by unstaked signer fails prevalidation
     let valid_proof = genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
         let mut found_proof = None;
         for (root, cached) in walk_all::<IngressProofsTable, _>(db_tx.inner()).expect("walk proofs")
@@ -105,7 +118,6 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
         Ok(found_proof.expect("should have a valid ingress proof"))
     })?;
 
-    // 7. Create evil ingress proof signed by UNSTAKED signer
     let mut evil_proof = IngressProof::V1(IngressProofV1 {
         signature: Default::default(),
         data_root: valid_proof.data_root,
@@ -113,12 +125,9 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
         chain_id: valid_proof.chain_id,
         anchor: valid_proof.anchor,
     });
-    unstaked_signer.sign_ingress_proof(&mut evil_proof)?;
+    pending_stake_signer.sign_ingress_proof(&mut evil_proof)?;
+    assert_eq!(evil_proof.recover_signer()?, pending_stake_signer.address());
 
-    // Verify the evil proof is signed by the unstaked signer
-    assert_eq!(evil_proof.recover_signer()?, unstaked_signer.address());
-
-    // 8. Build EvilBlockProdStrategy with the unstaked proof
     let block_prod_strategy = EvilBlockProdStrategy {
         data_tx: tx.header.clone(),
         evil_proofs: IngressProofsList(vec![evil_proof]),
@@ -126,14 +135,11 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },
     };
-
-    // 9. Produce malicious block
     let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
         .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
         .await?
         .unwrap();
 
-    // 10. Send block through BlockDiscovery for full prevalidation
     let block_discovery = BlockDiscoveryFacadeImpl::new(
         genesis_node
             .node_ctx
@@ -141,9 +147,7 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
             .block_discovery
             .clone(),
     );
-    let result = block_discovery.handle_block(block.clone(), false).await;
-
-    // 11. Assert validation fails with UnstakedIngressProofSigner
+    let result = block_discovery.handle_block(block, false).await;
     assert!(
         matches!(
             result,
@@ -154,6 +158,18 @@ async fn block_with_unstaked_ingress_proof_signer_rejected() -> eyre::Result<()>
         "block with ingress proof from unstaked signer should be rejected, got: {:?}",
         result
     );
+
+    // 3. Signer posts pending stake -> mempool accepts ingress proof
+    genesis_node
+        .post_stake_commitment_with_signer(&pending_stake_signer)
+        .await?;
+    genesis_node.mine_block().await?;
+
+    let new_anchor = genesis_node.get_anchor().await?;
+    genesis_node
+        .ingest_ingress_proof(make_proof(&pending_stake_signer, new_anchor)?)
+        .await
+        .expect("Should accept proof from signer with pending stake");
 
     genesis_node.stop().await;
     Ok(())
@@ -363,69 +379,6 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
         !block_proofs.0.is_empty(),
         "Should have at least one proof from genesis signer"
     );
-
-    genesis_node.stop().await;
-    Ok(())
-}
-
-/// This test verifies that the mempool rejects ingress proofs from completely unstaked
-/// signers (spam protection), but accepts proofs from signers with pending stake commitments.
-#[test_log::test(tokio::test)]
-async fn heavy_mempool_rejects_unstaked_but_accepts_pending_stake_ingress_proofs()
--> eyre::Result<()> {
-    // 1. Setup: genesis node + two funded signers
-    let mut genesis_config = NodeConfig::testing();
-    genesis_config.consensus.get_mut().chunk_size = 32;
-    let test_signer = genesis_config.new_random_signer();
-    let pending_stake_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer, &pending_stake_signer]);
-
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", 20)
-        .await;
-    genesis_node.mine_block().await?;
-
-    // 2. Post tx and upload chunks
-    let data = vec![42_u8; 96];
-    let tx = genesis_node
-        .post_publish_data_tx(&test_signer, data.clone())
-        .await?;
-    genesis_node.upload_chunks(&tx).await?;
-    genesis_node.wait_for_chunk_cache_count(3, 10).await?;
-
-    // 3. Helper to generate proof
-    let consensus = genesis_config.consensus_config();
-    let chunk_size = consensus.chunk_size as usize;
-    let chunks: Vec<Vec<u8>> = data.chunks(chunk_size).map(Vec::from).collect();
-    let make_proof = |signer: &IrysSigner, anchor| {
-        generate_ingress_proof(
-            signer,
-            tx.header.data_root,
-            chunks.iter().map(|c| Ok(c.as_slice())),
-            consensus.chain_id,
-            anchor,
-        )
-    };
-
-    // 4. Unstaked signer's proof should be REJECTED
-    let anchor = genesis_node.get_anchor().await?;
-    let result = genesis_node
-        .ingest_ingress_proof(make_proof(&pending_stake_signer, anchor)?)
-        .await;
-    assert!(result.is_err(), "Should reject proof from unstaked signer");
-
-    // 5. Signer stakes
-    genesis_node
-        .post_stake_commitment_with_signer(&pending_stake_signer)
-        .await?;
-    genesis_node.mine_block().await?;
-
-    // 6. Now in commitment snapshot - proof should be ACCEPTED
-    let new_anchor = genesis_node.get_anchor().await?;
-    genesis_node
-        .ingest_ingress_proof(make_proof(&pending_stake_signer, new_anchor)?)
-        .await
-        .expect("Should accept proof from signer with pending stake");
 
     genesis_node.stop().await;
     Ok(())

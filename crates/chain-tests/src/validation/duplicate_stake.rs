@@ -103,80 +103,29 @@ async fn assert_block_with_stakes_rejected(
     Ok(())
 }
 
-/// A block that carries two Stakes from one signer is invalid.
+/// Verifies on a single node within one epoch:
+/// 1. A block carrying two Stakes from the same signer fails prevalidation and full validation (`AlreadyStaked`).
+/// 2. With two Stakes in mempool, the producer selects only one of them (`pending_stakes == 1`).
+/// 3. With that pending Stake in the epoch, a subsequent Stake from the same signer has
+///    `AlreadyStaked` status, is rejected at mempool ingress, and is rejected if forced into a block.
 #[test_log::test(tokio::test)]
-async fn heavy_block_with_two_stakes_from_one_signer_rejected() -> eyre::Result<()> {
+async fn duplicate_stake_rejected_and_deduplicated() -> eyre::Result<()> {
     let (node, signer) = start_node_with_funded_signer().await;
 
+    // 1. Two Stakes from one signer in the same block -> rejected
     let anchor = node.get_anchor().await?;
     let first_stake = signed_stake(&node, &signer, anchor, 0)?;
     let second_stake = signed_stake(&node, &signer, anchor, 1)?;
-
-    // Validation adds commitments in sorted order; the later one is rejected.
     let rejected_stake_id = std::cmp::max(first_stake.clone(), second_stake.clone()).id();
-    assert_block_with_stakes_rejected(&node, vec![first_stake, second_stake], rejected_stake_id)
-        .await?;
+    assert_block_with_stakes_rejected(
+        &node,
+        vec![first_stake.clone(), second_stake.clone()],
+        rejected_stake_id,
+    )
+    .await?;
 
-    node.stop().await;
-    Ok(())
-}
-
-/// After a signer's stake is included (pending until the epoch boundary), a
-/// second Stake from that signer is rejected at mempool ingress, and a block
-/// that carries it is invalid.
-#[test_log::test(tokio::test)]
-async fn heavy_stake_from_signer_with_pending_stake_rejected() -> eyre::Result<()> {
-    let (node, signer) = start_node_with_funded_signer().await;
-
-    let first_stake = node.post_stake_commitment_with_signer(&signer).await?;
-    node.wait_for_mempool_commitment_txs(vec![first_stake.id()], SECONDS_TO_WAIT)
-        .await?;
-    let block = node.mine_block().await?;
-    assert!(
-        block.height < NUM_BLOCKS_IN_EPOCH,
-        "the stake must stay pending in this epoch"
-    );
-    assert!(block.commitment_tx_ids().contains(&first_stake.id()));
-    assert_eq!(
-        node.get_commitment_snapshot_status(&first_stake),
-        CommitmentSnapshotStatus::Accepted
-    );
-
-    let second_stake = signed_stake(&node, &signer, node.get_anchor().await?, 1)?;
-    assert_eq!(
-        node.get_commitment_snapshot_status(&second_stake),
-        CommitmentSnapshotStatus::AlreadyStaked
-    );
-
-    let ingress = node.ingest_commitment_tx(second_stake.clone()).await;
-    assert!(
-        matches!(
-            ingress,
-            Err(AddTxError::TxIngress(
-                TxIngressError::CommitmentValidationError(CommitmentValidationError::AlreadyStaked)
-            ))
-        ),
-        "mempool ingress must reject the second stake, got {ingress:?}"
-    );
-
-    assert_block_with_stakes_rejected(&node, vec![second_stake.clone()], second_stake.id()).await?;
-
-    node.stop().await;
-    Ok(())
-}
-
-/// With two Stakes from one signer in the mempool, the block producer selects
-/// only one of them.
-#[test_log::test(tokio::test)]
-async fn heavy_producer_selects_one_of_two_stakes_from_one_signer() -> eyre::Result<()> {
-    let (node, signer) = start_node_with_funded_signer().await;
-
-    // Neither stake is in a block yet, so mempool ingress admits both.
-    let anchor = node.get_anchor().await?;
-    let stakes = [
-        signed_stake(&node, &signer, anchor, 0)?,
-        signed_stake(&node, &signer, anchor, 1)?,
-    ];
+    // 2. Post both Stakes to mempool; producer selects exactly one of them
+    let stakes = [first_stake, second_stake];
     for stake in &stakes {
         node.post_commitment_tx(stake).await?;
     }
@@ -186,21 +135,24 @@ async fn heavy_producer_selects_one_of_two_stakes_from_one_signer() -> eyre::Res
     )
     .await?;
 
-    let mut included_stake_ids = Vec::new();
+    let mut included_stakes = Vec::new();
     for _ in 0..2 {
         let block = node.mine_block().await?;
         assert!(block.height < NUM_BLOCKS_IN_EPOCH);
-        included_stake_ids.extend(
-            stakes
-                .iter()
-                .map(CommitmentTransaction::id)
-                .filter(|id| block.commitment_tx_ids().contains(id)),
-        );
+        for stake in &stakes {
+            if block.commitment_tx_ids().contains(&stake.id()) {
+                included_stakes.push(stake.clone());
+            }
+        }
     }
     assert_eq!(
-        included_stake_ids.len(),
+        included_stakes.len(),
         1,
-        "exactly one of the two stakes must be included, got {included_stake_ids:?}"
+        "exactly one of the two stakes must be included, got {included_stakes:?}"
+    );
+    assert_eq!(
+        node.get_commitment_snapshot_status(&included_stakes[0]),
+        CommitmentSnapshotStatus::Accepted
     );
 
     let snapshot = node
@@ -215,6 +167,26 @@ async fn heavy_producer_selects_one_of_two_stakes_from_one_signer() -> eyre::Res
         .filter(|tx| matches!(tx.commitment_type(), CommitmentTypeV2::Stake))
         .count();
     assert_eq!(pending_stakes, 1);
+
+    // 3. Signer now has a pending stake in this epoch: a new Stake is AlreadyStaked
+    let third_stake = signed_stake(&node, &signer, node.get_anchor().await?, 2)?;
+    assert_eq!(
+        node.get_commitment_snapshot_status(&third_stake),
+        CommitmentSnapshotStatus::AlreadyStaked
+    );
+
+    let ingress = node.ingest_commitment_tx(third_stake.clone()).await;
+    assert!(
+        matches!(
+            ingress,
+            Err(AddTxError::TxIngress(
+                TxIngressError::CommitmentValidationError(CommitmentValidationError::AlreadyStaked)
+            ))
+        ),
+        "mempool ingress must reject the second stake, got {ingress:?}"
+    );
+
+    assert_block_with_stakes_rejected(&node, vec![third_stake.clone()], third_stake.id()).await?;
 
     node.stop().await;
     Ok(())

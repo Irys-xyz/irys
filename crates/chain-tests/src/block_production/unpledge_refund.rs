@@ -337,7 +337,7 @@ async fn heavy_unpledge_epoch_refund_flow() -> eyre::Result<()> {
 // matching the commitments, treasury drops by the total refund amount, and only the remaining
 // pledged partition stays assigned.
 #[test_log::test(tokio::test)]
-async fn heavy_genesis_unpledge_two_partitions_refund_flow() -> eyre::Result<()> {
+async fn genesis_unpledge_two_partitions_refund_flow() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2_u64;
     let seconds_to_wait = 20_usize;
     let (genesis_node, consensus) = setup_genesis_env(num_blocks_in_epoch, seconds_to_wait).await?;
@@ -633,7 +633,7 @@ async fn heavy_genesis_unpledge_two_partitions_refund_flow() -> eyre::Result<()>
 // treasury drops by the total refund amount, the peer balance returns to the initial value minus fees,
 // and no storage modules remain assigned to the peer.
 #[test_log::test(tokio::test)]
-async fn heavy3_unpledge_all_partitions_refund_flow() -> eyre::Result<()> {
+async fn heavy_unpledge_all_partitions_refund_flow() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2_u64;
     let seconds_to_wait = 20_usize;
     let (genesis_node, peer_node, _, _capacity_pa, consensus) =

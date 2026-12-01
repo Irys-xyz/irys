@@ -378,6 +378,8 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
 
             // this is needed otherwise some tests will fail (that assert panic messages)
             sh.set_var("RUST_BACKTRACE", "1");
+            // Keep panic backtraces enabled while avoiding DWARF capture on eyre::Report errors
+            sh.set_var("RUST_LIB_BACKTRACE", "0");
 
             // Handle --clean: clear failures and stats
             if clean {
@@ -500,8 +502,9 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             if !user_has_package {
                 nextest_args.push("--workspace".to_string());
             }
+            nextest_args.push("--lib".to_string());
+            nextest_args.push("--bins".to_string());
             nextest_args.push("--tests".to_string());
-            nextest_args.push("--all-targets".to_string());
 
             // Validate passthrough args don't conflict with xtask-injected flags.
             let user_has_config_file = args

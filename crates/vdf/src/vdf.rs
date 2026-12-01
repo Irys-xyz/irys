@@ -719,7 +719,11 @@ mod tests {
         });
 
         // wait for some vdf steps
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        vdf_steps_guard
+            .wait_for_step(5, cancel, Duration::from_secs(5))
+            .await
+            .expect("VDF should reach step 5");
 
         let step_num = vdf_steps_guard.read().current_step();
 
@@ -1320,7 +1324,11 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        vdf_steps_guard
+            .wait_for_step(1, cancel, Duration::from_secs(5))
+            .await
+            .expect("VDF should produce at least step 1");
         shutdown_token.cancel();
         vdf_thread.join().unwrap();
 

@@ -69,7 +69,7 @@ use std::collections::BTreeMap;
 use tracing::info;
 
 #[test_log::test(tokio::test)]
-async fn slow_heavy_per_miner_expiry_reward_attribution_two_miners() -> eyre::Result<()> {
+async fn per_miner_expiry_reward_attribution_two_miners() -> eyre::Result<()> {
     // ==================== CONFIG ====================
     const CHUNK_SIZE: u64 = 32;
     const NUM_CHUNKS_IN_PARTITION: u64 = 5; // 1 partition = 1 slot = 160 bytes

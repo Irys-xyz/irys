@@ -599,6 +599,36 @@ mod v2_to_v3 {
     }
 }
 
+/// Returns `true` when every table in `ConsensusTables::ALL` and `CacheTables::ALL`
+/// inside `consensus` has zero entries (or does not exist in the environment).
+fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+    use crate::tables::{CacheTables, ConsensusTables};
+    use reth_db::Database as _;
+    use reth_db::mdbx::Error as MdbxError;
+
+    consensus.view(|tx| -> eyre::Result<bool> {
+        for name in ConsensusTables::ALL
+            .iter()
+            .map(ConsensusTables::name)
+            .chain(CacheTables::ALL.iter().map(CacheTables::name))
+        {
+            let table_db = match tx.inner().open_db(Some(name)) {
+                Ok(db) => db,
+                Err(MdbxError::NotFound) => continue,
+                Err(e) => return Err(eyre::eyre!("open table {name}: {e}")),
+            };
+            let stats = tx
+                .inner()
+                .db_stat(table_db.dbi())
+                .map_err(|e| eyre::eyre!("stat table {name}: {e}"))?;
+            if stats.entries() > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?
+}
+
 /// Checks the database schema version on startup and either:
 /// - Migrates forward from V0/V1/V2/V3 through to CURRENT
 /// - Returns an error if either DB version is newer than the binary (rollback not supported)
@@ -635,17 +665,29 @@ pub fn ensure_db_version_compatible(
     // -- consensus side: drive forward through V1/V2/V3/V4 --
     let raw_consensus = consensus.view(crate::database_schema_version)??;
 
-    // No version stamp → V0 database (or brand-new). Stamp V1 so the
-    // migration chain below handles it uniformly.
+    // No version stamp → brand-new empty DB can be stamped CURRENT directly;
+    // non-empty unstamped DB is V0, so stamp V1 and run the migration chain.
     let raw = match raw_consensus {
         Some(v) => v,
         None => {
-            debug!("No consensus DB version stamp found — treating as V0, stamping V1.");
-            consensus.update_eyre(|tx| {
-                crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
-                Ok(())
-            })?;
-            DatabaseVersion::V1 as u32
+            if is_consensus_db_empty(consensus)? {
+                debug!(
+                    "Empty unstamped consensus DB — stamping CURRENT (V{}).",
+                    DatabaseVersion::CURRENT as u32
+                );
+                consensus.update_eyre(|tx| {
+                    crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                    Ok(())
+                })?;
+                DatabaseVersion::CURRENT as u32
+            } else {
+                debug!("No consensus DB version stamp found — treating as V0, stamping V1.");
+                consensus.update_eyre(|tx| {
+                    crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
+                    Ok(())
+                })?;
+                DatabaseVersion::V1 as u32
+            }
         }
     };
 
@@ -769,6 +811,7 @@ mod v3_to_v4 {
     use crate::tables::{
         CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressLeaves, IngressProofs,
     };
+    use reth_db::Database as _;
     use reth_db::cursor::DbCursorRO as _;
     use reth_db::mdbx::Error as MdbxError;
     use reth_db::transaction::{DbTx as _, DbTxMut as _};
@@ -881,7 +924,10 @@ mod v3_to_v4 {
         let mut total = 0_usize;
         let mut last_key: Option<T::Key> = None;
         loop {
-            let batch_result: eyre::Result<Vec<(T::Key, T::Value)>> = consensus.view_eyre(|tx| {
+            let batch_result: Result<
+                Result<Vec<(T::Key, T::Value)>, DatabaseError>,
+                DatabaseError,
+            > = consensus.view(|tx| {
                 let mut cursor = tx.cursor_read::<T>()?;
                 let mut walker = match last_key.clone() {
                     Some(ref k) => cursor.walk(Some(k.clone()))?,
@@ -909,24 +955,22 @@ mod v3_to_v4 {
                             bytes = bytes.saturating_add(row_bytes);
                             out.push(row);
                         }
-                        Some(Err(e)) => return Err(e.into()),
+                        Some(Err(e)) => return Err(e),
                         None => break,
                     }
                 }
                 Ok(out)
             });
             let batch = match batch_result {
-                Ok(b) => b,
-                Err(e) => {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) | Err(e) if is_mdbx_not_found(&e) => {
                     // If the table doesn't exist in this DB (e.g. a fresh consensus DB
                     // opened with ConsensusTables::ALL that never had cache tables),
                     // treat it as empty and stop.
-                    if is_table_open_error(&e) {
-                        debug!(table = T::NAME, "table not found in consensus DB, skipping");
-                        break;
-                    }
-                    return Err(e);
+                    debug!(table = T::NAME, "table not found in consensus DB, skipping");
+                    break;
                 }
+                Ok(Err(e)) | Err(e) => return Err(e.into()),
             };
             if batch.is_empty() {
                 break;
@@ -969,22 +1013,19 @@ mod v3_to_v4 {
         T::Key: Clone,
         T::Value: Clone,
     {
-        let all_rows_result: eyre::Result<Vec<(T::Key, T::Value)>> = consensus.view_eyre(|tx| {
-            let mut cursor = tx.cursor_dup_read::<T>()?;
-            let walker = cursor.walk(None)?;
-            walker
-                .map(|r| r.map_err(eyre::Error::from))
-                .collect::<eyre::Result<Vec<_>>>()
-        });
+        let all_rows_result: Result<Result<Vec<(T::Key, T::Value)>, DatabaseError>, DatabaseError> =
+            consensus.view(|tx| {
+                let mut cursor = tx.cursor_dup_read::<T>()?;
+                let walker = cursor.walk(None)?;
+                walker.collect::<Result<Vec<_>, DatabaseError>>()
+            });
         let all_rows = match all_rows_result {
-            Ok(r) => r,
-            Err(e) => {
-                if is_table_open_error(&e) {
-                    debug!(table = T::NAME, "table not found in consensus DB, skipping");
-                    return Ok(0);
-                }
-                return Err(e);
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) | Err(e) if is_mdbx_not_found(&e) => {
+                debug!(table = T::NAME, "table not found in consensus DB, skipping");
+                return Ok(0);
             }
+            Ok(Err(e)) | Err(e) => return Err(e.into()),
         };
         let total = all_rows.len();
         if total == 0 {
@@ -1006,23 +1047,26 @@ mod v3_to_v4 {
         consensus: &DatabaseEnv,
     ) -> eyre::Result<()> {
         // If the table doesn't exist in the consensus DB, clearing is a no-op.
-        match consensus.update_eyre(|tx| {
-            tx.clear::<T>()?;
-            Ok(())
-        }) {
-            Err(e) if is_table_open_error(&e) => Ok(()),
-            other => other,
+        match consensus.update_scoped(DbTxMut::clear::<T>) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) | Err(e) if is_mdbx_not_found(&e) => Ok(()),
+            Ok(Err(e)) | Err(e) => Err(e.into()),
         }
+    }
+
+    fn is_mdbx_not_found(err: &DatabaseError) -> bool {
+        matches!(err, DatabaseError::Open(info) if *info == MdbxError::NotFound.into())
     }
 
     /// True when MDBX reports the named table was never created in this env.
     /// Other `DatabaseError::Open` causes (corruption, map full, …) must fail
     /// the migration, not skip the table and stamp V4.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn is_table_open_error(e: &eyre::Error) -> bool {
         e.chain().any(|cause| {
-            cause.downcast_ref::<DatabaseError>().is_some_and(|db_err| {
-                matches!(db_err, DatabaseError::Open(info) if *info == MdbxError::NotFound.into())
-            })
+            cause
+                .downcast_ref::<DatabaseError>()
+                .is_some_and(is_mdbx_not_found)
         })
     }
 }
@@ -1589,6 +1633,44 @@ mod tests {
             .view(|tx| crate::database_schema_version(tx).unwrap())
             .unwrap();
         assert_eq!(version, Some(DatabaseVersion::CURRENT as u32));
+    }
+
+    #[test]
+    fn test_empty_unstamped_db_stamps_current_directly() {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::migration::ensure_db_version_compatible;
+
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().unwrap(),
+        )
+        .unwrap();
+        let (cache, _cache_dir) = open_test_cache_db();
+        cache
+            .update_eyre(|tx| {
+                crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let consensus_txid_before = db.view(|tx| tx.inner().id()).unwrap().unwrap();
+        let cache_txid_before = cache.view(|tx| tx.inner().id()).unwrap().unwrap();
+
+        ensure_db_version_compatible(&db, &cache).unwrap();
+
+        let consensus_txid_after = db.view(|tx| tx.inner().id()).unwrap().unwrap();
+        let cache_txid_after = cache.view(|tx| tx.inner().id()).unwrap().unwrap();
+
+        let version = db
+            .view(|tx| crate::database_schema_version(tx).unwrap())
+            .unwrap();
+        assert_eq!(version, Some(DatabaseVersion::CURRENT as u32));
+        // Direct stamp performs exactly one write txn on consensus (V4) rather
+        // than running V1 -> V2 -> V3 -> V4 (multiple write txns + cache rewrite).
+        assert_eq!(consensus_txid_after, consensus_txid_before + 1);
+        assert_eq!(cache_txid_after, cache_txid_before);
     }
 
     #[test]

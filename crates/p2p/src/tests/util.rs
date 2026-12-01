@@ -702,13 +702,6 @@ impl FakeGossipDataHandler {
         (self.on_block_index_request)(query)
     }
 
-    fn set_on_block_data_request(
-        &mut self,
-        on_block_data_request: Box<dyn Fn(BlockHash) -> GossipResponse<bool> + Send + Sync>,
-    ) {
-        self.on_block_data_request = on_block_data_request;
-    }
-
     fn set_on_pull_data_request(
         &mut self,
         on_pull_data_request: Box<
@@ -766,16 +759,6 @@ impl FakeGossipServer {
             .write()
             .expect("to unlock handler")
             .protocol_versions = versions;
-    }
-
-    pub(crate) fn set_on_block_data_request(
-        &self,
-        on_block_data_request: impl Fn(BlockHash) -> GossipResponse<bool> + Send + Sync + 'static,
-    ) {
-        self.handler
-            .write()
-            .expect("to unlock handler")
-            .set_on_block_data_request(Box::new(on_block_data_request));
     }
 
     pub(crate) fn set_on_pull_data_request(
