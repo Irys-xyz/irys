@@ -650,14 +650,62 @@ fn snapshot_output_reports_a_packing_change() {
         "Target",
         state(target_assignment),
     );
-    assert_eq!(comparison.role_change_count(), 1);
+    assert_eq!(comparison.packing_change_count(), 1);
+    assert_eq!(comparison.role_change_count(), 0);
     assert_eq!(comparison.unchanged_count(), 0);
     let rendered = comparison.to_string();
-    assert!(rendered.contains("Role change 1 partition(s):"));
+    assert!(rendered.contains("Packing change 1 partition(s):"));
+    assert!(
+        !rendered.contains("Role change 1 partition(s):"),
+        "a packing-only difference was reported as a role change: {rendered}"
+    );
     assert!(
         rendered.contains(&format!("{current_assignment} -> {target_assignment}")),
         "packing change was not printed: {rendered}"
     );
+}
+
+#[test]
+fn snapshot_output_reports_a_slot_and_packing_move_as_a_role_change() {
+    use irys_types::partition_packing::PartitionPacking;
+
+    fn packed(kind: PartitionAssignmentKindOutput, iterations: u32) -> PartitionAssignmentOutput {
+        PartitionAssignmentOutput {
+            partition_hash: H256::from([0x11; 32]),
+            kind,
+            packing: PartitionPacking::Sha256Matrix { iterations },
+        }
+    }
+
+    let current_assignment = packed(PartitionAssignmentKindOutput::Capacity, 1_000_000);
+    let target_assignment = packed(
+        PartitionAssignmentKindOutput::Data {
+            ledger_id: 0,
+            slot_index: 2,
+        },
+        66_000_000,
+    );
+    let miner = irys_types::IrysAddress::from([1_u8; 20]);
+    let state = |assignment: PartitionAssignmentOutput| SnapshotPartitionState {
+        epoch_block: irys_types::IrysBlockHeader::default(),
+        total_commitments: 0,
+        stake_count: 0,
+        pledge_count: 0,
+        by_miner: BTreeMap::from([(miner, vec![assignment])]),
+    };
+    let comparison = SnapshotComparisonOutput::from_states(
+        "Current",
+        state(current_assignment),
+        "Target",
+        state(target_assignment),
+    );
+
+    // Placement moved, so the row is a role change even though packing differs.
+    assert_eq!(comparison.role_change_count(), 1);
+    assert_eq!(comparison.packing_change_count(), 0);
+    let rendered = comparison.to_string();
+    assert!(rendered.contains("Role change 1 partition(s):"));
+    assert!(!rendered.contains("Packing change 1 partition(s):"));
 }
 
 mod proptest_fuzz {
