@@ -16,7 +16,6 @@ mod index_heal;
 
 use crate::{packing_service::PackingRequest, services::ServiceSenders};
 use index_heal::{HealOutcome, INDEX_HEAL_RETRY_INTERVAL, IndexHealCtx, heal_ledger_data_indexes};
-use irys_config::StorageSubmodulesConfig;
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, DriveFault, EpochSnapshot, Held, StorageModule,
     drive_verdict::{
@@ -32,7 +31,7 @@ use irys_types::{
 use reth::tasks::shutdown::Shutdown;
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     thread::JoinHandle,
     time::Duration,
@@ -127,7 +126,6 @@ pub struct StorageModuleServiceInner {
     storage_modules: Arc<RwLock<Vec<Arc<StorageModule>>>>,
     block_index: BlockIndexReadGuard,
     block_tree: BlockTreeReadGuard,
-    submodules_config: StorageSubmodulesConfig,
     service_senders: ServiceSenders,
     config: Config,
     /// Same signal as the run loop — migrate aborts mid-heal when shutdown fires.
@@ -281,19 +279,10 @@ impl StorageModuleServiceInner {
         identity: ChainIdentity,
         shutdown: Shutdown,
     ) -> Self {
-        let submodules_config = match StorageSubmodulesConfig::load(
-            config.node_config.base_directory.clone(),
-            config.node_config.node_mode,
-        ) {
-            Ok(sm_config) => sm_config,
-            Err(err) => panic!("{}", err),
-        };
-
         Self {
             storage_modules,
             block_index,
             block_tree,
-            submodules_config,
             service_senders,
             config,
             shutdown,
@@ -538,11 +527,9 @@ impl StorageModuleServiceInner {
         let drives = ids
             .iter()
             .map(|id| {
-                let path = self
-                    .submodules_config
-                    .submodule_paths
-                    .get(*id)
-                    .cloned()
+                let path = modules[id]
+                    .first_submodule_path()
+                    .map(Path::to_path_buf)
                     .unwrap_or_default();
                 (path, DriveFile::Recorded(modules[id].recorded_params()))
             })

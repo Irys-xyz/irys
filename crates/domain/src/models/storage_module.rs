@@ -3323,6 +3323,14 @@ impl StorageModule {
             .join(", ")
     }
 
+    /// The resolved directory of this module's first submodule.
+    pub fn first_submodule_path(&self) -> Option<&Path> {
+        self.submodules
+            .iter()
+            .next()
+            .map(|(_, submodule)| submodule.path.as_path())
+    }
+
     /// Returns the StorageModules partition_hash if assigned
     pub fn partition_hash(&self) -> Option<PartitionHash> {
         let pa = self.partition_assignment.read().unwrap();
