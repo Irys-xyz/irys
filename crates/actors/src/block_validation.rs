@@ -7659,11 +7659,9 @@ pub async fn data_txs_are_valid(
                             let unpacked = match chunk_format {
                                 irys_types::ChunkFormat::Unpacked(u) => u,
                                 irys_types::ChunkFormat::Packed(p) => {
-                                    // The peer's chunk is packed under the peer's current assignment.
-                                    let canonical_epoch_snapshot =
-                                        block_tree_guard.read().canonical_epoch_snapshot();
-                                    if check_peer_chunk_packing(&p, &canonical_epoch_snapshot)
-                                        .is_err()
+                                    // The chunk is packed under the assignment at the block's parent.
+                                    // The canonical snapshot can be another fork near the tip.
+                                    if check_peer_chunk_packing(&p, &parent_epoch_snapshot).is_err()
                                     {
                                         continue;
                                     }
@@ -12593,10 +12591,10 @@ mod ingress_proof_local_bytes_tests {
         None,
         /// One unpacked body of the publish bytes.
         OneUnpacked,
-        /// First body: packing the canonical snapshot does not assign.
-        /// Second: the publish bytes packed under the canonical assignment.
-        /// The parent snapshot has no assignment.
-        CanonicalAfterUnassigned,
+        /// First body: a packing neither snapshot assigns.
+        /// Second: the publish bytes packed under the parent assignment.
+        /// The canonical snapshot assigns the same partition with another packing.
+        ParentPackingAfterCanonicalMismatch,
     }
 
     /// A publish block with one chunk. `peer` serves that chunk over HTTP and
@@ -12736,20 +12734,28 @@ mod ingress_proof_local_bytes_tests {
         genesis.test_sign();
         let tree = BlockTree::new(&genesis, config.consensus.clone());
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
-        let parent_epoch = Arc::new(EpochSnapshot {
+        let mut parent_epoch = EpochSnapshot {
             epoch_block: header.clone(),
             ..Default::default()
-        });
+        };
 
-        let (peer_bodies, canonical_assignment) =
+        let (peer_bodies, parent_assignment, canonical_assignment) =
             ingress_peer_bodies(peer_case, &config, &tx, &data);
+        if let Some(assignment) = parent_assignment {
+            parent_epoch
+                .partition_assignments
+                .capacity_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
         if let Some(assignment) = canonical_assignment {
-            assert!(
-                parent_epoch
-                    .partition_assignments
-                    .get_assignment(assignment.partition_hash)
-                    .is_none(),
-                "the parent snapshot must not assign the partition"
+            let parent_packing = parent_epoch
+                .partition_assignments
+                .get_assignment(assignment.partition_hash)
+                .map(|assigned| assigned.packing);
+            assert_ne!(
+                parent_packing,
+                Some(assignment.packing),
+                "the canonical packing must differ from the parent assignment"
             );
             let tip = block_tree_guard.read().tip;
             let mut tree = block_tree_guard.write();
@@ -12762,6 +12768,7 @@ mod ingress_proof_local_bytes_tests {
                 .insert(assignment.partition_hash, assignment);
             entry.epoch_snapshot = Arc::new(snapshot);
         }
+        let parent_epoch = Arc::new(parent_epoch);
         let peers = match peer_bodies.as_slice() {
             [] => peer_list(None, &config),
             [body] => peer_list(Some(serve_chunk(body.clone())), &config),
@@ -12795,7 +12802,8 @@ mod ingress_proof_local_bytes_tests {
         // The shared local-miss tests write the publish bytes. This case
         // writes the peer body, so an unassigned packing that is not skipped
         // fails the ingress proof.
-        let persist_peer_bytes = matches!(peer_case, IngressPeers::CanonicalAfterUnassigned);
+        let persist_peer_bytes =
+            matches!(peer_case, IngressPeers::ParentPackingAfterCanonicalMismatch);
         tokio::spawn(async move {
             while let Some(msg) = receivers.chunk_ingress.recv().await {
                 let crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(chunk, reply, _) =
@@ -13062,9 +13070,13 @@ mod ingress_proof_local_bytes_tests {
         config: &Config,
         tx: &DataTransaction,
         data: &[u8],
-    ) -> (Vec<Vec<u8>>, Option<PartitionAssignment>) {
+    ) -> (
+        Vec<Vec<u8>>,
+        Option<PartitionAssignment>,
+        Option<PartitionAssignment>,
+    ) {
         match peer_case {
-            IngressPeers::None => (Vec::new(), None),
+            IngressPeers::None => (Vec::new(), None, None),
             IngressPeers::OneUnpacked => (
                 vec![
                     serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
@@ -13077,17 +13089,23 @@ mod ingress_proof_local_bytes_tests {
                     .unwrap(),
                 ],
                 None,
+                None,
             ),
-            IngressPeers::CanonicalAfterUnassigned => {
+            IngressPeers::ParentPackingAfterCanonicalMismatch => {
                 let miner = IrysAddress::repeat_byte(0xA1);
                 let partition_hash = H256::repeat_byte(0x11);
-                let assigned = PartitionPacking::Sha256Matrix { iterations: 3 };
-                let assignment = PartitionAssignment {
+                let parent_packing = PartitionPacking::Sha256Matrix { iterations: 3 };
+                let canonical_packing = PartitionPacking::Sha256Matrix { iterations: 9 };
+                let parent_assignment = PartitionAssignment {
                     partition_hash,
                     miner_address: miner,
                     ledger_id: None,
                     slot_index: None,
-                    packing: assigned,
+                    packing: parent_packing,
+                };
+                let canonical_assignment = PartitionAssignment {
+                    packing: canonical_packing,
+                    ..parent_assignment
                 };
                 let wrong = PartitionPacking::Sha256Matrix { iterations: 1 };
                 let wrong_plain = vec![0xAB_u8; data.len()];
@@ -13103,9 +13121,17 @@ mod ingress_proof_local_bytes_tests {
                             wrong,
                             chain_id,
                         ),
-                        packed_ingress_body(tx, data, miner, partition_hash, assigned, chain_id),
+                        packed_ingress_body(
+                            tx,
+                            data,
+                            miner,
+                            partition_hash,
+                            parent_packing,
+                            chain_id,
+                        ),
                     ],
-                    Some(assignment),
+                    Some(parent_assignment),
+                    Some(canonical_assignment),
                 )
             }
         }
@@ -13255,15 +13281,16 @@ mod ingress_proof_local_bytes_tests {
         );
     }
 
-    /// The first peer body names a packing the canonical snapshot does not
-    /// assign, so it is skipped. The next body is packed under that assignment
-    /// and is the chunk the proof checks. The parent snapshot has no
-    /// assignment, so a check against the parent rejects the valid body too.
+    /// The valid body matches the parent assignment and not the canonical one.
+    /// A check against the canonical snapshot skips that body and the proof fails.
     #[tokio::test]
-    async fn unassigned_peer_packing_is_skipped_and_canonical_chunk_is_used() {
-        validate_full_ingress_case(LocalBytes::NoModule, IngressPeers::CanonicalAfterUnassigned)
-            .await
-            .expect("canonical packing is used after an unassigned packing is skipped");
+    async fn parent_packing_is_used_when_canonical_packing_differs() {
+        validate_full_ingress_case(
+            LocalBytes::NoModule,
+            IngressPeers::ParentPackingAfterCanonicalMismatch,
+        )
+        .await
+        .expect("the parent assignment accepts the packed peer chunk");
     }
 }
 
