@@ -35,9 +35,9 @@ use irys_types::{
 use nodit::{
     DiscreteFinite as _, InclusiveInterval as _, Interval, NoditMap, NoditSet, interval::ii,
 };
-#[cfg(test)]
-use openssl::sha;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use sha2::{Digest as _, Sha256};
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::Condvar;
 use std::{
@@ -62,6 +62,7 @@ use crate::{CircularBuffer, StorageModulesReadGuard};
 
 #[path = "disk_lane.rs"]
 mod disk_lane;
+pub(crate) use disk_lane::SharedChunkFile;
 
 #[path = "chunk_crc.rs"]
 mod chunk_crc;
@@ -613,9 +614,9 @@ enum SyncPausePoint {
     /// `generate_full_chunks` has copied the bodies. It has not classified
     /// them against the checksum loaded before that read.
     AfterServeBodyRead,
-    /// The chunk file is dup'd and its mutex is free. `fdatasync` has not
-    /// started, so a recall can dup without waiting for that syscall.
-    AfterChunkFileDup,
+    /// The chunk-file barrier is free. `fdatasync` has not started, so a
+    /// recall can pass the barrier without waiting for that syscall.
+    AfterChunkFileBarrier,
 }
 
 /// Test barrier in a registration, after the rows are computed and before
@@ -1425,7 +1426,7 @@ pub struct StorageSubmodule {
     /// Persistent storage handle. The durability `sync_data` uses this file.
     /// With a bench split this is the write file, never the read-only recall
     /// file, so the presence row is committed only after those bytes are durable.
-    file: Arc<Mutex<File>>,
+    file: Arc<SharedChunkFile>,
     /// Read-only `O_DIRECT` descriptor for mining recall.
     ///
     /// `None` when `storage.recall_direct_io` is false, or when the open
@@ -1760,10 +1761,10 @@ fn recall_file_byte_offset(origin_chunks: u32, submodule_offset: u32, chunk_size
         .saturating_mul(chunk_size)
 }
 
-/// Two `pread`s of one recall run share `buffered`. `buffered` is a dup, so
-/// these `pread`s do not wait for packed writes already in the kernel.
-/// `direct`, when present, is a dup of the `O_DIRECT` descriptor and is the
-/// only file mining recall reads when the range is 4096-byte aligned.
+/// Two `pread`s of one recall run share `buffered`. These reads do not wait
+/// for packed writes already in the kernel. `direct`, when present, is the
+/// `O_DIRECT` descriptor and is the only file mining recall reads when the
+/// range is 4096-byte aligned.
 /// Chunk bytes land in `chunk_map` after each wave joins. `note` records the
 /// mode of each `pread`.
 fn read_recall_run(
@@ -1883,7 +1884,7 @@ fn open_submodule_index(
 }
 
 struct OpenedChunkFile {
-    file: Arc<Mutex<File>>,
+    file: Arc<SharedChunkFile>,
     recall_direct: Option<Arc<File>>,
     #[cfg(feature = "bench")]
     split: Option<Arc<SplitBacking>>,
@@ -3017,21 +3018,27 @@ impl StorageModule {
                     chunks_path.display()
                 );
             }
-            // Same advise as chunks.dat: a dup shares the open-file description,
-            // and a large pread must not fetch past the range the caller sized.
+            // Same advice as chunks.dat: a large pread must not fetch past
+            // the range the caller sized.
             {
-                let recall = recover_mutex(&split.recall);
-                advise_chunks_random(&recall, Path::new("split recall"))
+                let _exclusive = split
+                    .recall
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                advise_chunks_random(split.recall.file(), Path::new("split recall"))
                     .wrap_err("Failed to disable read-ahead on the recall file")?;
             }
             {
-                let write = recover_mutex(&split.write);
+                let _exclusive = split
+                    .write
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // The write region stands in for `chunks.dat`. Reserve it the
                 // same way. The recall file stays untouched: it is read-only.
-                let label = split_write_label(&write, sub_base_path);
-                allocate_chunks_file(&write, &label, full_len)
+                let label = split_write_label(split.write.file(), sub_base_path);
+                allocate_chunks_file(split.write.file(), &label, full_len)
                     .wrap_err("Failed to allocate the split write file")?;
-                advise_chunks_random(&write, &label)
+                advise_chunks_random(split.write.file(), &label)
                     .wrap_err("Failed to disable read-ahead on the write file")?;
             }
             // The bench opens the `O_DIRECT` descriptor on `--recall-file`.
@@ -3073,10 +3080,9 @@ impl StorageModule {
         }
         // Every chunks.dat read is a pread of a range the caller already
         // sized. The next read is not the bytes after that range. Read-ahead
-        // state belongs to this open file description, and a dup shares it,
-        // so one advise covers recall, entropy, and serve. A large buffered
-        // read otherwise fetches past its range by the device's maximum
-        // request size.
+        // state belongs to this open file description, so one advice covers
+        // recall, entropy, and serve. A large buffered read otherwise fetches
+        // past its range by the device's maximum request size.
         advise_chunks_random(&chunks_file, &path)?;
         // Mining recall only. The buffered descriptor above still serves,
         // sweeps entropy, and validates packing. `Ok(None)` is a filesystem
@@ -3087,7 +3093,7 @@ impl StorageModule {
             None
         };
         Ok(OpenedChunkFile {
-            file: Arc::new(Mutex::new(chunks_file)),
+            file: Arc::new(SharedChunkFile::new(chunks_file)),
             recall_direct,
             #[cfg(feature = "bench")]
             split: None,
@@ -3104,7 +3110,7 @@ impl StorageModule {
         &self,
         offset: PartitionChunkOffset,
         mapped: bool,
-    ) -> eyre::Result<(Arc<Mutex<File>>, u64, PartitionChunkOffset)> {
+    ) -> eyre::Result<(Arc<SharedChunkFile>, u64, PartitionChunkOffset)> {
         let (interval, submodule) = self.get_submodule_for_offset(offset)?;
         let submodule_offset = offset - interval.start();
         let chunk_size = self.config.consensus.chunk_size;
@@ -5214,16 +5220,16 @@ impl StorageModule {
             }
             self.disk.yield_to_recall();
             let file_arc = Arc::clone(&submodule.file);
-            // fdatasync on a dup'd fd syncs the same open file description, so
-            // durability is unchanged. Recall takes this mutex only to dup.
-            let synced = {
+            // Drain in-flight I/O and pass the chunk-file barrier. The sync
+            // does not hold the barrier, so recall can start during it.
+            {
                 let file = self.disk.lock_chunks(&file_arc);
-                file.try_clone()
-                    .map_err(|e| eyre::eyre!("Failed to dup chunks.dat for fdatasync: {}", e))?
-            };
+                drop(file);
+            }
             #[cfg(test)]
-            self.wait_if_sync_paused(SyncPausePoint::AfterChunkFileDup);
-            synced
+            self.wait_if_sync_paused(SyncPausePoint::AfterChunkFileBarrier);
+            file_arc
+                .file()
                 .sync_data()
                 .map_err(|e| eyre::eyre!("Failed to sync data to disk: {}", e))?;
         }
@@ -7089,9 +7095,9 @@ impl StorageModule {
             .collect::<Vec<_>>();
 
         // Plan disk runs first. Pending and uninitialized offsets split a run
-        // so a hole is not filled from the next chunk. A mining recall dups
-        // each chunks.dat and reads at once. Any other read holds the file
-        // lock across the runs on that file.
+        // so a hole is not filled from the next chunk. A mining recall passes
+        // each chunks.dat barrier and reads at once. Any other read holds the
+        // file lock across the runs on that file.
         let mut disk_runs: Vec<(PartitionChunkOffset, u64, ChunkType)> = Vec::new();
         let mut visited: Vec<PartitionChunkOffset> = Vec::new();
 
@@ -7195,9 +7201,9 @@ impl StorageModule {
         left_span.start() == right_span.start()
     }
 
-    /// Read every planned run. A mining recall dups `chunks.dat` and starts
-    /// its `pread`s without waiting for inflight writes. Any other read takes
-    /// the file lock, which waits until those writes return, then issues one
+    /// Read every planned run. A mining recall passes the `chunks.dat` barrier
+    /// and starts its `pread`s without waiting for in-flight writes. Any other
+    /// read takes the file lock, waits for those writes, then issues one
     /// `pread`.
     fn read_disk_runs(
         &self,
@@ -7252,19 +7258,13 @@ impl StorageModule {
                 // so `written_ahead` bytes (pwritten, not yet fdatasync'd)
                 // come back as the new bytes. `pending.chunks` is overlaid
                 // after this function returns.
-                let buffered = {
-                    let guard = recover_mutex(&file_arc);
-                    guard
-                        .try_clone()
-                        .wrap_err("recall could not dup chunks.dat")?
-                };
-                let direct = match submodule.recall_direct.as_ref() {
-                    Some(file) => Some(
-                        file.try_clone()
-                            .wrap_err("recall could not dup the O_DIRECT descriptor")?,
-                    ),
-                    None => None,
-                };
+                drop(
+                    file_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                let buffered = file_arc.file();
+                let direct = submodule.recall_direct.as_deref();
                 let direct_requested = self.config.node_config.storage.recall_direct_io;
                 #[cfg(feature = "bench")]
                 let origin_chunks = split_files
@@ -7283,8 +7283,8 @@ impl StorageModule {
                         break;
                     }
                     read_recall_run(
-                        &buffered,
-                        direct.as_ref(),
+                        buffered,
+                        direct,
                         direct_requested,
                         start,
                         len,
@@ -7372,7 +7372,7 @@ impl StorageModule {
 
     /// Bench recall bytes are not the bytes the offset-row checksum describes.
     /// Production has one file, so every settled read is checked.
-    fn crc_covers_file(&self, file: &Arc<Mutex<File>>) -> bool {
+    fn crc_covers_file(&self, file: &Arc<SharedChunkFile>) -> bool {
         #[cfg(feature = "bench")]
         {
             for (_, submodule) in self.submodules.iter() {
@@ -12426,7 +12426,7 @@ mod tests {
             }
             let meta = entry.metadata()?;
             let mut file = File::open(&path)?;
-            let mut hasher = sha::Sha256::new();
+            let mut hasher = Sha256::new();
             let mut buf = [0_u8; 64 * 1024];
             loop {
                 let n = file.read(&mut buf)?;
@@ -12437,7 +12437,7 @@ mod tests {
             }
             out.insert(
                 entry.file_name().to_string_lossy().into_owned(),
-                (meta.len(), hasher.finish()),
+                (meta.len(), hasher.finalize().into()),
             );
         }
         Ok(out)
@@ -19362,17 +19362,16 @@ mod tests {
         Ok((tmp_dir, config, storage))
     }
 
-    /// A recall locks `chunks.dat` only to dup it. That lock has to succeed
-    /// at the fdatasync pause, and the syscall has to finish on its own fd
-    /// while the recall still holds the mutex.
+    /// A recall passes the `chunks.dat` barrier before its positional read.
+    /// The barrier stays free while fdatasync runs.
     #[test]
-    fn recall_dups_chunks_dat_while_fdatasync_is_pending() -> eyre::Result<()> {
+    fn recall_passes_chunks_barrier_while_fdatasync_is_pending() -> eyre::Result<()> {
         let (tmp, _config, storage) = interval_batch_module("recall_during_fsync", 0)?;
         let storage = Arc::new(storage);
         let _release = SyncPauseRelease(storage.as_ref());
         let offset = PartitionChunkOffset::from(0);
         assert!(storage.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        storage.pause_next_sync_at(SyncPausePoint::AfterChunkFileDup);
+        storage.pause_next_sync_at(SyncPausePoint::AfterChunkFileBarrier);
 
         let sync_mod = Arc::clone(&storage);
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
@@ -19389,16 +19388,14 @@ mod tests {
             .get_key_value_at_point(offset)
             .expect("submodule for the written chunk");
         let file_arc = Arc::clone(&submodule.file);
-        // Same critical section as mining recall: lock, dup, then the
-        // `pread` does not need this mutex. Hold it across the syscall.
+        // Mining recall takes and releases this barrier before `pread`.
+        // Keep it here to prove fdatasync does not use the barrier.
         let guard = match file_arc.try_lock() {
             Ok(guard) => guard,
             Err(error) => {
                 panic!("recall could not lock chunks.dat before fdatasync: {error}")
             }
         };
-        let recall_fd = guard.try_clone().expect("recall dup of chunks.dat");
-        drop(recall_fd);
 
         storage.release_sync_pause();
         sync_rx

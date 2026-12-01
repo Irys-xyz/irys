@@ -2270,6 +2270,75 @@ mod body_fetch_recovery_tests {
         assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
     }
 
+    /// RLP encodes `ledger_id: None` and `Some(0)` the same when `tx_path`
+    /// follows, so a relayer can send a twin of an honest data-PoA header with
+    /// the same signature and block hash. The twin is rejected before the hash
+    /// enters the seen cache, so it cannot make the node skip the honest copy.
+    #[tokio::test]
+    async fn non_canonical_twin_does_not_block_the_honest_header() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut honest = irys_testing_utils::new_mock_signed_header();
+        honest.height = 1;
+        honest.previous_block_hash = H256::random();
+        honest.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        honest.poa.tx_path = Some(irys_types::Base64(vec![1, 2, 3]));
+        honest.poa.data_path = Some(irys_types::Base64(vec![4, 5, 6]));
+        honest.test_sign();
+        let mut twin = honest.clone();
+        twin.poa.ledger_id = None;
+        assert!(
+            twin.is_signature_valid(),
+            "the twin keeps a valid signature"
+        );
+        let block_hash = honest.block_hash;
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x62, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let rejected = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x62),
+                Arc::new(twin),
+                addr,
+            )
+            .await;
+        assert!(
+            matches!(rejected, Err(GossipError::InvalidData(_))),
+            "expected invalid data, got {rejected:?}"
+        );
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&block_hash)
+                .expect("cache read"),
+            "a rejected twin must not mark the hash as seen"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull for the twin");
+
+        let _ = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x62),
+                Arc::new(honest),
+                addr,
+            )
+            .await;
+        assert!(
+            pulls.load(Ordering::SeqCst) > 0,
+            "the honest copy must reach the body pull"
+        );
+    }
+
     /// A failed body pull records the hash in the seen cache. That cache is the
     /// broadcast-exclusion set, so the hash stays, but a later arrival must
     /// still be able to fetch the body. Once the block is in the pool, a

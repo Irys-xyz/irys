@@ -18,7 +18,6 @@ use irys_types::{
     get_leaf_proof, partition_chunk_offset_ie, u256_from_le_bytes,
 };
 use irys_vdf::state::VdfStateReadonly;
-use openssl::sha;
 use reth::tasks::shutdown::Shutdown;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -752,7 +751,7 @@ impl PartitionMiningServiceInner {
         }
         let mut unpacked = chunk_bytes.to_vec();
         xor_vec_u8_arrays_in_place(&mut unpacked, &entropy);
-        sha::sha256(&unpacked[..span]) == leaf_hash
+        irys_types::hash_sha256(&unpacked[..span]) == leaf_hash
     }
 
     /// Queued recall ranges kept while the miner is busy. Matches the

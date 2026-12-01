@@ -300,7 +300,8 @@ impl StorageModule {
             let keep = chunks
                 .saturating_sub(u64::from(range.start().0))
                 .min(u64::from(range.end().0) - u64::from(range.start().0) + 1);
-            let file = submodule.file.lock().unwrap();
+            let _exclusive = submodule.file.lock().unwrap();
+            let file = submodule.file.file();
             let length = keep
                 .checked_mul(chunk_size)
                 .ok_or_eyre("partition byte length overflow")?;

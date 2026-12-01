@@ -5,11 +5,10 @@ Clone the repository, install Rust
 rust-toolchain.toml contains the version you should be using.\
 Or, use the development container configuration contained in .devcontainer
 
-Other dependencies (for the OpenSSL build):
+Other dependencies:
 
 ```
 clang & a C/C++ build toolchain
-gmp
 pkg-config
 ```
 The NVIDIA feature flag/CUDA accelerated matrix packing requires the latest CUDA toolkit (12.6+)\
