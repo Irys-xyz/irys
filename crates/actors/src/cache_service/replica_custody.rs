@@ -1,20 +1,24 @@
 //! Replica custody for cached chunk bodies.
 //!
 //! A cached body that this node neither stores, proves nor owes may be the
-//! only copy in the network. The capacity prune releases such a body only
+//! only copy in the network. Normally the capacity prune releases such a body
 //! once, for every live ledger slot it occupies, an assignee of that slot
 //! other than this node attests a crash-safe placement of exactly that
-//! chunk. Until then the body is held and re-announced.
+//! chunk. To prevent unbounded cache growth (`503 CacheFull`), `Reclaim`
+//! passes also bound custody with two fallbacks: a body of known placement is
+//! released after `MAX_CUSTODY_HOLD`, and if the cache is still at or above
+//! its configured maximum after normal pruning, the oldest held bodies are
+//! evicted under pressure (known placement first, then unknown placement).
+//! Until released or evicted, the body is held and re-announced.
 
 use super::TxLedgerSpan;
 use crate::chunk_fetcher::{
-    ChunkFetchError, ChunkFetcher, HttpChunkFetcher, MAX_PERSISTED_QUERY_ENTRIES,
-    PersistedQueryEntry,
+    ChunkFetcher, HttpChunkFetcher, MAX_PERSISTED_QUERY_ENTRIES, PersistedQueryEntry,
 };
 use futures::StreamExt as _;
 use irys_database::data_ledger::LedgerSlot;
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, PeerList};
-use irys_types::{DataLedger, DataRoot, IrysAddress, TxChunkOffset};
+use irys_types::{DataLedger, DataRoot, IrysAddress, TxChunkOffset, UnixTimestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -220,20 +224,6 @@ impl Default for CoverageLimits {
     }
 }
 
-/// Result of one attestation round across remote assignees.
-#[derive(Debug, Default)]
-struct GatherOutcome {
-    /// Confirmed `(assignee, point)` attestations from peers supporting
-    /// `POST /v1/storage/persisted`.
-    attestations: Vec<(IrysAddress, SlotPoint)>,
-    /// Points where at least one remote assignee answered `200 OK` (even with
-    /// an empty list), confirming an upgraded assignee exists for the slot.
-    supported_points: BTreeSet<SlotPoint>,
-    /// Points where at least one remote assignee answered `404 NotFound`,
-    /// indicating a pre-custody peer lacking `POST /v1/storage/persisted`.
-    pre_custody_points: BTreeSet<SlotPoint>,
-}
-
 /// One batched question to one assignee about one slot.
 struct SlotQuery {
     ledger: DataLedger,
@@ -381,13 +371,13 @@ impl HttpReplicaCoverage {
     /// unanswered query attests nothing; a `404 NotFound` marks the queried
     /// points as pre-custody for rolling-upgrade release when no upgraded
     /// assignee answers.
-    fn gather(&self, queries: Vec<SlotQuery>) -> GatherOutcome {
+    fn gather(&self, queries: Vec<SlotQuery>) -> Vec<(IrysAddress, SlotPoint)> {
         self.runtime.block_on(self.gather_async(queries))
     }
 
-    async fn gather_async(&self, mut queries: Vec<SlotQuery>) -> GatherOutcome {
+    async fn gather_async(&self, mut queries: Vec<SlotQuery>) -> Vec<(IrysAddress, SlotPoint)> {
         if queries.is_empty() {
-            return GatherOutcome::default();
+            return Vec::new();
         }
         let query_count = queries.len();
         let start = self.next_query.load(Ordering::Relaxed) % query_count;
@@ -435,36 +425,10 @@ impl HttpReplicaCoverage {
         // Passes are serialized; only the cursor survives a truncated round.
         self.next_query
             .store((start + attempted) % query_count, Ordering::Relaxed);
-        let mut outcome = GatherOutcome::default();
+        let mut attestations = Vec::new();
         for (query, answer) in answers {
-            let asked: BTreeSet<u32> = query.entries.iter().map(|entry| entry.offset).collect();
             let offsets = match answer {
-                Ok(Ok(offsets)) => {
-                    for &offset in &asked {
-                        outcome.supported_points.insert(SlotPoint {
-                            ledger: query.ledger,
-                            slot_index: query.slot_index,
-                            offset,
-                        });
-                    }
-                    offsets
-                }
-                Ok(Err(ChunkFetchError::NotFound { .. })) => {
-                    debug!(
-                        assignee = ?query.assignee,
-                        ledger = ?query.ledger,
-                        slot_index = query.slot_index,
-                        "Assignee lacks persisted-placement route (404); marking pre-custody"
-                    );
-                    for &offset in &asked {
-                        outcome.pre_custody_points.insert(SlotPoint {
-                            ledger: query.ledger,
-                            slot_index: query.slot_index,
-                            offset,
-                        });
-                    }
-                    continue;
-                }
+                Ok(Ok(offsets)) => offsets,
                 Ok(Err(error)) => {
                     debug!(assignee = ?query.assignee, ?error, "No attestation from assignee");
                     continue;
@@ -474,7 +438,8 @@ impl HttpReplicaCoverage {
                     continue;
                 }
             };
-            outcome.attestations.extend(
+            let asked: BTreeSet<u32> = query.entries.iter().map(|entry| entry.offset).collect();
+            attestations.extend(
                 offsets
                     .into_iter()
                     .filter(|offset| asked.contains(offset))
@@ -490,7 +455,7 @@ impl HttpReplicaCoverage {
                     }),
             );
         }
-        outcome
+        attestations
     }
 }
 
@@ -511,17 +476,8 @@ impl ReplicaCoverage for HttpReplicaCoverage {
                 .is_none_or(|slot| slot.as_ref().is_none_or(|slot| !slot.expired))
         };
         let queries = self.queries(candidates, &slots, live);
-        let outcome = self.gather(queries);
-        let mut witnessed = remote_witnesses(&outcome.attestations, self.local_miner);
-        // Rolling-upgrade fallback: if every answering remote assignee for a
-        // slot point returned 404 (pre-custody peer without `/v1/storage/persisted`)
-        // and no remote assignee answered 200 OK, release the point instead of
-        // wedging the cache until TTL expiry.
-        for point in outcome.pre_custody_points {
-            if !outcome.supported_points.contains(&point) {
-                witnessed.insert(point);
-            }
-        }
+        let attestations = self.gather(queries);
+        let witnessed = remote_witnesses(&attestations, self.local_miner);
         candidates
             .iter()
             .filter(|candidate| chunk_released(&candidate.points, live, &witnessed))
@@ -625,6 +581,7 @@ pub(super) fn pass_mode(
 
 #[derive(Debug, Clone, Copy)]
 struct HoldEntry {
+    updated_at: UnixTimestamp,
     first_held: Instant,
     last_seen: Instant,
 }
@@ -657,24 +614,31 @@ impl CustodyHoldTracker {
     /// duration has reached `max_hold`.
     ///
     /// Expired entries stay tracked with their original `first_held` timestamp
-    /// until actually deleted (`forget`), confirmed replicated, or absent from
-    /// scans for `max_hold`. Otherwise a `HoldOnly` pass or a skipped deletion
-    /// would reset their hold clock.
+    /// until actually deleted (`forget`), confirmed replicated, replaced by a
+    /// re-cached body with a different `updated_at`, or absent from scans for
+    /// `max_hold`. Otherwise a `HoldOnly` pass or a skipped deletion would
+    /// reset their hold clock.
     fn record_and_expire(
         &mut self,
         replicated: &BTreeSet<(DataRoot, TxChunkOffset)>,
-        unreplicated: &BTreeSet<(DataRoot, TxChunkOffset)>,
+        unreplicated: &BTreeMap<(DataRoot, TxChunkOffset), UnixTimestamp>,
         now: Instant,
     ) -> BTreeSet<(DataRoot, TxChunkOffset)> {
         for key in replicated {
             self.entries.remove(key);
         }
         let mut expired = BTreeSet::new();
-        for &key in unreplicated {
+        for (&key, &updated_at) in unreplicated {
             let entry = self.entries.entry(key).or_insert(HoldEntry {
+                updated_at,
                 first_held: now,
                 last_seen: now,
             });
+            if entry.updated_at != updated_at {
+                // Externally deleted and re-cached: start a fresh hold clock.
+                entry.updated_at = updated_at;
+                entry.first_held = now;
+            }
             entry.last_seen = now;
             if now.saturating_duration_since(entry.first_held) >= self.max_hold {
                 expired.insert(key);
@@ -684,23 +648,32 @@ impl CustodyHoldTracker {
         // externally deleted chunks do not leak memory, while partial scans
         // within the window preserve `first_held`.
         self.entries.retain(|key, entry| {
-            unreplicated.contains(key)
+            unreplicated.contains_key(key)
                 || now.saturating_duration_since(entry.last_seen) < self.max_hold
         });
         expired
     }
 
-    /// Returns `held` ordered from oldest `first_held` to newest.
+    /// Returns `held` ordered for `CacheFull` pressure eviction: bodies of
+    /// known placement first (oldest `first_held` to newest), then bodies of
+    /// unknown placement (oldest `first_held` to newest).
     fn oldest_first(
         &self,
         held: &BTreeSet<(DataRoot, TxChunkOffset)>,
+        unknown_placement: &BTreeSet<(DataRoot, TxChunkOffset)>,
     ) -> Vec<(DataRoot, TxChunkOffset)> {
-        let mut ordered: Vec<(Option<Instant>, (DataRoot, TxChunkOffset))> = held
+        let mut ordered: Vec<(bool, Option<Instant>, (DataRoot, TxChunkOffset))> = held
             .iter()
-            .map(|&key| (self.entries.get(&key).map(|e| e.first_held), key))
+            .map(|&key| {
+                (
+                    unknown_placement.contains(&key),
+                    self.entries.get(&key).map(|e| e.first_held),
+                    key,
+                )
+            })
             .collect();
         ordered.sort_unstable();
-        ordered.into_iter().map(|(_, key)| key).collect()
+        ordered.into_iter().map(|(_, _, key)| key).collect()
     }
 
     fn forget(&mut self, keys: &[(DataRoot, TxChunkOffset)]) {
@@ -749,7 +722,7 @@ impl ReplicaCustody {
     pub(super) fn expire_held(
         &self,
         replicated: &BTreeSet<(DataRoot, TxChunkOffset)>,
-        unreplicated: &BTreeSet<(DataRoot, TxChunkOffset)>,
+        unreplicated: &BTreeMap<(DataRoot, TxChunkOffset), UnixTimestamp>,
         now: Instant,
     ) -> BTreeSet<(DataRoot, TxChunkOffset)> {
         self.hold_tracker
@@ -758,19 +731,20 @@ impl ReplicaCustody {
             .record_and_expire(replicated, unreplicated, now)
     }
 
-    /// Orders currently held keys from oldest-held to newest for `CacheFull`
-    /// pressure eviction.
+    /// Orders currently held keys for `CacheFull` pressure eviction: known
+    /// placement oldest-first, then unknown placement oldest-first.
     pub(super) fn oldest_held(
         &self,
         held: &BTreeSet<(DataRoot, TxChunkOffset)>,
+        unknown_placement: &BTreeSet<(DataRoot, TxChunkOffset)>,
     ) -> Vec<(DataRoot, TxChunkOffset)> {
         self.hold_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .oldest_first(held)
+            .oldest_first(held, unknown_placement)
     }
 
-    /// Clears hold tracking for keys released under `CacheFull` pressure.
+    /// Clears hold tracking for keys whose deletion has committed.
     pub(super) fn forget_held(&self, keys: &[(DataRoot, TxChunkOffset)]) {
         self.hold_tracker
             .lock()
@@ -861,6 +835,7 @@ pub(crate) mod stubs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk_fetcher::ChunkFetchError;
     use irys_types::LedgerChunkOffset;
 
     fn point(slot_index: usize, offset: u32) -> SlotPoint {
@@ -1181,7 +1156,7 @@ mod tests {
         ] {
             let slots = coverage.slots_of(&candidates);
             let queries = coverage.queries(&candidates, &slots, |_| true);
-            assert_eq!(coverage.gather_async(queries).await.attestations, expected);
+            assert_eq!(coverage.gather_async(queries).await, expected);
         }
         Ok(())
     }
@@ -1453,26 +1428,77 @@ mod tests {
         );
     }
 
-    /// Rolling-upgrade fallback: when every answering remote assignee lacks
-    /// `POST /v1/storage/persisted` (404), the candidate is released instead
-    /// of being held until TTL expiry.
+    /// A 404 from an assignee attests nothing — neither when all assignees
+    /// answer 404 nor when a 404 sits beside a 503, a timeout, or an assignee
+    /// with no known API address. Bounded hold TTL and CacheFull pressure
+    /// handle rolling upgrades without releasing a possibly sole copy early.
     #[test]
-    fn all_pre_custody_404_peers_release_during_rolling_upgrade() {
-        // Neither addr(1) nor addr(2) has a persisted route configured -> both return 404.
+    fn not_found_404_attests_nothing_alone_or_beside_silence() {
+        let target = [candidate(0xA, 0, &[point(0, 1)])];
+
+        // All assignees answer 404 (unconfigured in MockChunkFetcher).
         let fetcher = Arc::new(MockChunkFetcher::new(
             usize::try_from(DataLedger::ThirtyDay).expect("ledger id fits usize"),
         ));
         let (_runtime, coverage) =
             coverage_over(topology(false, &[1, 2], &[1, 2]), &fetcher, quick_limits());
-        let target = [candidate(0xA, 0, &[point(0, 1)])];
+        assert!(
+            coverage.released(&target).is_empty(),
+            "all-404 must leave body held"
+        );
 
-        assert_eq!(coverage.released(&target), BTreeSet::from([key(0xA, 0)]));
+        // One 404 beside one 503.
+        let fetcher = Arc::new(MockChunkFetcher::new(
+            usize::try_from(DataLedger::ThirtyDay).expect("ledger id fits usize"),
+        ));
+        fetcher.persisted_responses.write().unwrap().insert(
+            addr(2),
+            Err(ChunkFetchError::ServerError {
+                message: "503".to_string(),
+            }),
+        );
+        let (_runtime, coverage) =
+            coverage_over(topology(false, &[1, 2], &[1, 2]), &fetcher, quick_limits());
+        assert!(
+            coverage.released(&target).is_empty(),
+            "404 + 503 must leave body held"
+        );
+
+        // One 404 beside one timeout.
+        let fetcher = Arc::new(
+            MockChunkFetcher::new(
+                usize::try_from(DataLedger::ThirtyDay).expect("ledger id fits usize"),
+            )
+            .with_persisted(addr(2), vec![1]),
+        );
+        fetcher
+            .persisted_delays
+            .write()
+            .unwrap()
+            .insert(addr(2), Duration::from_secs(2));
+        let (_runtime, coverage) =
+            coverage_over(topology(false, &[1, 2], &[1, 2]), &fetcher, quick_limits());
+        assert!(
+            coverage.released(&target).is_empty(),
+            "404 + timeout must leave body held"
+        );
+
+        // One 404 beside one assignee with no known API address.
+        let fetcher = Arc::new(MockChunkFetcher::new(
+            usize::try_from(DataLedger::ThirtyDay).expect("ledger id fits usize"),
+        ));
+        let (_runtime, coverage) =
+            coverage_over(topology(false, &[1, 2], &[1]), &fetcher, quick_limits());
+        assert!(
+            coverage.released(&target).is_empty(),
+            "404 + unknown API address must leave body held"
+        );
     }
 
-    /// A 500/network error without any 404 pre-custody response still keeps
-    /// the chunk in custody (bounded by TTL and CacheFull pressure).
+    /// A 500/network error keeps the chunk in custody (bounded by TTL and
+    /// CacheFull pressure).
     #[test]
-    fn server_error_without_404_still_holds_custody() {
+    fn server_error_still_holds_custody() {
         let fetcher = Arc::new(MockChunkFetcher::new(
             usize::try_from(DataLedger::ThirtyDay).expect("ledger id fits usize"),
         ));
@@ -1496,24 +1522,35 @@ mod tests {
         let start = Instant::now();
         let k1 = key(0xA, 0);
         let k2 = key(0xB, 0);
+        let k3 = key(0xC, 0);
+        let ts1 = UnixTimestamp::from_secs(100);
+        let ts2 = UnixTimestamp::from_secs(200);
 
         // First seen at `start`: not expired yet.
-        let expired = custody.expire_held(&BTreeSet::new(), &BTreeSet::from([k1]), start);
+        let expired = custody.expire_held(&BTreeSet::new(), &BTreeMap::from([(k1, ts1)]), start);
         assert!(expired.is_empty());
 
-        // Second chunk enters custody 20s later; k1 is older than k2.
+        // Second and third chunks enter custody 20s later; k1 is older than k2/k3.
         let expired = custody.expire_held(
             &BTreeSet::new(),
-            &BTreeSet::from([k1, k2]),
+            &BTreeMap::from([(k1, ts1), (k2, ts1), (k3, ts1)]),
             start + Duration::from_secs(20),
         );
         assert!(expired.is_empty());
-        assert_eq!(custody.oldest_held(&BTreeSet::from([k1, k2])), vec![k1, k2]);
+        assert_eq!(
+            custody.oldest_held(&BTreeSet::from([k1, k2]), &BTreeSet::new()),
+            vec![k1, k2]
+        );
+        // Unknown-placement keys sort after known-placement keys even when older.
+        assert_eq!(
+            custody.oldest_held(&BTreeSet::from([k1, k2, k3]), &BTreeSet::from([k1])),
+            vec![k2, k3, k1]
+        );
 
         // At +60s, k1 expires while k2 (only held 40s) stays held.
         let expired = custody.expire_held(
             &BTreeSet::new(),
-            &BTreeSet::from([k1, k2]),
+            &BTreeMap::from([(k1, ts1), (k2, ts1)]),
             start + Duration::from_secs(60),
         );
         assert_eq!(expired, BTreeSet::from([k1]));
@@ -1523,17 +1560,26 @@ mod tests {
         // resetting its hold timer.
         let still_expired = custody.expire_held(
             &BTreeSet::new(),
-            &BTreeSet::from([k1, k2]),
+            &BTreeMap::from([(k1, ts1), (k2, ts1)]),
             start + Duration::from_secs(61),
         );
         assert_eq!(still_expired, BTreeSet::from([k1]));
+
+        // If k1 is deleted externally and re-cached with a new `updated_at`,
+        // its hold clock resets even without an explicit `forget_held`.
+        let recached = custody.expire_held(
+            &BTreeSet::new(),
+            &BTreeMap::from([(k1, ts2)]),
+            start + Duration::from_secs(62),
+        );
+        assert!(recached.is_empty());
 
         // Once explicitly forgotten after deletion, a future re-upload starts fresh.
         custody.forget_held(&[k1]);
         let reuploaded = custody.expire_held(
             &BTreeSet::new(),
-            &BTreeSet::from([k1]),
-            start + Duration::from_secs(62),
+            &BTreeMap::from([(k1, ts2)]),
+            start + Duration::from_secs(63),
         );
         assert!(reuploaded.is_empty());
     }

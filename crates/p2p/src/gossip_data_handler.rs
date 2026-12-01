@@ -80,6 +80,10 @@ enum SourceOutcome {
     Held,
     /// The source had no usable body; a backlog announcer may take its slot.
     Failed,
+    /// The source answered `RateLimited`: rotate it to the back of the backlog
+    /// so a waiting announcer gets a turn this round while keeping the busy
+    /// source eligible for later rounds.
+    RateLimited,
     /// The body was valid but no row exists yet (parked, still committing);
     /// the source is not at fault. Try the next source.
     NextSource,
@@ -387,6 +391,9 @@ where
                 match self.fetch_from_source(claim, source).await {
                     SourceOutcome::Held => return true,
                     SourceOutcome::Failed => self.chunk_announce.source_failed(claim, source),
+                    SourceOutcome::RateLimited => {
+                        self.chunk_announce.source_rate_limited(claim, source);
+                    }
                     SourceOutcome::NextSource => {}
                     SourceOutcome::RetryLocal => {
                         let _phase = crate::metrics::ChunkFetchPhase::start("cooldown");
@@ -441,16 +448,16 @@ where
         };
         let body = match fetched {
             Ok(Some(body)) => body,
-            // Transient serve-permit saturation on the remote peer: try other
-            // sources in this round, but keep this source eligible for later
-            // rounds instead of permanently evicting it from the claim.
+            // Transient serve-permit saturation on the remote peer: rotate to
+            // the back of the backlog so waiting announcers get tried in this
+            // round while keeping this source eligible for later rounds.
             Err(GossipError::RateLimited) => {
                 debug!(
                     peer = ?source,
                     chunk.path_hash = %hash,
-                    "chunk fetch source rate limited; preserving source for next round"
+                    "chunk fetch source rate limited; rotating to backlog for next round"
                 );
-                return SourceOutcome::NextSource;
+                return SourceOutcome::RateLimited;
             }
             Ok(None) | Err(_) => return SourceOutcome::Failed,
         };

@@ -1935,3 +1935,94 @@ async fn rate_limited_chunk_fetch_preserves_source_and_succeeds_on_retry() -> ey
     handle.stop().await?;
     Ok(())
 }
+
+/// When the active source answers `RateLimited`, the receiver rotates it to the
+/// back of the backlog and promotes the waiting backlog announcer in the same
+/// round while keeping the busy source attached to the claim.
+#[tokio::test]
+async fn rate_limited_active_source_rotates_to_backlog_announcer() -> eyre::Result<()> {
+    let chunk = valid_chunk(32, 16);
+    let announcement = ChunkAnnouncement::from(&chunk);
+    let mut receiver =
+        GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_fetch_delay_ms = 0);
+    receiver.chunk_announce_limits = Some(crate::chunk_announce::ChunkAnnounceLimits {
+        max_sources: 1,
+        max_backlog: 2,
+        max_concurrent_fetches: 1,
+        ..fast_limits()
+    });
+    cache_root(&receiver, &chunk);
+    let (handle, _) = receiver.run_service();
+    wait_until_listening(receiver.gossip_addr()).await;
+    let handler = receiver.data_handler().expect("handler");
+
+    // Hold the single fetch permit while admitting both announcers so `busy`
+    // takes the sole active slot and `healthy` waits in the backlog.
+    let permit = Arc::clone(&handler.chunk_announce.fetch_permits)
+        .acquire_owned()
+        .await?;
+
+    let busy_requests = Arc::new(AtomicUsize::new(0));
+    let busy_counter = Arc::clone(&busy_requests);
+    let busy_fake = FakeGossipServer::new();
+    busy_fake.set_on_chunk_fetch(move |_claim: ChunkAnnouncement| {
+        busy_counter.fetch_add(1, Ordering::SeqCst);
+        GossipResponse::Rejected(RejectionReason::RateLimited)
+    });
+    let busy = add_fake_peer(&receiver, 0x5A, spawn_fake(busy_fake).await);
+
+    let healthy_requests = Arc::new(AtomicUsize::new(0));
+    let healthy_counter = Arc::clone(&healthy_requests);
+    let busy_still_in_backlog = Arc::new(AtomicBool::new(false));
+    let backlog_flag = Arc::clone(&busy_still_in_backlog);
+    let busy_peer_id = busy.peer_id;
+    let handler_for_check = Arc::clone(&handler);
+    let served = chunk.clone();
+    let healthy_fake = FakeGossipServer::new();
+    healthy_fake.set_on_chunk_fetch(move |claim: ChunkAnnouncement| {
+        healthy_counter.fetch_add(1, Ordering::SeqCst);
+        if handler_for_check
+            .chunk_announce
+            .backlog(&claim)
+            .contains(&busy_peer_id)
+        {
+            backlog_flag.store(true, Ordering::SeqCst);
+        }
+        GossipResponse::Accepted(Some(served.clone()))
+    });
+    let healthy = add_fake_peer(&receiver, 0x5B, spawn_fake(healthy_fake).await);
+
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &busy, announcement).await,
+        GossipResponse::Accepted(())
+    ));
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &healthy, announcement).await,
+        GossipResponse::Accepted(())
+    ));
+    assert_eq!(
+        handler.chunk_announce.sources(&announcement),
+        vec![busy.peer_id]
+    );
+    assert_eq!(
+        handler.chunk_announce.backlog(&announcement),
+        vec![healthy.peer_id]
+    );
+
+    drop(permit);
+
+    poll_until(
+        Duration::from_secs(10),
+        "receiver rotated past busy source and fetched from backlog announcer",
+        || handler.chunk_is_held(&chunk.chunk_path_hash()),
+    )
+    .await?;
+    assert_eq!(busy_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy_requests.load(Ordering::SeqCst), 1);
+    assert!(
+        busy_still_in_backlog.load(Ordering::SeqCst),
+        "rate-limited source must remain in the claim backlog when rotated"
+    );
+    handle.stop().await?;
+    Ok(())
+}

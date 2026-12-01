@@ -4044,5 +4044,79 @@ mod tests {
             assert_eq!(pruned, u64::from(MANY) - young.len() as u64);
             assert_eq!(remaining_offsets(&db, data_root), young);
         }
+
+        #[test]
+        fn cached_chunk_announcement_returns_fields_and_none_cases() {
+            use crate::{ScopedTx, cache_chunk, cache_data_root, cached_chunk_announcement};
+            use irys_types::{
+                Base64, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+                DataTransactionMetadata, UnpackedChunk,
+            };
+
+            let (db, _dir) = open_db();
+            let chunk_size = 32_u64;
+            let data_size = chunk_size * 2;
+            let data_root = H256::random();
+            let missing_root = H256::random();
+
+            let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    data_root,
+                    data_size,
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            });
+            let chunk0 = UnpackedChunk {
+                data_root,
+                data_size,
+                data_path: Base64(vec![1, 2, 3, 4]),
+                bytes: Base64(vec![0xAA; 32]),
+                tx_offset: TxChunkOffset::from(0_u32),
+            };
+
+            let wtx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
+            cache_data_root(&wtx, &tx_header, None).unwrap();
+            cache_chunk(&wtx, &chunk0).unwrap();
+            wtx.commit().unwrap();
+
+            let rtx = ScopedTx::<Cache>::new(db.tx().unwrap());
+
+            // Hit: returns all four fields accurately from metadata + index.
+            let ann =
+                cached_chunk_announcement(&rtx, data_root, TxChunkOffset::from(0_u32), chunk_size)
+                    .unwrap()
+                    .expect("cached offset 0 should return an announcement");
+            assert_eq!(ann.data_root, data_root);
+            assert_eq!(ann.data_size, data_size);
+            assert_eq!(ann.tx_offset, TxChunkOffset::from(0_u32));
+            assert_eq!(ann.chunk_path_hash, chunk0.chunk_path_hash());
+
+            // Miss 1: no CachedDataRoots row.
+            assert!(
+                cached_chunk_announcement(
+                    &rtx,
+                    missing_root,
+                    TxChunkOffset::from(0_u32),
+                    chunk_size
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            // Miss 2: offset past data_size (data_size holds 2 chunks: 0 and 1).
+            assert!(
+                cached_chunk_announcement(&rtx, data_root, TxChunkOffset::from(2_u32), chunk_size)
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Miss 3: offset within data_size, but no CachedChunksIndex row for offset 1.
+            assert!(
+                cached_chunk_announcement(&rtx, data_root, TxChunkOffset::from(1_u32), chunk_size)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
