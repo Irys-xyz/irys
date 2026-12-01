@@ -333,19 +333,22 @@ fn solution_hash_link_follows_delta_activation(
     ));
 }
 
-fn capacity_assignment(partition_hash: H256, miner_address: IrysAddress) -> PartitionAssignment {
+fn capacity_assignment(
+    config: &ConsensusConfig,
+    partition_hash: H256,
+    miner_address: IrysAddress,
+) -> PartitionAssignment {
     PartitionAssignment {
         partition_hash,
         miner_address,
         ledger_id: None,
         slot_index: None,
-        packing: irys_types::partition_packing::PartitionPacking::legacy(
-            &irys_types::ConsensusConfig::testing(),
-        ),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(config),
     }
 }
 
 fn data_assignment(
+    config: &ConsensusConfig,
     partition_hash: H256,
     miner_address: IrysAddress,
     ledger: DataLedger,
@@ -355,24 +358,23 @@ fn data_assignment(
         miner_address,
         ledger_id: Some(ledger as u32),
         slot_index: Some(0),
-        packing: irys_types::partition_packing::PartitionPacking::legacy(
-            &irys_types::ConsensusConfig::testing(),
-        ),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(config),
     }
 }
 
 /// Snapshot with one capacity and one Submit data partition owned by `owner`.
-fn ownership_snapshot(owner: IrysAddress) -> (EpochSnapshot, H256, H256) {
+fn ownership_snapshot(config: &ConsensusConfig, owner: IrysAddress) -> (EpochSnapshot, H256, H256) {
     let capacity_hash = H256::random();
     let data_hash = H256::random();
     let mut epoch_snapshot = EpochSnapshot::default();
     let assignments = &mut epoch_snapshot.partition_assignments;
-    assignments
-        .capacity_partitions
-        .insert(capacity_hash, capacity_assignment(capacity_hash, owner));
+    assignments.capacity_partitions.insert(
+        capacity_hash,
+        capacity_assignment(config, capacity_hash, owner),
+    );
     assignments.data_partitions.insert(
         data_hash,
-        data_assignment(data_hash, owner, DataLedger::Submit),
+        data_assignment(config, data_hash, owner, DataLedger::Submit),
     );
     (epoch_snapshot, capacity_hash, data_hash)
 }
@@ -409,8 +411,9 @@ enum Partition {
 #[case::capacity(Partition::Capacity)]
 #[case::data(Partition::Data)]
 fn poa_partition_owned_by_miner_is_accepted(#[case] partition: Partition) {
+    let config = ConsensusConfig::testing();
     let miner = IrysAddress::random();
-    let (epoch_snapshot, capacity_hash, data_hash) = ownership_snapshot(miner);
+    let (epoch_snapshot, capacity_hash, data_hash) = ownership_snapshot(&config, miner);
     // Honest miners also submit entropy-chunk PoAs (no data_path) from data partitions.
     let partition_hash = match partition {
         Partition::Capacity => capacity_hash,
@@ -424,9 +427,10 @@ fn poa_partition_owned_by_miner_is_accepted(#[case] partition: Partition) {
 #[case::capacity(Partition::Capacity)]
 #[case::data(Partition::Data)]
 fn poa_partition_owned_by_other_miner_is_rejected(#[case] partition: Partition) {
+    let config = ConsensusConfig::testing();
     let owner = IrysAddress::random();
     let miner = IrysAddress::random();
-    let (epoch_snapshot, capacity_hash, data_hash) = ownership_snapshot(owner);
+    let (epoch_snapshot, capacity_hash, data_hash) = ownership_snapshot(&config, owner);
     let partition_hash = match partition {
         Partition::Capacity => capacity_hash,
         Partition::Data => data_hash,
@@ -443,8 +447,9 @@ fn poa_partition_owned_by_other_miner_is_rejected(#[case] partition: Partition) 
 
 #[test_log::test(test)]
 fn poa_partition_absent_from_snapshot_is_rejected() {
+    let config = ConsensusConfig::testing();
     let miner = IrysAddress::random();
-    let (epoch_snapshot, _, _) = ownership_snapshot(miner);
+    let (epoch_snapshot, _, _) = ownership_snapshot(&config, miner);
     let unassigned = H256::random();
 
     let res = poa_partition_is_owned_by_miner(unassigned, miner, &epoch_snapshot);
@@ -489,7 +494,7 @@ fn poa_is_valid_rejects_unowned_partition(#[case] kind: UnownedPartition) {
     let (poa, epoch_snapshot, owner) = match kind {
         UnownedPartition::OwnedByOther => {
             let owner = IrysAddress::random();
-            let (epoch_snapshot, capacity_hash, _) = ownership_snapshot(owner);
+            let (epoch_snapshot, capacity_hash, _) = ownership_snapshot(&config, owner);
             (
                 entropy_poa(capacity_hash, None),
                 epoch_snapshot,
@@ -539,7 +544,7 @@ fn poa_is_valid_accepts_owned_entropy_poa() {
     let tmp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
     let (db, block_index_guard, block_tree_guard) = empty_poa_guards(&config, tmp_dir.path());
     let miner = IrysAddress::random();
-    let (epoch_snapshot, capacity_hash, _) = ownership_snapshot(miner);
+    let (epoch_snapshot, capacity_hash, _) = ownership_snapshot(&config, miner);
     let mut chunk = Vec::new();
     compute_entropy_chunk(
         miner,
@@ -590,7 +595,7 @@ fn poa_is_valid_checks_ownership_only_from_echo() {
     let (db, block_index_guard, block_tree_guard) = empty_poa_guards(&config, tmp_dir.path());
     let owner = IrysAddress::random();
     let miner = IrysAddress::random();
-    let (epoch_snapshot, capacity_hash, _) = ownership_snapshot(owner);
+    let (epoch_snapshot, capacity_hash, _) = ownership_snapshot(&config, owner);
     let mut chunk = Vec::new();
     compute_entropy_chunk(
         miner,
@@ -642,7 +647,7 @@ fn data_poa_ledger_must_match_partition_assignment() {
     let tmp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
     let (db, block_index_guard, block_tree_guard) = empty_poa_guards(&config, tmp_dir.path());
     let miner = IrysAddress::random();
-    let (epoch_snapshot, _, data_hash) = ownership_snapshot(miner);
+    let (epoch_snapshot, _, data_hash) = ownership_snapshot(&config, miner);
     let poa = PoaData {
         partition_chunk_offset: 0,
         partition_hash: data_hash,
@@ -691,8 +696,9 @@ enum LedgerAssignment {
 #[case::entropy_stray_ledger(LedgerAssignment::EntropyStrayLedger)]
 #[case::assigned_ledger(LedgerAssignment::AssignedLedger)]
 fn poa_ledger_matches_assignment_cases(#[case] kind: LedgerAssignment) {
+    let config = ConsensusConfig::testing();
     let miner = IrysAddress::random();
-    let (epoch_snapshot, capacity_hash, data_hash) = ownership_snapshot(miner);
+    let (epoch_snapshot, capacity_hash, data_hash) = ownership_snapshot(&config, miner);
     let (poa, expected): (PoaData, Result<(), Option<u32>>) = match kind {
         LedgerAssignment::PublishOnSubmit => (
             data_poa(data_hash, DataLedger::Publish),
