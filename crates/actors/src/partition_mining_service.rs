@@ -1060,9 +1060,9 @@ impl PartitionMiningService {
     async fn start(mut self) {
         info!("Starting partition mining service");
         self.state.refresh_mining_context();
-        // The storage module service applies the startup verdict after this
-        // service starts, so the module is usually parked here. The startup
-        // derive runs once, at the first seed after the module is assigned.
+        // The startup verdict is applied before this service starts. The
+        // derive still waits for the first seed after assignment because a
+        // drive parked at startup can be assigned in a later epoch.
         let mut startup_derive_pending = true;
         loop {
             tokio::select! {
