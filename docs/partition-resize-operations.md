@@ -14,7 +14,7 @@ minimum_partition_ids = 0
 entropy_packing_iterations = 66000000
 ```
 
-The table path above is relative to the consensus configuration. `minimum_partition_ids = 0` means no additional configured floor; the protocol still preserves the entire pre-activation ID pool's nominal byte capacity automatically. Omitting `fission` leaves the fork disabled; Delta's slot seeding is unaffected either way. Do not choose a new timestamp independently of the network.
+The table path above is relative to the consensus configuration. `minimum_partition_ids = 0` means no additional configured floor; the protocol still preserves the entire pre-activation ID pool's nominal byte capacity automatically. Omitting `fission` leaves the fork disabled; Delta's slot seeding is unaffected either way. Do not choose a new timestamp independently of the network. Fission requires Echo to be configured and to activate before Fission; Echo's height must be reached before Fission's timestamp.
 
 ## Activation
 

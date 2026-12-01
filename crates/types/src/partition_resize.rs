@@ -83,6 +83,13 @@ impl Fission {
     }
 
     pub fn validate(&self, config: &ConsensusConfig) -> Result<()> {
+        // Echo and Fission start on different clocks, so this only checks that
+        // Echo is configured. The schedule must still reach Echo's height
+        // before Fission's timestamp.
+        ensure!(
+            config.hardforks.echo.is_some(),
+            "fission requires the echo hardfork to be configured"
+        );
         ensure!(
             self.partition_chunks > 0 && self.partition_chunks <= config.num_chunks_in_partition,
             "partition resize must retain a nonempty prefix of the old partition"
@@ -313,6 +320,31 @@ mod tests {
             ..Fission::proposed(UnixTimestamp::from_secs(0))
         };
         assert!(fission.validate(&ConsensusConfig::mainnet()).is_err());
+    }
+
+    #[test]
+    fn fission_requires_echo_to_be_configured() {
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        let mut config = ConsensusConfig::mainnet();
+        config.hardforks.fission = Some(fission);
+        let echo = config
+            .hardforks
+            .echo
+            .take()
+            .expect("mainnet configures echo");
+        let err = fission
+            .validate(&config)
+            .expect_err("fission without echo must be rejected");
+        assert!(
+            err.to_string()
+                .contains("fission requires the echo hardfork to be configured"),
+            "{err}"
+        );
+
+        config.hardforks.echo = Some(echo);
+        fission
+            .validate(&config)
+            .expect("the same config with echo set must pass");
     }
 
     #[test]
