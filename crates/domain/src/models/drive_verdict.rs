@@ -6,7 +6,7 @@
 //! removing or reordering drives cannot change which partition a drive keeps.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use irys_types::{
     Config, DataLedger, H256, IrysAddress, PartitionChunkOffset, partition::PartitionAssignment,
@@ -498,15 +498,43 @@ pub struct StartupDrives {
     pub parked: Vec<StorageModuleInfo>,
 }
 
+/// The directory a configured drive path names: the nearest existing
+/// ancestor after `canonicalize`, joined with the part not created yet. A
+/// path with no existing ancestor, or with `..` in the missing part, is
+/// returned as written.
+fn resolve_drive_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => {
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |resolved, name| resolved.join(name)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match (ancestor.parent(), ancestor.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        missing.push(name);
+                        ancestor = parent;
+                    }
+                    _ => return Ok(path.to_path_buf()),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Two configured entries that name one directory are an error naming both.
-/// A path that exists is compared after `canonicalize` (so `dir/../dir` and
-/// a symlink match `dir`). A path not created yet is compared as written.
+/// Paths are compared after [`resolve_drive_path`], so `dir/../dir` and a
+/// symlink match `dir`, also for a drive directory not created yet.
 fn refuse_duplicate_drive_paths(paths: &[PathBuf]) -> eyre::Result<()> {
     let mut seen = HashMap::new();
     for (index, path) in paths.iter().enumerate() {
-        let resolved = match std::fs::canonicalize(path) {
+        let resolved = match resolve_drive_path(path) {
             Ok(path) => path,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
             Err(err) => eyre::bail!(
                 "configured drive {index} at {} cannot be canonicalized: {err}",
                 path.display()
@@ -1119,6 +1147,53 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("remove one"), "{message}");
+    }
+
+    /// Two paths through a symlink to one drive directory not created yet.
+    #[cfg(unix)]
+    #[test]
+    fn startup_refuses_two_spellings_of_a_missing_drive() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("duplicate_missing_drive_spellings")
+            .build();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let drive = real.join("fresh");
+        let other_spelling = link.join("fresh");
+        let err = read_startup_drives(
+            &startup_config(),
+            &[drive.clone(), other_spelling.clone()],
+            genesis(),
+        )
+        .expect_err("two spellings of one missing drive must stop startup");
+        let message = format!("{err:#}");
+        assert!(message.contains("configured drives 0 ("), "{message}");
+        assert!(
+            message.contains(&other_spelling.display().to_string()),
+            "{message}"
+        );
+        assert!(!drive.exists());
+    }
+
+    #[test]
+    fn startup_accepts_distinct_missing_drive_directories() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("distinct_missing_drive_entries")
+            .build();
+        let first = tmp.path().join("missing/first");
+        let second = tmp.path().join("missing/second");
+        let startup = read_startup_drives(
+            &startup_config(),
+            &[first.clone(), second.clone()],
+            genesis(),
+        )
+        .expect("distinct missing drives must pass startup");
+        assert_eq!(
+            startup.drives,
+            vec![(first, DriveFile::Missing), (second, DriveFile::Missing)]
+        );
     }
 
     #[test]
