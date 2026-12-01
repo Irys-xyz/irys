@@ -28,8 +28,8 @@
 //!
 //! # Compilers that run during the prune
 //!
-//! A plain `cargo` build does not take the xtask run lock, so rustc can use a cache while this
-//! pass runs. The pass follows the protocol of rustc's own garbage collection
+//! The pass holds Cargo's profile lock and skips a profile while cargo builds in it. A direct
+//! rustc invocation can still use a cache. The pass follows rustc's garbage collection
 //! (`rustc_incremental::persist::fs`). rustc holds an exclusive lock on `s-<session>.lock` while
 //! it writes the session directory `s-<session>-working`, and a shared lock while it copies from a
 //! finished session `s-<session>-<hash>`.
@@ -89,6 +89,7 @@ use crate::prune::UnitsInUse;
 use crate::target_fs::remove_entries;
 use crate::target_fs::{
     device_of, entry_names, failure, open_dir_nofollow, open_real_dir, remove_dir, stat_int,
+    try_lock_profile,
 };
 
 /// What one incremental prune pass removed.
@@ -141,11 +142,21 @@ fn prune_target(
         return Ok(());
     };
     let device = device_of(&target)?;
-    let in_use = crate::prune::units_in_use(&target_dir, unused_before)?;
-    for (profile, incremental) in
+    for (profile, incremental, profile_dir) in
         incremental_dirs(&target, &target_dir, device, &mut report.failures)?
     {
-        let compiles = match in_use.get(&profile) {
+        let _lock = match try_lock_profile(&profile_dir) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(e) => {
+                report
+                    .failures
+                    .push(failure(&profile.join(".cargo-lock"), &e));
+                continue;
+            }
+        };
+        let in_use = crate::prune::units_in_use(&target_dir, &profile, unused_before)?;
+        let compiles = match &in_use {
             // No live usage record names this profile.
             None => Ok(Vec::new()),
             Some(UnitsInUse::Known(units)) => compiles_in_use(&profile, units),
@@ -514,7 +525,7 @@ fn incremental_dirs(
     target_dir: &Path,
     device: u64,
     failures: &mut Vec<String>,
-) -> io::Result<Vec<(PathBuf, OwnedFd)>> {
+) -> io::Result<Vec<(PathBuf, OwnedFd, OwnedFd)>> {
     let mut found = Vec::new();
     target_incremental_dirs(target, target_dir, device, false, &mut found, failures)?;
     Ok(found)
@@ -527,7 +538,7 @@ fn target_incremental_dirs(
     target_dir: &Path,
     device: u64,
     inside_target: bool,
-    found: &mut Vec<(PathBuf, OwnedFd)>,
+    found: &mut Vec<(PathBuf, OwnedFd, OwnedFd)>,
     failures: &mut Vec<String>,
 ) -> io::Result<()> {
     for name in entry_names(target)? {
@@ -550,7 +561,7 @@ fn profile_incremental_dirs(
     path: &Path,
     device: u64,
     inside_target: bool,
-    found: &mut Vec<(PathBuf, OwnedFd)>,
+    found: &mut Vec<(PathBuf, OwnedFd, OwnedFd)>,
     failures: &mut Vec<String>,
 ) -> io::Result<()> {
     let Some(level1) = open_real_dir(target, name, device)? else {
@@ -591,10 +602,10 @@ fn add_profile(
     profile: &OwnedFd,
     path: &Path,
     device: u64,
-    found: &mut Vec<(PathBuf, OwnedFd)>,
+    found: &mut Vec<(PathBuf, OwnedFd, OwnedFd)>,
 ) -> io::Result<()> {
     if let Some(incremental) = open_real_dir(profile, c"incremental", device)? {
-        found.push((path.to_path_buf(), incremental));
+        found.push((path.to_path_buf(), incremental, rustix::io::dup(profile)?));
     }
     Ok(())
 }
@@ -723,6 +734,49 @@ mod tests {
         assert!(is_empty(&old));
         assert!(recent.join(SESSION).join("query-cache.bin").exists());
         assert!(recent.join(SESSION_LOCK).exists());
+    }
+
+    #[rstest::rstest]
+    #[case::busy(false)]
+    #[case::unreadable(true)]
+    fn a_cargo_lock_keeps_one_profile_and_allows_the_next(#[case] unreadable: bool) {
+        let tmp = TempDirBuilder::new().build();
+        let mut artifacts = Vec::new();
+        let mut old_units = Vec::new();
+        let mut caches = Vec::new();
+        for name in ["debug", "release"] {
+            let profile = tmp.path().join(name);
+            artifacts.push(unit(&profile, "lib-irys_types", STARTED, ENDED));
+            let old = profile.join("deps/libold-fedcba9876543210.rlib");
+            fs::write(&old, b"old").unwrap();
+            age(&old, 3 * DAY);
+            old_units.push(old);
+            caches.push(cache(&profile.join("incremental"), "old-1abc", 3 * DAY));
+        }
+        crate::prune::record_usage(tmp.path(), "check", &artifacts).unwrap();
+        let lock_path = tmp.path().join("debug/.cargo-lock");
+        let held = if unreadable {
+            // A directory cannot be opened as a lock file, even by root.
+            fs::create_dir(&lock_path).unwrap();
+            None
+        } else {
+            let held = fs::File::create(&lock_path).unwrap();
+            held.lock().unwrap();
+            Some(held)
+        };
+
+        let units = crate::prune::prune_unused_units(tmp.path(), day_ago()).unwrap();
+        let caches_report = prune_incremental(tmp.path(), day_ago());
+
+        assert!(old_units[0].exists());
+        assert!(!old_units[1].exists());
+        assert!(caches[0].join(SESSION).exists());
+        assert!(is_empty(&caches[1]));
+        assert_eq!(units.removed_units, 1);
+        assert_eq!(caches_report.pruned_caches, 1);
+        assert_eq!(units.failures.len(), usize::from(unreadable));
+        assert_eq!(caches_report.failures.len(), usize::from(unreadable));
+        drop(held);
     }
 
     #[test]

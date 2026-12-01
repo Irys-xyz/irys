@@ -43,6 +43,25 @@ impl TargetDir {
         &self.path
     }
 
+    /// Open a directory below the target without following symlinks.
+    pub(crate) fn open_dir(&self, path: &Path) -> io::Result<Option<OwnedFd>> {
+        let Ok(relative) = path.strip_prefix(&self.path) else {
+            return Ok(None);
+        };
+        let mut opened = None;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Ok(None);
+            };
+            let Some(next) = open_real_dir(opened.as_ref().unwrap_or(&self.fd), name, self.device)?
+            else {
+                return Ok(None);
+            };
+            opened = Some(next);
+        }
+        Ok(opened)
+    }
+
     /// Delete `path` through the open target directory. Returns the bytes whose last hard link
     /// was removed. `None` means that the path was skipped or was already gone.
     pub(crate) fn delete(&self, path: &Path) -> io::Result<Option<u64>> {
@@ -111,6 +130,20 @@ impl TargetDir {
             };
             Ok(Some(bytes))
         }
+    }
+}
+
+/// Hold Cargo's profile lock through deletion. `None` means a build holds it.
+pub(crate) fn try_lock_profile(profile: &OwnedFd) -> io::Result<Option<OwnedFd>> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let lock = rustix::fs::openat(profile, c".cargo-lock", flags, Mode::from_raw_mode(0o666))?;
+    match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(lock)),
+        Err(Errno::WOULDBLOCK) => {
+            tracing::debug!("skip profile: cargo holds the build lock");
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 

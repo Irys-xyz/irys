@@ -17,7 +17,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::target_fs::{TargetDir, entry_names, failure};
+use crate::target_fs::{TargetDir, entry_names, failure, try_lock_profile};
 
 /// What one prune pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -98,6 +98,12 @@ fn prune_stale_in(
             tracing::debug!(deps = %dir.display(), "skip deps: {e}");
             return Ok(());
         }
+    };
+    let Some(profile) = target.open_dir(real_dir.parent().expect("deps has a parent"))? else {
+        return Ok(());
+    };
+    let Some(_lock) = try_lock_profile(&profile)? else {
+        return Ok(());
     };
     let current: HashSet<PathBuf> = built
         .iter()
@@ -426,7 +432,22 @@ pub fn prune_unused_units(
         return Ok(report);
     }
 
-    for recorded in recorded_profiles(target_dir, &used) {
+    for profile in recorded_profile_paths(&used) {
+        let locked = target.open_dir(profile).and_then(|dir| match dir {
+            Some(dir) => try_lock_profile(&dir),
+            None => Ok(None),
+        });
+        let _lock = match locked {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(e) => {
+                report
+                    .failures
+                    .push(failure(&profile.join(".cargo-lock"), &e));
+                continue;
+            }
+        };
+        let recorded = recorded_profile(target_dir, profile);
         let profile = recorded.path;
         if recorded.unread {
             tracing::debug!(profile = %profile.display(), "skip profile: uplifted closure could not be read");
@@ -491,60 +512,54 @@ struct RecordedProfile {
     unread: bool,
 }
 
-/// Each profile directory that has a `deps/` file in `used`. `target_dir` is canonical.
-fn recorded_profiles(target_dir: &Path, used: &HashSet<PathBuf>) -> Vec<RecordedProfile> {
-    let deps_dirs: HashSet<&Path> = used
-        .iter()
+/// Each profile directory that has a `deps/` file in `used`.
+fn recorded_profile_paths(used: &HashSet<PathBuf>) -> HashSet<&Path> {
+    used.iter()
         .filter_map(|p| p.parent())
         .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
-        .collect();
-    let mut profiles = Vec::new();
-    for dir in deps_dirs {
-        let Some(profile) = dir.parent() else {
-            continue;
-        };
-        // `dir` came from a resolved usage path, so this profile should already lie inside
-        // the target. Resolve it again and refuse it when it does not.
-        let refused = |path: &Path| RecordedProfile {
-            path: path.to_path_buf(),
-            uplifted: None,
-            unread: false,
-        };
-        let profile = match profile.canonicalize() {
-            Ok(profile) if profile.starts_with(target_dir) => profile,
-            Ok(resolved) => {
-                tracing::debug!(
-                    profile = %resolved.display(),
-                    "skip profile: resolves outside the target dir"
-                );
-                profiles.push(refused(profile));
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(profile = %profile.display(), "skip profile: {e}");
-                profiles.push(refused(profile));
-                continue;
-            }
-        };
-        // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
-        // the uplifted roots alone would drop dependency units the graph would have kept.
-        let mut unread = false;
-        let Some(uplifted) = closure_of_uplifted(&profile, target_dir, &mut unread) else {
+        .filter_map(Path::parent)
+        .collect()
+}
+
+/// Read the closure after the caller takes the profile lock.
+fn recorded_profile(target_dir: &Path, profile: &Path) -> RecordedProfile {
+    // The profile came from a resolved usage path, so it should already lie inside
+    // the target. Resolve it again and refuse it when it does not.
+    let refused = |path: &Path| RecordedProfile {
+        path: path.to_path_buf(),
+        uplifted: None,
+        unread: false,
+    };
+    let profile = match profile.canonicalize() {
+        Ok(profile) if profile.starts_with(target_dir) => profile,
+        Ok(resolved) => {
             tracing::debug!(
-                profile = %profile.display(),
-                "skip profile: fingerprint dir is not inside the target"
+                profile = %resolved.display(),
+                "skip profile: resolves outside the target dir"
             );
-            profiles.push(refused(&profile));
-            continue;
-        };
-        tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
-        profiles.push(RecordedProfile {
-            path: profile,
-            uplifted: Some(uplifted),
-            unread,
-        });
+            return refused(profile);
+        }
+        Err(e) => {
+            tracing::debug!(profile = %profile.display(), "skip profile: {e}");
+            return refused(profile);
+        }
+    };
+    // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
+    // the uplifted roots alone would drop dependency units the graph would have kept.
+    let mut unread = false;
+    let Some(uplifted) = closure_of_uplifted(&profile, target_dir, &mut unread) else {
+        tracing::debug!(
+            profile = %profile.display(),
+            "skip profile: fingerprint dir is not inside the target"
+        );
+        return refused(&profile);
+    };
+    tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
+    RecordedProfile {
+        path: profile,
+        uplifted: Some(uplifted),
+        unread,
     }
-    profiles
 }
 
 /// What is known about the units in use in one profile directory.
@@ -556,41 +571,42 @@ pub(crate) enum UnitsInUse {
     Unknown,
 }
 
-/// The hashes of the units in use, for each profile directory: the units that a live usage record
+/// The hashes of the units in use in a locked profile: the units that a live usage record
 /// names, and the uplifted closure. These are the units the unit prune keeps without a look at
-/// their age. Empty when no usage record is live. `target_dir` is canonical. Nothing is deleted: the
+/// their age. `None` when no usage record names this profile. `target_dir` is canonical. Nothing is deleted: the
 /// unit prune removes expired records.
 ///
 /// A profile is [`UnitsInUse::Unknown`] when it is one that the unit prune does not touch, or
 /// when a file or directory of its uplifted closure could not be read.
 pub(crate) fn units_in_use(
     target_dir: &Path,
+    profile: &Path,
     unused_before: SystemTime,
-) -> io::Result<std::collections::HashMap<PathBuf, UnitsInUse>> {
+) -> io::Result<Option<UnitsInUse>> {
     let used = live_usage(&target_dir.join(USAGE_DIR), target_dir, unused_before, None)?;
-    let mut in_use = std::collections::HashMap::new();
-    for recorded in recorded_profiles(target_dir, &used) {
-        let profile = recorded.path;
-        let units = match recorded.uplifted.filter(|_| !recorded.unread) {
-            Some(mut hashes) => {
-                hashes.extend(used.iter().filter_map(|path| {
-                    let mut parts = path.strip_prefix(&profile).ok()?.iter();
-                    // A build script's executable (`build/<package>-<hash>/build-script-build`)
-                    // has no hash in its file name: its directory names the unit.
-                    let id = if parts.next()? == "build" {
-                        parts.next()?.to_str()?
-                    } else {
-                        unit_id(path.file_name()?.to_str()?)?
-                    };
-                    Some(unit_hash(id).to_owned())
-                }));
-                UnitsInUse::Known(hashes)
-            }
-            None => UnitsInUse::Unknown,
-        };
-        in_use.insert(profile, units);
+    if !recorded_profile_paths(&used).contains(profile) {
+        return Ok(None);
     }
-    Ok(in_use)
+    let recorded = recorded_profile(target_dir, profile);
+    let profile = recorded.path;
+    let units = match recorded.uplifted.filter(|_| !recorded.unread) {
+        Some(mut hashes) => {
+            hashes.extend(used.iter().filter_map(|path| {
+                let mut parts = path.strip_prefix(&profile).ok()?.iter();
+                // A build script's executable (`build/<package>-<hash>/build-script-build`)
+                // has no hash in its file name: its directory names the unit.
+                let id = if parts.next()? == "build" {
+                    parts.next()?.to_str()?
+                } else {
+                    unit_id(path.file_name()?.to_str()?)?
+                };
+                Some(unit_hash(id).to_owned())
+            }));
+            UnitsInUse::Known(hashes)
+        }
+        None => UnitsInUse::Unknown,
+    };
+    Ok(Some(units))
 }
 
 /// Remove `.fingerprint` dirs whose unit has no files left in `deps/` or `build/`, such as those an
@@ -1209,6 +1225,24 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(report.removed_executables, 1);
         assert!(!exe.exists());
+    }
+
+    #[test]
+    fn a_cargo_lock_keeps_stale_executables() {
+        let f = Fixture::new();
+        f.source(CDN);
+        let current = f.exe("it-00000000000000aa", CDN);
+        let stale = f.exe("it-00000000000000bb", CDN);
+        let held = fs::File::create(f.deps().parent().unwrap().join(".cargo-lock")).unwrap();
+        held.lock().unwrap();
+
+        assert_eq!(
+            f.prune(std::slice::from_ref(&current)),
+            PruneReport::default()
+        );
+        assert!(stale.exists());
+        drop(held);
+        assert_eq!(f.prune(&[current]).removed_executables, 1);
     }
 
     #[test]

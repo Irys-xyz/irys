@@ -89,14 +89,16 @@ Rust 1.97.0, edition 2024 (pinned in `rust-toolchain.toml`). Requires clang and 
   warning, does the rest of the work and prints what it removed; `cargo xtask prune` still exits 0.
   When it cannot lock the target dir, it prints a warning, prunes nothing and exits 0. A deleted cache costs one non-incremental compile of that crate; the
   build stays correct. The prune deletes the sessions in a cache and leaves the empty
-  `<crate>-<hash>` directory, because a compiler can start in it at any time. If another build sharing this target dir fails on a
-  missing artifact — nextest `No such file or directory` launching a test binary, rustc
-  `can't find crate` or `extern location ... does not exist`, or a build that keeps recompiling
-  the same dependencies (e.g. Reth) — a prune removed something that build still used.
+  `<crate>-<hash>` directory, because a compiler can start in it at any time. Each prune pass takes
+  cargo's `.cargo-lock` before it reads or deletes in a profile, and skips that profile while
+  cargo builds in it. A build that starts during the pass waits for that lock. A build that
+  starts between passes is protected by the next pass's lock check.
   `xtask test`, `flaky`, `check`, `full-check` and `clippy` hold a shared lock on the target dir,
   and a prune is skipped while another run holds it. `cargo xtask prune` takes that lock
   exclusively and leaves the directory alone when another run holds it. Plain `cargo` commands do
-  not take the lock. `XTASK_NO_PRUNE=1` (or `--no-prune`) skips the prune on `test`, `check`,
+  not take the xtask run lock. A plain test run is not protected after cargo releases its build
+  lock: if nextest fails with `No such file or directory` when it starts a test binary, a prune
+  removed it. Use `xtask test` to protect the whole test run. `XTASK_NO_PRUNE=1` (or `--no-prune`) skips the prune on `test`, `check`,
   `full-check` and `clippy`. `cargo xtask prune` does not read `XTASK_NO_PRUNE` and has no `--no-prune` flag. Set `XTASK_NO_PRUNE=1` for
   every agent that runs `test`, `check`, `full-check` or `clippy` in a target dir shared
   with others. Reflink worktrees are _not_ shared, and you should not disable pruning unless required. `RUST_LOG=xtask=debug` logs why each file was kept or removed; the rules are in
