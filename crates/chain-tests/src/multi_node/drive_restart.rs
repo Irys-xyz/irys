@@ -10,7 +10,7 @@ use irys_chain::IrysNodeCtx;
 use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::{ChunkType, PACKING_PARAMS_FILE_NAME};
 use irys_types::storage::Interval;
-use irys_types::{H256, NodeConfig, PartitionChunkOffset};
+use irys_types::{DataLedger, H256, LedgerChunkOffset, NodeConfig, PartitionChunkOffset};
 
 use crate::utils::IrysNodeTest;
 
@@ -24,6 +24,7 @@ const MIGRATION_DEPTH: u32 = 2;
 struct DriveState {
     partition_hash: Option<H256>,
     entropy: Vec<Interval<PartitionChunkOffset>>,
+    data: Vec<Interval<PartitionChunkOffset>>,
     reset_incomplete: bool,
     packing_params: Vec<u8>,
 }
@@ -47,6 +48,7 @@ fn drive_states(
                 DriveState {
                     partition_hash: sm.partition_hash(),
                     entropy: sm.get_intervals(ChunkType::Entropy),
+                    data: sm.get_intervals(ChunkType::Data),
                     reset_incomplete: sm.reset_incomplete(),
                     packing_params: params,
                 },
@@ -65,9 +67,13 @@ fn write_submodule_paths(base: &Path, paths: &[PathBuf]) -> eyre::Result<()> {
     Ok(())
 }
 
+/// One 32-byte chunk stored as `Data` at Submit ledger offset 0. A drive that
+/// was wiped and packed again holds entropy there, not these bytes.
+const SENTINEL: [u8; 32] = [0x5A; 32];
+
 /// A genesis node with five drives, mined through two epochs with every drive
-/// packed. Returns the node, its base directory, the configured paths and
-/// what each drive holds.
+/// packed and the [`SENTINEL`] chunk stored. Returns the node, its base
+/// directory, the configured paths and what each drive holds.
 async fn mined_node() -> eyre::Result<(
     IrysNodeTest<IrysNodeCtx>,
     PathBuf,
@@ -86,6 +92,12 @@ async fn mined_node() -> eyre::Result<(
         .start_and_wait_for_packing("GENESIS", SECONDS_TO_WAIT)
         .await;
 
+    let signer = node.node_ctx.config.irys_signer();
+    let tx = node
+        .post_data_tx(node.get_anchor().await?, SENTINEL.to_vec(), &signer)
+        .await;
+    node.post_chunk_32b(&tx, 0, &[SENTINEL]).await;
+
     // Two epochs, then migrate the last epoch block so the restarted node
     // computes the same epoch snapshot it stopped with.
     let last_epoch = 2 * NUM_BLOCKS_IN_EPOCH;
@@ -94,6 +106,13 @@ async fn mined_node() -> eyre::Result<(
     node.wait_for_block_in_index(last_epoch, false, SECONDS_TO_WAIT)
         .await?;
     node.wait_for_packing(SECONDS_TO_WAIT).await;
+    node.verify_migrated_chunk_32b(
+        DataLedger::Submit,
+        LedgerChunkOffset::from(0),
+        &SENTINEL,
+        SENTINEL.len() as u64,
+    )
+    .await;
 
     let before = drive_states(&node, &paths);
     assert_eq!(before.len(), NUM_SUBMODULES, "{before:#?}");
@@ -104,6 +123,10 @@ async fn mined_node() -> eyre::Result<(
         );
         assert!(!state.entropy.is_empty(), "{path:?} is not packed");
     }
+    assert!(
+        before.values().any(|state| !state.data.is_empty()),
+        "a drive holds the sentinel chunk as Data: {before:#?}"
+    );
     Ok((node, base, paths, before))
 }
 
@@ -116,6 +139,7 @@ fn assert_unchanged(before: &BTreeMap<PathBuf, DriveState>, after: &BTreeMap<Pat
             "{path:?} changed partition"
         );
         assert_eq!(state.entropy, old.entropy, "{path:?} entropy changed");
+        assert_eq!(state.data, old.data, "{path:?} Data intervals changed");
         assert!(!state.reset_incomplete, "{path:?} was reset");
         assert_eq!(
             String::from_utf8_lossy(&state.packing_params),
@@ -150,6 +174,22 @@ async fn restart_with_edited_paths(
         "every configured drive is opened"
     );
     assert_unchanged(&before, &after);
+    // When every drive that held Data is still configured, the sentinel is
+    // served with the same bytes: its Data was kept, not regenerated as
+    // entropy by a wipe and repack.
+    let sentinel_kept = before
+        .iter()
+        .filter(|(_, state)| !state.data.is_empty())
+        .all(|(path, _)| after.contains_key(path));
+    if sentinel_kept {
+        node.verify_migrated_chunk_32b(
+            DataLedger::Submit,
+            LedgerChunkOffset::from(0),
+            &SENTINEL,
+            SENTINEL.len() as u64,
+        )
+        .await;
+    }
 
     node.stop().await;
     Ok(())
