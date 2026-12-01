@@ -1595,11 +1595,25 @@ mod tests {
         Ok(())
     }
 
+    /// One field of the assignment the request was built for.
+    #[derive(Clone, Copy)]
+    enum StaleAssignmentField {
+        Hash,
+        Miner,
+        Packing,
+    }
+
     /// A request keeps the assignment it was built for. Once the module's
     /// hash, miner, or packing changes, that request must not write entropy.
     /// The assignment update queues a new request for the new assignment.
+    #[rstest::rstest]
+    #[case::hash(StaleAssignmentField::Hash)]
+    #[case::miner(StaleAssignmentField::Miner)]
+    #[case::packing(StaleAssignmentField::Packing)]
     #[test_log::test(tokio::test)]
-    async fn reassigned_request_writes_no_entropy() -> eyre::Result<()> {
+    async fn reassigned_request_writes_no_entropy(
+        #[case] field: StaleAssignmentField,
+    ) -> eyre::Result<()> {
         let partition_hash = PartitionHash::zero();
         let tmp_dir = TempDirBuilder::new()
             .prefix("reassigned_request")
@@ -1653,21 +1667,43 @@ mod tests {
         )?;
         assert_eq!(request.packing(), assignment_a);
 
-        let assignment_b_hash = PartitionHash::repeat_byte(1);
-        let assignment_b_packing =
-            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 };
-        assert_ne!(assignment_b_hash, partition_hash);
-        assert_ne!(assignment_b_packing, assignment_a);
-        storage_module.assign_partition(
-            PartitionAssignment {
-                partition_hash: assignment_b_hash,
-                miner_address: irys_types::IrysAddress::repeat_byte(0x11),
-                ledger_id: None,
-                slot_index: None,
-                packing: assignment_b_packing,
+        let miner_a = config.node_config.miner_address();
+        let next = PartitionAssignment {
+            partition_hash: match field {
+                StaleAssignmentField::Hash => PartitionHash::repeat_byte(1),
+                StaleAssignmentField::Miner | StaleAssignmentField::Packing => partition_hash,
             },
-            2,
-        )?;
+            miner_address: match field {
+                StaleAssignmentField::Miner => irys_types::IrysAddress::repeat_byte(0x11),
+                StaleAssignmentField::Hash | StaleAssignmentField::Packing => miner_a,
+            },
+            ledger_id: None,
+            slot_index: None,
+            packing: match field {
+                StaleAssignmentField::Packing => {
+                    irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 }
+                }
+                StaleAssignmentField::Hash | StaleAssignmentField::Miner => assignment_a,
+            },
+        };
+        match field {
+            StaleAssignmentField::Hash => {
+                assert_ne!(next.partition_hash, partition_hash);
+                assert_eq!(next.miner_address, miner_a);
+                assert_eq!(next.packing, assignment_a);
+            }
+            StaleAssignmentField::Miner => {
+                assert_eq!(next.partition_hash, partition_hash);
+                assert_ne!(next.miner_address, miner_a);
+                assert_eq!(next.packing, assignment_a);
+            }
+            StaleAssignmentField::Packing => {
+                assert_eq!(next.partition_hash, partition_hash);
+                assert_eq!(next.miner_address, miner_a);
+                assert_ne!(next.packing, assignment_a);
+            }
+        }
+        storage_module.assign_partition(next, 2)?;
         assert_eq!(request.packing(), assignment_a);
 
         let packing = PackingService::new(Arc::new(config));
