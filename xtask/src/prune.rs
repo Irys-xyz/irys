@@ -233,17 +233,15 @@ fn remove_with_siblings(
             doomed.push(path);
         }
     }
-    let mut exe_removed = false;
     for path in doomed {
         // A file a concurrent prune already removed is skipped, not an error.
         if let Some(len) = target.delete(&path)? {
-            exe_removed |= path == exe;
+            if path == exe {
+                report.removed_executables += 1;
+            }
             report.removed_bytes += len;
             report.removed_files.push(path);
         }
-    }
-    if exe_removed {
-        report.removed_executables += 1;
     }
     Ok(())
 }
@@ -1185,6 +1183,35 @@ mod tests {
         assert_eq!(report.removed_executables, 0);
         assert_eq!(report.removed_files.len(), 2);
         assert!(f.names().is_empty());
+    }
+
+    #[test]
+    fn counts_a_removed_executable_when_a_sibling_delete_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new();
+        let exe = f.exe("it-00000000000000bb", CDN);
+        let locked = f.deps().join("it-00000000000000bb.dSYM/Contents");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("DWARF"), b"dwarf").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(locked.join("probe"), b"").is_ok() {
+            // Root ignores the mode.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let mut report = PruneReport::default();
+        let target = TargetDir::open(&f.root.path().join("target"))
+            .unwrap()
+            .unwrap();
+        let deps = target.path().join("debug/deps");
+        let exe = deps.join(exe.file_name().unwrap());
+        let result = remove_with_siblings(&deps, &exe, &target, &mut report);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(report.removed_executables, 1);
+        assert!(!exe.exists());
     }
 
     #[test]
