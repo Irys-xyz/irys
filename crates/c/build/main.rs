@@ -1,9 +1,24 @@
-use std::{env, ffi::OsString, path::PathBuf};
+//! Builds the CUDA packer (`nvidia` feature). Without the feature there is nothing to compile:
+//! CPU packing is Rust (`src/capacity_single.rs`).
 
+#[cfg(feature = "nvidia")]
 mod capacity;
+#[cfg(feature = "nvidia")]
 mod cargo_callbacks;
 
 fn main() {
+    // Without this (or the CUDA sources' rerun-if-changed lines), cargo reruns the script
+    // whenever any file in the package changes.
+    #[cfg(not(feature = "nvidia"))]
+    println!("cargo:rerun-if-changed=build/main.rs");
+    #[cfg(feature = "nvidia")]
+    build_cuda();
+}
+
+#[cfg(feature = "nvidia")]
+fn build_cuda() {
+    use std::{env, path::PathBuf};
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let c_src = manifest_dir.join("c_src");
 
@@ -24,22 +39,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", rel.display());
     }
 
-    let (lib_dir, include_dir) = build_openssl();
-    let pkgconfig_dir = lib_dir.join("pkgconfig");
-    // tell pkgconfig to discover our vendored openssl build
-    // SAFETY: build scripts are single-threaded; no other threads observe this env var.
-    unsafe { env::set_var("PKG_CONFIG_PATH", pkgconfig_dir) };
-
-    capacity::build_capacity(&c_src, &include_dir);
-    capacity::bind_capacity(&c_src);
-
-    if std::env::var("CARGO_FEATURE_NVIDIA").is_ok() {
-        capacity::build_capacity_cuda(&c_src, &include_dir);
-        capacity::bind_capacity_cuda(&c_src);
-        link_cuda()
-    }
+    capacity::build_capacity_cuda(&c_src);
+    capacity::bind_capacity_cuda(&c_src);
+    link_cuda()
 }
 
+#[cfg(feature = "nvidia")]
 fn link_cuda() {
     {
         // Try to find CUDA in common locations
@@ -73,39 +78,4 @@ fn link_cuda() {
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rerun-if-env-changed=CUDA_PATH");
     }
-}
-
-// build from src
-// add openssl-src = "300.3.2" to cargo toml
-
-fn env_inner(name: &str) -> Option<OsString> {
-    let var = env::var_os(name);
-    println!("cargo:rerun-if-env-changed={name}");
-
-    match var {
-        Some(ref v) => println!("{name} = {}", v.to_string_lossy()),
-        None => println!("{name} unset"),
-    }
-
-    var
-}
-
-fn env(name: &str) -> Option<OsString> {
-    let prefix = env::var("TARGET").unwrap().to_uppercase().replace('-', "_");
-    let prefixed = format!("{prefix}_{name}");
-    env_inner(&prefixed).or_else(|| env_inner(name))
-}
-
-pub fn build_openssl() -> (PathBuf, PathBuf) {
-    let openssl_config_dir = env("OPENSSL_CONFIG_DIR");
-
-    let mut openssl_src_build = openssl_src::Build::new();
-    if let Some(value) = openssl_config_dir {
-        openssl_src_build.openssl_dir(PathBuf::from(value));
-    }
-
-    let artifacts = openssl_src_build.build();
-    let lib_dir = artifacts.lib_dir().to_path_buf();
-    let inc_dir = artifacts.include_dir().to_path_buf();
-    (lib_dir, inc_dir)
 }

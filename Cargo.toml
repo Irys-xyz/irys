@@ -88,7 +88,13 @@ derive_more = { version = "2", features = ["full"] }
 eyre = "0.6"
 sha2 = { version = "0.10", features = ["compress"] }
 rayon = "1.8.0"
-reqwest = { version = "0.12.15", features = ["json"] }
+reqwest = { version = "0.12.15", default-features = false, features = [
+  "charset",
+  "http2",
+  "json",
+  "macos-system-configuration",
+  "rustls-tls",
+] }
 color-eyre = "0.6"
 dashmap = "6.0"
 itertools = "0.13"
@@ -99,7 +105,6 @@ tracing-test = "0.2"
 pretty_assertions = "1"
 nodit = { version = "0.9", features = ["serde"] }
 modular-bitfield = "0.13"
-openssl = { version = "0.10", features = ["vendored"] }
 proptest = "1.6"
 rust_decimal = "1"
 rust_decimal_macros = "1"
@@ -441,9 +446,6 @@ opt-level = 3
 [profile.test-release.package.irys-data-tree]
 opt-level = 3
 
-[profile.test-release.package.openssl]
-opt-level = 3
-
 [profile.debug-release]
 inherits = "release"
 debug = true
@@ -484,8 +486,6 @@ opt-level = 3
 [profile.dev.package.irys-data-tree]
 opt-level = 3
 
-[profile.dev.package.openssl]
-opt-level = 3
 
 
 [workspace.lints]
