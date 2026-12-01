@@ -1266,6 +1266,9 @@ impl EpochSnapshot {
         let unassigned_pledges =
             Self::water_fill_select(unassigned_pledges, &capacity_held, unassigned_parts.len());
 
+        // Packing is fixed here: slot moves and expiry carry this value unchanged.
+        let packing = self.active_partition_packing();
+
         // Loop through both lists assigning capacity partitions to pledges
         for pledge in &unassigned_pledges {
             // Get the next available partition hash
@@ -1291,8 +1294,6 @@ impl EpochSnapshot {
             entry.partition_hash = Some(partition_hash);
 
             // Update partition assignments state to reference the assigned address.
-            // Packing is fixed here: slot moves and expiry carry this value unchanged.
-            let packing = self.active_partition_packing();
             self.partition_assignments.capacity_partitions.insert(
                 partition_hash,
                 PartitionAssignment {
