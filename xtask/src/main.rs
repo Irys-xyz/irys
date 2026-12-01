@@ -1368,10 +1368,8 @@ fn report_prune(
 
 /// The exclusive lock, or `None` when another xtask run holds the shared lock.
 fn lock_for_prune(target_dir: &std::path::Path) -> eyre::Result<Option<fs::File>> {
-    match prune::try_lock_run_exclusive(target_dir) {
-        Ok(lock) => Ok(lock),
-        Err(e) => Err(eyre::eyre!("target dir lock failed: {e}")),
-    }
+    prune::try_lock_run_exclusive(target_dir)
+        .map_err(|e| eyre::eyre!("target dir lock failed: {e}"))
 }
 
 fn skipped_prune(target_dir: &std::path::Path) {
@@ -1381,8 +1379,7 @@ fn skipped_prune(target_dir: &std::path::Path) {
     );
 }
 
-/// Prune never fails a run: a failure to delete leaves disk as it was. It runs only when no other
-/// xtask run holds the target dir's run lock, so it cannot remove files another run still uses.
+/// Delete failures warn; pruning requires the exclusive xtask run lock.
 fn prune_after_run(
     built: &[PathBuf],
     keep_after: SystemTime,
