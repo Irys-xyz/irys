@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -161,6 +162,11 @@ fn prune_stale_in(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
+        // Cargo hard-links an uplifted binary into the profile directory.
+        if meta.nlink() > 1 {
+            tracing::debug!(exe = %path.display(), "kept: executable has another hard link");
+            continue;
+        }
         let (modified, accessed) = (meta.modified()?, meta.accessed()?);
         if modified > keep_after || accessed > keep_after {
             tracing::debug!(exe = %path.display(), ?reason, ?modified, ?accessed, "kept: used within the grace period");
@@ -1371,6 +1377,29 @@ mod tests {
         assert!(current.exists());
         assert!(!f.deps().join("it-00000000000000bb").exists());
         assert!(rlib.exists());
+    }
+
+    #[test]
+    fn prune_recorded_keeps_a_hard_linked_plain_binary() {
+        let f = Fixture::new();
+        f.source(CDN);
+        let test = f.exe("gateway-00000000000000aa", CDN);
+        let bin = f.exe("gateway-00000000000000bb", CDN);
+        let target = f.root.path().join("target");
+        fs::hard_link(&bin, target.join("debug/gateway")).unwrap();
+        record_usage(&target, "test", &[test]).unwrap();
+
+        let report = prune_recorded(
+            f.root.path(),
+            &target,
+            SystemTime::now() + Duration::from_secs(60),
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(bin.exists());
+        assert_eq!(report.executables, PruneReport::default());
     }
 
     #[test]
