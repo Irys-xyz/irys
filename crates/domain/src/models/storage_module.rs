@@ -1241,9 +1241,14 @@ impl PackingParams {
     /// Record `height` as the height of the stored assignment: the trusted
     /// assigned height of a v2 file, and the legacy last-updated height.
     pub fn record_height(&mut self, height: u64) {
-        self.last_updated_height = Some(height);
         if self.is_v2() {
+            let height = self
+                .assigned_height
+                .map_or(height, |previous| previous.max(height));
             self.assigned_height = Some(height);
+            self.last_updated_height = Some(height);
+        } else {
+            self.last_updated_height = Some(height);
         }
     }
 
@@ -25932,6 +25937,22 @@ mod tests {
         assert!(text.contains("assigned_height = 42"), "{text}");
         assert!(text.contains("last_updated_height = 42"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn record_height_never_lowers_a_v2_height() {
+        let mut params = PackingParams::default().stamped(
+            1270,
+            H256::repeat_byte(0x33),
+            50,
+        );
+        params.record_height(40);
+        assert_eq!(params.assigned_height, Some(50));
+        assert_eq!(params.last_updated_height, Some(50));
+
+        params.record_height(60);
+        assert_eq!(params.assigned_height, Some(60));
+        assert_eq!(params.last_updated_height, Some(60));
     }
 
     #[test]

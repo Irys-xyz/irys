@@ -504,10 +504,10 @@ pub struct StartupDrives {
 
 /// Reads every configured drive's packing params before any is opened. A
 /// drive whose file cannot be read or parsed, or that is foreign (newer
-/// version, other chain, other miner), is an error naming it: no drive is
-/// skipped. Each module opens parked (open never changes what a drive
-/// holds); the storage module service applies the startup verdict from the
-/// first assignment update. Nothing is written here.
+/// version, other chain, other genesis, or other miner), is an error naming
+/// it: no drive is skipped. Each module opens parked (open never changes what
+/// a drive holds); the storage module service applies the startup verdict
+/// from the first assignment update. Nothing is written here.
 pub fn read_startup_drives(
     config: &Config,
     paths: &[PathBuf],
@@ -529,9 +529,9 @@ pub fn read_startup_drives(
 
 /// For tests without a running node or service: [`read_startup_drives`],
 /// then the startup verdict for `snapshot`'s assignments to this miner
-/// applied to each parked module (`None` for a drive that waits, idles or is
-/// cleared). Open accepts such an assignment only for a fresh drive or one
-/// whose file already records it. Panics where startup would fail.
+/// applied where open accepts it: a `Keep` or a non-replacing `Reset`. Other
+/// actions stay parked because open refuses an assignment the file does not
+/// record. Panics where startup would fail.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn startup_storage_module_infos(
     snapshot: &crate::EpochSnapshot,
@@ -553,7 +553,19 @@ pub fn startup_storage_module_infos(
         identity: &identity,
     });
     for (info, decision) in parked.iter_mut().zip(&verdict.decisions) {
-        if let Some(assignment) = decision.action.assignment() {
+        let open_assignment = match &decision.action {
+            DriveAction::Keep(assignment)
+            | DriveAction::Reset {
+                assignment,
+                replaces: false,
+            } => Some(*assignment),
+            DriveAction::Idle
+            | DriveAction::GainLedger(_)
+            | DriveAction::LeaveSlot(_)
+            | DriveAction::Reset { replaces: true, .. }
+            | DriveAction::Release => None,
+        };
+        if let Some(assignment) = open_assignment {
             info.partition_assignment = Some(assignment);
         }
     }

@@ -159,6 +159,11 @@ async fn restart_with_edited_paths(
 
     let stopped = node.stop().await;
     let paths_after = edit(&paths_before);
+    let removed_files: Vec<_> = paths_before
+        .iter()
+        .filter(|path| !paths_after.contains(path))
+        .map(|path| Ok((path.clone(), files_under(&base.join(path))?)))
+        .collect::<eyre::Result<_>>()?;
     write_submodule_paths(&base, &paths_after)?;
     let node = stopped.start().await;
     node.wait_for_packing(SECONDS_TO_WAIT).await;
@@ -189,6 +194,13 @@ async fn restart_with_edited_paths(
             SENTINEL.len() as u64,
         )
         .await;
+    }
+    for (path, files_before) in removed_files {
+        assert_eq!(
+            files_under(&base.join(&path))?,
+            files_before,
+            "removed drive {path:?} changed during restart"
+        );
     }
 
     node.stop().await;
