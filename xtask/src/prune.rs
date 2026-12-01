@@ -112,7 +112,7 @@ pub fn prune_stale_executables(
                 }
             }
 
-            let Some(entries) = open_real_dir(&real_dir)? else {
+            let Some(entries) = read_real_dir(&real_dir)? else {
                 return Ok(());
             };
             for entry in entries {
@@ -644,7 +644,7 @@ fn closure_of_uplifted(
 ) -> io::Result<Option<HashSet<String>>> {
     use std::os::unix::fs::MetadataExt as _;
     // A directory that is missing or is a symlink has no files to read.
-    let files_in = |dir: &Path, unread: &mut bool| match open_real_dir(dir) {
+    let files_in = |dir: &Path, unread: &mut bool| match read_real_dir(dir) {
         Ok(Some(entries)) => entries
             .filter_map(|entry| match entry {
                 Ok(entry) => Some(entry.path()),
@@ -722,7 +722,7 @@ fn closure_of_uplifted(
         Err(e) => return Err(e),
     }
 
-    let unit_dirs: Vec<String> = match open_real_dir(&fingerprints)? {
+    let unit_dirs: Vec<String> = match read_real_dir(&fingerprints)? {
         Some(entries) => entries
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect(),
@@ -802,7 +802,7 @@ fn hex_le(hash: u64) -> String {
 }
 
 fn fingerprint_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(Some(entries)) = open_real_dir(dir) else {
+    let Ok(Some(entries)) = read_real_dir(dir) else {
         return Vec::new();
     };
     entries.filter_map(|e| e.ok().map(|e| e.path())).collect()
@@ -823,7 +823,7 @@ fn live_usage(
     target: Option<&TargetDir>,
 ) -> io::Result<HashSet<PathBuf>> {
     let mut used = HashSet::new();
-    let Some(entries) = open_real_dir(usage_dir)? else {
+    let Some(entries) = read_real_dir(usage_dir)? else {
         return Ok(used);
     };
     for entry in entries {
@@ -893,7 +893,7 @@ fn prune_deps_units(
 ) -> io::Result<()> {
     let mut units: std::collections::HashMap<String, Vec<PathBuf>> =
         std::collections::HashMap::new();
-    let Some(entries) = open_real_dir(dir)? else {
+    let Some(entries) = read_real_dir(dir)? else {
         return Ok(());
     };
     for entry in entries {
@@ -962,7 +962,7 @@ fn prune_build_dirs(
     unused_before: SystemTime,
     report: &mut UnitPruneReport,
 ) -> io::Result<()> {
-    let Some(entries) = open_real_dir(build)? else {
+    let Some(entries) = read_real_dir(build)? else {
         return Ok(());
     };
     for entry in entries {
@@ -1036,7 +1036,7 @@ fn last_touched(files: &[PathBuf]) -> io::Result<Option<SystemTime>> {
 /// A symlink is not opened. `deps`, `examples`, `build` and `.fingerprint` are reached through
 /// this, and following one would list whatever tree it points at. `Ok(None)` means the directory
 /// is missing or is a symlink.
-fn open_real_dir(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
+fn read_real_dir(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             tracing::debug!(dir = %dir.display(), "not followed: symlinked directory");
