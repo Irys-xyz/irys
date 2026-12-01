@@ -421,8 +421,7 @@ mod tests {
             partition_offset: PartitionChunkOffset::from(u32::try_from(chunk_offset).unwrap()),
             partition_hash,
             tx_offset: TxChunkOffset(0),
-            packing: PartitionPacking::Sha256Matrix { iterations: 10 },
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 10 })
         };
         let unpacked = unpack(&chunk, chunk_size, chain_id).expect("10 iterations unpack");
         assert_eq!(unpacked.bytes.0, original);
@@ -443,7 +442,7 @@ mod tests {
             data_size: 0,
             bytes: irys_types::Base64(bytes.clone()),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
 
         let out =
@@ -463,7 +462,7 @@ mod tests {
             data_size,
             bytes: irys_types::Base64(bytes),
             tx_offset: TxChunkOffset(1), // last chunk for 2 chunks
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
 
         let out =
@@ -483,7 +482,7 @@ mod tests {
             data_size,
             bytes: irys_types::Base64(bytes),
             tx_offset: TxChunkOffset(1), // last chunk for 2 chunks
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
 
         let out =
@@ -514,7 +513,7 @@ mod tests {
             data_size: 4,
             bytes: irys_types::Base64(vec![255, 0, 15, 16]),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
         assert_eq!(
             unpack_with_entropy(&exact, vec![0; 4], 4).expect("exact body fits entropy"),
@@ -524,7 +523,7 @@ mod tests {
             data_size: 2,
             bytes: irys_types::Base64(vec![255, 0]),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
         assert_eq!(
             unpack_with_entropy(&short, vec![0; 4], 4).expect("short body fits entropy"),
@@ -534,7 +533,7 @@ mod tests {
             data_size: 4,
             bytes: irys_types::Base64(vec![1_u8; 5]),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
         assert!(
             unpack_with_entropy(&long, vec![0; 4], 4).is_err(),
@@ -546,7 +545,7 @@ mod tests {
             data_size: chunk_size as u64,
             bytes: irys_types::Base64(vec![1_u8; chunk_size + 1]),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
         assert!(
             unpack(&packed, chunk_size, 1).is_err(),
@@ -556,7 +555,7 @@ mod tests {
             data_size: chunk_size as u64,
             bytes: irys_types::Base64(vec![0_u8; chunk_size]),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
         let unpacked = unpack(&fitting, chunk_size, 1).expect("chunk_size body unpacks");
         assert_eq!(unpacked.bytes.0.len(), chunk_size);
@@ -564,7 +563,7 @@ mod tests {
             data_size: 10,
             bytes: irys_types::Base64(vec![7_u8; 10]),
             tx_offset: TxChunkOffset(0),
-            ..Default::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
         };
         let unpacked = unpack(&short_body, chunk_size, 1).expect("short body unpacks");
         assert_eq!(unpacked.bytes.0.len(), 10);
@@ -1116,7 +1115,7 @@ mod tests {
                     data_size: 0,
                     bytes: irys_types::Base64(packed_bytes),
                     tx_offset: TxChunkOffset(0),
-                    ..Default::default()
+                    ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
                 };
                 let out = unpack_with_entropy(&pc, entropy, 32)
                     .expect("data fits the entropy buffer");
@@ -1135,7 +1134,7 @@ mod tests {
                     data_size,
                     bytes: irys_types::Base64(packed_bytes),
                     tx_offset: TxChunkOffset(tx_offset),
-                    ..Default::default()
+                    ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 0 })
                 };
                 let out = unpack_with_entropy(&pc, entropy, 32)
                     .expect("data fits the entropy buffer");

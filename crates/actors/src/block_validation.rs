@@ -6962,7 +6962,9 @@ mod peer_chunk_length_tests {
         let packed = irys_types::PackedChunk {
             data_size: chunk_size as u64,
             bytes: irys_types::Base64(vec![1_u8; chunk_size + 1]),
-            ..Default::default()
+            ..irys_types::PackedChunk::for_test(
+                irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 0 },
+            )
         };
         let format = irys_types::ChunkFormat::Packed(packed.clone());
         assert!(!peer_chunk_fits(&format, chunk_size));

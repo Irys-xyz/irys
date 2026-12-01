@@ -84,8 +84,7 @@ mod tests {
         let chunk = PackedChunk {
             packing_address: miner_a,
             partition_hash,
-            packing,
-            ..PackedChunk::default()
+            ..PackedChunk::for_test(packing)
         };
         (snapshot, chunk)
     }

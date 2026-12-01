@@ -2695,12 +2695,11 @@ mod ingress_handoff_tests {
         let packed = PackedChunk {
             partition_hash,
             packing_address: miner_a,
-            packing: PartitionPacking::Sha256Matrix {
-                iterations: u32::MAX,
-            },
             bytes: Base64(vec![1_u8; 32]),
             data_size: 32,
-            ..PackedChunk::default()
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
         };
         let result = tokio::time::timeout(
             super::DELIVERY_TIMEOUT,
@@ -4139,12 +4138,11 @@ mod peer_chunk_validation_tests {
         irys_types::PackedChunk {
             partition_hash: H256::repeat_byte(0x44),
             packing_address: IrysAddress::repeat_byte(0xA1),
-            packing: PartitionPacking::Sha256Matrix {
-                iterations: u32::MAX,
-            },
             bytes: Base64(vec![1_u8; 32]),
             data_size: 32,
-            ..Default::default()
+            ..irys_types::PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
         }
     }
 

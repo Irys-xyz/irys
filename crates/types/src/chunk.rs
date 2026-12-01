@@ -144,10 +144,10 @@ pub struct PackedChunk {
     pub packing: PartitionPacking,
 }
 
-impl Default for PackedChunk {
-    /// All-zero placeholder for in-memory struct updates. Deserialization
-    /// rejects zero iterations, so this value never comes off the wire.
-    fn default() -> Self {
+impl PackedChunk {
+    /// Zero-filled chunk for tests. `packing` is the only set field.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(packing: PartitionPacking) -> Self {
         Self {
             data_root: DataRoot::default(),
             data_size: 0,
@@ -157,7 +157,7 @@ impl Default for PackedChunk {
             partition_offset: PartitionChunkOffset::default(),
             tx_offset: TxChunkOffset::default(),
             partition_hash: PartitionHash::default(),
-            packing: PartitionPacking::Sha256Matrix { iterations: 0 },
+            packing,
         }
     }
 }
@@ -317,7 +317,7 @@ impl TryInto<PackedChunk> for PartialChunk {
 
 // #[test]
 // fn chunk_json() {
-//     let chunk = PackedChunk::default();
+//     let chunk = PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 1 });
 //     println!("{:?}", serde_json::to_string_pretty(&chunk));
 //     let wrapped = ChunkFormat::Packed(chunk);
 //     println!("{:?}", serde_json::to_string_pretty(&wrapped));
@@ -482,10 +482,7 @@ mod tests {
     use crate::partition_packing::PartitionPacking;
 
     fn chunk_packed_at_seven() -> PackedChunk {
-        PackedChunk {
-            packing: PartitionPacking::Sha256Matrix { iterations: 7 },
-            ..Default::default()
-        }
+        PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 7 })
     }
 
     #[test]
