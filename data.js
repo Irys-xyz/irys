@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796120174039,
+  "lastUpdate": 1796121110023,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -24775,6 +24775,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000096,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f091109f74036597c07b511209adcb1d538fd862",
+          "message": "perf(storage): positional chunk-file I/O without dup and close (#1870)\n\nEach chunks.dat was held as Arc<Mutex<File>>. The parallel entropy\nsweep, the packed-write batch and every mining recall locked the mutex\nonly to dup the descriptor, did a positional read or write on the dup,\nthen closed it. FileExt positional I/O takes &File, so the dup was only\na way out of the mutex.\n\nSharedChunkFile keeps the File outside a Mutex<()>. In-flight paths take\nand release the lock as a barrier, as before, then do positional I/O on\nthe shared File. Exclusive paths (lock_chunks, partition shrink) hold\nthe lock across their syscalls, as before. The O_DIRECT recall\ndescriptor, already an Arc<File>, is borrowed instead of dup'd.",
+          "timestamp": "2026-12-01T10:15:49Z",
+          "tree_id": "4298f5d808f050b6f3f4324956d29f5aaa9ff8e2",
+          "url": "https://github.com/Irys-xyz/irys/commit/f091109f74036597c07b511209adcb1d538fd862"
+        },
+        "date": 1796121106704,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008298,
+            "range": "± 0.000625",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.082367,
+            "range": "± 0.005369",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.814901,
+            "range": "± 0.055543",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.255585,
+            "range": "± 0.061425",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.067283,
+            "range": "± 0.0012",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 662.212282,
+            "range": "± 2.970338",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 858.869158,
+            "range": "± 4.61252",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.092359,
+            "range": "± 0.002916",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 956.767903,
+            "range": "± 59.489971",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1509.612037,
+            "range": "± 121.494682",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028554,
+            "range": "± 0.000901",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 140.239403,
+            "range": "± 1.328088",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.113801,
+            "range": "± 1.481529",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000098,
+            "range": "± 0.000004",
             "unit": "ms/iter"
           }
         ]
