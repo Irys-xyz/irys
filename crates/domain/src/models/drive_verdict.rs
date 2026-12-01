@@ -498,6 +498,31 @@ pub struct StartupDrives {
     pub parked: Vec<StorageModuleInfo>,
 }
 
+/// Two configured entries that name one directory are an error naming both.
+/// A path that exists is compared after `canonicalize` (so `dir/../dir` and
+/// a symlink match `dir`). A path not created yet is compared as written.
+fn refuse_duplicate_drive_paths(paths: &[PathBuf]) -> eyre::Result<()> {
+    let mut seen = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        let resolved = match std::fs::canonicalize(path) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
+            Err(err) => eyre::bail!(
+                "configured drive {index} at {} cannot be canonicalized: {err}",
+                path.display()
+            ),
+        };
+        if let Some((other_index, other_path)) = seen.insert(resolved, (index, path)) {
+            eyre::bail!(
+                "configured drives {other_index} ({}) and {index} ({}) name the same directory; remove one",
+                other_path.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reads every configured drive's packing params before any is opened. A
 /// drive whose file cannot be read or parsed, or that is foreign (newer
 /// version, other chain, other genesis, or other miner), is an error naming
@@ -509,6 +534,7 @@ pub fn read_startup_drives(
     paths: &[PathBuf],
     genesis_hash: H256,
 ) -> eyre::Result<StartupDrives> {
+    refuse_duplicate_drive_paths(paths)?;
     let identity = ChainIdentity::new(config, genesis_hash);
     let drives = drive_verdict_inputs_from_disk(paths)?;
     refuse_foreign_drives(&drives, &identity)?;
@@ -571,7 +597,7 @@ pub fn startup_storage_module_infos(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::DataLedger;
+    use irys_types::{DataLedger, NodeConfig};
 
     const CHAIN: u64 = 1270;
 
@@ -645,6 +671,10 @@ mod tests {
     }
     fn assigned_hash(d: &DriveDecision) -> Option<H256> {
         d.action.assignment().map(|p| p.partition_hash)
+    }
+
+    fn startup_config() -> Config {
+        Config::new_with_random_peer_id(NodeConfig::testing())
     }
 
     /// A foreign drive file (other miner, other chain, other genesis, or newer
@@ -1043,6 +1073,72 @@ mod tests {
         assert_eq!(
             d[0].verdict.reason(),
             format!("recorded partition {} is newer than the epoch", h(1))
+        );
+    }
+
+    #[test]
+    fn startup_refuses_identical_drive_entries() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("duplicate_drive_entries")
+            .build();
+        let drive = tmp.path().join("fresh");
+        let err = read_startup_drives(
+            &startup_config(),
+            &[drive.clone(), drive.clone()],
+            genesis(),
+        )
+        .expect_err("duplicate drive entries must stop startup");
+        let message = format!("{err:#}");
+        assert!(message.contains("configured drives 0 ("), "{message}");
+        assert!(message.contains("and 1 ("), "{message}");
+        assert!(message.contains(&drive.display().to_string()), "{message}");
+        assert!(message.contains("remove one"), "{message}");
+        assert!(!drive.exists());
+    }
+
+    #[test]
+    fn startup_refuses_two_spellings_of_an_existing_drive() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("duplicate_drive_spellings")
+            .build();
+        let drive = tmp.path().join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        let other_spelling = drive.join("..").join("drive");
+        let err = read_startup_drives(
+            &startup_config(),
+            &[drive.clone(), other_spelling.clone()],
+            genesis(),
+        )
+        .expect_err("two spellings of one drive must stop startup");
+        let message = format!("{err:#}");
+        assert!(message.contains("configured drives 0 ("), "{message}");
+        assert!(message.contains("and 1 ("), "{message}");
+        assert!(message.contains(&drive.display().to_string()), "{message}");
+        assert!(
+            message.contains(&other_spelling.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("remove one"), "{message}");
+    }
+
+    #[test]
+    fn startup_accepts_distinct_drive_directories() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("distinct_drive_entries")
+            .build();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let startup = read_startup_drives(
+            &startup_config(),
+            &[first.clone(), second.clone()],
+            genesis(),
+        )
+        .expect("distinct drives must pass startup");
+        assert_eq!(
+            startup.drives,
+            vec![(first, DriveFile::Missing), (second, DriveFile::Missing)]
         );
     }
 
