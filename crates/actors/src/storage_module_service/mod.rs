@@ -576,7 +576,6 @@ impl StorageModuleServiceInner {
             identity: &identity,
         };
         let verdict = drive_verdict::decide(&inputs);
-        self.log_changed_decisions(&ids, &verdict, &inputs);
 
         if orphaned {
             warn!(
@@ -584,6 +583,8 @@ impl StorageModuleServiceInner {
                 epoch.block_hash = %epoch_block_hash,
                 "assignment update is from an orphaned branch: drives it would change are only parked"
             );
+        } else {
+            self.log_changed_decisions(&ids, &verdict, &inputs);
         }
         for decision in &verdict.decisions {
             let module = &modules[&ids[decision.id]];
@@ -1895,11 +1896,13 @@ mod assignment_reset_tests {
             .read()
             .push_item(&item, height)
             .expect("index item");
+        let last_decisions = harness.inner.last_decisions.clone();
         apply_update(&mut harness, capacity_update(hash, miner), height).await;
         assert!(harness.module.partition_assignment().is_none(), "parked");
         assert_eq!(file_slot(&harness), before);
         assert_eq!(chunk_type(&harness.module), Some(ChunkType::Data));
         assert!(harness.inner.unindexed.is_none(), "not retried");
+        assert_eq!(harness.inner.last_decisions, last_decisions);
     }
 
     /// The worker checks the index again under the recovery gate. An epoch
