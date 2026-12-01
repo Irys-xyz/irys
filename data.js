@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796144045903,
+  "lastUpdate": 1796146853833,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -24991,6 +24991,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000098,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e44ab6297e74da02175743b992af155c48297f00",
+          "message": "fix(p2p,db): use metadata-first held check and bound chunk announce blocking pool concurrency (#1876)\n\nAddresses CA-05:\n- Add cached_chunk_is_held in irys-database to check CachedChunksIndex by (data_root, tx_offset) and compare chunk_path_hash before falling back to CachedChunks, avoiding a 256 KiB body decode/copy on held announcements\n- Switch chunk announcement and fetch possession checks to the metadata-first helper\n- Add a generous announce concurrency permit (128) acquired on the Actix async worker before queueing onto web::block, rejecting bursts immediately with RateLimited",
+          "timestamp": "2026-12-01T09:26:12-08:00",
+          "tree_id": "c1d026bc92e90b5651a7c44f6e37e3bd9d403618",
+          "url": "https://github.com/Irys-xyz/irys/commit/e44ab6297e74da02175743b992af155c48297f00"
+        },
+        "date": 1796146851580,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011186,
+            "range": "± 0.000668",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.117357,
+            "range": "± 0.008405",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.198683,
+            "range": "± 0.097549",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 8.100519,
+            "range": "± 0.221952",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.071627,
+            "range": "± 0.001285",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 727.254582,
+            "range": "± 8.659214",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 850.843112,
+            "range": "± 4.513599",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.09214,
+            "range": "± 0.001459",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 927.18155,
+            "range": "± 10.998035",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1362.92007,
+            "range": "± 133.964112",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027345,
+            "range": "± 0.000479",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.816949,
+            "range": "± 0.687374",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 205.686421,
+            "range": "± 33.298346",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000126,
+            "range": "± 0.000012",
             "unit": "ms/iter"
           }
         ]
