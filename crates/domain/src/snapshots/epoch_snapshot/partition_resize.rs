@@ -132,14 +132,16 @@ impl EpochSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PledgeEntry;
+    use crate::{EpochBlockData, PledgeEntry};
     use eyre::Result;
+    use irys_config::submodules::StorageSubmodulesConfig;
     use irys_types::{
         CommitmentStatus, CommitmentTransaction, Config, ConsensusConfig, DataLedger, H256,
         IrysAddress, NodeConfig, U256, UnixTimestamp, UnixTimestampMs, hardfork_config::Fission,
         partition::PartitionAssignment, partition_packing::PartitionPacking,
         transaction::CommitmentTypeV2,
     };
+    use std::collections::BTreeMap;
 
     fn parent() -> EpochSnapshot {
         let mut node = NodeConfig::testing();
@@ -526,31 +528,178 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn replay_reproduces_packing() -> Result<()> {
-        let replay = |snapshot: &mut EpochSnapshot| -> Result<()> {
-            add_pending_pledge(snapshot, 1);
-            snapshot.assign_partition_hashes_to_pledges();
-            snapshot.activate_partition_resize(&activation())?;
-            add_pending_pledge(snapshot, 2);
-            snapshot.assign_partition_hashes_to_pledges();
-            Ok(())
-        };
+    /// Hash, miner, and packing for every assignment. A hash in both maps is a bug.
+    fn assignment_records(
+        snapshot: &EpochSnapshot,
+    ) -> BTreeMap<H256, (IrysAddress, PartitionPacking)> {
+        let data = &snapshot.partition_assignments.data_partitions;
+        let capacity = &snapshot.partition_assignments.capacity_partitions;
+        assert!(
+            data.keys().all(|hash| !capacity.contains_key(hash)),
+            "a partition is in both assignment maps"
+        );
+        data.values()
+            .chain(capacity.values())
+            .map(|assignment| {
+                (
+                    assignment.partition_hash,
+                    (assignment.miner_address, assignment.packing),
+                )
+            })
+            .collect()
+    }
 
-        let parent = parent();
-        let mut first = parent.clone();
-        let mut second = parent;
-        replay(&mut first)?;
-        replay(&mut second)?;
-        // PartitionAssignments does not derive PartialEq; the two maps are the assignment state.
-        assert_eq!(
-            first.partition_assignments.capacity_partitions,
-            second.partition_assignments.capacity_partitions
+    fn epoch_header(height: u64, timestamp_ms: u128, marker: u8) -> IrysBlockHeader {
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = height;
+        block.timestamp = UnixTimestampMs::from_millis(timestamp_ms);
+        block.block_hash = H256::repeat_byte(marker);
+        block.last_epoch_hash = H256::repeat_byte(marker.wrapping_add(1));
+        for ledger in &mut block.data_ledgers {
+            ledger.total_chunks = 0;
+        }
+        block
+    }
+
+    fn commitment(
+        config: &ConsensusConfig,
+        signer: IrysAddress,
+        id_byte: u8,
+        kind: CommitmentTypeV2,
+    ) -> CommitmentTransaction {
+        let mut tx = CommitmentTransaction::new(config);
+        tx.set_signer(signer);
+        tx.set_id(H256::repeat_byte(id_byte));
+        tx.set_commitment_type(kind);
+        tx
+    }
+
+    /// Pledge assigned by `perform_epoch_tasks` at activation takes the Fission count.
+    /// Assignments from earlier epochs keep the legacy count. `replay_epoch_data`
+    /// rebuilds the same hash, miner, and packing. Activation runs before assignment;
+    /// the reverse order stamps the new pledge with the legacy count.
+    #[test]
+    fn activation_epoch_assigns_fission_packing_and_replay_matches() -> Result<()> {
+        let mut node = NodeConfig::testing();
+        let c = node.consensus.get_mut();
+        c.num_chunks_in_partition = 100;
+        c.num_chunks_in_recall_range = 10;
+        c.epoch.num_blocks_in_epoch = 6;
+        c.difficulty_adjustment.difficulty_adjustment_interval = 4;
+        c.difficulty_adjustment.block_time = 1;
+        // A zero scalar adds no capacity. The override is the pre-E partition.
+        c.epoch.capacity_scalar = 0;
+        c.epoch.num_capacity_partitions = Some(1);
+        c.hardforks.fission = Some(Fission {
+            activation_timestamp: UnixTimestamp::from_secs(10),
+            partition_chunks: 40,
+            recall_chunks: 2,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+            entropy_packing_iterations: 7,
+        });
+        let config = Config::new_with_random_peer_id(node);
+        let legacy = PartitionPacking::legacy(&config.consensus);
+        let fission = PartitionPacking::Sha256Matrix { iterations: 7 };
+        assert_ne!(legacy, fission);
+
+        let miner_before = IrysAddress::from([1; 20]);
+        let miner_at_e = IrysAddress::from([2; 20]);
+        let genesis_commitments = vec![
+            commitment(&config.consensus, miner_before, 1, CommitmentTypeV2::Stake),
+            commitment(
+                &config.consensus,
+                miner_before,
+                2,
+                CommitmentTypeV2::Pledge {
+                    pledge_count_before_executing: 0,
+                },
+            ),
+        ];
+        let mut genesis = epoch_header(0, 0, 1);
+        genesis.append_commitments(&genesis_commitments)?;
+        // Height 6 is the epoch before E. Its timestamp is before activation.
+        let before = epoch_header(6, 1_000, 2);
+        let mut activation_block = epoch_header(12, 10_000, 7);
+        activation_block.vdf_limiter_info.global_step_number = 31;
+        let activation_commitments = vec![
+            commitment(&config.consensus, miner_at_e, 3, CommitmentTypeV2::Stake),
+            commitment(
+                &config.consensus,
+                miner_at_e,
+                4,
+                CommitmentTypeV2::Pledge {
+                    pledge_count_before_executing: 0,
+                },
+            ),
+        ];
+        activation_block.append_commitments(&activation_commitments)?;
+
+        let storage = StorageSubmodulesConfig::default();
+        let mut live = EpochSnapshot::new(
+            &storage,
+            genesis.clone(),
+            genesis_commitments.clone(),
+            &config,
         );
-        assert_eq!(
-            first.partition_assignments.data_partitions,
-            second.partition_assignments.data_partitions
+        live.perform_epoch_tasks(&Some(genesis.clone()), &before, Vec::new())?;
+        let pre_e = assignment_records(&live);
+        assert!(
+            !pre_e.is_empty(),
+            "the pre-activation pledge has no assignment"
         );
+        assert!(
+            pre_e.values().all(|(_, packing)| *packing == legacy),
+            "pre-activation assignments are not legacy: {pre_e:?}"
+        );
+
+        live.perform_epoch_tasks(
+            &Some(before.clone()),
+            &activation_block,
+            activation_commitments.clone(),
+        )?;
+        assert_eq!(
+            live.partition_resize
+                .expect("E activates partition resize")
+                .params
+                .entropy_packing_iterations,
+            7
+        );
+        let at_e = assignment_records(&live);
+        for (hash, (miner, packing)) in &pre_e {
+            let (current_miner, current_packing) = at_e
+                .get(hash)
+                .unwrap_or_else(|| panic!("pre-activation assignment {hash} is missing after E"));
+            assert_eq!(*current_miner, *miner, "{hash}");
+            assert_eq!(*current_packing, legacy, "{hash}");
+            assert_eq!(*packing, legacy, "{hash}");
+        }
+        let created: Vec<_> = at_e
+            .iter()
+            .filter(|(hash, _)| !pre_e.contains_key(hash))
+            .collect();
+        assert!(
+            !created.is_empty(),
+            "E created no assignment for the new pledge"
+        );
+        for (hash, (miner, packing)) in created {
+            assert_eq!(*miner, miner_at_e, "{hash}");
+            assert_eq!(*packing, fission, "{hash}");
+        }
+
+        // Same entry point as block-tree restore: genesis `new`, then `replay_epoch_data`.
+        let mut replayed = EpochSnapshot::new(&storage, genesis, genesis_commitments, &config);
+        replayed.replay_epoch_data(vec![
+            EpochBlockData {
+                epoch_block: before,
+                commitments: Vec::new(),
+            },
+            EpochBlockData {
+                epoch_block: activation_block,
+                commitments: activation_commitments,
+            },
+        ])?;
+        assert_eq!(assignment_records(&replayed), at_e);
         Ok(())
     }
 }

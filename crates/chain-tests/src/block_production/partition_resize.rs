@@ -478,13 +478,18 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
     c.block_migration_depth = 10;
     c.block_tree_depth = 20;
     c.epoch.submit_ledger_epoch_length = 100;
+    // A few above legacy. The same count would hide a restamp of pre-E assignments.
+    let fission_iterations = c
+        .entropy_packing_iterations
+        .checked_add(4)
+        .expect("legacy iterations plus 4 fits in u32");
     c.hardforks.fission = Some(Fission {
         activation_timestamp: UnixTimestamp::from_secs(0),
         partition_chunks: 8,
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
-        entropy_packing_iterations: c.entropy_packing_iterations,
+        entropy_packing_iterations: fission_iterations,
     });
     let resize = c.hardforks.fission.take().unwrap();
     let genesis = IrysNodeTest::new_genesis(config)
@@ -527,6 +532,13 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
             .canonical_epoch_snapshot()
             .partition_resize
             .is_none()
+    );
+    let pre_e = assigned_packings(
+        &genesis
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .canonical_epoch_snapshot(),
     );
     genesis.gossip_disable();
     peer.gossip_disable();
@@ -604,6 +616,30 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
             .canonical_epoch_snapshot()
             .partition_resize,
         Some(replacement)
+    );
+    let settled = genesis
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    let legacy = PartitionPacking::legacy(&settled.config.consensus);
+    let fission = PartitionPacking::Sha256Matrix {
+        iterations: fission_iterations,
+    };
+    assert_ne!(legacy, fission);
+    assert!(
+        !pre_e.is_empty(),
+        "pre-activation snapshot has no assignments"
+    );
+    assert_assignments_keep(&settled, &pre_e, legacy);
+    assert_eq!(settled.active_partition_packing(), fission);
+    let created: Vec<_> = assigned_packings(&settled)
+        .into_iter()
+        .filter(|(hash, _)| !pre_e.iter().any(|(pre_hash, _)| pre_hash == hash))
+        .collect();
+    assert!(
+        created.iter().all(|(_, packing)| *packing == fission),
+        "assignment created on the activated branch does not use Fission packing: {created:?}"
     );
     let child = genesis.mine_block().await?;
     assert!(u64::from(child.poa.partition_chunk_offset) < 8);
