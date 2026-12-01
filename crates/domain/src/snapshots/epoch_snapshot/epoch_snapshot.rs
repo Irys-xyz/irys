@@ -16,7 +16,6 @@ use irys_types::{
     hardfork_config::{Activation, Cascade, Delta, ForBlock},
     partition_chunk_offset_ie,
 };
-use openssl::sha;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use tracing::{debug, error, trace, warn};
@@ -1753,10 +1752,7 @@ impl EpochSnapshot {
 
 /// SHA256 hash the message parameter
 fn hash_sha256(message: &[u8]) -> Result<[u8; 32], Error> {
-    let mut hasher = sha::Sha256::new();
-    hasher.update(message);
-    let result = hasher.finish();
-    Ok(result)
+    Ok(irys_types::hash_sha256(message))
 }
 
 /// Truncate a `BigFloat` value to exactly 3 decimal places deterministically.

@@ -2448,11 +2448,7 @@ dependencies = [
  "bindgen",
  "cc",
  "irys-types",
- "openssl",
- "openssl-src",
- "pkg-config",
- "rand 0.8.5",
- "vcpkg",
+ "sha2",
 ]
 
 [[package]]

@@ -13,7 +13,6 @@ use irys_types::{
     ledger_chunk_offset_ii, partition::PartitionAssignment, partition_chunk_offset_ie,
     partition_chunk_offset_ii,
 };
-use openssl::sha;
 use tracing::info;
 
 #[test_log::test(test)]
@@ -473,10 +472,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
 }
 
 fn hash_sha256(message: &[u8]) -> Result<[u8; 32], eyre::Error> {
-    let mut hasher = sha::Sha256::new();
-    hasher.update(message);
-    let result = hasher.finish();
-    Ok(result)
+    Ok(irys_types::hash_sha256(message))
 }
 
 fn verify_placement_offsets(
