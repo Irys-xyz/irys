@@ -114,7 +114,8 @@ fix or clear that drive, or remove its path from
 A drive whose packing file was written before format v2 (a v1 file)
 records no chain and no trusted assigned height. While this miner is
 assigned the partition the file records, the drive keeps it, and the first
-in-sync epoch rewrites the file as v2. When that partition is no longer
+in-sync epoch whose block is in the block index rewrites the file as v2
+(an epoch orphaned before it is indexed stamps nothing). When that partition is no longer
 assigned to this miner, the node cannot prove that the drive was released
 on this chain, so it never wipes the drive: the drive stays idle and keeps
 its bytes. The log shows the verdict `wait`. Its reason names the recorded
@@ -170,7 +171,8 @@ placement on a drive that records no partition) can record the height of
 an epoch that is not indexed yet. If a reorg then drops that epoch block,
 the drive waits until the new fork reaches the same epoch height. Epoch
 heights are fixed, so the new fork's epoch block is at that height and
-the wait lasts only until that block.
+the height guard clears there. A slot exit or a release that epoch asks
+for then also waits until that block is in the block index.
 
 A slot exit, a release, or a reset that replaces a recorded partition
 runs only once its epoch block is in the block index, so a restart
