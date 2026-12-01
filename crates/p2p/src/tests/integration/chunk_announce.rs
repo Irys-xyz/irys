@@ -1856,3 +1856,82 @@ async fn announce_only_sends_no_body_to_an_old_peer() -> eyre::Result<()> {
     handle.stop().await?;
     Ok(())
 }
+
+/// Metadata-only `GossipBroadcastMessageV2::chunk_announcement` reaches a V2
+/// peer without loading or serializing any chunk body.
+#[tokio::test]
+async fn metadata_only_chunk_announcement_reaches_v2_peer() -> eyre::Result<()> {
+    let mut relay = GossipServiceTestFixture::new();
+    let mut receiver = GossipServiceTestFixture::new();
+    relay.add_peer(&receiver);
+    receiver.add_peer(&relay);
+    let chunk = valid_chunk(chunk_size(&relay), 14);
+    cache_body(&relay, &chunk);
+    cache_body(&receiver, &chunk);
+    let (h1, bus) = relay.run_service();
+    let (h2, _) = receiver.run_service();
+    wait_until_listening(relay.gossip_addr()).await;
+    wait_until_listening(receiver.gossip_addr()).await;
+    let handler = receiver.data_handler().expect("handler");
+
+    let announcement = irys_types::v2::ChunkAnnouncement::from(&chunk);
+    bus.send_traced(GossipBroadcastMessageV2::from(announcement))
+        .expect("send");
+    poll_until(
+        Duration::from_secs(10),
+        "receiver got the metadata-only announcement",
+        || handler.chunk_announce.stats().announcements_received == 1,
+    )
+    .await?;
+    assert_eq!(handler.chunk_announce.stats().bodies_push, 0);
+    h1.stop().await?;
+    h2.stop().await?;
+    Ok(())
+}
+
+/// When a source temporarily answers a chunk fetch with `RateLimited`, the
+/// receiver preserves that source for the next round instead of permanently
+/// marking it failed, and fetches the chunk on retry once the rate limit clears.
+#[tokio::test]
+async fn rate_limited_chunk_fetch_preserves_source_and_succeeds_on_retry() -> eyre::Result<()> {
+    let chunk = valid_chunk(32, 15);
+    let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 0).await;
+    let fake = FakeGossipServer::new();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let served = chunk.clone();
+    fake.set_on_chunk_fetch(move |_claim: ChunkAnnouncement| {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            GossipResponse::Rejected(RejectionReason::RateLimited)
+        } else {
+            GossipResponse::Accepted(Some(served.clone()))
+        }
+    });
+    let source = add_fake_peer(&receiver, 0x59, spawn_fake(fake).await);
+    let handler = receiver.data_handler().expect("handler");
+
+    assert!(matches!(
+        post_announce(
+            receiver.gossip_addr(),
+            &source,
+            ChunkAnnouncement::from(&chunk),
+        )
+        .await,
+        GossipResponse::Accepted(())
+    ));
+
+    poll_until(
+        Duration::from_secs(10),
+        "receiver fetched chunk on retry after rate limit cleared",
+        || handler.chunk_announce.stats().bodies_fetch == 1,
+    )
+    .await?;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "first fetch must hit RateLimited and second fetch must retry the same source"
+    );
+    assert!(handler.chunk_is_held(&chunk.chunk_path_hash()));
+    handle.stop().await?;
+    Ok(())
+}

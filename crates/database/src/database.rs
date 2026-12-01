@@ -1379,6 +1379,45 @@ pub fn cached_chunk_by_chunk_path_hash(
     tx.get::<CachedChunks>(*key)
 }
 
+/// Announcement metadata for `(data_root, tx_offset)` from the chunk cache
+/// index without reading the 256 KiB chunk body from [`CachedChunks`].
+///
+/// `data_size` comes from [`CachedDataRoots`]. `Ok(None)` when the data root is
+/// not cached, the offset is outside `[0, chunk_count(data_size))`, or the
+/// offset is not indexed (reclaim deletes the index entry and body atomically).
+pub fn cached_chunk_announcement(
+    tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+    data_root: DataRoot,
+    tx_offset: TxChunkOffset,
+    chunk_size: u64,
+) -> eyre::Result<Option<irys_types::gossip::v2::ChunkAnnouncement>> {
+    let Some(cdr) = cached_data_root_by_data_root(tx, data_root)? else {
+        return Ok(None);
+    };
+    let Ok(chunk_count) = crate::db_cache::data_size_to_chunk_count(cdr.data_size, chunk_size)
+    else {
+        return Ok(None);
+    };
+    if *tx_offset >= chunk_count {
+        debug!(
+            data_root = %data_root,
+            tx_offset = %tx_offset,
+            data_size = cdr.data_size,
+            "data_root offset is past the cached data size"
+        );
+        return Ok(None);
+    }
+    let Some(meta) = cached_chunk_meta_by_offset(tx, data_root, tx_offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(irys_types::gossip::v2::ChunkAnnouncement {
+        data_root,
+        data_size: cdr.data_size,
+        tx_offset,
+        chunk_path_hash: meta.chunk_path_hash,
+    }))
+}
+
 /// Unpacked body for `(data_root, tx_offset)` from the chunk cache.
 ///
 /// `data_size` comes from [`CachedDataRoots`], never from a caller, so a

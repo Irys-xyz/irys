@@ -23,14 +23,16 @@ use irys_domain::{
     EpochSnapshot, StorageModule, StorageModulesReadGuard,
 };
 use irys_types::ingress::CachedIngressProof;
-use irys_types::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
+#[cfg(test)]
+use irys_types::v2::ChunkBroadcastMode;
+use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     Config, DataLedger, DataRoot, DataTransactionHeader, GIGABYTE, H256, IngressProof,
     IrysBlockHeader, LedgerChunkOffset, PartitionChunkOffset, SendTraced as _, TokioServiceHandle,
     Traced, TxChunkOffset, UnixTimestamp,
 };
 use reth::tasks::shutdown::Shutdown;
-use reth_db::cursor::DbCursorRO as _;
+use reth_db::cursor::{DbCursorRO as _, DbDupCursorRO as _};
 use reth_db::*;
 use rust_decimal::prelude::ToPrimitive as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -743,9 +745,10 @@ impl InnerCacheTask {
 
         // No local module stores or owes these bodies, so this node may hold
         // the only copy. Delete one only once a remote assignee attests a
-        // persisted copy for every live slot it occupies; hold the rest.
+        // persisted copy for every live slot it occupies (or, in `Reclaim`,
+        // once the custody hold TTL elapses); hold the rest.
         let (mut unprotected_by_root, held) =
-            self.split_replicated(unprotected_by_root, migration_height, &mut span_cache)?;
+            self.split_replicated(unprotected_by_root, migration_height, mode, &mut span_cache)?;
         tally.kept_unreplicated += u64::try_from(held.len())?;
         tally.reannounced += self.reannounce_held(&held)?;
         if mode == PassMode::HoldOnly {
@@ -825,61 +828,73 @@ impl InnerCacheTask {
             tally.no_ingress_hash += batch_counts.no_ingress_hash;
         }
 
-        for batch in unprotected_by_root.chunks(256) {
-            let still = Self::recheck_unplaced_chunk_offsets(&storage_modules, batch);
-            let mut deletable = Vec::with_capacity(still.len());
-            for (root, offsets) in still {
-                let keep = self.assigned_unpersisted_offsets(
-                    root,
-                    &offsets,
+        let (batch_pruned, deleted_keys) = self.prune_unprotected_batches(
+            &unprotected_by_root,
+            &storage_modules,
+            migration_height,
+            local_address,
+            delete_chunks_older_than,
+            &mut span_cache,
+            &mut tally,
+        )?;
+        if !deleted_keys.is_empty() {
+            self.replica_custody.forget_held(&deleted_keys);
+        }
+        pruned_chunks = pruned_chunks.saturating_add(batch_pruned);
+        tally.deleted_unplaced += batch_pruned;
+
+        // Pressure fallback: if normal reclamation still leaves the cache at or
+        // above `max_cache_size_bytes` (which causes HTTP `POST /v1/chunk` to
+        // return `503 CacheFull`), release the oldest held unprotected bodies
+        // until below capacity. Bodies this node stores, proves, or owes remain
+        // protected by `prune_unprotected_batches`.
+        if mode == PassMode::Reclaim && !held.is_empty() {
+            let chunk_size = self.config.consensus.chunk_size;
+            let max_cache_size_bytes = self.config.node_config.cache.max_cache_size_bytes;
+            let (_, current_cache_size) = self
+                .db
+                .view_cache_eyre(|tx| get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size))?;
+            if current_cache_size >= max_cache_size_bytes && chunk_size > 0 {
+                let excess_bytes = current_cache_size.saturating_sub(max_cache_size_bytes);
+                let needed = usize::try_from(excess_bytes / chunk_size + 1)
+                    .unwrap_or(usize::MAX)
+                    .min(held.len());
+                let to_release: Vec<(DataRoot, TxChunkOffset)> = self
+                    .replica_custody
+                    .oldest_held(&held)
+                    .into_iter()
+                    .take(needed)
+                    .collect();
+                let mut by_root: BTreeMap<DataRoot, BTreeSet<TxChunkOffset>> = BTreeMap::new();
+                for &(root, offset) in &to_release {
+                    by_root.entry(root).or_default().insert(offset);
+                }
+                let pressure_batches: Vec<(DataRoot, BTreeSet<TxChunkOffset>)> =
+                    by_root.into_iter().collect();
+                warn!(
+                    chunk_cache_size = current_cache_size,
+                    max_cache_size_bytes,
+                    pressure_candidates = to_release.len(),
+                    held_total = held.len(),
+                    "Cache at or above max capacity; releasing oldest held unplaced bodies to relieve CacheFull pressure"
+                );
+                tally.unplaced_attempted += u64::try_from(to_release.len())?;
+                let (pressure_pruned, pressure_deleted) = self.prune_unprotected_batches(
+                    &pressure_batches,
                     &storage_modules,
                     migration_height,
+                    local_address,
+                    delete_chunks_older_than,
                     &mut span_cache,
+                    &mut tally,
                 )?;
-                let remaining: BTreeSet<TxChunkOffset> =
-                    offsets.difference(&keep).copied().collect();
-                if !remaining.is_empty() {
-                    deletable.push((root, remaining));
+                if !pressure_deleted.is_empty() {
+                    self.replica_custody.forget_held(&pressure_deleted);
                 }
+                pruned_chunks = pruned_chunks.saturating_add(pressure_pruned);
+                tally.deleted_unplaced += pressure_pruned;
+                tally.kept_unreplicated = tally.kept_unreplicated.saturating_sub(pressure_pruned);
             }
-            if deletable.is_empty() {
-                continue;
-            }
-            let batch_pruned = self
-                .db
-                .update_cache_eyre_at("cache_service.prune_unprotected_chunks_batch", |write_tx| {
-                    let consensus_tx = self.db.tx()?;
-                    let mut batch_pruned = 0_u64;
-                    for (root, offsets) in &deletable {
-                        let migration = Self::root_migration(
-                            write_tx.inner(),
-                            &consensus_tx,
-                            *root,
-                            migration_height,
-                        )?;
-                        if migration != RootMigration::Migrated {
-                            tally.record_unmigrated(migration, u64::try_from(offsets.len())?, 0);
-                            continue;
-                        }
-                        // A proof generated since the scan protects the root.
-                        if Self::has_local_ingress_proof(write_tx.inner(), *root, local_address)? {
-                            continue;
-                        }
-                        let pruned = delete_unprotected_cached_chunks_older_than(
-                            write_tx,
-                            *root,
-                            offsets,
-                            delete_chunks_older_than,
-                        )?;
-                        if pruned > 0 {
-                            batch_pruned = batch_pruned.saturating_add(pruned);
-                            debug!(chunk.data_root = ?root, chunk.pruned_chunks = pruned, "Pruned cached chunk bodies this node does not store");
-                        }
-                    }
-                    Ok(batch_pruned)
-                })?;
-            pruned_chunks = pruned_chunks.saturating_add(batch_pruned);
-            tally.deleted_unplaced += batch_pruned;
         }
 
         info!(
@@ -946,13 +961,110 @@ impl InnerCacheTask {
             .partition_chunks()
     }
 
-    /// Splits unprotected bodies into those replicas have released, still
-    /// grouped by root, and those this node must hold. One coverage call
-    /// covers the whole pass.
+    /// Re-checks unprotected candidates against local placements, local
+    /// assignments, migration, and local ingress proofs before deleting their
+    /// cached chunk bodies. Returns `(deleted_count, deleted_keys)` for keys
+    /// whose enclosing MDBX transaction committed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared write-path helper for normal and CacheFull-pressure unprotected pruning"
+    )]
+    fn prune_unprotected_batches(
+        &self,
+        unprotected_by_root: &[(DataRoot, BTreeSet<TxChunkOffset>)],
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        migration_height: u64,
+        local_address: irys_types::IrysAddress,
+        delete_chunks_older_than: UnixTimestamp,
+        span_cache: &mut PruneSpanCache,
+        tally: &mut PruneTally,
+    ) -> eyre::Result<(u64, Vec<(DataRoot, TxChunkOffset)>)> {
+        let mut total_pruned = 0_u64;
+        let mut deleted_keys = Vec::new();
+        for batch in unprotected_by_root.chunks(256) {
+            let still = Self::recheck_unplaced_chunk_offsets(storage_modules, batch);
+            let mut deletable = Vec::with_capacity(still.len());
+            for (root, offsets) in still {
+                let keep = self.assigned_unpersisted_offsets(
+                    root,
+                    &offsets,
+                    storage_modules,
+                    migration_height,
+                    span_cache,
+                )?;
+                let remaining: BTreeSet<TxChunkOffset> =
+                    offsets.difference(&keep).copied().collect();
+                if !remaining.is_empty() {
+                    deletable.push((root, remaining));
+                }
+            }
+            if deletable.is_empty() {
+                continue;
+            }
+            let (batch_pruned, batch_deleted) = self.db.update_cache_eyre_at(
+                "cache_service.prune_unprotected_chunks_batch",
+                |write_tx| {
+                    let consensus_tx = self.db.tx()?;
+                    let mut batch_pruned = 0_u64;
+                    let mut batch_deleted = Vec::new();
+                    for (root, offsets) in &deletable {
+                        let migration = Self::root_migration(
+                            write_tx.inner(),
+                            &consensus_tx,
+                            *root,
+                            migration_height,
+                        )?;
+                        if migration != RootMigration::Migrated {
+                            tally.record_unmigrated(migration, u64::try_from(offsets.len())?, 0);
+                            continue;
+                        }
+                        // A proof generated since the scan protects the root.
+                        if Self::has_local_ingress_proof(write_tx.inner(), *root, local_address)? {
+                            continue;
+                        }
+                        let pruned = delete_unprotected_cached_chunks_older_than(
+                            write_tx,
+                            *root,
+                            offsets,
+                            delete_chunks_older_than,
+                        )?;
+                        if pruned > 0 {
+                            batch_pruned = batch_pruned.saturating_add(pruned);
+                            if pruned == u64::try_from(offsets.len())? {
+                                batch_deleted
+                                    .extend(offsets.iter().map(|offset| (*root, *offset)));
+                            } else {
+                                let mut cursor =
+                                    write_tx.cursor_dup_read::<CachedChunksIndex>()?;
+                                for &offset in offsets {
+                                    let still_present = cursor
+                                        .seek_by_key_subkey(*root, *offset)?
+                                        .is_some_and(|entry| entry.index == offset);
+                                    if !still_present {
+                                        batch_deleted.push((*root, offset));
+                                    }
+                                }
+                            }
+                            debug!(chunk.data_root = ?root, chunk.pruned_chunks = pruned, "Pruned cached chunk bodies this node does not store");
+                        }
+                    }
+                    Ok((batch_pruned, batch_deleted))
+                },
+            )?;
+            total_pruned = total_pruned.saturating_add(batch_pruned);
+            deleted_keys.extend(batch_deleted);
+        }
+        Ok((total_pruned, deleted_keys))
+    }
+
+    /// Splits unprotected bodies into those replicas have released (or, in
+    /// `Reclaim`, whose custody hold TTL has expired), still grouped by root,
+    /// and those this node must hold. One coverage call covers the whole pass.
     fn split_replicated(
         &self,
         unprotected_by_root: Vec<(DataRoot, BTreeSet<TxChunkOffset>)>,
         migration_height: u64,
+        mode: PassMode,
         span_cache: &mut PruneSpanCache,
     ) -> eyre::Result<(
         Vec<(DataRoot, BTreeSet<TxChunkOffset>)>,
@@ -968,7 +1080,25 @@ impl InnerCacheTask {
                 points: slot_points(&spans, *tx_offset, chunks_per_partition),
             }));
         }
-        let released = self.replica_custody.released(&candidates);
+        let mut released = self.replica_custody.released(&candidates);
+        let unreplicated: BTreeSet<(DataRoot, TxChunkOffset)> = candidates
+            .iter()
+            .map(|c| (c.data_root, c.tx_offset))
+            .filter(|key| !released.contains(key))
+            .collect();
+        let ttl_expired =
+            self.replica_custody
+                .expire_held(&released, &unreplicated, Instant::now());
+        // Only evict on TTL expiry when reclaiming space. Below threshold
+        // (`HoldOnly`), keep the body in `held` so it keeps being re-announced
+        // while its `first_held` clock remains recorded for the next `Reclaim`.
+        if mode == PassMode::Reclaim && !ttl_expired.is_empty() {
+            warn!(
+                expired_count = ttl_expired.len(),
+                "Replica custody hold TTL elapsed for unplaced cached bodies; releasing for eviction"
+            );
+            released.extend(ttl_expired);
+        }
         let mut held = BTreeSet::new();
         let mut releasable_by_root = Vec::with_capacity(unprotected_by_root.len());
         for (root, offsets) in unprotected_by_root {
@@ -983,9 +1113,9 @@ impl InnerCacheTask {
         Ok((releasable_by_root, held))
     }
 
-    /// Announces the held bodies that are due, without pushing them: an
-    /// assignee that lacks one pulls it through its fetch path. Returns how
-    /// many were announced.
+    /// Announces the held bodies that are due, without loading or pushing chunk
+    /// bodies: an assignee that lacks one pulls it through its fetch path.
+    /// Returns how many were announced.
     fn reannounce_held(&self, held: &BTreeSet<(DataRoot, TxChunkOffset)>) -> eyre::Result<u64> {
         let due = self
             .replica_custody
@@ -994,19 +1124,16 @@ impl InnerCacheTask {
             return Ok(0);
         }
         let chunk_size = self.config.consensus.chunk_size;
-        // Load and send one body at a time: a pass may announce up to
-        // `MAX_REANNOUNCED_PER_PASS` bodies, too many to hold at once.
         self.db.view_cache_eyre(|tx| {
             let mut announced = 0_u64;
             for (root, tx_offset) in due {
                 // Deleted since the scan: nothing left to announce.
-                let Some(chunk) =
-                    irys_database::cached_unpacked_chunk(tx, root, tx_offset, chunk_size)?
+                let Some(announcement) =
+                    irys_database::cached_chunk_announcement(tx, root, tx_offset, chunk_size)?
                 else {
                     continue;
                 };
-                let message = GossipBroadcastMessageV2::from(chunk)
-                    .with_chunk_mode(ChunkBroadcastMode::AnnounceOnly);
+                let message = GossipBroadcastMessageV2::from(announcement);
                 if self.gossip_broadcast.send_traced(message).is_err() {
                     debug!("Gossip broadcast channel closed, stopping re-announcement");
                     break;
@@ -2819,13 +2946,11 @@ mod tests {
     use irys_testing_utils::{
         IrysBlockHeaderTestExt as _, initialize_tracing, new_mock_signed_header,
     };
-    use irys_types::v2::GossipDataV2;
     use irys_types::{
         Base64, Config, DataTransactionHeader, DataTransactionHeaderV1,
         DataTransactionHeaderV1WithMetadata, DataTransactionLedger, DataTransactionMetadata,
         H256List, IrysAddress, LedgerChunkRange, NodeConfig, TxChunkOffset, UnpackedChunk,
     };
-    use reth_db::cursor::DbDupCursorRO as _;
     use std::sync::{Arc, RwLock};
 
     /// `cache_data_root(_, _, None)` leaves expiry unset. Mempool ingress sets
@@ -3692,18 +3817,77 @@ mod tests {
     }
 
     /// The offsets announced through the task's gossip sender since the last
-    /// call, each checked to be announce-only.
+    /// call, each checked to be a metadata-only `AnnounceOnly` message.
     fn announced(fixture: &mut OldBodyTask) -> Vec<(DataRoot, TxChunkOffset)> {
         let mut announced = Vec::new();
         while let Ok(message) = fixture.broadcasts.try_recv() {
             let (message, _span) = message.into_parts();
             assert_eq!(message.chunk_mode, ChunkBroadcastMode::AnnounceOnly);
-            let GossipDataV2::Chunk(chunk) = &message.data else {
-                panic!("chunk broadcast");
+            let irys_types::v2::GossipBroadcastDataV2::ChunkAnnouncement(ann) = &message.data
+            else {
+                panic!("expected metadata-only chunk announcement broadcast");
             };
-            announced.push((chunk.data_root, chunk.tx_offset));
+            announced.push((ann.data_root, ann.tx_offset));
         }
         announced
+    }
+
+    /// A held unplaced body is released once the bounded custody hold TTL elapses
+    /// during `Reclaim`, while a `HoldOnly` pass still keeps and re-announces it
+    /// without resetting its hold timer.
+    #[tokio::test]
+    async fn bounded_custody_ttl_releases_held_unplaced_body() -> eyre::Result<()> {
+        let custody =
+            ReplicaCustody::new(Arc::new(replica_custody::stubs::ReleasedOnly::default()))
+                .with_max_custody_hold(std::time::Duration::ZERO);
+        let mut fixture = old_body_task(
+            OldBody {
+                migrated: true,
+                ..Default::default()
+            },
+            custody,
+        )?;
+
+        let hold_only = fixture.task.prune_chunk_bodies(10, PassMode::HoldOnly)?;
+        assert_eq!(hold_only.kept_unreplicated, 1);
+        assert_eq!(hold_only.reannounced, 1);
+        assert_eq!(
+            announced(&mut fixture),
+            vec![(fixture.data_root, TxChunkOffset::from(0_u32))]
+        );
+        assert!(fixture.survives()?);
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert_eq!(tally.deleted_unplaced, 1);
+        assert!(!fixture.survives()?, "TTL-expired body should be evicted");
+        Ok(())
+    }
+
+    /// When the cache is at or above `max_cache_size_bytes` (`CacheFull`),
+    /// `Reclaim` releases held unplaced bodies to relieve pressure while never
+    /// evicting locally stored/proved bodies.
+    #[tokio::test]
+    async fn cache_full_pressure_releases_held_unplaced_body() -> eyre::Result<()> {
+        let mut fixture = old_body_task(
+            OldBody {
+                migrated: true,
+                ..Default::default()
+            },
+            ReplicaCustody::new(Arc::new(replica_custody::stubs::ReleasedOnly::default())),
+        )?;
+        // One 32-byte chunk in cache -> `max_cache_size_bytes = 32` triggers CacheFull pressure.
+        let mut node_config = fixture.task.config.node_config.clone();
+        node_config.cache.max_cache_size_bytes = fixture.task.config.consensus.chunk_size;
+        fixture.task.config = Config::new(node_config, fixture.task.config.peer_id);
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert_eq!(tally.deleted_unplaced, 1);
+        assert_eq!(tally.kept_unreplicated, 0);
+        assert!(
+            !fixture.survives()?,
+            "CacheFull pressure should release held unplaced body"
+        );
+        Ok(())
     }
 
     /// A held body is announced by a pass in either mode, and not again
