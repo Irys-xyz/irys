@@ -788,7 +788,7 @@ impl StorageModuleServiceInner {
                 info!(
                     storage_module.id = module.id,
                     epoch.height = epoch_height,
-                    "drive transition deferred until its epoch block is in the block index; the module is parked"
+                    "drive transition deferred: its epoch block is not in the block index or was replaced; the module is parked"
                 );
                 self.idle_module(module);
             }
