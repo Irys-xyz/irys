@@ -754,11 +754,24 @@ impl StorageModuleServiceInner {
             // truncating the block index until `hold` returns, so the epoch
             // checked here is still indexed when a destructive move runs.
             let _gate = drive.lock_index_recovery_shared();
-            let epoch_indexed = block_index
+            let indexed_hash = block_index
                 .read()
                 .get_item(epoch_height)
-                .is_some_and(|item| item.block_hash == epoch_block_hash);
-            if action.is_destructive() && !epoch_indexed {
+                .map(|item| item.block_hash);
+            let epoch_indexed = indexed_hash == Some(epoch_block_hash);
+            // A recovery after the handler's index read can replace this
+            // epoch block. Then the update is orphaned, as in the handler: it
+            // changes nothing, and a drive not already on its assignment parks.
+            let orphaned = indexed_hash.is_some() && !epoch_indexed;
+            if orphaned {
+                if drive.partition_assignment().is_some()
+                    && drive.partition_assignment() == action.assignment()
+                {
+                    Ok(Held::Kept)
+                } else {
+                    Ok(Held::Deferred)
+                }
+            } else if action.is_destructive() && !epoch_indexed {
                 Ok(Held::Deferred)
             } else {
                 drive.hold(action, epoch_height, stamp_v2 && epoch_indexed)
@@ -1898,6 +1911,34 @@ mod assignment_reset_tests {
         assert_eq!(file_slot(&harness), before);
         assert_eq!(chunk_type(&harness.module), Some(ChunkType::Data));
         assert!(harness.inner.unindexed.is_none(), "not retried");
+    }
+
+    /// The worker checks the index again under the recovery gate. An epoch
+    /// block replaced after the handler's read (the index holds another block
+    /// at that height) does not let a non-destructive action through: the
+    /// capacity module is parked, not given the ledger slot.
+    #[tokio::test]
+    async fn worker_parks_a_drive_when_its_epoch_was_replaced() {
+        let mut harness = harness(None);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let before = file_slot(&harness);
+        let assignment = publish_update(hash, miner)[0];
+        let decision = DriveDecision {
+            id: 0,
+            path: std::path::PathBuf::new(),
+            verdict: DriveVerdict::Ours,
+            action: DriveAction::GainLedger(assignment),
+            stamp_v2: false,
+        };
+        // The index holds `epoch_hash(50)` at height 50; the update names another block.
+        let module = Arc::clone(&harness.module);
+        harness
+            .inner
+            .apply_decision(&module, &decision, 50, H256::repeat_byte(0xAD))
+            .await
+            .expect("no drive fault");
+        assert!(harness.module.partition_assignment().is_none(), "parked");
+        assert_eq!(file_slot(&harness), before, "capacity record kept");
     }
 
     /// An orphaned update changes nothing non-destructive either: a capacity
