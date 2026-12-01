@@ -617,7 +617,7 @@ fn modified(stat: &Stat) -> SystemTime {
 mod tests {
     use super::*;
     use irys_testing_utils::TempDirBuilder;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink};
 
     const DAY: Duration = Duration::from_secs(86_400);
     /// The last compile of the unit in use started `STARTED` ago and ended `ENDED` ago. `DURING`
@@ -1309,9 +1309,11 @@ mod tests {
             if let Some(session) = session.filter(|session| session.len() == 2) {
                 break (caches[0].clone(), session);
             }
-            if waited.elapsed() > Duration::from_secs(60) || rustc.try_wait().unwrap().is_some() {
-                rustc.kill().unwrap();
-                panic!("rustc made no session in {}", inc.display());
+            let status = rustc.try_wait();
+            if waited.elapsed() > Duration::from_secs(60) || !matches!(status, Ok(None)) {
+                let _ = rustc.kill();
+                let _ = rustc.wait();
+                panic!("rustc made no session in {}: {status:?}", inc.display());
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -1322,7 +1324,45 @@ mod tests {
         let report = prune_incremental(&tmp.path().join("target"), day_ago());
 
         // Let rustc continue before the asserts, so that a failure does not leave it there.
-        fs::write(&pipe, "text").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let writer = loop {
+            let status = rustc.try_wait();
+            if !matches!(status, Ok(None)) || std::time::Instant::now() >= deadline {
+                let _ = rustc.kill();
+                let _ = rustc.wait();
+                panic!("rustc did not open the FIFO before the deadline: {status:?}");
+            }
+            // Without NONBLOCK, an exited reader leaves open waiting forever. With it, open fails
+            // with ENXIO until rustc opens the FIFO for reading.
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                .open(&pipe)
+            {
+                Ok(writer) => break writer,
+                Err(e)
+                    if [Errno::NXIO, Errno::INTR]
+                        .iter()
+                        .any(|errno| e.raw_os_error() == Some(errno.raw_os_error())) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => {
+                    let _ = rustc.kill();
+                    let _ = rustc.wait();
+                    panic!("could not open the FIFO: {e}");
+                }
+            }
+        };
+        use std::io::Write as _;
+        let mut writer = writer;
+        let written = writer.write_all(b"text");
+        drop(writer);
+        if let Err(e) = written {
+            let _ = rustc.kill();
+            let _ = rustc.wait();
+            panic!("could not write to the FIFO: {e}");
+        }
         let compiled = rustc.wait().unwrap();
         assert_eq!(report, IncrementalPruneReport::default());
         assert!(compiled.success());
