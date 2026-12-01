@@ -285,32 +285,34 @@ struct Compile {
 impl Compile {
     /// `true` when this compile can have written, at `written`, the cache of `crate_name`. A
     /// compile with no recorded end gives no time span, and the cache of its unit can be from an
-    /// earlier compile, so it keeps each cache of the crate.
+    /// earlier compile, so it keeps each cache of the crate. With no target name either, the crate
+    /// is not known, so it keeps each cache.
     fn wrote(&self, crate_name: &str, written: SystemTime) -> bool {
         self.ended
             .is_none_or(|ended| self.started <= written && written <= ended)
-            && self.targets.iter().any(|target| {
-                // Strip the full kind: a crate name can contain another crate's name.
-                const KINDS: &[&str] = &[
-                    "test_integration_test_",
-                    "test_example_",
-                    "test_bench_",
-                    "test_lib_",
-                    "test_bin_",
-                    "run_build_script_",
-                    "build_script_",
-                    "integration_test_",
-                    "example_",
-                    "bench_",
-                    "lib_",
-                    "bin_",
-                ];
-                KINDS
-                    .iter()
-                    .find_map(|kind| target.strip_prefix(kind))
-                    // An unknown cargo name cannot rule out this cache.
-                    .is_none_or(|name| name == crate_name)
-            })
+            && (self.targets.is_empty()
+                || self.targets.iter().any(|target| {
+                    // Strip the full kind: a crate name can contain another crate's name.
+                    const KINDS: &[&str] = &[
+                        "test_integration_test_",
+                        "test_example_",
+                        "test_bench_",
+                        "test_lib_",
+                        "test_bin_",
+                        "run_build_script_",
+                        "build_script_",
+                        "integration_test_",
+                        "example_",
+                        "bench_",
+                        "lib_",
+                        "bin_",
+                    ];
+                    KINDS
+                        .iter()
+                        .find_map(|kind| target.strip_prefix(kind))
+                        // An unknown cargo name cannot rule out this cache.
+                        .is_none_or(|name| name == crate_name)
+                }))
     }
 }
 
@@ -1122,6 +1124,23 @@ mod tests {
             DURING,
         );
         crate::prune::record_usage(tmp.path(), "check", &[library, script]).unwrap();
+
+        let report = prune_incremental(tmp.path(), day_ago());
+
+        assert_eq!(report, IncrementalPruneReport::default());
+        assert!(dir.join(SESSION).exists());
+    }
+
+    #[test]
+    fn keeps_an_old_cache_when_a_unit_in_use_has_no_target_name() {
+        let tmp = TempDirBuilder::new().build();
+        let profile = tmp.path().join("debug");
+        let artifact = unit(&profile, "lib-irys_types", STARTED, ENDED);
+        // Cargo started rustc, but the compile did not end: it wrote no fingerprint JSON.
+        let fingerprint = profile.join(format!(".fingerprint/irys-types-{UNIT_HASH}"));
+        fs::remove_file(fingerprint.join("lib-irys_types.json")).unwrap();
+        let dir = cache(&profile.join("incremental"), "irys_types-1abc", DURING);
+        crate::prune::record_usage(tmp.path(), "check", &[artifact]).unwrap();
 
         let report = prune_incremental(tmp.path(), day_ago());
 
