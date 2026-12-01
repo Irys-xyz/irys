@@ -21,7 +21,7 @@ use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, DriveFault, EpochSnapshot, Held, StorageModule,
     drive_verdict::{
         self, ChainIdentity, DriveAction, DriveDecision, DriveFile, DriveVerdict, Verdict,
-        VerdictInputs,
+        VerdictInputs, WaitReason,
     },
     stop_node_for_drive_fault,
 };
@@ -632,14 +632,31 @@ impl StorageModuleServiceInner {
         Ok(())
     }
 
-    /// INFO for each drive whose verdict or action changed since the last
-    /// update, WARN when the set of assignments no drive holds changed.
+    /// Log each changed decision. Waits that need operator attention are
+    /// WARN. Self-clearing waits and other decisions are INFO.
     fn log_changed_decisions(
         &mut self,
         ids: &[usize],
         verdict: &Verdict,
         inputs: &VerdictInputs<'_>,
     ) {
+        macro_rules! log_decision {
+            ($level:ident, $id:expr, $decision:expr, $recorded_hash:expr, $target:expr) => {
+                $level!(
+                    storage_module.id = $id,
+                    storage_module.path = %$decision.path.display(),
+                    drive.verdict = $decision.verdict.name(),
+                    drive.reason = %$decision.verdict.reason(),
+                    drive.action = $decision.action.name(),
+                    partition.recorded_hash = ?$recorded_hash,
+                    partition.hash = ?$target.map(|pa| pa.partition_hash),
+                    partition.ledger_id = ?$target.and_then(|pa| pa.ledger_id),
+                    partition.slot_index = ?$target.and_then(|pa| pa.slot_index),
+                    epoch.height = inputs.epoch_height,
+                    "drive verdict changed"
+                );
+            };
+        }
         for decision in &verdict.decisions {
             let id = ids[decision.id];
             let now = (decision.verdict.clone(), decision.action.clone());
@@ -647,18 +664,28 @@ impl StorageModuleServiceInner {
                 continue;
             }
             let target = decision.action.assignment();
-            info!(
-                storage_module.id = id,
-                storage_module.path = %decision.path.display(),
-                drive.verdict = decision.verdict.name(),
-                drive.reason = %decision.verdict.reason(),
-                drive.action = decision.action.name(),
-                partition.hash = ?target.map(|pa| pa.partition_hash),
-                partition.ledger_id = ?target.and_then(|pa| pa.ledger_id),
-                partition.slot_index = ?target.and_then(|pa| pa.slot_index),
-                epoch.height = inputs.epoch_height,
-                "drive verdict changed"
-            );
+            let wait_reason = match decision.verdict {
+                DriveVerdict::Wait(reason) => Some(reason),
+                DriveVerdict::Ours | DriveVerdict::Empty | DriveVerdict::Released => None,
+            };
+            let recorded_hash = wait_reason.map(|reason| match reason {
+                WaitReason::DuplicateHolder(hash)
+                | WaitReason::RecordedNewerThanEpoch(hash)
+                | WaitReason::NoTrustedHeight(hash)
+                | WaitReason::NotProvablyReleased(hash) => hash,
+            });
+            if matches!(
+                wait_reason,
+                Some(
+                    WaitReason::DuplicateHolder(_)
+                        | WaitReason::NotProvablyReleased(_)
+                        | WaitReason::NoTrustedHeight(_)
+                )
+            ) {
+                log_decision!(warn, id, decision, recorded_hash, target);
+            } else {
+                log_decision!(info, id, decision, recorded_hash, target);
+            }
             self.last_decisions.insert(id, now);
         }
         let hashes: Vec<H256> = verdict.unplaced.iter().map(|a| a.partition_hash).collect();
@@ -3217,7 +3244,7 @@ mod assignment_reset_tests {
         assert_eq!(
             harness.inner.last_decisions.get(&0).map(|(v, _)| v.clone()),
             Some(DriveVerdict::Wait(
-                irys_domain::drive_verdict::WaitReason::RecordedNewerThanEpoch
+                irys_domain::drive_verdict::WaitReason::RecordedNewerThanEpoch(hash)
             )),
             "an older epoch does not move the drive back"
         );
@@ -3390,7 +3417,9 @@ mod assignment_reset_tests {
                 .last_decisions
                 .get(&0)
                 .map(|(v, _)| v.reason()),
-            Some("recorded state is newer than the epoch".to_owned())
+            Some(format!(
+                "recorded partition {hash} is newer than the epoch"
+            ))
         );
     }
 

@@ -71,25 +71,36 @@ pub enum WaitReason {
     /// The drive's file records an assignment installed after the epoch it
     /// is judged on (for example a reorg that orphaned the epoch the drive
     /// applied). Only a later epoch can change that.
-    RecordedNewerThanEpoch,
+    RecordedNewerThanEpoch(H256),
     /// The file records no trusted assigned height. An out-of-sync epoch
     /// cannot make it leave a slot, and an unassigned release cannot be
     /// proven. An in-sync assigned epoch stamps one.
-    NoTrustedHeight,
-    /// The drive is unassigned and its file is v1 or names another chain.
-    NotProvablyReleased,
+    NoTrustedHeight(H256),
+    /// The drive is unassigned and its file is v1 or has an incomplete v2
+    /// chain identity.
+    NotProvablyReleased(H256),
 }
 
 impl std::fmt::Display for WaitReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DuplicateHolder(hash) => write!(f, "duplicate holder of {hash}"),
-            Self::RecordedNewerThanEpoch => f.write_str("recorded state is newer than the epoch"),
-            Self::NoTrustedHeight => {
-                f.write_str("no trusted assigned height; waiting for an in-sync epoch")
+            Self::DuplicateHolder(hash) => {
+                write!(f, "recorded partition {hash} has another holder")
             }
-            Self::NotProvablyReleased => {
-                f.write_str("unassigned, but not provably released on this chain")
+            Self::RecordedNewerThanEpoch(hash) => {
+                write!(f, "recorded partition {hash} is newer than the epoch")
+            }
+            Self::NoTrustedHeight(hash) => {
+                write!(
+                    f,
+                    "recorded partition {hash} has no trusted assigned height; waiting for an in-sync epoch"
+                )
+            }
+            Self::NotProvablyReleased(hash) => {
+                write!(
+                    f,
+                    "recorded partition {hash} is unassigned but not provably released on this chain"
+                )
             }
         }
     }
@@ -387,13 +398,13 @@ fn classify(
             return Classified::wait(WaitReason::DuplicateHolder(hash));
         }
         if p.leaves_ledger_for(&new) && recorded_newer {
-            return Classified::wait(WaitReason::RecordedNewerThanEpoch);
+            return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
         }
         if p.leaves_ledger_for(&new)
             && !inputs.in_sync
             && p.trusted_assigned_height().is_none()
         {
-            return Classified::wait(WaitReason::NoTrustedHeight);
+            return Classified::wait(WaitReason::NoTrustedHeight(hash));
         }
         // A v1 file or a v2 file with incomplete trusted identity is stamped
         // only at an in-sync epoch: at startup or while catching up the epoch
@@ -419,13 +430,13 @@ fn classify(
     // file is trusted here only when it records a complete chain identity.
     let same_chain = p.is_v2() && p.chain_id.is_some() && p.genesis_hash.is_some();
     if !same_chain {
-        return Classified::wait(WaitReason::NotProvablyReleased);
+        return Classified::wait(WaitReason::NotProvablyReleased(hash));
     }
     if p.trusted_assigned_height().is_none() {
-        return Classified::wait(WaitReason::NoTrustedHeight);
+        return Classified::wait(WaitReason::NoTrustedHeight(hash));
     }
     if recorded_newer {
-        return Classified::wait(WaitReason::RecordedNewerThanEpoch);
+        return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
     }
     Classified::new(DriveVerdict::Released, DriveAction::Release)
 }
@@ -780,8 +791,16 @@ mod tests {
             let (d, u) = run(&drives, &a, true);
             for x in &d {
                 let (verdict, action) = match x.path.to_str().unwrap() {
-                    "/d0" | "/d1" | "/d2" => (
-                        DriveVerdict::Wait(WaitReason::NotProvablyReleased),
+                    "/d0" => (
+                        DriveVerdict::Wait(WaitReason::NotProvablyReleased(h(9))),
+                        DriveAction::Idle,
+                    ),
+                    "/d1" => (
+                        DriveVerdict::Wait(WaitReason::NotProvablyReleased(h(8))),
+                        DriveAction::Idle,
+                    ),
+                    "/d2" => (
+                        DriveVerdict::Wait(WaitReason::NotProvablyReleased(h(7))),
                         DriveAction::Idle,
                     ),
                     "/d3" => (DriveVerdict::Ours, DriveAction::Keep(a[1])),
@@ -824,7 +843,7 @@ mod tests {
         let (d, _) = run(&[drive(0, f)], &a, false);
         assert_eq!(
             d[0].verdict,
-            DriveVerdict::Wait(WaitReason::NoTrustedHeight)
+            DriveVerdict::Wait(WaitReason::NoTrustedHeight(h(1)))
         );
         assert_eq!(d[0].action, DriveAction::Idle);
     }
@@ -962,11 +981,11 @@ mod tests {
         let (d, _) = run(&[drive(0, newer.clone())], &a, true);
         assert_eq!(
             d[0].verdict,
-            DriveVerdict::Wait(WaitReason::RecordedNewerThanEpoch)
+            DriveVerdict::Wait(WaitReason::RecordedNewerThanEpoch(h(1)))
         );
         assert_eq!(
             d[0].verdict.reason(),
-            "recorded state is newer than the epoch"
+            format!("recorded partition {} is newer than the epoch", h(1))
         );
         assert_eq!(d[0].action, DriveAction::Idle);
         assert!(!d[0].stamp_v2);
@@ -991,11 +1010,14 @@ mod tests {
         let (d, _) = run(&[drive(0, rec(p))], &[], true);
         assert_eq!(
             d[0].verdict,
-            DriveVerdict::Wait(WaitReason::NoTrustedHeight)
+            DriveVerdict::Wait(WaitReason::NoTrustedHeight(h(1)))
         );
         assert_eq!(
             d[0].verdict.reason(),
-            "no trusted assigned height; waiting for an in-sync epoch"
+            format!(
+                "recorded partition {} has no trusted assigned height; waiting for an in-sync epoch",
+                h(1)
+            )
         );
         assert_eq!(d[0].action, DriveAction::Idle);
     }
@@ -1008,11 +1030,11 @@ mod tests {
         let (d, _) = run(&[drive(0, f)], &[], true);
         assert_eq!(
             d[0].verdict,
-            DriveVerdict::Wait(WaitReason::RecordedNewerThanEpoch)
+            DriveVerdict::Wait(WaitReason::RecordedNewerThanEpoch(h(1)))
         );
         assert_eq!(
             d[0].verdict.reason(),
-            "recorded state is newer than the epoch"
+            format!("recorded partition {} is newer than the epoch", h(1))
         );
     }
 

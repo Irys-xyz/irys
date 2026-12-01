@@ -15857,7 +15857,7 @@ mod tests {
         });
         assert_eq!(
             verdict.decisions[0].verdict,
-            DriveVerdict::Wait(WaitReason::NotProvablyReleased)
+            DriveVerdict::Wait(WaitReason::NotProvablyReleased(capacity.partition_hash))
         );
         drop(storage);
         drop(tmp);
