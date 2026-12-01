@@ -281,6 +281,7 @@ where
     /// row only after validating path, length, byte range and leaf hash,
     /// and commits it before replying. A DB error counts as not held, so
     /// the caller fetches rather than drops the chunk.
+    #[cfg(test)]
     pub(crate) fn chunk_is_held(&self, hash: &irys_types::ChunkPathHash) -> bool {
         match self.block_pool.db.view_cache_eyre(|tx| {
             Ok(irys_database::cached_chunk_by_chunk_path_hash(tx, hash)?.is_some())
@@ -293,6 +294,48 @@ where
         }
     }
 
+    /// Metadata-first possession check for `(data_root, tx_offset, hash)`.
+    /// Avoids decoding the 256 KiB chunk body when the small index row matches,
+    /// falling back to `CachedChunks` only on an index miss.
+    fn chunk_coords_are_held(
+        &self,
+        data_root: irys_types::DataRoot,
+        tx_offset: irys_types::TxChunkOffset,
+        hash: &irys_types::ChunkPathHash,
+    ) -> bool {
+        match self.block_pool.db.view_cache_eyre(|tx| {
+            irys_database::cached_chunk_is_held(tx, data_root, tx_offset, hash)
+        }) {
+            Ok(held) => held,
+            Err(error) => {
+                warn!(%error, chunk.path_hash = %hash, "chunk cache lookup failed");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn announcement_is_held(
+        &self,
+        announcement: &crate::wire_types::ChunkAnnouncement,
+    ) -> bool {
+        self.chunk_coords_are_held(
+            announcement.data_root,
+            announcement.tx_offset,
+            &announcement.chunk_path_hash,
+        )
+    }
+
+    /// "I have this chunk" from an authenticated peer, holding an announce
+    /// concurrency permit for the lifetime of the blocking job.
+    pub(crate) fn handle_chunk_announcement_with_permit(
+        self: &Arc<Self>,
+        announcer: IrysPeerId,
+        announcement: crate::wire_types::ChunkAnnouncement,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> GossipResult<()> {
+        self.handle_chunk_announcement(announcer, announcement)
+    }
+
     /// "I have this chunk" from an authenticated peer (design, receiving an
     /// announcement, steps 2-5).
     pub(crate) fn handle_chunk_announcement(
@@ -303,7 +346,7 @@ where
         use crate::chunk_announce::AnnounceDecision;
         self.chunk_announce.record_announcement();
         let key = GossipCacheKey::Chunk(announcement.chunk_path_hash);
-        if self.chunk_is_held(&announcement.chunk_path_hash) {
+        if self.announcement_is_held(&announcement) {
             crate::metrics::record_chunk_announcement_received("held");
             return self.cache.record_seen(announcer, key);
         }
@@ -382,7 +425,7 @@ where
             while self.chunk_announce.is_arriving(&hash) {
                 tokio::time::sleep(poll).await;
             }
-            if self.chunk_is_held(&hash) {
+            if self.announcement_is_held(claim) {
                 return true;
             }
             // Local pressure preserves the source; the fixed claim lifetime bounds recovery.
@@ -405,7 +448,7 @@ where
                 tried.push(source);
             }
         }
-        self.chunk_is_held(&hash)
+        self.announcement_is_held(claim)
     }
 
     async fn fetch_from_source(
@@ -414,7 +457,7 @@ where
         source: IrysPeerId,
     ) -> SourceOutcome {
         let hash = claim.chunk_path_hash;
-        if self.chunk_is_held(&hash) {
+        if self.announcement_is_held(claim) {
             return SourceOutcome::Held;
         }
         let Some(peer) = self.peer_list.peer_by_id(&source) else {
@@ -431,7 +474,7 @@ where
             return SourceOutcome::Stopped;
         };
         // A push or another source may have committed the row during the wait.
-        if self.chunk_is_held(&hash) {
+        if self.announcement_is_held(claim) {
             return SourceOutcome::Held;
         }
         let fetched = {
@@ -475,7 +518,7 @@ where
             self.ingest_fetched_chunk(body).await
         };
         // Possession, not the ingest reply, decides success.
-        if self.chunk_is_held(&hash) {
+        if self.announcement_is_held(claim) {
             self.chunk_announce.record_fetch_body();
             crate::metrics::record_chunk_body_received("fetch");
             if let Err(error) = self.cache.record_seen(source, GossipCacheKey::Chunk(hash)) {
@@ -495,8 +538,9 @@ where
         use irys_actors::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
         let limits = self.chunk_announce.limits();
         let attempts = limits.overload_backoff.len() + 1;
+        let hash = chunk.chunk_path_hash();
         for attempt in 0..attempts {
-            if self.chunk_is_held(&chunk.chunk_path_hash()) {
+            if self.chunk_coords_are_held(chunk.data_root, chunk.tx_offset, &hash) {
                 return FetchedIngest::Settled;
             }
             let reply = tokio::time::timeout(

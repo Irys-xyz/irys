@@ -27,6 +27,10 @@ pub struct ChunkAnnounceLimits {
     pub max_backlog: usize,
     pub max_concurrent_fetches: usize,
     pub max_concurrent_serves: usize,
+    /// Concurrent chunk announcements allowed onto Actix's blocking pool.
+    /// Sized generously because each check reads only the small index row,
+    /// while still bounding blocking-pool queueing under bursts.
+    pub max_concurrent_announces: usize,
     /// Fixed claim lifetime, including queue residence and local recovery.
     pub claim_ttl: Duration,
     /// Network budget after acquiring an active slot; the HTTP timeout may be shorter.
@@ -52,6 +56,7 @@ impl Default for ChunkAnnounceLimits {
             max_backlog: 12,
             max_concurrent_fetches: 32,
             max_concurrent_serves: 16,
+            max_concurrent_announces: 128,
             claim_ttl: Duration::from_secs(300),
             fetch_timeout: Duration::from_secs(60),
             local_retry_delay: Duration::from_secs(8),
@@ -129,6 +134,7 @@ pub struct ChunkAnnounceState {
     broadcasts_attempted: AtomicU64,
     pub(crate) fetch_permits: Arc<Semaphore>,
     pub(crate) serve_permits: Arc<Semaphore>,
+    pub(crate) announce_permits: Arc<Semaphore>,
     /// Fetch tasks for live claims. `None` once `stop_fetches` has run.
     fetch_tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -157,6 +163,7 @@ impl ChunkAnnounceState {
             broadcasts_attempted: AtomicU64::new(0),
             fetch_permits: Arc::new(Semaphore::new(limits.max_concurrent_fetches)),
             serve_permits: Arc::new(Semaphore::new(limits.max_concurrent_serves)),
+            announce_permits: Arc::new(Semaphore::new(limits.max_concurrent_announces)),
             fetch_tasks: Mutex::new(Some(JoinSet::new())),
         }
     }

@@ -1379,6 +1379,28 @@ pub fn cached_chunk_by_chunk_path_hash(
     tx.get::<CachedChunks>(*key)
 }
 
+/// Checks whether a chunk is held in the cache without copying its 256 KiB body
+/// on the common hit path.
+///
+/// Looks up the small [`CachedChunksIndex`] row for `(data_root, tx_offset)`
+/// and compares its `chunk_path_hash`. The index row and body are written and
+/// deleted together, so an index match confirms possession directly. Falls back
+/// to [`CachedChunks`] only on an index miss, preserving possession checks for
+/// hashes cached under different coordinates while costing nothing on a miss.
+pub fn cached_chunk_is_held(
+    tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+    data_root: DataRoot,
+    tx_offset: TxChunkOffset,
+    chunk_path_hash: &ChunkPathHash,
+) -> eyre::Result<bool> {
+    if let Some(meta) = cached_chunk_meta_by_offset(tx, data_root, tx_offset)?
+        && meta.chunk_path_hash == *chunk_path_hash
+    {
+        return Ok(true);
+    }
+    Ok(cached_chunk_by_chunk_path_hash(tx, chunk_path_hash)?.is_some())
+}
+
 /// Announcement metadata for `(data_root, tx_offset)` from the chunk cache
 /// index without reading the 256 KiB chunk body from [`CachedChunks`].
 ///
@@ -4116,6 +4138,99 @@ mod tests {
                 cached_chunk_announcement(&rtx, data_root, TxChunkOffset::from(1_u32), chunk_size)
                     .unwrap()
                     .is_none()
+            );
+        }
+
+        #[test]
+        fn cached_chunk_is_held_uses_index_and_falls_back_to_body_table() {
+            use crate::{
+                ScopedTx, cache_chunk, cache_data_root, cached_chunk_is_held,
+                db_cache::{CachedChunkIndexEntry, CachedChunkIndexMetadata},
+            };
+            use irys_types::{
+                Base64, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+                DataTransactionMetadata, UnpackedChunk,
+            };
+
+            let (db, _dir) = open_db();
+            let chunk_size = 32_u64;
+            let data_root = H256::random();
+            let other_root = H256::random();
+            let index_only_root = H256::random();
+            let index_only_hash = H256::random();
+            let missing_hash = H256::random();
+
+            let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    data_root,
+                    data_size: chunk_size,
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            });
+            let chunk0 = UnpackedChunk {
+                data_root,
+                data_size: chunk_size,
+                data_path: Base64(vec![9, 8, 7, 6]),
+                bytes: Base64(vec![0xBB; 32]),
+                tx_offset: TxChunkOffset::from(0_u32),
+            };
+            let chunk0_hash = chunk0.chunk_path_hash();
+
+            let wtx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
+            cache_data_root(&wtx, &tx_header, None).unwrap();
+            cache_chunk(&wtx, &chunk0).unwrap();
+            // Insert an index-only row (no CachedChunks body) to prove the fast
+            // path answers directly from CachedChunksIndex without decoding the body.
+            wtx.put::<CachedChunksIndex>(
+                index_only_root,
+                CachedChunkIndexEntry {
+                    index: TxChunkOffset::from(0_u32),
+                    meta: CachedChunkIndexMetadata {
+                        chunk_path_hash: index_only_hash,
+                        updated_at: UnixTimestamp::from_secs(1),
+                    },
+                },
+            )
+            .unwrap();
+            wtx.commit().unwrap();
+
+            let rtx = ScopedTx::<Cache>::new(db.tx().unwrap());
+
+            // 1. Normal hit via index row.
+            assert!(
+                cached_chunk_is_held(&rtx, data_root, TxChunkOffset::from(0_u32), &chunk0_hash)
+                    .unwrap()
+            );
+            // 2. Fast-path proof: index match alone returns true without reading CachedChunks.
+            assert!(
+                cached_chunk_is_held(
+                    &rtx,
+                    index_only_root,
+                    TxChunkOffset::from(0_u32),
+                    &index_only_hash
+                )
+                .unwrap()
+            );
+            // 3. Index hit with a different hash must not false-positive.
+            assert!(
+                !cached_chunk_is_held(
+                    &rtx,
+                    index_only_root,
+                    TxChunkOffset::from(0_u32),
+                    &missing_hash
+                )
+                .unwrap()
+            );
+            // 4. Fallback hit: hash cached under different coordinates is still found.
+            assert!(
+                cached_chunk_is_held(&rtx, other_root, TxChunkOffset::from(5_u32), &chunk0_hash)
+                    .unwrap()
+            );
+            // 5. True miss: neither index nor body present.
+            assert!(
+                !cached_chunk_is_held(&rtx, other_root, TxChunkOffset::from(0_u32), &missing_hash)
+                    .unwrap()
             );
         }
     }

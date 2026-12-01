@@ -343,6 +343,71 @@ async fn chunk_fetch_over_budget_is_rate_limited() -> eyre::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn chunk_announce_over_budget_is_rate_limited() -> eyre::Result<()> {
+    let mut server = GossipServiceTestFixture::new();
+    let announcer = GossipServiceTestFixture::new();
+    server.add_peer(&announcer);
+    let held_chunk = valid_chunk(chunk_size(&server), 17);
+    let unheld_chunk = valid_chunk(chunk_size(&server), 18);
+    cache_body(&server, &held_chunk);
+    let (handle, _) = server.run_service();
+    wait_until_listening(server.gossip_addr()).await;
+    let handler = server.data_handler().expect("handler");
+    let peer_entry = announcer.create_default_peer_entry();
+
+    let permits = handler.chunk_announce.announce_permits.available_permits();
+    assert!(permits > 0);
+    let drained = Arc::clone(&handler.chunk_announce.announce_permits)
+        .acquire_many_owned(u32::try_from(permits).expect("fits"))
+        .await
+        .expect("drain announce permits");
+
+    // Exhausted announce permits reject immediately on the async worker before
+    // queueing onto `web::block`, even for a chunk the node already holds.
+    assert!(matches!(
+        post_announce(
+            server.gossip_addr(),
+            &peer_entry,
+            ChunkAnnouncement::from(&held_chunk)
+        )
+        .await,
+        GossipResponse::Rejected(RejectionReason::RateLimited)
+    ));
+    assert!(matches!(
+        post_announce(
+            server.gossip_addr(),
+            &peer_entry,
+            ChunkAnnouncement::from(&unheld_chunk)
+        )
+        .await,
+        GossipResponse::Rejected(RejectionReason::RateLimited)
+    ));
+    assert_eq!(
+        handler.chunk_announce.stats().announcements_received,
+        0,
+        "rejected announcements must not enter the blocking handler"
+    );
+
+    drop(drained);
+    assert!(matches!(
+        post_announce(
+            server.gossip_addr(),
+            &peer_entry,
+            ChunkAnnouncement::from(&held_chunk)
+        )
+        .await,
+        GossipResponse::Accepted(())
+    ));
+    assert_eq!(
+        handler.chunk_announce.announce_permits.available_permits(),
+        permits,
+        "permit must be released when the blocking job completes"
+    );
+    handle.stop().await?;
+    Ok(())
+}
+
 fn test_client(fixture: &GossipServiceTestFixture) -> crate::GossipClient {
     crate::GossipClient::new(
         Duration::from_secs(5),
