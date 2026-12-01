@@ -449,10 +449,6 @@ pub fn prune_unused_units(
         };
         let recorded = recorded_profile(target_dir, profile);
         let profile = recorded.path;
-        if recorded.unread {
-            tracing::debug!(profile = %profile.display(), "skip profile: uplifted closure could not be read");
-            continue;
-        }
         let Some(uplifted) = recorded.uplifted else {
             continue;
         };
@@ -504,12 +500,8 @@ fn prune_profile_units(
 /// A profile directory that has a `deps/` file in a live usage record.
 struct RecordedProfile {
     path: PathBuf,
-    /// The uplifted closure. `None` for a profile that the unit prune must not touch: the profile
-    /// or its `.fingerprint` does not resolve inside the target dir.
+    /// The uplifted closure. `None` when the profile is refused or the closure cannot be read.
     uplifted: Option<HashSet<String>>,
-    /// `true` when a file or directory of the closure could not be read, so `uplifted` can lack
-    /// units.
-    unread: bool,
 }
 
 /// Each profile directory that has a `deps/` file in `used`.
@@ -528,7 +520,6 @@ fn recorded_profile(target_dir: &Path, profile: &Path) -> RecordedProfile {
     let refused = |path: &Path| RecordedProfile {
         path: path.to_path_buf(),
         uplifted: None,
-        unread: false,
     };
     let profile = match profile.canonicalize() {
         Ok(profile) if profile.starts_with(target_dir) => profile,
@@ -554,11 +545,14 @@ fn recorded_profile(target_dir: &Path, profile: &Path) -> RecordedProfile {
         );
         return refused(&profile);
     };
+    if unread {
+        tracing::debug!(profile = %profile.display(), "skip profile: uplifted closure could not be read");
+        return refused(&profile);
+    }
     tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
     RecordedProfile {
         path: profile,
         uplifted: Some(uplifted),
-        unread,
     }
 }
 
@@ -589,7 +583,7 @@ pub(crate) fn units_in_use(
     }
     let recorded = recorded_profile(target_dir, profile);
     let profile = recorded.path;
-    let units = match recorded.uplifted.filter(|_| !recorded.unread) {
+    let units = match recorded.uplifted {
         Some(mut hashes) => {
             hashes.extend(used.iter().filter_map(|path| {
                 let mut parts = path.strip_prefix(&profile).ok()?.iter();
