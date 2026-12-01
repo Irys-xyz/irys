@@ -34,6 +34,7 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["arbitrary"] }
 test-log = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }

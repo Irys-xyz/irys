@@ -12,7 +12,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 rstest.workspace = true
 proptest.workspace = true
 test-log.workspace = true

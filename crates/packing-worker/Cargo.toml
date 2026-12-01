@@ -23,13 +23,14 @@ toml.workspace = true
 futures-util.workspace = true
 futures.workspace = true
 irys-packing.workspace = true
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types.workspace = true
 irys-testing-utils.workspace = true
 irys-utils.workspace = true
 
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 reqwest.workspace = true
 proptest.workspace = true
 rstest.workspace = true

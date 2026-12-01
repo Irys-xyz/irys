@@ -22,7 +22,7 @@ eyre.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 proptest.workspace = true
 rstest.workspace = true
 serde_json.workspace = true
