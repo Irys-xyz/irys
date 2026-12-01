@@ -639,9 +639,13 @@ fn prune_orphan_fingerprints(
         if touched > unused_before {
             continue;
         }
-        if let Some(bytes) = target.delete(&dir)? {
-            report.removed_bytes += bytes;
-            report.removed_fingerprints += 1;
+        match target.delete(&dir) {
+            Ok(Some(bytes)) => {
+                report.removed_bytes += bytes;
+                report.removed_fingerprints += 1;
+            }
+            Ok(None) => {}
+            Err(e) => report.failures.push(failure(&dir, &e)),
         }
     }
     Ok(())
@@ -948,7 +952,7 @@ fn prune_deps_units(
             units.entry(id.to_owned()).or_default().push(path);
         }
     }
-    for (id, files) in &units {
+    'units: for (id, files) in &units {
         if uplifted.contains(unit_hash(id)) {
             continue;
         }
@@ -965,9 +969,16 @@ fn prune_deps_units(
         tracing::debug!(unit = %id, "removing unit");
         let mut removed_any = false;
         for file in files {
-            if let Some(len) = target.delete(file)? {
-                report.removed_bytes += len;
-                removed_any = true;
+            match target.delete(file) {
+                Ok(Some(len)) => {
+                    report.removed_bytes += len;
+                    removed_any = true;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    report.failures.push(failure(file, &e));
+                    continue 'units;
+                }
             }
         }
         // Only a unit this pass removed loses its fingerprint; one whose files were all already
@@ -1030,9 +1041,13 @@ fn prune_build_dirs(
             continue;
         }
         tracing::debug!(dir = %dir.display(), "removing build-script dir");
-        if let Some(bytes) = target.delete(&dir)? {
-            report.removed_bytes += bytes;
-            report.removed_build_dirs += 1;
+        match target.delete(&dir) {
+            Ok(Some(bytes)) => {
+                report.removed_bytes += bytes;
+                report.removed_build_dirs += 1;
+            }
+            Ok(None) => {}
+            Err(e) => report.failures.push(failure(&dir, &e)),
         }
     }
     Ok(())
@@ -1819,6 +1834,35 @@ mod tests {
                 assert!(old.exists());
                 assert!(!release_old.exists());
             }
+        }
+
+        #[test]
+        fn a_failed_unit_does_not_stop_the_next_unit_in_the_profile() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let used = t.lib("used-00000000000000aa", "used.rs", HOUR);
+            t.lib("old-00000000000000bb", "old.rs", 48 * HOUR);
+            // The deps unit fails before the pass reaches the examples unit.
+            let examples = t.target().join("debug/examples");
+            fs::create_dir_all(&examples).unwrap();
+            let next = examples.join("example-00000000000000cc");
+            fs::write(&next, b"example").unwrap();
+            age_file(&next, 48 * HOUR);
+            t.record(&[used]);
+            fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o555)).unwrap();
+            if fs::write(t.deps().join("probe"), b"").is_ok() {
+                // Root can write to a read-only directory.
+                fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+
+            let report = t.prune();
+            fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert!(!next.exists());
+            assert_eq!(report.removed_units, 1);
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(report.failures[0].contains("old-00000000000000bb"));
         }
 
         #[test]
