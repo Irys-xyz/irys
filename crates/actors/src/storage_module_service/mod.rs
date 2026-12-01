@@ -606,14 +606,19 @@ impl StorageModuleServiceInner {
                 .await?;
         }
         self.warn_if_assigned_without_mining(&modules);
+        let startup = applied.is_some();
         if let Some(applied) = applied {
             let _ = applied.send(());
         }
 
-        // After assignments settle: best-effort gap-scan + index backfill for every
-        // local SM on a data ledger. Do not fail membership updates if heal hard-
-        // errors (channel closed); periodic retry picks up via needs_retry.
+        // After assignments settle: gap-scan + index backfill for every local
+        // SM on a data ledger. Startup keeps hard errors fatal; later updates
+        // retry periodically.
         if let Err(e) = self.run_index_heal().await {
+            if startup {
+                error!("startup data-index heal failed: {e:?}");
+                return Err(e);
+            }
             error!("index heal after partition assignment failed: {e:?}");
             self.index_heal_needs_retry = true;
         }
@@ -1118,23 +1123,10 @@ impl StorageModuleService {
         tracing::info!("starting StorageModule Service");
         let _lanes = self.inner.spawn_disk_lanes();
 
-        // Soft-skips per-SM issues; only migration channel closed is fatal.
-        // Inner holds a Shutdown clone so migrate bails mid-heal without a cancel param.
-        if let Err(e) = self.inner.run_index_heal().await {
-            error!("startup data-index heal failed: {e:?}");
-            return Err(e);
-        }
-        #[cfg(test)]
-        if self.inner.heal_probe.is_some() {
-            // Startup heal on a clean tree clears the retry flag. The probe
-            // measures the periodic arm, so the flag has to stay set.
-            self.inner.index_heal_needs_retry = true;
-        }
-
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.tick().await; // Skip first immediate tick
         let mut heal_interval = tokio::time::interval(INDEX_HEAL_RETRY_INTERVAL);
-        heal_interval.tick().await; // Skip first immediate (startup already healed)
+        heal_interval.tick().await; // Skip the first immediate tick: the startup assignment update runs the first heal
 
         loop {
             tokio::select! {
@@ -1226,10 +1218,13 @@ mod assignment_reset_tests {
         BlockIndex, BlockTree, BlockTreeReadGuard, PackingParams, StorageModule, StorageModuleInfo,
         block_index_guard::BlockIndexReadGuard,
     };
-    use irys_testing_utils::{new_mock_signed_header, utils::TempDirBuilder};
+    use irys_testing_utils::{
+        IrysBlockHeaderTestExt as _, new_mock_signed_header, utils::TempDirBuilder,
+    };
     use irys_types::{
-        Config, ConsensusConfig, ConsensusOptions, DataLedger, H256, NodeConfig, NodeMode,
-        PartitionChunkOffset, ii, partition::PartitionAssignment, partition_chunk_offset_ie,
+        Config, ConsensusConfig, ConsensusOptions, DataLedger, H256, LedgerIndexItem, NodeConfig,
+        NodeMode, PartitionChunkOffset, ii, partition::PartitionAssignment,
+        partition_chunk_offset_ie,
     };
     use std::{
         sync::{
@@ -3528,6 +3523,72 @@ mod assignment_reset_tests {
         );
     }
 
+    #[tokio::test]
+    async fn startup_update_returns_error_when_index_heal_fails() {
+        let mut harness = open_harness(Some(DataLedger::Publish.into()), |config| {
+            let ConsensusOptions::Custom(consensus) = &mut config.consensus else {
+                panic!("custom consensus")
+            };
+            consensus.block_migration_depth = 0;
+        });
+
+        let mut genesis = new_mock_signed_header();
+        genesis.height = 0;
+        genesis.data_ledgers[DataLedger::Publish].total_chunks = 1;
+        genesis.test_sign();
+        let consensus = harness.inner.config.consensus.clone();
+        *harness.inner.block_tree.write() = BlockTree::new(&genesis, consensus);
+
+        let block_index = harness.inner.block_index.read();
+        block_index.truncate_to_height(0).expect("truncate index");
+        block_index
+            .push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: epoch_hash(0),
+                    num_ledgers: 1,
+                    ledgers: vec![LedgerIndexItem {
+                        total_chunks: 1,
+                        tx_root: H256::zero(),
+                        ledger: DataLedger::Publish,
+                    }],
+                },
+                0,
+            )
+            .expect("index item");
+
+        let (_migration_tx, migration_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(std::mem::replace(
+            &mut harness.receivers.chunk_migration,
+            migration_rx,
+        ));
+
+        let assignments = Arc::new(vec![
+            harness.module.partition_assignment().expect("assignment"),
+        ]);
+        let (applied, applied_rx) = tokio::sync::oneshot::channel();
+        let error = harness
+            .inner
+            .handle_partition_assignments_update(
+                UnindexedUpdate {
+                    assignments,
+                    epoch_height: 0,
+                    epoch_block_hash: epoch_hash(0),
+                    in_sync: false,
+                },
+                Some(applied),
+            )
+            .await
+            .expect_err("startup heal failure");
+
+        applied_rx.await.expect("startup update applied");
+        assert!(
+            error
+                .to_string()
+                .contains("Unable to index storage module chunks"),
+            "{error:?}"
+        );
+    }
+
     /// Drive `start` until two periodic heals have begun. Returns how many
     /// 1s-arm runs happened after the first pass returned.
     async fn fast_ticks_between_heal_passes(hold: Duration) -> u64 {
@@ -3541,6 +3602,7 @@ mod assignment_reset_tests {
         // No module, so the loop does not start a disk-lane thread.
         harness.inner.storage_modules.write().unwrap().clear();
         harness.inner.heal_probe = Some(Arc::clone(&probe));
+        harness.inner.index_heal_needs_retry = true;
         let Harness {
             _tmp,
             _shutdown_tx,
