@@ -758,7 +758,13 @@ fn closure_of_uplifted(
 
     let unit_dirs: Vec<String> = match read_real_dir(&fingerprints) {
         Ok(Some(entries)) => entries
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|entry| match entry {
+                Ok(entry) => entry.file_name().into_string().ok(),
+                Err(_) => {
+                    *unread = true;
+                    None
+                }
+            })
             .collect(),
         // The directory disappeared after the metadata check. Keep the roots.
         Ok(None) => return Some(roots.into_iter().collect()),
