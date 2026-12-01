@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796121110023,
+  "lastUpdate": 1796144045903,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -24883,6 +24883,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000098,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e2c927bdfe0025ce640122b49c57992b16ee4895",
+          "message": "fix(p2p,cache): bound replica custody, make re-announce metadata-only, and harden chunk announce hot path (#1869)\n\n* fix(p2p,cache): bound replica custody, make re-announce metadata-only, and harden chunk announce hot path\n\nCloses #1859.\n\n- Avoid 256 KiB MDBX body reads during custody re-announcement by looking up announcement metadata from CachedDataRoots + CachedChunksIndex and sending metadata-only GossipBroadcastDataV2::ChunkAnnouncement messages.\n- Bound ReplicaCustody hold time (30m TTL) with a CacheFull pressure fallback (evicting oldest held unprotected bodies only when cache remains >= max_cache_size_bytes), release slots whose remote assignees all return 404 during rolling upgrades, and raise HOLD_ONLY_INTERVAL from 30s to 300s.\n- Defer 404-fallback JSON serialization in ChunkBroadcastMode::Announce via LazyPreserialized (OnceLock) and move broadcast_batch_throttle_interval sleep inside the peer-batch loop.\n- Offload /gossip/v2/chunk_announce and /gossip/v2/chunk_fetch onto actix_web::web::block (acquiring serve_permits before queueing), jitter nonzero chunk_fetch_delay_ms, and preserve RateLimited sources for retry across fetch rounds.\n\n* fix(p2p,cache): address custody and chunk announce audit findings\n\nAddresses CA-01 through CA-04, CA-06 through CA-10, CA-12, and CA-13:\n- Drop 404 early-release fallback so 404 attests nothing (CA-01)\n- Exempt unknown-placement bodies from custody hold TTL and evict them after known-placement bodies under pressure (CA-02)\n- Rotate rate-limited fetch sources to the back of the backlog instead of stalling waiting announcers (CA-03)\n- Share a single pass Instant across HoldOnly cadence, hold tracking, and re-announcement (CA-04)\n- Reorder Reclaim tail to prune before announcing, walk pressure candidates until budget commits, clear hold tracking per committed batch with updated_at tracking, and fix tally accounting (CA-06..CA-10)\n- Update stale custody comments and add unit/integration test coverage (CA-12, CA-13)\n\n* fix(cache): address CodeRabbit review feedback on custody tally, HoldOnly cadence, and pressure loop\n\n- Track write-time migration skips separately in PruneTally::unplaced_unmigrated so unplaced_kept() excludes them while retaining proof-vetoed skips\n- Allow HoldOnly passes to run when an earlier announcement (e.g. from Reclaim) becomes due instead of stalling for a full HOLD_ONLY_INTERVAL\n- Re-read cache occupancy before each pressure eviction batch so concurrent reclamation stops eviction as soon as occupancy drops below max_cache_size_bytes\n\n* chore(cache): use checked_div in pressure eviction loop",
+          "timestamp": "2026-12-01T08:35:11-08:00",
+          "tree_id": "f43306b35f2b91c330af582bd34505c6c98bf8d2",
+          "url": "https://github.com/Irys-xyz/irys/commit/e2c927bdfe0025ce640122b49c57992b16ee4895"
+        },
+        "date": 1796144042174,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007937,
+            "range": "± 0.000494",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.087372,
+            "range": "± 0.008476",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.832381,
+            "range": "± 0.069624",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.301565,
+            "range": "± 0.313272",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.066365,
+            "range": "± 0.001644",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 662.403996,
+            "range": "± 29.874989",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 850.983581,
+            "range": "± 48.807265",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.089861,
+            "range": "± 0.000647",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 906.985023,
+            "range": "± 7.049254",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1178.602729,
+            "range": "± 5.408537",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026361,
+            "range": "± 0.001905",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.441663,
+            "range": "± 0.757852",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.159363,
+            "range": "± 1.47518",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000098,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
