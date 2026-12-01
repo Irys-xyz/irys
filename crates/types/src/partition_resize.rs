@@ -127,6 +127,14 @@ impl Fission {
             "partition resize ingress target must be nonzero"
         );
         ensure!(
+            self.entropy_packing_iterations >= config.entropy_packing_iterations,
+            "fission packing iterations ({}) must not be below the legacy count ({})",
+            self.entropy_packing_iterations,
+            config.entropy_packing_iterations
+        );
+        // Config validation does not reject a zero legacy count, so zero stays
+        // invalid even when it is not below that count.
+        ensure!(
             self.entropy_packing_iterations > 0,
             "partition resize packing iterations must be nonzero"
         );
@@ -320,6 +328,52 @@ mod tests {
             ..Fission::proposed(UnixTimestamp::from_secs(0))
         };
         assert!(fission.validate(&ConsensusConfig::mainnet()).is_err());
+    }
+
+    /// A positive count still fails when it is under the pre-Fission count.
+    #[test]
+    fn fission_rejects_packing_iterations_below_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let legacy = config.entropy_packing_iterations;
+        let below = legacy - 1;
+        let fission = Fission {
+            entropy_packing_iterations: below,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        let err = fission
+            .validate(&config)
+            .expect_err("packing iterations below the legacy count must be rejected");
+        let message = format!(
+            "fission packing iterations ({below}) must not be below the legacy count ({legacy})"
+        );
+        assert!(err.to_string().contains(&message), "{err}");
+    }
+
+    #[test]
+    fn fission_accepts_packing_iterations_equal_to_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let fission = Fission {
+            entropy_packing_iterations: config.entropy_packing_iterations,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        fission
+            .validate(&config)
+            .expect("packing iterations equal to the legacy count must pass");
+    }
+
+    #[test]
+    fn fission_accepts_packing_iterations_above_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let fission = Fission {
+            entropy_packing_iterations: config
+                .entropy_packing_iterations
+                .checked_add(1)
+                .expect("legacy packing iterations plus 1 fits in u32"),
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        fission
+            .validate(&config)
+            .expect("packing iterations above the legacy count must pass");
     }
 
     #[test]

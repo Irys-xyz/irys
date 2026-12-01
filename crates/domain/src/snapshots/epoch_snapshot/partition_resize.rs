@@ -152,14 +152,18 @@ mod tests {
         c.difficulty_adjustment.difficulty_adjustment_interval = 4;
         c.difficulty_adjustment.block_time = 1;
         c.epoch.capacity_scalar = 0; // Isolate the one-time baseline from the reserve policy.
+        // Above the testing count so a branch that ignores activation cannot pass.
+        let fission_iterations = c
+            .entropy_packing_iterations
+            .checked_add(7)
+            .expect("legacy packing iterations plus 7 fits in u32");
         c.hardforks.fission = Some(Fission {
             activation_timestamp: UnixTimestamp::from_secs(10),
             partition_chunks: 40,
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
-            // 7 differs from the testing config so a branch that ignores activation cannot pass.
-            entropy_packing_iterations: 7,
+            entropy_packing_iterations: fission_iterations,
         });
         let mut snapshot = EpochSnapshot {
             config: Config::new_with_random_peer_id(node),
@@ -444,16 +448,14 @@ mod tests {
     fn stamp_follows_branch_activation() -> Result<()> {
         let base = parent_with_pledge();
         let legacy = PartitionPacking::legacy(&base.config.consensus);
-        // The fixture's 7 must not collide with the testing config, or both branches look the same.
-        assert_ne!(legacy, PartitionPacking::Sha256Matrix { iterations: 7 });
+        let fission = fission_packing(&base.config.consensus);
+        // The fixture count must differ from legacy, or both branches look the same.
+        assert_ne!(legacy, fission);
 
         let mut activated = base.clone();
         activated.activate_partition_resize(&activation())?;
         activated.assign_partition_hashes_to_pledges();
-        assert_eq!(
-            sole_capacity(&activated).packing,
-            PartitionPacking::Sha256Matrix { iterations: 7 }
-        );
+        assert_eq!(sole_capacity(&activated).packing, fission);
 
         let mut inactive = base;
         inactive.assign_partition_hashes_to_pledges();
@@ -523,9 +525,19 @@ mod tests {
 
         assert_eq!(
             snapshot.partition_assignments.capacity_partitions[&hash].packing,
-            PartitionPacking::Sha256Matrix { iterations: 7 }
+            fission_packing(&snapshot.config.consensus)
         );
         Ok(())
+    }
+
+    fn fission_packing(config: &ConsensusConfig) -> PartitionPacking {
+        PartitionPacking::Sha256Matrix {
+            iterations: config
+                .hardforks
+                .fission
+                .expect("fixture configures fission")
+                .entropy_packing_iterations,
+        }
     }
 
     /// Hash, miner, and packing for every assignment. A hash in both maps is a bug.
@@ -590,17 +602,24 @@ mod tests {
         // A zero scalar adds no capacity. The override is the pre-E partition.
         c.epoch.capacity_scalar = 0;
         c.epoch.num_capacity_partitions = Some(1);
+        // Above the testing count so a legacy stamp cannot satisfy the Fission assertions.
+        let fission_iterations = c
+            .entropy_packing_iterations
+            .checked_add(7)
+            .expect("legacy packing iterations plus 7 fits in u32");
         c.hardforks.fission = Some(Fission {
             activation_timestamp: UnixTimestamp::from_secs(10),
             partition_chunks: 40,
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
-            entropy_packing_iterations: 7,
+            entropy_packing_iterations: fission_iterations,
         });
         let config = Config::new_with_random_peer_id(node);
         let legacy = PartitionPacking::legacy(&config.consensus);
-        let fission = PartitionPacking::Sha256Matrix { iterations: 7 };
+        let fission = PartitionPacking::Sha256Matrix {
+            iterations: fission_iterations,
+        };
         assert_ne!(legacy, fission);
 
         let miner_before = IrysAddress::from([1; 20]);
@@ -663,7 +682,7 @@ mod tests {
                 .expect("E activates partition resize")
                 .params
                 .entropy_packing_iterations,
-            7
+            fission_iterations
         );
         let at_e = assignment_records(&live);
         for (hash, (miner, packing)) in &pre_e {
