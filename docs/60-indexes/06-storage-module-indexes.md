@@ -165,6 +165,13 @@ records a trusted assigned height, it keeps the higher of the existing
 height and the epoch height. The trusted height never decreases, so the
 guard keeps working after a restart.
 
+A store that does not wait for the block index (gaining a ledger, or a
+placement on a drive that records no partition) can record the height of
+an epoch that is not indexed yet. If a reorg then drops that epoch block,
+the drive waits until the new fork reaches the same epoch height. Epoch
+heights are fixed, so the new fork's epoch block is at that height and
+the wait lasts only until that block.
+
 A slot exit, a release, or a reset that replaces a recorded partition
 runs only once its epoch block is in the block index, so a restart
 restores that epoch and asks for the same move. Until then the drive is
