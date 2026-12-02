@@ -16,6 +16,9 @@ use crate::utils::IrysNodeTest;
 
 const SECONDS_TO_WAIT: usize = 30;
 const NUM_SUBMODULES: usize = 5;
+/// Enough drives that the genesis miner holds at least three capacity
+/// partitions (the other four take one data-ledger slot each).
+const NUM_SUBMODULES_WITH_CAPACITY: usize = 8;
 const NUM_BLOCKS_IN_EPOCH: u64 = 3;
 const MIGRATION_DEPTH: u32 = 2;
 
@@ -74,10 +77,12 @@ fn write_submodule_paths(base: &Path, paths: &[PathBuf]) -> eyre::Result<()> {
 /// was wiped and packed again holds entropy there, not these bytes.
 const SENTINEL: [u8; 32] = [0x5A; 32];
 
-/// A genesis node with five drives, mined through two epochs with every drive
-/// packed and the [`SENTINEL`] chunk stored. Returns the node, its base
-/// directory, the configured paths and what each drive holds.
-async fn mined_node() -> eyre::Result<(
+/// A genesis node with `num_submodules` drives, mined through two epochs with
+/// every drive packed and the [`SENTINEL`] chunk stored. Returns the node, its
+/// base directory, the configured paths and what each drive holds.
+async fn mined_node(
+    num_submodules: usize,
+) -> eyre::Result<(
     IrysNodeTest<IrysNodeCtx>,
     PathBuf,
     Vec<PathBuf>,
@@ -90,7 +95,7 @@ async fn mined_node() -> eyre::Result<(
     let node = IrysNodeTest::new_genesis(config);
     let base = node.cfg.base_directory.clone();
     let paths =
-        StorageSubmodulesConfig::load_for_test(base.clone(), NUM_SUBMODULES)?.submodule_paths;
+        StorageSubmodulesConfig::load_for_test(base.clone(), num_submodules)?.submodule_paths;
     let node = node
         .start_and_wait_for_packing("GENESIS", SECONDS_TO_WAIT)
         .await;
@@ -118,7 +123,7 @@ async fn mined_node() -> eyre::Result<(
     .await;
 
     let before = drive_states(&node, &paths);
-    assert_eq!(before.len(), NUM_SUBMODULES, "{before:#?}");
+    assert_eq!(before.len(), num_submodules, "{before:#?}");
     for (path, state) in &before {
         assert!(
             state.partition_hash.is_some(),
@@ -219,22 +224,28 @@ fn assert_unchanged(
 async fn restart_with_edited_paths(
     edit: impl FnOnce(&[PathBuf]) -> Vec<PathBuf>,
 ) -> eyre::Result<()> {
-    restart_with_edited_paths_after_stop(edit, |_, _, _| Ok(()), PackingParamsComparison::Exact)
-        .await
+    restart_with_edited_paths_after_stop(
+        NUM_SUBMODULES,
+        |paths, _| edit(paths),
+        |_, _, _| Ok(()),
+        PackingParamsComparison::Exact,
+    )
+    .await
 }
 
 async fn restart_with_edited_paths_after_stop(
-    edit: impl FnOnce(&[PathBuf]) -> Vec<PathBuf>,
+    num_submodules: usize,
+    edit: impl FnOnce(&[PathBuf], &BTreeMap<PathBuf, DriveState>) -> Vec<PathBuf>,
     after_stop: impl FnOnce(&Path, &[PathBuf], &mut BTreeMap<PathBuf, DriveState>) -> eyre::Result<()>,
     packing_params_comparison: PackingParamsComparison,
 ) -> eyre::Result<()> {
-    let (node, base, paths_before, mut before) = mined_node().await?;
+    let (node, base, paths_before, mut before) = mined_node(num_submodules).await?;
     let chain_id = node.node_ctx.config.consensus.chain_id;
     let genesis_hash = node.node_ctx.genesis_hash;
 
     let stopped = node.stop().await;
     after_stop(&base, &paths_before, &mut before)?;
-    let paths_after = edit(&paths_before);
+    let paths_after = edit(&paths_before, &before);
     let removed_files: Vec<_> = paths_before
         .iter()
         .filter(|path| !paths_after.contains(path))
@@ -313,7 +324,7 @@ fn files_under(dir: &Path) -> eyre::Result<BTreeMap<PathBuf, Vec<u8>>> {
 /// database lock outlives it in this harness.)
 #[test_log::test(tokio::test)]
 async fn heavy_restart_with_a_corrupt_drive_file_fails_naming_the_drive() -> eyre::Result<()> {
-    let (node, base, paths, _before) = mined_node().await?;
+    let (node, base, paths, _before) = mined_node(NUM_SUBMODULES).await?;
 
     let stopped = node.stop().await;
     let corrupt = paths[1].clone();
@@ -358,47 +369,96 @@ async fn heavy_restart_with_a_path_removed_changes_no_drive() -> eyre::Result<()
     .await
 }
 
+/// Rewrites a drive's packing file in the v1 format older releases wrote: no
+/// version, chain id, genesis hash or assigned height, and the given
+/// `last_updated_height`. Records the new file in `before`.
+fn rewrite_as_v1(
+    base: &Path,
+    path: &Path,
+    last_updated_height: impl FnOnce(Option<u64>) -> Option<u64>,
+    before: &mut BTreeMap<PathBuf, DriveState>,
+) -> eyre::Result<()> {
+    let params_path = base.join(path).join(PACKING_PARAMS_FILE_NAME);
+    let mut params = PackingParams::from_toml(&params_path)?;
+    params.version = None;
+    params.chain_id = None;
+    params.genesis_hash = None;
+    params.assigned_height = None;
+    params.last_updated_height = last_updated_height(params.last_updated_height);
+    params.write_to_disk(&params_path)?;
+
+    let written = PackingParams::from_toml(&params_path)?;
+    assert_eq!(written.version, None, "{path:?} was not written as v1");
+    let old = before.get_mut(path).expect("every drive was recorded");
+    old.packing_params = std::fs::read(&params_path)?;
+    old.parsed_packing_params = written;
+    Ok(())
+}
+
 /// Legacy v1 drive files remain assigned when one configured path is removed.
 #[test_log::test(tokio::test)]
 async fn heavy_restart_with_v1_drive_files_and_a_path_removed_changes_no_drive() -> eyre::Result<()>
 {
-    let rewrite_as_v1 = |base: &Path,
-                         paths: &[PathBuf],
-                         before: &mut BTreeMap<PathBuf, DriveState>|
-     -> eyre::Result<()> {
-        for (index, path) in paths.iter().enumerate() {
-            let params_path = base.join(path).join(PACKING_PARAMS_FILE_NAME);
-            let mut params = PackingParams::from_toml(&params_path)?;
-            let previous_height = params
-                .last_updated_height
-                .expect("v2 packing params have an assignment height");
-            params.version = None;
-            params.chain_id = None;
-            params.genesis_hash = None;
-            params.assigned_height = None;
-            params.last_updated_height = match index % 3 {
-                0 => None,
-                1 => Some(previous_height),
-                _ => Some(1_000_000),
-            };
-            params.write_to_disk(&params_path)?;
-
-            let written = PackingParams::from_toml(&params_path)?;
-            assert_eq!(written.version, None, "{path:?} was not written as v1");
-            let old = before.get_mut(path).expect("every drive was recorded");
-            old.packing_params = std::fs::read(&params_path)?;
-            old.parsed_packing_params = written;
-        }
-        Ok(())
-    };
-
     restart_with_edited_paths_after_stop(
-        |paths| {
+        NUM_SUBMODULES,
+        |paths, _| {
             let mut kept = paths.to_vec();
             kept.remove(1);
             kept
         },
-        rewrite_as_v1,
+        |base, paths, before| {
+            for (index, path) in paths.iter().enumerate() {
+                rewrite_as_v1(
+                    base,
+                    path,
+                    |height| match index % 3 {
+                        0 => None,
+                        1 => Some(height.expect("v2 packing params have a height")),
+                        _ => Some(1_000_000),
+                    },
+                    before,
+                )?;
+            }
+            Ok(())
+        },
+        PackingParamsComparison::AllowV2Stamp,
+    )
+    .await
+}
+
+/// Three capacity drives or more, v1 files with no height, and the drive that
+/// holds the lowest capacity partition hash removed. Placement that walked
+/// capacity partitions in hash order and stopped at the first one no drive
+/// holds left every later capacity drive unassigned, and opening it wiped it.
+#[test_log::test(tokio::test)]
+async fn heavy_restart_with_the_first_capacity_drive_removed_changes_no_drive() -> eyre::Result<()>
+{
+    restart_with_edited_paths_after_stop(
+        NUM_SUBMODULES_WITH_CAPACITY,
+        |paths, before| {
+            let mut capacity: Vec<_> = before
+                .iter()
+                .filter(|(_, state)| state.parsed_packing_params.ledger.is_none())
+                .map(|(path, state)| (state.partition_hash, path.clone()))
+                .collect();
+            capacity.sort();
+            assert!(
+                capacity.len() >= 3,
+                "two capacity drives or more follow the removed one: {before:#?}"
+            );
+            let removed = &capacity[0].1;
+            paths
+                .iter()
+                .filter(|path| *path != removed)
+                .cloned()
+                .collect()
+        },
+        |base, paths, before| {
+            for path in paths {
+                rewrite_as_v1(base, path, |_| None, before)?;
+            }
+            Ok(())
+        },
         PackingParamsComparison::AllowV2Stamp,
     )
     .await
