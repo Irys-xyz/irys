@@ -2640,7 +2640,7 @@ mod tests {
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = open_or_create_db(
             path.path(),
-            IrysTables::ALL,
+            ConsensusTables::ALL,
             DatabaseArguments::irys_testing().unwrap(),
         )
         .unwrap();

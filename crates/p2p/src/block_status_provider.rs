@@ -652,10 +652,8 @@ mod tests {
         let tmp_dir = TempDirBuilder::new()
             .prefix("block-status-provider-test-")
             .build();
-        let db_env =
-            open_or_create_irys_consensus_data_db(tmp_dir.path(), DbSyncMode::UtterlyNoSync)
-                .expect("to open consensus db");
-        let db = DatabaseProvider(Arc::new(db_env));
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))
+            .expect("to open test db");
         let mut node_config = NodeConfig::testing();
         node_config.consensus.get_mut().block_tree_depth = BLOCK_TREE_DEPTH;
         node_config.consensus.get_mut().block_migration_depth = BLOCK_MIGRATION_DEPTH;

@@ -19,8 +19,8 @@ use irys_domain::ExecutionPayloadCache;
 use irys_domain::execution_payload_cache::PayloadBodyMismatchError;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    BlockBody, BlockHash, DataLedger, EvmBlockHash, H256, IrysBlockHeader,
-    IrysTransactionResponse, PeerNetworkError, SealedBlock, SendTraced as _, SystemLedger, Traced,
+    BlockBody, BlockHash, DataLedger, EvmBlockHash, H256, IrysBlockHeader, IrysTransactionResponse,
+    PeerNetworkError, SealedBlock, SendTraced as _, SystemLedger, Traced,
 };
 use lru::LruCache;
 use reth::revm::primitives::B256;
