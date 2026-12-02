@@ -1405,22 +1405,24 @@ impl DataSyncServiceInner {
                 }
                 if error.is_peer_fault() {
                     self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
+                } else if matches!(error, DeliveryError::UnconfirmedPacking(_)) {
+                    // A packing miss while syncing is a deferred judgment, not
+                    // a node failure. Every honest chunk can miss during
+                    // catch-up, so this is not an error. The peer is not
+                    // asked again for this offset until the retry backs off.
+                    orchestrator.on_ingressed_chunk_unconfirmed(chunk_offset, peer_addr)?;
+                    debug!(
+                        storage_module.id = storage_module_id,
+                        chunk.offset = %chunk_offset,
+                        peer.address = %peer_addr,
+                        "peer chunk packing is unconfirmed while syncing; retrying the offset: {error}"
+                    );
+                    return Ok(());
                 } else {
                     // The peer delivered valid bytes as far as the network is
                     // concerned; local ingress/database pressure must not
                     // penalize that peer, but the offset remains unresolved.
                     orchestrator.requeue_after_local_write_failure(chunk_offset)?;
-                    // A packing miss while syncing is a deferred judgment, not
-                    // a node failure. Every honest chunk can miss during
-                    // catch-up, so this is not an error.
-                    if matches!(error, DeliveryError::UnconfirmedPacking(_)) {
-                        debug!(
-                            storage_module.id = storage_module_id,
-                            chunk.offset = %chunk_offset,
-                            "peer chunk packing is unconfirmed while syncing; retrying the offset: {error}"
-                        );
-                        return Ok(());
-                    }
                 }
                 return Err(eyre::eyre!(
                     "data sync did not accept the peer body before durable write: {error}"
@@ -4154,16 +4156,11 @@ mod peer_chunk_validation_tests {
         apply: eyre::Result<()>,
     }
 
+    /// The caller marks the offset requested first.
     async fn deliver_and_apply(
         harness: &mut PackingMissHarness,
         chunk: ChunkFormat,
     ) -> DeliveryOutcome {
-        mark_requested(
-            &mut harness.inner,
-            harness.sm.id,
-            harness.offset,
-            harness.peer,
-        );
         harness
             .inner
             .on_chunk_completed(harness.sm.id, harness.offset, harness.peer, chunk)
@@ -4218,11 +4215,32 @@ mod peer_chunk_validation_tests {
     }
 
     /// A packing miss while syncing: break this by blaming the peer, by
-    /// unpacking the body, or by leaving the offset requested.
+    /// unpacking the body, by asking the same peer again at once, or by
+    /// clearing the offset's earlier exclusions.
     #[tokio::test]
     async fn packing_miss_while_syncing_requeues_without_blaming_the_peer() {
         let mut harness = packing_miss_harness(true);
         let health_before = peer_health(&harness.inner, harness.peer);
+        let faulted_peer = IrysAddress::repeat_byte(0xB2);
+        mark_requested(
+            &mut harness.inner,
+            harness.sm.id,
+            harness.offset,
+            harness.peer,
+        );
+        let orchestrator = harness
+            .inner
+            .chunk_orchestrators
+            .get_mut(&harness.sm.id)
+            .expect("orchestrator");
+        orchestrator.add_peer(harness.peer);
+        orchestrator.add_peer(faulted_peer);
+        orchestrator
+            .chunk_requests
+            .get_mut(&harness.offset)
+            .expect("requested offset")
+            .excluded
+            .insert(faulted_peer);
         let outcome =
             deliver_and_apply(&mut harness, ChunkFormat::Packed(mismatched_packed_chunk())).await;
         assert!(
@@ -4242,10 +4260,18 @@ mod peer_chunk_validation_tests {
             .expect("retrying an unconfirmed packing is not a failure");
         let request =
             &harness.inner.chunk_orchestrators[&harness.sm.id].chunk_requests[&harness.offset];
-        assert!(matches!(request.request_state, ChunkRequestState::Pending));
         assert!(
-            !request.excluded.contains(&harness.peer),
-            "the peer stays eligible"
+            matches!(request.request_state, ChunkRequestState::Delayed { .. }),
+            "every peer is excluded, so the retry backs off: {:?}",
+            request.request_state
+        );
+        assert!(
+            request.excluded.contains(&harness.peer),
+            "the peer is not asked again for this offset before the backoff"
+        );
+        assert!(
+            request.excluded.contains(&faulted_peer),
+            "an earlier exclusion survives"
         );
         assert_eq!(peer_health(&harness.inner, harness.peer).0, 0);
         assert_eq!(peer_health(&harness.inner, harness.peer).1, 0);
@@ -4258,6 +4284,12 @@ mod peer_chunk_validation_tests {
     async fn packing_miss_while_not_syncing_is_a_peer_fault() {
         let mut harness = packing_miss_harness(false);
         let health_before = peer_health(&harness.inner, harness.peer);
+        mark_requested(
+            &mut harness.inner,
+            harness.sm.id,
+            harness.offset,
+            harness.peer,
+        );
         let outcome =
             deliver_and_apply(&mut harness, ChunkFormat::Packed(mismatched_packed_chunk())).await;
         assert!(!outcome.unconfirmed_packing, "{}", outcome.message);
@@ -4290,6 +4322,12 @@ mod peer_chunk_validation_tests {
             data_size: 32,
             ..UnpackedChunk::default()
         };
+        mark_requested(
+            &mut harness.inner,
+            harness.sm.id,
+            harness.offset,
+            harness.peer,
+        );
         let outcome = deliver_and_apply(&mut harness, ChunkFormat::Unpacked(short)).await;
         assert!(!outcome.unconfirmed_packing, "{}", outcome.message);
         assert!(outcome.peer_fault, "{}", outcome.message);
