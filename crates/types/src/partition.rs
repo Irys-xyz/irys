@@ -22,6 +22,27 @@ pub struct PartitionAssignment {
     pub packing: PartitionPacking,
 }
 
+/// The values entropy is a function of, apart from the chunk offset and the
+/// chain id: partition hash, miner address and packing. Ledger and slot are
+/// not part of it. Bytes packed for one identity are wrong for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntropyIdentity {
+    pub partition_hash: PartitionHash,
+    pub miner_address: IrysAddress,
+    pub packing: PartitionPacking,
+}
+
+impl PartitionAssignment {
+    /// The entropy identity this assignment's packed bytes belong to.
+    pub fn entropy_identity(&self) -> EntropyIdentity {
+        EntropyIdentity {
+            partition_hash: self.partition_hash,
+            miner_address: self.miner_address,
+            packing: self.packing,
+        }
+    }
+}
+
 impl Default for PartitionAssignment {
     fn default() -> Self {
         Self {
@@ -53,5 +74,35 @@ mod tests {
         let json = serde_json::to_string(&assignment).expect("serialize");
         let parsed: PartitionAssignment = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, assignment);
+    }
+
+    #[test]
+    fn entropy_identity_is_hash_miner_and_packing() {
+        let assignment = PartitionAssignment {
+            partition_hash: H256::repeat_byte(0x11),
+            miner_address: IrysAddress::repeat_byte(0x22),
+            ledger_id: None,
+            slot_index: None,
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: 66_000_000,
+            },
+        };
+        let identity = assignment.entropy_identity();
+        assert_eq!(identity.partition_hash, assignment.partition_hash);
+        assert_eq!(identity.miner_address, assignment.miner_address);
+        assert_eq!(identity.packing, assignment.packing);
+
+        let moved = PartitionAssignment {
+            ledger_id: Some(1),
+            slot_index: Some(4),
+            ..assignment
+        };
+        assert_eq!(moved.entropy_identity(), identity);
+
+        let repacked = PartitionAssignment {
+            packing: PartitionPacking::Sha256Matrix { iterations: 1 },
+            ..assignment
+        };
+        assert_ne!(repacked.entropy_identity(), identity);
     }
 }
