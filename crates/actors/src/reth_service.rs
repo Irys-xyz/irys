@@ -223,7 +223,8 @@ impl RethService {
                  is stuck",
                 ON_DISK_WAIT_LIMIT.as_secs(),
             );
-            if Instant::now() >= next_warning {
+            let now = Instant::now();
+            if now >= next_warning {
                 let reth_disk_tip = self
                     .handle
                     .reth_node
@@ -236,7 +237,7 @@ impl RethService {
                     waited_secs = waited.as_secs(),
                     "Waiting for Reth to write the confirmed block to disk before the block index takes it"
                 );
-                next_warning += ON_DISK_WAIT_WARN_INTERVAL;
+                next_warning = now + ON_DISK_WAIT_WARN_INTERVAL;
             }
             tokio::select! {
                 biased;

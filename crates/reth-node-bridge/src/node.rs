@@ -23,7 +23,7 @@ use std::future::IntoFuture as _;
 use std::net::SocketAddr;
 use std::{collections::HashSet, fmt::Formatter, sync::Arc};
 use std::{fmt::Debug, ops::Deref};
-use tracing::Instrument as _;
+use tracing::{Instrument as _, warn};
 
 use crate::{IrysRethNodeAdapter, unwind::unwind_to};
 
@@ -219,28 +219,31 @@ pub async fn run_node(
     .await
     {
         // Reth does not hold the block index tip: an unclean stop lost blocks Reth had made
-        // canonical but not yet written to disk. Payload repair runs after the startup
-        // fork-choice update and cannot fill this gap, so stop here with the operator fix.
+        // canonical but not yet written to disk, or Reth and the block index diverged.
+        // Payload repair runs after the startup fork-choice update and cannot fill this gap,
+        // so stop here with the operator fix.
         let msg = e.to_string();
         if msg.starts_with("Target block number") || msg.starts_with("Block hash not found") {
-            let reth_disk_tip_height = crate::snapshot::open_reth_db_read_only(
-                &node_config
-                    .reth_data_dir()
-                    .join(crate::snapshot::RETH_DB_DIR),
-            )
-            .and_then(|db| crate::snapshot::read_finish_checkpoint(&db))
-            .ok()
-            .flatten()
-            .map_or_else(|| "unknown".to_owned(), |height| height.to_string());
-            return Err(e.wrap_err(format!(
-                "Reth's database does not hold the Irys block index tip (height \
-                 {index_tip_height}, EVM block {latest_evm_block_hash}); Reth's highest block \
-                 on disk is {reth_disk_tip_height}. Reth made these blocks canonical but did not \
-                 write them to disk before the node stopped (crash, kill or power loss). Roll the \
-                 block index back to Reth's disk tip with `irys-cli rollback-blocks to-block \
-                 {reth_disk_tip_height}`, then restart; the node syncs the rest from its peers. If \
-                 the next start stops with this error at the same height, the block index holds \
-                 another fork there: roll back further."
+            let reth_db_path = node_config
+                .reth_data_dir()
+                .join(crate::snapshot::RETH_DB_DIR);
+            let reth_disk_tip_height = match crate::snapshot::open_reth_db_read_only(&reth_db_path)
+                .and_then(|db| crate::snapshot::read_finish_checkpoint(&db))
+            {
+                Ok(height) => height,
+                Err(db_err) => {
+                    warn!(
+                        path = %reth_db_path.display(),
+                        error = %db_err,
+                        "Failed to read Reth Finish checkpoint while formatting startup mismatch error"
+                    );
+                    None
+                }
+            };
+            return Err(e.wrap_err(format_reth_index_mismatch_error(
+                index_tip_height,
+                latest_evm_block_hash,
+                reth_disk_tip_height,
             )));
         }
         return Err(e);
@@ -361,6 +364,42 @@ pub async fn run_node(
     }
 
     Ok((handle, context))
+}
+
+/// Formats operator recovery guidance when Reth's database does not contain the Irys
+/// block index tip on startup.
+fn format_reth_index_mismatch_error(
+    index_tip_height: u64,
+    latest_evm_block_hash: B256,
+    reth_disk_tip_height: Option<u64>,
+) -> String {
+    match reth_disk_tip_height {
+        Some(tip) if tip < index_tip_height => format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
+             EVM block {latest_evm_block_hash}); Reth's highest block on disk is {tip}. Reth made \
+             these blocks canonical but did not write them to disk before the node stopped (crash, \
+             kill or power loss). Roll the block index back to Reth's disk tip with `irys-cli \
+             rollback-blocks to-block {tip}`, then restart; the node syncs the rest from its \
+             peers. If the next start stops with this error at height {tip}, the block index \
+             holds another fork there: roll back further to the last Irys block whose EVM hash \
+             exists in Reth."
+        ),
+        Some(tip) => format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
+             EVM block {latest_evm_block_hash}); Reth's highest block on disk is {tip}. Because \
+             Reth's disk tip is at or above the block index tip, the block index and Reth hold \
+             different forks there (or Reth is missing that EVM block). Roll the block index back \
+             with `irys-cli rollback-blocks to-block <height>` to the last Irys block whose EVM \
+             hash exists in Reth, then restart; the node syncs the rest from its peers."
+        ),
+        None => format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
+             EVM block {latest_evm_block_hash}); Reth's highest block on disk could not be read. \
+             Inspect Reth's database (and earlier warning logs), then roll the block index back \
+             with `irys-cli rollback-blocks to-block <height>` to the last Irys block whose EVM \
+             hash exists in Reth before restarting."
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -490,6 +529,36 @@ mod tests {
             assert!(
                 command.get_arguments().any(|arg| arg.get_id() == id),
                 "{id} is not an RpcServerArgs argument"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::reth_behind_index(100, Some(97), "irys-cli rollback-blocks to-block 97")]
+    #[case::reth_at_index_tip(100, Some(100), "irys-cli rollback-blocks to-block <height>")]
+    #[case::reth_ahead_of_index(100, Some(105), "irys-cli rollback-blocks to-block <height>")]
+    #[case::reth_tip_unreadable(100, None, "could not be read")]
+    fn reth_index_mismatch_error_gives_valid_rollback_guidance(
+        #[case] index_tip_height: u64,
+        #[case] reth_disk_tip_height: Option<u64>,
+        #[case] expected_fragment: &str,
+    ) {
+        let hash = B256::repeat_byte(0xAA);
+        let msg = format_reth_index_mismatch_error(index_tip_height, hash, reth_disk_tip_height);
+        assert!(
+            msg.contains(expected_fragment),
+            "expected {expected_fragment:?} in: {msg}"
+        );
+        assert!(
+            !msg.contains("to-block unknown"),
+            "must never suggest an invalid `to-block unknown` command: {msg}"
+        );
+        if let Some(tip) = reth_disk_tip_height
+            && tip >= index_tip_height
+        {
+            assert!(
+                !msg.contains(&format!("to-block {tip}")),
+                "must not suggest a no-op rollback to {tip} when index tip is {index_tip_height}: {msg}"
             );
         }
     }
