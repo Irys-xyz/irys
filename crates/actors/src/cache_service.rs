@@ -3004,6 +3004,9 @@ mod tests {
                 slot_index: Some(0),
                 miner_address: IrysAddress::random(),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &sm_config.consensus,
+                ),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -3456,6 +3459,9 @@ mod tests {
                         slot_index: Some(slot),
                         miner_address: local_address,
                         partition_hash: H256::repeat_byte(u8::try_from(slot)? + 7),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(
                         partition_chunk_offset_ii!(0, 7),
@@ -5132,6 +5138,9 @@ mod tests {
                 slot_index: Some(slot_index),
                 miner_address: IrysAddress::random(),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &sm_config.consensus,
+                ),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -5630,6 +5639,8 @@ mod tests {
                 recall_chunks: 1,
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
+                // `assigned_module_with_fission` builds its consensus with this count.
+                entropy_packing_iterations: 1,
             }
         });
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();

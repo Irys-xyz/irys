@@ -1326,6 +1326,9 @@ mod tests {
             miner_address: IrysAddress::ZERO,
             ledger_id: Some(ledger.into()),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }
     }
 
@@ -1382,6 +1385,9 @@ mod tests {
             miner_address: miner,
             ledger_id: None,
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }];
         assert!(matches!(
             count_assignments_by_ledger_type(miner, &assignments, DataLedger::Publish),
@@ -1418,6 +1424,9 @@ mod tests {
             miner_address: IrysAddress::ZERO,
             ledger_id: Some(ledger_id),
             slot_index: Some(slot_index),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }
     }
 
@@ -1427,6 +1436,9 @@ mod tests {
             miner_address: IrysAddress::ZERO,
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }
     }
 
@@ -1577,6 +1589,9 @@ mod tests {
                 miner_address: IrysAddress::ZERO,
                 ledger_id: Some(DataLedger::OneYear.get_id()),
                 slot_index: Some(2),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }],
             capacity_assignments: vec![capacity_assignment(3)],
             unassigned_partitions: vec![nonzero_hash(4)],
@@ -1597,7 +1612,18 @@ mod tests {
         keys.sort();
         assert_eq!(
             keys,
-            ["ledger_id", "miner_address", "partition_hash", "slot_index"]
+            [
+                "ledger_id",
+                "miner_address",
+                "packing",
+                "partition_hash",
+                "slot_index"
+            ]
+        );
+        assert_eq!(row["packing"]["format"], "sha256Matrix");
+        assert_eq!(
+            row["packing"]["iterations"],
+            irys_types::ConsensusConfig::testing().entropy_packing_iterations
         );
         // Capacity: same shape; nulls are present (not omitted).
         let capacity_row = &json["capacityAssignments"][0];
@@ -1609,7 +1635,18 @@ mod tests {
         capacity_keys.sort();
         assert_eq!(
             capacity_keys,
-            ["ledger_id", "miner_address", "partition_hash", "slot_index"]
+            [
+                "ledger_id",
+                "miner_address",
+                "packing",
+                "partition_hash",
+                "slot_index"
+            ]
+        );
+        assert_eq!(capacity_row["packing"]["format"], "sha256Matrix");
+        assert_eq!(
+            capacity_row["packing"]["iterations"],
+            irys_types::ConsensusConfig::testing().entropy_packing_iterations
         );
         // Unassigned entries are bare hash strings, not assignment objects.
         assert!(json["unassignedPartitions"][0].is_string());
@@ -1633,6 +1670,9 @@ mod tests {
                 miner_address: miner_a,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             },
         );
 

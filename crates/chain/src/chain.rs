@@ -2411,6 +2411,7 @@ impl IrysNode {
             &service_senders,
             &config,
             runtime_handle.clone(),
+            sync_state.clone(),
         );
 
         let mut services = Vec::new();

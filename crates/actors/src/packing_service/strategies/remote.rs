@@ -4,6 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
     Config, IrysAddress, PartitionChunkOffset, PartitionChunkRange, RemotePackingConfig, ii,
     partition::PartitionHash,
@@ -56,6 +57,7 @@ impl RemotePackingStrategy {
         partition_hash: PartitionHash,
         mining_address: IrysAddress,
         stream_budget: Duration,
+        packing: PartitionPacking,
     ) -> Result<u32, String> {
         let chunk_size = self.config.consensus.chunk_size as usize;
         // `read_timeout` resets after every read. This deadline does not.
@@ -81,11 +83,12 @@ impl RemotePackingStrategy {
                 ));
             }
             // The stream is positional. A Data or Entropy offset consumes its
-            // bytes and is not written. A hash change fails the body.
+            // bytes and is not written. A hash or packing change fails the body.
             match storage_module.write_entropy_chunk(
                 PartitionChunkOffset(range_start),
                 chunk_bytes.to_vec(),
                 partition_hash,
+                packing,
             ) {
                 EntropyWrite::Queued
                 | EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => {}
@@ -165,6 +168,7 @@ impl RemotePackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<u32, String> {
         let partition_chunks = storage_module.partition_chunks();
         if u64::from(range_start) >= partition_chunks {
@@ -195,14 +199,16 @@ impl RemotePackingStrategy {
             ));
         }
 
-        // Prepare request
+        // The iteration count stays in the old field. `sha256Matrix` omits
+        // `packing_format` so an old worker still accepts the request.
         let request = RemotePackingRequest {
             mining_address,
             partition_hash,
             chunk_range: current_chunk_range,
             chain_id: self.packing_config.chain_id,
             chunk_size: self.config.consensus.chunk_size,
-            entropy_packing_iterations: self.config.consensus.entropy_packing_iterations,
+            entropy_packing_iterations: packing.iterations(),
+            packing_format: packing.format_tag(),
         };
 
         // Send packing request
@@ -243,6 +249,7 @@ impl RemotePackingStrategy {
             partition_hash,
             mining_address,
             stream_budget,
+            packing,
         )
         .await
     }
@@ -287,6 +294,7 @@ impl super::PackingStrategy for RemotePackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let range_start = *chunk_range.0.start();
         let range_end = *chunk_range.0.end();
@@ -306,6 +314,7 @@ impl super::PackingStrategy for RemotePackingStrategy {
                 partition_hash,
                 storage_module_id,
                 short_writes_before_sync,
+                packing,
             )
             .await?;
             window_start = match window_end.checked_add(1) {
@@ -327,6 +336,7 @@ impl RemotePackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let mut current_start = window_start;
 
@@ -342,6 +352,7 @@ impl RemotePackingStrategy {
                     partition_hash,
                     storage_module_id,
                     short_writes_before_sync,
+                    packing,
                 )
                 .await
             {
@@ -441,6 +452,7 @@ mod short_stream_tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -482,6 +494,7 @@ mod short_stream_tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
         };
@@ -835,6 +848,7 @@ mod short_stream_tests {
                 partition_hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await
     }
@@ -874,6 +888,7 @@ mod short_stream_tests {
                 hash,
                 config.node_config.miner_address(),
                 Duration::from_secs(30),
+                module.packing().expect("assigned"),
             )
             .await;
         assert_eq!(result, Ok(4), "three chunks must be accepted: {result:?}");
@@ -926,6 +941,7 @@ mod short_stream_tests {
                 hash,
                 config.node_config.miner_address(),
                 Duration::from_millis(100),
+                module.packing().expect("assigned"),
             ),
         )
         .await;

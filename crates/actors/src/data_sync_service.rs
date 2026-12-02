@@ -19,7 +19,10 @@ use futures::FutureExt as _;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::ingress_proofs_by_data_root;
-use irys_domain::{BatchEnqueueItem, BlockTreeReadGuard, ChunkType, PeerList, StorageModule};
+use irys_domain::{
+    BatchEnqueueItem, BlockTreeReadGuard, ChainSyncState, ChunkType, PeerList, StorageModule,
+    check_peer_chunk_packing,
+};
 use irys_packing::unpack;
 use irys_types::{
     ChunkFormat, Config, DataLedger, DataRoot, IrysAddress, PartitionChunkOffset, SendTraced as _,
@@ -140,6 +143,10 @@ pub enum DeliveryError {
     /// The node failed, not the peer: an unpack panic or a timeout. The
     /// offset is requeued without blaming the peer.
     Local(String),
+    /// The packing check failed while the node is syncing. The canonical
+    /// snapshot can lag the chain, so the peer is not at fault. The body is
+    /// dropped and the offset is retried.
+    UnconfirmedPacking(String),
     /// Direct route: the body names a different data root, tx offset, or data
     /// size than the placement captured when it arrived. The peer is at fault
     /// only if that placement is still current; a rollback in between means
@@ -155,7 +162,7 @@ impl DeliveryError {
         match self {
             Self::InvalidBody(_) | Self::PlacementMismatch { .. } => true,
             Self::Ingress(error) => ingress_error_is_invalid_peer_data(error),
-            Self::Local(_) => false,
+            Self::Local(_) | Self::UnconfirmedPacking(_) => false,
         }
     }
 }
@@ -166,6 +173,12 @@ impl std::fmt::Display for DeliveryError {
             Self::InvalidBody(error) => write!(f, "invalid peer chunk: {error}"),
             Self::Ingress(error) => write!(f, "chunk ingress rejected the body: {error}"),
             Self::Local(error) => write!(f, "{error}"),
+            Self::UnconfirmedPacking(error) => {
+                write!(
+                    f,
+                    "peer chunk packing is unconfirmed while syncing: {error}"
+                )
+            }
             Self::PlacementMismatch { detail, .. } => write!(f, "invalid peer chunk: {detail}"),
         }
     }
@@ -227,9 +240,14 @@ struct DeliveryPipeline {
     ingress_permits: Arc<tokio::sync::Semaphore>,
     /// Delivered bodies whose task has not finished.
     held_bodies: Arc<AtomicUsize>,
-    entropy_packing_iterations: u32,
     chunk_size: u64,
     chain_id: u64,
+    /// Read per packed chunk. The canonical snapshot is the chain's assignment,
+    /// so a peer cannot choose the unpack cost.
+    block_tree: BlockTreeReadGuard,
+    /// While this reports syncing, a packing-check miss is not a peer fault.
+    /// The canonical snapshot can lag the chain.
+    chain_sync_state: ChainSyncState,
     /// [`DELIVERY_TIMEOUT`] outside tests.
     timeout: Duration,
 }
@@ -274,6 +292,17 @@ async fn unpack_off_loop(
         ChunkFormat::Unpacked(unpacked) => return Ok(unpacked),
         ChunkFormat::Packed(packed) => packed,
     };
+    // The snapshot clone is one Arc. The tree lock is not held across unpack.
+    let epoch_snapshot = pipeline.block_tree.read().canonical_epoch_snapshot();
+    if let Err(error) = check_peer_chunk_packing(&packed, &epoch_snapshot) {
+        // The canonical snapshot can lag the chain while this node is syncing.
+        // Drop the body and retry the offset. Do not unpack, and do not treat
+        // the peer as faulty.
+        if pipeline.chain_sync_state.is_syncing() {
+            return Err(DeliveryError::UnconfirmedPacking(error.to_string()));
+        }
+        return Err(DeliveryError::InvalidBody(error.to_string()));
+    }
     let unpack_failed =
         |error: String| DeliveryError::Local(format!("could not unpack the peer chunk: {error}"));
     // The semaphore is never closed. The permit is held until the blocking
@@ -282,11 +311,10 @@ async fn unpack_off_loop(
         .acquire_owned()
         .await
         .map_err(|error| unpack_failed(error.to_string()))?;
-    let (iterations, chain_id) = (pipeline.entropy_packing_iterations, pipeline.chain_id);
-    let unpacked =
-        tokio::task::spawn_blocking(move || unpack(&packed, iterations, chunk_size, chain_id))
-            .await
-            .map_err(|error| unpack_failed(error.to_string()))?;
+    let chain_id = pipeline.chain_id;
+    let unpacked = tokio::task::spawn_blocking(move || unpack(&packed, chunk_size, chain_id))
+        .await
+        .map_err(|error| unpack_failed(error.to_string()))?;
     unpacked.map_err(|error| DeliveryError::InvalidBody(error.to_string()))
 }
 
@@ -767,6 +795,7 @@ impl DataSyncServiceInner {
         service_senders: ServiceSenders,
         config: Config,
         runtime_handle: tokio::runtime::Handle,
+        chain_sync_state: ChainSyncState,
     ) -> Self {
         let delivery = DeliveryPipeline {
             service_senders: service_senders.clone(),
@@ -775,9 +804,10 @@ impl DataSyncServiceInner {
             )),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(DATA_SYNC_INGRESS_PERMITS)),
             held_bodies: Arc::new(AtomicUsize::new(0)),
-            entropy_packing_iterations: config.consensus.entropy_packing_iterations,
             chunk_size: config.consensus.chunk_size,
             chain_id: config.consensus.chain_id,
+            block_tree: block_tree.clone(),
+            chain_sync_state,
             timeout: DELIVERY_TIMEOUT,
         };
         let mut data_sync = Self {
@@ -1375,6 +1405,19 @@ impl DataSyncServiceInner {
                 }
                 if error.is_peer_fault() {
                     self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
+                } else if matches!(error, DeliveryError::UnconfirmedPacking(_)) {
+                    // A packing miss while syncing is a deferred judgment, not
+                    // a node failure. Every honest chunk can miss during
+                    // catch-up, so this is not an error. The peer is not
+                    // asked again for this offset until the retry backs off.
+                    orchestrator.on_ingressed_chunk_unconfirmed(chunk_offset, peer_addr)?;
+                    debug!(
+                        storage_module.id = storage_module_id,
+                        chunk.offset = %chunk_offset,
+                        peer.address = %peer_addr,
+                        "peer chunk packing is unconfirmed while syncing; retrying the offset: {error}"
+                    );
+                    return Ok(());
                 } else {
                     // The peer delivered valid bytes as far as the network is
                     // concerned; local ingress/database pressure must not
@@ -2216,6 +2259,7 @@ impl DataSyncService {
         service_senders: &ServiceSenders,
         config: &Config,
         runtime_handle: tokio::runtime::Handle,
+        chain_sync_state: ChainSyncState,
     ) -> TokioServiceHandle {
         let config = config.clone();
         let service_senders = service_senders.clone();
@@ -2236,6 +2280,7 @@ impl DataSyncService {
                         service_senders,
                         config,
                         runtime_handle_clone,
+                        chain_sync_state,
                     ),
                 };
                 data_sync_service
@@ -2389,6 +2434,7 @@ mod peer_event_channel_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
         let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
@@ -2452,24 +2498,77 @@ mod ingress_handoff_tests {
     };
     use crate::chunk_ingress_service::{ChunkIngressError, CriticalChunkIngressError};
     use crate::services::ServiceSenders;
+    use irys_domain::{BlockTree, BlockTreeReadGuard};
+    use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        Base64, ChunkFormat, H256, IrysAddress, PackedChunk, PartitionChunkOffset, TxChunkOffset,
-        UnpackedChunk,
+        Base64, ChunkFormat, ConsensusConfig, H256, IrysAddress, IrysBlockHeader, PackedChunk,
+        PartitionChunkOffset, TxChunkOffset, UnpackedChunk, partition::PartitionAssignment,
+        partition_packing::PartitionPacking,
     };
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
 
-    fn pipeline(unpack_permits: usize, chunk_size: u64) -> DeliveryPipeline {
+    /// Canonical snapshot with one assignment, so a packed body can pass the
+    /// pre-unpack check.
+    fn block_tree_with_assignment(
+        partition_hash: H256,
+        miner_address: IrysAddress,
+        iterations: u32,
+    ) -> BlockTreeReadGuard {
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.test_sign();
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        let mut snapshot = tree.canonical_epoch_snapshot().as_ref().clone();
+        // Capacity, so a data-map-only lookup cannot pass.
+        snapshot.partition_assignments.capacity_partitions.insert(
+            partition_hash,
+            PartitionAssignment {
+                partition_hash,
+                miner_address,
+                ledger_id: None,
+                slot_index: None,
+                packing: PartitionPacking::Sha256Matrix { iterations },
+            },
+        );
+        tree.blocks
+            .get_mut(&genesis.block_hash)
+            .expect("genesis block")
+            .epoch_snapshot = Arc::new(snapshot);
+        BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+    }
+
+    fn pipeline_for(
+        unpack_permits: usize,
+        chunk_size: u64,
+        block_tree: BlockTreeReadGuard,
+    ) -> DeliveryPipeline {
         let (service_senders, _receivers) = ServiceSenders::new();
         DeliveryPipeline {
             service_senders,
             unpack_permits: Arc::new(tokio::sync::Semaphore::new(unpack_permits)),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             held_bodies: Arc::default(),
-            entropy_packing_iterations: 1_000,
             chunk_size,
             chain_id: 7,
+            block_tree,
+            chain_sync_state: irys_domain::ChainSyncState::new(false, false),
             timeout: Duration::from_secs(5),
         }
+    }
+
+    /// Same partition, miner, and iterations as [`packed_chunk`].
+    fn pipeline(unpack_permits: usize, chunk_size: u64) -> DeliveryPipeline {
+        pipeline_for(
+            unpack_permits,
+            chunk_size,
+            block_tree_with_assignment(
+                H256::repeat_byte(0x21),
+                IrysAddress::from([3_u8; 20]),
+                1_000,
+            ),
+        )
     }
 
     fn packed_chunk(data: &[u8], chunk_size: usize) -> PackedChunk {
@@ -2498,7 +2597,9 @@ mod ingress_handoff_tests {
             packing_address,
             partition_offset,
             partition_hash,
-            packing_iterations: 1_000,
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: 1_000,
+            },
         }
     }
 
@@ -2581,6 +2682,43 @@ mod ingress_handoff_tests {
         assert_eq!(passed, already);
     }
 
+    /// A packed body whose iterations the snapshot did not assign is an invalid
+    /// body. The check names both packings and returns before unpack: an unpack
+    /// at `u32::MAX` would not finish inside [`DELIVERY_TIMEOUT`].
+    #[tokio::test]
+    async fn peer_chunk_with_wrong_packing_is_rejected_before_unpack() {
+        let partition_hash = H256::repeat_byte(0x44);
+        let miner_a = IrysAddress::repeat_byte(0xA1);
+        let pipe = pipeline_for(
+            1,
+            32,
+            block_tree_with_assignment(partition_hash, miner_a, 3),
+        );
+        let packed = PackedChunk {
+            partition_hash,
+            packing_address: miner_a,
+            bytes: Base64(vec![1_u8; 32]),
+            data_size: 32,
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
+        };
+        let result = tokio::time::timeout(
+            super::DELIVERY_TIMEOUT,
+            unpack_off_loop(ChunkFormat::Packed(packed), &pipe),
+        )
+        .await
+        .expect("the packing check rejects the chunk inside the delivery timeout");
+        let Err(DeliveryError::InvalidBody(message)) = result else {
+            panic!("expected InvalidBody from the packing check, got {result:?}");
+        };
+        assert!(
+            message.contains("chunk packing Sha256Matrix { iterations: 4294967295 }")
+                && message.contains("assignment packing Sha256Matrix { iterations: 3 }"),
+            "packing check must name the mismatch, got {message}"
+        );
+    }
+
     /// A packed body longer than a chunk would index past the entropy. It is
     /// the peer's fault, not a local unpack failure.
     #[tokio::test]
@@ -2658,6 +2796,7 @@ mod storage_module_lookup_tests {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         });
         let info = StorageModuleInfo {
             id,
@@ -2742,6 +2881,7 @@ mod ingress_proof_peer_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -2859,6 +2999,7 @@ mod ingress_proof_peer_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
 
         // Manually ensure assignee bandwidth manager with matching PA (epoch snapshot
@@ -2930,6 +3071,7 @@ mod write_outcome_tests {
             slot_index: Some(0),
             miner_address: IrysAddress::from([7_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let info = StorageModuleInfo {
             id: 0,
@@ -2984,6 +3126,7 @@ mod write_outcome_tests {
                 slot_index: Some(0),
                 miner_address: IrysAddress::from([7_u8; 20]),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -3054,6 +3197,9 @@ mod body_migration_holes_routing_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3095,6 +3241,7 @@ mod body_migration_holes_routing_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
 
         let orchestrator = inner
@@ -3135,7 +3282,8 @@ mod body_migration_holes_routing_tests {
 #[cfg(test)]
 mod peer_chunk_validation_tests {
     use super::chunk_orchestrator::{ChunkRequest, ChunkRequestState};
-    use super::{DataSyncServiceInner, DataSyncServiceMessage};
+    use super::peer_bandwidth_manager::PeerBandwidthManager;
+    use super::{DataSyncServiceInner, DataSyncServiceMessage, DeliveryError};
     use crate::chunk_fetcher::MockChunkFetcher;
     use crate::chunk_ingress_service::ChunkIngressMessage;
     use crate::services::ServiceSenders;
@@ -3147,12 +3295,13 @@ mod peer_chunk_validation_tests {
         Base64, ChunkFormat, Config, DataLedger, H256, IrysAddress, IrysBlockHeader,
         LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, Traced, TxChunkOffset,
         UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
-        partition_chunk_offset_ie,
+        partition_chunk_offset_ie, partition_packing::PartitionPacking,
     };
     use nodit::interval::ii;
     use std::{
+        net::SocketAddr,
         sync::{Arc, RwLock},
-        time::Instant,
+        time::{Duration, Instant},
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -3232,6 +3381,9 @@ mod peer_chunk_validation_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3299,6 +3451,7 @@ mod peer_chunk_validation_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
 
         let peer = IrysAddress::from([9_u8; 20]);
@@ -3389,6 +3542,9 @@ mod peer_chunk_validation_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3482,6 +3638,7 @@ mod peer_chunk_validation_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
 
         let peer = IrysAddress::from([9_u8; 20]);
@@ -3542,6 +3699,9 @@ mod peer_chunk_validation_tests {
                         slot_index: Some(0),
                         miner_address: IrysAddress::from([1_u8; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
                 },
@@ -3611,6 +3771,7 @@ mod peer_chunk_validation_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
         let harness = RouteHarness {
             inner,
@@ -3847,6 +4008,348 @@ mod peer_chunk_validation_tests {
         assert!(!h.sm.is_data_write_pending_at(offset));
         assert_eq!(h.ingested.load(Ordering::SeqCst), 0);
     }
+
+    struct PackingMissHarness {
+        inner: DataSyncServiceInner,
+        data_sync_rx: UnboundedReceiver<Traced<DataSyncServiceMessage>>,
+        sm: Arc<StorageModule>,
+        offset: PartitionChunkOffset,
+        peer: IrysAddress,
+        _tmp: irys_testing_utils::tempfile::TempDir,
+    }
+
+    /// Canonical snapshot assigns iterations 3. `syncing` is the node's flag.
+    fn packing_miss_harness(syncing: bool) -> PackingMissHarness {
+        let tmp = TempDirBuilder::new().with_tracing().build();
+        let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
+        let sm = Arc::new(
+            StorageModule::new(
+                &StorageModuleInfo {
+                    id: 0,
+                    partition_assignment: Some(PartitionAssignment {
+                        ledger_id: Some(DataLedger::Publish.into()),
+                        slot_index: Some(0),
+                        miner_address: IrysAddress::from([1_u8; 20]),
+                        partition_hash: H256::random(),
+                        packing: PartitionPacking::legacy(&config.consensus),
+                    }),
+                    submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
+                },
+                &config,
+            )
+            .expect("storage module"),
+        );
+        sm.pack_with_zeros();
+
+        let db = DatabaseProvider::for_testing(
+            &(tmp.path().join("db")),
+            &(tmp.path().join("db")).join("cache"),
+        )
+        .expect("db");
+        let (service_senders, receivers) = ServiceSenders::new();
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        {
+            use irys_testing_utils::IrysBlockHeaderTestExt as _;
+            genesis.test_sign();
+        }
+        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+        let block_tree_guard =
+            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+        let partition_hash = H256::repeat_byte(0x44);
+        let miner = IrysAddress::repeat_byte(0xA1);
+        {
+            let tip = block_tree_guard.read().tip;
+            let mut tree = block_tree_guard.write();
+            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+            let mut snapshot = irys_domain::EpochSnapshot::default();
+            snapshot.partition_assignments.capacity_partitions.insert(
+                partition_hash,
+                PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: PartitionPacking::Sha256Matrix { iterations: 3 },
+                },
+            );
+            entry.epoch_snapshot = Arc::new(snapshot);
+        }
+        let peer_list = PeerList::from_peers(
+            Vec::new(),
+            service_senders.peer_network.clone(),
+            &config,
+            tokio::sync::broadcast::channel(8).0,
+        )
+        .expect("peer list");
+        let mut inner = DataSyncServiceInner::new(
+            block_tree_guard,
+            Arc::new(RwLock::new(vec![sm.clone()])),
+            peer_list,
+            db,
+            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
+            service_senders,
+            config.clone(),
+            tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
+        );
+        inner.delivery.chain_sync_state.set_is_syncing(syncing);
+        // An unpack at `u32::MAX` cannot finish inside this bound.
+        inner.delivery.timeout = Duration::from_secs(2);
+
+        let peer = IrysAddress::from([9_u8; 20]);
+        let api = SocketAddr::from(([127, 0, 0, 1], 9));
+        let item = irys_types::PeerListItem {
+            mining_address: peer,
+            address: irys_types::PeerAddress {
+                api,
+                gossip: api,
+                ..Default::default()
+            },
+            is_online: true,
+            ..Default::default()
+        };
+        inner
+            .active_peer_bandwidth_managers
+            .write()
+            .unwrap()
+            .insert(peer, PeerBandwidthManager::new(&peer, &item, &config));
+
+        PackingMissHarness {
+            inner,
+            data_sync_rx: receivers.data_sync,
+            sm,
+            offset: PartitionChunkOffset::from(0_u32),
+            peer,
+            _tmp: tmp,
+        }
+    }
+
+    fn peer_health(inner: &DataSyncServiceInner, peer: IrysAddress) -> (u32, u64, f64) {
+        let managers = inner.active_peer_bandwidth_managers.read().unwrap();
+        let manager = &managers[&peer];
+        (
+            manager.consecutive_failures(),
+            manager.total_failures(),
+            manager.health_score(),
+        )
+    }
+
+    /// Packed under iterations the canonical snapshot did not assign.
+    /// Unpacking it would not finish inside the harness timeout.
+    fn mismatched_packed_chunk() -> irys_types::PackedChunk {
+        irys_types::PackedChunk {
+            partition_hash: H256::repeat_byte(0x44),
+            packing_address: IrysAddress::repeat_byte(0xA1),
+            bytes: Base64(vec![1_u8; 32]),
+            data_size: 32,
+            ..irys_types::PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
+        }
+    }
+
+    struct DeliveryOutcome {
+        /// `Err` text from the delivery. Empty when the body was accepted.
+        message: String,
+        unconfirmed_packing: bool,
+        peer_fault: bool,
+        apply: eyre::Result<()>,
+    }
+
+    /// The caller marks the offset requested first.
+    async fn deliver_and_apply(
+        harness: &mut PackingMissHarness,
+        chunk: ChunkFormat,
+    ) -> DeliveryOutcome {
+        harness
+            .inner
+            .on_chunk_completed(harness.sm.id, harness.offset, harness.peer, chunk)
+            .expect("the offset is requested");
+        let (msg, _span) =
+            tokio::time::timeout(Duration::from_secs(2), harness.data_sync_rx.recv())
+                .await
+                .expect("the packing check returns before unpack")
+                .expect("ingress result")
+                .into_parts();
+        let DataSyncServiceMessage::ChunkIngressed {
+            storage_module_id,
+            chunk_offset,
+            peer_address,
+            requested_at,
+            result,
+        } = msg
+        else {
+            panic!("expected ChunkIngressed");
+        };
+        let message = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let unconfirmed_packing = matches!(result, Err(DeliveryError::UnconfirmedPacking(_)));
+        let peer_fault = result
+            .as_ref()
+            .err()
+            .is_some_and(DeliveryError::is_peer_fault);
+        let apply = harness.inner.on_chunk_ingressed(
+            storage_module_id,
+            chunk_offset,
+            peer_address,
+            requested_at,
+            result,
+        );
+        DeliveryOutcome {
+            message,
+            unconfirmed_packing,
+            peer_fault,
+            apply,
+        }
+    }
+
+    fn assert_still_entropy(harness: &PackingMissHarness) {
+        assert_eq!(
+            harness.sm.get_chunk_type(&harness.offset),
+            Some(ChunkType::Entropy)
+        );
+        assert!(!harness.sm.is_data_write_pending_at(harness.offset));
+    }
+
+    /// A packing miss while syncing: break this by blaming the peer, by
+    /// unpacking the body, by asking the same peer again at once, or by
+    /// clearing the offset's earlier exclusions.
+    #[tokio::test]
+    async fn packing_miss_while_syncing_requeues_without_blaming_the_peer() {
+        let mut harness = packing_miss_harness(true);
+        let health_before = peer_health(&harness.inner, harness.peer);
+        let faulted_peer = IrysAddress::repeat_byte(0xB2);
+        mark_requested(
+            &mut harness.inner,
+            harness.sm.id,
+            harness.offset,
+            harness.peer,
+        );
+        let orchestrator = harness
+            .inner
+            .chunk_orchestrators
+            .get_mut(&harness.sm.id)
+            .expect("orchestrator");
+        orchestrator.add_peer(harness.peer);
+        orchestrator.add_peer(faulted_peer);
+        orchestrator
+            .chunk_requests
+            .get_mut(&harness.offset)
+            .expect("requested offset")
+            .excluded
+            .insert(faulted_peer);
+        let outcome =
+            deliver_and_apply(&mut harness, ChunkFormat::Packed(mismatched_packed_chunk())).await;
+        assert!(
+            outcome.unconfirmed_packing,
+            "a syncing packing miss is not a peer body error: {}",
+            outcome.message
+        );
+        assert!(!outcome.peer_fault, "{}", outcome.message);
+        assert!(
+            outcome.message.contains("iterations: 4294967295")
+                && outcome.message.contains("iterations: 3"),
+            "the check names both packings and returns before unpack: {}",
+            outcome.message
+        );
+        outcome
+            .apply
+            .expect("retrying an unconfirmed packing is not a failure");
+        let request =
+            &harness.inner.chunk_orchestrators[&harness.sm.id].chunk_requests[&harness.offset];
+        assert!(
+            matches!(request.request_state, ChunkRequestState::Delayed { .. }),
+            "every peer is excluded, so the retry backs off: {:?}",
+            request.request_state
+        );
+        assert!(
+            request.excluded.contains(&harness.peer),
+            "the peer is not asked again for this offset before the backoff"
+        );
+        assert!(
+            request.excluded.contains(&faulted_peer),
+            "an earlier exclusion survives"
+        );
+        assert_eq!(peer_health(&harness.inner, harness.peer).0, 0);
+        assert_eq!(peer_health(&harness.inner, harness.peer).1, 0);
+        assert_eq!(peer_health(&harness.inner, harness.peer).2, health_before.2);
+        assert_still_entropy(&harness);
+    }
+
+    /// The same miss while caught up is a peer fault.
+    #[tokio::test]
+    async fn packing_miss_while_not_syncing_is_a_peer_fault() {
+        let mut harness = packing_miss_harness(false);
+        let health_before = peer_health(&harness.inner, harness.peer);
+        mark_requested(
+            &mut harness.inner,
+            harness.sm.id,
+            harness.offset,
+            harness.peer,
+        );
+        let outcome =
+            deliver_and_apply(&mut harness, ChunkFormat::Packed(mismatched_packed_chunk())).await;
+        assert!(!outcome.unconfirmed_packing, "{}", outcome.message);
+        assert!(outcome.peer_fault, "{}", outcome.message);
+        assert!(
+            outcome.message.contains("iterations: 4294967295")
+                && outcome.message.contains("iterations: 3"),
+            "{}",
+            outcome.message
+        );
+        let error = outcome.apply.expect_err("a peer fault is reported");
+        assert!(error.to_string().contains("did not accept"), "{error}");
+        let request =
+            &harness.inner.chunk_orchestrators[&harness.sm.id].chunk_requests[&harness.offset];
+        assert!(request.excluded.contains(&harness.peer));
+        let health_after = peer_health(&harness.inner, harness.peer);
+        assert_eq!(health_after.0, 1);
+        assert_eq!(health_after.1, 1);
+        assert!(health_after.2 < health_before.2);
+        assert_still_entropy(&harness);
+    }
+
+    /// A data-path failure is a peer fault even while the node is syncing.
+    #[tokio::test]
+    async fn data_path_failure_while_syncing_is_a_peer_fault() {
+        let mut harness = packing_miss_harness(true);
+        let health_before = peer_health(&harness.inner, harness.peer);
+        let short = UnpackedChunk {
+            bytes: Base64(vec![1_u8; 4]),
+            data_size: 32,
+            ..UnpackedChunk::default()
+        };
+        mark_requested(
+            &mut harness.inner,
+            harness.sm.id,
+            harness.offset,
+            harness.peer,
+        );
+        let outcome = deliver_and_apply(&mut harness, ChunkFormat::Unpacked(short)).await;
+        assert!(!outcome.unconfirmed_packing, "{}", outcome.message);
+        assert!(outcome.peer_fault, "{}", outcome.message);
+        assert!(
+            outcome.message.contains("data path")
+                || outcome.message.contains("length")
+                || outcome.message.contains("hash"),
+            "{}",
+            outcome.message
+        );
+        let error = outcome
+            .apply
+            .expect_err("a data-path failure is a peer fault");
+        assert!(error.to_string().contains("did not accept"), "{error}");
+        let request =
+            &harness.inner.chunk_orchestrators[&harness.sm.id].chunk_requests[&harness.offset];
+        assert!(request.excluded.contains(&harness.peer));
+        let health_after = peer_health(&harness.inner, harness.peer);
+        assert_eq!(health_after.0, 1);
+        assert!(health_after.2 < health_before.2);
+        assert_still_entropy(&harness);
+    }
 }
 
 #[cfg(test)]
@@ -3881,6 +4384,7 @@ mod entropy_peer_sync_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::from([0x31; 32]),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -3956,6 +4460,7 @@ mod entropy_peer_sync_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
 
         assert!(
@@ -4137,6 +4642,7 @@ mod assignment_follow_tests {
             slot_index: Some(slot_index),
             miner_address: IrysAddress::from([0x11; 20]),
             partition_hash: H256::repeat_byte(0x44),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         Arc::new(
             StorageModule::new(
@@ -4192,6 +4698,7 @@ mod assignment_follow_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
         Built { inner, sm, built }
     }
@@ -4331,6 +4838,7 @@ mod assignment_follow_tests {
     async fn peer_assignments_follow_the_current_epoch() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = test_config(tmp.path());
+        let packing = irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
         let assignee = IrysAddress::from([0xA5; 20]);
         let ledger = u32::from(DataLedger::Submit);
         let slot0 = PartitionAssignment {
@@ -4338,6 +4846,7 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x21),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -4375,6 +4884,7 @@ mod assignment_follow_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
 
         {
@@ -4391,6 +4901,7 @@ mod assignment_follow_tests {
             slot_index: Some(1),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x22),
+            packing,
         };
         install_epoch(&block_tree_guard, &[slot1]);
         inner
@@ -4463,6 +4974,7 @@ mod assignment_follow_tests {
     async fn ledger_change_releases_in_flight_peer_slots() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = test_config(tmp.path());
+        let packing = irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
         let assignee = IrysAddress::from([0xA6; 20]);
         let unknown = IrysAddress::from([0xA7; 20]);
         let submit = u32::from(DataLedger::Submit);
@@ -4472,6 +4984,7 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x31),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -4509,6 +5022,7 @@ mod assignment_follow_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
         let sm_id = sm.id;
         assert!(inner.chunk_orchestrators.contains_key(&sm_id));
@@ -4646,6 +5160,7 @@ mod assignment_follow_tests {
             slot_index: Some(1),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x32),
+            packing,
         };
         install_epoch(&block_tree_guard, &[publish_slot]);
         set_live_assignment(&sm, Some(publish), Some(1));
@@ -4792,6 +5307,7 @@ mod assignment_follow_tests {
             slot_index: Some(0),
             miner_address: assignee,
             partition_hash: H256::repeat_byte(0x51),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let sm = Arc::new(
             StorageModule::new(
@@ -4852,6 +5368,7 @@ mod assignment_follow_tests {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
         );
         let sm_id = sm.id;
         let orchestrator = inner

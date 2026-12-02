@@ -59,6 +59,7 @@ fn packed_sm_for_ledger(
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let info = StorageModuleInfo {
         id: 0,
@@ -83,6 +84,7 @@ fn unpacked_sm_for_ledger(
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let info = StorageModuleInfo {
         id: 0,
@@ -2076,6 +2078,7 @@ async fn local_cache_descending_run_crosses_a_submodule_boundary() {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![
             (partition_chunk_offset_ie!(0, 2), "chunks_low".into()),
@@ -2827,6 +2830,7 @@ async fn fragmented_entropy_tick_does_not_rebuild_every_interval() {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![(
             partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -3012,6 +3016,7 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
         slot_index: None,
         miner_address: IrysAddress::from([42_u8; 20]),
         partition_hash: H256::repeat_byte(9),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let peer = add_peer_with_assignment(&mut orch, &config, 42, 9042, stale);
     *sm.partition_assignment.write().unwrap() = None;
@@ -3054,6 +3059,7 @@ async fn dispatch_does_not_spin_when_ledger_offsets_are_gone() {
         slot_index: None,
         miner_address: IrysAddress::from([43_u8; 20]),
         partition_hash: H256::repeat_byte(10),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let _peer = add_peer_with_assignment(&mut orch, &config, 43, 9043, stale);
     *sm.partition_assignment.write().unwrap() = None;
@@ -3101,6 +3107,7 @@ async fn cleared_assignment_does_not_panic_orchestrator_construction() {
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::repeat_byte(3),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     });
     assert!(
         try_make_orchestrator(sm, &config, publish).is_none(),
@@ -3595,6 +3602,7 @@ async fn with_a_signer_unclaimed_offsets_are_queued_for_it() {
         slot_index: Some(9),
         miner_address: IrysAddress::from([25_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     add_peer_with_assignment(&mut orch, &config, 25, 9125, other_slot);
 
@@ -3649,6 +3657,7 @@ async fn an_offset_only_a_busy_signer_can_serve_does_not_block_the_queue() {
         slot_index: Some(9),
         miner_address: IrysAddress::from([73_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let signer = add_peer_with_assignment(&mut orch, &config, 73, 9173, other_slot);
     fill_peer(&orch, signer);

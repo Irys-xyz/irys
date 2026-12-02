@@ -380,6 +380,9 @@ mod tests {
                 miner_address: address,
                 ledger_id: Some(u32::from(DataLedger::Submit)),
                 slot_index: Some(slot),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &self.config.consensus,
+                ),
             };
             self.epoch
                 .partition_assignments

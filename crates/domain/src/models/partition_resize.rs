@@ -340,6 +340,7 @@ mod tests {
                 recall_chunks: 1,
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
+                entropy_packing_iterations: c.entropy_packing_iterations,
             });
             let config = Config::new_with_random_peer_id(node);
             let state = PartitionResizeState {
@@ -357,6 +358,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: Some(DataLedger::Submit.into()),
                     slot_index: Some(1),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![
                     (partition_chunk_offset_ii!(0, 2), "a".into()),
@@ -486,6 +490,7 @@ mod tests {
             recall_chunks: 1,
             target_ingress_bytes_per_second: 1,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
         });
         let config = Config::new_with_random_peer_id(node);
         let state = PartitionResizeState {

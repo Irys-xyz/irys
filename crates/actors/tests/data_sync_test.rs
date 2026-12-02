@@ -8,7 +8,8 @@ use irys_actors::{
 };
 use irys_database::DatabaseProviderTestExt as _;
 use irys_domain::{
-    BlockTree, BlockTreeReadGuard, ChunkType, PeerList, StorageModule, StorageModuleInfo,
+    BlockTree, BlockTreeReadGuard, ChainSyncState, ChunkType, PeerList, StorageModule,
+    StorageModuleInfo,
 };
 use irys_packing::{capacity_single::compute_entropy_chunk, packing_xor_vec_u8};
 use irys_testing_utils::TempDirBuilder;
@@ -188,6 +189,7 @@ impl DataSyncServiceTestHarness {
             service_senders,
             config,
             tokio::runtime::Handle::current(),
+            ChainSyncState::new(false, false),
         );
 
         Self { inner, msg_rx: rx }
@@ -461,24 +463,28 @@ impl TestSetup {
                 slot_index: Some(slot_index),
                 miner_address: slow_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
             PartitionAssignment {
                 ledger_id: Some(ledger_id),
                 slot_index: Some(slot_index),
                 miner_address: stable_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
             PartitionAssignment {
                 ledger_id: Some(ledger_id),
                 slot_index: Some(slot_index),
                 miner_address: fast_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
             PartitionAssignment {
                 ledger_id: Some(ledger_id),
                 slot_index: Some(slot_index),
                 miner_address: sync_peer_addr,
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
         ];
 
@@ -870,7 +876,9 @@ impl TestSetup {
             partition_offset,
             tx_offset: chunk.tx_offset,
             partition_hash: pa.partition_hash,
-            packing_iterations: consensus_config.entropy_packing_iterations,
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: consensus_config.entropy_packing_iterations,
+            },
         }
     }
 }
@@ -989,6 +997,7 @@ async fn term_ledger_orchestrator_handles_block_without_ledger_entry() {
         slot_index: Some(0),
         miner_address: IrysAddress::from([9_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let storage_module_info = StorageModuleInfo {
         id: 0,

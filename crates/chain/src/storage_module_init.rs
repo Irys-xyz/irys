@@ -392,6 +392,7 @@ mod relative_path_tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(3),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         module.hold(
             drive_verdict::DriveAction::Reset {

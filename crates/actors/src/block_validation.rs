@@ -22,9 +22,11 @@ use irys_database::{
 use irys_domain::{
     BlockBounds, BlockBoundsError, BlockIndex, BlockIndexReadGuard, BlockTreeReadGuard,
     CommitmentSnapshot, CommitmentSnapshotStatus, EmaSnapshot, EpochSnapshot,
-    HardforkConfigExt as _, StorageModulesReadGuard,
+    HardforkConfigExt as _, StorageModulesReadGuard, check_peer_chunk_packing,
 };
-use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_place};
+#[cfg(test)]
+use irys_packing::capacity_single::compute_entropy_chunk;
+use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
 use irys_reth::shadow_tx::{ShadowTransaction, ShadowTxError, detect_and_decode};
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reward_curve::HalvingCurve;
@@ -46,6 +48,7 @@ use irys_types::{
     consensus_context::EpochConsensusContext,
     ensure_proof_layout, expected_chunk_byte_range,
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
+    partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
     validate_path, validate_path_byte_range,
@@ -3830,6 +3833,196 @@ mod poa_bounds_snapshot_tests {
 }
 
 #[cfg(test)]
+mod poa_assignment_packing_tests {
+    use super::*;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::BlockTree;
+    use irys_testing_utils::new_mock_signed_header;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::Base64;
+    use irys_types::hardfork_config::Echo;
+    use irys_types::partition::PartitionAssignment;
+    use irys_types::partition_packing::PartitionPacking;
+    use std::sync::{Arc, RwLock};
+
+    fn guards(
+        config: &ConsensusConfig,
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        DatabaseProvider,
+        BlockIndexReadGuard,
+        BlockTreeReadGuard,
+    ) {
+        let tmp = TempDirBuilder::new()
+            .prefix("poa-assignment-packing")
+            .build();
+        let db =
+            DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache")).expect("open db");
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &new_mock_signed_header(),
+            config.clone(),
+        ))));
+        (tmp, db, block_index_guard, block_tree_guard)
+    }
+
+    fn entropy_at(
+        config: &ConsensusConfig,
+        miner: IrysAddress,
+        partition_hash: H256,
+        iterations: u32,
+    ) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        compute_entropy_chunk(
+            miner,
+            0,
+            partition_hash.into(),
+            iterations,
+            config.chunk_size as usize,
+            &mut chunk,
+            config.chain_id,
+        );
+        chunk
+    }
+
+    fn capacity_poa(partition_hash: H256, chunk: Vec<u8>) -> PoaData {
+        PoaData {
+            partition_chunk_offset: 0,
+            partition_hash,
+            chunk: Some(Base64(chunk)),
+            ledger_id: None,
+            tx_path: None,
+            data_path: None,
+        }
+    }
+
+    fn validate_capacity(
+        config: &ConsensusConfig,
+        epoch_snapshot: &EpochSnapshot,
+        miner: IrysAddress,
+        poa: &PoaData,
+        block_height: u64,
+    ) -> Result<(), PreValidationError> {
+        let (_tmp, db, block_index_guard, block_tree_guard) = guards(config);
+        poa_is_valid(
+            poa,
+            &block_index_guard,
+            &block_tree_guard,
+            &db,
+            H256::zero(),
+            0,
+            epoch_snapshot,
+            config,
+            &miner,
+            block_height,
+        )
+    }
+
+    /// A capacity PoA is valid only for the packing stamped on its assignment.
+    /// The consensus constant is a different value and must not validate.
+    #[test]
+    fn capacity_poa_uses_assignment_packing() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x11);
+        let mut epoch_snapshot = EpochSnapshot::default();
+        epoch_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .insert(
+                partition_hash,
+                PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: PartitionPacking::Sha256Matrix { iterations: 3 },
+                },
+            );
+
+        let with_assignment = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 3),
+            ),
+            0,
+        );
+        let with_constant = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 2),
+            ),
+            0,
+        );
+
+        assert!(
+            with_assignment.is_ok()
+                && matches!(
+                    with_constant,
+                    Err(PreValidationError::PoACapacityChunkMismatch { .. })
+                ),
+            "assignment packing: {with_assignment:?}; consensus constant: {with_constant:?}"
+        );
+    }
+
+    /// Before Echo, a capacity PoA may name a partition with no assignment.
+    /// That PoA stays valid when its entropy uses the legacy packing.
+    #[test]
+    fn pre_echo_unassigned_capacity_poa_uses_legacy_packing() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        config.hardforks.echo = Some(Echo {
+            activation_height: 10,
+        });
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x22);
+        let epoch_snapshot = EpochSnapshot::default();
+
+        let legacy = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(
+                    &config,
+                    miner,
+                    partition_hash,
+                    config.entropy_packing_iterations,
+                ),
+            ),
+            0,
+        );
+        let other = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 3),
+            ),
+            0,
+        );
+
+        assert!(
+            legacy.is_ok()
+                && matches!(
+                    other,
+                    Err(PreValidationError::PoACapacityChunkMismatch { .. })
+                ),
+            "legacy: {legacy:?}; other iterations: {other:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod perm_fee_threshold_tests {
     use super::*;
     use irys_types::U256;
@@ -4839,7 +5032,7 @@ fn poa_chunk_within_configured_len(
     block.miner_address = ?miner_address,
     poa.chunk_offset = ?poa.partition_chunk_offset,
     poa.partition_hash = ?poa.partition_hash,
-    config.entropy_packing_iterations = ?config.entropy_packing_iterations,
+    packing = tracing::field::Empty,
     config.chunk_size = ?config.chunk_size
 ), err)]
 pub fn poa_is_valid(
@@ -5006,11 +5199,13 @@ pub fn poa_is_valid(
             .map_err(out_of_chunk)?;
 
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        compute_entropy_chunk(
+        let packing = partition_assignment.packing;
+        tracing::Span::current().record("packing", tracing::field::debug(&packing));
+        compute_entropy(
+            packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
-            poa.partition_hash.into(),
-            config.entropy_packing_iterations,
+            poa.partition_hash,
             config.chunk_size as usize,
             &mut entropy_chunk,
             config.chain_id,
@@ -5047,11 +5242,21 @@ pub fn poa_is_valid(
         }
     } else {
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        compute_entropy_chunk(
+        // The fallback is reachable only before Echo, where ownership was not
+        // checked; it keeps historical blocks valid.
+        let packing = epoch_snapshot
+            .partition_assignments
+            .get_assignment(poa.partition_hash)
+            .map_or_else(
+                || PartitionPacking::legacy(config),
+                |assignment| assignment.packing,
+            );
+        tracing::Span::current().record("packing", tracing::field::debug(&packing));
+        compute_entropy(
+            packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
-            poa.partition_hash.into(),
-            config.entropy_packing_iterations,
+            poa.partition_hash,
             config.chunk_size as usize,
             &mut entropy_chunk,
             config.chain_id,
@@ -6720,14 +6925,11 @@ enum PackedUnpackError {
 /// A body longer than the entropy buffer is [`PackedUnpackError::BadBody`].
 async fn unpack_packed_chunk(
     packed: irys_types::PackedChunk,
-    iterations: u32,
     chunk_size: usize,
     chain_id: u64,
 ) -> Result<irys_types::UnpackedChunk, PackedUnpackError> {
-    match tokio::task::spawn_blocking(move || {
-        irys_packing::unpack(&packed, iterations, chunk_size, chain_id)
-    })
-    .await
+    match tokio::task::spawn_blocking(move || irys_packing::unpack(&packed, chunk_size, chain_id))
+        .await
     {
         Ok(Ok(unpacked)) => Ok(unpacked),
         Ok(Err(error)) => Err(PackedUnpackError::BadBody(error.to_string())),
@@ -6759,11 +6961,13 @@ mod peer_chunk_length_tests {
         let packed = irys_types::PackedChunk {
             data_size: chunk_size as u64,
             bytes: irys_types::Base64(vec![1_u8; chunk_size + 1]),
-            ..Default::default()
+            ..irys_types::PackedChunk::for_test(
+                irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 0 },
+            )
         };
         let format = irys_types::ChunkFormat::Packed(packed.clone());
         assert!(!peer_chunk_fits(&format, chunk_size));
-        let error = unpack_packed_chunk(packed, 1, chunk_size, 1)
+        let error = unpack_packed_chunk(packed, chunk_size, 1)
             .await
             .expect_err("oversized packed body");
         assert!(matches!(error, PackedUnpackError::BadBody(_)), "{error:?}");
@@ -6853,7 +7057,6 @@ async fn ingress_proof_chunk_bytes_from_local(
             };
             let unpacked = match unpack_packed_chunk(
                 packed,
-                config.consensus.entropy_packing_iterations,
                 config.consensus.chunk_size as usize,
                 config.consensus.chain_id,
             )
@@ -7457,9 +7660,14 @@ pub async fn data_txs_are_valid(
                             let unpacked = match chunk_format {
                                 irys_types::ChunkFormat::Unpacked(u) => u,
                                 irys_types::ChunkFormat::Packed(p) => {
+                                    // Check against the block's parent: validation must not
+                                    // depend on the canonical tip, which can be another fork.
+                                    if check_peer_chunk_packing(&p, &parent_epoch_snapshot).is_err()
+                                    {
+                                        continue;
+                                    }
                                     match unpack_packed_chunk(
                                         p,
-                                        config.consensus.entropy_packing_iterations,
                                         config.consensus.chunk_size as usize,
                                         config.consensus.chain_id,
                                     )
@@ -10001,6 +10209,57 @@ mod tests {
         )
     }
 
+    /// A data PoA is valid only for the packing stamped on its assignment.
+    /// The consensus constant is a different value and must not validate.
+    #[tokio::test]
+    async fn data_poa_uses_assignment_packing() {
+        use irys_types::partition_packing::PartitionPacking;
+
+        let (_tmp, _cache_tmp, mut context) = init().await;
+        let partition_hash = context.partition_hash;
+        let assignment = context
+            .epoch_snapshot
+            .partition_assignments
+            .data_partitions
+            .get_mut(&partition_hash)
+            .expect("submit partition is a data assignment");
+        assignment.packing = PartitionPacking::Sha256Matrix { iterations: 3 };
+        context.partition_assignment.packing = assignment.packing;
+
+        let raw = vec![0x11_u8; context.consensus_config.chunk_size as usize];
+        context.consensus_config.entropy_packing_iterations = 3;
+        let built = index_submit_poas(&mut context, std::slice::from_ref(&raw));
+        context.consensus_config.entropy_packing_iterations = 2;
+
+        let with_assignment = validate_indexed_poa(&context, &built, &built.poas[0]);
+
+        let chunk_size = context.consensus_config.chunk_size as usize;
+        let mut packed = raw;
+        let mut entropy = Vec::with_capacity(chunk_size);
+        compute_entropy_chunk(
+            context.miner_address,
+            0,
+            partition_hash.into(),
+            2,
+            chunk_size,
+            &mut entropy,
+            context.consensus_config.chain_id,
+        );
+        xor_vec_u8_arrays_in_place(&mut packed, &entropy);
+        let mut with_constant_poa = built.poas[0].clone();
+        with_constant_poa.poa.chunk = Some(Base64(packed));
+        let with_constant = validate_indexed_poa(&context, &built, &with_constant_poa);
+
+        assert!(
+            with_assignment.is_ok()
+                && matches!(
+                    with_constant,
+                    Err(PreValidationError::PoAChunkHashMismatch { .. })
+                ),
+            "assignment packing: {with_assignment:?}; consensus constant: {with_constant:?}"
+        );
+    }
+
     /// Submit block that lives only in the block tree. `height` is absent from
     /// the block index. `parent_hash` is the sealed block `poa_is_valid` anchors
     /// on, so the bounds walk and the owning-tx walk both read this block.
@@ -11174,6 +11433,7 @@ mod tests {
             miner_address: signer.address(),
             ledger_id: Some(DataLedger::Submit as u32),
             slot_index: Some(1),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         epoch_snapshot
             .partition_assignments
@@ -11374,6 +11634,9 @@ mod tests {
                 miner_address: signer.address(),
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11441,6 +11704,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11516,6 +11782,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11606,6 +11875,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -11747,6 +12019,9 @@ mod tests {
             miner_address: IrysAddress::random(),
             ledger_id: Some(DataLedger::Submit as u32),
             slot_index: Some(1),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         };
         epoch_snapshot
             .partition_assignments
@@ -12170,6 +12445,9 @@ mod ingress_proof_local_bytes_tests {
         let assignment = PartitionAssignment {
             partition_hash: H256::repeat_byte(u8::try_from(id).unwrap_or(1).saturating_add(1)),
             miner_address: config.node_config.miner_address(),
+            // The module unpacks with the assignment's packing. The entropy
+            // written below uses the consensus iteration count, which is legacy.
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             ..PartitionAssignment::default()
         };
         let sm = StorageModule::new(
@@ -12296,12 +12574,39 @@ mod ingress_proof_local_bytes_tests {
         assert_eq!(got.0.as_deref(), Some(data.as_slice()));
     }
 
+    /// Which peer bodies [`validate_full_ingress_case`] serves.
+    #[derive(Clone, Copy)]
+    enum IngressPeers {
+        None,
+        /// One unpacked body of the publish bytes.
+        OneUnpacked,
+        /// First body: a packing neither snapshot assigns.
+        /// Second: the publish bytes packed under the parent assignment.
+        /// The canonical snapshot assigns the same partition with another packing.
+        ParentPackingAfterCanonicalMismatch,
+    }
+
     /// A publish block with one chunk. `peer` serves that chunk over HTTP and
     /// the ingress handler writes it back into the cache, which is what a
     /// successful peer fetch does before the second local read.
     async fn validate_full_ingress(
         local: LocalBytes,
         peer: bool,
+    ) -> Result<(), PreValidationError> {
+        validate_full_ingress_case(
+            local,
+            if peer {
+                IngressPeers::OneUnpacked
+            } else {
+                IngressPeers::None
+            },
+        )
+        .await
+    }
+
+    async fn validate_full_ingress_case(
+        local: LocalBytes,
+        peer_case: IngressPeers,
     ) -> Result<(), PreValidationError> {
         let tmp = TempDirBuilder::new()
             .prefix("ingress-full-validation")
@@ -12418,20 +12723,50 @@ mod ingress_proof_local_bytes_tests {
         genesis.test_sign();
         let tree = BlockTree::new(&genesis, config.consensus.clone());
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
-        let parent_epoch = Arc::new(EpochSnapshot {
+        let mut parent_epoch = EpochSnapshot {
             epoch_block: header.clone(),
             ..Default::default()
-        });
+        };
 
-        let peer_body = serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
-            data_root: tx.header.data_root,
-            data_size: tx.header.data_size,
-            data_path: Base64(tx.proofs[0].proof.clone()),
-            bytes: Base64(data.clone()),
-            tx_offset: TxChunkOffset::from(0_u32),
-        }))
-        .unwrap();
-        let peers = peer_list(peer.then(|| serve_chunk(peer_body)), &config);
+        let (peer_bodies, parent_assignment, canonical_assignment) =
+            ingress_peer_bodies(peer_case, &config, &tx, &data);
+        if let Some(assignment) = parent_assignment {
+            parent_epoch
+                .partition_assignments
+                .capacity_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+        if let Some(assignment) = canonical_assignment {
+            let parent_packing = parent_epoch
+                .partition_assignments
+                .get_assignment(assignment.partition_hash)
+                .map(|assigned| assigned.packing);
+            assert_ne!(
+                parent_packing,
+                Some(assignment.packing),
+                "the canonical packing must differ from the parent assignment"
+            );
+            let tip = block_tree_guard.read().tip;
+            let mut tree = block_tree_guard.write();
+            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+            let mut snapshot = EpochSnapshot::default();
+            // Capacity, so a data-map-only lookup cannot pass.
+            snapshot
+                .partition_assignments
+                .capacity_partitions
+                .insert(assignment.partition_hash, assignment);
+            entry.epoch_snapshot = Arc::new(snapshot);
+        }
+        let parent_epoch = Arc::new(parent_epoch);
+        let peers = match peer_bodies.as_slice() {
+            [] => peer_list(None, &config),
+            [body] => peer_list(Some(serve_chunk(body.clone())), &config),
+            bodies => peers_sharing_api(
+                serve_chunks_in_order(bodies.to_vec()),
+                bodies.len(),
+                &config,
+            ),
+        };
 
         let (service_senders, mut receivers) = ServiceSenders::new();
         let tree_guard = block_tree_guard.clone();
@@ -12453,17 +12788,24 @@ mod ingress_proof_local_bytes_tests {
         let cache_db = db.clone();
         let cached_tx = tx.clone();
         let cached_data = data.clone();
+        // The shared local-miss tests write the publish bytes. This case
+        // writes the peer body, so an unassigned packing that is not skipped
+        // fails the ingress proof.
+        let persist_peer_bytes =
+            matches!(peer_case, IngressPeers::ParentPackingAfterCanonicalMismatch);
         tokio::spawn(async move {
             while let Some(msg) = receivers.chunk_ingress.recv().await {
-                let crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(
-                    _chunk,
-                    reply,
-                    _,
-                ) = msg.inner
+                let crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(chunk, reply, _) =
+                    msg.inner
                 else {
                     continue;
                 };
-                put_cached_body(&cache_db, &cached_tx, &cached_data);
+                let bytes = if persist_peer_bytes {
+                    chunk.bytes.0
+                } else {
+                    cached_data.clone()
+                };
+                put_cached_body(&cache_db, &cached_tx, &bytes);
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(()));
                 }
@@ -12628,6 +12970,196 @@ mod ingress_proof_local_bytes_tests {
         addr
     }
 
+    /// Serves `bodies` in order, one HTTP response per connection.
+    /// `accept` gives up after a few seconds so a client that stops early
+    /// does not leave the test process waiting on this thread.
+    fn serve_chunks_in_order(bodies: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            for body in bodies {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        addr
+    }
+
+    fn peers_sharing_api(
+        api: std::net::SocketAddr,
+        count: usize,
+        config: &Config,
+    ) -> Arc<
+        RwLock<
+            HashMap<
+                IrysAddress,
+                crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager,
+            >,
+        >,
+    > {
+        use crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager;
+        use irys_types::{PeerAddress, PeerListItem};
+
+        let mut map = HashMap::new();
+        for index in 0..count {
+            let miner = IrysAddress::repeat_byte(u8::try_from(index + 1).expect("peer index"));
+            let item = PeerListItem {
+                mining_address: miner,
+                address: PeerAddress {
+                    api,
+                    gossip: api,
+                    ..Default::default()
+                },
+                is_online: true,
+                ..Default::default()
+            };
+            map.insert(miner, PeerBandwidthManager::new(&miner, &item, config));
+        }
+        Arc::new(RwLock::new(map))
+    }
+
+    fn ingress_peer_bodies(
+        peer_case: IngressPeers,
+        config: &Config,
+        tx: &DataTransaction,
+        data: &[u8],
+    ) -> (
+        Vec<Vec<u8>>,
+        Option<PartitionAssignment>,
+        Option<PartitionAssignment>,
+    ) {
+        match peer_case {
+            IngressPeers::None => (Vec::new(), None, None),
+            IngressPeers::OneUnpacked => (
+                vec![
+                    serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
+                        data_root: tx.header.data_root,
+                        data_size: tx.header.data_size,
+                        data_path: Base64(tx.proofs[0].proof.clone()),
+                        bytes: Base64(data.to_vec()),
+                        tx_offset: TxChunkOffset::from(0_u32),
+                    }))
+                    .unwrap(),
+                ],
+                None,
+                None,
+            ),
+            IngressPeers::ParentPackingAfterCanonicalMismatch => {
+                let miner = IrysAddress::repeat_byte(0xA1);
+                let partition_hash = H256::repeat_byte(0x11);
+                let parent_packing = PartitionPacking::Sha256Matrix { iterations: 3 };
+                let canonical_packing = PartitionPacking::Sha256Matrix { iterations: 9 };
+                let parent_assignment = PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: parent_packing,
+                };
+                let canonical_assignment = PartitionAssignment {
+                    packing: canonical_packing,
+                    ..parent_assignment
+                };
+                let wrong = PartitionPacking::Sha256Matrix { iterations: 1 };
+                let wrong_plain = vec![0xAB_u8; data.len()];
+                assert_ne!(wrong_plain, data);
+                let chain_id = config.consensus.chain_id;
+                (
+                    vec![
+                        packed_ingress_body(
+                            tx,
+                            &wrong_plain,
+                            miner,
+                            partition_hash,
+                            wrong,
+                            chain_id,
+                        ),
+                        packed_ingress_body(
+                            tx,
+                            data,
+                            miner,
+                            partition_hash,
+                            parent_packing,
+                            chain_id,
+                        ),
+                    ],
+                    Some(parent_assignment),
+                    Some(canonical_assignment),
+                )
+            }
+        }
+    }
+
+    fn packed_ingress_body(
+        tx: &DataTransaction,
+        plain: &[u8],
+        miner: IrysAddress,
+        partition_hash: H256,
+        packing: PartitionPacking,
+        chain_id: u64,
+    ) -> Vec<u8> {
+        let mut entropy = Vec::new();
+        irys_packing::compute_entropy(
+            packing,
+            miner,
+            0,
+            partition_hash,
+            plain.len(),
+            &mut entropy,
+            chain_id,
+        );
+        let packed =
+            irys_packing::packing_xor_vec_u8(entropy, plain).expect("plain fits the entropy");
+        serde_json::to_vec(&irys_types::ChunkFormat::Packed(irys_types::PackedChunk {
+            data_root: tx.header.data_root,
+            data_size: tx.header.data_size,
+            data_path: Base64(tx.proofs[0].proof.clone()),
+            bytes: Base64(packed),
+            tx_offset: TxChunkOffset::from(0_u32),
+            packing_address: miner,
+            partition_offset: PartitionChunkOffset::from(0_u32),
+            partition_hash,
+            packing,
+        }))
+        .unwrap()
+    }
+
     enum LocalBytes {
         ReadError,
         IndexedNoBody,
@@ -12736,6 +13268,18 @@ mod ingress_proof_local_bytes_tests {
             !err.is_node_fault(),
             "an unmigrated body must not abort the node, got {err:?}"
         );
+    }
+
+    /// The valid body matches the parent assignment and not the canonical one.
+    /// A check against the canonical snapshot skips that body and the proof fails.
+    #[tokio::test]
+    async fn parent_packing_is_used_when_canonical_packing_differs() {
+        validate_full_ingress_case(
+            LocalBytes::NoModule,
+            IngressPeers::ParentPackingAfterCanonicalMismatch,
+        )
+        .await
+        .expect("the parent assignment accepts the packed peer chunk");
     }
 }
 
@@ -12872,6 +13416,9 @@ mod pending_resize_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &snapshot.config.consensus,
+                ),
             },
         );
         let legacy_chunks = snapshot.partition_chunks();
@@ -12887,6 +13434,7 @@ mod pending_resize_tests {
             params: Fission {
                 partition_chunks: resized_chunks,
                 recall_chunks: 1,
+                entropy_packing_iterations: snapshot.config.consensus.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             activation_height: snapshot.config.consensus.epoch.num_blocks_in_epoch,

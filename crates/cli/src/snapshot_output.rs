@@ -1,4 +1,5 @@
 use irys_chain::utils::load_config;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{Config, H256, NodeConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,22 +14,31 @@ pub(crate) enum PartitionAssignmentKindOutput {
     Data { ledger_id: u32, slot_index: usize },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PartitionAssignmentOutput {
     pub(crate) partition_hash: H256,
     pub(crate) kind: PartitionAssignmentKindOutput,
+    pub(crate) packing: PartitionPacking,
 }
 
 impl PartitionAssignmentOutput {
     fn detail_string(&self) -> String {
+        let packing = match self.packing {
+            PartitionPacking::Sha256Matrix { iterations } => {
+                format!("sha256Matrix {iterations}")
+            }
+        };
         match self.kind {
             PartitionAssignmentKindOutput::Capacity => {
-                format!("[capacity] {}", self.partition_hash)
+                format!("[capacity] {} {packing}", self.partition_hash)
             }
             PartitionAssignmentKindOutput::Data {
                 ledger_id,
                 slot_index,
-            } => format!("[data L{ledger_id} S{slot_index}] {}", self.partition_hash),
+            } => format!(
+                "[data L{ledger_id} S{slot_index}] {} {packing}",
+                self.partition_hash
+            ),
         }
     }
 }
@@ -65,6 +75,7 @@ impl SnapshotPartitionState {
                 .push(PartitionAssignmentOutput {
                     partition_hash: hash,
                     kind: PartitionAssignmentKindOutput::Capacity,
+                    packing: assignment.packing,
                 });
         }
 
@@ -85,6 +96,7 @@ impl SnapshotPartitionState {
                         ledger_id: assignment.ledger_id.unwrap_or(0),
                         slot_index: assignment.slot_index.unwrap_or(0),
                     },
+                    packing: assignment.packing,
                 });
         }
 
@@ -212,13 +224,17 @@ impl fmt::Display for SnapshotInspectionOutput {
 pub(crate) struct MinerPartitionDiff {
     unchanged: Vec<PartitionAssignmentOutput>,
     role_changes: Vec<(PartitionAssignmentOutput, PartitionAssignmentOutput)>,
+    packing_changes: Vec<(PartitionAssignmentOutput, PartitionAssignmentOutput)>,
     wipe: Vec<PartitionAssignmentOutput>,
     add: Vec<PartitionAssignmentOutput>,
 }
 
 impl MinerPartitionDiff {
     fn has_changes(&self) -> bool {
-        !(self.role_changes.is_empty() && self.wipe.is_empty() && self.add.is_empty())
+        !(self.role_changes.is_empty()
+            && self.packing_changes.is_empty()
+            && self.wipe.is_empty()
+            && self.add.is_empty())
     }
 }
 
@@ -281,8 +297,13 @@ impl SnapshotComparisonOutput {
                     (Some(current_assignment), Some(target_assignment)) => {
                         if current_assignment == target_assignment {
                             diff.unchanged.push(*current_assignment);
-                        } else {
+                        } else if current_assignment.kind != target_assignment.kind {
+                            // A ledger or slot move is a role change, even when
+                            // packing also differs.
                             diff.role_changes
+                                .push((*current_assignment, *target_assignment));
+                        } else {
+                            diff.packing_changes
                                 .push((*current_assignment, *target_assignment));
                         }
                     }
@@ -322,6 +343,13 @@ impl SnapshotComparisonOutput {
         self.per_miner
             .values()
             .map(|diff| diff.role_changes.len())
+            .sum()
+    }
+
+    pub(crate) fn packing_change_count(&self) -> usize {
+        self.per_miner
+            .values()
+            .map(|diff| diff.packing_changes.len())
             .sum()
     }
 
@@ -383,6 +411,7 @@ impl fmt::Display for SnapshotComparisonOutput {
         writeln!(f, "  Partitions to wipe:   {}", self.wipe_count())?;
         writeln!(f, "  Partitions to add:    {}", self.add_count())?;
         writeln!(f, "  Role changes:         {}", self.role_change_count())?;
+        writeln!(f, "  Packing changes:      {}", self.packing_change_count())?;
         writeln!(f, "  Unchanged partitions: {}", self.unchanged_count())?;
         writeln!(f)?;
 
@@ -423,6 +452,17 @@ impl fmt::Display for SnapshotComparisonOutput {
                     diff.role_changes.len()
                 )?;
                 for (current_assignment, target_assignment) in &diff.role_changes {
+                    writeln!(f, "      {current_assignment} -> {target_assignment}")?;
+                }
+            }
+
+            if !diff.packing_changes.is_empty() {
+                writeln!(
+                    f,
+                    "    Packing change {} partition(s):",
+                    diff.packing_changes.len()
+                )?;
+                for (current_assignment, target_assignment) in &diff.packing_changes {
                     writeln!(f, "      {current_assignment} -> {target_assignment}")?;
                 }
             }

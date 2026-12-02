@@ -1291,6 +1291,7 @@ mod assignment_reset_tests {
             miner_address: config.node_config.miner_address(),
             ledger_id,
             slot_index: ledger_id.map(|_| 0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let path = submodules.submodule_paths[0].clone();
         let module = open_module(&config, &path, Some(assignment));
@@ -1465,6 +1466,9 @@ mod assignment_reset_tests {
             miner_address: miner,
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &ConsensusConfig::testing(),
+            ),
         }
     }
 
@@ -1602,6 +1606,9 @@ mod assignment_reset_tests {
             miner_address: miner,
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(1),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &ConsensusConfig::testing(),
+            ),
         }]);
         harness
             .inner
@@ -1722,6 +1729,9 @@ mod assignment_reset_tests {
             miner_address: miner,
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(slot),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &ConsensusConfig::testing(),
+            ),
         }])
     }
 
@@ -3192,6 +3202,9 @@ mod assignment_reset_tests {
             miner_address: miner,
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(1),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &ConsensusConfig::testing(),
+            ),
         }]);
         apply_update(&mut harness, update, 8).await;
         let assignment = harness.module.partition_assignment().unwrap();
@@ -3323,6 +3336,9 @@ mod assignment_reset_tests {
             miner_address: miner,
             ledger_id: Some(DataLedger::Submit.into()),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &ConsensusConfig::testing(),
+            ),
         }]);
         apply_update(&mut harness, old_slot, 1500).await;
         assert_eq!(

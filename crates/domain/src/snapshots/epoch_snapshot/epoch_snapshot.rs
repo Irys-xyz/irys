@@ -9,6 +9,7 @@ use irys_types::Config;
 use irys_types::{
     CommitmentStatus, DataLedger, H256, IrysBlockHeader, SimpleRNG, SystemLedger,
     partition::{PartitionAssignment, PartitionHash},
+    partition_packing::PartitionPacking,
 };
 use irys_types::{
     CommitmentTransaction, ConsensusConfig, IrysAddress,
@@ -1177,6 +1178,20 @@ impl EpochSnapshot {
         winners
     }
 
+    /// Packing stamped onto assignments created from this snapshot.
+    ///
+    /// Fission activation is branch-local. Once this snapshot has activated, new
+    /// assignments take the Fission iteration count. Earlier assignments keep the
+    /// value they were created with.
+    pub fn active_partition_packing(&self) -> PartitionPacking {
+        match self.partition_resize {
+            Some(state) => PartitionPacking::Sha256Matrix {
+                iterations: state.params.entropy_packing_iterations,
+            },
+            None => PartitionPacking::legacy(&self.config.consensus),
+        }
+    }
+
     /// Assigns partition hashes to unassigned pledge commitments
     ///
     /// This function pairs unassigned partition hashes with active pledge commitments
@@ -1236,6 +1251,9 @@ impl EpochSnapshot {
         let unassigned_pledges =
             Self::water_fill_select(unassigned_pledges, &capacity_held, unassigned_parts.len());
 
+        // Packing is fixed here: slot moves and expiry carry this value unchanged.
+        let packing = self.active_partition_packing();
+
         // Loop through both lists assigning capacity partitions to pledges
         for pledge in &unassigned_pledges {
             // Get the next available partition hash
@@ -1260,7 +1278,7 @@ impl EpochSnapshot {
             // Assign the partition hash to this pledge
             entry.partition_hash = Some(partition_hash);
 
-            // Update partition assignments state to reference the assigned address
+            // Update partition assignments state to reference the assigned address.
             self.partition_assignments.capacity_partitions.insert(
                 partition_hash,
                 PartitionAssignment {
@@ -1268,6 +1286,7 @@ impl EpochSnapshot {
                     miner_address: pledge.signer,
                     ledger_id: None,
                     slot_index: None,
+                    packing,
                 },
             );
 
@@ -1713,6 +1732,9 @@ mod tests {
                     None
                 },
                 slot_index: if is_data { Some(0) } else { None },
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &snapshot.config.consensus,
+                ),
             };
 
             if is_data {
@@ -2004,6 +2026,9 @@ mod tests {
                 miner_address,
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }
         }
 
@@ -2121,6 +2146,9 @@ mod tests {
                         miner_address: data_holder,
                         ledger_id: Some(DataLedger::Publish as u32),
                         slot_index: Some(0),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &irys_types::ConsensusConfig::testing(),
+                        ),
                     },
                 );
 

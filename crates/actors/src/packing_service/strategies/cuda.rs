@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
 use irys_packing::CudaPackerPool;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
     Config, IrysAddress, PartitionChunkOffset, PartitionChunkRange, partition::PartitionHash,
     split_interval,
@@ -54,6 +55,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let chunk_size = storage_module.config.consensus.chunk_size;
         assert_eq!(
@@ -105,7 +107,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
             let storage_module_clone = storage_module.clone();
             let stop_flag = Arc::clone(&stop);
             let chain_id = self.packing_config.chain_id;
-            let entropy_iterations = storage_module.config.consensus.entropy_packing_iterations;
+            let entropy_iterations = packing.iterations();
             let runtime_handle = self.runtime_handle.clone();
             let packers = Arc::clone(&self.packers);
             let packer_capacity = self.packing_config.max_chunks;
@@ -143,7 +145,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
                 });
 
                 // Write packed chunks. The module refuses a label that is not
-                // uninitialized, and a hash that is no longer this assignment.
+                // uninitialized, and a hash or packing that is no longer this assignment.
                 let mut written: u32 = 0;
                 while let Some(chunk) = rx.recv().await {
                     let i = written;
@@ -153,6 +155,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
                         offset,
                         chunk,
                         partition_hash,
+                        packing,
                     );
                     match wrote {
                         EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => continue,
@@ -217,7 +220,7 @@ impl super::PackingStrategy for CudaPackingStrategy {
                 packing.storage_module_id = ?storage_module_id,
                 packing.partition_hash = ?partition_hash,
                 packing.mining_address = ?mining_address,
-                packing.entropy_iterations = ?storage_module.config.consensus.entropy_packing_iterations,
+                packing.entropy_iterations = ?entropy_iterations,
                 "CUDA Packed chunks"
             );
         }

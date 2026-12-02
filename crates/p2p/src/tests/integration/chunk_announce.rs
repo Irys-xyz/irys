@@ -1734,6 +1734,9 @@ async fn in_flight_storage_write_accepts_the_second_push_once() -> eyre::Result<
                 slot_index: Some(0),
                 miner_address: receiver.config.node_config.miner_address(),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &receiver.config.consensus,
+                ),
             }),
             submodules: vec![(
                 partition_chunk_offset_ii!(0_u64, last_offset),

@@ -666,6 +666,9 @@ mod tests {
             miner_address: miner(),
             ledger_id: ledger.map(Into::into),
             slot_index: slot,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }
     }
     fn v1(n: u32, ledger: Option<DataLedger>, slot: Option<usize>) -> PackingParams {
