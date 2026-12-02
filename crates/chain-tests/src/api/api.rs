@@ -174,20 +174,11 @@ async fn api_end_to_end_test(chunk_size: usize) -> eyre::Result<()> {
                 chunk, *packed_chunk.tx_offset as usize,
                 "Got different chunk index"
             );
-            let snapshot = node.get_canonical_epoch_snapshot();
-            let slot_index = usize::try_from(
-                u64::try_from(chunk).expect("chunk index fits u64") / snapshot.partition_chunks(),
-            )
-            .expect("slot index fits usize");
-            let assignment = snapshot
+            let assignment = node
+                .get_canonical_epoch_snapshot()
                 .partition_assignments
-                .data_partitions
-                .values()
-                .find(|assignment| {
-                    assignment.ledger_id == Some(u32::try_from(ledger).expect("ledger id"))
-                        && assignment.slot_index == Some(slot_index)
-                })
-                .expect("the ledger slot has an assignment");
+                .get_assignment(packed_chunk.partition_hash)
+                .expect("the serving partition has an assignment");
             assert_eq!(packed_chunk.packing, assignment.packing);
 
             let unpacked_chunk = unpack(&packed_chunk, chunk_size, chain_id)

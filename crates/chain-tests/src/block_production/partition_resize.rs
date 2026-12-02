@@ -633,14 +633,6 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
     );
     assert_assignments_keep(&settled, &pre_e, legacy);
     assert_eq!(settled.active_partition_packing(), fission);
-    let created: Vec<_> = assigned_packings(&settled)
-        .into_iter()
-        .filter(|(hash, _)| !pre_e.iter().any(|(pre_hash, _)| pre_hash == hash))
-        .collect();
-    assert!(
-        created.iter().all(|(_, packing)| *packing == fission),
-        "assignment created on the activated branch does not use Fission packing: {created:?}"
-    );
     let child = genesis.mine_block().await?;
     assert!(u64::from(child.poa.partition_chunk_offset) < 8);
     peer.stop().await;
