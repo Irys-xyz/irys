@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796246080070,
+  "lastUpdate": 1796255009692,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25531,6 +25531,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be9e76b3ec09102b0e9ff208e60b3e0c87974a57",
+          "message": "fix(consensus): keep the finalized block final, and close block-tree gaps found in audit (#1767)\n\n* feat(database): add a durable finalized block record\n\nAdd `MetadataKey::FinalizedBlock` and the `FinalizedBlock` value: the\nfinalized block last sent to the execution layer. The block index\nderives a finalized height from its tip, but that tip can go down; this\nrecord cannot. It only advances: the same block is a no-op, and a lower\nheight or another block at the same height is an error. Only an\noperator rollback deletes it.\n\n* fix(consensus): keep the finalized block final across restart and recovery\n\nThe fork-choice update announces finalized = head - block_tree_depth\nbefore migration moves the block index tip. A restart derives finalized\nand the restored block-tree floor from that tip, so a stop between the\nupdate and migration announced a lower finalized block. When the tip\nmoved two or more heights in that update, the restored tree also held\nthe parent of the finalized block, so a fork could replace a block Reth\nwas told is final. A partition recovery onto a heavier fork that is not\ntaller lowers the index tip the same way.\n\nStore the finalized block before each fork-choice update, and never go\nbelow it: the fork-choice markers (live and from the index), the\nrestored block-tree floor and the partition-recovery guard all take the\nmax with the stored height. Each read checks that the record names the\nindexed block at its height, and refuses otherwise.\n\n* fix(cli): delete the finalized block record on rollback below it\n\n`rollback-blocks` below the finalized block rewinds finality. The node\nrefuses to start with a finalized block that is not in the index, so\ndelete the record in the same transaction; the node then derives\nfinalized from the index again.\n\n* fix(consensus): store the finalized block on every FCU path\n\nThe block-pool payload-repair FCU and the startup FCU sent a finalized\nblock without storing it, so a stop after either could restart below\nwhat Reth was told. Route all three FCU senders through\n`ForkChoiceMarkers::store_finalized_block`.\n\nKeep the live finalized height at or below the block index tip. A tip\njump of more than `block_tree_depth - migration_depth` blocks put\n`head - block_tree_depth` above the tip, so the stored record named a\nblock that migration had not reached, and a stop before migration made\nthe restart refuse the record.\n\n* fix(consensus): roll back the block index on every reorg below its tip\n\nPartition recovery ran only when the old fork was longer than\n`block_migration_depth`. The block index tip is that far below the old tip\nonly in steady state: after a restart it is at the old tip. A shallow reorg\nthen orphaned migrated blocks without a rollback, and migration of the new\nchain failed, which stopped the service.\n\nTrigger the recovery when the fork point is below the block index tip, and\nrun it before `mark_tip`. The fork-choice markers and migration then read the\nrolled-back index, so a recovery onto a shorter fork leaves the index\n`block_migration_depth` below the new tip, not at it. A refused recovery (a\nfork point below the finalized block) now leaves the block tree unchanged.\n\n* fix(consensus): do not read a block index error as a missing entry\n\nThe reorg roll-back trigger read the index tip with `latest_height`, which\nreturns 0 on a read error, so a read error skipped the roll back and the tip\nmoved onto the new fork over an index that still held the old one. Read it\nwith `try_latest_height` and return the error before `mark_tip`.\n\n`stored_finalized_block` read the index entry with `get_item`, which returns\n`None` on a read error, and then failed with a message that blames a block\nindex roll back. Read the hash with `block_index_hash_by_height`, so a read\nerror is reported as one.\n\n* fix(consensus): log a shallow migrated-block roll back as a reorg, not a partition\n\nA node whose block index is at its head, as after a restart, rolls back\nmigrated blocks on a one-block reorg. Log a roll back of up to\n`block_migration_depth` blocks at warn as a reorg, and keep the network\npartition error for deeper roll backs.\n\n* fix(consensus): do not prune blocks that are not migrated yet\n\nA tip that moved more than `block_tree_depth - block_migration_depth`\nblocks in one update passed the cache-window check, but the prune after\nthe tip move evicted blocks above the block index tip. Migration then\ncould not walk from the new migration block to the index tip and the\nblock tree service stopped.\n\nPrune no block above the block index tip. The tree holds more than\n`block_tree_depth` blocks until migration catches up. Forks can attach only\nabove the index tip, which is at or above the finalized block.\n\n* fix(consensus): send every fork-choice update from the block tree service\n\nThe block pool's payload repair read the fork-choice markers, released the\nblock tree lock, then sent its own update. A tip move between the read and\nthe send let the repair's update reach Reth after a newer one from the block\ntree service. Reth kept its newer head, the RethService head check failed,\nand the node shut down. After a reorg in that gap, Reth followed the old\nbranch and took a lower finalized block until the next update.\n\nAdd `BlockTreeServiceMessage::ForkChoiceUpdate`. The block tree service\ncomputes the markers for its current tree, stores the finalized block and\nsends the update, so all updates after startup come from one task in tree\norder. The payload repair submits the payloads, then asks for one update.\n\n* docs(consensus): correct comments on recovery restart and validated block states\n\nThe partition recovery comment and panic text said a restart re-runs an\ninterrupted roll back. Nothing does: the next start keeps the block index,\nre-packs the cleared module ranges, re-indexes them and syncs their data\nfrom peers, and a later reorg onto the same fork runs the roll back again.\n\nTwo comments said locally produced blocks enter the block tree as\n`Validated(Unknown)`. Production does not create that state; only tests add\nit through `add_common`.\n\n* fix(p2p): mark a competing block at or below the tree floor as a pruned fork\n\n`BlockStatusProvider` treated a competing block at an indexed height as a\nreorg candidate when it was within `block_tree_depth` of the block index\ntip. The tree floor is about `block_migration_depth` higher than that, so\nblocks that could never attach were pulled, with their orphan parents, and\nchecked by block discovery.\n\nCompare the height with the lowest block tree height (`BlockTree::lowest_height`):\na block attaches only to a parent in the tree. The tree floor is not a fixed\ndistance from the index tip, because the tree keeps unmigrated blocks while\nmigration lags.\n\n* fix(consensus): migrate a block only after Reth has it on disk\n\nReth makes a block canonical in memory when it applies a fork-choice\nupdate. Its persistence task writes the block to disk later. The block\ntree migrated the confirmed block into the block index directly after\nthe ack. When Reth's disk was more than block_migration_depth blocks\nbehind, an unclean stop (crash, kill or power loss) left the block\nindex tip above Reth's disk tip, and the node could not start again.\n\nRethService now sends the fork-choice ack only when Reth's database\nholds the confirmed block. The check reads the database, not the\nin-memory state, and finds the block by its hash, as the startup unwind\ndoes. The wait has no time limit: it logs a warning every 10 s and\nstops on shutdown. In normal operation the confirmed block is already\non disk, so the ack has no delay. When Reth's disk is behind, tip moves\nwait for it.\n\n* fix(reth): stop startup when Reth does not hold the block index tip\n\nWhen the startup unwind did not find the block index tip in Reth's\ndatabase, run_node logged a warning and continued. The comment said\nthat payload repair fixes this, but payload repair runs after the\nstartup fork-choice update. That update then got SYNCING from Reth, and\nstartup stopped with \"reth service dropped initial FCU acknowledgment\".\nThat error does not tell the operator the cause or the fix.\n\nrun_node now stops with an error that gives the block index tip, Reth's\ndisk tip and the irys-cli rollback-blocks command that repairs the\nstate.\n\n* fix(consensus): stop the node when Reth's disk is stuck for a minute\n\nThe fork-choice ack waited for Reth's disk with no time limit. Irys\nnotices when Reth's engine or persistence task ends, but not when one\nhangs, for example in fsync: the tip then stops moving with only a\nwarning. A wait of a minute means Reth's persistence is stuck, not only\nslow, so RethService now fails after 60 s and the node shuts down.\n\n* fix(reth): tell the operator to roll back further when the startup error repeats\n\nWhen the block index holds another fork at Reth's disk tip height (a\ndatabase written by an older build), a rollback to that height does not\nfix the mismatch, and the next start stops with the same error. Say so in\nthe error text.\n\n* fix(tests): adapt rebased tests to ConsensusTables and DatabaseProvider::for_testing\n\n* fix(reth,actors): refine startup mismatch guidance and disk-wait warning pacing\n\n* fix(consensus): address multireview findings for durable finalized block\n\n- Rewind SupplyState persisted backfill checkpoint on memory and disk during\n  rollback_reward (pre-backfill, in-flight backfill, and post-ready) so shallow\n  post-restart reorgs do not fail replacement block migration.\n- Align validate_reorg_within_cache_window preflight with the widened\n  migration-preserving prune_depth and read try_latest_height() once.\n- Honor stored_finalized_height in EpochSnapshot::finalized_partition_resize.\n- Base the NETWORK PARTITION RECOVERY warn/error split on old_divergent.len()\n  rather than rollback_count.\n- Propagate try_latest_height() errors in ForkChoiceMarkers::{from_index,\n  from_block_tree} and consolidate stored_finalized_block into a single DB\n  read transaction.\n- Classify unindexed competing blocks at or below the tree floor as\n  PartOfAPrunedFork (when the index is initialized), drop dead\n  block_index_read_guard() and dead reth_service parameter from\n  BlockPool::repair_missing_payloads_if_any / ChainSyncServiceInner.\n- Distinguish genesis-only vs unreadable Reth Finish checkpoints and clarify\n  Target-block-number guidance in format_reth_index_mismatch_error.\n- Extract testable helpers and add unit/integration regression tests for\n  SupplyState rollback, widened-prune tip jumps, finalized_partition_resize,\n  CLI rollback_block_index_to, RethService wait_until_block_on_disk,\n  BlockStatusProvider unindexed floor, and startup tests.\n\n* fix(actors): rewind supply_state before truncating block index on rollback\n\n---------\n\nCo-authored-by: Dan MacDonald <samuraidan@gmail.com>",
+          "timestamp": "2026-12-02T15:24:23-08:00",
+          "tree_id": "95d5f7ce9001bc58abb89a50fd35e9e5cf01b9a0",
+          "url": "https://github.com/Irys-xyz/irys/commit/be9e76b3ec09102b0e9ff208e60b3e0c87974a57"
+        },
+        "date": 1796255008205,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008007,
+            "range": "± 0.00079",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079127,
+            "range": "± 0.001411",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.95483,
+            "range": "± 0.065245",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.248995,
+            "range": "± 0.118192",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.06641,
+            "range": "± 0.001445",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 659.760393,
+            "range": "± 8.501773",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 900.620213,
+            "range": "± 51.002311",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.089931,
+            "range": "± 0.002086",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 908.063196,
+            "range": "± 7.684735",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1235.57888,
+            "range": "± 42.435694",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028054,
+            "range": "± 0.003194",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 143.602386,
+            "range": "± 4.090814",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 181.090272,
+            "range": "± 1.704",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
