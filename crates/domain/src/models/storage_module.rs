@@ -615,6 +615,12 @@ enum SyncPausePoint {
     /// `generate_full_chunks` has copied the bodies. It has not classified
     /// them against the checksum loaded before that read.
     AfterServeBodyRead,
+    /// `generate_full_chunks` has accepted the assignment it captured.
+    /// A checksum reload has not inserted a chunk yet.
+    AfterServeAssignmentCheck,
+    /// `read_durable_bodies` has copied the packed bytes. It has not
+    /// unpacked them.
+    AfterDurableBodiesRead,
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
     /// recall can pass the barrier without waiting for that syscall.
     AfterChunkFileBarrier,
@@ -8438,18 +8444,19 @@ impl StorageModule {
 
     /// Live `Uninitialized` spans inside `range`.
     ///
-    /// Empty when the module is unassigned or the hash is not `packed_for`.
+    /// Empty when the module is unassigned or `packed_for` is not this
+    /// assignment's entropy identity.
     /// A queued body is cut, same as [`Self::uninitialized_spans_overlapping`].
     /// This is a hint. [`Self::write_entropy_chunk`] is the guard.
     pub fn entropy_gaps(
         &self,
-        packed_for: PartitionHash,
+        packed_for: irys_types::partition::EntropyIdentity,
         range: Interval<PartitionChunkOffset>,
     ) -> Vec<Interval<PartitionChunkOffset>> {
         let assignment = self.partition_assignment.read().unwrap();
         if assignment
             .as_ref()
-            .map(|assignment| assignment.partition_hash)
+            .map(PartitionAssignment::entropy_identity)
             != Some(packed_for)
         {
             return Vec::new();
@@ -8577,9 +8584,9 @@ impl StorageModule {
     ///
     /// One section, in this order: the assignment read lock, the interval
     /// read lock, then the pending write lock. None of them drop before the
-    /// insert or the refusal. The hash and the packing must both be this
+    /// insert or the refusal. The hash, miner and packing must be this
     /// assignment. They are read under one assignment lock, so a write
-    /// computed for another packing cannot land after that packing changes.
+    /// computed for another identity cannot land after that identity changes.
     /// The live label must be `Uninitialized`. A live `Interrupted` label is
     /// the in-flight durable-point mark. A queued data body, a parked data
     /// body, or a proof blocks the offset even when the durable point has
@@ -8595,23 +8602,21 @@ impl StorageModule {
         &self,
         chunk_offset: PartitionChunkOffset,
         bytes: Vec<u8>,
-        packed_for: PartitionHash,
-        packed_with: PartitionPacking,
+        packed_for: irys_types::partition::EntropyIdentity,
     ) -> EntropyWrite {
         let assignment = self.partition_assignment.read().unwrap();
-        // Hash and packing are one assignment. A mismatch is not this
-        // partition's entropy, so nothing is queued.
-        let matches_assignment = assignment.as_ref().is_some_and(|assignment| {
-            assignment.partition_hash == packed_for && assignment.packing == packed_with
-        });
+        // Hash, miner and packing are one assignment. A mismatch is not
+        // this partition's entropy, so nothing is queued.
+        let matches_assignment = assignment
+            .as_ref()
+            .is_some_and(|assignment| assignment.entropy_identity() == packed_for);
         if !matches_assignment {
             debug!(
                 target: "irys::packing",
                 module_id = self.id,
                 offset = chunk_offset.0,
-                %packed_for,
-                ?packed_with,
-                "refusing entropy whose hash or packing is not this module's assignment"
+                ?packed_for,
+                "refusing entropy whose identity is not this module's assignment"
             );
             return EntropyWrite::Rejected(EntropyRejection::NotAssigned);
         }
@@ -9799,7 +9804,21 @@ impl StorageModule {
             count <= limit,
             "durable body range of {count} chunks exceeds one sweep of {limit}"
         );
+        // Captured before the disk read. Bytes copied for one identity are
+        // wrong for another, and unpack does not check the plaintext.
+        let captured = self
+            .partition_assignment()
+            .map(|assignment| assignment.entropy_identity());
         let loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesRead);
+        if self
+            .partition_assignment()
+            .map(|assignment| assignment.entropy_identity())
+            != captured
+        {
+            return Ok(vec![None; count as usize]);
+        }
         let chunk_size = usize::try_from(self.config.consensus.chunk_size)
             .wrap_err("configured chunk size does not fit usize")?;
         // Entropy and pending offsets have no proof row to read. Skip the
@@ -9872,7 +9891,7 @@ impl StorageModule {
             bytes: Base64::from(bytes.clone()),
             partition_offset: offset,
             tx_offset,
-            packing_address: self.config.node_config.miner_address(),
+            packing_address: assignment.miner_address,
             partition_hash: assignment.partition_hash,
             packing: assignment.packing,
         };
@@ -10008,10 +10027,12 @@ impl StorageModule {
         }
 
         // Capture before the body read yields. These bytes belong to this
-        // assignment. A later assignment must not label them.
+        // entropy identity. A later identity must not label them. Ledger and
+        // slot are not part of that identity.
         let assignment = self
             .partition_assignment()
             .ok_or_eyre("storage module has no partition")?;
+        let identity = assignment.entropy_identity();
 
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
@@ -10022,12 +10043,19 @@ impl StorageModule {
         // checksum under `sync_in_progress` before it serves the old bytes.
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterServeBodyRead);
-        // Full equality, including a cleared assignment. The bytes were read
-        // for the assignment captured above.
-        if self.partition_assignment().as_ref() != Some(&assignment) {
+        // Identity only, including a cleared assignment. A ledger or slot
+        // move keeps bytes packed for this hash, miner and packing.
+        if self
+            .partition_assignment()
+            .as_ref()
+            .map(PartitionAssignment::entropy_identity)
+            != Some(identity)
+        {
             return Ok(BTreeMap::new());
         }
-        let packing_address = self.config.node_config.miner_address();
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterServeAssignmentCheck);
+        let packing_address = assignment.miner_address;
         let partition_hash = assignment.partition_hash;
         let packing = assignment.packing;
         let caller = index_read_metrics::caller();
@@ -10165,6 +10193,16 @@ impl StorageModule {
                     packing,
                 },
             );
+        }
+        // A checksum reload inserts bytes after the check above. One more
+        // read of the identity, which is `Copy`, covers that gap.
+        if self
+            .partition_assignment()
+            .as_ref()
+            .map(PartitionAssignment::entropy_identity)
+            != Some(identity)
+        {
+            return Ok(BTreeMap::new());
         }
         Ok(out)
     }
@@ -11973,8 +12011,11 @@ mod tests {
             storage.write_entropy_chunk(
                 offset,
                 entropy.clone(),
-                packed_for,
-                storage.packing().expect("assigned packing"),
+                entropy_identity_for(
+                    &storage,
+                    packed_for,
+                    storage.packing().expect("assigned packing")
+                )
             ) == EntropyWrite::Queued,
             "entropy write was refused"
         );
@@ -14179,6 +14220,23 @@ mod tests {
         Ok((tmp, storage, hash))
     }
 
+    /// Entropy identity for a write in tests. The miner is the live assignment
+    /// when there is one, so a hash or packing mismatch is the only difference.
+    fn entropy_identity_for(
+        storage: &StorageModule,
+        hash: H256,
+        packing: PartitionPacking,
+    ) -> irys_types::partition::EntropyIdentity {
+        irys_types::partition::EntropyIdentity {
+            partition_hash: hash,
+            miner_address: storage
+                .partition_assignment()
+                .map(|assignment| assignment.miner_address)
+                .unwrap_or_else(|| storage.config.node_config.miner_address()),
+            packing,
+        }
+    }
+
     /// Queued data, with its proof, and no durable-point lock. Entropy for
     /// that offset must leave both in place. A parked data body is the same
     /// refusal.
@@ -14194,8 +14252,7 @@ mod tests {
         let wrote = storage.write_entropy_chunk(
             offset,
             vec![0xEE; 32],
-            hash,
-            storage.packing().expect("assigned packing"),
+            entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing")),
         );
         let pending = storage.pending_writes.read().unwrap();
         let queued = pending
@@ -14232,8 +14289,7 @@ mod tests {
         let wrote_parked = storage.write_entropy_chunk(
             parked,
             vec![0xEE; 32],
-            hash,
-            storage.packing().expect("assigned packing"),
+            entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing")),
         );
         let pending = storage.pending_writes.read().unwrap();
         let ahead = pending
@@ -14271,8 +14327,7 @@ mod tests {
             let wrote = storage.write_entropy_chunk(
                 offset,
                 vec![0xEE; 32],
-                hash,
-                storage.packing().expect("assigned packing"),
+                entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing")),
             );
             assert_eq!(
                 wrote,
@@ -14298,8 +14353,7 @@ mod tests {
             storage.write_entropy_chunk(
                 offset,
                 vec![0xA1; 32],
-                hash,
-                storage.packing().expect("assigned packing"),
+                entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing"))
             ),
             EntropyWrite::Queued
         );
@@ -14307,8 +14361,7 @@ mod tests {
             storage.write_entropy_chunk(
                 offset,
                 vec![0xB2; 32],
-                hash,
-                storage.packing().expect("assigned packing"),
+                entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing"))
             ),
             EntropyWrite::Queued,
             "a second entropy body must replace the queued one"
@@ -14326,8 +14379,11 @@ mod tests {
             storage.write_entropy_chunk(
                 other,
                 vec![0xEE; 32],
-                wrong,
-                storage.packing().expect("assigned packing"),
+                entropy_identity_for(
+                    &storage,
+                    wrong,
+                    storage.packing().expect("assigned packing")
+                )
             ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
@@ -14338,8 +14394,11 @@ mod tests {
             storage.write_entropy_chunk(
                 PartitionChunkOffset::from(2),
                 vec![0xEE; 32],
-                hash,
-                PartitionPacking::Sha256Matrix { iterations: 1 },
+                entropy_identity_for(
+                    &storage,
+                    hash,
+                    PartitionPacking::Sha256Matrix { iterations: 1 }
+                )
             ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
@@ -14365,7 +14424,11 @@ mod tests {
         assert_ne!(other, assignment.packing);
         let offset = PartitionChunkOffset::from(0);
         assert_eq!(
-            storage.write_entropy_chunk(offset, vec![0xEE; 32], hash, other),
+            storage.write_entropy_chunk(
+                offset,
+                vec![0xEE; 32],
+                entropy_identity_for(&storage, hash, other)
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
         assert!(
@@ -14376,6 +14439,62 @@ mod tests {
                 .get(&offset)
                 .is_none(),
             "entropy packed for another packing was queued"
+        );
+        Ok(())
+    }
+
+    /// Same hash and packing, different miner. Those bytes are another
+    /// identity and must not queue on this assignment.
+    #[test]
+    fn entropy_write_refuses_bytes_packed_for_a_different_miner() -> eyre::Result<()> {
+        let (_tmp, storage, hash) = open_entropy_module("entropy_write_other_miner")?;
+        let assignment = storage.partition_assignment().expect("assigned");
+        let other_miner = irys_types::IrysAddress::repeat_byte(0x42);
+        assert_ne!(other_miner, assignment.miner_address);
+        let packed_for = irys_types::partition::EntropyIdentity {
+            partition_hash: hash,
+            miner_address: other_miner,
+            packing: assignment.packing,
+        };
+        let offset = PartitionChunkOffset::from(0);
+        assert_eq!(
+            storage.write_entropy_chunk(offset, vec![0xEE; 32], packed_for),
+            EntropyWrite::Rejected(EntropyRejection::NotAssigned)
+        );
+        assert!(
+            storage
+                .pending_writes
+                .read()
+                .unwrap()
+                .get(&offset)
+                .is_none(),
+            "entropy packed for another miner was queued"
+        );
+        Ok(())
+    }
+
+    /// Same hash and miner, different packing. That range is not an entropy
+    /// target for this assignment.
+    #[test]
+    fn entropy_gaps_are_empty_when_only_the_packing_differs() -> eyre::Result<()> {
+        let (_tmp, storage, _hash) = open_entropy_module("entropy_gaps_other_packing")?;
+        let assignment = storage.partition_assignment().expect("assigned");
+        let other = irys_types::partition::EntropyIdentity {
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: assignment.packing.iterations() + 1,
+            },
+            ..assignment.entropy_identity()
+        };
+        let range = partition_chunk_offset_ii!(0, 3);
+        assert!(
+            storage.entropy_gaps(other, range).is_empty(),
+            "a different packing is still an entropy target"
+        );
+        assert!(
+            !storage
+                .entropy_gaps(assignment.entropy_identity(), range)
+                .is_empty(),
+            "the assignment's own packing must still be a target"
         );
         Ok(())
     }
@@ -14397,8 +14516,11 @@ mod tests {
                 let outcome = writer_storage.write_entropy_chunk(
                     offset,
                     vec![0xEE; 32],
-                    hash,
-                    writer_storage.packing().expect("assigned packing"),
+                    entropy_identity_for(
+                        &writer_storage,
+                        hash,
+                        writer_storage.packing().expect("assigned packing"),
+                    ),
                 );
                 // Put an entropy label back so the next pass takes `pending`
                 // again while the durable point is in its own critical section.
@@ -14467,8 +14589,11 @@ mod tests {
                         storage_ref.write_entropy_chunk(
                             other,
                             vec![0xAB; 32],
-                            hash,
-                            storage_ref.packing().expect("assigned packing"),
+                            entropy_identity_for(
+                                storage_ref,
+                                hash,
+                                storage_ref.packing().expect("assigned packing")
+                            )
                         ),
                         EntropyWrite::Queued,
                         "entropy for an offset with no queued data still queues"
@@ -14477,8 +14602,11 @@ mod tests {
                         storage_ref.write_entropy_chunk(
                             other,
                             vec![0xCD; 32],
-                            hash,
-                            storage_ref.packing().expect("assigned packing"),
+                            entropy_identity_for(
+                                storage_ref,
+                                hash,
+                                storage_ref.packing().expect("assigned packing")
+                            )
                         ),
                         EntropyWrite::Queued,
                         "a newer entropy body replaces queued entropy while sync is held"
@@ -14487,8 +14615,11 @@ mod tests {
                         storage_ref.write_entropy_chunk(
                             offset,
                             vec![0xEE; 32],
-                            hash,
-                            storage_ref.packing().expect("assigned packing"),
+                            entropy_identity_for(
+                                storage_ref,
+                                hash,
+                                storage_ref.packing().expect("assigned packing")
+                            )
                         ),
                         EntropyWrite::Rejected(EntropyRejection::NotUninitialized(Some(
                             ChunkType::Interrupted,
@@ -18630,6 +18761,182 @@ mod tests {
             .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
         let body = bodies[0].as_ref().expect("durable body");
         assert_eq!(body.bytes.0, unpacked[0].bytes.0);
+        Ok(())
+    }
+
+    /// Entropy for the module's current assignment, then one indexed data chunk.
+    fn module_with_one_data_chunk(
+        prefix: &str,
+    ) -> eyre::Result<(
+        irys_testing_utils::utils::tempfile::TempDir,
+        Config,
+        StorageModule,
+        Vec<u8>,
+    )> {
+        let (tmp, config, storage) = durable_body_module(prefix, 1, 256)?;
+        write_real_entropy(&storage, &config, 1)?;
+        let chunk_size = usize::try_from(config.consensus.chunk_size)?;
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
+        let unpacked = tx.data_chunks()?;
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        storage.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )?;
+        storage.write_data_chunk(&unpacked[0])?;
+        storage.force_sync_pending_chunks()?;
+        Ok((tmp, config, storage, unpacked[0].bytes.0.clone()))
+    }
+
+    /// Ledger and slot are not part of the entropy. A placement move while
+    /// the bodies are already copied must still serve those bytes.
+    #[test]
+    fn a_ledger_move_keeps_bytes_packed_for_the_same_identity() -> eyre::Result<()> {
+        let (_tmp, _config, storage, plaintext) = module_with_one_data_chunk("serve_ledger_move")?;
+        let before = storage.partition_assignment().expect("assigned");
+        storage.pause_next_sync_at(SyncPausePoint::AfterServeBodyRead);
+        let storage_ref = &storage;
+        let served = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served = storage_ref.generate_full_chunks(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(served);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause after the body read"
+            );
+            {
+                let mut slot = storage_ref.partition_assignment.write().unwrap();
+                let assignment = slot.as_mut().expect("assigned");
+                assignment.ledger_id = Some(DataLedger::Publish.into());
+                assignment.slot_index = Some(7);
+                assert_eq!(assignment.entropy_identity(), before.entropy_identity());
+            }
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("serve finished")
+        })?;
+        let chunk = served
+            .get(&PartitionChunkOffset::from(0))
+            .expect("a placement move keeps the packed bytes");
+        assert_eq!(chunk.packing, before.packing);
+        assert_eq!(chunk.partition_hash, before.partition_hash);
+        let recovered = unpack(chunk, plaintext.len(), storage.config.consensus.chain_id)?;
+        assert_eq!(recovered.bytes.0, plaintext);
+        Ok(())
+    }
+
+    /// The assignment check has already passed. A packing change before a
+    /// checksum reload inserts bytes must drop the chunk.
+    #[test]
+    fn a_packing_change_after_the_serve_check_drops_the_chunk() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("serve_packing_after_check")?;
+        let before = storage.partition_assignment().expect("assigned");
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: before.packing.iterations() + 1,
+        };
+        storage.pause_next_sync_at(SyncPausePoint::AfterServeAssignmentCheck);
+        let storage_ref = &storage;
+        let served = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served = storage_ref.generate_full_chunks(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(served);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause after the assignment check"
+            );
+            {
+                let mut slot = storage_ref.partition_assignment.write().unwrap();
+                slot.as_mut().expect("assigned").packing = next_packing;
+            }
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("serve finished")
+        })?;
+        assert!(
+            served.is_empty(),
+            "bytes packed for the old packing were served: {served:?}"
+        );
+        Ok(())
+    }
+
+    /// The label on a served chunk is the assignment's miner. The configured
+    /// miner address is a different value and must not be written on the chunk.
+    #[test]
+    fn a_served_chunk_is_labelled_with_the_assignment_miner() -> eyre::Result<()> {
+        let (_tmp, config, storage, _plaintext) =
+            module_with_one_data_chunk("serve_assignment_miner")?;
+        let assigned_miner = irys_types::IrysAddress::repeat_byte(0x42);
+        assert_ne!(assigned_miner, config.node_config.miner_address());
+        {
+            let mut slot = storage.partition_assignment.write().unwrap();
+            slot.as_mut().expect("assigned").miner_address = assigned_miner;
+        }
+        let served = storage
+            .generate_full_chunks(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
+        let chunk = served
+            .get(&PartitionChunkOffset::from(0))
+            .expect("the offset is served");
+        assert_eq!(chunk.packing_address, assigned_miner);
+        Ok(())
+    }
+
+    /// Packed bytes were read for the old packing. Unpacking them after the
+    /// packing changes would return garbage, so every offset is a hole.
+    #[test]
+    fn a_packing_change_during_a_durable_read_is_a_hole() -> eyre::Result<()> {
+        let (_tmp, _config, storage, plaintext) =
+            module_with_one_data_chunk("durable_packing_change")?;
+        let before = storage.partition_assignment().expect("assigned");
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: before.packing.iterations() + 1,
+        };
+        storage.pause_next_sync_at(SyncPausePoint::AfterDurableBodiesRead);
+        let storage_ref = &storage;
+        let bodies = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let bodies = storage_ref.read_durable_bodies(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(bodies);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "durable read did not pause after the body read"
+            );
+            {
+                let mut slot = storage_ref.partition_assignment.write().unwrap();
+                slot.as_mut().expect("assigned").packing = next_packing;
+            }
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("durable read finished")
+        })?;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].is_none(),
+            "unpacked {:?} after the packing changed; plaintext was {plaintext:?}",
+            bodies[0].as_ref().map(|body| body.bytes.0.clone())
+        );
         Ok(())
     }
 
@@ -24278,8 +24585,11 @@ mod tests {
                 opened.write_entropy_chunk(
                     PartitionChunkOffset::from(0),
                     vec![0x11_u8; 32],
-                    hash,
-                    opened.packing().expect("assigned packing"),
+                    entropy_identity_for(
+                        &opened,
+                        hash,
+                        opened.packing().expect("assigned packing")
+                    )
                 ),
                 EntropyWrite::Queued,
                 "a wiped expiry did not accept a repack"
@@ -24348,8 +24658,11 @@ mod tests {
                 opened.write_entropy_chunk(
                     offset,
                     vec![0x11_u8; 32],
-                    hash,
-                    opened.packing().expect("assigned packing"),
+                    entropy_identity_for(
+                        &opened,
+                        hash,
+                        opened.packing().expect("assigned packing")
+                    )
                 ),
                 EntropyWrite::Queued,
                 "{engine:?}: the wiped span did not accept a repack"
@@ -26439,8 +26752,11 @@ mod tests {
                 storage_ref.write_entropy_chunk(
                     offset,
                     vec![0x22; 32],
-                    hash,
-                    storage_ref.packing().expect("assigned packing"),
+                    entropy_identity_for(
+                        storage_ref,
+                        hash,
+                        storage_ref.packing().expect("assigned packing")
+                    )
                 ),
                 EntropyWrite::Queued
             );
@@ -26490,8 +26806,11 @@ mod tests {
                 storage_ref.write_entropy_chunk(
                     offset,
                     vec![0x22; 32],
-                    hash,
-                    storage_ref.packing().expect("assigned packing"),
+                    entropy_identity_for(
+                        storage_ref,
+                        hash,
+                        storage_ref.packing().expect("assigned packing")
+                    )
                 ),
                 EntropyWrite::Queued
             );

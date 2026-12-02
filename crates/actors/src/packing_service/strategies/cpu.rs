@@ -265,13 +265,18 @@ impl super::PackingStrategy for CpuPackingStrategy {
         let write_gate = self.write_gate.lock().expect("write gate").clone();
 
         // Hint only. Empty means nothing in this range is uninitialized, or
-        // the hash is no longer assigned. The write is the guard for a label
-        // that changes after this read.
-        let gaps = storage_module.entropy_gaps(partition_hash, chunk_range.0);
+        // the identity is no longer assigned. The write is the guard for a
+        // label that changes after this read.
+        let packed_for = irys_types::partition::EntropyIdentity {
+            partition_hash,
+            miner_address: mining_address,
+            packing,
+        };
+        let gaps = storage_module.entropy_gaps(packed_for, chunk_range.0);
         if gaps.is_empty() {
             let still_assigned = storage_module
                 .partition_assignment()
-                .is_some_and(|assignment| assignment.partition_hash == partition_hash);
+                .is_some_and(|assignment| assignment.entropy_identity() == packed_for);
             if !still_assigned {
                 return Err(format!(
                     "entropy write refused at offset {range_start} for SM {storage_module_id}"
@@ -360,8 +365,11 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     let wrote = storage_module_clone.write_entropy_chunk(
                         PartitionChunkOffset::from(i),
                         out,
-                        partition_hash,
-                        packing,
+                        irys_types::partition::EntropyIdentity {
+                            partition_hash,
+                            miner_address: mining_address,
+                            packing,
+                        },
                     );
                     drop(permit);
                     notify.notify_waiters();

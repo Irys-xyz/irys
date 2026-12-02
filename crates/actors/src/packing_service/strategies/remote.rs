@@ -83,12 +83,15 @@ impl RemotePackingStrategy {
                 ));
             }
             // The stream is positional. A Data or Entropy offset consumes its
-            // bytes and is not written. A hash or packing change fails the body.
+            // bytes and is not written. An identity change fails the body.
             match storage_module.write_entropy_chunk(
                 PartitionChunkOffset(range_start),
                 chunk_bytes.to_vec(),
-                partition_hash,
-                packing,
+                irys_types::partition::EntropyIdentity {
+                    partition_hash,
+                    miner_address: mining_address,
+                    packing,
+                },
             ) {
                 EntropyWrite::Queued
                 | EntropyWrite::Rejected(EntropyRejection::NotUninitialized(_)) => {}

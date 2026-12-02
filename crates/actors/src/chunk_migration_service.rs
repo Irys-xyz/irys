@@ -2737,21 +2737,22 @@ mod tests {
         }
     }
 
-    /// Real entropy, so a later data write unpacks to the original bytes.
-    /// Zero padding does not: the reader recomputes entropy and the proof check fails.
+    /// Real entropy for this assignment, so a later data write unpacks to the
+    /// original bytes. The reader recomputes entropy from the assignment's
+    /// miner and packing. Zero padding does not, and the proof check fails.
     fn write_real_entropy(module: &StorageModule, config: &Config) -> eyre::Result<()> {
         let chunk_size = usize::try_from(config.consensus.chunk_size)?;
-        let partition_hash = module
-            .partition_hash()
+        let assignment = module
+            .partition_assignment()
             .ok_or_else(|| eyre::eyre!("module has no partition"))?;
         let chunks = u32::try_from(config.consensus.num_chunks_in_partition)?;
         for offset in 0..chunks {
             let mut entropy = Vec::with_capacity(chunk_size);
             irys_packing::capacity_single::compute_entropy_chunk(
-                config.node_config.miner_address(),
+                assignment.miner_address,
                 u64::from(offset),
-                partition_hash.0,
-                config.consensus.entropy_packing_iterations,
+                assignment.partition_hash.0,
+                assignment.packing.iterations(),
                 chunk_size,
                 &mut entropy,
                 config.consensus.chain_id,

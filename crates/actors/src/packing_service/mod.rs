@@ -56,12 +56,12 @@ const PENDING_ROOM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// Spans inside `range` that an entropy retry may still pack.
 ///
-/// Empty when the assignment is gone or the hash changed. A range that is
+/// Empty when the assignment is gone or the entropy identity changed. A range that is
 /// still entirely uninitialized comes back as that one span. This is a hint.
 /// [`irys_domain::StorageModule::write_entropy_chunk`] decides the write.
 pub(crate) fn entropy_target_ranges(
     storage_module: &irys_domain::StorageModule,
-    packed_for: irys_types::partition::PartitionHash,
+    packed_for: irys_types::partition::EntropyIdentity,
     range: PartitionChunkRange,
 ) -> Vec<PartitionChunkRange> {
     storage_module
@@ -363,10 +363,7 @@ impl PackingService {
                     continue;
                 }
             };
-            if current.partition_hash != captured.partition_hash
-                || current.miner_address != captured.miner_address
-                || current.packing != captured.packing
-            {
+            if current.entropy_identity() != captured.entropy_identity() {
                 debug!(
                     target: "irys::packing",
                     storage_module_id = storage_module.id,
@@ -385,7 +382,11 @@ impl PackingService {
 
             // Re-check labels before this attempt. A retry of the original
             // range must not pack Data, or Entropy that already landed.
-            let targets = entropy_target_ranges(&storage_module, partition_hash, job_chunk_range);
+            let targets = entropy_target_ranges(
+                &storage_module,
+                captured.entropy_identity(),
+                job_chunk_range,
+            );
             if targets.is_empty() {
                 continue;
             }
@@ -429,15 +430,23 @@ impl PackingService {
                 {
                     warn!(target: "irys::packing", "Local packing failed for SM {}: {}", storage_module_id, e);
                     // Put back only spans that are still an entropy target,
-                    // and only while this job's hash is still assigned. A hash
-                    // change has its own pack. Data must not be queued again.
+                    // and only while this job's entropy identity is still
+                    // assigned. A hash, miner, or packing change has its own
+                    // pack. Data must not be queued again.
                     // One interval: a partition-sized span is not one checksum
                     // offset per chunk. The storage-module tick sends it.
-                    let same_hash = storage_module
-                        .partition_assignment()
-                        .is_some_and(|current| current.partition_hash == partition_hash);
-                    if same_hash {
-                        for span in entropy_target_ranges(&storage_module, partition_hash, target) {
+                    let same_identity =
+                        storage_module
+                            .partition_assignment()
+                            .is_some_and(|current| {
+                                current.entropy_identity() == captured.entropy_identity()
+                            });
+                    if same_identity {
+                        for span in entropy_target_ranges(
+                            &storage_module,
+                            captured.entropy_identity(),
+                            target,
+                        ) {
                             storage_module.requeue_packing_range(span.0);
                         }
                     }
@@ -994,6 +1003,117 @@ mod tests {
         assert!(
             packs.is_empty(),
             "a hash change must not queue another pack of the old span, still queued: {packs:?}"
+        );
+        Ok(())
+    }
+
+    /// The hash and the miner stay. Only the packing changes while the pack
+    /// is paused, and the pack then fails before it reads gaps. The old job
+    /// must not come back: its bytes were packed for the previous packing.
+    #[cfg(not(feature = "nvidia"))]
+    #[test_log::test(tokio::test)]
+    async fn packing_change_during_pack_does_not_requeue_the_old_range() -> eyre::Result<()> {
+        use std::sync::Arc;
+
+        use super::strategies::cpu::PackPause;
+        use irys_domain::ChunkType;
+        use irys_types::partition_packing::PartitionPacking;
+        use tokio::sync::Notify;
+
+        let tmp_dir = TempDirBuilder::new().prefix("repack_pack_requeue").build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp_dir.path().to_path_buf();
+        let consensus = node_config.consensus_config();
+        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
+            entropy_packing_iterations: 1,
+            num_chunks_in_partition: 4,
+            chunk_size: 32,
+            ..consensus
+        });
+        let config = Config::new_with_random_peer_id(node_config);
+        let partition_hash = PartitionHash::zero();
+        let recorded = PartitionPacking::legacy(&config.consensus);
+        let submodule_dir = tmp_dir.path().join("hdd0");
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: recorded,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+
+        let packing = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        let pause = Arc::new(PackPause {
+            started: Notify::new(),
+            release: Notify::new(),
+            fail_with: std::sync::Mutex::new(None),
+        });
+        let started = pause.started.notified();
+        tokio::pin!(started);
+        assert!(
+            !started.as_mut().enable(),
+            "the pause must not already be notified"
+        );
+        packing.set_pack_pause_for_test(Some(Arc::clone(&pause)));
+        handle.send(request)?;
+
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .expect("pack starts while the module still has the old packing");
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: recorded.iterations() + 1,
+        };
+        storage_module.reset_with_assignment(
+            Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: next_packing,
+            }),
+            4,
+        )?;
+        assert_eq!(
+            storage_module
+                .partition_assignment()
+                .expect("still assigned")
+                .packing,
+            next_packing
+        );
+        *pause.fail_with.lock().expect("fail flag") =
+            Some("stopped after the packing changed".to_string());
+        pause.release.notify_one();
+        handle
+            .waiter()
+            .wait_for_idle(Some(Duration::from_secs(10)))
+            .await?;
+
+        assert_ne!(
+            storage_module.get_chunk_type(&PartitionChunkOffset(0)),
+            Some(ChunkType::Entropy),
+            "the old job must not write entropy for the new packing"
+        );
+        let ranges = storage_module.take_crc_repair_ranges();
+        assert!(
+            ranges.is_empty(),
+            "a packing change must not requeue the old pack, still queued: {ranges:?}"
+        );
+        let packs = storage_module.take_packing_ranges();
+        assert!(
+            packs.is_empty(),
+            "a packing change must not queue another pack of the old span, still queued: {packs:?}"
         );
         Ok(())
     }
@@ -2012,12 +2132,12 @@ mod tests {
         let tmp_dir = TempDirBuilder::new().prefix("entropy_range_scan").build();
         let config = create_test_config_with_chunks(&tmp_dir, 1, CHUNKS);
         let module = create_test_storage_module(&config, &tmp_dir, 0)?;
-        let hash = module
+        let identity = module
             .partition_assignment()
             .expect("assigned")
-            .partition_hash;
+            .entropy_identity();
         let full = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 63));
-        let all = entropy_target_ranges(&module, hash, full);
+        let all = entropy_target_ranges(&module, identity, full);
         assert_eq!(all.len(), 1, "a fresh module is one uninitialized span");
         assert_eq!(all[0].0.start().0, 0);
         assert_eq!(all[0].0.end().0, 63);
@@ -2041,7 +2161,7 @@ mod tests {
 
         let one = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(1, 1));
         let before = module.interval_visit_count();
-        let targets = entropy_target_ranges(&module, hash, one);
+        let targets = entropy_target_ranges(&module, identity, one);
         let visits = module.interval_visit_count() - before;
         assert_eq!(targets.len(), 1, "offset 1 stays uninitialized");
         assert_eq!(targets[0].0.start().0, 1);
@@ -2052,13 +2172,13 @@ mod tests {
             module.write_chunk(PartitionChunkOffset(1), vec![0xD4_u8; 32], ChunkType::Data,),
             "pending data"
         );
-        let pending = entropy_target_ranges(&module, hash, one);
+        let pending = entropy_target_ranges(&module, identity, one);
         assert!(
             pending.is_empty(),
             "pending data inside the range is still a pack target"
         );
         let neighbor = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(3, 3));
-        let neighbor_targets = entropy_target_ranges(&module, hash, neighbor);
+        let neighbor_targets = entropy_target_ranges(&module, identity, neighbor);
         assert_eq!(neighbor_targets.len(), 1);
         assert_eq!(neighbor_targets[0].0.start().0, 3);
         Ok(())

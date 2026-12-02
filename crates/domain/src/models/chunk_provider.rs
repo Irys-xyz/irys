@@ -1151,13 +1151,14 @@ mod tests {
 
     fn pack_entropy(sm: &StorageModule, config: &Config, offset: u32) {
         let chunk_size = config.consensus.chunk_size as usize;
-        let partition_hash = sm.partition_hash().expect("assigned partition");
+        // The reader unpacks with the assignment's miner and packing.
+        let assignment = sm.partition_assignment().expect("assigned partition");
         let mut entropy = Vec::with_capacity(chunk_size);
         irys_packing::capacity_single::compute_entropy_chunk(
-            config.node_config.miner_address(),
+            assignment.miner_address,
             u64::from(offset),
-            partition_hash.0,
-            config.consensus.entropy_packing_iterations,
+            assignment.partition_hash.0,
+            assignment.packing.iterations(),
             chunk_size,
             &mut entropy,
             config.consensus.chain_id,
