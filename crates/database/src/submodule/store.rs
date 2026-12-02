@@ -1413,7 +1413,8 @@ impl SubmoduleIndex {
     /// Bind a RocksDB v1 index to one partition and one packing record.
     ///
     /// The first call writes a missing value. A later different value refuses
-    /// and prints both records. MDBX ignores this. `clear` drops the
+    /// and prints both records, unless a reset is in progress: then the
+    /// packing record is replaced. MDBX ignores this. `clear` drops the
     /// partition binding and keeps the packing record.
     pub fn bind_packing_identity(
         &self,

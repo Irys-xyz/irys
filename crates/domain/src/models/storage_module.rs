@@ -1222,14 +1222,16 @@ impl PackingParams {
         }
     }
 
-    /// The file records exactly `assignment`'s partition, ledger and slot.
+    /// The file records exactly `assignment`'s partition, ledger, slot and packing.
+    /// Absent iterations do not match: open backfills them before a verdict.
     pub fn records(&self, assignment: &PartitionAssignment) -> bool {
-        (self.partition_hash, self.ledger, self.slot)
-            == (
-                Some(assignment.partition_hash),
-                assignment.ledger_id,
-                assignment.slot_index,
-            )
+        recorded_packing(self) == Some(assignment.packing)
+            && (self.partition_hash, self.ledger, self.slot)
+                == (
+                    Some(assignment.partition_hash),
+                    assignment.ledger_id,
+                    assignment.slot_index,
+                )
     }
 
     /// The file records a ledger slot that `assignment` does not keep (another
@@ -1305,6 +1307,14 @@ impl PackingParams {
 
 pub static PACKING_PARAMS_FILE_NAME: &str = "packing_params.toml";
 
+/// Packing the file records. Absent iterations are not a packing: the bytes
+/// are not known to match any assignment.
+fn recorded_packing(params: &PackingParams) -> Option<PartitionPacking> {
+    params
+        .entropy_packing_iterations
+        .map(|iterations| PartitionPacking::Sha256Matrix { iterations })
+}
+
 /// Where a submodule directory named in a [`StorageModuleInfo`] lives:
 /// `base_directory.join(dir)`. The storage submodules config resolves its
 /// paths the same way when it is loaded, so for a configured drive this is
@@ -1345,10 +1355,10 @@ fn packing_record_from_params(
     })
 }
 
-fn expected_packing_record(config: &Config) -> PackingRecord {
+fn expected_packing_record(config: &Config, iterations: u32) -> PackingRecord {
     PackingRecord {
         packing_address: config.node_config.miner_address().into(),
-        iterations: config.consensus.entropy_packing_iterations,
+        iterations,
         chunk_size: config.consensus.chunk_size,
         chain_id: config.consensus.chain_id,
     }
@@ -1399,9 +1409,13 @@ fn refuse_labels_without_packing_params(params_path: &Path) -> eyre::Result<()> 
 /// caller writes it. A file that omits iterations or chunk size is filled in
 /// memory from consensus so the identity check can run. The caller writes
 /// that fill only after this returns. A mismatch leaves the directory unchanged.
+///
+/// With an assignment, the packing must be that assignment's. Without one
+/// (a parked module), the packing must be the count the file records.
 fn validate_existing_packing_params(
     params_path: &Path,
     config: &Config,
+    assignment: Option<&PartitionAssignment>,
 ) -> eyre::Result<Option<PackingParams>> {
     match fs::symlink_metadata(params_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1429,7 +1443,18 @@ fn validate_existing_packing_params(
     let mut filled = params;
     filled.backfill_recorded_packing(&config.consensus);
     let recorded = packing_record_from_params(&filled, config.consensus.chain_id)?;
-    let expected = expected_packing_record(config);
+    // An installed assignment's bytes are valid only for its packing. A
+    // parked module has no assignment: the file's own count is the record.
+    let iterations = match assignment {
+        Some(assignment) => assignment.packing.iterations(),
+        None => filled.entropy_packing_iterations.ok_or_else(|| {
+            eyre!(
+                "packing params at {} have no entropy_packing_iterations",
+                params_path.display()
+            )
+        })?,
+    };
+    let expected = expected_packing_record(config, iterations);
     if let Err(err) = packing_params_valid_for_module(&recorded, &expected) {
         return Err(eyre!("{err} at {}", params_path.display()));
     }
@@ -2612,7 +2637,11 @@ impl StorageModule {
             .iter()
             .map(|(_, dir)| {
                 let path = submodule_dir(config, dir).join(PACKING_PARAMS_FILE_NAME);
-                let params = validate_existing_packing_params(&path, config)?;
+                let params = validate_existing_packing_params(
+                    &path,
+                    config,
+                    storage_module_info.partition_assignment.as_ref(),
+                )?;
                 Ok((path, params))
             })
             .collect::<eyre::Result<Vec<_>>>()?;
@@ -2649,15 +2678,17 @@ impl StorageModule {
             {
                 ensure!(
                     params.records(&pa),
-                    "storage module {}: packing params at {} record partition {:?} ledger {:?} slot {:?}, not the assignment to open with ({} ledger {:?} slot {:?}); open does not change what a drive holds",
+                    "storage module {}: packing params at {} record partition {:?} ledger {:?} slot {:?} iterations {:?}, not the assignment to open with ({} ledger {:?} slot {:?} iterations {}); open does not change what a drive holds",
                     storage_module_info.id,
                     params_path.display(),
                     params.partition_hash,
                     params.ledger,
                     params.slot,
+                    params.entropy_packing_iterations,
                     pa.partition_hash,
                     pa.ledger_id,
-                    pa.slot_index
+                    pa.slot_index,
+                    pa.packing.iterations()
                 );
             }
 
@@ -2710,20 +2741,23 @@ impl StorageModule {
             let chunks_file = opened.file;
 
             // A missing file is a fresh module. The identity check above did
-            // not refuse it. Write the current miner and consensus. An
-            // existing file stays as it is: open never changes what a drive
-            // holds.
+            // not refuse it. Write the current miner. An installed assignment
+            // records that assignment's packing. With no assignment, record
+            // the consensus count. An existing file stays as it is: open
+            // never changes what a drive holds.
             let params = match existing_params {
                 Some(params) => {
                     ensure_recorded_packing_params(&params_path, params, &config.consensus)
                         .wrap_err_with(|| format!("packing params at {}", params_path.display()))?
                 }
                 None => {
+                    let iterations = storage_module_info
+                        .partition_assignment
+                        .map(|assignment| assignment.packing.iterations())
+                        .unwrap_or(config.consensus.entropy_packing_iterations);
                     let mut params = PackingParams {
                         packing_address: config.node_config.miner_address(),
-                        entropy_packing_iterations: Some(
-                            config.consensus.entropy_packing_iterations,
-                        ),
+                        entropy_packing_iterations: Some(iterations),
                         chunk_size: Some(config.consensus.chunk_size),
                         ..Default::default()
                     };
@@ -3268,8 +3302,12 @@ impl StorageModule {
                 Some(_) => params.last_updated_height = Some(update_height),
                 None => params.record_height(update_height),
             }
-            // Keep the iterations this module was packed with. Fill them only
-            // when the file never recorded them.
+            // An installed assignment records its own packing. A release keeps
+            // the count the bytes were packed with. Fill only when the file
+            // never recorded a count.
+            if let Some(assignment) = next {
+                params.entropy_packing_iterations = Some(assignment.packing.iterations());
+            }
             params.backfill_recorded_packing(&self.config.consensus);
             updated.push((params_path, params));
         }
@@ -4525,6 +4563,21 @@ impl StorageModule {
         self.reset_in_sync(&mut assignment, next, update_height, true)
     }
 
+    /// Replace the RocksDB packing record with the one the file now records.
+    ///
+    /// Call this while the reset marker is set. A different record is refused
+    /// once the marker is clear.
+    fn rebind_recorded_packing(&self) -> eyre::Result<()> {
+        let params = *self.recorded_params.read().unwrap();
+        let record = packing_record_from_params(&params, self.config.consensus.chain_id)?;
+        for (_, submodule) in self.submodules.iter() {
+            submodule
+                .db
+                .bind_packing_identity(params.partition_hash, &record)?;
+        }
+        Ok(())
+    }
+
     /// Wipe, store `next`, then drop the reset marker. The caller holds the
     /// assignment write lock and `sync_in_progress`.
     fn reset_in_sync(
@@ -4536,14 +4589,18 @@ impl StorageModule {
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
         let interval = self.wipe_for_reset_in_sync(false)?;
         self.store_assignment(assignment, next, update_height, may_stamp)?;
+        // The reset marker is still set, so this replaces a packing record
+        // that belonged to the old assignment. A crash before this returns
+        // leaves the marker set, and the next open replaces it the same way.
+        self.rebind_recorded_packing()?;
         self.clear_reset_marker_in_sync()?;
         Ok(interval)
     }
 
     /// Run `action` under one assignment write lock and say what the caller packs.
     /// [`crate::drive_verdict::decide`] is the one place that chooses the
-    /// transition. This method checks the recorded partition and slot before
-    /// it runs that transition. A mismatch is a drive fault.
+    /// transition. This method checks the recorded partition, slot and packing
+    /// before it runs that transition. A mismatch is a drive fault.
     ///
     /// The caller defers destructive actions until the epoch block is indexed.
     /// It passes `stamp_v2` only when that epoch is indexed. A stamp records
@@ -4597,18 +4654,25 @@ impl StorageModule {
             DriveAction::GainLedger(next) => {
                 recorded.partition_hash == Some(next.partition_hash)
                     && recorded.ledger.is_none()
+                    && recorded_packing(&recorded) == Some(next.packing)
                     && !recorded.records(next)
             }
             DriveAction::LeaveSlot(next) => {
                 recorded.partition_hash == Some(next.partition_hash)
+                    && recorded_packing(&recorded) == Some(next.packing)
                     && recorded.leaves_ledger_for(next)
             }
             DriveAction::Reset {
                 assignment: next,
                 replaces,
             } => {
-                recorded.partition_hash != Some(next.partition_hash)
-                    && recorded.partition_hash.is_some() == *replaces
+                // Same hash is a reset only when the packing changed. The
+                // bytes are the wrong entropy, so they are wiped. The same
+                // packing is a drive fault: those bytes already match.
+                let hash_differs = recorded.partition_hash != Some(next.partition_hash);
+                let same_hash_repack = recorded.partition_hash == Some(next.partition_hash)
+                    && recorded_packing(&recorded) != Some(next.packing);
+                (hash_differs || same_hash_repack) && recorded.partition_hash.is_some() == *replaces
             }
             DriveAction::Release => recorded.partition_hash.is_some(),
         };
@@ -4617,10 +4681,11 @@ impl StorageModule {
                 "verify the drive action",
                 eyre!(
                     "action {action:?} does not match assignment {assignment:?} and recorded \
-                     partition/slot ({:?}, {:?}, {:?})",
+                     partition/slot/packing ({:?}, {:?}, {:?}, {:?})",
                     recorded.partition_hash,
                     recorded.ledger,
-                    recorded.slot
+                    recorded.slot,
+                    recorded.entropy_packing_iterations
                 ),
             ));
         }
@@ -15899,6 +15964,212 @@ mod tests {
         Ok(())
     }
 
+    /// Same hash, different packing: the bytes are the wrong entropy. Reset
+    /// wipes them and installs the new assignment.
+    #[test]
+    fn same_hash_reset_with_a_different_packing_is_accepted() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, config, storage) = open_assigned_module("same_hash_repack", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(storage.get_chunk_type(&offset), Some(ChunkType::Entropy));
+        let next = PartitionAssignment {
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: held.packing.iterations() + 1,
+            },
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        let reset = storage.hold(
+            DriveAction::Reset {
+                assignment: next,
+                replaces: true,
+            },
+            10,
+            true,
+        )?;
+        assert!(matches!(reset, Held::Reset(_)));
+        assert_eq!(storage.partition_assignment(), Some(next));
+        assert_eq!(
+            storage.get_chunk_type(&offset),
+            Some(ChunkType::Uninitialized)
+        );
+        let recorded = storage.recorded_params();
+        assert_eq!(
+            recorded.entropy_packing_iterations,
+            Some(next.packing.iterations()),
+            "the file records the assignment's packing"
+        );
+        assert!(recorded.records(&next));
+        let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        assert_eq!(
+            PackingParams::from_toml(&params_path)?.entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        drop(storage);
+        let mut info = crc_hold_info(tmp.path(), &config);
+        info.partition_assignment = Some(next);
+        let reopened = StorageModule::new(&info, &config)?;
+        assert_eq!(reopened.partition_assignment(), Some(next));
+        assert_eq!(
+            reopened.recorded_params().entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        drop(reopened);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A parked module keeps the packing in its file when consensus iterations
+    /// have moved on. The file, not the current consensus count, is the record.
+    #[test]
+    fn parked_open_keeps_the_files_packing() -> eyre::Result<()> {
+        let (tmp, config, storage) = open_assigned_module("parked_file_packing", 30)?;
+        let recorded = storage.recorded_params().entropy_packing_iterations;
+        assert_eq!(recorded, Some(config.consensus.entropy_packing_iterations));
+        drop(storage);
+        let mut consensus = config.consensus.clone();
+        consensus.entropy_packing_iterations += 1;
+        let mut node = config.node_config.clone();
+        node.consensus = irys_types::ConsensusOptions::Custom(consensus);
+        let parked_config = Config::new(node, config.peer_id());
+        let mut info = crc_hold_info(tmp.path(), &parked_config);
+        info.partition_assignment = None;
+        let parked = StorageModule::new(&info, &parked_config)?;
+        assert!(parked.partition_assignment().is_none());
+        assert_eq!(
+            parked.recorded_params().entropy_packing_iterations,
+            recorded
+        );
+        drop(parked);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A fresh file written for an assignment records that assignment's
+    /// packing, not the consensus count.
+    #[test]
+    fn fresh_open_records_the_assignments_packing() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("fresh_assignment_packing")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let mut info = crc_hold_info(tmp.path(), &config);
+        let assignment = info.partition_assignment.as_mut().expect("assigned");
+        assignment.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: config.consensus.entropy_packing_iterations + 1,
+        };
+        let assignment = *assignment;
+        let storage = StorageModule::new(&info, &config)?;
+        assert_eq!(
+            storage.recorded_params().entropy_packing_iterations,
+            Some(assignment.packing.iterations())
+        );
+        assert!(storage.recorded_params().records(&assignment));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Same hash and the same packing is not a reset. The bytes are already
+    /// that assignment's entropy.
+    #[test]
+    fn same_hash_reset_with_the_same_packing_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, _config, storage) = open_assigned_module("same_hash_same_pack", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(
+                DriveAction::Reset {
+                    assignment: held,
+                    replaces: true,
+                },
+                10,
+                true,
+            )
+            .expect_err("same packing is not a reset");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(storage.partition_assignment(), Some(held));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A slot move that also changes packing must not keep the old entropy.
+    #[test]
+    fn leave_slot_with_a_different_packing_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, _config, storage) = open_assigned_module("leave_pack_fault", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        let next = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: held.packing.iterations() + 1,
+            },
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(DriveAction::LeaveSlot(next), 10, true)
+            .expect_err("a packing change is not a slot exit");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(storage.get_chunk_type(&offset), Some(ChunkType::Entropy));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Gaining a ledger with a different packing must not keep the old entropy.
+    #[test]
+    fn gain_ledger_with_a_different_packing_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, _config, storage) = open_assigned_module("gain_pack_fault", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let capacity = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            ..held
+        };
+        // Record capacity. GainLedger is only valid from an empty ledger.
+        storage.assign_partition(capacity, 1)?;
+        assert!(storage.recorded_params().ledger.is_none());
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x22; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        let next = PartitionAssignment {
+            ledger_id: Some(DataLedger::Publish.into()),
+            slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: capacity.packing.iterations() + 1,
+            },
+            ..capacity
+        };
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(DriveAction::GainLedger(next), 10, true)
+            .expect_err("a packing change is not a ledger gain");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(storage.get_chunk_type(&offset), Some(ChunkType::Entropy));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
     /// A partition placed on a fresh drive at an out-of-sync epoch (startup
     /// always is) is stamped v2 with that epoch's height: the drive held
     /// nothing. A later epoch that drops the partition can then release it.
@@ -19771,7 +20042,7 @@ mod tests {
         fs::write(&parent, b"x")?;
         let params_path = parent.join(PACKING_PARAMS_FILE_NAME);
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let err = validate_existing_packing_params(&params_path, &config)
+        let err = validate_existing_packing_params(&params_path, &config, None)
             .expect_err("a stat error must not look like a missing file");
         let message = format!("{err:#}");
         assert!(
@@ -19792,7 +20063,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &params_path)?;
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
 
-        let err = validate_existing_packing_params(&params_path, &config)
+        let err = validate_existing_packing_params(&params_path, &config, None)
             .expect_err("a dangling packing params symlink must fail open");
         let message = format!("{err:#}");
         assert!(

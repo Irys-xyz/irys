@@ -2409,6 +2409,33 @@ mod assignment_reset_tests {
         );
     }
 
+    /// Same hash, new packing: the drive's entropy is wrong. Reset and pack
+    /// with the assignment's packing.
+    #[tokio::test]
+    async fn same_hash_new_packing_resets_and_enqueues_that_packing() {
+        use irys_domain::storage_module::ChunkType;
+
+        let mut harness = harness(None);
+        write_synced_entropy(&harness.module);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let mut assignment = capacity_assignment(hash, miner);
+        assignment.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: assignment.packing.iterations() + 1,
+        };
+        apply_update(&mut harness, Arc::new(vec![assignment]), 5).await;
+        assert_eq!(
+            harness
+                .module
+                .partition_assignment()
+                .map(|current| current.packing),
+            Some(assignment.packing)
+        );
+        assert_eq!(chunk_type(&harness.module), Some(ChunkType::Uninitialized));
+        let queued = drain_packing(&mut harness);
+        assert_eq!(queued.len(), 1, "one repack of the wiped partition");
+        assert_eq!(queued[0].packing(), assignment.packing);
+    }
+
     fn assigned_hash_and_miner(module: &StorageModule) -> (H256, irys_types::IrysAddress) {
         let assignment = module.partition_assignment().expect("assigned");
         (assignment.partition_hash, assignment.miner_address)

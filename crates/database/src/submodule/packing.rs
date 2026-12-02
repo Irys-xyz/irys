@@ -72,10 +72,11 @@ impl fmt::Display for PackingRecord {
 
 /// Whether `recorded` is the packing this module may open.
 ///
-/// Today `recorded` must equal `expected`. `expected` is the miner address
-/// and the consensus iterations, chunk size, and chain id. A later hardfork
-/// can accept an older iteration count for one partition here. The record
-/// layout stays the same. A refusal names both values.
+/// Today `recorded` must equal `expected`. The caller passes the assignment's
+/// packing when one is installed, or the file's recorded count when the
+/// module is parked. A later hardfork can accept an older iteration count
+/// for one partition here. The record layout stays the same. A refusal names
+/// both values.
 pub fn packing_params_valid_for_module(
     recorded: &PackingRecord,
     expected: &PackingRecord,

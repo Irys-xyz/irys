@@ -3053,11 +3053,14 @@ impl RocksSubmoduleStore {
         false
     }
 
-    /// First write stores the value. A different stored value refuses.
+    /// First write stores the value. A different stored value refuses, unless
+    /// a reset is in progress: that reset is installing a new packing, and
+    /// the old record is the entropy this wipe just discarded.
     ///
     /// `partition` of `None` leaves the partition key absent, so a later
     /// assignment can bind it. `clear` deletes that key and keeps the
-    /// packing record.
+    /// packing record. `clear` does not set the reset marker, so it does not
+    /// allow a different packing.
     pub fn bind_packing_identity(
         &self,
         partition: Option<H256>,
@@ -3066,6 +3069,9 @@ impl RocksSubmoduleStore {
         let encoded = packing.encode();
         match self.read_raw_metadata(MetadataKey::PackingRecord)? {
             Some(existing) if existing.as_slice() == encoded.as_slice() => {}
+            Some(_) if self.reset_in_progress()? => {
+                self.write_raw_metadata(MetadataKey::PackingRecord, &encoded)?;
+            }
             Some(existing) => {
                 let recorded = match PackingRecord::decode(&existing) {
                     Ok(record) => packing_params_valid_for_module(&record, packing)
