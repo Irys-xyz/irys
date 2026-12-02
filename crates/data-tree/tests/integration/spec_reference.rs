@@ -9,7 +9,6 @@
 //! - C compares the crate with the reference over many geometries, sizes,
 //!   indexes and mutated inputs (module `differential`, the only user of the crate).
 
-#[path = "spec_reference/reference.rs"]
 mod reference;
 
 use std::collections::{BTreeSet, HashMap};

@@ -11,6 +11,9 @@ publish = false
 [[bin]]
 name = "irys"
 path = "src/main.rs"
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
 
 [features]
 nvidia = ["irys-chain/nvidia"]

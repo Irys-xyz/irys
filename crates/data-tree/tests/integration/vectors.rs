@@ -822,7 +822,7 @@ fn check_roots(file: &VectorFile<RootCase>) {
                 let chunk_index = u32::try_from(chunk_index).expect("chunk index fits");
                 // spec §4: layer 0 holds `chunk_leaf(c, R_c)`. The stored leaf
                 // binds the file's chunk root without hashing the chunk again.
-                // `tests/spec_reference.rs` re-derives each root from the bytes.
+                // `tests/integration/spec_reference.rs` re-derives each root from the bytes.
                 let root = NodeHash::from(decode_hash(expected_root));
                 let stored_leaf = tree
                     .chunk_leaf(chunk_index)
