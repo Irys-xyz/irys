@@ -2307,7 +2307,6 @@ impl IrysNode {
             Arc::clone(&block_pool),
             Arc::clone(&gossip_data_handler),
             (chain_sync_tx, chain_sync_rx),
-            service_senders.reth_service.clone(),
             vdf_controller.clone(),
         );
 
@@ -2321,8 +2320,9 @@ impl IrysNode {
                 config.consensus.block_tree_depth as usize,
             )?
         };
-        // With no record yet (first start after an upgrade, or after an operator
-        // rollback deleted it), this update is the first finalized block Reth hears of.
+        // Persist the startup finalized block before sending the initial FCU; when no
+        // record exists yet (first start after an upgrade, or after an operator rollback
+        // deleted it), this establishes the durable `FinalizedBlock` floor.
         fcu_markers.store_finalized_block(&irys_db)?;
 
         let (fcu_tx, fcu_rx) = oneshot::channel();
@@ -2882,7 +2882,6 @@ impl IrysNode {
             UnboundedSender<SyncChainServiceMessage>,
             UnboundedReceiver<SyncChainServiceMessage>,
         ),
-        reth_service: UnboundedSender<Traced<RethServiceMessage>>,
         vdf_controller: VdfController,
     ) -> (SyncChainServiceFacade, TokioServiceHandle) {
         let facade = SyncChainServiceFacade::new(tx);
@@ -2894,7 +2893,6 @@ impl IrysNode {
             block_index_guard,
             block_pool,
             gossip_data_handler,
-            Some(reth_service),
             vdf_controller,
             runtime_handle,
         );

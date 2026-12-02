@@ -331,7 +331,6 @@ async fn should_process_block_with_intermediate_block_in_api() {
         block_status_provider_mock.block_index(),
         block_pool.clone(),
         data_handler,
-        None,
         vdf_controller,
         tokio::runtime::Handle::current(),
     );
@@ -517,7 +516,6 @@ async fn should_reprocess_block_again_if_processing_its_parent_failed_when_new_b
         block_status_provider_mock.block_index(),
         block_pool.clone(),
         data_handler,
-        None,
         vdf_controller,
         tokio::runtime::Handle::current(),
     );

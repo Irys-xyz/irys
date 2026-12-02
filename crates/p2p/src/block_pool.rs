@@ -6,7 +6,6 @@ use irys_actors::block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade};
 use irys_actors::block_tree_service::BlockTreeServiceMessage;
 use irys_actors::block_validation::{ErrorClass, PreValidationError};
 use irys_actors::mempool_guard::MempoolReadGuard;
-use irys_actors::reth_service::RethServiceMessage;
 use irys_actors::services::ServiceSenders;
 use irys_actors::{MempoolFacade, TxIngressError};
 use irys_domain::chain_sync_state::ChainSyncState;
@@ -20,7 +19,7 @@ use irys_domain::execution_payload_cache::PayloadBodyMismatchError;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     BlockBody, BlockHash, DataLedger, EvmBlockHash, H256, IrysBlockHeader, IrysTransactionResponse,
-    PeerNetworkError, SealedBlock, SendTraced as _, SystemLedger, Traced,
+    PeerNetworkError, SealedBlock, SendTraced as _, SystemLedger,
 };
 use lru::LruCache;
 use reth::revm::primitives::B256;
@@ -690,11 +689,15 @@ where
     #[instrument(err, skip_all)]
     pub async fn repair_missing_payloads_if_any(
         &self,
-        reth_service: Option<mpsc::UnboundedSender<Traced<RethServiceMessage>>>,
         gossip_data_handler: Arc<GossipDataHandler<M, B>>,
     ) -> Result<(), BlockPoolError> {
-        if reth_service.is_none() {
-            error!("Reth service is not available, skipping payload repair");
+        if self
+            .execution_payload_provider
+            .reth_payload_provider
+            .as_irys_reth_adapter()
+            .is_none()
+        {
+            debug!("Reth payload provider is not set, skipping payload repair");
             return Ok(());
         }
 

@@ -1258,10 +1258,43 @@ impl BlockTreeServiceInner {
         // evicts its oldest new blocks before they are confirmed, and the
         // epoch snapshot and migration reads that follow fail by hash.
         let fork_height = split.lca.header().height;
+
+        // Read the block index tip once before preflight and rollback. A read
+        // error must not look like an empty index, which would skip the roll
+        // back and narrow the prune window below.
+        let indexed_height = self.block_index_guard.read().try_latest_height()?;
+        let needs_index_rollback = indexed_height.is_some_and(|h| is_reorg && fork_height < h);
+        // The index tip that will remain after any rollback below. `cache.prune`
+        // keeps every block strictly above it so `migrate_block` can walk down
+        // to the index tip; use the exact same retention window in preflight so
+        // a tip jump spanning `block_tree_depth` while migration lags is allowed
+        // whenever `cache.prune` will actually retain `fork_height`.
+        let migrated_height = if needs_index_rollback {
+            Some(fork_height)
+        } else {
+            indexed_height
+        };
+        // Subtract 1 to ensure we keep exactly `depth` blocks.
+        // The cache.prune() implementation does not count `tip` into the depth
+        // equation, so it's always tip + `depth` that's kept around.
+        //
+        // Never prune a block above the block index tip: `migrate_block` walks the tree
+        // from the new migration block down to the index tip. A tip that moves more than
+        // `block_tree_depth - migration_depth` blocks at once would otherwise evict blocks
+        // that are not migrated yet. The tree then holds more than `block_tree_depth`
+        // blocks until migration catches up.
+        let tree_depth = self.config.consensus.block_tree_depth.saturating_sub(1);
+        let prune_depth = match migrated_height {
+            Some(migrated_height) => {
+                tree_depth.max(new_tip.height.saturating_sub(migrated_height + 1))
+            }
+            None => tree_depth,
+        };
+
         if let Err(e) = validate_reorg_within_cache_window(
             fork_height,
             new_tip.height,
-            self.config.consensus.block_tree_depth,
+            prune_depth.saturating_add(1),
         ) {
             error!(
                 fork_height,
@@ -1270,7 +1303,8 @@ impl BlockTreeServiceInner {
                 new_tip_height = new_tip.height,
                 new_block_count = split.new_divergent.len(),
                 block_tree_depth = self.config.consensus.block_tree_depth,
-                "tip change fork point is older than the block-tree cache window; aborting before prune evicts divergent blocks (and their epoch/commitment snapshots) that downstream consumers re-read, to trigger controlled shutdown",
+                prune_depth,
+                "tip change fork point is older than the post-prune block-tree cache window; aborting before prune evicts divergent blocks (and their epoch/commitment snapshots) that downstream consumers re-read, to trigger controlled shutdown",
             );
             return Err(e);
         }
@@ -1283,17 +1317,17 @@ impl BlockTreeServiceInner {
         // Roll the index back before `mark_tip`, so a refusal (a fork point below the
         // finalized block) leaves the tree as it was, and the fork-choice markers and
         // migration below read the rolled-back index.
-        // A read error must not look like an empty index, which would skip the roll back.
-        let indexed_height = self.block_index_guard.read().try_latest_height()?;
         if let Some(indexed_height) = indexed_height
-            && is_reorg
-            && fork_height < indexed_height
+            && needs_index_rollback
         {
             let rollback_count = indexed_height - fork_height;
-            // Up to `migration_depth` blocks is a normal reorg of a node whose index is
-            // at its head, as after a restart. More is a reorg deeper than steady-state
+            // Reorging up to `migration_depth` blocks of the old chain is a normal
+            // shallow reorg (which only rolls back migrated blocks when the index is
+            // near head, as after a restart). More is a reorg deeper than steady-state
             // migration allows.
-            if rollback_count <= u64::from(self.config.consensus.block_migration_depth) {
+            if (split.old_divergent.len() as u64)
+                <= u64::from(self.config.consensus.block_migration_depth)
+            {
                 warn!(
                     fork_height,
                     indexed_height,
@@ -1321,10 +1355,6 @@ impl BlockTreeServiceInner {
                 .recover_from_network_partition(fork_height)?;
         }
 
-        // The block index tip after any roll back, read before `mark_tip` so a read
-        // error leaves the tree as it was. The prune below keeps the blocks above it.
-        let migrated_height = self.block_index_guard.read().try_latest_height()?;
-
         let changed = cache.mark_tip(&candidate)?;
         debug!(
             block.hash = %candidate,
@@ -1347,24 +1377,8 @@ impl BlockTreeServiceInner {
             self.config.consensus.block_tree_depth as usize,
         )?;
 
-        // Prune the cache after the LCA is captured.
-        //
-        // Subtract 1 to ensure we keep exactly `depth` blocks.
-        // The cache.prune() implementation does not count `tip` into the depth
-        // equation, so it's always tip + `depth` that's kept around
-        //
-        // Never prune a block above the block index tip: `migrate_block` walks the tree
-        // from the new migration block down to the index tip. A tip that moves more than
-        // `block_tree_depth - migration_depth` blocks at once would otherwise evict blocks
-        // that are not migrated yet. The tree then holds more than `block_tree_depth`
-        // blocks until migration catches up.
-        let tree_depth = self.config.consensus.block_tree_depth.saturating_sub(1);
-        let prune_depth = match migrated_height {
-            Some(migrated_height) => {
-                tree_depth.max(new_tip.height.saturating_sub(migrated_height + 1))
-            }
-            None => tree_depth,
-        };
+        // Prune the cache after the LCA is captured, using the retention depth
+        // checked in preflight above.
         cache.prune(prune_depth);
 
         let (epoch_blocks, orphaned_epoch_height, reorg_event, blocks_to_confirm) = if is_reorg {
@@ -2622,22 +2636,7 @@ mod tests {
         /// Answer every fork-choice update the service sends, as the Reth service does,
         /// so a tip change runs to completion. Returns the recorded updates, in order.
         fn answer_fork_choice_updates(&mut self) -> Arc<Mutex<Vec<ForkChoiceUpdateMessage>>> {
-            let mut reth_service_rx = self
-                .reth_service_rx
-                .take()
-                .expect("Reth service receiver not yet taken");
-            let recorded = Arc::new(Mutex::new(Vec::new()));
-            let recorder = Arc::clone(&recorded);
-            tokio::spawn(async move {
-                while let Some(message) = reth_service_rx.recv().await {
-                    let (message, _span) = message.into_parts();
-                    if let RethServiceMessage::ForkChoice { update, response } = message {
-                        recorder.lock().expect("fork-choice recorder").push(update);
-                        let _ = response.send(());
-                    }
-                }
-            });
-            recorded
+            self.answer_fork_choice_updates_until_stopped().0
         }
 
         /// Like [`Self::answer_fork_choice_updates`], but while the returned flag is set,
@@ -4370,21 +4369,36 @@ mod tests {
     }
 
     /// A tip extension whose fork point is below the post-prune cache window aborts
-    /// before prune, as a deep reorg does: prune would evict the oldest new block before
-    /// it is confirmed. With `block_tree_depth = 2`, a two-block extension is one block
-    /// too long.
+    /// before prune, as a deep reorg does: once `old_tip` is already in the block index
+    /// (as after a restart), `prune` drops blocks below `new_tip.height - (block_tree_depth - 1)`.
+    /// With `block_tree_depth = 2`, a two-block extension from an indexed `old_tip` is one
+    /// block too long.
     #[tokio::test]
     async fn tip_extension_past_cache_window_aborts_before_prune() {
         let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().block_tree_depth = 2;
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.block_tree_depth = 2;
         });
         h.answer_fork_choice_updates();
         h.index_genesis();
         let genesis = h.genesis();
 
-        // genesis -> old_tip (canonical tip) -> first_new_block -> new_tip
+        // genesis -> old_tip (canonical tip, already in the block index) -> first_new_block -> new_tip
         //         -> pending_fork_start (ties first_new_block, added first)
         let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
+        h.inner
+            .block_index_guard
+            .read()
+            .push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: old_tip.block_hash,
+                    num_ledgers: 0,
+                    ledgers: vec![],
+                },
+                old_tip.height,
+            )
+            .expect("index old_tip");
         let _pending_fork_start = h.add_child_block(&genesis, 5_200, true);
         let first_new_block = h.add_child_block(&old_tip, 5_200, true);
         h.inner
@@ -4617,7 +4631,9 @@ mod tests {
         #[case] reorg_completes: bool,
     ) {
         let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().block_tree_depth = 3;
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.block_tree_depth = 3;
         });
         h.answer_fork_choice_updates();
         h.index_genesis();
@@ -4997,7 +5013,7 @@ mod tests {
             block_index.latest_height(),
             BLOCK_TREE_DEPTH,
             MIGRATION_DEPTH,
-            stored_finalized_height(block_index, &h.inner.db).expect("stored finalized height"),
+            stored_finalized_height(&h.inner.db).expect("stored finalized height"),
         );
         assert!(
             restored_tree_floor >= finalized_before_reorg.height,
@@ -5260,8 +5276,7 @@ mod tests {
             indexed_height_before_stop,
             BLOCK_TREE_DEPTH,
             MIGRATION_DEPTH,
-            stored_finalized_height(h.inner.block_index_guard.read(), &h.inner.db)
-                .expect("stored finalized height"),
+            stored_finalized_height(&h.inner.db).expect("stored finalized height"),
         );
         let indexed_header = |height: u64| {
             let indexed_hash = h
@@ -5319,6 +5334,55 @@ mod tests {
             "finalized height went down across the restart: Reth accepted {}, restart sends {}",
             accepted_finalized.height,
             restart_markers.prune_block.height,
+        );
+    }
+
+    /// A tip jump of `block_tree_depth` heights while migration lags must pass
+    /// preflight when the widened `prune_depth` retains `fork_height` and all
+    /// unmigrated blocks above the block index tip.
+    #[tokio::test]
+    async fn tip_jump_of_block_tree_depth_succeeds_when_migration_lags() {
+        const MIGRATION_DEPTH: u64 = 2;
+        const BLOCK_TREE_DEPTH: u64 = 4;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+
+        let _updates = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // Advance canonical tip to height 8; block index lags at height 6.
+        let chain = h
+            .add_validated_chain(
+                &genesis,
+                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
+            )
+            .await;
+        assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
+
+        // Extend canonical tip (height 8) by `BLOCK_TREE_DEPTH` (4) blocks in
+        // one tip move: heights 9, 10, 11 tie the old tip's difficulty, then
+        // height 12 breaks the tie. `prune_depth` widens to keep 7..=12, which
+        // retains fork_height (8) and every unmigrated block (7..=10).
+        let stalled = h
+            .add_validated_chain(chain.last().expect("height 8"), &[5_800, 5_800, 5_800])
+            .await;
+        assert_eq!(h.tip(), chain.last().expect("height 8").block_hash);
+
+        let jump_tip = h.add_child_block(stalled.last().expect("height 11"), 5_900, true);
+        h.inner
+            .on_block_validation_finished(jump_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect("widened prune_depth retains fork_height and unmigrated blocks");
+
+        assert_eq!(h.tip(), jump_tip.block_hash);
+        assert_eq!(
+            h.inner.block_index_guard.read().latest_height(),
+            10,
+            "all unmigrated blocks up to new_tip - migration_depth migrated cleanly"
         );
     }
 

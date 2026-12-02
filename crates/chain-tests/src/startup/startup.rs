@@ -265,8 +265,6 @@ async fn slow_heavy_failed_initial_sync_stops_the_peer() -> eyre::Result<()> {
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn heavy_restart_names_rollback_when_reth_is_behind_the_block_index_tip() -> eyre::Result<()>
 {
-    use futures::FutureExt as _;
-
     const SECONDS_TO_WAIT: usize = 20;
     // Reth's disk tip after the simulated crash, in blocks below the Irys index tip.
     const RETH_BLOCKS_BEHIND_INDEX_TIP: u64 = 1;
@@ -301,17 +299,11 @@ async fn heavy_restart_names_rollback_when_reth_is_behind_the_block_index_tip() 
     )
     .await?;
 
-    let restart = std::panic::AssertUnwindSafe(stopped.start())
-        .catch_unwind()
-        .await;
-    let Err(panic) = restart else {
+    let restart = stopped.try_start().await;
+    let Err((err, _)) = restart else {
         panic!("startup must stop when Reth's disk tip is below the block index tip");
     };
-    let startup_error = panic
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-        .unwrap_or_default();
+    let startup_error = format!("{err:#}");
     let expected_parts = [
         format!(
             "Reth's database does not hold the Irys block index tip (height {index_tip_height}"
@@ -336,14 +328,20 @@ async fn heavy_restart_names_rollback_when_reth_is_behind_the_block_index_tip() 
 async fn heavy_block_index_tip_is_always_on_reth_disk() -> eyre::Result<()> {
     use reth::providers::{BlockNumReader as _, DatabaseProviderFactory as _};
 
+    const SECONDS_TO_WAIT: usize = 20;
     // Enough blocks for the block index to advance several times past genesis.
     const BLOCKS_TO_MINE: u64 = 10;
 
-    let node = IrysNodeTest::new_genesis(NodeConfig::testing())
-        .start()
-        .await;
-    for _ in 0..BLOCKS_TO_MINE {
+    let mut config = NodeConfig::testing();
+    // Migrate blocks 1 behind the tip so each migrated block was just made
+    // canonical on the prior step (exercising the post-FCU disk persistence wait).
+    config.consensus.get_mut().block_migration_depth = 1;
+    let node = IrysNodeTest::new_genesis(config).start().await;
+    for mined in 1..=BLOCKS_TO_MINE {
         node.mine_block().await?;
+        let expected_index_height = mined.saturating_sub(1);
+        node.wait_until_block_index_height(expected_index_height, SECONDS_TO_WAIT)
+            .await?;
         let index_tip_height = node.node_ctx.block_index_guard.read().latest_height();
         let index_tip_header = node.get_block_by_height_from_index(index_tip_height, false)?;
         let on_disk = node
@@ -360,6 +358,11 @@ async fn heavy_block_index_tip_is_always_on_reth_disk() -> eyre::Result<()> {
             index_tip_header.height
         );
     }
+
+    assert!(
+        node.node_ctx.block_index_guard.read().latest_height() >= BLOCKS_TO_MINE - 1,
+        "block index must have advanced past genesis during the test"
+    );
 
     node.stop().await;
     Ok(())

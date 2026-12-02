@@ -11,8 +11,9 @@ use reth::{
     rpc::{eth::EthApiServer as _, types::BlockNumberOrTag},
     tasks::shutdown::Shutdown,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
+use tokio::time::Instant;
 use tracing::{Instrument as _, debug, error, info, warn};
 
 /// How often a fork-choice ack checks that Reth wrote the confirmed block to disk.
@@ -213,43 +214,21 @@ impl RethService {
     /// block index after Reth's disk, so without this wait an unclean stop can leave the
     /// block index tip above Reth's disk tip, and the node then cannot start.
     async fn wait_until_block_on_disk(&mut self, evm_block_hash: B256) -> eyre::Result<()> {
-        let started = Instant::now();
-        let mut next_warning = started + ON_DISK_WAIT_WARN_INTERVAL;
-        while !is_block_on_disk(&self.handle, evm_block_hash)? {
-            let waited = started.elapsed();
-            eyre::ensure!(
-                waited < ON_DISK_WAIT_LIMIT,
-                "Reth did not write block {evm_block_hash} to disk within {}s; its persistence \
-                 is stuck",
-                ON_DISK_WAIT_LIMIT.as_secs(),
-            );
-            let now = Instant::now();
-            if now >= next_warning {
-                let reth_disk_tip = self
-                    .handle
+        let handle = &self.handle;
+        wait_until_on_disk_with_probe(
+            evm_block_hash,
+            &mut self.shutdown,
+            || is_block_on_disk(handle, evm_block_hash),
+            || {
+                handle
                     .reth_node
                     .provider
                     .database_provider_ro()
-                    .and_then(|provider| provider.best_block_number());
-                warn!(
-                    evm_block.hash = %evm_block_hash,
-                    reth.disk_tip = ?reth_disk_tip,
-                    waited_secs = waited.as_secs(),
-                    "Waiting for Reth to write the confirmed block to disk before the block index takes it"
-                );
-                next_warning = now + ON_DISK_WAIT_WARN_INTERVAL;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut self.shutdown => {
-                    eyre::bail!(
-                        "shut down before Reth wrote block {evm_block_hash} to disk"
-                    );
-                }
-                _ = tokio::time::sleep(ON_DISK_POLL_INTERVAL) => {}
-            }
-        }
-        Ok(())
+                    .and_then(|provider| provider.best_block_number())
+                    .map_err(eyre::Report::from)
+            },
+        )
+        .await
     }
 
     #[tracing::instrument(level = "trace", skip_all, err, ret)]
@@ -383,5 +362,121 @@ impl RethService {
             peer_id,
             peering_tcp_addr: local_addr,
         })
+    }
+}
+
+/// Polls `is_on_disk` until it returns `Ok(true)`, `ON_DISK_WAIT_LIMIT` elapses,
+/// or `shutdown` fires.
+async fn wait_until_on_disk_with_probe<F, G>(
+    evm_block_hash: B256,
+    shutdown: &mut Shutdown,
+    mut is_on_disk: F,
+    mut disk_tip: G,
+) -> eyre::Result<()>
+where
+    F: FnMut() -> eyre::Result<bool>,
+    G: FnMut() -> eyre::Result<u64>,
+{
+    let started = Instant::now();
+    let mut next_warning = started + ON_DISK_WAIT_WARN_INTERVAL;
+    while !is_on_disk()? {
+        let waited = started.elapsed();
+        eyre::ensure!(
+            waited < ON_DISK_WAIT_LIMIT,
+            "Reth did not write block {evm_block_hash} to disk within {}s; its persistence \
+             is stuck",
+            ON_DISK_WAIT_LIMIT.as_secs(),
+        );
+        let now = Instant::now();
+        if now >= next_warning {
+            let reth_disk_tip = disk_tip();
+            warn!(
+                evm_block.hash = %evm_block_hash,
+                reth.disk_tip = ?reth_disk_tip,
+                waited_secs = waited.as_secs(),
+                "Waiting for Reth to write the confirmed block to disk before the block index takes it"
+            );
+            next_warning = now + ON_DISK_WAIT_WARN_INTERVAL;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut *shutdown => {
+                eyre::bail!(
+                    "shut down before Reth wrote block {evm_block_hash} to disk"
+                );
+            }
+            _ = tokio::time::sleep(ON_DISK_POLL_INTERVAL) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth::tasks::shutdown::signal;
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_on_disk_succeeds_after_delayed_persistence() {
+        let (_signal, mut shutdown) = signal();
+        let mut polls = 0_usize;
+        wait_until_on_disk_with_probe(
+            B256::repeat_byte(0x11),
+            &mut shutdown,
+            || {
+                polls += 1;
+                Ok(polls >= 4)
+            },
+            || Ok(10),
+        )
+        .await
+        .expect("returns Ok once block appears on disk");
+        assert_eq!(polls, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_on_disk_times_out_when_persistence_is_stuck() {
+        let (_signal, mut shutdown) = signal();
+        let mut tip_reads = 0_usize;
+        let err = wait_until_on_disk_with_probe(
+            B256::repeat_byte(0x22),
+            &mut shutdown,
+            || Ok(false),
+            || {
+                tip_reads += 1;
+                Ok(42)
+            },
+        )
+        .await
+        .expect_err("must fail after ON_DISK_WAIT_LIMIT");
+        assert!(
+            err.to_string().contains("persistence is stuck"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            tip_reads >= 5,
+            "expected periodic warnings during 60s wait, got {tip_reads}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_on_disk_aborts_on_shutdown() {
+        let (signal, mut shutdown) = signal();
+        tokio::spawn(async move {
+            tokio::time::sleep(ON_DISK_POLL_INTERVAL * 2).await;
+            signal.fire();
+        });
+        let err = wait_until_on_disk_with_probe(
+            B256::repeat_byte(0x33),
+            &mut shutdown,
+            || Ok(false),
+            || Ok(0),
+        )
+        .await
+        .expect_err("must fail when shutdown fires mid-wait");
+        assert!(
+            err.to_string().contains("shut down before Reth wrote"),
+            "unexpected shutdown error: {err}"
+        );
     }
 }

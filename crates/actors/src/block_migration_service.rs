@@ -683,7 +683,7 @@ impl BlockMigrationService {
         // tip: the tip goes down when a stop falls between a fork-choice update and
         // migration, or after an earlier recovery onto a fork that was not taller.
         let finalized = finalized_height(latest, self.block_tree_depth, self.block_migration_depth)
-            .max(stored_finalized_height(block_index, &self.db)?);
+            .max(stored_finalized_height(&self.db)?);
         if fork_parent_height < finalized {
             return Err(eyre::eyre!(
                 "network-partition recovery would roll back to height {fork_parent_height}, below the \
@@ -703,6 +703,7 @@ impl BlockMigrationService {
         // Phase 1: Collect per-block chunk ranges, tx data_roots, and emissions
         // while the block index is still intact.
         struct BlockRollbackInfo {
+            height: u64,
             ledger_ranges: Vec<(DataLedger, LedgerChunkRange)>,
             data_roots: Vec<H256>,
             emission: U256,
@@ -756,6 +757,7 @@ impl BlockMigrationService {
             }
 
             rollback_infos.push(BlockRollbackInfo {
+                height: h,
                 ledger_ranges,
                 data_roots,
                 emission: block_emission(&self.reward_curve, self.block_time_secs, h)?,
@@ -906,10 +908,11 @@ impl BlockMigrationService {
 
             // Phase 4: Roll back supply state
             if let Some(supply_state) = &self.supply_state {
-                let reward_sum: U256 = rollback_infos
+                let rolled_back_emissions: Vec<(u64, U256)> = rollback_infos
                     .iter()
-                    .fold(U256::zero(), |acc, info| acc.saturating_add(info.emission));
-                supply_state.rollback_reward(fork_parent_height, reward_sum);
+                    .map(|info| (info.height, info.emission))
+                    .collect();
+                supply_state.rollback_reward(fork_parent_height, &rolled_back_emissions)?;
             }
 
             Ok(())

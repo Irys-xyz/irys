@@ -223,27 +223,30 @@ pub async fn run_node(
         // Payload repair runs after the startup fork-choice update and cannot fill this gap,
         // so stop here with the operator fix.
         let msg = e.to_string();
-        if msg.starts_with("Target block number") || msg.starts_with("Block hash not found") {
+        let is_target_above_latest = msg.starts_with("Target block number");
+        if is_target_above_latest || msg.starts_with("Block hash not found") {
             let reth_db_path = node_config
                 .reth_data_dir()
                 .join(crate::snapshot::RETH_DB_DIR);
-            let reth_disk_tip_height = match crate::snapshot::open_reth_db_read_only(&reth_db_path)
+            let reth_disk_tip = match crate::snapshot::open_reth_db_read_only(&reth_db_path)
                 .and_then(|db| crate::snapshot::read_finish_checkpoint(&db))
             {
-                Ok(height) => height,
+                Ok(Some(height)) => RethDiskTip::Height(height),
+                Ok(None) => RethDiskTip::GenesisOnly,
                 Err(db_err) => {
                     warn!(
                         path = %reth_db_path.display(),
                         error = %db_err,
                         "Failed to read Reth Finish checkpoint while formatting startup mismatch error"
                     );
-                    None
+                    RethDiskTip::Unreadable
                 }
             };
             return Err(e.wrap_err(format_reth_index_mismatch_error(
                 index_tip_height,
                 latest_evm_block_hash,
-                reth_disk_tip_height,
+                reth_disk_tip,
+                is_target_above_latest,
             )));
         }
         return Err(e);
@@ -366,15 +369,27 @@ pub async fn run_node(
     Ok((handle, context))
 }
 
+/// Result of reading Reth's persisted Finish stage checkpoint for error reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RethDiskTip {
+    /// Reth's Finish checkpoint exists at this block height.
+    Height(u64),
+    /// Reth's DB opened cleanly, but no Finish checkpoint exists (genesis only).
+    GenesisOnly,
+    /// Opening Reth's DB or reading the Finish checkpoint failed (logged at warn).
+    Unreadable,
+}
+
 /// Formats operator recovery guidance when Reth's database does not contain the Irys
 /// block index tip on startup.
 fn format_reth_index_mismatch_error(
     index_tip_height: u64,
     latest_evm_block_hash: B256,
-    reth_disk_tip_height: Option<u64>,
+    reth_disk_tip: RethDiskTip,
+    is_target_above_latest: bool,
 ) -> String {
-    match reth_disk_tip_height {
-        Some(tip) if tip < index_tip_height => format!(
+    match reth_disk_tip {
+        RethDiskTip::Height(tip) if tip < index_tip_height => format!(
             "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
              EVM block {latest_evm_block_hash}); Reth's highest block on disk is {tip}. Reth made \
              these blocks canonical but did not write them to disk before the node stopped (crash, \
@@ -382,22 +397,43 @@ fn format_reth_index_mismatch_error(
              rollback-blocks to-block {tip}`, then restart; the node syncs the rest from its \
              peers. If the next start stops with this error at height {tip}, the block index \
              holds another fork there: roll back further to the last Irys block whose EVM hash \
-             exists in Reth."
+             exists in Reth at or below Reth's highest persisted block."
         ),
-        Some(tip) => format!(
+        RethDiskTip::GenesisOnly if index_tip_height > 0 => format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
+             EVM block {latest_evm_block_hash}); Reth's highest block on disk is 0 (genesis only). \
+             Reth had not persisted any blocks past genesis before the node stopped. Roll the \
+             block index back to genesis with `irys-cli rollback-blocks to-block 0`, then restart; \
+             the node syncs the rest from its peers."
+        ),
+        RethDiskTip::Height(tip) if is_target_above_latest => format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
+             EVM block {latest_evm_block_hash}); Reth's Finish checkpoint is at {tip}, but its \
+             persisted/static-file tip is lower than the target block (see underlying unwind \
+             error). Roll the block index back with `irys-cli rollback-blocks to-block <height>` \
+             to the last Irys block whose EVM hash exists in Reth at or below Reth's highest \
+             persisted block, then restart; the node syncs the rest from its peers."
+        ),
+        RethDiskTip::Height(tip) => format!(
             "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
              EVM block {latest_evm_block_hash}); Reth's highest block on disk is {tip}. Because \
              Reth's disk tip is at or above the block index tip, the block index and Reth hold \
              different forks there (or Reth is missing that EVM block). Roll the block index back \
              with `irys-cli rollback-blocks to-block <height>` to the last Irys block whose EVM \
-             hash exists in Reth, then restart; the node syncs the rest from its peers."
+             hash exists in Reth at or below Reth's highest persisted block, then restart; the \
+             node syncs the rest from its peers."
         ),
-        None => format!(
+        RethDiskTip::GenesisOnly => format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
+             EVM block {latest_evm_block_hash}); Reth's highest block on disk is 0 (genesis only). \
+             Verify the genesis configuration and Reth database match the Irys block index."
+        ),
+        RethDiskTip::Unreadable => format!(
             "Reth's database does not hold the Irys block index tip (height {index_tip_height}, \
              EVM block {latest_evm_block_hash}); Reth's highest block on disk could not be read. \
              Inspect Reth's database (and earlier warning logs), then roll the block index back \
              with `irys-cli rollback-blocks to-block <height>` to the last Irys block whose EVM \
-             hash exists in Reth before restarting."
+             hash exists in Reth at or below Reth's highest persisted block before restarting."
         ),
     }
 }
@@ -534,17 +570,50 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::reth_behind_index(100, Some(97), "irys-cli rollback-blocks to-block 97")]
-    #[case::reth_at_index_tip(100, Some(100), "irys-cli rollback-blocks to-block <height>")]
-    #[case::reth_ahead_of_index(100, Some(105), "irys-cli rollback-blocks to-block <height>")]
-    #[case::reth_tip_unreadable(100, None, "could not be read")]
+    #[case::reth_behind_index(
+        100,
+        RethDiskTip::Height(97),
+        false,
+        "irys-cli rollback-blocks to-block 97"
+    )]
+    #[case::reth_genesis_only(
+        10,
+        RethDiskTip::GenesisOnly,
+        false,
+        "irys-cli rollback-blocks to-block 0"
+    )]
+    #[case::reth_at_index_tip_hash_missing(
+        100,
+        RethDiskTip::Height(100),
+        false,
+        "irys-cli rollback-blocks to-block <height>"
+    )]
+    #[case::reth_ahead_of_index(
+        100,
+        RethDiskTip::Height(105),
+        false,
+        "irys-cli rollback-blocks to-block <height>"
+    )]
+    #[case::reth_target_above_static_file_tip(
+        100,
+        RethDiskTip::Height(100),
+        true,
+        "persisted/static-file tip is lower"
+    )]
+    #[case::reth_tip_unreadable(100, RethDiskTip::Unreadable, false, "could not be read")]
     fn reth_index_mismatch_error_gives_valid_rollback_guidance(
         #[case] index_tip_height: u64,
-        #[case] reth_disk_tip_height: Option<u64>,
+        #[case] reth_disk_tip: RethDiskTip,
+        #[case] is_target_above_latest: bool,
         #[case] expected_fragment: &str,
     ) {
         let hash = B256::repeat_byte(0xAA);
-        let msg = format_reth_index_mismatch_error(index_tip_height, hash, reth_disk_tip_height);
+        let msg = format_reth_index_mismatch_error(
+            index_tip_height,
+            hash,
+            reth_disk_tip,
+            is_target_above_latest,
+        );
         assert!(
             msg.contains(expected_fragment),
             "expected {expected_fragment:?} in: {msg}"
@@ -553,7 +622,13 @@ mod tests {
             !msg.contains("to-block unknown"),
             "must never suggest an invalid `to-block unknown` command: {msg}"
         );
-        if let Some(tip) = reth_disk_tip_height
+        if matches!(reth_disk_tip, RethDiskTip::GenesisOnly) {
+            assert!(
+                !msg.contains("earlier warning logs"),
+                "genesis-only tip must not blame unreadable DB warning logs: {msg}"
+            );
+        }
+        if let RethDiskTip::Height(tip) = reth_disk_tip
             && tip >= index_tip_height
         {
             assert!(

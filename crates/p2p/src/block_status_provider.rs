@@ -140,16 +140,31 @@ impl BlockStatusProvider {
         }
 
         // Index has nothing at this height. Distinguish "block missing from tree"
-        // (orphan — re-pull from network) from "block in tree, validation pending"
-        // (parent is locally known — children of such a parent must not trigger
-        // the orphan re-pull path).
-        match self
-            .block_tree_read_guard
-            .read()
+        // (orphan or competing block at/below the tree floor) from "block in tree,
+        // validation pending" (parent is locally known — children of such a parent
+        // must not trigger the orphan re-pull path).
+        let tree = self.block_tree_read_guard.read();
+        match tree
             .get_block_and_status(block_hash)
             .map(|(_, state)| *state)
         {
-            None => BlockStatus::NotProcessed,
+            None => {
+                // Even if migration lags one block behind the tree floor (e.g.
+                // `index_tip = 6`, `tree_floor = 7`), a competing unindexed block at
+                // or below the lowest tree height has no parent in the tree and can
+                // never attach. Guard on a non-empty index so unit-test stubs with
+                // an empty index and a mock tree rooted at an arbitrary height still
+                // classify unknown blocks as `NotProcessed`.
+                if binding.num_blocks() > 0
+                    && tree
+                        .lowest_height()
+                        .is_some_and(|lowest| block_height <= lowest)
+                {
+                    BlockStatus::PartOfAPrunedFork
+                } else {
+                    BlockStatus::NotProcessed
+                }
+            }
             Some(
                 ChainState::NotOnchain(BlockState::Unknown | BlockState::ValidationScheduled)
                 | ChainState::Validated(BlockState::Unknown | BlockState::ValidationScheduled),
@@ -209,11 +224,6 @@ impl BlockStatusProvider {
     /// Get the block tree read guard
     pub fn block_tree_read_guard(&self) -> &BlockTreeReadGuard {
         &self.block_tree_read_guard
-    }
-
-    /// Get the block index read guard
-    pub fn block_index_read_guard(&self) -> &BlockIndexReadGuard {
-        &self.block_index_read_guard
     }
 
     pub fn canonical_height(&self) -> u64 {
@@ -636,12 +646,13 @@ mod tests {
         assert!(status.is_processed());
     }
 
-    /// The block tree keeps `block_tree_depth` blocks up to the head: `mark_tip` calls
-    /// `BlockTree::prune(block_tree_depth - 1)`, which removes canonical blocks below
-    /// `head - (block_tree_depth - 1)`. The block index tip is `block_migration_depth` below
-    /// the head. A competing block can only attach to a parent that is still in the tree
-    /// (`on_block_prevalidated` returns `ParentNotInCache` otherwise), so a competing block at
-    /// the tree floor or below can never be accepted.
+    /// In steady state, `BlockTreeService` prunes the block tree with
+    /// `BlockTree::prune(block_tree_depth - 1)` after updating the tip, removing
+    /// canonical blocks below `head - (block_tree_depth - 1)`. The block index tip
+    /// is `block_migration_depth` below the head. A competing block can only attach
+    /// to a parent that is still in the tree (`on_block_prevalidated` returns
+    /// `ParentNotInCache` otherwise), so a competing block at the tree floor or
+    /// below can never be accepted.
     #[test]
     fn block_status_marks_competing_block_below_tree_floor_as_pruned_fork() {
         // Production depths (`ConsensusConfig` mainnet/testnet).
@@ -714,6 +725,62 @@ mod tests {
             not_rejected.is_empty(),
             "a competing block at or below the tree floor (height {tree_floor_height}) cannot \
              attach, so it must be PartOfAPrunedFork; got {not_rejected:?}"
+        );
+    }
+
+    #[test]
+    fn block_status_marks_unindexed_competing_block_at_tree_floor_as_pruned_fork() {
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("block-status-provider-unindexed-floor-")
+            .build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))
+            .expect("to open test db");
+        let node_config = NodeConfig::testing();
+        let provider = BlockStatusProvider::mock(&node_config, db);
+
+        let genesis = provider.genesis_header();
+        let chain = BlockStatusProvider::produce_mock_chain(
+            10,
+            Some(&genesis),
+            &node_config.consensus_config(),
+        );
+        for block in &chain {
+            provider.add_block_mock_to_the_tree(block);
+        }
+        provider.set_tip_for_testing(&chain.last().expect("head block").block_hash);
+        // Simulate migration lagging at height 6 while the tree floor is at height 7.
+        provider.delete_mocked_blocks_older_than(7);
+        {
+            let block_index = provider.block_index_read_guard.read();
+            for block in std::iter::once(&genesis).chain(&chain) {
+                if block.height > 6 {
+                    break;
+                }
+                block_index
+                    .push_item(
+                        &BlockIndexItem {
+                            block_hash: block.block_hash,
+                            num_ledgers: 0,
+                            ledgers: vec![],
+                        },
+                        block.height,
+                    )
+                    .expect("to push index item");
+            }
+        }
+        assert_eq!(provider.index_height(), 6);
+        assert_eq!(provider.oldest_tree_height(), 7);
+
+        let competing_hash = BlockHash::repeat_byte(0xC1);
+        assert_eq!(
+            provider.block_status(7, &competing_hash),
+            BlockStatus::PartOfAPrunedFork,
+            "an unindexed competing block at the tree floor has no parent in the tree"
+        );
+        assert_eq!(
+            provider.block_status(8, &competing_hash),
+            BlockStatus::NotProcessed,
+            "an unindexed competing block above the tree floor can still attach"
         );
     }
 

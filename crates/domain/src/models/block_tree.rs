@@ -314,7 +314,7 @@ impl BlockTree {
                 block_index.latest_height(),
                 consensus_config.block_tree_depth,
                 u64::from(consensus_config.block_migration_depth),
-                stored_finalized_height(block_index, &db)?,
+                stored_finalized_height(&db)?,
             );
             let end = block_index.num_blocks();
             let start_block_hash = block_index

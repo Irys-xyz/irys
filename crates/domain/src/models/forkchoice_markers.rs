@@ -6,7 +6,8 @@ use irys_database::DatabaseProvider;
 use irys_database::database;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_database::{
-    FinalizedBlock, advance_finalized_block, block_index_hash_by_height, finalized_block,
+    FinalizedBlock, advance_finalized_block, block_index_hash_by_height, block_index_latest_height,
+    finalized_block,
 };
 use irys_types::BlockHash;
 use irys_types::BlockHeight;
@@ -42,7 +43,9 @@ impl ForkChoiceMarkers {
     /// - `migration_block` (confirmed) is the block scheduled for migration into the block index at
     ///   the configured `migration_depth` behind the head.
     /// - `prune_block` (finalized) is the block due to be pruned from the block tree once migration
-    ///   completes, `block_tree_depth` behind the head.
+    ///   completes (`block_tree_depth` behind the head), capped at the block index tip so it always
+    ///   names a migrated block and floored at the stored [`FinalizedBlock`] so finality never
+    ///   recedes.
     ///
     /// If the in-memory cache is shallower than the requested depth (common immediately after
     /// startup), the method falls back to the persisted block index for historical headers.
@@ -60,7 +63,7 @@ impl ForkChoiceMarkers {
 
         let head_height = tree_head_height(&canonical_chain)?;
         let tree_safe_height = tree_safe_height(&canonical_chain, migration_depth)?;
-        let index_safe_height = block_index.latest_height();
+        let index_safe_height = block_index.try_latest_height()?.unwrap_or(0);
         let migration_height =
             compute_migration_height(head_height, tree_safe_height, index_safe_height);
         let depth_delta = compute_depth_delta(prune_depth, migration_depth)?;
@@ -72,7 +75,7 @@ impl ForkChoiceMarkers {
         // recovery onto a fork that is not taller lowers the index tip.
         let prune_height = compute_prune_height(migration_height, index_safe_height, depth_delta)
             .min(index_safe_height)
-            .max(stored_finalized_height(block_index, database)?);
+            .max(stored_finalized_height(database)?);
 
         let head_block = block_at_height(
             head_height,
@@ -124,11 +127,9 @@ impl ForkChoiceMarkers {
         migration_depth: usize,
         prune_depth: usize,
     ) -> Result<Self> {
-        if block_index.num_blocks() == 0 {
+        let Some(head_height) = block_index.try_latest_height()? else {
             bail!("block index is empty while computing fork-choice markers");
-        }
-
-        let head_height = block_index.latest_height();
+        };
         let migration_height = head_height;
         // At restart the head rolls back to the confirmed (migrated) frontier, so
         // `head_height` here IS the confirmed frontier — the canonical anchor for
@@ -136,7 +137,7 @@ impl ForkChoiceMarkers {
         // with the value in effect before shutdown (no recession).
         let prune_height =
             finalized_height(head_height, prune_depth as u64, migration_depth as u64)
-                .max(stored_finalized_height(block_index, database)?);
+                .max(stored_finalized_height(database)?);
 
         let head_block = marker_from_index_height(block_index, database, head_height)?;
         let migration_block = marker_from_index_height(block_index, database, migration_height)?;
@@ -170,36 +171,33 @@ impl ForkChoiceMarkers {
 /// the index below it, and `irys-cli rollback-blocks` deletes it when it rolls back below it.
 /// A mismatch therefore means the index was rolled back some other way, or the DB is damaged;
 /// starting from it could reorg a block that Reth was told is final.
-fn stored_finalized_block(
-    block_index: &block_index::BlockIndex,
-    database: &DatabaseProvider,
-) -> Result<Option<FinalizedBlock>> {
-    let Some(stored) = database.view_eyre(finalized_block)? else {
-        return Ok(None);
-    };
-    // A read error must not look like a missing entry: that would blame a rollback.
-    let indexed_hash = database.view_eyre(|tx| block_index_hash_by_height(tx, stored.height))?;
-    if indexed_hash != Some(stored.block_hash) {
-        bail!(
-            "stored finalized block {}@{} is not in the block index (index has {:?} at that \
-             height, tip {}); the index was rolled back below the finalized block by \
-             something other than `irys-cli rollback-blocks` (which deletes the record), \
-             or the DB is damaged",
-            stored.block_hash,
-            stored.height,
-            indexed_hash,
-            block_index.latest_height(),
-        );
-    }
-    Ok(Some(stored))
+fn stored_finalized_block(database: &DatabaseProvider) -> Result<Option<FinalizedBlock>> {
+    database.view_eyre(|tx| {
+        let Some(stored) = finalized_block(tx)? else {
+            return Ok(None);
+        };
+        // A read error must not look like a missing entry: that would blame a rollback.
+        let indexed_hash = block_index_hash_by_height(tx, stored.height)?;
+        if indexed_hash != Some(stored.block_hash) {
+            let tip = block_index_latest_height(tx)?;
+            bail!(
+                "stored finalized block {}@{} is not in the block index (index has {:?} at that \
+                 height, tip {:?}); the index was rolled back below the finalized block by \
+                 something other than `irys-cli rollback-blocks` (which deletes the record), \
+                 or the DB is damaged",
+                stored.block_hash,
+                stored.height,
+                indexed_hash,
+                tip,
+            );
+        }
+        Ok(Some(stored))
+    })
 }
 
 /// Height of [`stored_finalized_block`], or 0 when there is no record.
-pub fn stored_finalized_height(
-    block_index: &block_index::BlockIndex,
-    database: &DatabaseProvider,
-) -> Result<BlockHeight> {
-    Ok(stored_finalized_block(block_index, database)?.map_or(0, |stored| stored.height))
+pub fn stored_finalized_height(database: &DatabaseProvider) -> Result<BlockHeight> {
+    Ok(stored_finalized_block(database)?.map_or(0, |stored| stored.height))
 }
 
 pub(crate) fn block_at_height(
