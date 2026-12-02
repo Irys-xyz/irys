@@ -1675,8 +1675,21 @@ impl AtomicMempoolState {
             }
         };
 
-        #[expect(clippy::if_same_then_else, reason = "readability")]
+        // Check live mempool storage (`Valid`) before the bounded `recent_*` LRUs
+        // (`ValidSeen` / `InvalidSeen`), matching `mempool_data_tx_status`.
         if mempool_state_guard
+            .valid_commitment_tx
+            .values()
+            .flat_map(|txs| txs.iter())
+            .any(|tx| &tx.id() == commitment_tx_id)
+            || mempool_state_guard
+                .pending_pledges
+                .iter()
+                .flat_map(|(_, inner)| inner.iter())
+                .any(|(id, _tx)| id == commitment_tx_id)
+        {
+            Some(TxKnownStatus::Valid)
+        } else if mempool_state_guard
             .recent_valid_tx
             .contains(commitment_tx_id)
         {
@@ -1687,23 +1700,6 @@ impl AtomicMempoolState {
         {
             // Still has it, just invalid
             Some(TxKnownStatus::InvalidSeen)
-            // Get any CommitmentTransactions from the valid commitments Map
-        } else if mempool_state_guard
-            .valid_commitment_tx
-            .values()
-            .flat_map(|txs| txs.iter())
-            .any(|tx| &tx.id() == commitment_tx_id)
-        {
-            Some(TxKnownStatus::Valid)
-        }
-        // Get any CommitmentTransactions from the pending commitments LRU cache
-        else if mempool_state_guard
-            .pending_pledges
-            .iter()
-            .flat_map(|(_, inner)| inner.iter())
-            .any(|(id, _tx)| id == commitment_tx_id)
-        {
-            Some(TxKnownStatus::Valid)
         } else {
             None
         }
@@ -3802,6 +3798,66 @@ mod batch_prune_result_tests {
         assert!(
             mempool_state.batch_prune_commitment_txs(&[]).await.is_ok(),
             "empty commitment prune must succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn mempool_commitment_tx_status_prefers_live_entries_over_recent_valid_lru() {
+        let mut state = empty_mempool_state();
+        let signer = IrysAddress::random();
+
+        let live_tx = commitment_tx_with_id(H256::repeat_byte(0x01), signer);
+        state
+            .valid_commitment_tx
+            .entry(signer)
+            .or_default()
+            .push(live_tx.clone());
+        state.recent_valid_tx.put(live_tx.id(), ());
+
+        let pending_tx = commitment_tx_with_id(H256::repeat_byte(0x02), signer);
+        let mut pending_inner = LruCache::new(NonZeroUsize::new(10).unwrap());
+        pending_inner.put(pending_tx.id(), pending_tx.clone());
+        state.pending_pledges.put(signer, pending_inner);
+        state.recent_valid_tx.put(pending_tx.id(), ());
+
+        let seen_only_id = H256::repeat_byte(0x03);
+        state.recent_valid_tx.put(seen_only_id, ());
+
+        let invalid_id = H256::repeat_byte(0x04);
+        state.recent_invalid_tx.put(invalid_id, ());
+
+        let mempool = AtomicMempoolState::new(state);
+
+        let live_status = mempool.mempool_commitment_tx_status(&live_tx.id()).await;
+        assert!(
+            matches!(live_status, Some(TxKnownStatus::Valid)),
+            "expected Valid, got {live_status:?}"
+        );
+        assert!(live_status.unwrap().is_known_valid_and_present());
+
+        let pending_status = mempool.mempool_commitment_tx_status(&pending_tx.id()).await;
+        assert!(
+            matches!(pending_status, Some(TxKnownStatus::Valid)),
+            "expected Valid, got {pending_status:?}"
+        );
+
+        let seen_status = mempool.mempool_commitment_tx_status(&seen_only_id).await;
+        assert!(
+            matches!(seen_status, Some(TxKnownStatus::ValidSeen)),
+            "expected ValidSeen, got {seen_status:?}"
+        );
+
+        let invalid_status = mempool.mempool_commitment_tx_status(&invalid_id).await;
+        assert!(
+            matches!(invalid_status, Some(TxKnownStatus::InvalidSeen)),
+            "expected InvalidSeen, got {invalid_status:?}"
+        );
+
+        assert!(
+            mempool
+                .mempool_commitment_tx_status(&H256::repeat_byte(0xFF))
+                .await
+                .is_none()
         );
     }
 }
