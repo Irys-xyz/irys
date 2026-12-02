@@ -2908,10 +2908,22 @@ mod tests {
         let first_signer = IrysSigner::random_signer(&config);
         let second_signer = IrysSigner::random_signer(&config);
         let shared_reward_address = IrysAddress::random();
-        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
             (first_signer.address(), shared_reward_address),
             (second_signer.address(), shared_reward_address),
         ]);
+        let mut node_config = irys_types::NodeConfig::testing();
+        *node_config.consensus.get_mut() = config.clone();
+        epoch_snapshot.config = irys_types::Config::new_with_random_peer_id(node_config);
+        assert_eq!(
+            epoch_snapshot.consensus_context().pending_activation(),
+            fission_scheduled,
+            "epoch snapshot must mirror whether Fission is pending activation"
+        );
+        assert!(matches!(
+            epoch_snapshot.consensus_context().fission(),
+            Activation::Inactive
+        ));
 
         let (_, reward_pool, increments) = ingress_proof_reward_increments(
             config,
