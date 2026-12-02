@@ -1059,11 +1059,14 @@ impl PartitionMiningService {
 
     async fn start(mut self) {
         info!("Starting partition mining service");
+        let assigned_at_start = self.state.storage_module.partition_assignment().is_some();
         self.state.refresh_mining_context();
-        // The startup verdict is applied before this service starts. The
-        // derive still waits for the first seed after assignment because a
-        // drive parked at startup can be assigned in a later epoch.
-        let mut startup_derive_pending = true;
+        // Assigned drives check now. A parked drive checks on its first seed
+        // after assignment.
+        let mut startup_derive_pending = !assigned_at_start;
+        if assigned_at_start {
+            self.state.check_startup_derive().await;
+        }
         loop {
             tokio::select! {
                 // Shutdown
@@ -1996,6 +1999,117 @@ mod tests {
             .build()
             .expect("runtime");
         (inner, runtime)
+    }
+
+    #[test]
+    fn startup_derive_checks_assigned_drive_without_a_seed_and_parked_drive_on_a_seed() {
+        use irys_database::submodule::SubmoduleStore as _;
+
+        let (assigned_tmp, assigned_storage, _inner, assigned_header) =
+            open_data_miner(U256::zero(), true);
+        let assigned_header = assigned_header.expect("indexed header");
+        let assigned_submodule = assigned_storage
+            .get_submodule(PartitionChunkOffset::from(0))
+            .expect("submodule");
+        assigned_submodule
+            .db
+            .update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                    None,
+                )
+            })
+            .expect("clear placement");
+        let (assigned_inner, _assigned_derive_runtime) =
+            miner_with_tx_path_derivation(assigned_tmp.path(), &assigned_storage, &assigned_header);
+
+        let (parked_tmp, parked_storage, _inner, parked_header) =
+            open_data_miner(U256::zero(), true);
+        let parked_header = parked_header.expect("indexed header");
+        let parked_submodule = parked_storage
+            .get_submodule(PartitionChunkOffset::from(0))
+            .expect("submodule");
+        parked_submodule
+            .db
+            .update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                    None,
+                )
+            })
+            .expect("clear placement");
+        let (parked_inner, _parked_derive_runtime) =
+            miner_with_tx_path_derivation(parked_tmp.path(), &parked_storage, &parked_header);
+        let parked_assignment = parked_storage
+            .park_assignment()
+            .expect("assigned before parking");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async move {
+            let before_assigned = metrics::tx_path_derive_failed_for_test();
+            let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let broadcast_rx = assigned_inner.service_senders.subscribe_mining_broadcast();
+            let assigned_service = PartitionMiningService {
+                shutdown: shutdown_rx,
+                state: assigned_inner,
+                cmd_rx,
+                broadcast_rx,
+            };
+            drop(cmd_tx);
+            assigned_service.start().await;
+            assert_eq!(
+                metrics::tx_path_derive_failed_for_test(),
+                before_assigned + 1,
+                "an assigned drive checks before receiving a seed"
+            );
+
+            let before_parked = metrics::tx_path_derive_failed_for_test();
+            let bus = parked_inner.service_senders.mining_bus();
+            let broadcast_rx = parked_inner.service_senders.subscribe_mining_broadcast();
+            let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let parked_service = PartitionMiningService {
+                shutdown: shutdown_rx,
+                state: parked_inner,
+                cmd_rx,
+                broadcast_rx,
+            };
+            let task = tokio::spawn(parked_service.start());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(
+                metrics::tx_path_derive_failed_for_test(),
+                before_parked,
+                "a parked drive does not check at start"
+            );
+
+            assert!(parked_storage.adopt_recorded(parked_assignment));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(
+                metrics::tx_path_derive_failed_for_test(),
+                before_parked,
+                "assignment alone does not run the deferred check"
+            );
+            bus.send_seed(Seed(H256::repeat_byte(0x42)), H256List::default(), 1);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while metrics::tx_path_derive_failed_for_test() == before_parked {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("startup derive check after assignment seed");
+
+            drop(cmd_tx);
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("parked service stops")
+                .expect("parked service task");
+        });
     }
 
     #[test]
