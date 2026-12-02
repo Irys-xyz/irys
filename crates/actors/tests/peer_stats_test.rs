@@ -194,6 +194,23 @@ async fn test_bandwidth_window_buckets() {
 }
 
 #[test]
+async fn test_bandwidth_window_out_of_order_write() {
+    let mut window = BandwidthWindow::new(Duration::from_secs(10));
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t0 + Duration::from_secs(2);
+
+    window.add_bytes_at(100, t0);
+    window.add_bytes_at(200, t2);
+    // Out-of-order write at t1 must land in a t1 bucket (not merge into t2),
+    // so querying at t1 observes both t0 and t1 while excluding t2.
+    window.add_bytes_at(400, t1);
+
+    assert_eq!(window.bytes_per_second_at(t1), 500);
+    assert_eq!(window.bytes_per_second_at(t2), 350);
+}
+
+#[test]
 async fn test_health_score_calculation() {
     let mut stats = create_test_peer_stats();
 

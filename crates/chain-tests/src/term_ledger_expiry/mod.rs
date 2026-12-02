@@ -54,7 +54,28 @@ async fn ledger_expiry_multi_slot_txs() -> eyre::Result<()> {
     .await
 }
 
-// Test 2: Transactions spanning partition boundaries with multiple slot expiry
+// Test 3: Large (3-chunk) transactions spanning 5-chunk partitions with 1-epoch Submit window
+// • 4 txs × 96 bytes (3 chunks each) across 5-chunk partitions:
+//   Partition 0 [0..5]: Tx0 [0,1,2], Tx1 [3,4] -> [5] (spans into Partition 1)
+//   Partition 1 [5..10]: Tx2 [6,7,8], Tx3 [9] -> [10,11] (spans into Partition 2)
+// • After 1 epoch: only Tx0 and Tx1 (start offsets 0, 3 < 5) expire; Tx2 and Tx3 survive
+#[test_log::test(tokio::test)]
+async fn ledger_expiry_large_txs_spanning_partitions() -> eyre::Result<()> {
+    info!("Testing ledger expiry with large transactions spanning partitions (1-epoch window)");
+    ledger_expiry_test(LedgerExpiryTestParams {
+        chunk_size: 32,
+        num_chunks_in_partition: 5,
+        submit_ledger_epoch_length: 1,
+        num_blocks_in_epoch: 3,
+        num_transactions: 4,
+        txs_per_block: 2,
+        data_size_per_tx: 96,         // 3 chunks per tx
+        expected_expired_tx_count: 2, // Tx0 and Tx1 expire
+    })
+    .await
+}
+
+// Test 4: Transactions spanning partition boundaries with multiple slot expiry
 //
 // ═══ DATA LAYOUT ═══
 // • 10 txs × 64 bytes = 20 chunks total (2 chunks per tx)

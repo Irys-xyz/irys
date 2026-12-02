@@ -50,6 +50,7 @@ pub struct DataRequestRecord {
 }
 
 impl DataRequestRecord {
+    #[cfg(test)]
     pub fn new(duplicate_request_window: Duration) -> Self {
         Self::new_at(duplicate_request_window, Instant::now())
     }
@@ -65,6 +66,7 @@ impl DataRequestRecord {
     }
 
     /// Check if the tracking window has expired
+    #[cfg(test)]
     pub fn is_window_expired(&self) -> bool {
         self.is_window_expired_at(Instant::now())
     }
@@ -74,6 +76,7 @@ impl DataRequestRecord {
     }
 
     /// Check if enough time has passed since last request (deduplication window)
+    #[cfg(test)]
     pub fn is_duplicate_request(&self) -> bool {
         self.is_duplicate_request_at(Instant::now())
     }
@@ -83,6 +86,7 @@ impl DataRequestRecord {
     }
 
     /// Reset for new tracking window
+    #[cfg(test)]
     pub fn reset_window(&mut self) {
         self.reset_window_at(Instant::now());
     }
@@ -92,11 +96,6 @@ impl DataRequestRecord {
         self.request_count = 1;
         self.score_given = 0;
         self.last_request = now;
-    }
-
-    /// Update for new request
-    pub fn update_request(&mut self) {
-        self.update_request_at(Instant::now());
     }
 
     fn update_request_at(&mut self, now: Instant) {

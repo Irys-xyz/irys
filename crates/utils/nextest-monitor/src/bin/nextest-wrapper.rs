@@ -427,7 +427,9 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
         #[cfg(unix)]
         {
             signals_handle.close();
-            let _ = sigterm_watcher.join();
+            if let Err(panic) = sigterm_watcher.join() {
+                eprintln!("warning: SIGTERM watcher thread panicked: {panic:?}");
+            }
         }
 
         wait_result

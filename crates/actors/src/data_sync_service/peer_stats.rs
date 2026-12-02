@@ -111,13 +111,12 @@ impl PeerStats {
     /// completed request clears the streak. A 404 does not: it is not a
     /// transport failure.
     pub fn available_concurrency(&self) -> u32 {
-        self.available_concurrency_at(Instant::now())
+        self.available_concurrency_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn available_concurrency_at(&self, now: Instant) -> u32 {
+    fn available_concurrency_inner(&self, now: Instant) -> u32 {
         let expected_bytes_per_sec = self.expected_bandwidth_bps();
-        let observed_bytes_per_sec = self.short_term_bandwidth_bps_at(now) as f64;
+        let observed_bytes_per_sec = self.short_term_bandwidth_bps_inner(now) as f64;
 
         let total_capacity = if observed_bytes_per_sec > 0.0 {
             // If peer is performing better than expected, allow more concurrency
@@ -151,17 +150,12 @@ impl PeerStats {
 
     /// A request delivered a body that was then accepted.
     pub fn record_request_completed(&mut self, chunk_time_record: ChunkTimeRecord) {
-        self.record_request_completed_at(chunk_time_record, Instant::now());
+        self.record_request_completed_inner(chunk_time_record, Instant::now());
     }
 
-    #[doc(hidden)]
-    pub fn record_request_completed_at(
-        &mut self,
-        chunk_time_record: ChunkTimeRecord,
-        now: Instant,
-    ) {
+    fn record_request_completed_inner(&mut self, chunk_time_record: ChunkTimeRecord, now: Instant) {
         self.record_request_delivered(chunk_time_record);
-        self.record_delivery_accepted_at(now);
+        self.record_delivery_accepted_inner(now);
     }
 
     /// The body arrived. Frees the slot and records the latency. Data sync
@@ -176,13 +170,12 @@ impl PeerStats {
     /// The delivered body passed validation and ingress. Clears the failure
     /// streak and counts the bytes.
     pub fn record_delivery_accepted(&mut self) {
-        self.record_delivery_accepted_at(Instant::now());
+        self.record_delivery_accepted_inner(Instant::now());
     }
 
-    #[doc(hidden)]
-    pub fn record_delivery_accepted_at(&mut self, now: Instant) {
+    fn record_delivery_accepted_inner(&mut self, now: Instant) {
         self.consecutive_failures = 0;
-        self.bandwidth_window.add_bytes_at(self.chunk_size, now);
+        self.bandwidth_window.add_bytes_inner(self.chunk_size, now);
     }
 
     pub fn record_request_failed(&mut self) {
@@ -254,60 +247,55 @@ impl PeerStats {
 
     /// Get short-term bandwidth throughput (10s window)
     pub fn short_term_bandwidth_bps(&self) -> u64 {
-        self.short_term_bandwidth_bps_at(Instant::now())
+        self.short_term_bandwidth_bps_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn short_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
+    fn short_term_bandwidth_bps_inner(&self, now: Instant) -> u64 {
         self.bandwidth_window
-            .bytes_per_second_in_window_at(Duration::from_secs(10), now)
+            .bytes_per_second_in_window_inner(Duration::from_secs(10), now)
     }
 
     /// Get medium-term bandwidth throughput (30s window)
     pub fn medium_term_bandwidth_bps(&self) -> u64 {
-        self.medium_term_bandwidth_bps_at(Instant::now())
+        self.medium_term_bandwidth_bps_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn medium_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
+    fn medium_term_bandwidth_bps_inner(&self, now: Instant) -> u64 {
         self.bandwidth_window
-            .bytes_per_second_in_window_at(Duration::from_secs(30), now)
+            .bytes_per_second_in_window_inner(Duration::from_secs(30), now)
     }
 
     /// Get long-term bandwidth throughput (300s window)
     pub fn long_term_bandwidth_bps(&self) -> u64 {
-        self.long_term_bandwidth_bps_at(Instant::now())
+        self.long_term_bandwidth_bps_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn long_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
+    fn long_term_bandwidth_bps_inner(&self, now: Instant) -> u64 {
         self.bandwidth_window
-            .bytes_per_second_in_window_at(Duration::from_secs(300), now)
+            .bytes_per_second_in_window_inner(Duration::from_secs(300), now)
     }
 
     /// Check if bandwidth throughput is currently trending upward
     pub fn is_throughput_improving(&self) -> bool {
-        self.is_throughput_improving_at(Instant::now())
+        self.is_throughput_improving_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn is_throughput_improving_at(&self, now: Instant) -> bool {
-        let short = self.short_term_bandwidth_bps_at(now);
-        let medium = self.medium_term_bandwidth_bps_at(now);
-        let long = self.long_term_bandwidth_bps_at(now);
+    fn is_throughput_improving_inner(&self, now: Instant) -> bool {
+        let short = self.short_term_bandwidth_bps_inner(now);
+        let medium = self.medium_term_bandwidth_bps_inner(now);
+        let long = self.long_term_bandwidth_bps_inner(now);
 
         short > medium && medium >= long && short > 0
     }
 
     /// Check if bandwidth throughput is stable (not fluctuating much)
     pub fn is_throughput_stable(&self) -> bool {
-        self.is_throughput_stable_at(Instant::now())
+        self.is_throughput_stable_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn is_throughput_stable_at(&self, now: Instant) -> bool {
-        let short = self.short_term_bandwidth_bps_at(now);
-        let medium = self.medium_term_bandwidth_bps_at(now);
+    fn is_throughput_stable_inner(&self, now: Instant) -> bool {
+        let short = self.short_term_bandwidth_bps_inner(now);
+        let medium = self.medium_term_bandwidth_bps_inner(now);
 
         if medium == 0 {
             return false;
@@ -315,6 +303,53 @@ impl PeerStats {
 
         let variance_ratio = (short as f64 - medium as f64).abs() / medium as f64;
         variance_ratio < 0.15 // Within 15% is considered stable
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl PeerStats {
+    #[doc(hidden)]
+    pub fn available_concurrency_at(&self, now: Instant) -> u32 {
+        self.available_concurrency_inner(now)
+    }
+
+    #[doc(hidden)]
+    pub fn record_request_completed_at(
+        &mut self,
+        chunk_time_record: ChunkTimeRecord,
+        now: Instant,
+    ) {
+        self.record_request_completed_inner(chunk_time_record, now);
+    }
+
+    #[doc(hidden)]
+    pub fn record_delivery_accepted_at(&mut self, now: Instant) {
+        self.record_delivery_accepted_inner(now);
+    }
+
+    #[doc(hidden)]
+    pub fn short_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
+        self.short_term_bandwidth_bps_inner(now)
+    }
+
+    #[doc(hidden)]
+    pub fn medium_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
+        self.medium_term_bandwidth_bps_inner(now)
+    }
+
+    #[doc(hidden)]
+    pub fn long_term_bandwidth_bps_at(&self, now: Instant) -> u64 {
+        self.long_term_bandwidth_bps_inner(now)
+    }
+
+    #[doc(hidden)]
+    pub fn is_throughput_improving_at(&self, now: Instant) -> bool {
+        self.is_throughput_improving_inner(now)
+    }
+
+    #[doc(hidden)]
+    pub fn is_throughput_stable_at(&self, now: Instant) -> bool {
+        self.is_throughput_stable_inner(now)
     }
 }
 
@@ -339,11 +374,10 @@ impl BandwidthWindow {
     }
 
     pub fn add_bytes(&mut self, bytes: u64) {
-        self.add_bytes_at(bytes, Instant::now());
+        self.add_bytes_inner(bytes, Instant::now());
     }
 
-    #[doc(hidden)]
-    pub fn add_bytes_at(&mut self, bytes: u64, now: Instant) {
+    fn add_bytes_inner(&mut self, bytes: u64, now: Instant) {
         // Remove expired buckets from the front
         while let Some((timestamp, _)) = self.buckets.front() {
             if now.saturating_duration_since(*timestamp) > self.window_duration {
@@ -353,38 +387,53 @@ impl BandwidthWindow {
             }
         }
 
-        // Add to current bucket or create new one
+        // Fast path (all production calls): monotonic `now >= last_timestamp`.
         if let Some((last_timestamp, last_bytes)) = self.buckets.back_mut() {
-            if now.saturating_duration_since(*last_timestamp) < self.bucket_duration {
-                // Add to current bucket (within the same 1-second period)
-                *last_bytes += bytes;
-            } else {
-                // Create new bucket (new 1-second period)
-                self.buckets.push_back((now, bytes));
+            if now >= *last_timestamp {
+                if now.duration_since(*last_timestamp) < self.bucket_duration {
+                    // Add to current bucket (within the same 1-second period)
+                    *last_bytes += bytes;
+                } else {
+                    // Create new bucket (new 1-second period)
+                    self.buckets.push_back((now, bytes));
+                }
+                return;
             }
         } else {
             // First bucket
             self.buckets.push_back((now, bytes));
+            return;
+        }
+
+        // Out-of-order write (`now < last_timestamp`, injected test-clock only):
+        // keep buckets sorted so queries at `now` observe these bytes instead of
+        // silently folding them into a future bucket.
+        let pos = self.buckets.partition_point(|(ts, _)| *ts <= now);
+        if pos > 0
+            && let Some((prev_ts, prev_bytes)) = self.buckets.get_mut(pos - 1)
+            && now.duration_since(*prev_ts) < self.bucket_duration
+        {
+            *prev_bytes += bytes;
+        } else {
+            self.buckets.insert(pos, (now, bytes));
         }
     }
 
     /// Get bytes per second for the full window duration
     pub fn bytes_per_second(&self) -> u64 {
-        self.bytes_per_second_at(Instant::now())
+        self.bytes_per_second_inner(Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn bytes_per_second_at(&self, now: Instant) -> u64 {
-        self.bytes_per_second_in_window_at(self.window_duration, now)
+    fn bytes_per_second_inner(&self, now: Instant) -> u64 {
+        self.bytes_per_second_in_window_inner(self.window_duration, now)
     }
 
     /// Get bytes per second for the specified time window (must be <= window_duration)
     pub fn bytes_per_second_in_window(&self, window: Duration) -> u64 {
-        self.bytes_per_second_in_window_at(window, Instant::now())
+        self.bytes_per_second_in_window_inner(window, Instant::now())
     }
 
-    #[doc(hidden)]
-    pub fn bytes_per_second_in_window_at(&self, window: Duration, now: Instant) -> u64 {
+    fn bytes_per_second_in_window_inner(&self, window: Duration, now: Instant) -> u64 {
         if self.buckets.is_empty() {
             return 0;
         }
@@ -420,6 +469,24 @@ impl BandwidthWindow {
         }
 
         0
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl BandwidthWindow {
+    #[doc(hidden)]
+    pub fn add_bytes_at(&mut self, bytes: u64, now: Instant) {
+        self.add_bytes_inner(bytes, now);
+    }
+
+    #[doc(hidden)]
+    pub fn bytes_per_second_at(&self, now: Instant) -> u64 {
+        self.bytes_per_second_inner(now)
+    }
+
+    #[doc(hidden)]
+    pub fn bytes_per_second_in_window_at(&self, window: Duration, now: Instant) -> u64 {
+        self.bytes_per_second_in_window_inner(window, now)
     }
 }
 

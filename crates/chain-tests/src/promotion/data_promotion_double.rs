@@ -93,8 +93,6 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         println!("tx[{}] {}", i, tx.header.id);
         txs.push(tx);
     }
-    // Submit 3 Phase-1 transactions: upload all chunks for tx[0] & tx[1] (leaving tx[2]
-    // incomplete) so tx[0] & tx[1] promote while tx[2] stays unpromoted.
 
     // Post the 3 transactions & initialize state to track their confirmation
     let mut unconfirmed_tx: Vec<DataTransactionHeader> = Vec::new();

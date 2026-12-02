@@ -525,7 +525,8 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             }
             // Only inject default target selectors (lib + bins + integration tests,
             // excluding benches) when the caller did not specify a target selector
-            // before `--`, so `cargo xtask test --lib` / `--test foo` / `--all-targets`
+            // before any nested `--` (the test-binary separator), so
+            // `cargo xtask test -- --lib` / `-- --test foo` / `-- --all-targets`
             // work without clap duplicate-argument errors.
             let user_has_target_selector =
                 args.iter().take_while(|a| a.as_str() != "--").any(|a| {

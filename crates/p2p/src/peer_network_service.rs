@@ -1347,7 +1347,6 @@ pub(crate) fn spawn_peer_network_service_with_flush_interval(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 fn spawn_peer_network_service_inner(
     db: DatabaseProvider,
     config: &Config,
