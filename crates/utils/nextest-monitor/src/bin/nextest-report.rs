@@ -3360,7 +3360,10 @@ mod tests {
 
     #[test]
     fn repo_nextest_toml_parses_without_fallback() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set by cargo at test runtime"),
+        );
         let toml_path = manifest_dir.join("../../../.config/nextest.toml");
         let cfg = ClassificationConfig::from_nextest_toml(&toml_path)
             .expect("repo .config/nextest.toml must parse cleanly");
