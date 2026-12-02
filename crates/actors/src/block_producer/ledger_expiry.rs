@@ -1825,13 +1825,18 @@ pub struct LedgerExpiryBalanceDelta {
 
 impl LedgerExpiryBalanceDelta {
     /// Merge another delta into this one, combining reward increments and refund lists.
-    /// Fails if a reward address's summed fee overflows.
+    /// Fails if a reward address's summed fee overflows, leaving `self` unchanged.
     pub fn merge(&mut self, other: Self) -> eyre::Result<()> {
+        for (addr, (fee, _)) in &other.reward_balance_increment {
+            if let Some((current_fee, _)) = self.reward_balance_increment.get(addr) {
+                current_fee
+                    .checked_add(*fee)
+                    .ok_or_else(|| eyre!("expiry reward sum overflow for {addr}"))?;
+            }
+        }
         for (addr, (fee, hash)) in other.reward_balance_increment {
-            let (current_fee, current_hash) = self
-                .reward_balance_increment
-                .entry(addr)
-                .or_insert((U256::zero(), RollingHash(U256::zero())));
+            let (current_fee, current_hash) =
+                self.reward_balance_increment.entry(addr).or_default();
             *current_fee = current_fee
                 .checked_add(fee)
                 .ok_or_else(|| eyre!("expiry reward sum overflow for {addr}"))?;
@@ -1895,7 +1900,6 @@ fn aggregate_balance_deltas(
             let fee_charges = TermFeeCharges::new(data_tx.term_fee, &config.consensus)?;
             let fee_distribution_per_miner = fee_charges.distribution_on_expiry(&unique_miners)?;
 
-            // Reward addresses whose rolling hash already holds this tx id.
             let mut reward_addresses_hashed_for_tx = BTreeSet::new();
 
             for (miner, fee) in unique_miners.iter().zip(fee_distribution_per_miner) {
@@ -1906,7 +1910,7 @@ fn aggregate_balance_deltas(
                 let (current_fee, hash) = balance_delta
                     .reward_balance_increment
                     .entry(reward_addr)
-                    .or_insert((U256::zero(), RollingHash(U256::zero())));
+                    .or_default();
                 *current_fee = current_fee
                     .checked_add(fee)
                     .ok_or_else(|| eyre!("expiry reward sum overflow for {reward_addr}"))?;
@@ -2317,45 +2321,33 @@ mod tests {
         );
     }
 
-    /// `snapshot` with Fission activated on its branch.
-    fn with_fission_activated(mut snapshot: EpochSnapshot) -> EpochSnapshot {
-        use irys_types::hardfork_config::Fission;
-        use irys_types::partition_resize::PartitionResizeState;
-        let consensus = &snapshot.config.consensus;
-        snapshot.partition_resize = Some(PartitionResizeState {
-            params: Fission::proposed(UnixTimestamp::from_secs(0)),
-            activation_height: consensus.epoch.num_blocks_in_epoch,
-            activation_hash: H256::repeat_byte(3),
-            sampling_origin: 0,
-            preserved_id_floor: 0,
-            reference_partition_chunks: consensus.num_chunks_in_partition,
-        });
-        snapshot
-    }
-
-    /// Runs `aggregate_balance_deltas` over one expired tx stored by each
-    /// miner in `miner_reward_addresses`, staked with its paired reward
-    /// address. Returns the tx id, the treasury slice of its term fee and the
-    /// deltas. The tx id is nonzero, so the rolling hash is visible, and its
-    /// bytes all differ, so a byte-order change is visible.
-    fn term_fee_reward_deltas(
+    /// Runs `aggregate_balance_deltas` over one expired tx per byte offset in
+    /// `tx_id_offsets`, each stored by every miner in `miner_reward_addresses`
+    /// (staked with its paired reward address). Returns the tx ids, the per-miner
+    /// fee distribution for one tx, and the aggregated deltas.
+    fn term_fee_reward_deltas_for_txs(
         config: &Config,
         miner_reward_addresses: &[(IrysAddress, IrysAddress)],
         fission_activated: bool,
-    ) -> (H256, U256, LedgerExpiryBalanceDelta) {
+        tx_id_offsets: &[usize],
+    ) -> (Vec<H256>, Vec<U256>, LedgerExpiryBalanceDelta) {
         let term_fee = U256::from(3000);
-        let expired_tx =
-            DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-                tx: DataTransactionHeaderV1 {
-                    id: H256(std::array::from_fn(|index| {
-                        u8::try_from(index + 1).expect("32 bytes")
-                    })),
-                    term_fee: term_fee.into(),
-                    data_size: 100,
-                    ..Default::default()
-                },
-                metadata: irys_types::DataTransactionMetadata::new(),
-            });
+        let expired_txs: Vec<DataTransactionHeader> = tx_id_offsets
+            .iter()
+            .map(|&offset| {
+                DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
+                    tx: DataTransactionHeaderV1 {
+                        id: H256(std::array::from_fn(|index| {
+                            u8::try_from(index + offset).expect("32 bytes")
+                        })),
+                        term_fee: term_fee.into(),
+                        data_size: 100,
+                        ..Default::default()
+                    },
+                    metadata: irys_types::DataTransactionMetadata::new(),
+                })
+            })
+            .collect();
         let mut epoch_snapshot = empty_epoch_snapshot(config);
         for (miner, reward_address) in miner_reward_addresses {
             epoch_snapshot.commitment_state.stake_commitments.insert(
@@ -2370,22 +2362,31 @@ mod tests {
             );
         }
         if fission_activated {
-            epoch_snapshot = with_fission_activated(epoch_snapshot);
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
         }
         let miners: Vec<IrysAddress> = miner_reward_addresses
             .iter()
             .map(|(miner, _)| *miner)
             .collect();
-        let treasury_slice = TermFeeCharges::new(term_fee.into(), &config.consensus)
-            .unwrap()
-            .distribution_on_expiry(&miners)
-            .unwrap()
+        let unique_miners: Vec<IrysAddress> = miners
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
             .into_iter()
-            .fold(U256::zero(), |sum, fee| sum + fee);
-        let tx_to_miners = BTreeMap::from([(expired_tx.id, Arc::new(miners))]);
+            .collect();
+        let per_miner_fees = TermFeeCharges::new(term_fee.into(), &config.consensus)
+            .unwrap()
+            .distribution_on_expiry(&unique_miners)
+            .unwrap();
+        let miners_arc = Arc::new(miners);
+        let tx_to_miners: BTreeMap<_, _> = expired_txs
+            .iter()
+            .map(|tx| (tx.id, Arc::clone(&miners_arc)))
+            .collect();
+        let tx_ids = expired_txs.iter().map(|tx| tx.id).collect();
 
         let deltas = aggregate_balance_deltas(
-            vec![expired_tx.clone()],
+            expired_txs,
             &tx_to_miners,
             &epoch_snapshot,
             config,
@@ -2393,29 +2394,50 @@ mod tests {
             &BTreeSet::new(),
         )
         .unwrap();
-        (expired_tx.id, treasury_slice, deltas)
+        (tx_ids, per_miner_fees, deltas)
     }
 
-    /// After Fission, two miners that share one reward address and both stored
-    /// one expired tx put the tx id once, in its own byte order, into that
-    /// address's rolling hash.
+    fn term_fee_reward_deltas(
+        config: &Config,
+        miner_reward_addresses: &[(IrysAddress, IrysAddress)],
+        fission_activated: bool,
+    ) -> (H256, U256, LedgerExpiryBalanceDelta) {
+        let (tx_ids, per_miner_fees, deltas) =
+            term_fee_reward_deltas_for_txs(config, miner_reward_addresses, fission_activated, &[1]);
+        let treasury_slice = per_miner_fees
+            .into_iter()
+            .fold(U256::zero(), |sum, fee| sum + fee);
+        (tx_ids[0], treasury_slice, deltas)
+    }
+
+    /// After Fission, two miners that share one reward address and a third
+    /// independent miner all storing one expired tx each put the tx id once, in
+    /// its own byte order, into their respective reward address's rolling hash.
     #[test]
     fn fission_hashes_each_expired_tx_once_per_shared_reward_address() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let shared_reward_address = IrysAddress::repeat_byte(0xCC);
-        let (tx_id, treasury_slice, deltas) = term_fee_reward_deltas(
+        let independent_reward_address = IrysAddress::repeat_byte(0xDD);
+        let (tx_ids, per_miner_fees, deltas) = term_fee_reward_deltas_for_txs(
             &config,
             &[
                 (IrysAddress::repeat_byte(0xAA), shared_reward_address),
                 (IrysAddress::repeat_byte(0xBB), shared_reward_address),
+                (IrysAddress::repeat_byte(0xEE), independent_reward_address),
             ],
             true,
+            &[1],
         );
+        let tx_id = tx_ids[0];
 
-        assert_eq!(deltas.reward_balance_increment.len(), 1);
-        let (amount, hash) = deltas.reward_balance_increment[&shared_reward_address];
-        assert_eq!(amount, treasury_slice);
-        assert_eq!(H256(hash.to_bytes()), tx_id);
+        assert_eq!(deltas.reward_balance_increment.len(), 2);
+        let (shared_amount, shared_hash) = deltas.reward_balance_increment[&shared_reward_address];
+        assert_eq!(shared_amount, per_miner_fees[0] + per_miner_fees[1]);
+        assert_eq!(H256(shared_hash.to_bytes()), tx_id);
+
+        let (ind_amount, ind_hash) = deltas.reward_balance_increment[&independent_reward_address];
+        assert_eq!(ind_amount, per_miner_fees[2]);
+        assert_eq!(H256(ind_hash.to_bytes()), tx_id);
     }
 
     /// Before Fission (unscheduled, or scheduled but not activated on the
@@ -2429,9 +2451,9 @@ mod tests {
     ) {
         let mut node_config = NodeConfig::testing();
         if fission_scheduled {
-            node_config.consensus.get_mut().hardforks.fission = Some(
-                irys_types::hardfork_config::Fission::proposed(UnixTimestamp::from_secs(0)),
-            );
+            let params =
+                crate::test_helpers::fission_params_for_testing(node_config.consensus.get_mut());
+            node_config.consensus.get_mut().hardforks.fission = Some(params);
         }
         let config = Config::new_with_random_peer_id(node_config);
         let shared_reward_address = IrysAddress::repeat_byte(0xCC);
@@ -2481,17 +2503,41 @@ mod tests {
     #[test]
     fn fission_hashes_multiple_expired_txs_for_shared_reward_address() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let miner_a = IrysAddress::repeat_byte(0xAA);
-        let miner_b = IrysAddress::repeat_byte(0xBB);
         let shared_reward = IrysAddress::repeat_byte(0xCC);
-        let term_fee = U256::from(3000);
+        let (tx_ids, _, deltas) = term_fee_reward_deltas_for_txs(
+            &config,
+            &[
+                (IrysAddress::repeat_byte(0xAA), shared_reward),
+                (IrysAddress::repeat_byte(0xBB), shared_reward),
+            ],
+            true,
+            &[1, 101],
+        );
 
-        let make_tx = |offset: usize| {
+        assert_eq!(deltas.reward_balance_increment.len(), 1);
+        let (_, hash) = deltas.reward_balance_increment[&shared_reward];
+        let expected_hash = U256::from_be_bytes(tx_ids[0].0) ^ U256::from_be_bytes(tx_ids[1].0);
+        assert_eq!(hash.to_bytes(), expected_hash.to_be_bytes());
+    }
+
+    /// A reward sum that overflows while aggregating expired transactions within
+    /// a single ledger returns an error instead of silently saturating.
+    #[test]
+    fn aggregate_balance_deltas_rejects_an_overflowing_reward_sum() {
+        let mut node_config = NodeConfig::testing();
+        node_config
+            .consensus
+            .get_mut()
+            .immediate_tx_inclusion_reward_percent =
+            irys_types::storage_pricing::Amount::new(U256::zero());
+        let config = Config::new_with_random_peer_id(node_config);
+        let miner = IrysAddress::repeat_byte(0xAA);
+        let epoch_snapshot = empty_epoch_snapshot(&config);
+
+        let make_tx = |id_byte: u8, term_fee: U256| {
             DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
-                    id: H256(std::array::from_fn(|i| {
-                        u8::try_from(i + offset).expect("32B")
-                    })),
+                    id: H256::repeat_byte(id_byte),
                     term_fee: term_fee.into(),
                     data_size: 100,
                     ..Default::default()
@@ -2499,40 +2545,24 @@ mod tests {
                 metadata: irys_types::DataTransactionMetadata::new(),
             })
         };
-        let tx1 = make_tx(1);
-        let tx2 = make_tx(101);
-
-        let mut epoch_snapshot = empty_epoch_snapshot(&config);
-        for miner in [miner_a, miner_b] {
-            epoch_snapshot.commitment_state.stake_commitments.insert(
-                miner,
-                StakeEntry {
-                    id: H256::random(),
-                    commitment_status: CommitmentStatus::Active,
-                    signer: miner,
-                    amount: U256::from(10_000_u64),
-                    reward_address: shared_reward,
-                },
-            );
-        }
-        epoch_snapshot = with_fission_activated(epoch_snapshot);
-
-        let miners = Arc::new(vec![miner_a, miner_b]);
+        let tx1 = make_tx(1, U256::MAX);
+        let tx2 = make_tx(2, U256::one());
+        let miners = Arc::new(vec![miner]);
         let tx_to_miners = BTreeMap::from([(tx1.id, Arc::clone(&miners)), (tx2.id, miners)]);
-        let deltas = aggregate_balance_deltas(
-            vec![tx1.clone(), tx2.clone()],
+
+        let err = aggregate_balance_deltas(
+            vec![tx1, tx2],
             &tx_to_miners,
             &epoch_snapshot,
             &config,
             false,
             &BTreeSet::new(),
         )
-        .unwrap();
-
-        assert_eq!(deltas.reward_balance_increment.len(), 1);
-        let (_, hash) = deltas.reward_balance_increment[&shared_reward];
-        let expected_hash = U256::from_be_bytes(tx1.id.0) ^ U256::from_be_bytes(tx2.id.0);
-        assert_eq!(hash.to_bytes(), expected_hash.to_be_bytes());
+        .expect_err("per-tx reward sum overflow must return Err");
+        assert!(
+            err.to_string().contains("expiry reward sum overflow"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2553,34 +2583,55 @@ mod tests {
             .insert(addr1, (U256::from(50), RollingHash(U256::from(2))));
         delta2
             .reward_balance_increment
-            .insert(addr2, (U256::from(200), RollingHash(U256::from(3))));
+            .insert(addr2, (U256::from(200), RollingHash(U256::from(4))));
 
         delta1.merge(delta2).unwrap();
 
-        // addr1: fees are summed
-        let (fee, _) = delta1.reward_balance_increment.get(&addr1).unwrap();
+        // addr1: fees are summed and rolling hashes XORed
+        let (fee, hash) = delta1.reward_balance_increment.get(&addr1).unwrap();
         assert_eq!(*fee, U256::from(150));
+        assert_eq!(hash.0, U256::from(1 ^ 2));
 
-        // addr2: added from delta2
-        let (fee, _) = delta1.reward_balance_increment.get(&addr2).unwrap();
+        // addr2: added from delta2 with its rolling hash preserved
+        let (fee, hash) = delta1.reward_balance_increment.get(&addr2).unwrap();
         assert_eq!(*fee, U256::from(200));
+        assert_eq!(hash.0, U256::from(4));
     }
 
     /// A reward sum that overflows while merging is an error, not a silent
-    /// saturation.
+    /// saturation, and leaves the receiver unchanged (no partial merge).
     #[test]
     fn merge_rejects_an_overflowing_reward_sum() {
-        let reward_address = IrysAddress::repeat_byte(0xAA);
+        let earlier_address = IrysAddress::repeat_byte(0x11);
+        let overflowing_address = IrysAddress::repeat_byte(0xAA);
         let mut delta1 = LedgerExpiryBalanceDelta::default();
+        delta1.reward_balance_increment.insert(
+            earlier_address,
+            (U256::from(10), RollingHash(U256::from(4))),
+        );
         delta1
             .reward_balance_increment
-            .insert(reward_address, (U256::MAX, RollingHash(U256::from(1))));
+            .insert(overflowing_address, (U256::MAX, RollingHash(U256::from(1))));
         let mut delta2 = LedgerExpiryBalanceDelta::default();
         delta2
             .reward_balance_increment
-            .insert(reward_address, (U256::one(), RollingHash(U256::from(2))));
+            .insert(earlier_address, (U256::from(7), RollingHash(U256::from(2))));
+        delta2.reward_balance_increment.insert(
+            overflowing_address,
+            (U256::one(), RollingHash(U256::from(2))),
+        );
+        delta2
+            .user_perm_fee_refunds
+            .push((H256::repeat_byte(9), U256::from(5), earlier_address));
 
         assert!(delta1.merge(delta2).is_err());
+        let (earlier_fee, earlier_hash) = delta1.reward_balance_increment[&earlier_address];
+        assert_eq!(earlier_fee, U256::from(10));
+        assert_eq!(earlier_hash.0, U256::from(4));
+        let (overflow_fee, overflow_hash) = delta1.reward_balance_increment[&overflowing_address];
+        assert_eq!(overflow_fee, U256::MAX);
+        assert_eq!(overflow_hash.0, U256::from(1));
+        assert!(delta1.user_perm_fee_refunds.is_empty());
     }
 
     #[test]
