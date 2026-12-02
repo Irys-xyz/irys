@@ -62,7 +62,7 @@ pub fn compute_entropy(
     out_entropy_chunk: &mut Vec<u8>,
     chain_id: u64,
 ) {
-    // The format selects the algorithm. A new format must add its own arm.
+    // A new format must add its own arm.
     match packing {
         PartitionPacking::Sha256Matrix { iterations } => {
             capacity_single::compute_entropy_chunk(

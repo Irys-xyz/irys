@@ -7661,8 +7661,8 @@ pub async fn data_txs_are_valid(
                             let unpacked = match chunk_format {
                                 irys_types::ChunkFormat::Unpacked(u) => u,
                                 irys_types::ChunkFormat::Packed(p) => {
-                                    // The chunk is packed under the assignment at the block's parent.
-                                    // The canonical snapshot can be another fork near the tip.
+                                    // Check against the block's parent: validation must not
+                                    // depend on the canonical tip, which can be another fork.
                                     if check_peer_chunk_packing(&p, &parent_epoch_snapshot).is_err()
                                     {
                                         continue;
