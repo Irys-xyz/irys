@@ -17,13 +17,15 @@ use crate::block_production::unpledge_refund::{
 };
 use crate::utils::IrysNodeTest;
 
-/// Two-node scenario exercising the full lifecycle of an unstake submitted while pledged:
-/// 1. Submit an unstake commitment while pledges are active -> accepted by mempool,
+/// Two-node scenario exercising the full unstake lifecycle on one shared cluster:
+/// 1. Phase A: Submit an unstake commitment while pledges are active -> accepted by mempool,
 ///    excluded from blocks & epochs while pledges remain active, no balance/treasury changes.
-/// 2. Unpledge all partitions and advance to the epoch boundary to clear active pledges.
-/// 3. Verify the same pending unstake transaction is now included in the next block (fee-only
-///    `UNSTAKE_DEBIT`), then advance to the next epoch to assert the `UNSTAKE` refund,
-///    treasury delta, net balance effect, and stake removal.
+/// 2. Phase B: Unpledge all partitions while that unstake is pending -> unpledges + unstake are
+///    included together (fee-only `UNSTAKE_DEBIT`), and the epoch emits `UNPLEDGE_REFUND` +
+///    `UNSTAKE` refunds, releasing all assignments and clearing the stake.
+/// 3. Phase C: Re-stake the now-unpledged peer (`pledge_count == 0` in the epoch snapshot), then
+///    submit a standalone post-epoch unstake -> included alone (`UNSTAKE_DEBIT` with no unpledges)
+///    and refunded alone at the next epoch (`UNSTAKE` refund, treasury delta, balance, stake removal).
 #[test_log::test(tokio::test)]
 async fn heavy_unstake_rejected_while_pledged_then_succeeds_after_unpledge() -> eyre::Result<()> {
     initialize_tracing();
@@ -461,6 +463,179 @@ async fn heavy_unstake_rejected_while_pledged_then_succeeds_after_unpledge() -> 
         peer_addr,
         "Epoch snapshot must remove the stake after refunding",
     );
+
+    // === Phase C: Standalone post-epoch unstake (0 pledges already in epoch snapshot) ===
+    {
+        let anchor = peer_node.get_anchor().await?;
+        let mut restake = CommitmentTransaction::new_stake(&consensus, anchor);
+        peer_node
+            .cfg
+            .signer()
+            .sign_commitment(&mut restake)
+            .expect("sign restake commitment");
+        genesis_node.post_commitment_tx(&restake).await?;
+        genesis_node
+            .wait_for_mempool(restake.id(), seconds_to_wait)
+            .await?;
+
+        let (_mined, restake_epoch_height) = genesis_node.mine_until_next_epoch().await?;
+        peer_node
+            .wait_for_block_at_height(restake_epoch_height, seconds_to_wait)
+            .await
+            .expect("peer should sync restake epoch");
+        let restake_epoch_block = genesis_node
+            .get_block_by_height(restake_epoch_height)
+            .await?;
+        assert_stake_exists_in_epoch(
+            &genesis_node,
+            peer_addr,
+            "Restake must be active in epoch snapshot before standalone unstake",
+        );
+        assert_eq!(
+            peer_node
+                .node_ctx
+                .mempool_pledge_provider
+                .as_ref()
+                .pledge_count(peer_addr)
+                .await,
+            0,
+            "Peer must have 0 pledges in epoch snapshot before standalone unstake"
+        );
+
+        let balance_before_standalone = genesis_node
+            .get_balance(peer_addr, restake_epoch_block.evm_block_hash)
+            .await;
+        let treasury_before_standalone = restake_epoch_block.treasury;
+
+        let anchor = peer_node.get_anchor().await?;
+        let mut standalone_unstake = CommitmentTransaction::new_unstake(&consensus, anchor);
+        peer_node
+            .cfg
+            .signer()
+            .sign_commitment(&mut standalone_unstake)
+            .expect("sign standalone unstake");
+        let standalone_refund = standalone_unstake.value();
+        let standalone_ref: FixedBytes<32> = FixedBytes::from(standalone_unstake.id().0);
+        genesis_node.post_commitment_tx(&standalone_unstake).await?;
+        genesis_node
+            .wait_for_mempool(standalone_unstake.id(), seconds_to_wait)
+            .await?;
+
+        // Inclusion block must contain ONLY the standalone unstake (no unpledges).
+        let inc = genesis_node.mine_block().await?;
+        peer_node
+            .wait_for_block_at_height(inc.height, seconds_to_wait)
+            .await
+            .expect("peer should sync standalone unstake inclusion block");
+        let inc_block = genesis_node.get_block_by_height(inc.height).await?;
+        assert_eq!(
+            inc_block.commitment_tx_ids(),
+            vec![standalone_unstake.id()],
+            "Standalone unstake inclusion block must contain only the unstake commitment"
+        );
+
+        let inc_receipts = get_block_receipts(
+            &genesis_node,
+            &reth_ctx,
+            inc_block.height,
+            inc_block.evm_block_hash,
+            seconds_to_wait,
+        )
+        .await?;
+        assert_single_log_for(
+            &inc_receipts,
+            &shadow_tx_topics::UNSTAKE_DEBIT,
+            peer_addr,
+            "standalone inclusion UNSTAKE_DEBIT",
+        );
+        assert_no_shadow_tx_log(
+            &inc_receipts,
+            &shadow_tx_topics::UNSTAKE,
+            peer_addr,
+            "Standalone inclusion block must not emit UNSTAKE refund logs",
+        );
+        let inc_txs = reth_ctx
+            .provider
+            .transactions_by_block(HashOrNumber::Hash(inc_block.evm_block_hash))?
+            .expect("transactions should exist for standalone inclusion block");
+        assert_unstake_debit_packet(&inc_txs, peer_addr, standalone_ref);
+        assert_balance(
+            &genesis_node,
+            peer_addr,
+            inc_block.evm_block_hash,
+            balance_before_standalone - U256::from(standalone_unstake.fee()),
+            "Standalone inclusion block should charge unstake priority fee only",
+        )
+        .await;
+        assert_treasury(
+            &genesis_node,
+            &inc_block,
+            treasury_before_standalone,
+            "Treasury must remain unchanged during standalone unstake inclusion",
+        );
+
+        // Next epoch emits the standalone UNSTAKE refund alone and removes the stake.
+        let (_mined, refund_epoch_height) = genesis_node.mine_until_next_epoch().await?;
+        peer_node
+            .wait_for_block_at_height(refund_epoch_height, seconds_to_wait)
+            .await
+            .expect("peer should sync standalone unstake refund epoch");
+        let refund_epoch_block = genesis_node
+            .get_block_by_height(refund_epoch_height)
+            .await?;
+        let refund_receipts = get_block_receipts(
+            &genesis_node,
+            &reth_ctx,
+            refund_epoch_block.height,
+            refund_epoch_block.evm_block_hash,
+            seconds_to_wait,
+        )
+        .await?;
+        assert_single_log_for(
+            &refund_receipts,
+            &shadow_tx_topics::UNSTAKE,
+            peer_addr,
+            "standalone epoch UNSTAKE refund",
+        );
+        assert_no_shadow_tx_log(
+            &refund_receipts,
+            &shadow_tx_topics::UNPLEDGE_REFUND,
+            peer_addr,
+            "Standalone unstake refund epoch must not emit UNPLEDGE_REFUND logs",
+        );
+        let refund_epoch_txs = reth_ctx
+            .provider
+            .transactions_by_block(HashOrNumber::Hash(refund_epoch_block.evm_block_hash))?
+            .expect("standalone epoch block should include refund tx");
+        assert_unstake_refund_packet(
+            &refund_epoch_txs,
+            peer_addr,
+            standalone_refund,
+            standalone_ref,
+        );
+        let refund_epoch_prev = genesis_node
+            .get_block_by_height(refund_epoch_block.height - 1)
+            .await?;
+        assert_treasury(
+            &genesis_node,
+            &refund_epoch_block,
+            refund_epoch_prev.treasury - standalone_refund,
+            "Treasury must decrease by exact standalone unstake refund",
+        );
+        assert_balance(
+            &genesis_node,
+            peer_addr,
+            refund_epoch_block.evm_block_hash,
+            balance_before_standalone - U256::from(standalone_unstake.fee()) + standalone_refund,
+            "Standalone unstake net effect should be -fee + refund",
+        )
+        .await;
+        assert_no_stake_in_epoch(
+            &genesis_node,
+            peer_addr,
+            "Epoch snapshot must remove stake after standalone refund",
+        );
+    }
 
     genesis_node.stop().await;
     peer_node.stop().await;

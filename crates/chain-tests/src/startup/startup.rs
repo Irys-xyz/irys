@@ -14,13 +14,14 @@ use std::time::Duration;
 ///    `Safe` (8), and `Finalized` (7) are all distinct and indexed.
 /// 3. Stops & drops the node, cold-restarts a brand-new `IrysNodeTest::new_genesis` on the same
 ///    `base_directory` with zero in-memory context transferred.
-/// 4. Verifies `get_canonical_chain` (`len == 2`, tip at `safe_height == 8`), and Reth `Latest`
+/// 4. Verifies `get_canonical_chain` (`len == 1`, tip at `safe_height == 8`), and Reth `Latest`
 ///    resets to `safe_block` while `Safe` and `Finalized` stay intact.
-/// 5. Mines 1 post-restart block `new_head`: verifies `get_canonical_chain` (`len == 3`),
+/// 5. Mines 1 post-restart block `new_head`: verifies `get_canonical_chain` (`len == 2`),
 ///    Reth `Latest` advances (`parent_hash == safe_block.evm_block_hash`), and `Safe`/`Finalized`
 ///    stay pinned.
 #[test_log::test(tokio::test)]
-async fn test_cold_restart_resumes_chain_and_reth_from_block_index() -> eyre::Result<()> {
+async fn slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index() -> eyre::Result<()>
+{
     const WAIT_SECS: u64 = 30;
     const MINED_BLOCKS: usize = 10;
 

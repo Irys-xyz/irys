@@ -1,7 +1,7 @@
 use crate::utils::IrysNodeTest;
 use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::ChunkType;
-use irys_types::NodeConfig;
+use irys_types::{CommitmentTransaction, NodeConfig};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
 
@@ -23,7 +23,7 @@ use tracing::{debug, error, info};
 ///   - epoch_snapshot.epoch_height == 6 (final epoch on winning fork)
 ///   - Genesis fork-only pledges (2, 3) absent from commitment state
 ///   - Peer fork-only pledges (2, 3) present in commitment state
-///   - Genesis assignments revert (7 → 5)
+///   - Genesis assignments revert (6 → 4)
 ///   - Peer assignments advance (1 → 3)
 ///   - System continues mining after reorg (not stuck)
 #[test_log::test(tokio::test)]
@@ -49,10 +49,33 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
     let peer_config = genesis_node.testing_peer_with_signer(&peer_signer);
     let peer_node = IrysNodeTest::new(peer_config).start_with_name("PEER").await;
 
-    // ─── Phase 1: Shared chain — peer stakes and pledges ───
+    // ─── Phase 1: Shared chain — peer stakes and pledges; genesis unpledges 1 capacity
+    //     partition so 1 of its 5 physical storage modules is free to receive a fork-only
+    //     partition during Phase 2 ───
 
     let peer_stake_tx = peer_node.post_stake_commitment(None).await?;
     let peer_pledge_tx = peer_node.post_pledge_commitment(None).await?;
+
+    let genesis_cap_pa = genesis_node
+        .get_partition_assignments(genesis_addr)
+        .into_iter()
+        .find(|pa| pa.ledger_id.is_none())
+        .expect("Genesis should have at least one capacity partition to unpledge");
+    let mut genesis_unpledge_tx = CommitmentTransaction::new_unpledge(
+        &genesis_node.node_ctx.config.consensus,
+        genesis_node.get_anchor().await?,
+        genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+        genesis_addr,
+        genesis_cap_pa.partition_hash,
+    )
+    .await;
+    genesis_node
+        .cfg
+        .signer()
+        .sign_commitment(&mut genesis_unpledge_tx)?;
+    genesis_node
+        .post_commitment_tx(&genesis_unpledge_tx)
+        .await?;
 
     genesis_node
         .wait_for_mempool(peer_stake_tx.id(), seconds_to_wait)
@@ -60,12 +83,15 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
     genesis_node
         .wait_for_mempool(peer_pledge_tx.id(), seconds_to_wait)
         .await?;
+    genesis_node
+        .wait_for_mempool(genesis_unpledge_tx.id(), seconds_to_wait)
+        .await?;
 
-    // Block 1: includes peer's stake + pledge
+    // Block 1: includes peer's stake + pledge and genesis's unpledge
     genesis_node.mine_block().await?;
     peer_node.wait_until_height(1, seconds_to_wait).await?;
 
-    // Block 2: EPOCH 1 boundary → assigns partition hashes
+    // Block 2: EPOCH 1 boundary → assigns peer partition and releases genesis's unpledged capacity partition
     genesis_node.mine_block().await?;
     peer_node.wait_until_height(2, seconds_to_wait).await?;
     info!("Both nodes synced to height 2 (epoch 1 boundary)");
@@ -83,8 +109,8 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
     );
     assert_eq!(
         genesis_initial_assignments.len(),
-        5,
-        "Genesis should have 5 partition assignments from auto-pledges (5 submodules)"
+        4,
+        "Genesis should have 4 partition assignments (5 auto-pledges minus 1 unpledge, leaving 1 free submodule)"
     );
     assert_eq!(
         peer_initial_assignments.len(),
@@ -147,9 +173,23 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
 
     // --- Genesis fork (minority) ---
 
-    // Genesis pledge2: included in block 3a, assigned at epoch 2 (block 4a)
-    let genesis_pledge2 = genesis_node
-        .post_pledge_commitment_without_gossip(Some(genesis_node.get_anchor().await?))
+    // Genesis pledge2: included in block 3a, assigned at epoch 2 (block 4a).
+    // Build using the live canonical assignment count (4) rather than `mempool_pledge_provider`,
+    // which still sees the unmigrated Phase-1 unpledge from block 1 until migration depth.
+    let mut genesis_pledge2 = CommitmentTransaction::new_pledge(
+        &genesis_node.node_ctx.config.consensus,
+        genesis_node.get_anchor().await?,
+        &(genesis_node.get_partition_assignments(genesis_addr).len() as u64),
+        genesis_addr,
+    )
+    .await;
+    genesis_node
+        .cfg
+        .signer()
+        .sign_commitment(&mut genesis_pledge2)?;
+    genesis_node.post_commitment_tx(&genesis_pledge2).await?;
+    genesis_node
+        .wait_for_mempool(genesis_pledge2.id(), seconds_to_wait)
         .await?;
     info!(id = %genesis_pledge2.id(), "Genesis posted fork pledge2");
 
@@ -168,8 +208,20 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
     );
 
     // Genesis pledge3: included in block 5a, assigned at epoch 3 (block 6a)
-    let genesis_pledge3 = genesis_node
-        .post_pledge_commitment_without_gossip(Some(genesis_node.get_anchor().await?))
+    let mut genesis_pledge3 = CommitmentTransaction::new_pledge(
+        &genesis_node.node_ctx.config.consensus,
+        genesis_node.get_anchor().await?,
+        &(genesis_node.get_partition_assignments(genesis_addr).len() as u64),
+        genesis_addr,
+    )
+    .await;
+    genesis_node
+        .cfg
+        .signer()
+        .sign_commitment(&mut genesis_pledge3)?;
+    genesis_node.post_commitment_tx(&genesis_pledge3).await?;
+    genesis_node
+        .wait_for_mempool(genesis_pledge3.id(), seconds_to_wait)
         .await?;
     info!(id = %genesis_pledge3.id(), "Genesis posted fork pledge3");
 
@@ -197,12 +249,12 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
         "Epoch blocks at height 6 should differ (different forks)"
     );
 
-    // Checkpoint: verify genesis has 7 assignments (5 original + pledge2 + pledge3)
+    // Checkpoint: verify genesis has 6 assignments (4 post-unpledge + pledge2 + pledge3)
     let genesis_fork_assignments = genesis_node.get_partition_assignments(genesis_addr);
     assert_eq!(
         genesis_fork_assignments.len(),
-        7,
-        "Genesis should have 7 assignments after 2 fork epochs (5 + pledge2 + pledge3)"
+        6,
+        "Genesis should have 6 assignments after 2 fork epochs (4 + pledge2 + pledge3)"
     );
 
     // Identify the fork-only partition hashes (the 2 new ones not in initial set)
@@ -217,7 +269,10 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
         "Should find 2 fork-only partition hashes for genesis_pledge2 and genesis_pledge3"
     );
 
-    // Capture any physical storage modules holding fork-only partitions so we can
+    // Wait for genesis's spare physical storage module to receive and pack a fork-only partition.
+    genesis_node.wait_for_packing(seconds_to_wait).await;
+
+    // Capture the physical storage module(s) holding fork-only partitions so we can
     // verify after reorg + re-packing that they are cleared, reassigned, and re-packed.
     let affected_modules: Vec<(usize, irys_types::H256)> = {
         let sms = genesis_node.node_ctx.storage_modules_guard.read();
@@ -230,6 +285,10 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
             })
             .collect()
     };
+    assert!(
+        !affected_modules.is_empty(),
+        "Genesis must have at least one physical storage module assigned to a fork-only partition so post-reorg clearing/re-packing is actually exercised"
+    );
     info!(
         ?affected_modules,
         "Identified genesis fork-only storage modules"
@@ -387,8 +446,8 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
     );
     assert_eq!(
         genesis_post_reorg.len(),
-        5,
-        "Genesis should revert to 5 assignments (both fork-only pledges reverted)"
+        4,
+        "Genesis should revert to 4 assignments (both fork-only pledges reverted)"
     );
     assert_eq!(
         peer_post_reorg.len(),
@@ -436,8 +495,8 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
         }
     }
 
-    // H. Wait for packing after reorg and verify all storage modules are reassigned
-    //    and any module previously holding a fork-only partition has Entropy intervals.
+    // H. Wait for packing after reorg and verify the affected module(s) that previously
+    //    held a reverted fork-only partition were cleared (4 canonical assignments across 5 modules).
     genesis_node.wait_for_packing(seconds_to_wait).await;
     {
         let sms = genesis_node.node_ctx.storage_modules_guard.read();
@@ -448,33 +507,83 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
         debug!(
             assigned_count,
             total = sms.len(),
-            "Storage modules after re-packing"
+            "Storage modules after reorg clearing"
         );
         assert_eq!(
-            assigned_count,
-            sms.len(),
-            "All storage modules should have partition assignments after re-packing"
+            assigned_count, 4,
+            "Exactly 4 storage modules should remain assigned to the 4 canonical partitions after reorg"
         );
         for (module_id, reverted_hash) in &affected_modules {
             let affected_module = sms
                 .iter()
                 .find(|sm| sm.id == *module_id)
                 .expect("Affected module should still exist");
-            let new_assignment = affected_module
-                .partition_assignment()
-                .expect("Affected module should have a new assignment after re-packing");
+            if let Some(pa) = affected_module.partition_assignment() {
+                assert_ne!(
+                    pa.partition_hash, *reverted_hash,
+                    "Affected module (id={module_id}) must no longer hold the reverted fork-only partition"
+                );
+            }
+        }
+    }
+
+    // ─── Phase 6: Self-correction — mine through next epoch so re-queued fork pledges
+    //     get included on the canonical chain and the cleared storage module is
+    //     reassigned and re-packed ───
+
+    // Mine height 8 (epoch 4 boundary), height 9 (includes re-queued pledges), and height 10 (epoch 5 boundary)
+    genesis_node.mine_block().await?;
+    peer_node.wait_until_height(8, seconds_to_wait).await?;
+    info!("Both nodes synced to height 8 (epoch 4 boundary)");
+
+    genesis_node.mine_block().await?;
+    peer_node.wait_until_height(9, seconds_to_wait).await?;
+    genesis_node.mine_block().await?;
+    peer_node.wait_until_height(10, seconds_to_wait).await?;
+    info!("Both nodes synced to height 10 (epoch 5 boundary)");
+
+    genesis_node.wait_for_packing(seconds_to_wait).await;
+
+    // Verify all 5 storage modules are now assigned and previously-affected modules are re-packed
+    let genesis_after_epoch5 = genesis_node.get_partition_assignments(genesis_addr);
+    let peer_after_epoch5 = genesis_node.get_partition_assignments(peer_signer.address());
+    assert_eq!(
+        genesis_after_epoch5.len(),
+        6,
+        "Genesis should have 6 assignments after re-queued pledges land at epoch 5 (4 + 2)"
+    );
+    assert_eq!(
+        peer_after_epoch5.len(),
+        3,
+        "Peer should still have 3 assignments after epoch 5"
+    );
+    {
+        let sms = genesis_node.node_ctx.storage_modules_guard.read();
+        let assigned_count = sms
+            .iter()
+            .filter(|sm| sm.partition_assignment().is_some())
+            .count();
+        assert_eq!(
+            assigned_count,
+            sms.len(),
+            "All 5 storage modules should be assigned after post-reorg canonical pledge"
+        );
+        for (module_id, reverted_hash) in &affected_modules {
+            let affected_module = sms
+                .iter()
+                .find(|sm| sm.id == *module_id)
+                .expect("Affected module should still exist");
+            let new_assignment = affected_module.partition_assignment().expect(
+                "Cleared affected module should be reassigned to the new canonical partition",
+            );
             assert_ne!(
                 new_assignment.partition_hash, *reverted_hash,
-                "Affected module (id={module_id}) should have been reassigned to a canonical partition, not the reverted fork-only one"
-            );
-            assert!(
-                genesis_initial_partition_hashes.contains(&new_assignment.partition_hash),
-                "Affected module (id={module_id}) should be assigned to one of the original canonical partitions after reorg"
+                "Affected module (id={module_id}) must not be assigned to the reverted fork-only hash"
             );
             let entropy_intervals = affected_module.get_intervals(ChunkType::Entropy);
             assert!(
                 !entropy_intervals.is_empty(),
-                "Affected module (id={module_id}) should have Entropy intervals after re-packing, proving the PackingRequest was executed"
+                "Affected module (id={module_id}) should have Entropy intervals after re-packing, proving PackingRequest executed"
             );
             info!(
                 module_id,
@@ -484,32 +593,6 @@ async fn heavy4_partition_recovery_multi_epoch() -> eyre::Result<()> {
             );
         }
     }
-
-    // ─── Phase 6: Self-correction — mine through next epoch ───
-
-    genesis_node.mine_block().await?;
-    peer_node.wait_until_height(8, seconds_to_wait).await?;
-    info!("Both nodes synced to height 8 (epoch 4 boundary)");
-
-    genesis_node.wait_for_packing(seconds_to_wait).await;
-
-    // Verify assignments are still consistent after the next epoch
-    let genesis_after_epoch4 = genesis_node.get_partition_assignments(genesis_addr);
-    let peer_after_epoch4 = genesis_node.get_partition_assignments(peer_signer.address());
-    assert_eq!(
-        genesis_after_epoch4.len(),
-        5,
-        "Genesis should still have 5 assignments after epoch 4"
-    );
-    assert_eq!(
-        peer_after_epoch4.len(),
-        3,
-        "Peer should still have 3 assignments after epoch 4"
-    );
-
-    genesis_node.mine_block().await?;
-    peer_node.wait_until_height(9, seconds_to_wait).await?;
-    info!("Both nodes synced to height 9 — system continues mining after multi-epoch reorg");
 
     // ─── Phase 7: Cleanup ───
 

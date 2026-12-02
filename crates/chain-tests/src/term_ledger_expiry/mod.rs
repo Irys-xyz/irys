@@ -16,20 +16,11 @@ use irys_types::{
 use std::ops::{Deref, DerefMut};
 use tracing::info;
 
-// Test 1: 0-tx baseline followed by multi-slot, multi-tx-per-block ledger expiry
-//
-// Phase A (0 txs): Mines 2 epochs (6 blocks) with no transactions; verifies
-// zero expiry fees and exact block-reward-only miner balance.
-//
-// Phase B (7 txs × 32B, partition size = 5 chunks):
-// • Creates 2 Submit slots: Slot 0 (5 chunks, tx 0-4) and Slot 1 (2 chunks, tx 5-6)
-// • Exercises txs_per_block = 4 batching and multi-slot expiry across epochs
-// • Verifies all 7 txs expire via TermFeeReward shadow txs and exact miner balance
+// Test 1: 0-transaction baseline over 2 epochs (6 blocks); verifies zero expiry
+// fees and exact block-reward-only miner balance.
 #[test_log::test(tokio::test)]
-async fn ledger_expiry_empty_then_multi_slot_txs() -> eyre::Result<()> {
-    info!("Testing ledger expiry: 0-tx baseline then multi-slot multi-tx-per-block expiry");
-
-    // Phase A: 0-transaction baseline over 2 epochs (6 blocks)
+async fn ledger_expiry_empty_baseline() -> eyre::Result<()> {
+    info!("Testing ledger expiry: 0-tx baseline");
     ledger_expiry_test(LedgerExpiryTestParams {
         chunk_size: 32,
         num_chunks_in_partition: 10,
@@ -40,16 +31,23 @@ async fn ledger_expiry_empty_then_multi_slot_txs() -> eyre::Result<()> {
         data_size_per_tx: 32,
         expected_expired_tx_count: 0,
     })
-    .await?;
+    .await
+}
 
-    // Phase B: 7 txs (4 in block 1, 3 in block 2), spanning 2 slots [5, 2]
+// Test 2: Multi-slot, cross-epoch ledger expiry (7 txs × 32B, partition size = 5 chunks)
+// • Creates 2 Submit slots: Slot 0 (5 chunks, tx 0-4) and Slot 1 (2 chunks, tx 5-6)
+// • With txs_per_block = 2 and num_blocks_in_epoch = 3, submissions span across an epoch
+//   boundary (blocks 1..4) and verify all 7 txs expire via TermFeeReward shadow txs
+#[test_log::test(tokio::test)]
+async fn ledger_expiry_multi_slot_txs() -> eyre::Result<()> {
+    info!("Testing ledger expiry: multi-slot cross-epoch expiry");
     ledger_expiry_test(LedgerExpiryTestParams {
         chunk_size: 32,
         num_chunks_in_partition: 5,
         submit_ledger_epoch_length: 2,
         num_blocks_in_epoch: 3,
         num_transactions: 7,
-        txs_per_block: 4,
+        txs_per_block: 2,
         data_size_per_tx: 32,
         expected_expired_tx_count: 7,
     })

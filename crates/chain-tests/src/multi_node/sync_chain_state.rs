@@ -10,10 +10,59 @@ use irys_types::{
     BlockIndexItem, DataTransaction, IrysTransactionId, NodeConfig, NodeInfo, NodeMode, SyncMode,
     irys::IrysSigner,
 };
+use reth::rpc::types::BlockNumberOrTag;
 use reth_db::Database as _;
 use std::collections::HashMap;
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error};
+
+/// Verify full-node `IrysNode`/`RethService` devp2p block gossip between genesis and a peer:
+/// advancing an EVM block on genesis via `advance_block_testing()` and updating forkchoice on
+/// the peer propagates the block through Reth devp2p without CL `/gossip/execution_payload`.
+#[test_log::test(tokio::test)]
+async fn heavy_test_p2p_reth_gossip() -> eyre::Result<()> {
+    let seconds_to_wait = 20;
+    let mut genesis_config = NodeConfig::testing();
+    let peer_account = genesis_config.new_random_signer();
+    genesis_config.fund_genesis_accounts(vec![&peer_account]);
+
+    let genesis = IrysNodeTest::new_genesis(genesis_config.clone())
+        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
+        .await;
+
+    let peer_config = genesis.testing_peer_with_signer(&peer_account);
+    let peer1 = IrysNodeTest::new(peer_config)
+        .start_with_name("PEER1")
+        .await;
+
+    let mut genctx = genesis.node_ctx.reth_node_adapter.clone();
+    let p1ctx = peer1.node_ctx.reth_node_adapter.clone();
+
+    let (block_hash, block_number) = {
+        let payload = genctx.advance_block_testing().await?;
+        (payload.block().hash(), payload.block().number)
+    };
+
+    genctx
+        .assert_new_block_irys(block_hash, block_number)
+        .await?;
+
+    p1ctx.update_forkchoice(block_hash, block_hash).await?;
+
+    p1ctx
+        .assert_new_block_irys(block_hash, block_number)
+        .await?;
+
+    let a2 = peer1
+        .wait_for_reth_marker(BlockNumberOrTag::Number(block_number), block_hash, 10)
+        .await?;
+    assert_eq!(a2, block_hash, "Retrieved block hash should match expected");
+
+    peer1.stop().await;
+    genesis.stop().await;
+
+    Ok(())
+}
 
 /// 1. spin up a genesis node and two peers. Check that we can sync blocks from the genesis node
 /// 2. check that the blocks are valid, check that peer1, peer2, and genesis are indeed synced

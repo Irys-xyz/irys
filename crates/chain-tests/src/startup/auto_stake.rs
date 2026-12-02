@@ -108,8 +108,8 @@ async fn run_auto_stake_case(
 }
 
 /// Tests automatic stake & pledge when pre-existing commitments are in the mempool
-/// (pre-epoch) across 4 distinct peer signers on 1 shared genesis node:
-/// `(stake=false, pledges=0)`, `(true, 0)`, `(true, 1)`, `(true, 3)`.
+/// (pre-epoch) across 5 distinct peer signers on 1 shared genesis node:
+/// `(stake=false, pledges=0)`, `(true, 0)`, `(true, 1)`, `(true, 2)`, `(true, 3)`.
 #[tokio::test]
 async fn heavy_test_auto_stake_pledge_pre_epoch() -> eyre::Result<()> {
     // SAFETY: test code; env var set before other threads spawn.
@@ -121,7 +121,7 @@ async fn heavy_test_auto_stake_pledge_pre_epoch() -> eyre::Result<()> {
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     genesis_config.consensus.get_mut().chunk_size = 32;
 
-    let cases = [(false, 0_usize), (true, 0), (true, 1), (true, 3)];
+    let cases = [(false, 0_usize), (true, 0), (true, 1), (true, 2), (true, 3)];
     let peer_signers: Vec<IrysSigner> = (0..cases.len())
         .map(|_| genesis_config.new_random_signer())
         .collect();

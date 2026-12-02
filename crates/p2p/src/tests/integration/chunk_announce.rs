@@ -1427,7 +1427,9 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     receiver.chunk_announce_limits = Some(crate::chunk_announce::ChunkAnnounceLimits {
         max_concurrent_fetches: 1,
         ingest_timeout: Duration::from_millis(100),
-        local_retry_delay: Duration::from_millis(500),
+        // Keep the cooldown strictly larger than the in-window polls below so
+        // the first claim's retry cannot race ahead of `!held(&receiver, &first)`.
+        local_retry_delay: Duration::from_secs(3),
         ..fast_limits()
     });
     cache_root(&receiver, &first);
@@ -1451,7 +1453,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     })
     .await?;
     poll_until(
-        Duration::from_secs(3),
+        Duration::from_millis(1500),
         "active slot released during cooldown",
         || handler.chunk_announce.fetch_permits.available_permits() == 1,
     )
@@ -1475,7 +1477,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     )
     .await;
     poll_until(
-        Duration::from_secs(3),
+        Duration::from_millis(1500),
         "another claim progresses during cooldown",
         || held(&receiver, &second.chunk_path_hash()),
     )

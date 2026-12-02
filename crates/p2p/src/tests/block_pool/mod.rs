@@ -690,7 +690,8 @@ async fn should_warn_about_mismatches_for_very_old_block() {
 
     let is_parent_in_the_tree = block_status_provider_mock
         .is_block_in_the_tree(&header_building_on_very_old_block.previous_block_hash);
-    let is_parent_in_index = block_status_provider_mock.is_height_in_the_index(1);
+    let is_parent_in_index =
+        block_status_provider_mock.is_height_in_the_index(old_blocks[1].height);
     assert!(!is_parent_in_the_tree);
     assert!(is_parent_in_index);
 

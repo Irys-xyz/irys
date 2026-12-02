@@ -1470,24 +1470,29 @@ mod tests {
         }
 
         // 4. All target-bearing shadow tx types + fee-only (`unstake_debit`) + zero-fee `unpledge_refund` + exact tx order.
+        // Use distinct targets for credit vs. debit variants so no two balance deltas can cancel out.
         {
             let beneficiary = ctx.block_producer_a.address();
-            let target_address = ctx.target_account.address();
+            let debit_target = ctx.target_account.address();
+            let unstake_target = ctx.normal_signer.address();
+            let refund_target = Address::random();
             let initial_beneficiary_balance = get_balance(&node.inner, beneficiary);
-            let initial_target_balance = get_balance(&node.inner, target_address);
+            let initial_debit_balance = get_balance(&node.inner, debit_target);
+            let initial_unstake_balance = get_balance(&node.inner, unstake_target);
+            let refund_amount = U256::from(7_u64);
 
             let mut shadow_txs = Vec::new();
             let mut expected_tx_hashes = Vec::new();
             let mut total_expected_fee = U256::ZERO;
 
             let entries: [(ShadowTransaction, u128); 7] = [
-                (stake(target_address), 1_000_000_000_u128),
-                (unstake(target_address), 2_000_000_000_u128),
-                (pledge(target_address), 3_000_000_000_u128),
-                (unpledge(target_address), 4_000_000_000_u128),
-                (storage_fees(target_address), 5_000_000_000_u128),
-                (unstake_debit(target_address), 6_000_000_000_u128),
-                (unpledge_refund(target_address, U256::ONE), 0_u128),
+                (stake(debit_target), 1_000_000_000_u128),
+                (unstake(unstake_target), 2_000_000_000_u128),
+                (pledge(debit_target), 3_000_000_000_u128),
+                (unpledge(debit_target), 4_000_000_000_u128),
+                (storage_fees(debit_target), 5_000_000_000_u128),
+                (unstake_debit(debit_target), 6_000_000_000_u128),
+                (unpledge_refund(refund_target, refund_amount), 0_u128),
             ];
 
             for (tx, fee) in entries {
@@ -1520,15 +1525,35 @@ mod tests {
                 "Beneficiary should receive all priority fees from transactions with targets",
             );
 
-            // Net operations: -1 (stake) +1 (unstake) -1 (pledge) +0 (unpledge) -1 (storage) +0 (unstake_debit) +1 (unpledge_refund) = -1 wei
-            let net_operations = U256::ONE;
+            // Debit target: -1 (stake) -1 (pledge) +0 (unpledge) -1 (storage) +0 (unstake_debit) = -3 wei, plus 19 Gwei fees.
+            let debit_fees = U256::from(19_000_000_000_u128);
             assert_balance_change(
                 node,
-                target_address,
-                initial_target_balance,
-                net_operations + total_expected_fee,
+                debit_target,
+                initial_debit_balance,
+                U256::from(3_u64) + debit_fees,
                 false,
-                "Target should pay all priority fees and have net operation decrease",
+                "Debit target should pay all debit principals (-3 wei) and its 19 Gwei priority fees",
+            );
+
+            // Unstake target: +1 wei (unstake refund) - 2 Gwei priority fee.
+            assert_balance_change(
+                node,
+                unstake_target,
+                initial_unstake_balance,
+                U256::from(2_000_000_000_u128) - U256::ONE,
+                false,
+                "Unstake target should receive +1 wei refund minus 2 Gwei priority fee",
+            );
+
+            // Refund target: +7 wei (unpledge_refund) with 0 priority fee.
+            assert_balance_change(
+                node,
+                refund_target,
+                U256::ZERO,
+                refund_amount,
+                true,
+                "Refund target should receive exact unpledge_refund amount with zero fee",
             );
         }
 

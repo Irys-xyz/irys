@@ -694,9 +694,9 @@ async fn heavy3_mempool_submit_tx_fork_recovery_test() -> eyre::Result<()> {
 /// - ensure orphaned publish ledger txs are included in the mempool & in blocks post-reorg
 /// - ensure reorged publish txs are always associated with the canonical ingress proof(s)
 /// Steps:
-/// create 3 nodes: A (genesis), B and C
-/// mine commitments for B and C using A
-/// make sure all the nodes are synchronised
+/// create 2 nodes: A (genesis) and B
+/// mine commitments for B using A
+/// make sure both nodes are synchronised
 /// prevent all gossip/P2P
 /// send A a storage Tx, ready for promotion
 /// send B a storage Tx
@@ -709,14 +709,6 @@ async fn heavy3_mempool_submit_tx_fork_recovery_test() -> eyre::Result<()> {
 /// send A's tx to B & prepare it for promotion
 /// mine a block on B, assert A's tx is included correctly
 /// send B's block back to A, assert mempool state ingress proofs etc are correct
-// TODO: once longer forks are stable & if it's worthwhile:
-/// mine 4 blocks on C
-/// send  C's blocks to A
-/// assert all txs return to mempool
-/// send C's blocks to B
-/// assert txs return to mempool
-/// send returned txs to C
-/// mine a block on C, assert that all reorgd txs are present
 #[test_log::test(tokio::test)]
 async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     // SAFETY: test code; env var set before other threads spawn.

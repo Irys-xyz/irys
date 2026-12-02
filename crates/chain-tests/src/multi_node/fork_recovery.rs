@@ -538,10 +538,13 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     genesis_config.consensus.get_mut().chunk_size = DATA_CHUNK_SIZE as u64;
     genesis_config.consensus.get_mut().block_migration_depth = block_migration_depth.try_into()?;
+    // Exercise the production default (`enable_full_ingress_proof_validation = false`)
+    // with real gossip convergence in Stage 8 (full validation `true` is covered by
+    // `heavy_mempool_publish_fork_recovery_test` in `mempool_tests.rs`).
     genesis_config
         .consensus
         .get_mut()
-        .enable_full_ingress_proof_validation = true;
+        .enable_full_ingress_proof_validation = false;
 
     // create test data
     let data = vec![0_u8; DATA_CHUNK_SIZE];
@@ -744,7 +747,7 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
     //
 
     // Mine competing blocks on A and B without gossip
-    let (a_block2, _, a_block2_txs) = node_a.mine_block_without_gossip().await?; // block a2
+    let (a_block2, _, _a_block2_txs) = node_a.mine_block_without_gossip().await?; // block a2
     node_a
         .wait_for_block_at_height(a_block2.height, seconds_to_wait)
         .await?;
@@ -977,7 +980,7 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
         );
         Err(does_not_reach_height)?
     }
-    let (c_block4, c_block4_payload, c_block4_txs) = node_c.mine_block_without_gossip().await?;
+    let (c_block4, _c_block4_payload, _c_block4_txs) = node_c.mine_block_without_gossip().await?;
     if let Err(does_not_reach_height) = node_c
         .wait_for_block_at_height(block4_height, seconds_to_wait)
         .await
@@ -998,46 +1001,14 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
     // Stage 8: FINAL SYNC / RE-ORGs
     //
     {
-        // Enable gossip
+        // Enable gossip and converge via real block gossip
         node_a.gossip_enable();
         node_b.gossip_enable();
         node_c.gossip_enable();
-        // Use full block transfer so chunks arrive before validation
-        node_b
-            .send_full_block(
-                &node_a,
-                &b_block2,
-                b_block2_payload.clone(),
-                b_block2_txs.clone(),
-            )
-            .await?;
-        node_b
-            .send_full_block(
-                &node_a,
-                &b_block3,
-                b_block3_payload.clone(),
-                b_block3_txs.clone(),
-            )
-            .await?;
-        node_c
-            .send_full_block(
-                &node_a,
-                &c_block4,
-                c_block4_payload.clone(),
-                c_block4_txs.clone(),
-            )
-            .await?;
-        // For full-validation correctness, we only need to guarantee the receiver has chunks for published txs when validating.
-        // We use send_full_block for B→A and C→A (those contain Publish txs with proofs),
-        // but we use a lighter header delivery for A→B/C to avoid the EVM payload requirement of send_full_block()
-        let a_block2_sealed =
-            crate::utils::build_sealed_block(a_block2.as_ref().clone(), &a_block2_txs)?;
-        node_a
-            .send_block_to_peer(&node_b, Arc::clone(&a_block2_sealed))
-            .await?;
-        node_a
-            .send_block_to_peer(&node_c, Arc::clone(&a_block2_sealed))
-            .await?;
+        node_b.gossip_block_to_peers(&b_block2)?;
+        node_b.gossip_block_to_peers(&b_block3)?;
+        node_c.gossip_block_to_peers(&c_block4)?;
+        node_a.gossip_block_to_peers(&a_block2)?;
     }
     //
     // Stage 9: FINAL STATE CHECKS

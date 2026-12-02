@@ -393,7 +393,9 @@ impl BandwidthWindow {
         // origin (the machine has been up for less than the window). Every
         // bucket is then inside the window. Elapsed time starts at the oldest.
         let cutoff_time = now.checked_sub(window.min(self.window_duration));
-        let in_window = |timestamp: Instant| cutoff_time.is_none_or(|cutoff| timestamp >= cutoff);
+        let in_window = |timestamp: Instant| {
+            timestamp <= now && cutoff_time.is_none_or(|cutoff| timestamp >= cutoff)
+        };
 
         // Sum bytes from buckets within the specified window
         let total_bytes: u64 = self

@@ -49,9 +49,9 @@ use irys_types::{
 };
 use irys_types::{DataLedger, SendTraced as _, SystemLedger};
 
-/// Shared test-setup result used by both the §4b producer test and the §4c
-/// validator test. Both tests require the same config, two-node topology, and
-/// initial data-tx posting step; only what they do *after* the data block differs.
+/// Shared test-setup result used by the Submit/Publish expiry validation tests
+/// (`promote_after_submit_expiry.rs`). Sets up a two-node topology and initial
+/// Submit data-tx posting step.
 pub(super) struct ExpiryTestSetup {
     pub genesis_config: NodeConfig,
     pub genesis_node: IrysNodeTest<IrysNodeCtx>,
@@ -194,6 +194,23 @@ pub(crate) async fn send_block_and_read_state(
     Ok(read_block_from_state(node_ctx, &block.header().block_hash, event_rx).await)
 }
 
+fn send_block_to_block_validation(
+    node_ctx: &IrysNodeCtx,
+    block: Arc<SealedBlock>,
+) -> eyre::Result<()> {
+    node_ctx
+        .service_senders
+        .validation_service
+        .send_traced(
+            irys_actors::validation_service::ValidationServiceMessage::ValidateBlock {
+                block,
+                skip_vdf_validation: false,
+            },
+        )
+        .map_err(|e| eyre::eyre!("failed to send block to validation service: {e}"))?;
+    Ok(())
+}
+
 /// Rounds `height` UP to the next `num_blocks_in_epoch` boundary, returning
 /// `height` unchanged when it already sits on a boundary. Shared by the expiry
 /// tests, which repeatedly compute "the epoch block that will process this write".
@@ -294,19 +311,21 @@ impl BlockProdStrategy for EvilCommitmentsStrategy {
     }
 }
 
-/// Validates 11 non-mutating commitment, ledger-metadata, and DB submit-inclusion
+/// Validates 12 commitment, ledger-metadata, direct-validation, and DB submit-inclusion
 /// rejections sequentially on a single `testing_with_epochs(4)` node:
 ///  1. Invalid stake value (`CommitmentValueInvalid`)
 ///  2. Stake fee below minimum (`CommitmentFeeInsufficient`)
 ///  3. Invalid pledge value (`CommitmentValueInvalid`)
-///  4. Unpledge targeting unowned partition (`UnpledgePartitionNotOwned`)
-///  5. Unpledge with invalid pledge count (`InvalidPledgeCount`)
-///  6. Unpledge with corrupted refund value (`CommitmentValueInvalid`)
-///  7. Unstake while account has active pledges (`HasActivePledges`)
-///  8. Unstake for never-staked account (`Unstaked`)
-///  9. Term ledger metadata injected while Cascade inactive (`InvalidLedgerId`)
-/// 10. Wrong commitment ordering (`[pledge, stake]` -> `CommitmentWrongOrder`)
-/// 11. Publish tx whose DB `included_height > parent_height` (`PublishTxMissingPriorSubmit`)
+///  4. Unpledge targeting unowned partition by a pledged miner (`UnpledgePartitionNotOwned`)
+///  5. Unpledge with corrupted refund value (`CommitmentValueInvalid`)
+///  6. Unstake while account has active pledges (`HasActivePledges`)
+///  7. Unstake for never-staked account (`Unstaked`)
+///  8. Term ledger metadata injected while Cascade inactive (`InvalidLedgerId`)
+///  9. Wrong commitment ordering (`[pledge, stake]` -> `CommitmentWrongOrder`)
+/// 10. Unpledge with invalid pledge count (`InvalidPledgeCount`)
+/// 11. Direct-to-`validation_service` block missing from `block_tree` (`ValidationCancelled(BlockMissing)`)
+/// 12. Publish tx whose DB `included_height > parent_height` (`PublishTxMissingPriorSubmit`)
+///     (Note: case 12 writes synthetic `MigratedBlockHashes` DB rows and must stay last.)
 #[test_log::test(tokio::test)]
 async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<()> {
     use irys_database::{
@@ -332,7 +351,8 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
 
     let test_signer = genesis_config.new_random_signer();
     let evil_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer, &evil_signer]);
+    let pledged_evil_signer = genesis_config.new_random_signer();
+    genesis_config.fund_genesis_accounts(vec![&test_signer, &evil_signer, &pledged_evil_signer]);
 
     let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
@@ -342,6 +362,43 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
     let consensus_config = &genesis_node.node_ctx.config.consensus;
     let genesis_signer = genesis_node.cfg.signer();
     let genesis_addr = genesis_signer.address();
+
+    // Give `pledged_evil_signer` a real stake + pledge so case 4 exercises
+    // `UnpledgePartitionNotOwned` for an otherwise-eligible pledged miner.
+    {
+        let mut stake =
+            CommitmentTransaction::new_stake(consensus_config, genesis_node.get_anchor().await?);
+        pledged_evil_signer.sign_commitment(&mut stake)?;
+        genesis_node.post_commitment_tx(&stake).await?;
+        genesis_node
+            .wait_for_mempool(stake.id(), seconds_to_wait)
+            .await?;
+
+        let mut pledge = CommitmentTransaction::new_pledge(
+            consensus_config,
+            genesis_node.get_anchor().await?,
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            pledged_evil_signer.address(),
+        )
+        .await;
+        pledged_evil_signer.sign_commitment(&mut pledge)?;
+        genesis_node.post_commitment_tx(&pledge).await?;
+        genesis_node
+            .wait_for_mempool(pledge.id(), seconds_to_wait)
+            .await?;
+
+        let _ = genesis_node.mine_until_next_epoch().await?;
+        let pledged_count = genesis_node
+            .node_ctx
+            .mempool_pledge_provider
+            .as_ref()
+            .pledge_count(pledged_evil_signer.address())
+            .await;
+        assert_eq!(
+            pledged_count, 1,
+            "pledged_evil_signer must hold 1 active pledge before case 4"
+        );
+    }
 
     // 1. Invalid stake value -> CommitmentValueInvalid
     {
@@ -444,18 +501,18 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         "genesis node must expose at least three partitions"
     );
 
-    // 4. Unpledge partition not owned (shrunk 3 nodes -> 1 node) -> UnpledgePartitionNotOwned
+    // 4. Unpledge partition not owned by an otherwise-eligible pledged miner -> UnpledgePartitionNotOwned
     {
         let stolen_partition_hash = genesis_assignments[0].partition_hash;
         let mut invalid_unpledge = CommitmentTransaction::new_unpledge(
             consensus_config,
             genesis_node.get_anchor().await?,
-            &1_u64,
-            evil_signer.address(),
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            pledged_evil_signer.address(),
             stolen_partition_hash,
         )
         .await;
-        evil_signer.sign_commitment(&mut invalid_unpledge)?;
+        pledged_evil_signer.sign_commitment(&mut invalid_unpledge)?;
 
         let strategy = EvilCommitmentsStrategy {
             commitments: vec![invalid_unpledge.clone()],
@@ -621,7 +678,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         );
     }
 
-    // 9. Term ledger metadata injected while Cascade inactive -> PreValidationError::InvalidLedgerId
+    // 8. Term ledger metadata injected while Cascade inactive -> PreValidationError::InvalidLedgerId
     {
         let block_prod_strategy = ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
@@ -678,7 +735,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         );
     }
 
-    // 10. Wrong commitment order ([pledge, stake]) -> CommitmentWrongOrder
+    // 9. Wrong commitment order ([pledge, stake]) -> CommitmentWrongOrder
     {
         let mut stake =
             CommitmentTransaction::new_stake(consensus_config, genesis_node.get_anchor().await?);
@@ -794,7 +851,42 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         );
     }
 
-    // 11. Publish tx whose DB submit inclusion height exceeds parent height -> PublishTxMissingPriorSubmit
+    // 11. Direct-to-`validation_service` block missing from `block_tree` -> ValidationCancelled(BlockMissing)
+    {
+        let strategy = ProductionStrategy {
+            inner: genesis_node.node_ctx.block_producer_inner.clone(),
+        };
+        let (uninserted_block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("ProductionStrategy returned no block"))?;
+
+        let uninserted_hash = uninserted_block.header().block_hash;
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        let outcome = read_block_from_state(&genesis_node.node_ctx, &uninserted_hash, event_rx);
+        send_block_to_block_validation(&genesis_node.node_ctx, uninserted_block)?;
+        let outcome = outcome.await;
+        assert_validation_error(
+            outcome,
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::ValidationCancelled {
+                        reason: irys_actors::block_validation::ValidationCancelReason::BlockMissing
+                    }
+                )
+            },
+            "block sent directly to validation_service without entering block_tree should cancel with BlockMissing",
+        );
+    }
+
+    // 12. Publish tx whose DB submit inclusion height exceeds parent height -> PublishTxMissingPriorSubmit
+    // (Writes synthetic MigratedBlockHashes DB rows, so this case must stay last.)
     {
         struct EvilPublishNoProofsStrategy {
             pub prod: ProductionStrategy,

@@ -350,19 +350,14 @@ impl PeerNetworkService {
         shutdown: Shutdown,
         msg_rx: UnboundedReceiver<PeerNetworkServiceMessage>,
         inner: Arc<PeerNetworkServiceInner>,
+        flush_interval: Duration,
     ) -> Self {
         Self {
             shutdown,
             msg_rx,
             inner,
-            flush_interval: FLUSH_INTERVAL,
+            flush_interval,
         }
-    }
-
-    #[cfg(test)]
-    fn with_flush_interval(mut self, flush_interval: Duration) -> Self {
-        self.flush_interval = flush_interval;
-        self
     }
 
     async fn start(mut self) -> EyreResult<()> {
@@ -1378,11 +1373,7 @@ fn spawn_peer_network_service_inner(
     ));
 
     let (shutdown_tx, shutdown_rx) = signal();
-    let service = PeerNetworkService::new(shutdown_rx, service_receiver, inner);
-    #[cfg(test)]
-    let service = service.with_flush_interval(flush_interval);
-    #[cfg(not(test))]
-    let _ = flush_interval;
+    let service = PeerNetworkService::new(shutdown_rx, service_receiver, inner, flush_interval);
 
     let handle = runtime_handle.spawn(async move {
         if let Err(err) = service.start().await {
@@ -1523,7 +1514,8 @@ mod tests {
                 circuit_breaker,
             ));
             let (_shutdown_tx, shutdown_rx) = signal();
-            let service = PeerNetworkService::new(shutdown_rx, receiver, inner.clone());
+            let service =
+                PeerNetworkService::new(shutdown_rx, receiver, inner.clone(), FLUSH_INTERVAL);
             Self {
                 config,
                 inner,

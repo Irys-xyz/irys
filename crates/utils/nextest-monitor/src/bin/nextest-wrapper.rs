@@ -153,6 +153,12 @@ fn main() -> std::io::Result<()> {
     // Ctrl+C sends SIGINT, which we leave unhandled (default: terminate),
     // so user interrupts don't get false-flagged as timeouts.
     let sigterm_received = Arc::new(AtomicBool::new(false));
+    // Register the async-signal-safe flag alongside `Signals` so `sigterm_received`
+    // is set immediately on delivery — even if the child exits and `signals_handle.close()`
+    // races ahead of the watcher thread reading from `signals.forever()`.
+    #[cfg(unix)]
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&sigterm_received))
+        .expect("failed to register SIGTERM flag handler");
     #[cfg(unix)]
     let signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM])
         .expect("failed to register SIGTERM handler");

@@ -320,7 +320,7 @@ async fn heavy_cascade_term_ledger_expiry_lifecycle() -> eyre::Result<()> {
     assert_eq!(s1_la_rescue, rescue_epoch);
     let _ = assert_fee_model_matches_recycle(&ctx, rescue_epoch).await?;
 
-    // --- Batch 3 @ E_c: write 6 chunks (2 + 4? 64B + 128B -> 24 chunks) filling slot 1
+    // --- Batch 3 @ E_c: write 6 chunks (64B = 2 chunks + 128B = 4 chunks) filling slot 1
     //     [18..20) and spilling into slot 2 [20..24) ---
     post_thirty_day(&ctx, &signer, 112, 64).await?;
     post_thirty_day(&ctx, &signer, 113, 128).await?;
@@ -837,7 +837,7 @@ async fn heavy_cascade_rescued_slot_defers_reward_and_refund() -> eyre::Result<(
 /// bit-identical replay of pre-Cascade history.
 ///
 /// This is the pre-activation twin of
-/// `heavy_cascade_expiry_fee_model_matches_actual_recycle`: there the touch
+/// `heavy_cascade_term_ledger_expiry_lifecycle`: there the touch
 /// RESCUES the late-filled slot, so it is excluded from BOTH sets and they match
 /// at "without slot 1". Here Cascade is inactive, the slot is NOT rescued, so it
 /// must appear in BOTH the fee set and the actual recycle set.
@@ -1170,7 +1170,7 @@ async fn heavy_cascade_publish_last_write_expiry() -> eyre::Result<()> {
 /// intentionally NOT Cascade-gated (see the CLEAN-CUTOVER note above the §4c block
 /// in `block_validation`), so this exercises them across the pre→post activation
 /// boundary — the coverage the all-pre-Cascade (`perm_refund`) and no-expiry
-/// midchain (`..._submit_last_height_transition`) tests each leave open.
+/// midchain (`slow_heavy_cascade_midchain_activation_transition_and_indexed_expiry`) tests each leave open.
 ///
 /// A single unpromoted 16-chunk tx (512B / 32B) spans slots 0..3 with a 4-chunk
 /// partition, so slot 0 is non-last (expirable) and the tx is attributed to it.

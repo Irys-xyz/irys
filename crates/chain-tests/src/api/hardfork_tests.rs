@@ -389,17 +389,19 @@ mod epoch_block_filtering {
         // Mine first block (pre-activation) - should include both v1_mined and v2_mined
         let block1 = node.mine_block().await?;
         let block1_timestamp = block1.timestamp_secs().as_secs();
-        if block1_timestamp < aurora_activation {
-            let block1_commitments = block1.commitment_tx_ids();
-            assert!(
-                block1_commitments.contains(&v1_mined.id()),
-                "V1 submitted before activation should be mined in pre-activation block 1"
-            );
-            assert!(
-                block1_commitments.contains(&v2_mined.id()),
-                "V2 submitted before activation should be mined in pre-activation block 1"
-            );
-        }
+        assert!(
+            block1_timestamp < aurora_activation,
+            "Block 1 (ts={block1_timestamp}) must be mined before Aurora activation ({aurora_activation})"
+        );
+        let block1_commitments = block1.commitment_tx_ids();
+        assert!(
+            block1_commitments.contains(&v1_mined.id()),
+            "V1 submitted before activation should be mined in pre-activation block 1"
+        );
+        assert!(
+            block1_commitments.contains(&v2_mined.id()),
+            "V2 submitted before activation should be mined in pre-activation block 1"
+        );
 
         // Still pre-activation: submit a V1 tx into mempool and leave it unmined across activation
         let v1_mempool = create_stake_tx(&node, &signer3, TxVersion::V1).await;
@@ -452,12 +454,10 @@ mod epoch_block_filtering {
 
         // The epoch rollup should NOT filter out V1 mined before activation,
         // and must NOT include v1_mempool which stayed in mempool past activation.
-        if block1_timestamp < aurora_activation {
-            assert!(
-                commitment_tx_ids.contains(&v1_mined.id()),
-                "Epoch block (post-activation) should include V1 from pre-activation block 1"
-            );
-        }
+        assert!(
+            commitment_tx_ids.contains(&v1_mined.id()),
+            "Epoch block (post-activation) should include V1 from pre-activation block 1"
+        );
         assert!(
             commitment_tx_ids.contains(&v2_mined.id()),
             "Epoch block should contain pre-activation V2 commitment"

@@ -1,4 +1,4 @@
-//! Tests for reward address behavior during ledger expiry and unpledge refunds.
+//! Tests for unpledge refund routing to the miner's mining address rather than `reward_address`.
 
 use alloy_rpc_types_eth::TransactionTrait as _;
 use irys_chain::IrysNodeCtx;

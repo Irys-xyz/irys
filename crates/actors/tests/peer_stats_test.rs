@@ -176,18 +176,21 @@ async fn test_bandwidth_window_buckets() {
     // Advance to new bucket
     now += Duration::from_millis(1100);
     window.add_bytes_at(CHUNK_SIZE * 2, now);
+    let mid_time = now;
 
     // Advance to another new bucket
     now += Duration::from_millis(1100);
     window.add_bytes_at(CHUNK_SIZE, now);
 
-    // Should have throughput that accounts for all buckets within the window
+    // Should have throughput that accounts for all buckets within the window:
+    // 4 * CHUNK_SIZE across exactly 2.2s elapsed since the oldest bucket.
     let total_throughput = window.bytes_per_second_at(now);
-    assert!(total_throughput > 0);
+    let expected_bps = ((4 * CHUNK_SIZE) as f64 / 2.2) as u64;
+    assert_eq!(total_throughput, expected_bps);
 
-    // The throughput should be roughly (CHUNK_SIZE + CHUNK_SIZE*2 + CHUNK_SIZE) / time_elapsed
-    // but we'll just verify it's reasonable
-    assert!(total_throughput >= CHUNK_SIZE); // At minimum should be chunk_size per second
+    // Querying at an earlier timestamp must ignore buckets recorded after `now`.
+    let expected_mid_bps = ((3 * CHUNK_SIZE) as f64 / 1.1) as u64;
+    assert_eq!(window.bytes_per_second_at(mid_time), expected_mid_bps);
 }
 
 #[test]

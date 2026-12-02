@@ -342,20 +342,26 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
     let supply_after = wait_supply_height(&genesis, index_height).await?;
     // Emission is each block's full reward-curve amount. After Delta a
     // capacity PoA block's `reward_amount` is only the miner's share, so the
-    // headers' rewards undercount it.
+    // headers' rewards undercount it. Track fork blocks separately so shared-base
+    // blocks 1..=fork_height cannot satisfy the Delta check vacuously.
     let mut expected_emitted = irys_types::U256::zero();
-    let mut reward_sum = irys_types::U256::zero();
+    let mut fork_expected_emitted = irys_types::U256::zero();
+    let mut fork_reward_sum = irys_types::U256::zero();
     for h in 1..=supply_after.height {
         // The canonical chain must be readable from the index up to this height.
         let header = genesis.get_block_by_height_from_index(h, false)?;
-        reward_sum += header.reward_amount;
-        expected_emitted = expected_emitted.saturating_add(expected_block_emission(&genesis, h)?);
+        let block_emission = expected_block_emission(&genesis, h)?;
+        expected_emitted = expected_emitted.saturating_add(block_emission);
+        if h > fork_height {
+            fork_reward_sum += header.reward_amount;
+            fork_expected_emitted = fork_expected_emitted.saturating_add(block_emission);
+        }
     }
-    // Capacity PoA blocks emit less in header.reward_amount than full curve emission
-    // once Delta is active, proving Delta is in effect and rollback/re-apply use full emission.
+    // Capacity PoA blocks on the winning fork emit less in header.reward_amount than full
+    // curve emission once Delta is active, proving Delta is in effect across rollback/re-apply.
     assert!(
-        reward_sum < expected_emitted,
-        "header rewards {reward_sum} should be below the full emission {expected_emitted}; Delta is not in effect"
+        fork_reward_sum < fork_expected_emitted,
+        "winning-fork header rewards {fork_reward_sum} should be below full emission {fork_expected_emitted}; Delta is not in effect on the fork"
     );
     assert_eq!(
         supply_after.cumulative_emitted, expected_emitted,

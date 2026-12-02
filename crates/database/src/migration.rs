@@ -634,10 +634,10 @@ fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
 /// - Returns an error if either DB version is newer than the binary (rollback not supported)
 /// - No-ops if both versions match
 ///
-/// A consensus database without a version stamp is treated as V0 (the versioning system
-/// didn't exist yet). The V0→V1 transition is purely "add the stamp" — no data
-/// format change — so we unconditionally stamp V1 and then run V1→V2, V2→V3, V3→V4.
-/// On a truly fresh (empty) database the per-step migrations are no-ops.
+/// An unstamped consensus database with no rows in any consensus or legacy cache table
+/// is treated as brand new and stamped `DatabaseVersion::CURRENT` directly. A non-empty
+/// unstamped consensus database is treated as V0 (the versioning system didn't exist yet):
+/// V0→V1 adds the stamp with no data format change, and then V1→V2, V2→V3, V3→V4 run.
 ///
 /// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
 /// A missing cache version stamp after consensus is at V4 is acceptable: the operator may
@@ -1054,20 +1054,11 @@ mod v3_to_v4 {
         }
     }
 
-    fn is_mdbx_not_found(err: &DatabaseError) -> bool {
-        matches!(err, DatabaseError::Open(info) if *info == MdbxError::NotFound.into())
-    }
-
     /// True when MDBX reports the named table was never created in this env.
     /// Other `DatabaseError::Open` causes (corruption, map full, …) must fail
     /// the migration, not skip the table and stamp V4.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(super) fn is_table_open_error(e: &eyre::Error) -> bool {
-        e.chain().any(|cause| {
-            cause
-                .downcast_ref::<DatabaseError>()
-                .is_some_and(is_mdbx_not_found)
-        })
+    pub(super) fn is_mdbx_not_found(err: &DatabaseError) -> bool {
+        matches!(err, DatabaseError::Open(info) if *info == MdbxError::NotFound.into())
     }
 }
 
@@ -2108,17 +2099,63 @@ mod tests {
         }
 
         #[test]
-        fn is_table_open_error_matches_mdbx_not_found_only() {
+        fn is_mdbx_not_found_matches_not_found_only() {
             use reth_db::mdbx::Error as MdbxError;
 
-            let not_found = eyre::Error::from(DatabaseError::Open(MdbxError::NotFound.into()));
-            assert!(super::super::v3_to_v4::is_table_open_error(&not_found));
+            let not_found = DatabaseError::Open(MdbxError::NotFound.into());
+            assert!(super::super::v3_to_v4::is_mdbx_not_found(&not_found));
 
-            let other_open = eyre::Error::from(DatabaseError::Open(MdbxError::Invalid.into()));
-            assert!(!super::super::v3_to_v4::is_table_open_error(&other_open));
+            let other_open = DatabaseError::Open(MdbxError::Invalid.into());
+            assert!(!super::super::v3_to_v4::is_mdbx_not_found(&other_open));
 
-            let decode = eyre::Error::from(DatabaseError::Decode);
-            assert!(!super::super::v3_to_v4::is_table_open_error(&decode));
+            assert!(!super::super::v3_to_v4::is_mdbx_not_found(
+                &DatabaseError::Decode
+            ));
+        }
+
+        #[test]
+        fn unstamped_consensus_with_legacy_cache_rows_is_not_empty_and_migrates() {
+            use crate::db_cache::{CachedIngressLeaf, CachedIngressLeafKey};
+            use crate::tables::CachedIngressLeaves;
+
+            let (consensus, cache, _c, _k) = open_v3_pair();
+            let key = CachedIngressLeafKey {
+                data_root: irys_types::H256::from([9_u8; 32]),
+                address: irys_types::IrysAddress::from([8_u8; 20]),
+            };
+            let leaf = CachedIngressLeaf {
+                tx_offset: 0.into(),
+                ingress_data_hash: irys_types::H256::from([7_u8; 32]),
+            };
+            // Leave consensus unstamped with empty consensus tables, but seed one
+            // legacy cache row in the consensus env.
+            consensus
+                .update_eyre(|tx| {
+                    tx.put::<CachedIngressLeaves>(key, leaf)?;
+                    Ok(())
+                })
+                .unwrap();
+
+            assert!(
+                !super::super::is_consensus_db_empty(&consensus).unwrap(),
+                "legacy cache rows in consensus env must prevent skipping V0→V4 migration"
+            );
+
+            ensure_db_version_compatible(&consensus, &cache).unwrap();
+
+            let cache_count = cache
+                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cache_count, 1,
+                "legacy cache row must be migrated into the cache DB"
+            );
+            let remaining = consensus
+                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .unwrap()
+                .unwrap();
+            assert_eq!(remaining, 0, "consensus env cache table must be cleared");
         }
     }
 }

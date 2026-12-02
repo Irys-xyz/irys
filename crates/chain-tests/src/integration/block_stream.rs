@@ -297,6 +297,32 @@ async fn block_stream_single_node_lifecycle_and_endpoints() -> eyre::Result<()> 
         node.post_publish_data_tx(&user, b"gamma".to_vec()).await?;
         let blk2 = node.mine_block().await?;
         node.wait_until_height(blk2.height, 10).await?;
+        let migration_depth = node.node_ctx.config.consensus.block_migration_depth as u64;
+        let finalized_height = blk2.height.saturating_sub(migration_depth);
+        node.wait_until_block_index_height(finalized_height, 15)
+            .await?;
+        let finalized_hash = node.get_block_by_height(finalized_height).await?.block_hash;
+
+        // Wait until both `observed(blk2)` and `finalized(blk2.height - migration_depth)`
+        // have landed in the stream log so neither in-flight frame can race Phase E's
+        // caught-up empty-page check.
+        let mut saw_observed = false;
+        let mut saw_finalized = false;
+        while !saw_observed || !saw_finalized {
+            let f = next_frame_for(&mut live, |f| {
+                (!saw_observed && f.kind() == "observed" && f.block_hash() == Some(blk2.block_hash))
+                    || (!saw_finalized
+                        && f.kind() == "finalized"
+                        && f.block_hash() == Some(finalized_hash))
+            })
+            .await?;
+            if f.kind() == "observed" && f.block_hash() == Some(blk2.block_hash) {
+                saw_observed = true;
+            }
+            if f.kind() == "finalized" && f.block_hash() == Some(finalized_hash) {
+                saw_finalized = true;
+            }
+        }
 
         let resp = client
             .get(format!("{address}/internal/blocks/{}", blk2.height))

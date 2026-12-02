@@ -284,18 +284,21 @@ async fn api_tx_status_finalized_survives_restart() {
     assert!(included_status.confirmations.is_some());
     let migration_depth = ctx.node_ctx.config.consensus.block_migration_depth as u64;
 
-    // Mine enough blocks past migration depth to finalize
+    // Mine enough blocks past migration depth to finalize if still only Confirmed.
     if matches!(included_status.status, TransactionStatus::Confirmed) {
         for _ in 0..(migration_depth * 2) {
             ctx.mine_block().await.expect("expected mined block");
         }
+        // Wait for block index to process finalization
+        let target_height = included_height + migration_depth;
+        ctx.wait_until_block_index_height(target_height, 15)
+            .await
+            .expect("block index should reach target height");
+    } else {
+        ctx.wait_until_block_index_height(included_height, 15)
+            .await
+            .expect("block index should contain already-finalized tx height");
     }
-
-    // Wait for block index to process finalization
-    let target_height = included_height + migration_depth;
-    ctx.wait_until_block_index_height(target_height, 15)
-        .await
-        .expect("block index should reach target height");
 
     // Capture status before restart
     let status_before = api_client
@@ -339,6 +342,43 @@ async fn api_tx_status_finalized_survives_restart() {
         status_after.block_height.expect("should have block_height"),
         block_height_before,
         "block_height should be identical after restart"
+    );
+
+    // Exercise MDBX-only `GET /v1/tx/{id}` lookup (tx is finalized and not in mempool
+    // after restart) for both Storage and Commitment variants.
+    let fetched_storage = api_client
+        .get_transaction(api_address, tx_id)
+        .await
+        .expect("MDBX-only storage tx lookup should succeed");
+    assert!(
+        matches!(fetched_storage, IrysTransactionResponse::Storage(ref hdr) if hdr.id == tx_id),
+        "expected Storage variant for MDBX-only storage tx, got {fetched_storage:?}"
+    );
+
+    let mut commitment_tx = irys_types::CommitmentTransaction::new_stake(
+        &ctx.node_ctx.config.consensus,
+        irys_types::H256::zero(),
+    );
+    ctx.node_ctx
+        .config
+        .irys_signer()
+        .sign_commitment(&mut commitment_tx)
+        .expect("sign commitment tx");
+    let commitment_id = commitment_tx.id();
+    {
+        use irys_database::db::IrysDatabaseExt as _;
+        ctx.node_ctx
+            .db
+            .update_eyre(|tx| irys_database::insert_commitment_tx(tx, &commitment_tx))
+            .expect("insert DB-only commitment tx");
+    }
+    let fetched_commitment = api_client
+        .get_transaction(api_address, commitment_id)
+        .await
+        .expect("MDBX-only commitment tx lookup should succeed");
+    assert!(
+        matches!(fetched_commitment, IrysTransactionResponse::Commitment(ref c) if c.id() == commitment_id),
+        "expected Commitment variant for MDBX-only commitment tx, got {fetched_commitment:?}"
     );
 
     ctx.stop().await;
