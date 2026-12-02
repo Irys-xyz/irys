@@ -1427,7 +1427,9 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     receiver.chunk_announce_limits = Some(crate::chunk_announce::ChunkAnnounceLimits {
         max_concurrent_fetches: 1,
         ingest_timeout: Duration::from_millis(100),
-        local_retry_delay: Duration::from_secs(5),
+        // Keep the cooldown strictly larger than the in-window polls below so
+        // the first claim's retry cannot race ahead of `!held(&receiver, &first)`.
+        local_retry_delay: Duration::from_secs(3),
         ..fast_limits()
     });
     cache_root(&receiver, &first);
@@ -1451,7 +1453,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     })
     .await?;
     poll_until(
-        Duration::from_secs(3),
+        Duration::from_millis(1500),
         "active slot released during cooldown",
         || handler.chunk_announce.fetch_permits.available_permits() == 1,
     )
@@ -1475,7 +1477,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     )
     .await;
     poll_until(
-        Duration::from_secs(3),
+        Duration::from_millis(1500),
         "another claim progresses during cooldown",
         || held(&receiver, &second.chunk_path_hash()),
     )
@@ -2089,5 +2091,49 @@ async fn rate_limited_active_source_rotates_to_backlog_announcer() -> eyre::Resu
         "rate-limited source must remain in the claim backlog when rotated"
     );
     handle.stop().await?;
+    Ok(())
+}
+
+/// With `p2p_gossip.chunk_announce = false` (the push-everything rollback
+/// switch), a default chunk broadcast skips `/chunk_announce` and pushes the
+/// full body directly, while a metadata-only `ChunkAnnouncement` is dropped.
+#[tokio::test]
+async fn chunk_announce_disabled_pushes_full_body_without_announcing() -> eyre::Result<()> {
+    let mut relay = GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_announce = false);
+    let mut receiver =
+        GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_announce = false);
+    relay.add_peer(&receiver);
+    receiver.add_peer(&relay);
+    let chunk = valid_chunk(chunk_size(&relay), 16);
+    let announce_only_chunk = valid_chunk(chunk_size(&relay), 17);
+    cache_body(&relay, &chunk);
+    let (h1, bus) = relay.run_service();
+    let (h2, _) = receiver.run_service();
+    wait_until_listening(relay.gossip_addr()).await;
+    wait_until_listening(receiver.gossip_addr()).await;
+    let handler = receiver.data_handler().expect("handler");
+
+    // Metadata-only announcement must be ignored when chunk_announce is disabled.
+    bus.send_traced(GossipBroadcastMessageV2::from(
+        irys_types::v2::ChunkAnnouncement::from(&announce_only_chunk),
+    ))
+    .expect("send announcement");
+
+    // Default chunk broadcast must fall through to a full-body push without announcing.
+    bus.send_traced(GossipBroadcastMessageV2::from(chunk))
+        .expect("send chunk");
+    poll_until(
+        Duration::from_secs(10),
+        "receiver got pushed chunk body with chunk_announce = false",
+        || handler.chunk_announce.stats().bodies_push == 1,
+    )
+    .await?;
+    let stats = handler.chunk_announce.stats();
+    assert_eq!(stats.announcements_received, 0, "{stats:?}");
+    assert_eq!(stats.bodies_fetch, 0, "{stats:?}");
+    assert_eq!(stats.bodies_push, 1, "{stats:?}");
+
+    h1.stop().await?;
+    h2.stop().await?;
     Ok(())
 }

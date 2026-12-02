@@ -36,231 +36,20 @@ fn insert_block_header_for_gossip_test(
     })
 }
 
-// This test creates a malicious block producer that squares the reward amount instead of using the correct value.
-// The assertion will fail (block will be discarded) because the block rewards between irys block and reth
-// block must match.
+/// Consolidated forged-block validation suite on 1 shared `(genesis_node, peer_node)` pair.
+/// Sub-cases execute in strict order so mempool tx counts match expectations:
+/// 1. `invalid_evm_block_reward` (0 mempool txs)
+/// 2. `evm_payload_on_wrong_evm_parent` (0 mempool txs)
+/// 3. `invalid_reth_hash` (0 mempool txs)
+/// 4. `shadow_txs_different_order` (posts 2 txs; MUST run before misalignment so `submit_txs.len() == 2`)
+/// 5. `shadow_txs_misalignment` (posts 1 extra tx and appends it to `tampered_mempool.submit_txs`)
 #[test_log::test(tokio::test)]
-async fn heavy_block_invalid_evm_block_reward_gets_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn create_evm_block(
-            &self,
-            prev_block_header: &IrysBlockHeader,
-            perv_evm_block: &reth_ethereum_primitives::Block,
-            mempool: &irys_actors::block_producer::MempoolTxsBundle,
-            block_reward: BlockRewardSplit,
-            timestamp_ms: UnixTimestampMs,
-            solution_hash: H256,
-            reward_address: irys_types::IrysAddress,
-        ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
-        {
-            let invalid_block_reward = BlockRewardSplit {
-                miner: Amount::new(block_reward.miner.amount.pow(2_u64.into())),
-                ..block_reward
-            };
-            self.prod
-                .create_evm_block(
-                    prev_block_header,
-                    perv_evm_block,
-                    mempool,
-                    // NOTE: Point of error - trying to give yourself extra funds in the evm state
-                    invalid_block_reward,
-                    timestamp_ms,
-                    solution_hash,
-                    reward_address,
-                )
-                .await
-        }
-    }
-
-    // Configure a test network with accelerated epochs (2 blocks per epoch)
+async fn heavy_forged_blocks_rejected_by_validation() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2;
     let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    // speeds up POA
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let peer_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&peer_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    let peer_node = genesis_node
-        .testing_peer_with_assignments(&peer_signer)
-        .await?;
-
-    // produce an invalid block
-    let block_prod_strategy = EvilBlockProdStrategy {
-        prod: ProductionStrategy {
-            inner: peer_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    peer_node.gossip_disable();
-    let (block, eth_payload) = block_prod_strategy
-        .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
-        .await?
-        .unwrap();
-    insert_block_header_for_gossip_test(
-        &peer_node,
-        block.header().block_hash,
-        (**block.header()).clone(),
-    )?;
-    peer_node.gossip_enable();
-
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    peer_node.gossip_block_to_peers(block.header())?;
-    let eth_block = eth_payload.block();
-    peer_node.gossip_eth_block_to_peers(eth_block)?;
-
-    let outcome =
-        read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx).await;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
-        "block with invalid EVM block reward should be rejected",
-    );
-
-    peer_node.stop().await;
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// A producer builds the EVM block on the grandparent block's EVM block, not on the parent
-// block's EVM block. Reth accepts that EVM block, because its own EVM parent exists, so the
-// Irys validation must reject the block.
-#[test_log::test(tokio::test)]
-async fn heavy_block_evm_payload_on_wrong_evm_parent_gets_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub wrong_parent_evm_hash: irys_types::EvmBlockHash,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn create_evm_block(
-            &self,
-            prev_block_header: &IrysBlockHeader,
-            perv_evm_block: &reth_ethereum_primitives::Block,
-            mempool: &irys_actors::block_producer::MempoolTxsBundle,
-            block_reward: BlockRewardSplit,
-            timestamp_ms: UnixTimestampMs,
-            solution_hash: H256,
-            reward_address: irys_types::IrysAddress,
-        ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
-        {
-            // NOTE: Point of error - the payload builds on another EVM block
-            let mut prev_with_wrong_evm_parent = prev_block_header.clone();
-            prev_with_wrong_evm_parent.evm_block_hash = self.wrong_parent_evm_hash;
-            self.prod
-                .create_evm_block(
-                    &prev_with_wrong_evm_parent,
-                    perv_evm_block,
-                    mempool,
-                    block_reward,
-                    timestamp_ms,
-                    solution_hash,
-                    reward_address,
-                )
-                .await
-        }
-    }
-
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    // speeds up POA
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let peer_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&peer_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    let peer_node = genesis_node
-        .testing_peer_with_assignments(&peer_signer)
-        .await?;
-
-    let parent = peer_node.get_max_difficulty_block();
-    let grandparent = peer_node.get_block_by_height(parent.height - 1).await?;
-    assert_ne!(grandparent.evm_block_hash, parent.evm_block_hash);
-
-    let block_prod_strategy = EvilBlockProdStrategy {
-        prod: ProductionStrategy {
-            inner: peer_node.node_ctx.block_producer_inner.clone(),
-        },
-        wrong_parent_evm_hash: grandparent.evm_block_hash,
-    };
-
-    peer_node.gossip_disable();
-    let (block, eth_payload) = block_prod_strategy
-        .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
-        .await?
-        .unwrap();
-    assert_eq!(block.header().previous_block_hash, parent.block_hash);
-    assert_eq!(
-        eth_payload.block().header().parent_hash,
-        grandparent.evm_block_hash
-    );
-    insert_block_header_for_gossip_test(
-        &peer_node,
-        block.header().block_hash,
-        (**block.header()).clone(),
-    )?;
-    peer_node.gossip_enable();
-
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    peer_node.gossip_block_to_peers(block.header())?;
-    peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
-
-    let outcome =
-        read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx).await;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::ShadowTransactionInvalid(msg) if msg.contains("EVM payload parent")),
-        "block whose EVM payload builds on another EVM block should be rejected",
-    );
-
-    peer_node.stop().await;
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// This test produces a valid block but then tampers with the evm_block_hash field in the Irys block header,
-// setting it to a valid reth block hash, but not the one that was intended to be used.
-// The block will be discarded because the system will detect that the reth block hash does not match the one that's been provided.
-// (note: the fail in question happens because each evm block hash contains "parent beacon block" hash as part of the seed)
-#[test_log::test(tokio::test)]
-async fn heavy_block_invalid_reth_hash_gets_rejected() -> eyre::Result<()> {
-    // Configure a test network with accelerated epochs (2 blocks per epoch)
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    // setup config / testnet
     let block_migration_depth = num_blocks_in_epoch - 1;
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    // speeds up POA
     genesis_config.consensus.get_mut().chunk_size = 32;
-    // set block migration depth so epoch blocks go to index correctly
     genesis_config.consensus.get_mut().block_migration_depth = block_migration_depth.try_into()?;
 
     let peer_signer = genesis_config.new_random_signer();
@@ -272,157 +61,373 @@ async fn heavy_block_invalid_reth_hash_gets_rejected() -> eyre::Result<()> {
         .testing_peer_with_assignments(&peer_signer)
         .await?;
 
-    // produce an invalid block
-    let block_prod_strategy = ProductionStrategy {
-        inner: peer_node.node_ctx.block_producer_inner.clone(),
-    };
-
-    peer_node.gossip_disable();
-    let (block, eth_payload) = block_prod_strategy
-        .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
-        .await?
-        .unwrap();
-    let (_block, eth_payload_other) = block_prod_strategy
-        .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
-        .await?
-        .unwrap();
-    assert_ne!(
-        eth_payload.block().header().hash_slow(),
-        eth_payload_other.block().header().hash_slow(),
-        "eth payloads must have different hashes"
-    );
-
-    let mut irys_block = (**block.header()).clone();
-    irys_block.evm_block_hash = eth_payload_other.block().header().hash_slow();
-    peer_signer.sign_block_header(&mut irys_block)?;
-    // Re-signing actually changes the block hash, so we need to manually insert the header to the db
-    //  for this test to work, because fetching the block body from the peer now requires that
-    //  peer to actually have this block header in its database/mempool/cache
-    insert_block_header_for_gossip_test(&peer_node, irys_block.block_hash, irys_block.clone())?;
-    let irys_block = Arc::new(irys_block);
-    peer_node.gossip_enable();
-
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    peer_node.gossip_block_to_peers(&irys_block)?;
-    peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
-    peer_node.gossip_eth_block_to_peers(eth_payload_other.block())?;
-
-    let outcome =
-        read_block_from_state(&genesis_node.node_ctx, &irys_block.block_hash, event_rx).await;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
-        "block with invalid reth hash should be rejected",
-    );
-
-    peer_node.stop().await;
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// This test adds an extra transaction to the EVM block that isn't included in the Irys block's transaction list.
-// The assertion will fail (block will be discarded) because during validation, the system will detect
-// that the EVM block contains transactions not accounted for in the Irys block, breaking the 1:1 mapping requirement.
-#[test_log::test(tokio::test)]
-async fn heavy_block_shadow_txs_misalignment_block_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub extra_tx: DataTransactionHeader,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
+    // 1. Invalid EVM block reward (squared miner reward)
+    {
+        struct EvilBlockProdStrategy {
+            pub prod: ProductionStrategy,
         }
 
-        async fn create_evm_block(
-            &self,
-            prev_block_header: &IrysBlockHeader,
-            perv_evm_block: &reth_ethereum_primitives::Block,
-            mempool: &irys_actors::block_producer::MempoolTxsBundle,
-            block_reward: BlockRewardSplit,
-            timestamp_ms: UnixTimestampMs,
-            solution_hash: H256,
-            reward_address: irys_types::IrysAddress,
-        ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
-        {
-            let mut tampered_mempool = mempool.clone();
-            tampered_mempool.submit_txs.push(self.extra_tx.clone());
-            self.prod
-                .create_evm_block(
-                    prev_block_header,
-                    perv_evm_block,
-                    &tampered_mempool,
-                    block_reward,
-                    timestamp_ms,
-                    solution_hash,
-                    reward_address,
-                )
-                .await
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilBlockProdStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+
+            async fn create_evm_block(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                perv_evm_block: &reth_ethereum_primitives::Block,
+                mempool: &irys_actors::block_producer::MempoolTxsBundle,
+                block_reward: BlockRewardSplit,
+                timestamp_ms: UnixTimestampMs,
+                solution_hash: H256,
+                reward_address: irys_types::IrysAddress,
+            ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
+            {
+                let invalid_block_reward = BlockRewardSplit {
+                    miner: Amount::new(block_reward.miner.amount.pow(2_u64.into())),
+                    ..block_reward
+                };
+                self.prod
+                    .create_evm_block(
+                        prev_block_header,
+                        perv_evm_block,
+                        mempool,
+                        invalid_block_reward,
+                        timestamp_ms,
+                        solution_hash,
+                        reward_address,
+                    )
+                    .await
+            }
         }
+
+        let block_prod_strategy = EvilBlockProdStrategy {
+            prod: ProductionStrategy {
+                inner: peer_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+
+        peer_node.gossip_disable();
+        let (block, eth_payload) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        insert_block_header_for_gossip_test(
+            &peer_node,
+            block.header().block_hash,
+            (**block.header()).clone(),
+        )?;
+        peer_node.gossip_enable();
+
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        peer_node.gossip_block_to_peers(block.header())?;
+        peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
+
+        let outcome =
+            read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx)
+                .await;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
+            "block with invalid EVM block reward should be rejected",
+        );
     }
 
-    // Configure a test network with accelerated epochs (2 blocks per epoch)
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    // speeds up POA
-    genesis_config.consensus.get_mut().chunk_size = 32;
+    // 2. EVM payload built on wrong EVM parent (grandparent instead of parent)
+    {
+        struct EvilBlockProdStrategy {
+            pub prod: ProductionStrategy,
+            pub wrong_parent_evm_hash: irys_types::EvmBlockHash,
+        }
 
-    let peer_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&peer_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    let peer_node = genesis_node
-        .testing_peer_with_assignments(&peer_signer)
-        .await?;
-    let extra_tx = peer_node
-        .post_publish_data_tx(&peer_signer, "Hello, world!".as_bytes().to_vec())
-        .await?;
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilBlockProdStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
 
-    // produce an invalid block
-    let block_prod_strategy = EvilBlockProdStrategy {
-        extra_tx: extra_tx.header,
-        prod: ProductionStrategy {
+            async fn create_evm_block(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                perv_evm_block: &reth_ethereum_primitives::Block,
+                mempool: &irys_actors::block_producer::MempoolTxsBundle,
+                block_reward: BlockRewardSplit,
+                timestamp_ms: UnixTimestampMs,
+                solution_hash: H256,
+                reward_address: irys_types::IrysAddress,
+            ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
+            {
+                let mut prev_with_wrong_evm_parent = prev_block_header.clone();
+                prev_with_wrong_evm_parent.evm_block_hash = self.wrong_parent_evm_hash;
+                self.prod
+                    .create_evm_block(
+                        &prev_with_wrong_evm_parent,
+                        perv_evm_block,
+                        mempool,
+                        block_reward,
+                        timestamp_ms,
+                        solution_hash,
+                        reward_address,
+                    )
+                    .await
+            }
+        }
+
+        let parent = peer_node.get_max_difficulty_block();
+        let grandparent = peer_node.get_block_by_height(parent.height - 1).await?;
+        assert_ne!(grandparent.evm_block_hash, parent.evm_block_hash);
+
+        let block_prod_strategy = EvilBlockProdStrategy {
+            prod: ProductionStrategy {
+                inner: peer_node.node_ctx.block_producer_inner.clone(),
+            },
+            wrong_parent_evm_hash: grandparent.evm_block_hash,
+        };
+
+        peer_node.gossip_disable();
+        let (block, eth_payload) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        assert_eq!(block.header().previous_block_hash, parent.block_hash);
+        assert_eq!(
+            eth_payload.block().header().parent_hash,
+            grandparent.evm_block_hash
+        );
+        insert_block_header_for_gossip_test(
+            &peer_node,
+            block.header().block_hash,
+            (**block.header()).clone(),
+        )?;
+        peer_node.gossip_enable();
+
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        peer_node.gossip_block_to_peers(block.header())?;
+        peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
+
+        let outcome =
+            read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx)
+                .await;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::ShadowTransactionInvalid(msg) if msg.contains("EVM payload parent")),
+            "block whose EVM payload builds on another EVM block should be rejected",
+        );
+    }
+
+    // 3. Invalid Reth block hash in Irys block header (swapped to another valid EVM payload)
+    {
+        let block_prod_strategy = ProductionStrategy {
             inner: peer_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
+        };
 
-    peer_node.gossip_disable();
-    let (block, eth_payload) = block_prod_strategy
-        .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
-        .await?
-        .unwrap();
+        peer_node.gossip_disable();
+        let (block, eth_payload) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        let (_block, eth_payload_other) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        assert_ne!(
+            eth_payload.block().header().hash_slow(),
+            eth_payload_other.block().header().hash_slow(),
+            "eth payloads must have different hashes"
+        );
 
-    insert_block_header_for_gossip_test(
-        &peer_node,
-        block.header().block_hash,
-        (**block.header()).clone(),
-    )?;
+        let mut irys_block = (**block.header()).clone();
+        irys_block.evm_block_hash = eth_payload_other.block().header().hash_slow();
+        peer_signer.sign_block_header(&mut irys_block)?;
+        insert_block_header_for_gossip_test(&peer_node, irys_block.block_hash, irys_block.clone())?;
+        let irys_block = Arc::new(irys_block);
+        peer_node.gossip_enable();
 
-    peer_node.gossip_enable();
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        peer_node.gossip_block_to_peers(&irys_block)?;
+        peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
+        peer_node.gossip_eth_block_to_peers(eth_payload_other.block())?;
 
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    peer_node.gossip_block_to_peers(block.header())?;
-    let eth_block = eth_payload.block();
-    peer_node.gossip_eth_block_to_peers(eth_block)?;
+        let outcome =
+            read_block_from_state(&genesis_node.node_ctx, &irys_block.block_hash, event_rx).await;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
+            "block with invalid reth hash should be rejected",
+        );
+    }
 
-    let outcome =
-        read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx).await;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
-        "block with misaligned shadow transactions should be rejected",
-    );
+    // 4. Shadow txs in different order (MUST run before misalignment so submit_txs.len() == 2)
+    {
+        struct EvilBlockProdStrategy {
+            pub prod: ProductionStrategy,
+        }
+
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilBlockProdStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+
+            async fn create_evm_block(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                perv_evm_block: &reth_ethereum_primitives::Block,
+                mempool: &irys_actors::block_producer::MempoolTxsBundle,
+                block_reward: BlockRewardSplit,
+                timestamp_ms: UnixTimestampMs,
+                solution_hash: H256,
+                reward_address: irys_types::IrysAddress,
+            ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
+            {
+                let mut tampered_mempool = mempool.clone();
+                assert_eq!(tampered_mempool.submit_txs.len(), 2);
+                tampered_mempool.submit_txs.reverse();
+                self.prod
+                    .create_evm_block(
+                        prev_block_header,
+                        perv_evm_block,
+                        &tampered_mempool,
+                        block_reward,
+                        timestamp_ms,
+                        solution_hash,
+                        reward_address,
+                    )
+                    .await
+            }
+        }
+
+        let _extra_tx_a = peer_node
+            .post_publish_data_tx(&peer_signer, b"Hello, world!".to_vec())
+            .await?;
+        let _extra_tx_b = peer_node
+            .post_publish_data_tx(&peer_signer, b"Hello, Irys!".to_vec())
+            .await?;
+
+        let block_prod_strategy = EvilBlockProdStrategy {
+            prod: ProductionStrategy {
+                inner: peer_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+
+        peer_node.gossip_disable();
+        let (block, eth_payload) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        insert_block_header_for_gossip_test(
+            &peer_node,
+            block.header().block_hash,
+            (**block.header()).clone(),
+        )?;
+        peer_node.gossip_enable();
+
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        peer_node.gossip_block_to_peers(block.header())?;
+        peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
+
+        let outcome =
+            read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx)
+                .await;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
+            "block with reordered shadow transactions should be rejected",
+        );
+    }
+
+    // 5. Shadow txs misalignment (extra tx in EVM block not accounted for in Irys block)
+    {
+        struct EvilBlockProdStrategy {
+            pub prod: ProductionStrategy,
+            pub extra_tx: DataTransactionHeader,
+        }
+
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilBlockProdStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+
+            async fn create_evm_block(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                perv_evm_block: &reth_ethereum_primitives::Block,
+                mempool: &irys_actors::block_producer::MempoolTxsBundle,
+                block_reward: BlockRewardSplit,
+                timestamp_ms: UnixTimestampMs,
+                solution_hash: H256,
+                reward_address: irys_types::IrysAddress,
+            ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
+            {
+                let mut tampered_mempool = mempool.clone();
+                tampered_mempool.submit_txs.push(self.extra_tx.clone());
+                self.prod
+                    .create_evm_block(
+                        prev_block_header,
+                        perv_evm_block,
+                        &tampered_mempool,
+                        block_reward,
+                        timestamp_ms,
+                        solution_hash,
+                        reward_address,
+                    )
+                    .await
+            }
+        }
+
+        let extra_tx = peer_node
+            .post_publish_data_tx(&peer_signer, b"Hello, extra!".to_vec())
+            .await?;
+
+        let block_prod_strategy = EvilBlockProdStrategy {
+            extra_tx: extra_tx.header,
+            prod: ProductionStrategy {
+                inner: peer_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+
+        peer_node.gossip_disable();
+        let (block, eth_payload) = block_prod_strategy
+            .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
+            .await?
+            .unwrap();
+        insert_block_header_for_gossip_test(
+            &peer_node,
+            block.header().block_hash,
+            (**block.header()).clone(),
+        )?;
+        peer_node.gossip_enable();
+
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        peer_node.gossip_block_to_peers(block.header())?;
+        peer_node.gossip_eth_block_to_peers(eth_payload.block())?;
+
+        let outcome =
+            read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx)
+                .await;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
+            "block with misaligned shadow transactions should be rejected",
+        );
+    }
 
     peer_node.stop().await;
     genesis_node.stop().await;
@@ -430,118 +435,16 @@ async fn heavy_block_shadow_txs_misalignment_block_rejected() -> eyre::Result<()
     Ok(())
 }
 
-// This test reverses the order of transactions when creating the EVM block compared to their order in the Irys block.
-// The assertion will fail (block will be discarded) because transaction ordering must be preserved between
-// the Irys and EVM blocks to ensure deterministic state transitions and proper validation.
-// "heavy3_" prefix: requires 3 CI threads (see .config/nextest.toml)
+/// Consolidated single-node block validation anchor double-check and term-tx reinclusion test.
+/// Covers:
+/// 1. Data tx with stale anchor rejected by block discovery
+/// 1b. Term ledger txs (OneYear, ThirtyDay) with stale anchor rejected by block discovery
+/// 2. Commitment tx with stale anchor rejected by block discovery
+/// 3. Publish tx with stale ingress proof anchor rejected by block discovery
+/// 4. Edge-case ingress proof anchored at `current_height - tx_anchor_expiry` accepted (inclusive range)
+/// 5. Term tx reinclusion past prior-inclusion walk (`max(tx_anchor_expiry_depth, block_tree_depth)`) rejected
 #[test_log::test(tokio::test)]
-async fn heavy_block_shadow_txs_different_order_of_txs() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn create_evm_block(
-            &self,
-            prev_block_header: &IrysBlockHeader,
-            perv_evm_block: &reth_ethereum_primitives::Block,
-            mempool: &irys_actors::block_producer::MempoolTxsBundle,
-            block_reward: BlockRewardSplit,
-            timestamp_ms: UnixTimestampMs,
-            solution_hash: H256,
-            reward_address: irys_types::IrysAddress,
-        ) -> Result<(EthBuiltPayload, U256), irys_actors::block_producer::BlockProductionError>
-        {
-            // NOTE: We reverse the order of txs, this means
-            // that during validation the irys block txs will not match the
-            // reth block txs
-            let mut tampered_mempool = mempool.clone();
-            assert_eq!(tampered_mempool.submit_txs.len(), 2);
-            tampered_mempool.submit_txs.reverse();
-            self.prod
-                .create_evm_block(
-                    prev_block_header,
-                    perv_evm_block,
-                    &tampered_mempool,
-                    block_reward,
-                    timestamp_ms,
-                    solution_hash,
-                    reward_address,
-                )
-                .await
-        }
-    }
-
-    // Configure a test network with accelerated epochs (2 blocks per epoch)
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    // speeds up POA
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let peer_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&peer_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    let peer_node = genesis_node
-        .testing_peer_with_assignments(&peer_signer)
-        .await?;
-    let _extra_tx_a = peer_node
-        .post_publish_data_tx(&peer_signer, "Hello, world!".as_bytes().to_vec())
-        .await?;
-    let _extra_tx_b = peer_node
-        .post_publish_data_tx(&peer_signer, "Hello, Irys!".as_bytes().to_vec())
-        .await?;
-
-    // produce an invalid block
-    let block_prod_strategy = EvilBlockProdStrategy {
-        prod: ProductionStrategy {
-            inner: peer_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    peer_node.gossip_disable();
-    let (block, eth_payload) = block_prod_strategy
-        .fully_produce_new_block(solution_context(&peer_node.node_ctx).await?)
-        .await?
-        .unwrap();
-    insert_block_header_for_gossip_test(
-        &peer_node,
-        block.header().block_hash,
-        (**block.header()).clone(),
-    )?;
-    peer_node.gossip_enable();
-
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    peer_node.gossip_block_to_peers(block.header())?;
-    let eth_block = eth_payload.block();
-    peer_node.gossip_eth_block_to_peers(eth_block)?;
-
-    let outcome =
-        read_block_from_state(&genesis_node.node_ctx, &block.header().block_hash, event_rx).await;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
-        "block with reordered shadow transactions should be rejected",
-    );
-
-    peer_node.stop().await;
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Result<()> {
+async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> eyre::Result<()> {
     // SAFETY: test code; env var set before other threads spawn.
     unsafe {
         std::env::set_var(
@@ -571,6 +474,8 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         }
     }
     let seconds_to_wait = 30;
+    let tx_anchor_expiry_depth = 3;
+    let block_tree_depth = 8;
 
     let mut config = NodeConfig::testing()
         .with_consensus(|consensus| {
@@ -578,11 +483,8 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
             consensus.epoch.num_blocks_in_epoch = 3;
             consensus.block_migration_depth = 1;
-            consensus.mempool.tx_anchor_expiry_depth = 3;
-            // Commitments now have their own (longer) anchor window; pin it to the
-            // same tight bound as data txs here so the genesis-anchored commitment
-            // in sub-case 2 is genuinely too old, exercising validation's
-            // commitment-anchor double-check.
+            consensus.block_tree_depth = block_tree_depth;
+            consensus.mempool.tx_anchor_expiry_depth = tx_anchor_expiry_depth;
             consensus.mempool.commitment_anchor_expiry_depth = 3;
             consensus.mempool.ingress_proof_anchor_expiry_depth = 5;
             consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
@@ -590,17 +492,12 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         .with_genesis_peer_discovery_timeout(1000);
 
     let genesis_signer = config.signer();
-    let peer_signer = config.new_random_signer();
+    let term_signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&term_signer]);
 
-    // Start the genesis node and wait for packing
-    config.fund_genesis_accounts(vec![&peer_signer]);
     let genesis_node = IrysNodeTest::new_genesis(config.clone())
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
-
-    let peer_node = genesis_node
-        .testing_peer_with_assignments(&peer_signer)
-        .await?;
 
     let chunks = vec![[10; 32], [20; 32], [30; 32]];
     let mut data: Vec<u8> = Vec::new();
@@ -609,8 +506,8 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
     }
 
     let genesis_hash = genesis_node.get_block_by_height(0).await?.block_hash;
+    genesis_node.mine_blocks(3).await?;
 
-    // Get price from the API
     let price_info = genesis_node
         .get_data_price(irys_types::DataLedger::Publish, data.len() as u64)
         .await
@@ -639,11 +536,8 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         genesis_signer.address(),
     )
     .await;
-
     genesis_signer.sign_commitment(&mut commitment_tx_old)?;
 
-    // now we generate an ingress proof anchored to the genesis block
-    // this should be too old, and should be rejected by the API.
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.data_root,
@@ -652,10 +546,8 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         genesis_hash,
     )?;
 
-    // submit old tx via gossip
-
+    // Submit old txs via gossip
     let (tx, rx) = tokio::sync::oneshot::channel();
-    // ingest as gossip
     genesis_node
         .node_ctx
         .service_senders
@@ -665,11 +557,9 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             tx,
         ))
         .map_err(|_| eyre::eyre!("failed to send mempool message"))?;
-    // Ignore possible ingestion errors in tests
     rx.await??;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    // ingest as gossip
     genesis_node
         .node_ctx
         .service_senders
@@ -679,28 +569,21 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             tx,
         ))
         .map_err(|_| eyre::eyre!("failed to send mempool message"))?;
-    // Ignore possible ingestion errors in tests
     rx.await??;
 
-    // submit the correctly anchored data tx
+    // Submit the correctly anchored data tx
     genesis_node.ingest_data_tx(data_tx.header.clone()).await?;
-
     genesis_node
         .wait_for_mempool(data_tx.header.id, seconds_to_wait)
         .await?;
 
-    // ensure we are past the 5-block anchor depth for ingress proofs
-    // the txs we injected above never get included in these blocks
-    // as get best mempool txs is too smart for that ;)
+    // Mine to height 6 (past the 5-block anchor depth for ingress proofs)
     genesis_node
         .mine_blocks(
             6_usize.saturating_sub(genesis_node.get_canonical_chain_height().await as usize),
         )
         .await?;
 
-    peer_node.wait_until_height(6, seconds_to_wait).await?;
-
-    // the tx should still be in the mempool
     genesis_node
         .wait_for_mempool(old_data_tx.header.id, seconds_to_wait)
         .await?;
@@ -782,7 +665,6 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             .unwrap();
 
         genesis_node.gossip_enable();
-        // The tx must be in the term ledger, or the Submit check alone would reject it.
         assert!(
             block.header().data_ledgers[ledger]
                 .tx_ids
@@ -840,7 +722,7 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         })
     ));
 
-    // 3.) publish tx with incorrectly anchored ingress proof (publish txs don't get their anchor re-validated)
+    // 3.) publish tx with incorrectly anchored ingress proof
     {
         let mut lck = block_prod_strategy.txs.lock().unwrap();
         *lck = MempoolTxs {
@@ -879,33 +761,14 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         })
     ));
 
-    // 4.) edge case: ingress proof anchored at min_tx_anchor_height - 1
-    // this regression tests for a bug where an anchor at exactly (current_height - tx_anchor_expiry_depth)
-    // fails validation because the logic used to collect the set of valid anchor block hashes is exclusive instead of inclusive.
-
-    // Setup:
-    // - current_height: obtained from genesis_node.get_canonical_chain_height()
-    // - When validating a block at height (current_height + 1):
-    //   - min_tx_anchor_height = (current_height + 1) - tx_anchor_expiry
-    //   - min_ingress_proof_anchor_height = (current_height + 1) - ingress_anchor_expiry
-    //   - valid tx anchors from block tree: current_height down to min_tx_anchor_height (inclusive)
-    //   - bt_finished_height = min_tx_anchor_height - 1
-    //   - valid ingress anchors from block index: for height in [min_ingress_proof_anchor_height, bt_finished_height)
-    //   - MISSING: bt_finished_height itself <- this is the bug
-    //   - edge_case_height = current_height - tx_anchor_expiry (which equals min_tx_anchor_height)
-    //
-    // An ingress proof anchored at edge_case_height used to fail validation due to exclusive range logic.
-    // After the fix, the range is inclusive, so edge_case_height must be valid.
-
+    // 4.) edge case: ingress proof anchored at current_height - tx_anchor_expiry (inclusive range)
     let current_height = genesis_node.get_canonical_chain_height().await;
-
     let tx_anchor_expiry = config.consensus_config().mempool.tx_anchor_expiry_depth as u64;
     let ingress_anchor_expiry = config
         .consensus_config()
         .mempool
         .ingress_proof_anchor_expiry_depth as u64;
 
-    // Edge-case anchor height that used to be excluded; after the inclusive fix it must be valid.
     let edge_case_height = current_height - tx_anchor_expiry;
     let edge_case_block = genesis_node.get_block_by_height(edge_case_height).await?;
 
@@ -918,7 +781,6 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         edge_case_height
     );
 
-    // new txs
     let fresh_submit_tx = genesis_signer.create_publish_transaction(
         vec![99; 96],
         genesis_node.get_anchor().await?,
@@ -935,7 +797,6 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
     )?;
     let fresh_publish_tx = genesis_signer.sign_transaction(fresh_publish_tx)?;
 
-    // create an ingress proof anchored at the edge case height
     let edge_case_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         fresh_publish_tx.header.data_root,
@@ -944,19 +805,11 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         edge_case_block.block_hash,
     )?;
 
-    info!(
-        "created ingress proof ID {} with anchor at height {} (anchor block hash: {})",
-        edge_case_ingress_proof.id(),
-        edge_case_height,
-        edge_case_block.block_hash
-    );
-
     {
         let mut lck = block_prod_strategy.txs.lock().unwrap();
-        // set MempoolTxs
         *lck = MempoolTxs {
             commitment_tx: vec![],
-            submit_tx: vec![fresh_submit_tx.header.clone()], // Include submit to trigger first loop
+            submit_tx: vec![fresh_submit_tx.header.clone()],
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![fresh_publish_tx.header.clone()],
                 proofs: Some(IngressProofsList(vec![edge_case_ingress_proof])),
@@ -971,6 +824,7 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         .fully_produce_new_block_candidate(solution_context(&genesis_node.node_ctx).await?)
         .await?
         .unwrap();
+    genesis_node.gossip_enable();
 
     let preval_res = block_prod_strategy
         .inner()
@@ -979,8 +833,6 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
         .await;
 
     debug!("validation result: {:?}", preval_res);
-
-    // the bug would manifest as an InvalidAnchor error here
     if matches!(
         preval_res,
         Err(BlockDiscoveryError::InvalidAnchor {
@@ -991,7 +843,6 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
             anchor: _
         })
     ) {
-        info!("bug detected! this is now a regression test, panicking");
         eyre::bail!(
             "REGRESSION: An ingress proof with a valid anchor is now causing block production to fail. edge case height: {}, block production result: {:?}",
             &edge_case_height,
@@ -1002,75 +853,33 @@ async fn spiky_heavy_ensure_block_validation_double_checks_anchors() -> eyre::Re
     } else {
         warn!("got a different error than expected: {:?}", preval_res);
         eyre::bail!(
-            "unexpected error, expected BlockDiscoveryError::InvalidAnchor, got {:?}",
+            "unexpected error, expected Ok or InvalidAnchor, got {:?}",
             &preval_res
         );
     }
 
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// A term tx that is already included must not be included again once the
-// prior-inclusion walk (`max(tx_anchor_expiry_depth, block_tree_depth)` blocks)
-// no longer reaches the first inclusion. Term txs have no finalized-index
-// fallback below the walk, so the anchor bound alone stops a second `term_fee` charge.
-#[test_log::test(tokio::test)]
-async fn heavy_term_tx_reinclusion_past_inclusion_walk_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub txs: Mutex<MempoolTxs>,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn fetch_best_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<MempoolTxs, irys_actors::tx_selector::TxSelectorError> {
-            Ok(self.txs.lock().unwrap().clone())
-        }
-    }
-
-    let seconds_to_wait = 30;
-    let tx_anchor_expiry_depth = 3;
-    let block_tree_depth = 8;
-    let mut config = NodeConfig::testing().with_consensus(|consensus| {
-        consensus.chunk_size = 32;
-        consensus.mempool.tx_anchor_expiry_depth = tx_anchor_expiry_depth;
-        consensus.block_tree_depth = block_tree_depth;
-        consensus.block_migration_depth = 1;
-    });
-    let signer = config.new_random_signer();
-    config.fund_genesis_accounts(vec![&signer]);
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // Include one tx per term ledger through the normal mempool path.
+    // 5.) Term tx reinclusion past prior-inclusion walk must be rejected
     let mut term_txs = Vec::new();
     for (ledger, fill) in [(DataLedger::OneYear, 11_u8), (DataLedger::ThirtyDay, 22_u8)] {
-        let data = vec![fill; 96];
-        let price = node.get_data_price(ledger, data.len() as u64).await?;
-        let tx = signer.create_transaction_with_fees(
-            data,
-            node.get_anchor().await?,
+        let term_data = vec![fill; 96];
+        let price = genesis_node
+            .get_data_price(ledger, term_data.len() as u64)
+            .await?;
+        let tx = term_signer.create_transaction_with_fees(
+            term_data,
+            genesis_node.get_anchor().await?,
             ledger,
             BoundedFee::new(price.term_fee),
             None,
         )?;
-        let tx = signer.sign_transaction(tx)?;
-        node.ingest_data_tx(tx.header.clone()).await?;
-        node.wait_for_mempool(tx.header.id, seconds_to_wait).await?;
+        let tx = term_signer.sign_transaction(tx)?;
+        genesis_node.ingest_data_tx(tx.header.clone()).await?;
+        genesis_node
+            .wait_for_mempool(tx.header.id, seconds_to_wait)
+            .await?;
         term_txs.push((ledger, tx.header));
     }
-    let inclusion_block = node.mine_block().await?;
+    let inclusion_block = genesis_node.mine_block().await?;
     for (ledger, tx) in &term_txs {
         assert!(
             inclusion_block.data_ledgers[*ledger]
@@ -1082,16 +891,13 @@ async fn heavy_term_tx_reinclusion_past_inclusion_walk_rejected() -> eyre::Resul
         );
     }
 
-    // Mine until the walk from the next block no longer reaches the inclusion block.
     let walk_depth = u64::from(tx_anchor_expiry_depth).max(block_tree_depth);
-    node.mine_blocks(walk_depth as usize + 1).await?;
+    genesis_node.mine_blocks(walk_depth as usize + 1).await?;
 
     for (ledger, tx) in &term_txs {
-        let block_prod_strategy = EvilBlockProdStrategy {
-            prod: ProductionStrategy {
-                inner: node.node_ctx.block_producer_inner.clone(),
-            },
-            txs: Mutex::new(MempoolTxs {
+        {
+            let mut lck = block_prod_strategy.txs.lock().unwrap();
+            *lck = MempoolTxs {
                 commitment_tx: vec![],
                 submit_tx: vec![],
                 publish_tx: PublishLedgerWithTxs::default(),
@@ -1105,15 +911,15 @@ async fn heavy_term_tx_reinclusion_past_inclusion_walk_rejected() -> eyre::Resul
                 } else {
                     vec![]
                 },
-            }),
-        };
+            };
+        }
 
-        node.gossip_disable();
+        genesis_node.gossip_disable();
         let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-            .fully_produce_new_block_candidate(solution_context(&node.node_ctx).await?)
+            .fully_produce_new_block_candidate(solution_context(&genesis_node.node_ctx).await?)
             .await?
             .unwrap();
-        node.gossip_enable();
+        genesis_node.gossip_enable();
 
         assert!(
             block.header().height > inclusion_block.height + walk_depth,
@@ -1144,7 +950,7 @@ async fn heavy_term_tx_reinclusion_past_inclusion_walk_rejected() -> eyre::Resul
         );
     }
 
-    node.stop().await;
+    genesis_node.stop().await;
 
     Ok(())
 }

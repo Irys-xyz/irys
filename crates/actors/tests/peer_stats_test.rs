@@ -111,80 +111,103 @@ async fn test_completion_time_tracking() {
 #[test]
 async fn test_bandwidth_window_functionality() {
     let mut window = BandwidthWindow::new(Duration::from_secs(2));
+    let mut now = Instant::now();
 
     // Initially no bytes transferred
-    assert_eq!(window.bytes_per_second(), 0);
+    assert_eq!(window.bytes_per_second_at(now), 0);
 
     // Add some bytes
-    window.add_bytes(CHUNK_SIZE);
+    window.add_bytes_at(CHUNK_SIZE, now);
 
-    // Give a small delay to ensure elapsed time calculation works
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Advance time to ensure elapsed time calculation works
+    now += Duration::from_millis(100);
 
     // Should have some throughput now
-    let throughput = window.bytes_per_second();
+    let throughput = window.bytes_per_second_at(now);
     assert!(throughput > 0);
 
     // Add more bytes within the window
-    window.add_bytes(CHUNK_SIZE * 2);
+    window.add_bytes_at(CHUNK_SIZE * 2, now);
 
     // Throughput should reflect total bytes added
-    let new_throughput = window.bytes_per_second();
+    let new_throughput = window.bytes_per_second_at(now);
     assert!(new_throughput >= throughput);
 }
 
 #[test]
 async fn test_bandwidth_window_expiration() {
     let mut window = BandwidthWindow::new(Duration::from_millis(500));
+    let mut now = Instant::now();
 
     // Add bytes
-    window.add_bytes(CHUNK_SIZE);
+    window.add_bytes_at(CHUNK_SIZE, now);
 
-    // Give a small delay to establish elapsed time
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Advance time to establish elapsed time
+    now += Duration::from_millis(100);
 
-    let initial_throughput = window.bytes_per_second();
+    let initial_throughput = window.bytes_per_second_at(now);
     assert!(initial_throughput > 0);
 
-    // Wait for window to expire
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Advance past window expiration
+    now += Duration::from_millis(600);
 
     // Old data should have expired, throughput should be 0 or very low
-    let expired_throughput = window.bytes_per_second();
+    let expired_throughput = window.bytes_per_second_at(now);
     assert!(expired_throughput < initial_throughput);
 
     // Adding new bytes should create fresh throughput measurement
-    window.add_bytes(CHUNK_SIZE * 2);
+    window.add_bytes_at(CHUNK_SIZE * 2, now);
 
-    // Give small delay for calculation
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Advance slightly for calculation
+    now += Duration::from_millis(50);
 
-    let fresh_throughput = window.bytes_per_second();
+    let fresh_throughput = window.bytes_per_second_at(now);
     assert!(fresh_throughput > 0);
 }
 
 #[test]
 async fn test_bandwidth_window_buckets() {
     let mut window = BandwidthWindow::new(Duration::from_secs(3));
+    let mut now = Instant::now();
 
     // Add bytes in different time periods
-    window.add_bytes(CHUNK_SIZE);
+    window.add_bytes_at(CHUNK_SIZE, now);
 
-    // Wait for new bucket
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    window.add_bytes(CHUNK_SIZE * 2);
+    // Advance to new bucket
+    now += Duration::from_millis(1100);
+    window.add_bytes_at(CHUNK_SIZE * 2, now);
+    let mid_time = now;
 
-    // Wait for another new bucket
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    window.add_bytes(CHUNK_SIZE);
+    // Advance to another new bucket
+    now += Duration::from_millis(1100);
+    window.add_bytes_at(CHUNK_SIZE, now);
 
-    // Should have throughput that accounts for all buckets within the window
-    let total_throughput = window.bytes_per_second();
-    assert!(total_throughput > 0);
+    // Should have throughput that accounts for all buckets within the window:
+    // 4 * CHUNK_SIZE across exactly 2.2s elapsed since the oldest bucket.
+    let total_throughput = window.bytes_per_second_at(now);
+    let expected_bps = ((4 * CHUNK_SIZE) as f64 / 2.2) as u64;
+    assert_eq!(total_throughput, expected_bps);
 
-    // The throughput should be roughly (CHUNK_SIZE + CHUNK_SIZE*2 + CHUNK_SIZE) / time_elapsed
-    // but we'll just verify it's reasonable
-    assert!(total_throughput >= CHUNK_SIZE); // At minimum should be chunk_size per second
+    // Querying at an earlier timestamp must ignore buckets recorded after `now`.
+    let expected_mid_bps = ((3 * CHUNK_SIZE) as f64 / 1.1) as u64;
+    assert_eq!(window.bytes_per_second_at(mid_time), expected_mid_bps);
+}
+
+#[test]
+async fn test_bandwidth_window_out_of_order_write() {
+    let mut window = BandwidthWindow::new(Duration::from_secs(10));
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t0 + Duration::from_secs(2);
+
+    window.add_bytes_at(100, t0);
+    window.add_bytes_at(200, t2);
+    // Out-of-order write at t1 must land in a t1 bucket (not merge into t2),
+    // so querying at t1 observes both t0 and t1 while excluding t2.
+    window.add_bytes_at(400, t1);
+
+    assert_eq!(window.bytes_per_second_at(t1), 500);
+    assert_eq!(window.bytes_per_second_at(t2), 350);
 }
 
 #[test]
@@ -218,33 +241,35 @@ async fn test_health_score_calculation() {
 #[test]
 async fn test_throughput_stability_detection() {
     let mut stats = create_test_peer_stats();
+    let mut now = Instant::now();
 
     // Initially should not be stable (no data)
-    assert!(!stats.is_throughput_stable());
+    assert!(!stats.is_throughput_stable_at(now));
 
     // Add consistent throughput data with some spacing to establish windows
     for i in 0..10 {
         stats.record_request_started();
         let chunk_record = create_chunk_time_record(100); // Consistent timing
-        stats.record_request_completed(chunk_record);
+        stats.record_request_completed_at(chunk_record, now);
 
-        // Add delay every few iterations to establish different time windows
+        // Advance time every few iterations to establish different time windows
         if i % 3 == 0 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            now += Duration::from_millis(200);
         }
     }
 
     // After establishing some data across time windows, check stability
-    let is_stable = stats.is_throughput_stable();
+    let is_stable = stats.is_throughput_stable_at(now);
     assert!(is_stable);
 }
 
 #[test]
 async fn test_throughput_improvement_detection() {
     let mut stats = create_test_peer_stats();
+    let mut now = Instant::now();
 
     // Initially should not be improving (no baseline)
-    assert!(!stats.is_throughput_improving());
+    assert!(!stats.is_throughput_improving_at(now));
 
     // Establish a baseline in the medium/long-term windows with slower completions
     // We need to space these out over a longer period to ensure they establish
@@ -252,15 +277,15 @@ async fn test_throughput_improvement_detection() {
     for _ in 0..5 {
         stats.record_request_started();
         let chunk_record = create_chunk_time_record(200); // Slower
-        stats.record_request_completed(chunk_record);
+        stats.record_request_completed_at(chunk_record, now);
 
         // Space out requests significantly to establish different time windows
         // We need gaps large enough that the later "fast" requests won't be
         // averaged with these early "slow" requests in the short-term window
-        tokio::time::sleep(Duration::from_millis(2500)).await; // 2.5 seconds between requests
+        now += Duration::from_millis(2500); // 2.5 seconds between requests
     }
 
-    // At this point we've taken ~12.5 seconds, so the medium-term window
+    // At this point we've simulated ~12.5 seconds, so the medium-term window
     // should have a good baseline of slow requests
 
     // Now add much faster completions to the short-term window
@@ -268,19 +293,19 @@ async fn test_throughput_improvement_detection() {
     for _ in 0..5 {
         stats.record_request_started();
         let chunk_record = create_chunk_time_record(50); // Much faster
-        stats.record_request_completed(chunk_record);
+        stats.record_request_completed_at(chunk_record, now);
 
-        // Small delay between fast requests
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Small advance between fast requests
+        now += Duration::from_millis(100);
     }
 
-    // Give a moment for the windows to update
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Advance slightly for the windows to update
+    now += Duration::from_millis(100);
 
     // Debug the actual throughput values
-    let short = stats.short_term_bandwidth_bps();
-    let medium = stats.medium_term_bandwidth_bps();
-    let long = stats.long_term_bandwidth_bps();
+    let short = stats.short_term_bandwidth_bps_at(now);
+    let medium = stats.medium_term_bandwidth_bps_at(now);
+    let long = stats.long_term_bandwidth_bps_at(now);
 
     println!("Throughput values:");
     println!("  Short term (10s): {} bytes/s", short);
@@ -288,7 +313,7 @@ async fn test_throughput_improvement_detection() {
     println!("  Long term (300s): {} bytes/s", long);
 
     // Check improvement detection
-    let is_improving = stats.is_throughput_improving();
+    let is_improving = stats.is_throughput_improving_at(now);
     println!("  Is improving: {}", is_improving);
 
     // Now we should see improvement since recent performance (fast requests)
@@ -431,21 +456,22 @@ async fn test_large_chunk_size_scenario() {
 #[test]
 async fn test_multi_window_bandwidth_tracking() {
     let mut stats = create_test_peer_stats();
+    let mut now = Instant::now();
 
     // Add data to establish different bandwidth measurements across windows
     for _ in 0..10 {
         stats.record_request_started();
         let chunk_record = create_chunk_time_record(100);
-        stats.record_request_completed(chunk_record);
+        stats.record_request_completed_at(chunk_record, now);
 
-        // Add small delays to distribute across time
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Advance time to distribute across time
+        now += Duration::from_millis(50);
     }
 
     // All bandwidth windows should have some throughput
-    let short_term = stats.short_term_bandwidth_bps();
-    let medium_term = stats.medium_term_bandwidth_bps();
-    let long_term = stats.long_term_bandwidth_bps();
+    let short_term = stats.short_term_bandwidth_bps_at(now);
+    let medium_term = stats.medium_term_bandwidth_bps_at(now);
+    let long_term = stats.long_term_bandwidth_bps_at(now);
 
     // All should be non-zero if we have recent activity
     assert!(short_term > 0);
@@ -457,17 +483,18 @@ async fn test_multi_window_bandwidth_tracking() {
 async fn delivered_bytes_ramp_a_256kib_peer_to_the_sweep_ceiling() {
     const CHUNK: u64 = 256 * 1024;
     let mut stats = PeerStats::new(100, CHUNK, DEFAULT_TIMEOUT);
+    let mut now = Instant::now();
     // Enough bytes that a few seconds of scheduling still clears the ramp.
     for _ in 0..800 {
         stats.record_request_started();
-        stats.record_request_completed(create_chunk_time_record(100));
+        stats.record_request_completed_at(create_chunk_time_record(100), now);
     }
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(stats.short_term_bandwidth_bps() > 0);
+    now += Duration::from_millis(20);
+    assert!(stats.short_term_bandwidth_bps_at(now) > 0);
     assert!(
-        stats.available_concurrency() >= 40,
+        stats.available_concurrency_at(now) >= 40,
         "available {}, max {}",
-        stats.available_concurrency(),
+        stats.available_concurrency_at(now),
         stats.max_concurrency
     );
 }

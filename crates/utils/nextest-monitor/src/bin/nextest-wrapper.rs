@@ -7,8 +7,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -153,11 +153,15 @@ fn main() -> std::io::Result<()> {
     // Ctrl+C sends SIGINT, which we leave unhandled (default: terminate),
     // so user interrupts don't get false-flagged as timeouts.
     let sigterm_received = Arc::new(AtomicBool::new(false));
+    // Register the async-signal-safe flag alongside `Signals` so `sigterm_received`
+    // is set immediately on delivery — even if the child exits and `signals_handle.close()`
+    // races ahead of the watcher thread reading from `signals.forever()`.
     #[cfg(unix)]
-    {
-        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&sigterm_received))
-            .expect("failed to register SIGTERM handler");
-    }
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&sigterm_received))
+        .expect("failed to register SIGTERM flag handler");
+    #[cfg(unix)]
+    let signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM])
+        .expect("failed to register SIGTERM handler");
 
     let exit_code = run_with_monitoring(MonitorConfig {
         binary,
@@ -170,6 +174,8 @@ fn main() -> std::io::Result<()> {
         test_name,
         heap_profile,
         sigterm_received,
+        #[cfg(unix)]
+        signals,
     })?;
 
     std::process::exit(exit_code);
@@ -186,6 +192,8 @@ struct MonitorConfig<'a> {
     test_name: Option<String>,
     heap_profile: bool,
     sigterm_received: Arc<AtomicBool>,
+    #[cfg(unix)]
+    signals: signal_hook::iterator::Signals,
 }
 
 /// Derive the heap profile output path from the test name.
@@ -226,6 +234,8 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
         test_name,
         heap_profile,
         sigterm_received,
+        #[cfg(unix)]
+        mut signals,
     } = config;
 
     #[cfg(feature = "heap-profile")]
@@ -324,73 +334,113 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
         )
     };
 
+    struct EagerTimeoutState {
+        finished: bool,
+        eager_timeout_path: Option<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    struct CloseSignalsOnDrop(signal_hook::iterator::Handle);
+
+    #[cfg(unix)]
+    impl Drop for CloseSignalsOnDrop {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
     // Path of the eager timeout entry, set when SIGTERM is first detected.
-    // Deleted after the final entry is successfully written so downstream
-    // analysis never sees two entries for the same test.
-    let mut eager_timeout_path: Option<PathBuf> = None;
+    // Synchronized with child exit so the watcher never writes after final stats
+    // cleanup begins.
+    let eager_state = Mutex::new(EagerTimeoutState {
+        finished: false,
+        eager_timeout_path: None,
+    });
 
-    let status = if monitoring_enabled {
-        // Initial delay to let the process start before first CPU sample
-        thread::sleep(Duration::from_millis(10));
+    #[cfg(unix)]
+    let signals_handle = signals.handle();
 
-        loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None => {
-                    if eager_timeout_path.is_none() && sigterm_received.load(Ordering::Relaxed) {
-                        match write_eager_timeout() {
-                            Ok(path) => eager_timeout_path = Some(path),
-                            Err(e) => eprintln!(
-                                "warning: failed to write eager timeout entry after SIGTERM: {e}"
-                            ),
-                        }
+    let status = std::thread::scope(|scope| -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        let _close_signals = CloseSignalsOnDrop(signals_handle.clone());
+        #[cfg(unix)]
+        let sigterm_watcher = scope.spawn(|| {
+            if signals.forever().next().is_some() {
+                sigterm_received.store(true, Ordering::Release);
+                let mut state = eager_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.finished && state.eager_timeout_path.is_none() {
+                    match write_eager_timeout() {
+                        Ok(path) => state.eager_timeout_path = Some(path),
+                        Err(e) => eprintln!(
+                            "warning: failed to write eager timeout entry after SIGTERM: {e}"
+                        ),
                     }
-
-                    let elapsed_ms = start_instant.elapsed().as_millis() as u64;
-
-                    if let Some(ref mut cpu_mon) = cpu_monitor {
-                        let cpu_threads = cpu_mon.sample();
-                        cpu_samples.push(CpuSample {
-                            elapsed_ms,
-                            cpu_threads,
-                        });
-                    }
-
-                    if let Some(ref mem_mon) = memory_monitor {
-                        let rss_bytes = mem_mon.sample();
-                        memory_samples.push(MemorySample {
-                            elapsed_ms,
-                            rss_bytes,
-                        });
-                    }
-
-                    thread::sleep(sample_interval);
                 }
             }
-        }
-    } else {
-        // Poll instead of blocking on wait() so we can detect SIGTERM and
-        // write an eager timeout entry before a potential SIGKILL.
-        loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None => {
-                    if eager_timeout_path.is_none() && sigterm_received.load(Ordering::Relaxed) {
-                        match write_eager_timeout() {
-                            Ok(path) => eager_timeout_path = Some(path),
-                            Err(e) => eprintln!(
-                                "warning: failed to write eager timeout entry after SIGTERM: {e}"
-                            ),
+        });
+
+        let wait_result = if monitoring_enabled {
+            // Initial delay to let the process start before first CPU sample
+            thread::sleep(Duration::from_millis(10));
+
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {
+                        let elapsed_ms = start_instant.elapsed().as_millis() as u64;
+
+                        if let Some(ref mut cpu_mon) = cpu_monitor {
+                            let cpu_threads = cpu_mon.sample();
+                            cpu_samples.push(CpuSample {
+                                elapsed_ms,
+                                cpu_threads,
+                            });
                         }
+
+                        if let Some(ref mem_mon) = memory_monitor {
+                            let rss_bytes = mem_mon.sample();
+                            memory_samples.push(MemorySample {
+                                elapsed_ms,
+                                rss_bytes,
+                            });
+                        }
+
+                        thread::sleep(sample_interval);
                     }
-                    thread::sleep(sample_interval);
+                    Err(e) => break Err(e),
                 }
             }
+        } else {
+            // Block directly on child.wait() when resource sampling is disabled;
+            // the SIGTERM watcher thread handles eager timeout reporting.
+            child.wait()
+        };
+
+        {
+            let mut state = eager_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.finished = true;
         }
-    };
+        #[cfg(unix)]
+        {
+            signals_handle.close();
+            if let Err(panic) = sigterm_watcher.join() {
+                eprintln!("warning: SIGTERM watcher thread panicked: {panic:?}");
+            }
+        }
+
+        wait_result
+    })?;
 
     let duration_ms = start_instant.elapsed().as_millis() as u64;
-    let timed_out = sigterm_received.load(Ordering::Relaxed);
+    let timed_out = sigterm_received.load(Ordering::Acquire);
+    let eager_timeout_path = eager_state
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .eager_timeout_path;
     let exit_code = status.code();
     let passed = !timed_out && exit_code == Some(0);
 

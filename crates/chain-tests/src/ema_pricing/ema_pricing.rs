@@ -8,7 +8,7 @@ use rust_decimal_macros::dec;
 /// When no oracles are configured, block production should still succeed by
 /// carrying forward the genesis/parent block's oracle price.
 #[test_log::test(tokio::test)]
-async fn heavy_test_block_production_without_oracles_uses_parent_price() -> eyre::Result<()> {
+async fn test_block_production_without_oracles_uses_parent_price() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
     config.oracles = vec![];
 
@@ -44,7 +44,7 @@ fn get_block(
 }
 
 #[test_log::test(tokio::test)]
-async fn test_genesis_ema_price_is_respected_for_2_intervals() -> eyre::Result<()> {
+async fn test_genesis_ema_price_updates_after_second_interval() -> eyre::Result<()> {
     // setup
     let price_adjustment_interval = 3;
     let mut config = NodeConfig::testing();
@@ -52,16 +52,17 @@ async fn test_genesis_ema_price_is_respected_for_2_intervals() -> eyre::Result<(
         config.consensus.get_mut(),
         price_adjustment_interval,
     );
+    //start node with modified config
     let ctx = IrysNodeTest::new_genesis(config).start().await;
-
-    // action
-    // we start at 1 because the genesis block is already mined
+    let genesis_price = ctx.node_ctx.config.consensus.genesis.genesis_price;
+    // (oracle price, EMA price)
+    let mut registered_prices = vec![(genesis_price, genesis_price)];
+    // mine 2 intervals - 1 blocks, verifying genesis EMA is respected throughout
     for expected_height in 1..(price_adjustment_interval * 2) {
         ctx.mine_block().await?;
         ctx.wait_until_height(expected_height, 10).await?;
         let header = ctx.get_block_by_height(expected_height).await?;
 
-        // Get the current EMA price from the block tree
         let (chain, ..) = get_canonical_chain(ctx.node_ctx.block_tree_guard.clone())
             .await
             .unwrap();
@@ -74,47 +75,20 @@ async fn test_genesis_ema_price_is_respected_for_2_intervals() -> eyre::Result<(
             .expect("EMA snapshot should exist for tip");
         let returned_ema_price = ema_snapshot.ema_for_public_pricing();
 
-        // assert each new block that we mine
         assert_eq!(header.height, expected_height);
         assert_eq!(
-            ctx.node_ctx.config.consensus.genesis.genesis_price, returned_ema_price,
+            genesis_price, returned_ema_price,
             "Genesis price not respected for the expected duration"
         );
         assert_ne!(
-            ctx.node_ctx.config.consensus.genesis.genesis_price, header.oracle_irys_price,
+            genesis_price, header.oracle_irys_price,
             "Expected the header to contain new & unique oracle irys price"
         );
         assert_ne!(
-            ctx.node_ctx.config.consensus.genesis.genesis_price, header.ema_irys_price,
+            genesis_price, header.ema_irys_price,
             "Expected the header to contain new & unique EMA irys price"
         );
-    }
 
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_test_genesis_ema_price_updates_after_second_interval() -> eyre::Result<()> {
-    // setup
-    let price_adjustment_interval = 3;
-    let mut config = NodeConfig::testing();
-    crate::utils::set_ema_price_adjustment_interval(
-        config.consensus.get_mut(),
-        price_adjustment_interval,
-    );
-    //start node with modified config
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    // (oracle price, EMA price)
-    let mut registered_prices = vec![(
-        ctx.node_ctx.config.consensus.genesis.genesis_price,
-        ctx.node_ctx.config.consensus.genesis.genesis_price,
-    )];
-    // mine 6 blocks
-    for expected_height in 1..(price_adjustment_interval * 2) {
-        ctx.mine_block().await?;
-        ctx.wait_until_height(expected_height, 10).await?;
-        let header = ctx.get_block_by_height(expected_height).await?;
         registered_prices.push((header.oracle_irys_price, header.ema_irys_price));
     }
 
@@ -142,7 +116,7 @@ async fn heavy_test_genesis_ema_price_updates_after_second_interval() -> eyre::R
         "expected the 7th block to be mined (height = 6)"
     );
     assert_ne!(
-        ctx.node_ctx.config.consensus.genesis.genesis_price, returned_ema_price,
+        genesis_price, returned_ema_price,
         "After the second interval we no longer use the genesis price"
     );
     assert_eq!(
@@ -155,7 +129,7 @@ async fn heavy_test_genesis_ema_price_updates_after_second_interval() -> eyre::R
 }
 
 #[test_log::test(tokio::test)]
-async fn heavy_test_oracle_price_too_high_gets_capped() -> eyre::Result<()> {
+async fn test_oracle_price_too_high_gets_capped() -> eyre::Result<()> {
     // setup
     let price_adjustment_interval = 3;
     let token_price_safe_range = Amount::percentage(dec!(0.1)).unwrap();

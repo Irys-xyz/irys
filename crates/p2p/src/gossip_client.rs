@@ -296,6 +296,8 @@ pub struct GossipClient {
     hydrate_pass: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
     /// Peers whose `chunk_announce` route 404'd, until [`ANNOUNCE_UNSUPPORTED_TTL`].
     announce_unsupported: Arc<DashMap<IrysPeerId, std::time::Instant>>,
+    /// Base backoff for rate-limited push/announce retries.
+    push_backpressure_backoff: Duration,
 }
 
 /// What a `/gossip/health` probe learned about a peer.
@@ -432,7 +434,15 @@ impl GossipClient {
             hydrate_cursor: Arc::new(AtomicUsize::new(0)),
             hydrate_pass: Arc::new(tokio::sync::Mutex::new(None)),
             announce_unsupported: Arc::default(),
+            push_backpressure_backoff: PUSH_BACKPRESSURE_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_push_backpressure_backoff(mut self, backoff: Duration) -> Self {
+        self.push_backpressure_backoff = backoff;
+        self
     }
 
     pub fn internal_client(&self) -> &Client {
@@ -1481,7 +1491,7 @@ impl GossipClient {
                 return result;
             }
             let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(PUSH_BACKPRESSURE_BACKOFF.saturating_mul(shift)).await;
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -1972,7 +1982,7 @@ impl GossipClient {
                 return result;
             }
             let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(PUSH_BACKPRESSURE_BACKOFF.saturating_mul(shift)).await;
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -2140,7 +2150,7 @@ impl GossipClient {
                 return outcome;
             }
             let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(PUSH_BACKPRESSURE_BACKOFF.saturating_mul(shift)).await;
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -4703,11 +4713,11 @@ mod tests {
 
         /// Longer than the rate-limit backoff, so a push that takes the last
         /// half-open trial cannot refill that window before the test checks.
-        const PUSH_TRIAL_COOLDOWN: Duration = Duration::from_secs(3);
+        const PUSH_TRIAL_COOLDOWN: Duration = Duration::from_millis(100);
 
         /// Ordinary admission waits out the open cooldown. `begin_probe` does not.
         async fn wait_out_open_cooldown() {
-            tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(500)).await;
+            tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(20)).await;
         }
 
         /// Two recovery trials. `begin_probe` spends the first after the open
@@ -4728,6 +4738,7 @@ mod tests {
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
             )
+            .with_push_backpressure_backoff(Duration::from_millis(5))
         }
 
         /// Answers every push with `RateLimited` and counts the requests.
@@ -5326,8 +5337,8 @@ mod tests {
         #[tokio::test]
         async fn test_mock_server_with_delay_functionality() {
             // Test that new_with_delay creates servers with appropriate delays
-            let fast_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 100);
-            let slow_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 2000);
+            let fast_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 20);
+            let slow_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 200);
 
             let client = reqwest::Client::new();
 
@@ -5339,11 +5350,11 @@ mod tests {
 
             assert!(fast_response.is_ok(), "Fast server should respond");
             assert!(
-                fast_duration >= Duration::from_millis(100),
-                "Fast server should have at least 100ms delay"
+                fast_duration >= Duration::from_millis(20),
+                "Fast server should have at least 20ms delay"
             );
             assert!(
-                fast_duration < Duration::from_millis(500),
+                fast_duration < Duration::from_millis(200),
                 "Fast server should respond quickly"
             );
 
@@ -5355,8 +5366,8 @@ mod tests {
 
             assert!(slow_response.is_ok(), "Slow server should respond");
             assert!(
-                slow_duration >= Duration::from_secs(2),
-                "Slow server should have at least 2s delay"
+                slow_duration >= Duration::from_millis(200),
+                "Slow server should have at least 200ms delay"
             );
         }
     }

@@ -47,4 +47,4 @@ jobs:
           # specs; the slow_ prefix in their names carries the 180s nextest
           # kill budget from .config/nextest.toml.
           cargo nextest run -p irys-chain-tests --run-ignored all --no-fail-fast \
-            -E 'test(slow_heavy_vdf_reanchor_after_boundary_crossing_reorg)'
+            -E 'test(spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg)'

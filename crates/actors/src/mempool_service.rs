@@ -3276,16 +3276,21 @@ mod lock_contention_tests {
     #[tokio::test]
     async fn read_returns_lock_contention_when_writer_holds_lock_too_long() {
         let mempool = Arc::new(ShortTimeoutMempool::new());
-        let timeout = Duration::from_millis(50);
+        let timeout = Duration::from_millis(10);
+        let acquired = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
 
         let holder_inner = mempool.inner.clone();
+        let holder_acquired = acquired.clone();
+        let holder_release = release.clone();
         let holder = tokio::spawn(async move {
             let _w = holder_inner.write().await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            holder_acquired.notify_one();
+            holder_release.notified().await;
         });
 
-        // Yield enough for the holder to acquire the write lock.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Wait until the holder actually holds the write lock.
+        acquired.notified().await;
 
         let started = Instant::now();
         let result = mempool.read(timeout).await;
@@ -3302,6 +3307,7 @@ mod lock_contention_tests {
             elapsed
         );
 
+        release.notify_one();
         holder.await.unwrap();
     }
 
@@ -3309,15 +3315,20 @@ mod lock_contention_tests {
     #[tokio::test]
     async fn write_returns_lock_contention_when_reader_holds_lock_too_long() {
         let mempool = Arc::new(ShortTimeoutMempool::new());
-        let timeout = Duration::from_millis(50);
+        let timeout = Duration::from_millis(10);
+        let acquired = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
 
         let holder_inner = mempool.inner.clone();
+        let holder_acquired = acquired.clone();
+        let holder_release = release.clone();
         let holder = tokio::spawn(async move {
             let _r = holder_inner.read().await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            holder_acquired.notify_one();
+            holder_release.notified().await;
         });
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        acquired.notified().await;
 
         // Hold a second reader so a writer cannot acquire the lock.
         let _blocker = mempool.inner.read().await;
@@ -3338,6 +3349,7 @@ mod lock_contention_tests {
         );
 
         drop(_blocker);
+        release.notify_one();
         holder.await.unwrap();
     }
 
@@ -3375,13 +3387,18 @@ mod lock_contention_tests {
         // signal_fatal_shutdown wiring; the production timeout itself is
         // tested by the dedicated read/write LockContention tests above.
         let inner = mempool_state.state.clone();
+        let acquired = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let holder_acquired = acquired.clone();
+        let holder_release = release.clone();
         let holder = tokio::spawn(async move {
             let _w = inner.write().await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            holder_acquired.notify_one();
+            holder_release.notified().await;
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        acquired.notified().await;
 
-        let timeout = Duration::from_millis(50);
+        let timeout = Duration::from_millis(10);
         let attempt = tokio::time::timeout(timeout, mempool_state.state.read()).await;
         if attempt.is_err() {
             mempool_state.signal_fatal_shutdown("read");
@@ -3391,6 +3408,7 @@ mod lock_contention_tests {
             token.is_cancelled(),
             "shutdown token must be cancelled on contention"
         );
+        release.notify_one();
         holder.await.unwrap();
     }
 

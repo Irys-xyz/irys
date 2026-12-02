@@ -366,6 +366,7 @@ fn run_teed(
 
     remove_ring_env_vars(cmd!(sh, "bash -c {full}"))
         .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "0")
         .env("NEXTEST_MONITOR_OUTPUT", stats_base)
         .env("NEXTEST_MONITOR_CPU", "0")
         .env("NEXTEST_MONITOR_MEMORY", "0")
@@ -409,7 +410,9 @@ fn run_isolated(
         // Same target set as phases 1 and 2: without these, a workspace with
         // `default-members` searches only those members and the filter matches nothing.
         "--workspace",
-        "--all-targets",
+        "--lib",
+        "--bins",
+        "--tests",
         "-E",
         &filter,
         "--test-threads",
@@ -558,9 +561,10 @@ pub fn run_flaky(sh: &Shell, opts: FlakyOptions) -> eyre::Result<()> {
     run_recorded(
         cmd!(
             sh,
-            "cargo nextest run --workspace --tests --all-targets --no-run --cargo-message-format json-render-diagnostics"
+            "cargo nextest run --workspace --lib --bins --tests --no-run --cargo-message-format json-render-diagnostics"
         )
-        .env("RUST_BACKTRACE", "1"),
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "0"),
         "flaky",
     )?;
 
@@ -618,8 +622,9 @@ pub fn run_flaky(sh: &Shell, opts: FlakyOptions) -> eyre::Result<()> {
             let log_path = run_dir.join(format!("phase1/iter-{i}/output.log"));
 
             let mut tail = vec![
+                "--lib".to_string(),
+                "--bins".to_string(),
                 "--tests".to_string(),
-                "--all-targets".to_string(),
                 "--no-fail-fast".to_string(),
                 "--retries".to_string(),
                 "0".to_string(),
@@ -722,8 +727,9 @@ pub fn run_flaky(sh: &Shell, opts: FlakyOptions) -> eyre::Result<()> {
                 "nextest".to_string(),
                 "run".to_string(),
                 "--workspace".to_string(),
+                "--lib".to_string(),
+                "--bins".to_string(),
                 "--tests".to_string(),
-                "--all-targets".to_string(),
                 "--no-fail-fast".to_string(),
                 "--retries".to_string(),
                 "0".to_string(),

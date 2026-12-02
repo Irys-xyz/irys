@@ -35,292 +35,22 @@ async fn post_thirty_day(
     Ok(())
 }
 
-/// Verify that OneYear and ThirtyDay term ledgers expire at different rates
-/// based on their distinct epoch_length values from the Cascade hardfork config.
-///
-/// With one_year_epoch_length=8 and thirty_day_epoch_length=2 (both using 2-block epochs):
-/// - ThirtyDay data expires after 2×2 = 4 blocks
-/// - OneYear data expires after 8×2 = 16 blocks
-///
-/// At the mid-point boundary, ThirtyDay slots should be expiring while OneYear slots
-/// remain active. At the late boundary, OneYear slots should also expire.
+/// Consolidated Cascade term-ledger expiry lifecycle test covering:
+/// 1. Distinct OneYear (8 epochs) and ThirtyDay (2 epochs) expiry rates & non-negative treasury.
+/// 2. Spanning tx head/tail last-write anchoring and partial-frontier survival.
+/// 3. Rescue write on an aged partial slot: `fee_set == actual_set` and `recycled ⊆ blocked`.
+/// 4. Second expiry with prior-expired surplus: `recycled == {1}`, `blocked == {0, 1}`,
+///    `blocked.len() > recycled.len()`, and surplus slots are `is_expired`.
 #[test_log::test(tokio::test)]
-async fn heavy_cascade_term_ledger_expiry_respects_distinct_epoch_lengths() -> eyre::Result<()> {
+async fn heavy_cascade_term_ledger_expiry_lifecycle() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2_u64;
-    let activation_height = num_blocks_in_epoch; // used as mining target
+    let activation_height = num_blocks_in_epoch;
     let one_year_epoch_length = 8_u64; // expires after 8×2 = 16 blocks
     let thirty_day_epoch_length = 2_u64; // expires after 2×2 = 4 blocks
     let chunk_size = 32_u64;
     let num_chunks_in_partition = 10_u64;
-
-    let mut config = NodeConfig::testing().with_consensus(|c| {
-        c.block_migration_depth = 1;
-        c.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-        c.chunk_size = chunk_size;
-        c.num_chunks_in_partition = num_chunks_in_partition;
-        c.hardforks.cascade = Some(Cascade {
-            activation_timestamp: UnixTimestamp::from_secs(0),
-            one_year_epoch_length,
-            thirty_day_epoch_length,
-            annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
-        });
-    });
-
-    let signer = config.new_random_signer();
-    config.fund_genesis_accounts(vec![&signer]);
-
-    // Pre-configure 5 storage submodules so there are enough partitions for
-    // all 4 data ledgers (Publish, Submit, OneYear, ThirtyDay). The default
-    // of 3 isn't enough — the last slot in a ledger never expires, so we
-    // need partitions assigned to non-last slots for expiry to produce
-    // ExpiringPartitionInfo entries.
-    let test_node = IrysNodeTest::new_genesis(config);
-    StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 5)?;
-    let ctx = test_node.start_and_wait_for_packing("test", 30).await;
-
-    // Mine past the Cascade activation height
-    while ctx.get_canonical_chain_height().await <= activation_height {
-        ctx.mine_block().await?;
-    }
-
-    let data = vec![9_u8; 96]; // 3 chunks of 32 bytes
-    let data_size = data.len() as u64;
-
-    // Post 4 OneYear txs (12 chunks → 2 slots: slot 0 full, slot 1 partial)
-    // Use unique data per tx to avoid duplicate tx ids
-    for i in 0_u8..4 {
-        let mut tx_data = data.clone();
-        tx_data[0] = i;
-        let price = ctx.get_data_price(DataLedger::OneYear, data_size).await?;
-        let tx = signer.create_transaction_with_fees(
-            tx_data,
-            ctx.get_anchor().await?,
-            DataLedger::OneYear,
-            BoundedFee::new(price.term_fee),
-            None,
-        )?;
-        let tx = signer.sign_transaction(tx)?;
-        ctx.ingest_data_tx(tx.header.clone()).await?;
-        ctx.wait_for_mempool(tx.header.id, 30).await?;
-    }
-
-    // Post 4 ThirtyDay txs (12 chunks → 2 slots: slot 0 full, slot 1 partial)
-    for i in 0_u8..4 {
-        let mut tx_data = data.clone();
-        tx_data[0] = 100 + i;
-        let price = ctx.get_data_price(DataLedger::ThirtyDay, data_size).await?;
-        let tx = signer.create_transaction_with_fees(
-            tx_data,
-            ctx.get_anchor().await?,
-            DataLedger::ThirtyDay,
-            BoundedFee::new(price.term_fee),
-            None,
-        )?;
-        let tx = signer.sign_transaction(tx)?;
-        ctx.ingest_data_tx(tx.header.clone()).await?;
-        ctx.wait_for_mempool(tx.header.id, 30).await?;
-    }
-
-    // Mine a block to include all the term txs
-    let inclusion_block = ctx.mine_block().await?;
-    let inclusion_height = inclusion_block.height;
-
-    // Track treasury balance — it should increase when term txs are included
-    // (95% of each term_fee goes to treasury) and must never go negative.
-    let treasury_after_inclusion = inclusion_block.treasury;
-    tracing::info!(
-        "Treasury after inclusion block {}: {}",
-        inclusion_height,
-        treasury_after_inclusion
-    );
-    assert!(
-        treasury_after_inclusion > U256::zero(),
-        "Treasury should be positive after term tx inclusion (got {})",
-        treasury_after_inclusion
-    );
-
-    let thirty_day_expiry_blocks = thirty_day_epoch_length * num_blocks_in_epoch;
-    let one_year_expiry_blocks = one_year_epoch_length * num_blocks_in_epoch;
-
-    // Mine to the epoch boundary where ThirtyDay expires but OneYear does not
-    let mid_boundary = next_epoch_boundary(
-        inclusion_height + thirty_day_expiry_blocks,
-        num_blocks_in_epoch,
-    );
-    while ctx.get_canonical_chain_height().await < mid_boundary {
-        ctx.mine_block().await?;
-    }
-
-    // At mid_boundary, the epoch snapshot has already processed ThirtyDay expiry.
-    // Use expired_partition_infos (recorded at snapshot creation) and
-    // get_first_unexpired_slot_index to verify the differential expiry.
-    let mid_block = ctx.get_block_by_height(mid_boundary).await?;
-    let (mid_expired, mid_td_first, mid_oy_first) = {
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        let snapshot = tree
-            .get_epoch_snapshot(&mid_block.block_hash)
-            .expect("epoch snapshot should exist at mid boundary");
-        let expired = snapshot.expired_partition_infos.clone().unwrap_or_default();
-        (
-            expired,
-            snapshot.get_first_unexpired_slot_index(DataLedger::ThirtyDay),
-            snapshot.get_first_unexpired_slot_index(DataLedger::OneYear),
-        )
-    };
-
-    // Verify treasury never went negative through the mid-boundary mining.
-    // Check every block from inclusion to mid_boundary.
-    for h in (inclusion_height + 1)..=mid_boundary {
-        let block = ctx.get_block_by_height(h).await?;
-        assert!(
-            block.treasury >= U256::zero(),
-            "Treasury must never go negative (height={}, treasury={})",
-            h,
-            block.treasury
-        );
-    }
-    let mid_treasury = mid_block.treasury;
-    tracing::info!(
-        "Treasury at mid-boundary {}: {}",
-        mid_boundary,
-        mid_treasury
-    );
-
-    // ThirtyDay partitions should have been expired at this boundary
-    assert!(
-        mid_expired
-            .iter()
-            .any(|p| p.ledger_id == DataLedger::ThirtyDay),
-        "expected ThirtyDay partitions expired at height {}, expired: {:?}",
-        mid_boundary,
-        mid_expired
-    );
-    // OneYear should NOT have expired yet
-    assert!(
-        !mid_expired
-            .iter()
-            .any(|p| p.ledger_id == DataLedger::OneYear),
-        "OneYear should not expire yet at height {}",
-        mid_boundary
-    );
-    // ThirtyDay's first unexpired slot should have advanced past OneYear's
-    assert!(
-        mid_td_first > mid_oy_first,
-        "ThirtyDay should advance first unexpired slot before OneYear (td={}, oy={})",
-        mid_td_first,
-        mid_oy_first
-    );
-
-    // Mine to the epoch boundary where OneYear also expires
-    let late_boundary = next_epoch_boundary(
-        inclusion_height + one_year_expiry_blocks,
-        num_blocks_in_epoch,
-    );
-    while ctx.get_canonical_chain_height().await < late_boundary {
-        ctx.mine_block().await?;
-    }
-
-    let late_block = ctx.get_block_by_height(late_boundary).await?;
-    let (late_expired, late_td_first, late_oy_first) = {
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        let snapshot = tree
-            .get_epoch_snapshot(&late_block.block_hash)
-            .expect("epoch snapshot should exist at late boundary");
-        let expired = snapshot.expired_partition_infos.clone().unwrap_or_default();
-        (
-            expired,
-            snapshot.get_first_unexpired_slot_index(DataLedger::ThirtyDay),
-            snapshot.get_first_unexpired_slot_index(DataLedger::OneYear),
-        )
-    };
-
-    // Verify treasury never went negative through the late-boundary mining.
-    for h in (mid_boundary + 1)..=late_boundary {
-        let block = ctx.get_block_by_height(h).await?;
-        assert!(
-            block.treasury >= U256::zero(),
-            "Treasury must never go negative (height={}, treasury={})",
-            h,
-            block.treasury
-        );
-    }
-    let late_treasury = late_block.treasury;
-    tracing::info!(
-        "Treasury at late-boundary {}: {}",
-        late_boundary,
-        late_treasury
-    );
-
-    // OneYear partitions should now have expired
-    assert!(
-        late_expired
-            .iter()
-            .any(|p| p.ledger_id == DataLedger::OneYear),
-        "expected OneYear partitions expired at height {}, expired: {:?}",
-        late_boundary,
-        late_expired
-    );
-    assert!(
-        late_oy_first > mid_oy_first,
-        "OneYear first unexpired slot should advance (before={}, after={})",
-        mid_oy_first,
-        late_oy_first
-    );
-    assert!(
-        late_td_first >= mid_td_first,
-        "ThirtyDay should remain at least as expired as before (before={}, after={})",
-        mid_td_first,
-        late_td_first
-    );
-
-    ctx.stop().await;
-    Ok(())
-}
-
-/// Verify last-write expiry for a transaction that SPANS a slot boundary, and
-/// that the two slots it occupies expire independently and correctly — i.e. the
-/// spanning tx is never *under*-retained ("half a tx expiring early").
-///
-/// A tx's data is a contiguous chunk range; when it crosses the slot boundary
-/// `C` it occupies the head slot N (where it starts) and the tail slot N+1. The
-/// touch refreshes `last_height` on every slot the epoch's chunk window covers,
-/// so at write time BOTH halves get the same `last_height`. Because `total_chunks`
-/// is monotonic, the head slot then *freezes* at the write epoch (it can never
-/// receive more data), while the tail keeps filling in later epochs.
-///
-/// Scenario (num_blocks_in_epoch=2, thirty_day_epoch_length=2 -> expiry after
-/// 4 blocks; slot size C = 10 chunks):
-/// 1. Epoch E_a: write 4 txs × 3 chunks = 12 chunks. They fill slot 0 (chunks
-///    0-9) and spill into slot 1 (chunks 10-11). The 4th tx (chunks 9,10,11)
-///    SPANS the slot 0/1 boundary: it starts in slot 0 (head) and ends in slot 1
-///    (tail). Allocation also adds extra slots so neither slot 0 nor slot 1 is
-///    the protected last slot. Both slot 0 and slot 1 get `last_height = E_a`.
-/// 2. Epoch E_b (> E_a): write 1 more tx × 3 chunks into slot 1 (chunks 12-14).
-///    Only slot 1 is touched -> `last_height = E_b`. Slot 0 (head) stays at E_a,
-///    proving the head's retention is NOT coupled to later tail writes.
-/// 3. At E_a + 4: the head slot 0 expires — exactly `epoch_length` after the
-///    spanning tx was written (full retention honored, not premature) — while the
-///    tail slot 1 is still ALIVE (its last write was E_b). The spanning tx's two
-///    slots expire at different times; the head governs the tx's readable life.
-/// 4. At E_b + 4: the tail slot 1 STILL does not expire — it is the partially
-///    written frontier slot (15/20 chunks), and only fully-written slots may
-///    expire: chunk offsets are cumulative, so expiring the frontier slot would
-///    strand every tx later appended into its remainder (non-promotable forever,
-///    never settled).
-/// 5. Epoch E_c: 5 more chunks fill slot 1 exactly (total 20). A full
-///    `epoch_length` after that write, at E_c + 4, slot 1 finally expires.
-///
-/// Without the last-write fix slot 0 would keep its genesis `last_height` and be
-/// expired well before E_a + 4 — so this test fails on `master`.
-#[test_log::test(tokio::test)]
-async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
-    let num_blocks_in_epoch = 2_u64;
-    let activation_height = num_blocks_in_epoch;
-    let one_year_epoch_length = 8_u64;
-    let thirty_day_epoch_length = 2_u64; // expires 2×2 = 4 blocks after last write
-    let chunk_size = 32_u64;
-    let num_chunks_in_partition = 10_u64; // slot size C = 10 chunks
     let expiry_blocks = thirty_day_epoch_length * num_blocks_in_epoch; // 4
+    let one_year_expiry_blocks = one_year_epoch_length * num_blocks_in_epoch; // 16
 
     let mut config = NodeConfig::testing().with_consensus(|c| {
         c.block_migration_depth = 1;
@@ -339,11 +69,9 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
     config.fund_genesis_accounts(vec![&signer]);
 
     let test_node = IrysNodeTest::new_genesis(config);
-    StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 5)?;
+    StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 12)?;
     let ctx = test_node.start_and_wait_for_packing("test", 30).await;
 
-    // Reads (slot0_last_height, slot0_expired, slot1_last_height, slot1_expired,
-    // slot_count, first_unexpired) for the ThirtyDay ledger at `height`.
     async fn thirty_day_slots(
         ctx: &IrysNodeTest<irys_chain::IrysNodeCtx>,
         height: u64,
@@ -364,21 +92,90 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
         ))
     }
 
-    // Mine past the Cascade activation height.
+    async fn assert_fee_model_matches_recycle(
+        ctx: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+        e: u64,
+    ) -> eyre::Result<(
+        std::collections::BTreeSet<usize>,
+        std::collections::BTreeSet<usize>,
+    )> {
+        let epoch_block = ctx.get_block_by_height(e).await?;
+        let e_total = epoch_block
+            .data_ledgers
+            .iter()
+            .find(|dl| dl.ledger_id == DataLedger::ThirtyDay as u32)
+            .map(|dl| dl.total_chunks)
+            .unwrap_or(0);
+        let parent_block = ctx.get_block_by_height(e - 1).await?;
+        let parent_snap = {
+            let tree = ctx.node_ctx.block_tree_guard.read();
+            tree.get_epoch_snapshot(&parent_block.block_hash)
+                .expect("parent epoch snapshot")
+        };
+        let mut fee_set = parent_snap
+            .get_expiring_partition_info(e, DataLedger::ThirtyDay, e_total, ForBlock::active())
+            .into_iter()
+            .map(|p| p.slot_index)
+            .collect::<Vec<_>>();
+        fee_set.sort_unstable();
+        fee_set.dedup();
+
+        let mut actual_set = {
+            let tree = ctx.node_ctx.block_tree_guard.read();
+            let snap = tree
+                .get_epoch_snapshot(&epoch_block.block_hash)
+                .expect("epoch snapshot at E");
+            snap.expired_partition_infos
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.ledger_id == DataLedger::ThirtyDay)
+                .map(|p| p.slot_index)
+                .collect::<Vec<_>>()
+        };
+        actual_set.sort_unstable();
+        actual_set.dedup();
+
+        assert_eq!(
+            fee_set, actual_set,
+            "fee-distribution expiring set must equal actual recycle set at epoch E={e}"
+        );
+
+        let parent_total = parent_block.ledger_total_chunks(DataLedger::ThirtyDay);
+        let blocked: std::collections::BTreeSet<usize> = parent_snap
+            .get_all_expired_term_slot_indexes(
+                DataLedger::ThirtyDay,
+                e,
+                ForBlock::active(),
+                parent_total,
+            )
+            .into_iter()
+            .collect();
+        let recycled: std::collections::BTreeSet<usize> = actual_set.iter().copied().collect();
+        assert!(
+            recycled.is_subset(&blocked),
+            "every recycled slot must be in the non-promotability set: recycled={recycled:?} blocked={blocked:?}"
+        );
+        Ok((recycled, blocked))
+    }
+
+    // Mine past the Cascade activation height
     while ctx.get_canonical_chain_height().await <= activation_height {
         ctx.mine_block().await?;
     }
 
-    // --- Batch 1 @ E_a: 4 txs × 3 chunks = 12 chunks -> slot 0 (0-9) + slot 1
-    //     (10-11). The 4th tx (chunks 9,10,11) spans the slot 0/1 boundary. ---
+    // --- Batch 1 @ E_a: 4 OneYear txs (12 chunks) + 4 ThirtyDay txs (12 chunks ->
+    //     slot 0 full [0..10), slot 1 partial [10..12), 4th tx spans slot 0/1) ---
+    let data = vec![9_u8; 96]; // 3 chunks of 32 bytes
+    let data_size = data.len() as u64;
     for i in 0_u8..4 {
-        let mut tx_data = vec![9_u8; 96]; // 96 bytes / 32 = 3 chunks
+        let mut tx_data = data.clone();
         tx_data[0] = i;
-        let price = ctx.get_data_price(DataLedger::ThirtyDay, 96).await?;
+        let price = ctx.get_data_price(DataLedger::OneYear, data_size).await?;
         let tx = signer.create_transaction_with_fees(
             tx_data,
             ctx.get_anchor().await?,
-            DataLedger::ThirtyDay,
+            DataLedger::OneYear,
             BoundedFee::new(price.term_fee),
             None,
         )?;
@@ -386,8 +183,19 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
         ctx.ingest_data_tx(tx.header.clone()).await?;
         ctx.wait_for_mempool(tx.header.id, 30).await?;
     }
-    let h1 = ctx.mine_block().await?.height;
-    let epoch_a = next_epoch_boundary(h1, num_blocks_in_epoch);
+    for i in 0_u8..4 {
+        post_thirty_day(&ctx, &signer, 100 + i, 96).await?;
+    }
+
+    let inclusion_block = ctx.mine_block().await?;
+    let inclusion_height = inclusion_block.height;
+    assert!(
+        inclusion_block.treasury > U256::zero(),
+        "Treasury should be positive after term tx inclusion (got {})",
+        inclusion_block.treasury
+    );
+
+    let epoch_a = next_epoch_boundary(inclusion_height, num_blocks_in_epoch);
     while ctx.get_canonical_chain_height().await < epoch_a {
         ctx.mine_block().await?;
     }
@@ -396,42 +204,20 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
         thirty_day_slots(&ctx, epoch_a).await?;
     assert!(
         slot_count >= 3,
-        "expected slots 0 and 1 to both be non-last (slot_count={})",
-        slot_count
+        "expected slots 0 and 1 to both be non-last (slot_count={slot_count})"
     );
-    // The spanning tx bumps BOTH halves to the write epoch.
-    assert_eq!(
-        s0_la_a, epoch_a,
-        "head slot 0 last_height should be the write epoch E_a={}",
-        epoch_a
-    );
+    assert_eq!(s0_la_a, epoch_a, "head slot 0 last_height should be E_a");
     assert_eq!(
         s1_la_a, epoch_a,
-        "tail slot 1 last_height should be the write epoch E_a={} (spanning tx \
-         touched both halves)",
-        epoch_a
+        "tail slot 1 last_height should be E_a (spanning tx touched both halves)"
     );
     assert!(!s0_exp_a, "head slot 0 must not be expired at E_a");
 
-    // --- Batch 2 @ E_b (> E_a): 1 tx × 3 chunks into slot 1 (chunks 12-14) ---
+    // --- Batch 2 @ E_b (> E_a): 1 ThirtyDay tx (3 chunks -> 15/20 in slot 1) ---
     while ctx.get_canonical_chain_height().await <= epoch_a {
         ctx.mine_block().await?;
     }
-    {
-        let mut tx_data = vec![9_u8; 96];
-        tx_data[0] = 100;
-        let price = ctx.get_data_price(DataLedger::ThirtyDay, 96).await?;
-        let tx = signer.create_transaction_with_fees(
-            tx_data,
-            ctx.get_anchor().await?,
-            DataLedger::ThirtyDay,
-            BoundedFee::new(price.term_fee),
-            None,
-        )?;
-        let tx = signer.sign_transaction(tx)?;
-        ctx.ingest_data_tx(tx.header.clone()).await?;
-        ctx.wait_for_mempool(tx.header.id, 30).await?;
-    }
+    post_thirty_day(&ctx, &signer, 110, 96).await?;
     let h2 = ctx.mine_block().await?.height;
     let epoch_b = next_epoch_boundary(h2, num_blocks_in_epoch);
     assert!(
@@ -443,82 +229,101 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
     }
 
     let (s0_la_b, _, s1_la_b, _, _, _) = thirty_day_slots(&ctx, epoch_b).await?;
-    // Head slot froze at E_a; the later tail write must NOT extend the head.
     assert_eq!(
         s0_la_b, epoch_a,
-        "head slot 0 must stay frozen at E_a={} after a later tail write (got {})",
-        epoch_a, s0_la_b
+        "head slot 0 must stay frozen at E_a after a later tail write"
     );
     assert_eq!(
         s1_la_b, epoch_b,
-        "tail slot 1 should advance to its last-write epoch E_b={}",
-        epoch_b
+        "tail slot 1 should advance to its last-write epoch E_b"
     );
 
-    // --- Check 1 @ E_a + 4: head expires (full retention from its write), tail
-    //     survives. The spanning tx's two slots expire at DIFFERENT times. ---
-    let head_expiry = epoch_a + expiry_blocks;
-    while ctx.get_canonical_chain_height().await < head_expiry {
+    // --- Check 1 @ E_a + 4 (mid_boundary): slot 0 expires, ThirtyDay expires before OneYear ---
+    let mid_boundary = epoch_a + expiry_blocks;
+    while ctx.get_canonical_chain_height().await < mid_boundary {
         ctx.mine_block().await?;
     }
     let (_, s0_exp_mid, _, s1_exp_mid, _, first_unexpired_mid) =
-        thirty_day_slots(&ctx, head_expiry).await?;
+        thirty_day_slots(&ctx, mid_boundary).await?;
     assert!(
         s0_exp_mid,
-        "head slot 0 must expire exactly epoch_length after the spanning tx's \
-         write (E_a+{expiry_blocks}={head_expiry})"
+        "head slot 0 must expire at E_a+{expiry_blocks}={mid_boundary}"
     );
     assert!(
         !s1_exp_mid,
-        "tail slot 1 must still be ALIVE at E_a+{expiry_blocks} — its last write \
-         was E_b={epoch_b} (no half-tx premature loss; tail lingers)"
+        "tail slot 1 must still be ALIVE at E_a+{expiry_blocks}"
     );
-    assert_eq!(
-        first_unexpired_mid, 1,
-        "first-unexpired ThirtyDay slot should be 1 (head expired, tail alive)"
-    );
+    assert_eq!(first_unexpired_mid, 1);
 
-    // --- Check 2 @ E_b + 4: the tail slot 1 is the partially written frontier
-    //     slot (15/20 chunks), so it must NOT expire even a full window after
-    //     its last write — future appends land in its remainder, and expiring
-    //     it would strand them (non-promotable forever, never settled). ---
-    let tail_expiry = epoch_b + expiry_blocks;
-    while ctx.get_canonical_chain_height().await < tail_expiry {
+    let mid_block = ctx.get_block_by_height(mid_boundary).await?;
+    let (mid_expired, mid_td_first, mid_oy_first) = {
+        let tree = ctx.node_ctx.block_tree_guard.read();
+        let snapshot = tree
+            .get_epoch_snapshot(&mid_block.block_hash)
+            .expect("epoch snapshot at mid boundary");
+        (
+            snapshot.expired_partition_infos.clone().unwrap_or_default(),
+            snapshot.get_first_unexpired_slot_index(DataLedger::ThirtyDay),
+            snapshot.get_first_unexpired_slot_index(DataLedger::OneYear),
+        )
+    };
+    for h in (inclusion_height + 1)..=mid_boundary {
+        let block = ctx.get_block_by_height(h).await?;
+        assert!(
+            block.treasury >= U256::zero(),
+            "Treasury must never go negative (height={h})"
+        );
+    }
+    assert!(
+        mid_expired
+            .iter()
+            .any(|p| p.ledger_id == DataLedger::ThirtyDay),
+        "expected ThirtyDay partitions expired at height {mid_boundary}"
+    );
+    assert!(
+        !mid_expired
+            .iter()
+            .any(|p| p.ledger_id == DataLedger::OneYear),
+        "OneYear should not expire yet at height {mid_boundary}"
+    );
+    assert!(
+        mid_td_first > mid_oy_first,
+        "ThirtyDay should advance first unexpired slot before OneYear (td={mid_td_first}, oy={mid_oy_first})"
+    );
+    let _ = assert_fee_model_matches_recycle(&ctx, mid_boundary).await?;
+
+    // --- Check 2 @ E_b + 4: partial frontier slot 1 (15/20) must NOT expire ---
+    let tail_partial_check = epoch_b + expiry_blocks;
+    while ctx.get_canonical_chain_height().await < tail_partial_check {
         ctx.mine_block().await?;
     }
     let (_, _, _, s1_exp_late, _, first_unexpired_late) =
-        thirty_day_slots(&ctx, tail_expiry).await?;
+        thirty_day_slots(&ctx, tail_partial_check).await?;
     assert!(
         !s1_exp_late,
-        "the partially written frontier slot 1 must NOT expire at \
-         E_b+{expiry_blocks}={tail_expiry} — only fully-written slots may expire"
+        "partially written frontier slot 1 must NOT expire at E_b+{expiry_blocks}={tail_partial_check}"
     );
-    assert_eq!(
-        first_unexpired_late, 1,
-        "first-unexpired ThirtyDay slot should stay 1 while the frontier slot \
-         remains partially written (got {first_unexpired_late})"
-    );
+    assert_eq!(first_unexpired_late, 1);
 
-    // --- Batch 3 @ E_c: 2 + 3 chunks fill slot 1 exactly (chunks 15-19,
-    //     total 20). Because slot 1 never expired, the touch refreshes its
-    //     expiry clock to E_c. ---
-    for (marker, bytes) in [(101_u8, 64_usize), (102, 96)] {
-        let mut tx_data = vec![9_u8; bytes];
-        tx_data[0] = marker;
-        let price = ctx
-            .get_data_price(DataLedger::ThirtyDay, bytes as u64)
-            .await?;
-        let tx = signer.create_transaction_with_fees(
-            tx_data,
-            ctx.get_anchor().await?,
-            DataLedger::ThirtyDay,
-            BoundedFee::new(price.term_fee),
-            None,
-        )?;
-        let tx = signer.sign_transaction(tx)?;
-        ctx.ingest_data_tx(tx.header.clone()).await?;
-        ctx.wait_for_mempool(tx.header.id, 30).await?;
+    // --- Rescue write @ E_b + 6: write 3 chunks (15 -> 18/20) into aged slot 1;
+    //     verify fee_set == actual_set and recycled ⊆ blocked ---
+    let rescue_epoch = tail_partial_check + num_blocks_in_epoch;
+    while ctx.get_canonical_chain_height().await < rescue_epoch - 1 {
+        ctx.mine_block().await?;
     }
+    post_thirty_day(&ctx, &signer, 111, 96).await?;
+    while ctx.get_canonical_chain_height().await < rescue_epoch {
+        ctx.mine_block().await?;
+    }
+    let (_, _, s1_la_rescue, s1_exp_rescue, _, _) = thirty_day_slots(&ctx, rescue_epoch).await?;
+    assert!(!s1_exp_rescue);
+    assert_eq!(s1_la_rescue, rescue_epoch);
+    let _ = assert_fee_model_matches_recycle(&ctx, rescue_epoch).await?;
+
+    // --- Batch 3 @ E_c: write 6 chunks (64B = 2 chunks + 128B = 4 chunks) filling slot 1
+    //     [18..20) and spilling into slot 2 [20..24) ---
+    post_thirty_day(&ctx, &signer, 112, 64).await?;
+    post_thirty_day(&ctx, &signer, 113, 128).await?;
     let h3 = ctx.mine_block().await?.height;
     let epoch_c = next_epoch_boundary(h3, num_blocks_in_epoch);
     while ctx.get_canonical_chain_height().await < epoch_c {
@@ -529,14 +334,9 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
         !s1_exp_c,
         "slot 1 must still be alive at its fill epoch E_c"
     );
-    assert_eq!(
-        s1_la_c, epoch_c,
-        "surviving as the frontier slot lets the fill refresh slot 1's clock to \
-         E_c={epoch_c}"
-    );
+    assert_eq!(s1_la_c, epoch_c);
 
-    // --- Check 3 @ E_c + 4: now fully written, slot 1 expires a full window
-    //     after its last write. ---
+    // --- Check 3 @ E_c + 4: slot 1 recycles; slot 0 is prior-expired surplus in blocked ---
     let tail_expiry = epoch_c + expiry_blocks;
     while ctx.get_canonical_chain_height().await < tail_expiry {
         ctx.mine_block().await?;
@@ -545,62 +345,112 @@ async fn heavy_cascade_spanning_tx_last_write_expiry() -> eyre::Result<()> {
         thirty_day_slots(&ctx, tail_expiry).await?;
     assert!(
         s1_exp_final,
-        "once fully written, tail slot 1 must expire epoch_length after its \
-         last write (E_c+{expiry_blocks}={tail_expiry})"
+        "once fully written, tail slot 1 must expire at E_c+{expiry_blocks}={tail_expiry}"
     );
     assert!(
         first_unexpired_final > 1,
-        "first-unexpired ThirtyDay slot should advance past 1 once the filled \
-         tail expires (got {first_unexpired_final})"
+        "first-unexpired ThirtyDay slot should advance past 1 (got {first_unexpired_final})"
+    );
+
+    let (recycled, blocked) = assert_fee_model_matches_recycle(&ctx, tail_expiry).await?;
+    assert_eq!(
+        recycled,
+        std::collections::BTreeSet::from([1]),
+        "slot B(1) must be the sole newly-recycled slot at {tail_expiry} (got {recycled:?})"
+    );
+    assert!(
+        blocked.len() > recycled.len(),
+        "blocked set must strictly exceed recycle set: recycled={recycled:?} blocked={blocked:?}"
+    );
+    let parent_block = ctx.get_block_by_height(tail_expiry - 1).await?;
+    let parent_snap = {
+        let tree = ctx.node_ctx.block_tree_guard.read();
+        tree.get_epoch_snapshot(&parent_block.block_hash)
+            .expect("parent epoch snapshot")
+    };
+    let parent_slots = parent_snap.ledgers.get_slots(DataLedger::ThirtyDay);
+    for extra in blocked.difference(&recycled) {
+        assert!(
+            parent_slots[*extra].is_expired,
+            "blocked slot {extra} not in recycle set must be previously expired"
+        );
+    }
+    assert!(
+        blocked.contains(&0) && !recycled.contains(&0),
+        "slot A(0) must be in blocked surplus: recycled={recycled:?} blocked={blocked:?}"
+    );
+
+    // --- Late boundary: OneYear slot 0 expires ---
+    let late_boundary = next_epoch_boundary(
+        inclusion_height + one_year_expiry_blocks,
+        num_blocks_in_epoch,
+    );
+    while ctx.get_canonical_chain_height().await < late_boundary {
+        ctx.mine_block().await?;
+    }
+    let late_block = ctx.get_block_by_height(late_boundary).await?;
+    let (late_expired, late_td_first, late_oy_first) = {
+        let tree = ctx.node_ctx.block_tree_guard.read();
+        let snapshot = tree
+            .get_epoch_snapshot(&late_block.block_hash)
+            .expect("epoch snapshot at late boundary");
+        (
+            snapshot.expired_partition_infos.clone().unwrap_or_default(),
+            snapshot.get_first_unexpired_slot_index(DataLedger::ThirtyDay),
+            snapshot.get_first_unexpired_slot_index(DataLedger::OneYear),
+        )
+    };
+    for h in (mid_boundary + 1)..=late_boundary {
+        let block = ctx.get_block_by_height(h).await?;
+        assert!(
+            block.treasury >= U256::zero(),
+            "Treasury must never go negative (height={h})"
+        );
+    }
+    assert!(
+        late_expired
+            .iter()
+            .any(|p| p.ledger_id == DataLedger::OneYear),
+        "expected OneYear partitions expired at height {late_boundary}"
+    );
+    assert!(
+        late_oy_first > mid_oy_first,
+        "OneYear first unexpired slot should advance (before={mid_oy_first}, after={late_oy_first})"
+    );
+    assert!(
+        late_td_first >= mid_td_first,
+        "ThirtyDay should remain at least as expired (before={mid_td_first}, after={late_td_first})"
     );
 
     ctx.stop().await;
     Ok(())
 }
 
-/// Mid-chain Cascade activation: verify the Submit ledger's `last_height`
-/// maintenance transitions correctly *across* the activation epoch.
-///
-/// The Submit ledger is live before Cascade, with `last_height` frozen at
-/// allocation (the touch is gated off). This test pins the transition:
-/// 1. **Pre-activation:** writing Submit data does NOT advance slot 0's
-///    `last_height` — it stays at its genesis allocation height (0).
-/// 2. **Post-activation:** the touch runs, and a write advances `last_height`
-///    to the epoch that processes it, so expiry now counts from the last write.
-///
-/// Activation is performed via stop -> set `cascade.activation_timestamp = now`
-/// -> restart (the established mid-chain hardfork pattern, as in the Aurora
-/// tests). On replay the historical epoch blocks predate the activation
-/// timestamp so they stay pre-activation, while every newly mined epoch block
-/// is post-activation — deterministic, no wall-clock race.
-///
-/// Note: the first post-activation epoch re-anchors any Submit data whose
-/// cumulative-chunk delta lands in that epoch's window (the activation-straddle
-/// cohort). The touch never *retroactively* rescans slots already fully counted
-/// and dormant before activation — those keep their allocation-time
-/// `last_height` — but data still being counted around the boundary is picked
-/// up. This test therefore asserts the robust endpoints (frozen before, tracks
-/// the write after) rather than the exact straddle value.
-///
-/// A single, large partition keeps all the small Submit writes inside slot 0,
-/// which therefore stays the only (last) slot: protected from expiry, so its
-/// `last_height` can be observed cleanly across the boundary.
+/// Mid-chain Cascade activation transition and indexed term-ledger expiry:
+/// 1. Pre-activation (`cascade = None`): writing Submit chunks leaves `last_height = 0`
+///    and `active_ledgers = 2`, and pre-activation blocks make up > half the chain.
+/// 2. Stop -> set `cascade.activation_timestamp = tip + 1` -> restart:
+///    `active_ledgers` becomes 4 (`OneYear` + `ThirtyDay` added).
+/// 3. Post-activation Submit write advances `last_height` to the processing epoch.
+/// 4. Post-activation ThirtyDay write (12 chunks -> 2 slots) expires after `expiry_window`
+///    and resolves through the block index across the pre-activation ThirtyDay-less gap.
 #[test_log::test(tokio::test)]
-async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() -> eyre::Result<()>
+async fn slow_heavy_cascade_midchain_activation_transition_and_indexed_expiry() -> eyre::Result<()>
 {
     let num_blocks_in_epoch = 2_u64;
     let one_year_epoch_length = 8_u64;
-    let thirty_day_epoch_length = 2_u64;
+    let thirty_day_epoch_length = 2_u64; // expires 2×2 = 4 blocks after last write
+    let expiry_window = thirty_day_epoch_length * num_blocks_in_epoch; // 4
     let chunk_size = 32_u64;
-    // Large partition so the handful of 1-chunk Submit writes all land in slot 0.
-    let num_chunks_in_partition = 100_u64;
+    // Threshold = 10 - 10/2 = 5 chunks; 3 single-chunk Submit txs stay in slot 0.
+    // 12 ThirtyDay chunks overflow 10-chunk slot 0 into slot 1 so slot 0 can expire.
+    let num_chunks_in_partition = 10_u64;
 
     let mut config = NodeConfig::testing().with_consensus(|c| {
         c.block_migration_depth = 1;
         c.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
         c.chunk_size = chunk_size;
         c.num_chunks_in_partition = num_chunks_in_partition;
-        // Cascade intentionally NOT configured yet — activated mid-chain below.
         c.hardforks.cascade = None;
     });
 
@@ -611,9 +461,6 @@ async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() 
     StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 5)?;
     let node = test_node.start_and_wait_for_packing("test", 30).await;
 
-    // Post one 1-chunk data tx. The Submit ledger is not user-targetable
-    // directly; published data lands in Submit (pre-promotion), so a Publish
-    // data tx is what grows Submit's `total_chunks`.
     async fn post_submit_chunk(
         node: &IrysNodeTest<irys_chain::IrysNodeCtx>,
         signer: &irys_types::irys::IrysSigner,
@@ -628,8 +475,6 @@ async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() 
         Ok(())
     }
 
-    // Reads (submit_slot0_last_height, submit_slot_count, active_ledger_count)
-    // from the epoch snapshot at the canonical tip.
     async fn submit_state(
         node: &IrysNodeTest<irys_chain::IrysNodeCtx>,
     ) -> eyre::Result<(u64, usize, usize)> {
@@ -647,9 +492,7 @@ async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() 
         ))
     }
 
-    // === Pre-activation: write Submit data across two epochs ===
-    // Cascade is inactive, so the touch never runs; slot 0 must keep its genesis
-    // allocation last_height (0) despite receiving data.
+    // 1. Pre-activation Submit writes across 2 epochs -> last_height stays 0
     for tag in 0_u8..2 {
         post_submit_chunk(&node, &signer, chunk_size, tag).await?;
         let boundary = next_epoch_boundary(
@@ -662,22 +505,18 @@ async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() 
     }
 
     let (pre_last_height, pre_slot_count, pre_ledger_count) = submit_state(&node).await?;
-    assert_eq!(
-        pre_ledger_count, 2,
-        "cascade ledgers must be absent pre-activation (Publish + Submit only)"
-    );
-    assert_eq!(pre_slot_count, 1, "Submit should still be a single slot");
-    assert_eq!(
-        pre_last_height, 0,
-        "pre-activation: touch gated off, slot 0 keeps its genesis last_height"
-    );
+    assert_eq!(pre_ledger_count, 2);
+    assert_eq!(pre_slot_count, 1);
+    assert_eq!(pre_last_height, 0);
 
-    // === Activate Cascade mid-chain via stop -> set activation = tip+1 -> restart ===
-    // Anchor activation to the chain tip's timestamp, NOT wall-clock: tip + 1s is
-    // strictly after every pre-restart block (`cascade_at` activates on inclusive >=),
-    // so historical blocks stay pre-activation and only newly-mined blocks are
-    // cascade-active. Chain-derived, so it's immune to a backward CLOCK_REALTIME lurch
-    // that could make `now()` land at/before the tip (see block_producer::current_timestamp).
+    // Keep pre-activation phase > half the chain at ThirtyDay expiry so index binary search
+    // probes a pre-activation (ThirtyDay-less) block.
+    let pre_activation_target = 18_u64;
+    while node.get_canonical_chain_height().await < pre_activation_target {
+        node.mine_block().await?;
+    }
+
+    // 2. Activate Cascade mid-chain via stop -> activation_timestamp = tip + 1 -> restart
     let tip_height = node.get_canonical_chain_height().await;
     let activation_timestamp = node
         .get_block_by_height(tip_height)
@@ -694,18 +533,13 @@ async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() 
     });
     let node = stopped.start().await;
 
-    // Mine a couple of cascade-active epochs so activate_cascade runs.
     for _ in 0..(2 * num_blocks_in_epoch) {
         node.mine_block().await?;
     }
-
     let (_, _, mid_ledger_count) = submit_state(&node).await?;
-    assert_eq!(
-        mid_ledger_count, 4,
-        "cascade ledgers (OneYear + ThirtyDay) must be present after activation"
-    );
+    assert_eq!(mid_ledger_count, 4);
 
-    // === Post-activation write: the touch now advances last_height ===
+    // 3. Post-activation Submit write advances slot 0 last_height
     post_submit_chunk(&node, &signer, chunk_size, 200).await?;
     let write_height = node.mine_block().await?.height;
     let boundary = next_epoch_boundary(write_height, num_blocks_in_epoch);
@@ -714,365 +548,53 @@ async fn slow_heavy_cascade_midchain_activation_submit_last_height_transition() 
     }
 
     let (post_last_height, post_slot_count, _) = submit_state(&node).await?;
-    assert_eq!(post_slot_count, 1, "Submit should still be a single slot");
-    assert!(
-        post_last_height > pre_last_height,
-        "post-activation: last_height must advance past the frozen pre-activation \
-         value (pre={}, post={})",
-        pre_last_height,
-        post_last_height
-    );
-    assert_eq!(
-        post_last_height, boundary,
-        "post-activation write must anchor last_height to the epoch that processes \
-         it (write at height {}, processed at epoch {})",
-        write_height, boundary
-    );
+    assert_eq!(post_slot_count, 1);
+    assert!(post_last_height > pre_last_height);
+    assert_eq!(post_last_height, boundary);
+
+    // 4. Post-activation ThirtyDay write (12 chunks -> 2 slots) expires and resolves through index
+    for i in 0_u8..4 {
+        post_thirty_day(&node, &signer, i, 96).await?;
+    }
+    let td_write_height = node.mine_block().await?.height;
+    let td_write_epoch = next_epoch_boundary(td_write_height, num_blocks_in_epoch);
+    while node.get_canonical_chain_height().await < td_write_epoch {
+        node.mine_block().await?;
+    }
+
+    {
+        let block = node.get_block_by_height(td_write_epoch).await?;
+        let tree = node.node_ctx.block_tree_guard.read();
+        let snapshot = tree
+            .get_epoch_snapshot(&block.block_hash)
+            .expect("epoch snapshot should exist");
+        let slots = snapshot.ledgers.get_slots(DataLedger::ThirtyDay);
+        assert!(
+            slots.len() >= 2 && !slots[0].is_expired,
+            "ThirtyDay slot 0 must be non-last and not yet expired"
+        );
+    }
+
+    let expiry_epoch = td_write_epoch + expiry_window;
+    while node.get_canonical_chain_height().await < expiry_epoch {
+        node.mine_block().await?;
+    }
+    assert!(node.get_canonical_chain_height().await >= expiry_epoch);
+
+    {
+        let block = node.get_block_by_height(expiry_epoch).await?;
+        let tree = node.node_ctx.block_tree_guard.read();
+        let snapshot = tree
+            .get_epoch_snapshot(&block.block_hash)
+            .expect("epoch snapshot should exist");
+        let slots = snapshot.ledgers.get_slots(DataLedger::ThirtyDay);
+        assert!(
+            slots[0].is_expired,
+            "ThirtyDay slot 0 must be expired/recycled at the expiry epoch"
+        );
+    }
 
     node.stop().await;
-    Ok(())
-}
-
-/// Reproduction: the term-fee model in `block_producer::ledger_expiry.rs` must
-/// distribute fees for EXACTLY the slots that actually recycle.
-///
-/// The fee calc predicts the expiring set from the PARENT epoch snapshot
-/// (`get_expiring_partition_info`, pre-this-epoch-touch), while the real
-/// recycle set is `expired_partition_infos` on the NEW epoch snapshot
-/// (post-touch). They can diverge for a slot that is written in the very epoch
-/// it would otherwise expire: the touch rescues it from recycling, but the
-/// parent-based fee calc still settles it -> its fees would be distributed now
-/// AND again when it actually recycles later (double distribution).
-///
-/// Scenario (nbe=2, thirty_day_epoch_length=2 -> window=4 blocks, C=10 chunks):
-/// 1. Epoch L: write 12 chunks -> slot 0 full, slot 1 partial (the frontier),
-///    extra empty slots allocated so slot 1 is non-last. Both get last_height=L.
-/// 2. Idle for the full window (no ThirtyDay data) so slot 1 stays at L and
-///    becomes due to expire at E = L + window.
-/// 3. Epoch E = L + 4: write again -> lands in slot 1 (still the frontier),
-///    touching it to E so it is RESCUED from recycling.
-///
-/// At E the fee-predicted set (parent) must equal the actual recycle set (new).
-/// Pre-fix this FAILS: slot 1 is in the fee set but not the recycle set.
-#[test_log::test(tokio::test)]
-async fn heavy_cascade_expiry_fee_model_matches_actual_recycle() -> eyre::Result<()> {
-    let num_blocks_in_epoch = 2_u64;
-    let activation_height = num_blocks_in_epoch;
-    let one_year_epoch_length = 8_u64;
-    let thirty_day_epoch_length = 2_u64;
-    let chunk_size = 32_u64;
-    let num_chunks_in_partition = 10_u64;
-    let window = thirty_day_epoch_length * num_blocks_in_epoch; // 4
-
-    let mut config = NodeConfig::testing().with_consensus(|c| {
-        c.block_migration_depth = 1;
-        c.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-        c.chunk_size = chunk_size;
-        c.num_chunks_in_partition = num_chunks_in_partition;
-        c.hardforks.cascade = Some(Cascade {
-            activation_timestamp: UnixTimestamp::from_secs(0),
-            one_year_epoch_length,
-            thirty_day_epoch_length,
-            annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
-        });
-    });
-
-    let signer = config.new_random_signer();
-    config.fund_genesis_accounts(vec![&signer]);
-
-    let test_node = IrysNodeTest::new_genesis(config);
-    StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 5)?;
-    let ctx = test_node.start_and_wait_for_packing("test", 30).await;
-
-    while ctx.get_canonical_chain_height().await <= activation_height {
-        ctx.mine_block().await?;
-    }
-
-    // Epoch L: 4 txs × 3 chunks = 12 chunks -> slot 0 full, slot 1 partial frontier.
-    for i in 0_u8..4 {
-        post_thirty_day(&ctx, &signer, i, 96).await?;
-    }
-    let l = next_epoch_boundary(ctx.mine_block().await?.height, num_blocks_in_epoch);
-    while ctx.get_canonical_chain_height().await < l {
-        ctx.mine_block().await?;
-    }
-
-    // Idle through the window so slot 1 ages to its expiry epoch E = L + window.
-    let e = l + window;
-    while ctx.get_canonical_chain_height().await < e - 1 {
-        ctx.mine_block().await?;
-    }
-
-    // Resume exactly in epoch E: write into the (still-frontier) slot 1.
-    post_thirty_day(&ctx, &signer, 200, 96).await?;
-    while ctx.get_canonical_chain_height().await < e {
-        ctx.mine_block().await?;
-    }
-
-    // ThirtyDay's cumulative total_chunks at the epoch block E (the value the
-    // producer/validator feed to the fee calc).
-    let epoch_block = ctx.get_block_by_height(e).await?;
-    let e_total = epoch_block
-        .data_ledgers
-        .iter()
-        .find(|dl| dl.ledger_id == DataLedger::ThirtyDay as u32)
-        .map(|dl| dl.total_chunks)
-        .unwrap_or(0);
-
-    // Fee-predicted expiring set: the PARENT epoch snapshot (as the producer
-    // sees it) asked which ThirtyDay slots will actually recycle at height E.
-    let parent_block = ctx.get_block_by_height(e - 1).await?;
-    let parent_snap = {
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        tree.get_epoch_snapshot(&parent_block.block_hash)
-            .expect("parent epoch snapshot")
-    };
-    let mut fee_set = {
-        // cascade_active=true: this scenario runs post-activation (cascade
-        // activated at timestamp 0), matching the producer/validator gate.
-        parent_snap
-            .get_expiring_partition_info(e, DataLedger::ThirtyDay, e_total, ForBlock::active())
-            .into_iter()
-            .map(|p| p.slot_index)
-            .collect::<Vec<_>>()
-    };
-    fee_set.sort_unstable();
-    fee_set.dedup();
-
-    // Actual recycle set recorded by the NEW epoch snapshot at E.
-    let mut actual_set = {
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        let snap = tree
-            .get_epoch_snapshot(&epoch_block.block_hash)
-            .expect("epoch snapshot at E");
-        snap.expired_partition_infos
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.ledger_id == DataLedger::ThirtyDay)
-            .map(|p| p.slot_index)
-            .collect::<Vec<_>>()
-    };
-    actual_set.sort_unstable();
-    actual_set.dedup();
-
-    assert_eq!(
-        fee_set, actual_set,
-        "fee-distribution expiring set (parent, get_expiring_partition_info) must \
-         equal the actual recycle set (expired_partition_infos) at epoch E={e}; \
-         a mismatch means fees are distributed for a slot that did not recycle"
-    );
-
-    // Third leg: the inclusive non-promotability set (get_all_expired_...) must
-    // contain every slot that actually recycled at E, and may exceed it only by
-    // slots already is_expired from a prior epoch. Pins all three expiry sets on one
-    // block — the property the fully-written-gate fix guarantees by feeding all three
-    // the same write-frontier inputs. Uses the snapshot wrapper (chunks_per_slot is
-    // supplied internally).
-    // Feed the PARENT header's ThirtyDay total — the exact input the production §4c
-    // promotion validator uses (it keys off the parent header, pre-this-epoch-touch).
-    // The rescue write lands in epoch block E, so parent_total (pre-write) differs from
-    // e_total; using the parent keeps this a faithful check of the consensus input
-    // contract rather than the post-touch epoch-block total.
-    let parent_total = parent_block.ledger_total_chunks(DataLedger::ThirtyDay);
-    let blocked: std::collections::BTreeSet<usize> = parent_snap
-        .get_all_expired_term_slot_indexes(
-            DataLedger::ThirtyDay,
-            e,
-            ForBlock::active(),
-            parent_total,
-        )
-        .into_iter()
-        .collect();
-    let recycled: std::collections::BTreeSet<usize> = actual_set.iter().copied().collect();
-    assert!(
-        recycled.is_subset(&blocked),
-        "every recycled slot must be in the non-promotability set: recycled={recycled:?} blocked={blocked:?}"
-    );
-    // blocked ⊇ recycled is the safety-critical (double-pay) direction, cross-checked
-    // here between two independently-computed functions. The complementary
-    // "surplus is only previously-expired slots" direction needs a prior-epoch-expired
-    // slot, which this fixture never produces — it is exercised by
-    // heavy_cascade_expiry_blocked_set_surplus_is_previously_expired (below) and by the
-    // data_ledger proptest invariant (d) / get_all_expired_slot_indexes_includes_already_expired_slots.
-
-    ctx.stop().await;
-    Ok(())
-}
-
-/// Non-vacuous companion to `heavy_cascade_expiry_fee_model_matches_actual_recycle`:
-/// drives the ThirtyDay ledger through TWO expiry epochs so the inclusive
-/// non-promotability set (`get_all_expired_term_slot_indexes`) STRICTLY exceeds
-/// the set that newly recycles at the second expiry, and the surplus is exactly
-/// the slot that already recycled at the first expiry.
-///
-/// Scenario (nbe=2, thirty_day_epoch_length=2 -> window=4 blocks, C=10 chunks):
-/// 1. Epoch E_a: write 12 chunks -> slot A(=0) fully written (chunks 0-9), slot
-///    B(=1) partial frontier (10-11); extra empty slots so slot 0 is non-last.
-///    Both get last_height=E_a.
-/// 2. Epoch E1 = E_a + window: slot A (fully written, aged) recycles. It is now
-///    `is_expired` and drops OUT of every later newly-recycling set.
-/// 3. Epoch E_b (> E_a): write more ThirtyDay data so slot B fills fully (chunks
-///    10-19) and spills into slot C(=2) (the new frontier / trailing headroom).
-///    The touch advances slots B and C to E_b; slot A is frozen (frontier long
-///    past it) so it stays expired.
-/// 4. Epoch E2 = E_b + window: slot B recycles.
-///
-/// At E2 the inclusive blocked set = {A, B} but the newly-recycled set = {B}, so
-/// the surplus {A} is non-empty AND is a previously-expired slot — the direction
-/// the sibling test's fixture cannot reach.
-#[test_log::test(tokio::test)]
-async fn heavy_cascade_expiry_blocked_set_surplus_is_previously_expired() -> eyre::Result<()> {
-    let num_blocks_in_epoch = 2_u64;
-    let activation_height = num_blocks_in_epoch;
-    let one_year_epoch_length = 8_u64;
-    let thirty_day_epoch_length = 2_u64;
-    let chunk_size = 32_u64;
-    let num_chunks_in_partition = 10_u64;
-    let window = thirty_day_epoch_length * num_blocks_in_epoch; // 4
-
-    let mut config = NodeConfig::testing().with_consensus(|c| {
-        c.block_migration_depth = 1;
-        c.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-        c.chunk_size = chunk_size;
-        c.num_chunks_in_partition = num_chunks_in_partition;
-        c.hardforks.cascade = Some(Cascade {
-            activation_timestamp: UnixTimestamp::from_secs(0),
-            one_year_epoch_length,
-            thirty_day_epoch_length,
-            annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
-        });
-    });
-
-    let signer = config.new_random_signer();
-    config.fund_genesis_accounts(vec![&signer]);
-
-    let test_node = IrysNodeTest::new_genesis(config);
-    StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 5)?;
-    let ctx = test_node.start_and_wait_for_packing("test", 30).await;
-
-    while ctx.get_canonical_chain_height().await <= activation_height {
-        ctx.mine_block().await?;
-    }
-
-    // Epoch E_a: 4 txs × 3 chunks = 12 chunks -> slot A(0) full, slot B(1) partial.
-    for i in 0_u8..4 {
-        post_thirty_day(&ctx, &signer, i, 96).await?;
-    }
-    let e_a = next_epoch_boundary(ctx.mine_block().await?.height, num_blocks_in_epoch);
-    while ctx.get_canonical_chain_height().await < e_a {
-        ctx.mine_block().await?;
-    }
-
-    // Epoch E1 = E_a + window: the fully-written aged slot A recycles.
-    let e1 = e_a + window;
-    while ctx.get_canonical_chain_height().await < e1 {
-        ctx.mine_block().await?;
-    }
-    {
-        let e1_block = ctx.get_block_by_height(e1).await?;
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        let snap = tree
-            .get_epoch_snapshot(&e1_block.block_hash)
-            .expect("epoch snapshot at E1");
-        assert!(
-            snap.ledgers.get_slots(DataLedger::ThirtyDay)[0].is_expired,
-            "slot A(0) must have recycled at E1={e1}"
-        );
-    }
-
-    // Epoch E_b (> E_a): fill slot B fully and spill into slot C(2) so B is a
-    // fully-written non-last slot, and its expiry clock is refreshed to E_b.
-    // 4 txs × 3 chunks brings total 12 -> 24: slot B(10-19) full, slot C(20-23)
-    // partial frontier / trailing headroom.
-    for i in 0_u8..4 {
-        post_thirty_day(&ctx, &signer, 100 + i, 96).await?;
-    }
-    let e_b = next_epoch_boundary(ctx.mine_block().await?.height, num_blocks_in_epoch);
-    while ctx.get_canonical_chain_height().await < e_b {
-        ctx.mine_block().await?;
-    }
-    assert!(e_b > e_a, "E_b({e_b}) must be after E_a({e_a})");
-
-    // Epoch E2 = E_b + window: slot B recycles while slot A is already expired.
-    let e2 = e_b + window;
-    while ctx.get_canonical_chain_height().await < e2 {
-        ctx.mine_block().await?;
-    }
-
-    let epoch_block = ctx.get_block_by_height(e2).await?;
-    let parent_block = ctx.get_block_by_height(e2 - 1).await?;
-    let parent_snap = {
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        tree.get_epoch_snapshot(&parent_block.block_hash)
-            .expect("parent epoch snapshot")
-    };
-
-    // Newly-recycled set at E2 (post-touch epoch snapshot).
-    let recycled: std::collections::BTreeSet<usize> = {
-        let tree = ctx.node_ctx.block_tree_guard.read();
-        let snap = tree
-            .get_epoch_snapshot(&epoch_block.block_hash)
-            .expect("epoch snapshot at E2");
-        snap.expired_partition_infos
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.ledger_id == DataLedger::ThirtyDay)
-            .map(|p| p.slot_index)
-            .collect()
-    };
-
-    // Inclusive non-promotability set from the parent snapshot. Feed the PARENT
-    // header's ThirtyDay total — the exact input the production §4c promotion
-    // validator keys off (pre-this-epoch-touch), matching the sibling
-    // heavy_cascade_expiry_fee_model_matches_actual_recycle fixture.
-    let parent_total = parent_block.ledger_total_chunks(DataLedger::ThirtyDay);
-    let blocked: std::collections::BTreeSet<usize> = parent_snap
-        .get_all_expired_term_slot_indexes(
-            DataLedger::ThirtyDay,
-            e2,
-            ForBlock::active(),
-            parent_total,
-        )
-        .into_iter()
-        .collect();
-
-    assert!(
-        recycled.is_subset(&blocked),
-        "every recycled slot must be in the non-promotability set: recycled={recycled:?} blocked={blocked:?}"
-    );
-    // Pin the newly-recycled set exactly, so the surplus checks below cannot silently
-    // degrade to a vacuous form if fixture drift ever stops slot B(1) recycling at E2
-    // (recycled={} would satisfy subset, strict-surplus, and the surplus checks trivially).
-    assert_eq!(
-        recycled,
-        std::collections::BTreeSet::from([1]),
-        "slot B(1) must be the sole newly-recycled slot at E2 (got {recycled:?})"
-    );
-    // Non-vacuity: the blocked set STRICTLY exceeds the newly-recycled set — this
-    // is the surplus the sibling fixture never produces.
-    assert!(
-        blocked.len() > recycled.len(),
-        "blocked set must strictly exceed the recycle set (surplus non-empty): \
-         recycled={recycled:?} blocked={blocked:?}"
-    );
-    // Every surplus slot must be a previously-expired slot.
-    let parent_slots = parent_snap.ledgers.get_slots(DataLedger::ThirtyDay);
-    for extra in blocked.difference(&recycled) {
-        assert!(
-            parent_slots[*extra].is_expired,
-            "blocked slot {extra} not in the recycle set must be a previously-expired slot"
-        );
-    }
-    // Slot A(0) specifically is the surplus: expired at E1, not newly recycling at E2.
-    assert!(
-        blocked.contains(&0) && !recycled.contains(&0),
-        "slot A(0) must be in the blocked surplus (expired at E1, not recycling at E2): \
-         recycled={recycled:?} blocked={blocked:?}"
-    );
-
-    ctx.stop().await;
     Ok(())
 }
 
@@ -1315,7 +837,7 @@ async fn heavy_cascade_rescued_slot_defers_reward_and_refund() -> eyre::Result<(
 /// bit-identical replay of pre-Cascade history.
 ///
 /// This is the pre-activation twin of
-/// `heavy_cascade_expiry_fee_model_matches_actual_recycle`: there the touch
+/// `heavy_cascade_term_ledger_expiry_lifecycle`: there the touch
 /// RESCUES the late-filled slot, so it is excluded from BOTH sets and they match
 /// at "without slot 1". Here Cascade is inactive, the slot is NOT rescued, so it
 /// must appear in BOTH the fee set and the actual recycle set.
@@ -1641,169 +1163,6 @@ async fn heavy_cascade_publish_last_write_expiry() -> eyre::Result<()> {
     Ok(())
 }
 
-/// P1 regression (mid-chain Cascade + indexed term-ledger expiry): settling a
-/// ThirtyDay slot that expires AFTER the data has migrated into the block index
-/// must not stall the chain when Cascade was activated mid-chain.
-///
-/// The expiry-fee walk (`block_producer::ledger_expiry::resolve_ledger_offset_to_block`)
-/// resolves each expired chunk offset against the finalized block index. On a
-/// mid-chain activation the pre-activation blocks carry only Publish+Submit — no
-/// ThirtyDay entry — so the index binary search probes a block with no entry for
-/// the ledger. The buggy version used `BlockIndex::get_block_index_item`, which
-/// errors ("Ledger ThirtyDay not found in block at height N") on that probe; the
-/// error bubbles out of BOTH the producer and the validator epoch-block expiry
-/// path, so the expiry epoch can neither be produced nor accepted → the chain
-/// halts. The fix uses the tolerant `get_block_bounds`, which treats a missing
-/// entry as `total_chunks = 0` and keeps searching.
-///
-/// Why the existing term-expiry tests miss it: they activate Cascade at genesis
-/// (`activation_timestamp = 0`), so every block carries all four ledgers and the
-/// index never holds a ThirtyDay-less item. This test activates mid-chain and
-/// keeps the pre-activation phase the majority of the chain, so the binary
-/// search's first probe (`latest_height / 2`) lands on a pre-activation block.
-/// `block_migration_depth = 1` guarantees the ThirtyDay data is in the index
-/// (not the un-migrated tree tail, whose resolution path is unaffected) by the
-/// time it expires.
-#[test_log::test(tokio::test)]
-async fn slow_heavy_cascade_midchain_thirty_day_expiry_resolves_through_index() -> eyre::Result<()>
-{
-    let num_blocks_in_epoch = 2_u64;
-    let one_year_epoch_length = 8_u64;
-    let thirty_day_epoch_length = 2_u64; // expires 2×2 = 4 blocks after last write
-    let expiry_window = thirty_day_epoch_length * num_blocks_in_epoch; // 4
-    let chunk_size = 32_u64;
-    let num_chunks_in_partition = 10_u64;
-
-    let mut config = NodeConfig::testing().with_consensus(|c| {
-        c.block_migration_depth = 1;
-        c.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-        c.chunk_size = chunk_size;
-        c.num_chunks_in_partition = num_chunks_in_partition;
-        // Cascade intentionally NOT configured yet — activated mid-chain below so
-        // the pre-activation blocks carry only Publish+Submit (the regression).
-        c.hardforks.cascade = None;
-    });
-
-    let signer = config.new_random_signer();
-    config.fund_genesis_accounts(vec![&signer]);
-
-    let test_node = IrysNodeTest::new_genesis(config);
-    StorageSubmodulesConfig::load_for_test(test_node.cfg.base_directory.clone(), 5)?;
-    let node = test_node.start_and_wait_for_packing("test", 30).await;
-
-    // === Pre-activation phase: keep it the MAJORITY of the chain ===
-    // The index binary search's first probe is `latest_height / 2`; making the
-    // pre-activation span exceed half the chain at expiry guarantees that probe
-    // hits a pre-activation (ThirtyDay-less) block — the exact trigger.
-    let pre_activation_target = 16_u64;
-    while node.get_canonical_chain_height().await < pre_activation_target {
-        node.mine_block().await?;
-    }
-
-    // === Activate Cascade mid-chain (stop -> set activation = tip+1 -> restart) ===
-    // Anchor activation to the chain tip's timestamp, NOT wall-clock: tip + 1s is
-    // strictly after every pre-restart block (`cascade_at` activates on inclusive >=),
-    // so historical blocks stay pre-activation and only newly-mined blocks are
-    // cascade-active. Chain-derived, so it's immune to a backward CLOCK_REALTIME lurch
-    // that could make `now()` land at/before the tip (see block_producer::current_timestamp).
-    let tip_height = node.get_canonical_chain_height().await;
-    let activation_timestamp = node
-        .get_block_by_height(tip_height)
-        .await?
-        .timestamp_secs()
-        .as_secs()
-        + 1;
-    let mut stopped = node.stop().await;
-    stopped.cfg.consensus.get_mut().hardforks.cascade = Some(Cascade {
-        activation_timestamp: UnixTimestamp::from_secs(activation_timestamp),
-        one_year_epoch_length,
-        thirty_day_epoch_length,
-        annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
-    });
-    let node = stopped.start().await;
-
-    // Mine a couple of cascade-active epochs so activate_cascade runs and the
-    // OneYear/ThirtyDay ledgers come into existence.
-    for _ in 0..(2 * num_blocks_in_epoch) {
-        node.mine_block().await?;
-    }
-
-    // === Post-activation: write 12 chunks of ThirtyDay data ===
-    // 4 txs × 3 chunks = 12 chunks → slot 0 (0-9) fills and slot 1 (10-11) starts,
-    // so slot 0 is non-last and therefore eligible to expire.
-    for i in 0_u8..4 {
-        let mut tx_data = vec![9_u8; 96]; // 96 / 32 = 3 chunks
-        tx_data[0] = i;
-        let price = node.get_data_price(DataLedger::ThirtyDay, 96).await?;
-        let tx = signer.create_transaction_with_fees(
-            tx_data,
-            node.get_anchor().await?,
-            DataLedger::ThirtyDay,
-            BoundedFee::new(price.term_fee),
-            None,
-        )?;
-        let tx = signer.sign_transaction(tx)?;
-        node.ingest_data_tx(tx.header.clone()).await?;
-        node.wait_for_mempool(tx.header.id, 30).await?;
-    }
-    let write_height = node.mine_block().await?.height;
-    let write_epoch = next_epoch_boundary(write_height, num_blocks_in_epoch);
-    while node.get_canonical_chain_height().await < write_epoch {
-        node.mine_block().await?;
-    }
-
-    // Sanity: the ThirtyDay ledger now holds data across ≥2 slots, so slot 0 is
-    // non-last and the data is in the migrated index (depth = 1).
-    {
-        let block = node.get_block_by_height(write_epoch).await?;
-        let tree = node.node_ctx.block_tree_guard.read();
-        let snapshot = tree
-            .get_epoch_snapshot(&block.block_hash)
-            .expect("epoch snapshot should exist");
-        let slots = snapshot.ledgers.get_slots(DataLedger::ThirtyDay);
-        assert!(
-            slots.len() >= 2 && !slots[0].is_expired,
-            "ThirtyDay slot 0 must be non-last and not yet expired (slots={}, slot0_expired={})",
-            slots.len(),
-            slots.first().map(|s| s.is_expired).unwrap_or(false),
-        );
-    }
-
-    // === Mine through the expiry epoch ===
-    // At `write_epoch + expiry_window` the producer settles ThirtyDay slot 0,
-    // walking `find_block_range(ThirtyDay)` → `resolve_ledger_offset_to_block`
-    // → the index binary search that probes a pre-activation block. Without the
-    // fix `mine_block` errors here ("Ledger ThirtyDay not found …") and the chain
-    // cannot advance past this epoch.
-    let expiry_epoch = write_epoch + expiry_window;
-    while node.get_canonical_chain_height().await < expiry_epoch {
-        node.mine_block().await?;
-    }
-
-    assert!(
-        node.get_canonical_chain_height().await >= expiry_epoch,
-        "chain must advance through the ThirtyDay expiry epoch without stalling"
-    );
-
-    // Settlement actually ran: slot 0 recycled (is_expired) at the expiry epoch.
-    {
-        let block = node.get_block_by_height(expiry_epoch).await?;
-        let tree = node.node_ctx.block_tree_guard.read();
-        let snapshot = tree
-            .get_epoch_snapshot(&block.block_hash)
-            .expect("epoch snapshot should exist");
-        let slots = snapshot.ledgers.get_slots(DataLedger::ThirtyDay);
-        assert!(
-            slots[0].is_expired,
-            "ThirtyDay slot 0 must be expired/recycled at the expiry epoch (proves the \
-             indexed expiry-fee walk completed)"
-        );
-    }
-
-    node.stop().await;
-    Ok(())
-}
-
 /// NC-0042 P1 (clean-cutover, mixed-mode): a Submit tx **included before Cascade
 /// activation** must be correctly perm-fee-refunded when its slot **expires after
 /// activation**, and the chain must progress past that expiry epoch without a
@@ -1811,7 +1170,7 @@ async fn slow_heavy_cascade_midchain_thirty_day_expiry_resolves_through_index() 
 /// intentionally NOT Cascade-gated (see the CLEAN-CUTOVER note above the §4c block
 /// in `block_validation`), so this exercises them across the pre→post activation
 /// boundary — the coverage the all-pre-Cascade (`perm_refund`) and no-expiry
-/// midchain (`..._submit_last_height_transition`) tests each leave open.
+/// midchain (`slow_heavy_cascade_midchain_activation_transition_and_indexed_expiry`) tests each leave open.
 ///
 /// A single unpromoted 16-chunk tx (512B / 32B) spans slots 0..3 with a 4-chunk
 /// partition, so slot 0 is non-last (expirable) and the tx is attributed to it.

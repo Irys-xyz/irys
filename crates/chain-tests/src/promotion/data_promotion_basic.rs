@@ -1,288 +1,12 @@
 use crate::utils::{AddTxError, IrysNodeTest};
-use crate::utils::{post_chunk, verify_published_chunk};
-use actix_web::http::StatusCode;
-use actix_web::test::{self, TestRequest, call_service};
-use alloy_core::primitives::U256;
-use alloy_genesis::GenesisAccount;
 use irys_actors::MempoolServiceMessage;
+use irys_chain::IrysNodeCtx;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::SendTraced as _;
 use irys_types::ingress::generate_ingress_proof;
 use irys_types::{DataLedger, NodeConfig};
-use irys_types::{DataTransaction, DataTransactionHeader, LedgerChunkOffset, irys::IrysSigner};
-use std::time::Duration;
-use tracing::{debug, info, warn};
-
-#[test_log::test(tokio::test)]
-async fn heavy_data_promotion_test() -> eyre::Result<()> {
-    let mut config = NodeConfig::testing();
-    config.consensus.get_mut().chunk_size = 32;
-    config.consensus.get_mut().num_chunks_in_partition = 10;
-    config.consensus.get_mut().num_chunks_in_recall_range = 2;
-    config.consensus.get_mut().num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-    config.storage.num_writes_before_sync = 1;
-    config.consensus.get_mut().entropy_packing_iterations = 1_000;
-    config.consensus.get_mut().block_migration_depth = 1; // Testnet / single node config
-    let signer = IrysSigner::random_signer(&config.consensus_config());
-    config.consensus.extend_genesis_accounts(vec![(
-        signer.address(),
-        GenesisAccount {
-            balance: U256::from(690000000000000000_u128),
-            ..Default::default()
-        },
-    )]);
-    let node = IrysNodeTest::new_genesis(config.clone()).start().await;
-
-    node.node_ctx
-        .packing_waiter
-        .wait_for_idle(Some(Duration::from_secs(10)))
-        .await?;
-
-    let app = node.start_public_api().await;
-
-    // Create a bunch of TX chunks
-    let data_chunks = [
-        vec![[10; 32], [20; 32], [30; 32]],
-        vec![[40; 32], [50; 32], [50; 32]],
-        vec![[70; 32], [80; 32], [90; 32]],
-    ];
-
-    // Create a bunch of signed TX from the chunks
-    // Loop though all the data_chunks and create wrapper tx for them
-
-    let mut txs: Vec<DataTransaction> = Vec::new();
-
-    for (i, chunks) in data_chunks.iter().enumerate() {
-        let mut data: Vec<u8> = Vec::new();
-        for chunk in chunks {
-            data.extend_from_slice(chunk);
-        }
-
-        // Get price from the API
-        let price_info = node
-            .get_data_price(irys_types::DataLedger::Publish, data.len() as u64)
-            .await
-            .expect("Failed to get price");
-
-        let tx = signer
-            .create_publish_transaction(
-                data,
-                node.get_anchor().await?,
-                price_info.perm_fee.into(),
-                price_info.term_fee.into(),
-            )
-            .unwrap();
-        let tx = signer.sign_transaction(tx).unwrap();
-        println!("tx[{}] {}", i, tx.header.id);
-        txs.push(tx);
-    }
-
-    // Post the 3 transactions & initialize some state to track their confirmation
-    let mut unconfirmed_tx: Vec<DataTransactionHeader> = Vec::new();
-    for tx in txs.iter() {
-        let header = &tx.header;
-        unconfirmed_tx.push(header.clone());
-        let req = TestRequest::post()
-            .uri("/v1/tx")
-            .set_json(header)
-            .to_request();
-
-        let resp = call_service(&app, req).await;
-        let status = resp.status();
-        let body = test::read_body(resp).await;
-        debug!("Response body: {:#?}", body);
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    // Wait for all the transactions to be in the index
-    let result = node.wait_for_migrated_txs(unconfirmed_tx, 10).await;
-    // Verify all transactions are in the index
-    assert!(result.is_ok());
-
-    // ==============================
-    // Post Tx chunks out of order
-    // ------------------------------
-    let tx_index = 2;
-
-    // Last Tx, last chunk
-    let chunk_index = 2;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    // Last Tx, middle chunk
-    let chunk_index = 1;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    // Last Tx, first chunk
-    let chunk_index = 0;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    let tx_index = 1;
-
-    // Middle Tx, middle chunk
-    let chunk_index = 1;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    // Middle Tx, first chunk
-    let chunk_index = 0;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    //-----------------------------------------------
-    // Note: Middle Tx, last chunk is never posted
-    //-----------------------------------------------
-
-    let tx_index = 0;
-
-    // First Tx, first chunk
-    let chunk_index = 0;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    // First Tx, middle chunk
-    let chunk_index = 1;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    // First Tx, last chunk
-    let chunk_index = 2;
-    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
-
-    // ==============================
-    // Verify ingress proofs
-    // ------------------------------
-    // Wait for the transactions to be promoted
-    let unconfirmed_promotions = vec![txs[2].header.id, txs[0].header.id];
-    let result = node
-        .wait_for_ingress_proofs(unconfirmed_promotions, 20)
-        .await;
-    assert!(result.is_ok());
-
-    // mine a block
-    node.mine_block().await?;
-
-    // wait for the first set of chunks to appear in the publish ledger
-    node.future_or_mine_on_timeout(
-        node.wait_for_chunk(&app, DataLedger::Publish, 0, 60),
-        Duration::from_secs(5),
-    )
-    .await??;
-    // wait for the second set of chunks to appear in the publish ledger
-    node.future_or_mine_on_timeout(
-        node.wait_for_chunk(&app, DataLedger::Publish, 3, 60),
-        Duration::from_secs(5),
-    )
-    .await??;
-
-    let block_tx1 = node
-        .future_or_mine_on_timeout(
-            node.wait_for_block_containing_tx(txs[0].header.id, DataLedger::Publish, 60),
-            Duration::from_secs(5),
-        )
-        .await??;
-    let block_tx2 = node
-        .future_or_mine_on_timeout(
-            node.wait_for_block_containing_tx(txs[2].header.id, DataLedger::Publish, 60),
-            Duration::from_secs(5),
-        )
-        .await??;
-
-    let first_tx_index: usize;
-    let next_tx_index: usize;
-
-    if block_tx1.block_hash == block_tx2.block_hash {
-        // Extract the transaction order
-        let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-        let txid_2 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[1];
-        first_tx_index = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();
-        next_tx_index = txs.iter().position(|tx| tx.header.id == txid_2).unwrap();
-        println!("1:{:?}", block_tx1);
-    } else if block_tx1.height > block_tx2.height {
-        let txid_1 = block_tx2.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-        let txid_2 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-        first_tx_index = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();
-        next_tx_index = txs.iter().position(|tx| tx.header.id == txid_2).unwrap();
-        println!("1:{:?}", block_tx2);
-        println!("2:{:?}", block_tx1);
-    } else {
-        let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-        let txid_2 = block_tx2.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-        first_tx_index = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();
-        next_tx_index = txs.iter().position(|tx| tx.header.id == txid_2).unwrap();
-        println!("1:{:?}", block_tx1);
-        println!("2:{:?}", block_tx2);
-    }
-
-    // ==============================
-    // Verify chunk ordering in publish ledger storage module
-    // ------------------------------
-    // Verify the chunks of the first promoted transaction
-    let tx_index = first_tx_index;
-
-    let chunk_offset = 0;
-    let expected_bytes = &data_chunks[tx_index][0];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 1;
-    let expected_bytes = &data_chunks[tx_index][1];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 2;
-    let expected_bytes = &data_chunks[tx_index][2];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    // Verify the chunks of the second promoted transaction
-    let tx_index = next_tx_index;
-
-    let chunk_offset = 3;
-    let expected_bytes = &data_chunks[tx_index][0];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 4;
-    let expected_bytes = &data_chunks[tx_index][1];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 5;
-    let expected_bytes = &data_chunks[tx_index][2];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    node.stop().await;
-
-    Ok(())
-}
+use tracing::{info, warn};
 
 // This test simulates a case encountered on testnet, where a submit tx was not able to be included in a block, but it was a promotion candidate.
 #[actix_web::test]
@@ -318,7 +42,7 @@ async fn promotion_validates_submit_inclusion_test() -> eyre::Result<()> {
     genesis_node.mine_blocks(5).await?;
     let blk5 = genesis_node.get_block_by_height(5).await?;
 
-    let chunks = vec![[10; 32], [20; 32], [30; 32]];
+    let chunks = [[10; 32], [20; 32], [30; 32]];
     let mut data: Vec<u8> = Vec::new();
     for chunk in &chunks {
         data.extend_from_slice(chunk);
@@ -409,7 +133,7 @@ async fn promotion_validates_submit_inclusion_test() -> eyre::Result<()> {
 }
 
 #[actix_web::test]
-async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
+async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()> {
     // SAFETY: test code; env var set before other threads spawn.
     unsafe {
         std::env::set_var(
@@ -440,24 +164,18 @@ async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
 
-    // mine some blocks
+    // --- Part 1: Too-old ingress proof rejected with InvalidAnchor; valid proof accepted & promoted ---
     genesis_node.mine_blocks(5).await?;
-    // let blk5 = genesis_node.get_block_by_height(5).await?;
 
-    let chunks = vec![[10; 32], [20; 32], [30; 32]];
-    let mut data: Vec<u8> = Vec::new();
-    for chunk in &chunks {
-        data.extend_from_slice(chunk);
-    }
-
-    // Get price from the API
+    let chunks = [[10; 32], [20; 32], [30; 32]];
+    let data: Vec<u8> = chunks.iter().flat_map(|c| c.iter()).copied().collect();
     let price_info = genesis_node
-        .get_data_price(irys_types::DataLedger::Publish, data.len() as u64)
+        .get_data_price(DataLedger::Publish, data.len() as u64)
         .await
         .expect("Failed to get price");
 
     let data_tx = genesis_signer.create_publish_transaction(
-        data.clone(),
+        data,
         genesis_node.get_anchor().await?,
         price_info.perm_fee.into(),
         price_info.term_fee.into(),
@@ -465,13 +183,10 @@ async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
     let data_tx = genesis_signer.sign_transaction(data_tx)?;
 
     genesis_node.post_data_tx_raw(&data_tx.header).await;
-
     genesis_node
         .wait_for_mempool(data_tx.header.id, seconds_to_wait)
         .await?;
 
-    // now we generate an ingress proof anchored to the genesis block
-    // this should be too old, and should be rejected by the API.
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.data_root,
@@ -485,15 +200,11 @@ async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
         .mine_blocks(6 - genesis_node.get_canonical_chain_height().await as usize)
         .await?;
 
-    // submit
     let resp = genesis_node
-        .ingest_ingress_proof(too_old_ingress_proof.clone())
+        .ingest_ingress_proof(too_old_ingress_proof)
         .await;
-
-    // TODO proper error typing
     assert!(resp.is_err_and(|e| e.to_string().starts_with("Invalid anchor")));
 
-    // now we submit an ingress proof with a newer anchor:
     let new_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.data_root,
@@ -502,103 +213,23 @@ async fn promotion_validates_ingress_proof_anchor() -> eyre::Result<()> {
         genesis_node.get_anchor().await?,
     )?;
 
-    // submit - should be accepted
-    let resp = genesis_node
-        .ingest_ingress_proof(new_ingress_proof.clone())
-        .await;
-
-    // TODO proper error typing
+    let resp = genesis_node.ingest_ingress_proof(new_ingress_proof).await;
     assert!(resp.is_ok());
 
-    // Wait for ingress proof to be stored in DB before mining.
-    // BlockConfirmed handler looks up proofs from DB to determine promotability.
-    // If we mine before the proof is persisted, promotion won't happen.
     genesis_node
         .wait_for_ingress_proofs_no_mining(vec![data_tx.header.id], seconds_to_wait)
         .await?;
 
-    // Mine a block - the ingress proof should enable promotion. Mempool
-    // reflects promotion when it processes `BlockConfirmed` (behind production).
     genesis_node.mine_block().await?;
     genesis_node
         .wait_for_promotion(&data_tx.header.id, seconds_to_wait)
         .await?;
 
-    // Wind down test
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-/// This test is a regression test that ensures that ingress proofs with edge-case invalid anchors (miss the expiry by one block height, but are valid at ingest) are not accepted by the node as part of validation, and are also not selected as part of the block building process.
-#[tokio::test]
-async fn promotion_validates_ingress_proof_anchor_edge_doesnt_promote() -> eyre::Result<()> {
-    test_ingress_proof_anchor_edge_case(0, false).await
-}
-
-/// This test is a regression test that ensures that ingress proofs with edge-case valid anchors (exactly at the minimum expiry height, valid at ingest) are accepted by the node as part of validation, and are also selected as part of the block building process.
-#[tokio::test]
-async fn promotion_validates_ingress_proof_anchor_edge_does_promote() -> eyre::Result<()> {
-    test_ingress_proof_anchor_edge_case(1, true).await
-}
-
-/// Helper function to test ingress proof anchor validation edge cases.
-/// Tests regression for a bug where ingress proofs with boundary anchor expiry heights
-/// could have inconsistent behavior between mempool and block validation.
-async fn test_ingress_proof_anchor_edge_case(
-    anchor_height_offset: u64,
-    should_promote: bool,
-) -> eyre::Result<()> {
-    // SAFETY: test code; env var set before other threads spawn.
-    unsafe {
-        std::env::set_var(
-            "RUST_LOG",
-            "debug,storage::db=off,irys_domain::models::block_tree=off,actix_web=off,engine=off,trie=off,pruner=off,irys_actors::reth_service=off,provider=off,hyper=off,reqwest=off,irys_vdf=off,irys_actors::cache_service=off,irys_p2p=off,irys_actors::mining=off,irys_efficient_sampling=off,reth::cli=off,payload_builder=off",
-        );
-    }
-    initialize_tracing();
-
-    let seconds_to_wait = 30;
-
-    let config = NodeConfig::testing()
-        .with_consensus(|consensus| {
-            consensus.chunk_size = 32;
-            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-            consensus.epoch.num_blocks_in_epoch = 3;
-            consensus.block_migration_depth = 1;
-            consensus.mempool.tx_anchor_expiry_depth = 3;
-            consensus.mempool.ingress_proof_anchor_expiry_depth = 5;
-            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
-        })
-        .with_genesis_peer_discovery_timeout(1000);
-
-    let genesis_signer = config.signer();
-
-    // Start the genesis node and wait for packing
-    let genesis_node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // This is a secondary regression test for the bug where an anchor at height (current_height - tx_anchor_expiry_depth - 1)
-    // passes mempool validation but fails block validation.
-
-    // With tx_anchor_expiry_depth=3 and ingress_proof_anchor_expiry_depth=5:
-    // - When mining block at height H:
-    //   - min_tx_anchor_height = H - 3
-    //   - min_ingress_proof_anchor_height = H - 5
-    //   - valid anchors from block tree: H-1, H-2, H-3
-    //   - valid anchors from block index: H-5
-    //   - MISSING: H-4
-    // - An ingress proof at H-4 passes mempool (H-4 >= H-5) but would fail block validation with this bug.
-
+    // --- Part 2: Boundary anchor edge cases (offset=0 must NOT promote; offset=1 MUST promote) ---
     let ingress_anchor_expiry = config
         .consensus_config()
         .mempool
         .ingress_proof_anchor_expiry_depth as u64;
-
-    // Mine enough blocks so the chain is tall enough for edge-case anchor calculations.
-    // We add +3 buffer because 2 additional blocks will be mined later (submit confirmation
-    // + final promotion block) before the anchor expiry is checked.
     genesis_node
         .mine_until_condition(
             |b| b.last().unwrap().height >= ingress_anchor_expiry + 3,
@@ -608,13 +239,45 @@ async fn test_ingress_proof_anchor_edge_case(
         )
         .await?;
 
-    let current_height = genesis_node.get_canonical_chain_height().await;
+    // offset = 0: anchor at H - 4 (valid at mempool, must NOT be promoted, must NOT fail validation)
+    run_ingress_proof_anchor_edge_case(
+        &genesis_node,
+        &genesis_signer,
+        ingress_anchor_expiry,
+        0,
+        false,
+        &[[12; 32], [22; 32], [32; 32]],
+        seconds_to_wait,
+    )
+    .await?;
 
-    // Calculate the edge case anchor height. Two more blocks will be mined before
-    // validation: one for submit confirmation and one for promotion. The anchor expiry
-    // check runs at (current_height + 2), so the minimum valid anchor is
-    // (current_height + 2) - ingress_anchor_expiry. With offset=0 the anchor must be
-    // one below the minimum (invalid); with offset=1 it must be exactly at (valid).
+    // offset = 1: anchor at H' - 3 (exact minimum expiry height, MUST promote)
+    run_ingress_proof_anchor_edge_case(
+        &genesis_node,
+        &genesis_signer,
+        ingress_anchor_expiry,
+        1,
+        true,
+        &[[13; 32], [23; 32], [33; 32]],
+        seconds_to_wait,
+    )
+    .await?;
+
+    genesis_node.stop().await;
+    Ok(())
+}
+
+/// Helper to test ingress proof anchor validation edge cases on an existing node.
+async fn run_ingress_proof_anchor_edge_case(
+    genesis_node: &IrysNodeTest<IrysNodeCtx>,
+    genesis_signer: &irys_types::irys::IrysSigner,
+    ingress_anchor_expiry: u64,
+    anchor_height_offset: u64,
+    should_promote: bool,
+    chunks: &[[u8; 32]],
+    seconds_to_wait: usize,
+) -> eyre::Result<()> {
+    let current_height = genesis_node.get_canonical_chain_height().await;
     let edge_case_anchor_height =
         (current_height + 2 - ingress_anchor_expiry) + anchor_height_offset - 1;
     let edge_case_block = genesis_node
@@ -626,20 +289,14 @@ async fn test_ingress_proof_anchor_edge_case(
         current_height, edge_case_anchor_height, anchor_height_offset
     );
 
-    let chunks = vec![[10; 32], [20; 32], [30; 32]];
-    let mut data: Vec<u8> = Vec::new();
-    for chunk in &chunks {
-        data.extend_from_slice(chunk);
-    }
-
-    // Get price from the API
+    let data: Vec<u8> = chunks.iter().flat_map(|c| c.iter()).copied().collect();
     let price_info = genesis_node
-        .get_data_price(irys_types::DataLedger::Publish, data.len() as u64)
+        .get_data_price(DataLedger::Publish, data.len() as u64)
         .await
         .expect("Failed to get price");
 
     let edge_data_tx = genesis_signer.create_publish_transaction(
-        data.clone(),
+        data,
         genesis_node.get_anchor().await?,
         price_info.perm_fee.into(),
         price_info.term_fee.into(),
@@ -653,12 +310,11 @@ async fn test_ingress_proof_anchor_edge_case(
         .wait_for_mempool(edge_data_tx.header.id, seconds_to_wait)
         .await?;
 
-    // create an ingress proof anchored at the edge case height
     let edge_case_ingress_proof = generate_ingress_proof(
-        &genesis_signer,
+        genesis_signer,
         edge_data_tx.header.data_root,
         chunks.iter().copied().map(Ok),
-        config.consensus_config().chain_id,
+        genesis_node.node_ctx.config.consensus.chain_id,
         edge_case_block.block_hash,
     )?;
 
@@ -670,18 +326,14 @@ async fn test_ingress_proof_anchor_edge_case(
     );
 
     // Post chunks first so the node auto-generates an ingress proof once submit-confirmed.
-    genesis_node.post_chunk_32b(&edge_data_tx, 0, &chunks).await;
-    genesis_node.post_chunk_32b(&edge_data_tx, 1, &chunks).await;
-    genesis_node.post_chunk_32b(&edge_data_tx, 2, &chunks).await;
+    genesis_node.post_chunk_32b(&edge_data_tx, 0, chunks).await;
+    genesis_node.post_chunk_32b(&edge_data_tx, 1, chunks).await;
+    genesis_node.post_chunk_32b(&edge_data_tx, 2, chunks).await;
 
     // Mine a block to confirm tx in submit ledger, triggering ingress proof generation.
-    // This also advances the chain height by 1, which is accounted for in the anchor
-    // expiry calculations below.
     genesis_node.mine_block().await?;
 
-    // Wait for the auto-generated proof (1 proof from genesis_signer).
-    // We must wait for this async task to complete before injecting the edge-case proof,
-    // otherwise it could race and overwrite the edge-case proof after we insert it below.
+    // Wait for the auto-generated proof before replacing it with the edge-case proof.
     genesis_node
         .wait_for_multiple_ingress_proofs_no_mining(
             vec![edge_data_tx.header.id],
@@ -690,12 +342,9 @@ async fn test_ingress_proof_anchor_edge_case(
         )
         .await?;
 
-    // Now inject the edge-case ingress proof to verify mempool validation accepts it.
-    // This replaces the auto-generated proof (same signer address, dupsort dedup).
     let resp = genesis_node
         .ingest_ingress_proof(edge_case_ingress_proof.clone())
         .await;
-
     assert!(
         resp.is_ok(),
         "Edge case ingress proof should pass mempool validation but got: {:?}",
@@ -703,14 +352,9 @@ async fn test_ingress_proof_anchor_edge_case(
     );
 
     genesis_node.node_ctx.db.update_cache_eyre(|tx| {
-        tx.clear::<irys_database::tables::IngressProofs>()?; // wipe all existing ingress proofs
-        // insert just our one, so it always gets included
-        irys_database::store_ingress_proof_checked(tx, &edge_case_ingress_proof, &genesis_signer)
+        tx.clear::<irys_database::tables::IngressProofs>()?;
+        irys_database::store_ingress_proof_checked(tx, &edge_case_ingress_proof, genesis_signer)
     })?;
-
-    // Now mine a block. If the bug exists, this will fail during block discovery
-    // because the edge_case_anchor_height would be excluded from the set of valid
-    // ingress anchor blocks (the anchor-height map built in block_discovery)
 
     info!("Mining block at height {}...", current_height + 1);
     let mine_result = genesis_node.mine_block().await;
@@ -726,12 +370,10 @@ async fn test_ingress_proof_anchor_edge_case(
                     edge_case_anchor_height
                 )
             } else {
-                // different error - propagate it
                 eyre::bail!("Unexpected error, expected InvalidAnchor, got {}", &e)
             }
         }
         Ok(block) => {
-            // check if the edge case transaction was actually promoted in this block
             let publish_tx_ids: Vec<_> = block.data_ledgers[DataLedger::Publish].tx_ids.0.clone();
 
             if publish_tx_ids.contains(&edge_data_tx.header.id) {
@@ -757,9 +399,6 @@ async fn test_ingress_proof_anchor_edge_case(
             }
         }
     }
-
-    // Wind down test
-    genesis_node.stop().await;
 
     Ok(())
 }

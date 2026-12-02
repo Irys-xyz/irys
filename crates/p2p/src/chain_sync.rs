@@ -2432,7 +2432,24 @@ async fn synced_peers_sorted_by_cumulative_diff(
     gossip_client: &GossipClient,
     trusted_peers_only: bool,
 ) -> ChainSyncResult<BTreeMap<U256, Vec<(IrysPeerId, PeerListItem, NodeInfo)>>> {
-    let deadline = tokio::time::Instant::now() + SYNCED_PEER_DISCOVERY_TIMEOUT;
+    synced_peers_sorted_by_cumulative_diff_with_timeouts(
+        peer_list,
+        gossip_client,
+        trusted_peers_only,
+        SYNCED_PEER_DISCOVERY_TIMEOUT,
+        SYNCED_PEER_DISCOVERY_INTERVAL,
+    )
+    .await
+}
+
+async fn synced_peers_sorted_by_cumulative_diff_with_timeouts(
+    peer_list: &PeerList,
+    gossip_client: &GossipClient,
+    trusted_peers_only: bool,
+    discovery_timeout: Duration,
+    retry_interval: Duration,
+) -> ChainSyncResult<BTreeMap<U256, Vec<(IrysPeerId, PeerListItem, NodeInfo)>>> {
+    let deadline = tokio::time::Instant::now() + discovery_timeout;
     let mut seen_candidate = false;
 
     loop {
@@ -2461,9 +2478,9 @@ async fn synced_peers_sorted_by_cumulative_diff(
             }
             debug!(
                 "Peer set went empty after a candidate was seen; retrying in {:?}",
-                SYNCED_PEER_DISCOVERY_INTERVAL
+                retry_interval
             );
-            tokio::time::sleep(SYNCED_PEER_DISCOVERY_INTERVAL).await;
+            tokio::time::sleep(retry_interval).await;
             continue;
         }
         seen_candidate = true;
@@ -2531,9 +2548,9 @@ async fn synced_peers_sorted_by_cumulative_diff(
 
         debug!(
             "All peers are currently syncing, retrying in {:?}",
-            SYNCED_PEER_DISCOVERY_INTERVAL
+            retry_interval
         );
-        tokio::time::sleep(SYNCED_PEER_DISCOVERY_INTERVAL).await;
+        tokio::time::sleep(retry_interval).await;
     }
 }
 
@@ -3417,8 +3434,14 @@ mod tests {
             peer_list.add_or_update_peer(peer_syncing, true);
             peer_list.add_or_update_peer(peer_ok, true);
 
-            let result =
-                synced_peers_sorted_by_cumulative_diff(&peer_list, &gossip_client, false).await;
+            let result = synced_peers_sorted_by_cumulative_diff_with_timeouts(
+                &peer_list,
+                &gossip_client,
+                false,
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .await;
 
             let map = result.expect("expected Ok(BTreeMap)");
             assert_eq!(map.len(), 1, "expected exactly one difficulty bucket");
@@ -3458,8 +3481,14 @@ mod tests {
             peer_list.add_or_update_peer(make_peer(0x10, addr1), true);
             peer_list.add_or_update_peer(make_peer(0x11, addr2), true);
 
-            let result =
-                synced_peers_sorted_by_cumulative_diff(&peer_list, &gossip_client, false).await;
+            let result = synced_peers_sorted_by_cumulative_diff_with_timeouts(
+                &peer_list,
+                &gossip_client,
+                false,
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .await;
 
             let err = result.expect_err("expected error when all peers are syncing");
             let msg = format!("{err}");
@@ -3500,8 +3529,14 @@ mod tests {
             peer_list.add_or_update_peer(make_peer(0x20, addr_syncing), true);
             peer_list.add_or_update_peer(make_peer(0x21, addr_error), true);
 
-            let result =
-                synced_peers_sorted_by_cumulative_diff(&peer_list, &gossip_client, false).await;
+            let result = synced_peers_sorted_by_cumulative_diff_with_timeouts(
+                &peer_list,
+                &gossip_client,
+                false,
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .await;
 
             let err = result.expect_err("expected error when mixed syncing + network failures");
             let msg = format!("{err}");

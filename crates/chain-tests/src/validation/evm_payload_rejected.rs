@@ -12,7 +12,8 @@ use irys_actors::ProductionStrategy;
 use irys_actors::block_validation::ValidationError;
 use irys_chain::IrysNodeCtx;
 use irys_types::{
-    BlockBody, BlockTransactions, IrysBlockHeader, NodeConfig, SealedBlock as IrysSealedBlock,
+    BlockBody, BlockTransactions, IrysAddress, IrysBlockHeader, NodeConfig,
+    SealedBlock as IrysSealedBlock,
 };
 use reth::api::Block as _;
 use reth::core::primitives::SealedBlock;
@@ -68,33 +69,24 @@ async fn inject_payload_into_cache(node_ctx: &IrysNodeCtx, sealed: SealedBlock<B
         .expect("payload body matches its header");
 }
 
-// Produces a valid block, replaces its EVM payload with the one `mutator` builds, re-signs the
-// Irys header over the mutated payload and checks that validation rejects the block.
+// Replaces `irys_block`'s EVM payload with the one `mutator` builds, re-signs the
+// Irys header over the mutated payload, and checks that validation rejects the block.
 async fn assert_mutated_payload_rejected(
+    genesis_node: &IrysNodeTest<IrysNodeCtx>,
+    signer: &irys_types::irys::IrysSigner,
+    irys_block: &IrysBlockHeader,
+    eth_payload: &reth::payload::EthBuiltPayload,
     mutator: impl FnOnce(&IrysNodeTest<IrysNodeCtx>, &mut Block),
     expected_error: impl Fn(&ValidationError) -> bool,
     message: &str,
 ) -> eyre::Result<()> {
-    let num_blocks_in_epoch = 4;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let signer = genesis_config.signer().clone();
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    genesis_node.mine_block().await?;
-
-    let (irys_block, _transactions, eth_payload) = produce_block(&genesis_node).await?;
-
-    let mutated = mutate_header(eth_payload.block(), |blk| mutator(&genesis_node, blk));
+    let mutated = mutate_header(eth_payload.block(), |blk| mutator(genesis_node, blk));
 
     // Register mutated payload in local cache so validation can fetch it
     inject_payload_into_cache(&genesis_node.node_ctx, mutated.clone()).await;
 
     // Update irys block header with new evm block hash and resign
-    let mut header = (*irys_block).clone();
+    let mut header = irys_block.clone();
     header.evm_block_hash = mutated.hash();
     // Clear tx_ids in ledgers to match the empty body (keep ledger structure intact)
     for ledger in header.data_ledgers.iter_mut() {
@@ -114,18 +106,43 @@ async fn assert_mutated_payload_rejected(
     let sealed_block = Arc::new(IrysSealedBlock::new(header, body)?);
 
     // Send block for validation
-    let outcome =
-        send_block_and_read_state(&genesis_node.node_ctx, sealed_block.clone(), true).await?;
+    let outcome = send_block_and_read_state(&genesis_node.node_ctx, sealed_block, true).await?;
     assert_validation_error(outcome, expected_error, message);
 
-    genesis_node.stop().await;
     Ok(())
 }
 
+/// Validates that malformed EVM payloads (`blob_gas_used`, `excess_blob_gas`,
+/// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`)
+/// and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
 #[test_log::test(tokio::test)]
-async fn evm_payload_with_blob_gas_used_is_rejected() -> eyre::Result<()> {
+async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
+    let num_blocks_in_epoch = 4;
+    let seconds_to_wait = 20;
+    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
+    genesis_config.consensus.get_mut().chunk_size = 32;
+
+    let signer = genesis_config.signer().clone();
+    let configured_reward = genesis_config.reward_address;
+    let spoofed_reward = IrysAddress::random();
+    eyre::ensure!(
+        configured_reward != spoofed_reward,
+        "test requires distinct spoofed reward address"
+    );
+
+    let genesis_node = IrysNodeTest::new_genesis(genesis_config)
+        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
+        .await;
+    genesis_node.mine_block().await?;
+
+    let (irys_block, transactions, eth_payload) = produce_block(&genesis_node).await?;
+
+    // 1. Mutate: set blob_gas_used in the EVM header to non-zero
     assert_mutated_payload_rejected(
-        // Mutate: set blob_gas_used in the EVM header to non-zero
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
         |_node, blk| {
             blk.header.blob_gas_used = Some(131072);
             blk.header.excess_blob_gas = blk.header.excess_blob_gas.or(Some(0));
@@ -133,13 +150,14 @@ async fn evm_payload_with_blob_gas_used_is_rejected() -> eyre::Result<()> {
         |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
         "block with blob_gas_used should be rejected",
     )
-    .await
-}
+    .await?;
 
-#[test_log::test(tokio::test)]
-async fn evm_payload_with_excess_blob_gas_is_rejected() -> eyre::Result<()> {
+    // 2. Mutate: set excess_blob_gas in the EVM header to non-zero
     assert_mutated_payload_rejected(
-        // Mutate: set excess_blob_gas in the EVM header to non-zero
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
         |_node, blk| {
             blk.header.excess_blob_gas = Some(1);
             blk.header.blob_gas_used = blk.header.blob_gas_used.or(Some(0));
@@ -147,13 +165,14 @@ async fn evm_payload_with_excess_blob_gas_is_rejected() -> eyre::Result<()> {
         |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
         "block with excess_blob_gas should be rejected",
     )
-    .await
-}
+    .await?;
 
-#[test_log::test(tokio::test)]
-async fn evm_payload_with_withdrawals_is_rejected() -> eyre::Result<()> {
+    // 3. Mutate: set a non-empty withdrawals list in the EVM body
     assert_mutated_payload_rejected(
-        // Mutate: set a non-empty withdrawals list in the EVM body
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
         |genesis_node, blk| {
             let w = Withdrawal {
                 index: 0,
@@ -171,13 +190,14 @@ async fn evm_payload_with_withdrawals_is_rejected() -> eyre::Result<()> {
         |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
         "block with withdrawals should be rejected",
     )
-    .await
-}
+    .await?;
 
-#[test_log::test(tokio::test)]
-async fn heavy_evm_payload_with_versioned_hashes_is_rejected() -> eyre::Result<()> {
+    // 4. Mutate: append an EIP-4844 transaction that carries blob_versioned_hashes (non-empty)
     assert_mutated_payload_rejected(
-        // Mutate: append an EIP-4844 transaction that carries blob_versioned_hashes (non-empty)
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
         |genesis_node, blk| {
             let tx_eip4844 = TxEip4844 {
                 chain_id: genesis_node.node_ctx.config.consensus.chain_id,
@@ -204,13 +224,14 @@ async fn heavy_evm_payload_with_versioned_hashes_is_rejected() -> eyre::Result<(
         |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
         "block with versioned_hashes should be rejected",
     )
-    .await
-}
+    .await?;
 
-#[test_log::test(tokio::test)]
-async fn evm_payload_with_non_empty_requests_hash_is_rejected() -> eyre::Result<()> {
+    // 5. Mutate: set an EIP-7685 requests hash that is not the hash of an empty request list
     assert_mutated_payload_rejected(
-        // Mutate: set an EIP-7685 requests hash that is not the hash of an empty request list
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
         |_node, blk| {
             blk.header.requests_hash = Some(B256::with_last_byte(1));
         },
@@ -220,5 +241,52 @@ async fn evm_payload_with_non_empty_requests_hash_is_rejected() -> eyre::Result<
         },
         "block with a non-empty requests hash should be rejected",
     )
-    .await
+    .await?;
+
+    // 6. Spoof header `reward_address` while keeping original EVM coinbase
+    // (absorbed from reward_address_coinbase.rs).
+    let coinbase = eth_payload.block().header().beneficiary;
+    assert_eq!(
+        IrysAddress::from(coinbase),
+        irys_block.reward_address,
+        "honest production binds coinbase to header reward_address"
+    );
+    assert_eq!(
+        irys_block.reward_address, configured_reward,
+        "produced header should use registered/config reward_address"
+    );
+
+    let mut header = (*irys_block).clone();
+    header.reward_address = spoofed_reward;
+    signer.sign_block_header(&mut header)?;
+
+    assert_ne!(
+        IrysAddress::from(coinbase),
+        header.reward_address,
+        "test setup: header reward_address must diverge from EVM coinbase"
+    );
+
+    let body = BlockBody {
+        block_hash: header.block_hash,
+        data_transactions: transactions.all_data_txs().cloned().collect(),
+        commitment_transactions: transactions.all_system_txs().cloned().collect(),
+    };
+    let mismatched = Arc::new(IrysSealedBlock::new(header, body)?);
+
+    inject_payload_into_cache(&genesis_node.node_ctx, eth_payload.block().clone()).await;
+
+    let outcome = send_block_and_read_state(&genesis_node.node_ctx, mismatched, true).await?;
+    assert_validation_error(
+        outcome,
+        |e| match e {
+            ValidationError::ShadowTransactionInvalid(msg) => {
+                msg.contains("EVM coinbase") && msg.contains("reward_address")
+            }
+            _ => false,
+        },
+        "spoofed header reward_address must be rejected (coinbase != declared)",
+    );
+
+    genesis_node.stop().await;
+    Ok(())
 }

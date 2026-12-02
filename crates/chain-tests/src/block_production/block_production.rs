@@ -7,8 +7,8 @@ use irys_actors::block_reward::BlockRewardSplit;
 use irys_actors::tx_selector::TxSelectorError;
 use irys_actors::{
     BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
-    block_producer::ledger_expiry::LedgerExpiryBalanceDelta, mempool_service::TxIngressError,
-    reth_ethereum_primitives, shadow_tx_generator::PublishLedgerWithTxs,
+    block_producer::ledger_expiry::LedgerExpiryBalanceDelta, reth_ethereum_primitives,
+    shadow_tx_generator::PublishLedgerWithTxs,
 };
 use irys_domain::ChainState;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{
@@ -20,7 +20,6 @@ use irys_types::{
     DataTransactionHeader, H256, IrysBlockHeader, NodeConfig, UnixTimestampMs, irys::IrysSigner,
 };
 use reth::payload::EthBuiltPayload;
-use reth::rpc::types::BlockNumberOrTag;
 use reth::rpc::types::TransactionTrait as _;
 use reth::{
     providers::{
@@ -32,8 +31,8 @@ use reth_e2e_test_utils::transaction::TransactionTestContext;
 use tracing::info;
 
 use crate::utils::{
-    AddTxError, BlockValidationOutcome, IrysNodeTest, new_stake_tx, read_block_from_state,
-    solution_context, wait_for_block_event,
+    BlockValidationOutcome, IrysNodeTest, new_stake_tx, read_block_from_state, solution_context,
+    wait_for_block_event,
 };
 
 // EVM test constants
@@ -47,8 +46,11 @@ const TEST_USER_BALANCE_IRYS: U256 = U256::from_limbs([1_000_000_000_000_000_000
 
 #[test_log::test(tokio::test)]
 async fn test_blockprod() -> eyre::Result<()> {
+    use alloy_eips::BlockId;
+
     let mut node = IrysNodeTest::default_async();
     let user_account = IrysSigner::random_signer(&node.cfg.consensus_config());
+    let funder_account = IrysSigner::random_signer(&node.cfg.consensus_config());
     node.cfg.consensus.extend_genesis_accounts(vec![
         (
             // ensure that the block reward address has 0 balance
@@ -62,6 +64,13 @@ async fn test_blockprod() -> eyre::Result<()> {
             user_account.address(),
             GenesisAccount {
                 balance: TEST_USER_BALANCE_IRYS,
+                ..Default::default()
+            },
+        ),
+        (
+            funder_account.address(),
+            GenesisAccount {
+                balance: TEST_USER_BALANCE_IRYS * U256::from(10),
                 ..Default::default()
             },
         ),
@@ -79,6 +88,15 @@ async fn test_blockprod() -> eyre::Result<()> {
 
     let (irys_block, reth_exec_env, _block_txs) = node.mine_block_with_payload().await?;
     node.wait_until_height(irys_block.height, 10).await?;
+    assert!(
+        irys_block.data_ledgers[irys_types::DataLedger::Submit]
+            .tx_ids
+            .0
+            .contains(&tx.header.id),
+        "block at height {} should contain submitted tx {}",
+        irys_block.height,
+        tx.header.id
+    );
     let context = node.node_ctx.reth_node_adapter.clone();
     let reth_receipts = context
         .provider
@@ -172,62 +190,118 @@ async fn test_blockprod() -> eyre::Result<()> {
         reth_block.clone().into_header().hash_slow()
     );
 
-    node.stop().await;
-    Ok(())
-}
+    // Folded from balance_read_at_unknown_block_is_an_error:
+    // A failed balance read is an error, not a zero balance.
+    let miner_addr = node.node_ctx.config.node_config.miner_address();
+    let unknown_block = Some(BlockId::from(alloy_primitives::B256::repeat_byte(0xAB)));
+    assert!(
+        context
+            .get_balance_irys(miner_addr, unknown_block)
+            .await
+            .is_err(),
+        "an unknown block must not read as a zero balance"
+    );
+    assert!(
+        context
+            .get_balances_irys(&[miner_addr], unknown_block)
+            .await
+            .is_err(),
+        "the batch read must surface the error"
+    );
+    context
+        .get_balance_irys(miner_addr, None)
+        .await
+        .expect("a latest-state read succeeds");
 
-#[test_log::test(tokio::test)]
-async fn mine_ten_blocks_with_capacity_poa_solution() -> eyre::Result<()> {
-    let config = NodeConfig::testing();
-    let node = IrysNodeTest::new_genesis(config).start().await;
+    // Folded from heavy_test_just_enough_funds_tx_included:
+    // Fund an account with the exact perm_fee + term_fee and verify tx inclusion leaves 0 balance.
+    let exact_user = IrysSigner::random_signer(&node.node_ctx.config.consensus);
+    let price_info = node
+        .get_data_price(irys_types::DataLedger::Publish, data_bytes.len() as u64)
+        .await?;
+    let exact_required_balance = price_info.perm_fee + price_info.term_fee;
+    let evm_tx_req = TransactionRequest {
+        to: Some(TxKind::Call(exact_user.alloy_address())),
+        max_fee_per_gas: Some(EVM_GAS_PRICE),
+        max_priority_fee_per_gas: Some(EVM_GAS_PRICE),
+        gas: Some(EVM_GAS_LIMIT),
+        value: Some(U256::from_le_bytes(exact_required_balance.to_le_bytes())),
+        nonce: Some(0),
+        chain_id: Some(node.node_ctx.config.consensus.chain_id),
+        ..Default::default()
+    };
+    let funding_tx_env =
+        TransactionTestContext::sign_tx(funder_account.clone().into(), evm_tx_req).await;
+    context
+        .inject_tx(funding_tx_env.encoded_2718().into())
+        .await
+        .expect("funding tx should be accepted");
+    let funding_block = node.mine_block().await?;
+    node.wait_until_height(funding_block.height, 10).await?;
 
-    // Collect block hashes as we mine
-    let mut block_hashes = Vec::new();
+    let exact_tx = node
+        .post_publish_data_tx(&exact_user, data_bytes.clone())
+        .await?;
+    assert_eq!(
+        exact_tx.header.total_cost(),
+        exact_required_balance,
+        "Total cost ({}) should be exactly equal to the balance provided ({})",
+        exact_tx.header.total_cost(),
+        exact_required_balance
+    );
 
-    // Subscribe before mining so the receiver accumulates events during block production
-    let event_rx = node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-
-    for i in 1..10 {
-        info!("manually producing block {}", i);
-        node.mine_block().await?;
-        let block_hash = node.wait_until_height(i, 10).await?;
-        let block = node.get_block_by_hash(&block_hash)?;
-
-        // Wait until reth has indexed this block number with the expected EVM hash.
-        // This avoids a race where Irys canonical height is visible before reth
-        // provider lookup by hash is populated.
-        let reth_hash = node
-            .wait_for_reth_marker(BlockNumberOrTag::Number(i), block.evm_block_hash, 10)
-            .await?;
-        assert_eq!(reth_hash, block.evm_block_hash);
-        assert_eq!(i, block.height);
-
-        // check irys DB for built block
-        let db_irys_block = node.get_block_by_hash(&block.block_hash).unwrap();
-        assert_eq!(db_irys_block.evm_block_hash, reth_hash);
-
-        // Collect block hash for later verification
-        block_hashes.push(block.block_hash);
-    }
-
-    // Verify all collected blocks are on-chain
-    for (idx, hash) in block_hashes.iter().enumerate() {
-        let state = read_block_from_state(&node.node_ctx, hash, event_rx.resubscribe()).await;
-        assert_eq!(
-            state,
-            BlockValidationOutcome::StoredOnNode(ChainState::Onchain),
-            "Block {} with hash {:?} should be on-chain",
-            idx + 1,
-            hash
-        );
-
-        // Also verify the block can be retrieved from the database
-        let db_block = node.get_block_by_hash(hash).unwrap();
-        assert_eq!(db_block.height, (idx + 1) as u64);
-    }
+    let exact_block = node.mine_block().await?;
+    node.wait_until_height(exact_block.height, 10).await?;
+    let exact_receipts = context
+        .provider
+        .receipts_by_block(HashOrNumber::Hash(exact_block.evm_block_hash))?
+        .unwrap();
+    assert_eq!(
+        exact_receipts.len(),
+        2,
+        "Block should contain block reward and storage fee transactions"
+    );
+    let exact_block_reward_receipt = &exact_receipts[0];
+    assert!(
+        exact_block_reward_receipt.success,
+        "Block reward transaction should succeed"
+    );
+    assert_eq!(
+        exact_block_reward_receipt.logs[0].topics()[0],
+        *shadow_tx_topics::BLOCK_REWARD,
+        "First transaction should be block reward"
+    );
+    let exact_storage_fee_receipt = &exact_receipts[1];
+    assert!(
+        exact_storage_fee_receipt.success,
+        "Storage fee transaction should succeed with exact funds"
+    );
+    assert_eq!(
+        exact_storage_fee_receipt.logs[0].topics()[0],
+        *shadow_tx_topics::STORAGE_FEES,
+        "Second transaction should be storage fees"
+    );
+    assert_eq!(
+        exact_storage_fee_receipt.logs[0].address,
+        exact_user.alloy_address(),
+        "Storage fee transaction should target the user's address"
+    );
+    let exact_user_balance = context
+        .provider
+        .basic_account(&exact_user.alloy_address())
+        .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
+        .unwrap_or_else(|err| {
+            tracing::warn!("Failed to get user balance: {}", err);
+            ZERO_BALANCE
+        });
+    assert_eq!(
+        exact_user_balance,
+        ZERO_BALANCE,
+        "User balance should be exactly zero after transaction with exact funds. Started with {}, paid {}, remaining: {}",
+        exact_required_balance,
+        exact_tx.header.total_cost(),
+        exact_user_balance
+    );
 
     node.stop().await;
     Ok(())
@@ -282,30 +356,6 @@ async fn mine_ten_blocks() -> eyre::Result<()> {
     }
 
     node.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn test_basic_blockprod() -> eyre::Result<()> {
-    let node = IrysNodeTest::default_async().start().await;
-
-    let (block, _, _, outcome) = node.mine_block_and_wait_for_validation().await?;
-    assert_eq!(
-        outcome,
-        BlockValidationOutcome::StoredOnNode(ChainState::Onchain)
-    );
-
-    // Wait until reth indexes the block by hash.
-    let reth_block = node.wait_for_evm_block(block.evm_block_hash, 10).await?;
-
-    // height is hardcoded at 42 right now
-    assert_eq!(reth_block.number, block.height);
-
-    // check irys DB for built block
-    let db_irys_block = node.get_block_by_hash(&block.block_hash).unwrap();
-    assert_eq!(db_irys_block.evm_block_hash, reth_block.hash_slow());
-    node.stop().await;
-
     Ok(())
 }
 
@@ -511,302 +561,6 @@ async fn rewards_get_calculated_correctly() -> eyre::Result<()> {
 
         prev_evm_block_hash = block.evm_block_hash;
     }
-
-    node.stop().await;
-    Ok(())
-}
-
-#[ignore]
-#[test_log::test(tokio::test)]
-async fn heavy_test_unfunded_user_tx_rejected() -> eyre::Result<()> {
-    let mut node = IrysNodeTest::default_async();
-    let unfunded_user = IrysSigner::random_signer(&node.cfg.consensus_config());
-
-    // Set up genesis accounts - unfunded user gets zero balance
-    node.cfg.consensus.extend_genesis_accounts(vec![
-        (
-            // ensure that the block reward address has 0 balance
-            node.cfg.signer().address(),
-            GenesisAccount {
-                balance: ZERO_BALANCE,
-                ..Default::default()
-            },
-        ),
-        (
-            // unfunded user gets zero balance (but he has an entry in the reth db)
-            unfunded_user.address(),
-            GenesisAccount {
-                balance: ZERO_BALANCE,
-                ..Default::default()
-            },
-        ),
-    ]);
-
-    let node = node.start().await;
-
-    // Attempt to create and submit a transaction from the unfunded user
-    let data_bytes = "Hello, world!".as_bytes().to_vec();
-    let tx_result = node
-        .post_publish_data_tx(&unfunded_user, data_bytes.clone())
-        .await;
-
-    // Verify that the transaction was rejected due to insufficient funds
-    match tx_result {
-        Err(AddTxError::TxIngress(TxIngressError::Unfunded(tx_id))) => {
-            info!(
-                "Transaction {} correctly rejected due to insufficient funds",
-                tx_id
-            );
-        }
-        Ok(_) => panic!("Expected transaction to be rejected due to insufficient funds"),
-        Err(other_error) => panic!("Expected Unfunded error, got: {:?}", other_error),
-    }
-
-    // Mine a block - should only contain block reward transaction
-    let irys_block = node.mine_block().await?;
-    let context = node.node_ctx.reth_node_adapter.clone();
-
-    // Verify block transactions - should only contain block reward shadow transaction
-    let block_txs = context
-        .provider
-        .transactions_by_block(HashOrNumber::Hash(irys_block.evm_block_hash))?
-        .unwrap();
-
-    assert_eq!(
-        block_txs.len(),
-        1,
-        "Block should only contain one transaction (block reward)"
-    );
-
-    // Verify it's a block reward shadow transaction
-    let shadow_tx = ShadowTransaction::decode(&mut block_txs[0].input().as_ref()).unwrap();
-    assert!(
-        matches!(
-            shadow_tx.as_v1().unwrap(),
-            TransactionPacket::BlockReward(_)
-        ),
-        "Single transaction should be a block reward"
-    );
-
-    // Verify unfunded user's balance remains zero
-    let user_balance = context
-        .provider
-        .basic_account(&unfunded_user.alloy_address())
-        .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
-        .unwrap_or_else(|err| {
-            tracing::warn!("Failed to get unfunded user balance: {}", err);
-            ZERO_BALANCE
-        });
-    assert_eq!(
-        user_balance, ZERO_BALANCE,
-        "Unfunded user balance should remain zero"
-    );
-    node.stop().await;
-    Ok(())
-}
-
-#[ignore]
-#[test_log::test(tokio::test)]
-async fn heavy_test_nonexistent_user_tx_rejected() -> eyre::Result<()> {
-    let mut node = IrysNodeTest::default_async();
-    let nonexistent_user = IrysSigner::random_signer(&node.cfg.consensus_config());
-
-    // Set up genesis accounts - only add the block reward address, nonexistent_user is not in genesis
-    node.cfg.consensus.extend_genesis_accounts(vec![
-        (
-            // ensure that the block reward address has 0 balance
-            node.cfg.signer().address(),
-            GenesisAccount {
-                balance: ZERO_BALANCE,
-                ..Default::default()
-            },
-        ),
-        // Note: nonexistent_user is NOT added to genesis accounts, so it has implicit zero balance
-    ]);
-
-    let node = node.start().await;
-
-    // Attempt to create and submit a transaction from the nonexistent user
-    let data_bytes = "Hello, world!".as_bytes().to_vec();
-    let tx_result = node
-        .post_publish_data_tx(&nonexistent_user, data_bytes.clone())
-        .await;
-
-    // Verify that the transaction was rejected due to insufficient funds
-    match tx_result {
-        Err(AddTxError::TxIngress(TxIngressError::Unfunded(tx_id))) => {
-            info!(
-                "Transaction {} correctly rejected due to insufficient funds (nonexistent account)",
-                tx_id
-            );
-        }
-        Ok(_) => panic!("Expected transaction to be rejected due to insufficient funds"),
-        Err(other_error) => panic!("Expected Unfunded error, got: {:?}", other_error),
-    }
-
-    // Mine a block - should only contain block reward transaction
-    let irys_block = node.mine_block().await?;
-    let context = node.node_ctx.reth_node_adapter.clone();
-
-    // Verify block transactions - should only contain block reward shadow transaction
-    let block_txs = context
-        .provider
-        .transactions_by_block(HashOrNumber::Hash(irys_block.evm_block_hash))?
-        .unwrap();
-
-    assert_eq!(
-        block_txs.len(),
-        1,
-        "Block should only contain one transaction (block reward)"
-    );
-
-    // Verify it's a block reward shadow transaction
-    let shadow_tx = ShadowTransaction::decode(&mut block_txs[0].input().as_ref()).unwrap();
-    assert!(
-        matches!(
-            shadow_tx.as_v1().unwrap(),
-            TransactionPacket::BlockReward(_)
-        ),
-        "Single transaction should be a block reward"
-    );
-
-    // Verify nonexistent user's balance is zero (account doesn't exist)
-    let user_balance = context
-        .provider
-        .basic_account(&nonexistent_user.alloy_address())
-        .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
-        .unwrap_or_else(|err| {
-            tracing::warn!("Failed to get nonexistent user balance: {}", err);
-            ZERO_BALANCE
-        });
-    assert_eq!(
-        user_balance, ZERO_BALANCE,
-        "Nonexistent user balance should be zero"
-    );
-
-    node.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_test_just_enough_funds_tx_included() -> eyre::Result<()> {
-    let data_bytes = "Hello, world!".as_bytes().to_vec();
-
-    // Start a temporary node to query the price
-    let temp_config = NodeConfig::testing();
-    let temp_node = IrysNodeTest::new_genesis(temp_config).start().await;
-
-    // Query the actual price for the data
-    let price_info = temp_node
-        .get_data_price(irys_types::DataLedger::Publish, data_bytes.len() as u64)
-        .await?;
-
-    // Calculate block producer reward using the same logic as shadow_tx_generator
-    let total_cost = price_info.perm_fee + price_info.term_fee;
-    let exact_required_balance = total_cost;
-    temp_node.stop().await;
-
-    // Now create the actual test node with the correct balance
-    let mut node = IrysNodeTest::default_async();
-    let user = IrysSigner::random_signer(&node.cfg.consensus_config());
-
-    // Set up genesis accounts - user gets exactly the amount needed for the transaction
-    node.cfg.consensus.extend_genesis_accounts(vec![
-        (
-            // ensure that the block reward address has 0 balance
-            node.cfg.signer().address(),
-            GenesisAccount {
-                balance: ZERO_BALANCE,
-                ..Default::default()
-            },
-        ),
-        (
-            user.address(),
-            GenesisAccount {
-                balance: exact_required_balance.into(),
-                ..Default::default()
-            },
-        ),
-    ]);
-
-    let node = node.start().await;
-
-    // Create and submit a transaction from the user
-    let tx = node.post_publish_data_tx(&user, data_bytes.clone()).await?;
-
-    // Verify the transaction was accepted and cost is exactly the balance
-    assert_eq!(
-        tx.header.total_cost(),
-        exact_required_balance,
-        "Total cost ({}) should be exactly equal to the balance provided ({})",
-        tx.header.total_cost(),
-        exact_required_balance
-    );
-
-    // Mine a block - should contain block reward and storage fee transactions
-    let irys_block = node.mine_block().await?;
-    node.wait_until_height(irys_block.height, 10).await?;
-    let context = node.node_ctx.reth_node_adapter.clone();
-    let reth_receipts = context
-        .provider
-        .receipts_by_block(HashOrNumber::Hash(irys_block.evm_block_hash))?
-        .unwrap();
-
-    // Should have 2 receipts: block reward and storage fees
-    assert_eq!(
-        reth_receipts.len(),
-        2,
-        "Block should contain block reward and storage fee transactions"
-    );
-
-    // Verify block reward receipt (first)
-    let block_reward_receipt = &reth_receipts[0];
-    assert!(
-        block_reward_receipt.success,
-        "Block reward transaction should succeed"
-    );
-    assert_eq!(
-        block_reward_receipt.logs[0].topics()[0],
-        *shadow_tx_topics::BLOCK_REWARD,
-        "First transaction should be block reward"
-    );
-
-    // Verify storage fee receipt (second)
-    let storage_fee_receipt = &reth_receipts[1];
-    assert!(
-        storage_fee_receipt.success,
-        "Storage fee transaction should succeed with exact funds"
-    );
-    assert_eq!(
-        storage_fee_receipt.logs[0].topics()[0],
-        *shadow_tx_topics::STORAGE_FEES,
-        "Second transaction should be storage fees"
-    );
-    assert_eq!(
-        storage_fee_receipt.logs[0].address,
-        user.alloy_address(),
-        "Storage fee transaction should target the user's address"
-    );
-
-    // Verify user's balance
-    let user_balance = context
-        .provider
-        .basic_account(&user.alloy_address())
-        .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
-        .unwrap_or_else(|err| {
-            tracing::warn!("Failed to get user balance: {}", err);
-            ZERO_BALANCE
-        });
-
-    // User should have exactly zero balance after paying the exact required amount
-    assert_eq!(
-        user_balance,
-        ZERO_BALANCE,
-        "User balance should be exactly zero after transaction with exact funds. Started with {}, paid {}, remaining: {}",
-        exact_required_balance,
-        tx.header.total_cost(),
-        user_balance
-    );
 
     node.stop().await;
     Ok(())
@@ -1789,42 +1543,6 @@ async fn own_block_prevalidation_failure_keeps_producer_running() -> eyre::Resul
             .await
             .expect("producer service must produce a block from the next solution within 60s")?;
     assert_eq!(block.height, start_height + 1);
-
-    node.stop().await;
-    Ok(())
-}
-
-/// A failed balance read is an error, not a zero balance: a zero would leave
-/// funded signers out of the block without any signal.
-#[test_log::test(tokio::test)]
-async fn balance_read_at_unknown_block_is_an_error() -> eyre::Result<()> {
-    use alloy_eips::BlockId;
-
-    let node = IrysNodeTest::new_genesis(NodeConfig::testing())
-        .start()
-        .await;
-    let adapter = &node.node_ctx.reth_node_adapter;
-    let signer = node.node_ctx.config.node_config.miner_address();
-    let unknown_block = Some(BlockId::from(alloy_primitives::B256::repeat_byte(0xAB)));
-
-    assert!(
-        adapter
-            .get_balance_irys(signer, unknown_block)
-            .await
-            .is_err(),
-        "an unknown block must not read as a zero balance"
-    );
-    assert!(
-        adapter
-            .get_balances_irys(&[signer], unknown_block)
-            .await
-            .is_err(),
-        "the batch read must surface the error"
-    );
-    adapter
-        .get_balance_irys(signer, None)
-        .await
-        .expect("a latest-state read succeeds");
 
     node.stop().await;
     Ok(())

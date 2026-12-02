@@ -33,7 +33,7 @@ where
 /// agrees byte-for-byte with the ledger/slot route on data partitions;
 /// malformed and unknown hashes map to 400/404.
 #[test_log::test(tokio::test)]
-async fn heavy_partition_intervals_endpoint() -> eyre::Result<()> {
+async fn partition_intervals_endpoint() -> eyre::Result<()> {
     let num_chunks_in_partition = 10_u64;
     let config = NodeConfig::testing().with_consensus(|c| {
         c.chunk_size = 32;

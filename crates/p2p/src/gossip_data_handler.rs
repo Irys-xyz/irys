@@ -2757,7 +2757,7 @@ mod body_fetch_recovery_tests {
     /// push within the TTL does not fetch again. A push after the TTL does.
     #[tokio::test]
     async fn failed_header_fetch_is_not_repeated_within_the_ttl() {
-        let ttl = Duration::from_secs(1);
+        let ttl = Duration::from_millis(80);
         let (_dir, peer_list, mut handler) = test_handler();
         with_failed_header_fetch_ttl(&mut handler, ttl);
         let header = orphan_header();
@@ -2783,7 +2783,7 @@ mod body_fetch_recovery_tests {
             "a push within the TTL does not fetch the header"
         );
 
-        tokio::time::sleep(ttl + Duration::from_millis(200)).await;
+        tokio::time::sleep(ttl + Duration::from_millis(30)).await;
         let third = handler
             .handle_block_body(pushed_body(block_hash, 0xC1), addr)
             .await;
@@ -2798,7 +2798,7 @@ mod body_fetch_recovery_tests {
     /// block is processed once the TTL expires.
     #[tokio::test]
     async fn block_is_processed_when_its_header_becomes_available_after_the_ttl() {
-        let ttl = Duration::from_secs(1);
+        let ttl = Duration::from_millis(80);
         let (_dir, peer_list, mut handler) = test_handler();
         with_failed_header_fetch_ttl(&mut handler, ttl);
         let header = orphan_header();
@@ -2822,7 +2822,7 @@ mod body_fetch_recovery_tests {
         assert_eq!(pulls.load(Ordering::SeqCst), pulls_before);
         assert!(!handler.block_pool.contains_block(&block_hash).await);
 
-        tokio::time::sleep(ttl + Duration::from_millis(200)).await;
+        tokio::time::sleep(ttl + Duration::from_millis(30)).await;
         let after_ttl = handler
             .handle_block_body(pushed_body(block_hash, 0xC2), addr)
             .await;

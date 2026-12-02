@@ -129,150 +129,55 @@ async fn api_client_all_endpoints_should_work() {
     );
     let api_client = IrysApiClient::new(irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES);
 
+    // Unposted tx: wait_for_promotion must error rather than succeeding silently
+    let unposted_tx = ctx
+        .create_signed_data_tx(&ctx.node_ctx.config.irys_signer(), vec![7, 8, 9])
+        .await
+        .unwrap();
+    let missing_promo = api_client
+        .wait_for_promotion(api_address, unposted_tx.header.id, 3)
+        .await;
+    assert!(
+        missing_promo.is_err(),
+        "wait_for_promotion should error for a missing/unposted tx"
+    );
+
     check_transaction_endpoints(&api_client, api_address, &ctx).await;
     check_get_block_endpoint(&api_client, api_address, &ctx).await;
     check_get_block_index_endpoint(&api_client, api_address, &ctx).await;
     check_info_endpoint(&api_client, api_address, &ctx).await;
 
-    ctx.stop().await;
-}
-
-/// Ensures wait_for_promotion returns an error when the tx was never posted or is otherwise missing.
-/// Guards against silent success on NOT_FOUND or invalid responses from /tx/{id}/promotion_status.
-#[test_log::test(tokio::test)]
-async fn api_client_wait_for_promotion_errors_for_missing_tx() {
-    let config = NodeConfig::testing();
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    ctx.wait_for_packing(20).await;
-
-    let api_address = SocketAddr::new(
-        IpAddr::from_str("127.0.0.1").unwrap(),
-        ctx.node_ctx.config.node_config.http.bind_port,
-    );
-    let api_client = IrysApiClient::new(irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES);
-
-    // Create a tx but do NOT post it; waiting for promotion should error out
-    let tx = ctx
-        .create_signed_data_tx(&ctx.node_ctx.config.irys_signer(), vec![7, 8, 9])
-        .await
-        .unwrap();
-
-    let result = api_client
-        .wait_for_promotion(api_address, tx.header.id, 3)
-        .await;
-
-    assert!(
-        result.is_err(),
-        "wait_for_promotion should error for a missing/unposted tx"
-    );
-
-    ctx.stop().await;
-}
-
-/// Ensures wait_for_promotion succeeds for a properly posted tx after uploading chunks and mining.
-/// Guards against regressions in /tx/{id}/promotion_status and client polling behavior.
-#[test_log::test(tokio::test)]
-async fn api_client_wait_for_promotion_happy_path() {
-    let config = NodeConfig::testing();
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    ctx.wait_for_packing(20).await;
-
-    let api_address = SocketAddr::new(
-        IpAddr::from_str("127.0.0.1").unwrap(),
-        ctx.node_ctx.config.node_config.http.bind_port,
-    );
-    let api_client = IrysApiClient::new(irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES);
-
-    // Create a full data tx, upload chunks, and post header
-    let tx = ctx
-        .create_signed_data_tx(
-            &ctx.node_ctx.config.irys_signer(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-        )
-        .await
-        .unwrap();
-
-    // Upload chunks first so the node has the data
-    api_client
-        .upload_chunks(api_address, &tx)
-        .await
-        .expect("upload_chunks should succeed");
-
-    // Post the transaction header
-    api_client
-        .post_transaction(api_address, tx.header.clone())
-        .await
-        .expect("post_transaction should succeed");
-
-    // Mine a block so the tx is confirmed in the submit ledger, which triggers
-    // ingress proof generation (proofs require block confirmation).
-    let _ = ctx.mine_block().await.expect("expected mined block");
-
-    // Wait for ingress proofs to be generated after submit ledger confirmation.
-    ctx.wait_for_ingress_proofs_no_mining(vec![tx.header.id], 20)
-        .await
-        .expect("ingress proof should be persisted after submit confirmation");
-
-    // Mine another block to promote from submit to publish ledger.
-    let _ = ctx.mine_block().await.expect("expected mined block");
-
-    // This should succeed if promotion occurs within the attempts window
-    api_client
-        .wait_for_promotion(
-            api_address,
-            tx.header.id,
-            coverage_adjusted_timeout(100_u64),
-        )
-        .await
-        .expect("wait_for_promotion should succeed for a properly posted tx");
-
-    ctx.stop().await;
-}
-
-/// Tests the transaction status API lifecycle: PENDING -> CONFIRMED -> FINALIZED
-#[test_log::test(tokio::test)]
-async fn api_tx_status_lifecycle() {
-    let config = NodeConfig::testing();
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    ctx.wait_for_packing(20).await;
-
-    let api_address = SocketAddr::new(
-        IpAddr::from_str("127.0.0.1").unwrap(),
-        ctx.node_ctx.config.node_config.http.bind_port,
-    );
-    let api_client = IrysApiClient::new(irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES);
-
-    // Create and post a transaction
-    let tx = ctx
-        .create_signed_data_tx(&ctx.node_ctx.config.irys_signer(), vec![1, 2, 3])
-        .await
-        .unwrap();
-    let tx_id = tx.header.id;
+    // Commitment tx status lifecycle (PENDING -> CONFIRMED|FINALIZED) & GET /v1/tx/{id}
+    let anchor = ctx.get_anchor().await.expect("expected anchor");
+    let signer = ctx.node_ctx.config.irys_signer();
+    let mut pledge_tx = irys_types::CommitmentTransaction::new_pledge(
+        &ctx.node_ctx.config.consensus,
+        anchor,
+        ctx.node_ctx.mempool_pledge_provider.as_ref(),
+        signer.address(),
+    )
+    .await;
+    signer
+        .sign_commitment(&mut pledge_tx)
+        .expect("expected pledge tx to sign");
+    let pledge_tx_id = pledge_tx.id();
 
     api_client
-        .post_transaction(api_address, tx.header.clone())
+        .post_commitment_transaction(api_address, pledge_tx.clone())
         .await
-        .expect("post_transaction should succeed");
+        .expect("post_commitment_transaction should succeed");
 
-    // Check status - should be PENDING
     let status = api_client
-        .get_transaction_status(api_address, tx_id)
+        .get_transaction_status(api_address, pledge_tx_id)
         .await
         .expect("get_transaction_status should succeed")
         .expect("status should exist");
-
     assert!(matches!(status.status, TransactionStatus::Pending));
-    assert!(status.block_height.is_none());
-    assert!(status.confirmations.is_none());
 
-    // Mine a block to include the transaction
-    ctx.mine_block().await.expect("expected mined block");
-
-    // Poll until transaction is CONFIRMED or FINALIZED (accept both as terminal states)
-    let mut status = None;
+    let mut commit_status = None;
     for _ in 0..25 {
         let s = api_client
-            .get_transaction_status(api_address, tx_id)
+            .get_transaction_status(api_address, pledge_tx_id)
             .await
             .expect("get_transaction_status should succeed")
             .expect("status should exist");
@@ -282,60 +187,36 @@ async fn api_tx_status_lifecycle() {
             continue;
         }
 
-        // Accept both Mined and Finalized as valid terminal states
-        if matches!(
-            s.status,
+        commit_status = Some(s);
+        break;
+    }
+
+    let commit_status = commit_status.expect("commitment tx should eventually be included");
+    assert!(
+        matches!(
+            commit_status.status,
             TransactionStatus::Confirmed | TransactionStatus::Finalized
-        ) {
-            status = Some(s);
-            break;
-        }
-    }
+        ),
+        "unexpected status: {:?}",
+        commit_status
+    );
+    assert!(commit_status.block_height.is_some());
+    assert!(commit_status.confirmations.is_some());
 
-    let status = status.expect("transaction should eventually be mined or finalized");
-    assert!(matches!(
-        status.status,
-        TransactionStatus::Confirmed | TransactionStatus::Finalized
-    ));
-    assert!(status.block_height.is_some());
-    assert!(status.confirmations.is_some());
-
-    let included_height = status
-        .block_height
-        .expect("included status should have block_height");
-    let migration_depth = ctx.node_ctx.config.consensus.block_migration_depth as u64;
-
-    // Mine more blocks to reach migration depth and make it CONFIRMED
-    // Skip if already Finalized
-    if matches!(status.status, TransactionStatus::Confirmed) {
-        for _ in 0..(migration_depth * 2) {
-            ctx.mine_block().await.expect("expected mined block");
-        }
-    }
-
-    // Wait for indexer to process migration depth to ensure Finalized status
-    let target_height = included_height + migration_depth;
-    ctx.wait_until_block_index_height(target_height, 15)
+    let fetched = api_client
+        .get_transaction(api_address, pledge_tx_id)
         .await
-        .expect("block index should reach target height for finalization");
-
-    // Check status - should be CONFIRMED
-    let status = api_client
-        .get_transaction_status(api_address, tx_id)
-        .await
-        .expect("get_transaction_status should succeed")
-        .expect("status should exist");
-
-    assert!(matches!(status.status, TransactionStatus::Finalized));
-    assert!(status.block_height.is_some());
-    assert!(status.confirmations.is_some());
+        .expect("get_transaction for commitment");
+    match fetched {
+        IrysTransactionResponse::Commitment(c) => assert_eq!(c, pledge_tx),
+        IrysTransactionResponse::Storage(_) => panic!("expected commitment tx"),
+    }
 
     ctx.stop().await;
 }
 
-/// Tests that FINALIZED transaction status survives a node restart.
-/// After blocks are fully migrated to the block index, restarting the node should
-/// produce the exact same status response (FINALIZED with identical block_height).
+/// Tests the transaction status API lifecycle (PENDING -> CONFIRMED -> FINALIZED)
+/// and verifies that FINALIZED status survives a node restart.
 #[test_log::test(tokio::test)]
 async fn api_tx_status_finalized_survives_restart() {
     let config = NodeConfig::testing();
@@ -360,8 +241,18 @@ async fn api_tx_status_finalized_survives_restart() {
         .await
         .expect("post_transaction should succeed");
 
-    // Mine blocks until transaction is included (has a block_height)
-    let mut included_height = None;
+    // Check status immediately after post - should be PENDING with no block_height/confirmations
+    let pending_status = api_client
+        .get_transaction_status(api_address, tx_id)
+        .await
+        .expect("get_transaction_status should succeed")
+        .expect("status should exist");
+    assert!(matches!(pending_status.status, TransactionStatus::Pending));
+    assert!(pending_status.block_height.is_none());
+    assert!(pending_status.confirmations.is_none());
+
+    // Mine blocks until transaction is included (CONFIRMED or FINALIZED)
+    let mut included_status = None;
     for _ in 0..25 {
         ctx.mine_block().await.expect("expected mined block");
         let s = api_client
@@ -370,24 +261,44 @@ async fn api_tx_status_finalized_survives_restart() {
             .expect("get_transaction_status should succeed")
             .expect("status should exist");
 
-        if let Some(h) = s.block_height {
-            included_height = Some(h);
+        if matches!(s.status, TransactionStatus::Pending) {
+            continue;
+        }
+
+        if matches!(
+            s.status,
+            TransactionStatus::Confirmed | TransactionStatus::Finalized
+        ) {
+            included_status = Some(s);
             break;
         }
     }
-    let included_height = included_height.expect("tx should eventually be included");
+    let included_status = included_status.expect("tx should eventually be included");
+    assert!(matches!(
+        included_status.status,
+        TransactionStatus::Confirmed | TransactionStatus::Finalized
+    ));
+    let included_height = included_status
+        .block_height
+        .expect("tx should eventually be included");
+    assert!(included_status.confirmations.is_some());
     let migration_depth = ctx.node_ctx.config.consensus.block_migration_depth as u64;
 
-    // Mine enough blocks past migration depth to finalize
-    for _ in 0..(migration_depth * 2) {
-        ctx.mine_block().await.expect("expected mined block");
+    // Mine enough blocks past migration depth to finalize if still only Confirmed.
+    if matches!(included_status.status, TransactionStatus::Confirmed) {
+        for _ in 0..(migration_depth * 2) {
+            ctx.mine_block().await.expect("expected mined block");
+        }
+        // Wait for block index to process finalization
+        let target_height = included_height + migration_depth;
+        ctx.wait_until_block_index_height(target_height, 15)
+            .await
+            .expect("block index should reach target height");
+    } else {
+        ctx.wait_until_block_index_height(included_height, 15)
+            .await
+            .expect("block index should contain already-finalized tx height");
     }
-
-    // Wait for block index to process finalization
-    let target_height = included_height + migration_depth;
-    ctx.wait_until_block_index_height(target_height, 15)
-        .await
-        .expect("block index should reach target height");
 
     // Capture status before restart
     let status_before = api_client
@@ -401,6 +312,7 @@ async fn api_tx_status_finalized_survives_restart() {
         "expected FINALIZED before restart, got {:?}",
         status_before.status
     );
+    assert!(status_before.confirmations.is_some());
     let block_height_before = status_before
         .block_height
         .expect("FINALIZED should have block_height");
@@ -430,6 +342,43 @@ async fn api_tx_status_finalized_survives_restart() {
         status_after.block_height.expect("should have block_height"),
         block_height_before,
         "block_height should be identical after restart"
+    );
+
+    // Exercise MDBX-only `GET /v1/tx/{id}` lookup (tx is finalized and not in mempool
+    // after restart) for both Storage and Commitment variants.
+    let fetched_storage = api_client
+        .get_transaction(api_address, tx_id)
+        .await
+        .expect("MDBX-only storage tx lookup should succeed");
+    assert!(
+        matches!(fetched_storage, IrysTransactionResponse::Storage(ref hdr) if hdr.id == tx_id),
+        "expected Storage variant for MDBX-only storage tx, got {fetched_storage:?}"
+    );
+
+    let mut commitment_tx = irys_types::CommitmentTransaction::new_stake(
+        &ctx.node_ctx.config.consensus,
+        irys_types::H256::zero(),
+    );
+    ctx.node_ctx
+        .config
+        .irys_signer()
+        .sign_commitment(&mut commitment_tx)
+        .expect("sign commitment tx");
+    let commitment_id = commitment_tx.id();
+    {
+        use irys_database::db::IrysDatabaseExt as _;
+        ctx.node_ctx
+            .db
+            .update_eyre(|tx| irys_database::insert_commitment_tx(tx, &commitment_tx))
+            .expect("insert DB-only commitment tx");
+    }
+    let fetched_commitment = api_client
+        .get_transaction(api_address, commitment_id)
+        .await
+        .expect("MDBX-only commitment tx lookup should succeed");
+    assert!(
+        matches!(fetched_commitment, IrysTransactionResponse::Commitment(ref c) if c.id() == commitment_id),
+        "expected Commitment variant for MDBX-only commitment tx, got {fetched_commitment:?}"
     );
 
     ctx.stop().await;
@@ -522,83 +471,6 @@ async fn api_tx_status_reverts_to_pending_after_restart_before_migration() {
          is gone); was confirmed at {block_height_before}, got {:?}",
         status_after.status
     );
-
-    ctx.stop().await;
-}
-
-/// Tests transaction status for commitment transactions
-#[test_log::test(tokio::test)]
-async fn api_tx_status_commitment_tx() {
-    let config = NodeConfig::testing();
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    ctx.wait_for_packing(20).await;
-
-    let api_address = SocketAddr::new(
-        IpAddr::from_str("127.0.0.1").unwrap(),
-        ctx.node_ctx.config.node_config.http.bind_port,
-    );
-    let api_client = IrysApiClient::new(irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES);
-
-    // Create and post a valid pledge commitment transaction.
-    // NOTE: stake commitments can legitimately be skipped for inclusion when the signer is already staked,
-    // which would leave the tx PENDING forever and make this test flaky.
-    let anchor = ctx.get_anchor().await.expect("expected anchor");
-    let signer = ctx.node_ctx.config.irys_signer();
-    let mut pledge_tx = irys_types::CommitmentTransaction::new_pledge(
-        &ctx.node_ctx.config.consensus,
-        anchor,
-        ctx.node_ctx.mempool_pledge_provider.as_ref(),
-        signer.address(),
-    )
-    .await;
-    signer
-        .sign_commitment(&mut pledge_tx)
-        .expect("expected pledge tx to sign");
-    let tx_id = pledge_tx.id();
-
-    api_client
-        .post_commitment_transaction(api_address, pledge_tx.clone())
-        .await
-        .expect("post_commitment_transaction should succeed");
-
-    // Check status - should be PENDING
-    let status = api_client
-        .get_transaction_status(api_address, tx_id)
-        .await
-        .expect("get_transaction_status should succeed")
-        .expect("status should exist");
-
-    assert!(matches!(status.status, TransactionStatus::Pending));
-
-    // Commitment txs may not land in the immediately-next block; mine/poll until included.
-    let mut status = None;
-    for _ in 0..25 {
-        let s = api_client
-            .get_transaction_status(api_address, tx_id)
-            .await
-            .expect("get_transaction_status should succeed")
-            .expect("status should exist");
-
-        if matches!(s.status, TransactionStatus::Pending) {
-            ctx.mine_block().await.expect("expected mined block");
-            continue;
-        }
-
-        status = Some(s);
-        break;
-    }
-
-    let status = status.expect("commitment tx should eventually be included");
-    assert!(
-        matches!(
-            status.status,
-            TransactionStatus::Confirmed | TransactionStatus::Finalized
-        ),
-        "unexpected status: {:?}",
-        status
-    );
-    assert!(status.block_height.is_some());
-    assert!(status.confirmations.is_some());
 
     ctx.stop().await;
 }

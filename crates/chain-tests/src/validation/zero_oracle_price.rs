@@ -20,15 +20,10 @@ use rust_decimal_macros::dec;
 /// Exercise the real prevalidator with re-signed headers. Zero is invalid
 /// on either side of Delta; a 50% jump is valid only before Delta.
 #[rstest::rstest]
-#[case::zero_before_delta(false, true)]
-#[case::zero_after_delta(true, true)]
-#[case::jump_before_delta(false, false)]
-#[case::jump_after_delta(true, false)]
+#[case::before_delta(false)]
+#[case::after_delta(true)]
 #[test_log::test(tokio::test)]
-async fn heavy_oracle_price_bound_enforced(
-    #[case] delta_active: bool,
-    #[case] zero_price: bool,
-) -> eyre::Result<()> {
+async fn oracle_price_bound_enforced(#[case] delta_active: bool) -> eyre::Result<()> {
     let mut genesis_config = NodeConfig::testing().with_consensus(|c| {
         c.chunk_size = 32;
         c.hardforks.delta = delta_active.then_some(Delta {
@@ -63,40 +58,9 @@ async fn heavy_oracle_price_bound_enforced(
         "honest production must include a positive oracle price"
     );
 
-    let mut header = (**block.header()).clone();
-    let parent = genesis_node.get_block_by_height(header.height - 1).await?;
-    header.oracle_irys_price = if zero_price {
-        Amount::token(dec!(0.0)).expect("zero token amount")
-    } else {
-        parent
-            .oracle_irys_price
-            .add_multiplier(Amount::percentage(dec!(0.5))?)?
-    };
-    // Keep the EMA consistent in the allowed pre-Delta case, so acceptance
-    // proves that the bound is selected at the candidate's fork timestamp.
-    if !zero_price && !delta_active {
-        let snapshot = genesis_node
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .get_ema_snapshot(&parent.block_hash)
-            .expect("parent EMA snapshot");
-        header.ema_irys_price = snapshot
-            .calculate_ema_for_new_block(
-                &parent,
-                header.oracle_irys_price,
-                &genesis_config
-                    .consensus_config()
-                    .ema_rules_at(header.timestamp_secs()),
-            )
-            .ema;
-    }
-    genesis_config.signer().sign_block_header(&mut header)?;
-
-    let mut tampered_body = block.to_block_body();
-    tampered_body.block_hash = header.block_hash;
-    let tampered_block = Arc::new(SealedBlock::new(header, tampered_body)?);
-
+    let parent = genesis_node
+        .get_block_by_height(block.header().height - 1)
+        .await?;
     let block_discovery = BlockDiscoveryFacadeImpl::new(
         genesis_node
             .node_ctx
@@ -104,9 +68,18 @@ async fn heavy_oracle_price_bound_enforced(
             .block_discovery
             .clone(),
     );
-    let result = block_discovery.handle_block(tampered_block, false).await;
 
-    if zero_price || delta_active {
+    // 1. Zero oracle price -> rejected with OraclePriceInvalid (non-mutating)
+    {
+        let mut header = (**block.header()).clone();
+        header.oracle_irys_price = Amount::token(dec!(0.0)).expect("zero token amount");
+        genesis_config.signer().sign_block_header(&mut header)?;
+
+        let mut tampered_body = block.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let tampered_block = Arc::new(SealedBlock::new(header, tampered_body)?);
+
+        let result = block_discovery.handle_block(tampered_block, false).await;
         assert!(
             matches!(
                 result,
@@ -114,10 +87,53 @@ async fn heavy_oracle_price_bound_enforced(
                     PreValidationError::OraclePriceInvalid
                 ))
             ),
-            "out-of-bound oracle must be rejected, got: {result:?}"
+            "zero oracle price must be rejected, got: {result:?}"
         );
-    } else {
-        assert!(result.is_ok(), "50% jump is legal before Delta: {result:?}");
+    }
+
+    // 2. 50% jump -> legal before Delta, rejected with OraclePriceInvalid after Delta
+    {
+        let mut header = (**block.header()).clone();
+        header.oracle_irys_price = parent
+            .oracle_irys_price
+            .add_multiplier(Amount::percentage(dec!(0.5))?)?;
+        if !delta_active {
+            let snapshot = genesis_node
+                .node_ctx
+                .block_tree_guard
+                .read()
+                .get_ema_snapshot(&parent.block_hash)
+                .expect("parent EMA snapshot");
+            header.ema_irys_price = snapshot
+                .calculate_ema_for_new_block(
+                    &parent,
+                    header.oracle_irys_price,
+                    &genesis_config
+                        .consensus_config()
+                        .ema_rules_at(header.timestamp_secs()),
+                )
+                .ema;
+        }
+        genesis_config.signer().sign_block_header(&mut header)?;
+
+        let mut tampered_body = block.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let tampered_block = Arc::new(SealedBlock::new(header, tampered_body)?);
+
+        let result = block_discovery.handle_block(tampered_block, false).await;
+        if delta_active {
+            assert!(
+                matches!(
+                    result,
+                    Err(BlockDiscoveryError::BlockValidationError(
+                        PreValidationError::OraclePriceInvalid
+                    ))
+                ),
+                "50% jump must be rejected after Delta, got: {result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "50% jump is legal before Delta: {result:?}");
+        }
     }
 
     genesis_node.stop().await;
