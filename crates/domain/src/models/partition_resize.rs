@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 const RESIZE_JOURNAL: &str = "partition_resize.json";
 
+fn resize_journal_path(config: &Config, path: &Path) -> PathBuf {
+    submodule_dir(config, path).join(RESIZE_JOURNAL)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResizeJournal {
@@ -156,12 +160,7 @@ impl StorageModule {
             .submodules
             .first_key_value()
             .ok_or_eyre("module has no submodules")?;
-        Ok(self
-            .config
-            .node_config
-            .base_directory
-            .join(&submodule.path)
-            .join(RESIZE_JOURNAL))
+        Ok(resize_journal_path(&self.config, &submodule.path))
     }
 
     pub(super) fn read_resize_journal(
@@ -173,11 +172,7 @@ impl StorageModule {
             .iter()
             .min_by_key(|(range, _)| *range.start())
             .ok_or_eyre("module has no submodules")?;
-        let path = config
-            .node_config
-            .base_directory
-            .join(path)
-            .join(RESIZE_JOURNAL);
+        let path = resize_journal_path(config, path);
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

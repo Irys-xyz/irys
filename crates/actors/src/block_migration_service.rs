@@ -11,15 +11,13 @@ use irys_database::{
 use irys_domain::{
     BlockIndex, BlockTree, StorageModule, StorageModulesReadGuard, SupplyState,
     block_index_guard::BlockIndexReadGuard, forkchoice_markers::finalized_height,
-    get_overlapped_storage_modules,
 };
 use irys_reward_curve::HalvingCurve;
 use irys_storage::ii;
 use irys_types::block_stream::{BlockEvent, BlockRef, StreamEvent, StreamFrame};
 use irys_types::{
     DataLedger, DataTransactionHeader, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange,
-    PartitionChunkOffset, PartitionChunkRange, SealedBlock, SendTraced as _, SystemLedger, Traced,
-    U256,
+    SealedBlock, SendTraced as _, SystemLedger, Traced, U256,
 };
 use lru::LruCache;
 use std::{
@@ -805,62 +803,14 @@ impl BlockMigrationService {
                 .iter()
                 .map(|module| module.lock_index_recovery_exclusive())
                 .collect();
-            // Phase 2: Unassign storage module offsets and clear orphaned index entries
+            // Phase 2: Unassign storage module offsets and clear orphaned index entries.
+            // Every module is checked, parked ones included: a parked drive
+            // still holds the bytes and rows of the slot its packing file
+            // records, and a later adopt of that slot must not find the
+            // orphaned `Data` (canonical migration does not write over it).
             for info in &rollback_infos {
                 for (ledger, range) in &info.ledger_ranges {
-                    let modules =
-                        get_overlapped_storage_modules(storage_modules_guard, *ledger, range);
-
-                    for module in modules {
-                        // `modules` merely overlap `range`: clip to each module's own
-                        // ledger range before converting (as `index_transaction_data`
-                        // does), otherwise partially covered modules are skipped and
-                        // their orphaned offsets never unassigned.
-                        let module_range = match module.get_storage_module_ledger_offsets() {
-                            Ok(r) => r,
-                            Err(err) => {
-                                debug!(
-                                    module_id = module.id,
-                                    ?ledger,
-                                    %err,
-                                    "skipping storage module with no ledger offsets during rollback"
-                                );
-                                continue;
-                            }
-                        };
-                        // Fully qualified method call: importing `InclusiveInterval`
-                        // module-wide breaks inference on `PartitionChunkRange`,
-                        // which implements the trait for two point types.
-                        let Some(overlap) =
-                            nodit::InclusiveInterval::intersection(&module_range, range)
-                        else {
-                            warn!(
-                                module_id = module.id,
-                                ?ledger,
-                                ?range,
-                                ?module_range,
-                                "skipping storage module: orphaned range no longer overlaps during rollback"
-                            );
-                            continue;
-                        };
-                        // The clipped range is contained by construction, so this
-                        // only fails if the module's assignment changed mid-loop.
-                        let partition_range = match module.make_range_partition_relative(overlap) {
-                            Ok(r) => r,
-                            Err(err) => {
-                                debug!(
-                                    module_id = module.id,
-                                    ?ledger,
-                                    %err,
-                                    "skipping storage module: clipped range conversion failed during rollback"
-                                );
-                                continue;
-                            }
-                        };
-
-                        let range_start = PartitionChunkOffset::from(*partition_range.start());
-                        let range_end = PartitionChunkOffset::from(*partition_range.end());
-
+                    for module in ordered.iter() {
                         // Wait out a durable point that already copied this batch.
                         // That point holds `sync_in_progress` until it has labeled
                         // the run. The clear runs after that label, then publishes
@@ -868,12 +818,11 @@ impl BlockMigrationService {
                         // The span is stored with the other deferred packing ranges.
                         // The storage-module tick resends it while any offset is
                         // still `Uninitialized`.
-                        module.rollback_unassigned_range(
-                            range_start,
-                            range_end,
-                            &info.data_roots,
-                        )?;
-
+                        let Some(partition_range) =
+                            module.rollback_ledger_range(*ledger, range, &info.data_roots)?
+                        else {
+                            continue;
+                        };
                         // The range is packed again. Zeros in the rewritten span
                         // must not stay mismatches under the old flag.
                         if let Err(err) = module.clear_chunk_crc_complete() {
@@ -884,6 +833,11 @@ impl BlockMigrationService {
                             );
                         }
 
+                        // A parked module cannot pack; the adopt that assigns it
+                        // again packs every `Uninitialized` span.
+                        if module.partition_assignment().is_none() {
+                            continue;
+                        }
                         // Re-request packing for the re-marked range. These offsets
                         // are now `Uninitialized` with no entropy on disk; packing is
                         // otherwise only requested at startup / assignment
@@ -899,10 +853,7 @@ impl BlockMigrationService {
                         // entropy and are skipped by `write_data_chunk`. Those
                         // offsets stay `Uninitialized`. Data sync does not read that
                         // label. The deferred pack is what fills them.
-                        let range = PartitionChunkRange(ii(
-                            PartitionChunkOffset::from(*partition_range.start()),
-                            PartitionChunkOffset::from(*partition_range.end()),
-                        ));
+                        let range = partition_range;
                         let accepted = match PackingRequest::new(module.clone(), range) {
                             Ok(req) => match self.packing_sender.try_send(req) {
                                 Ok(()) => true,
@@ -1332,6 +1283,7 @@ mod tests {
         H256, H256List, IrysBlockHeader, LedgerIndexItem, NodeConfig, U256,
         partition_chunk_offset_ii,
     };
+    use irys_types::{PartitionChunkOffset, PartitionChunkRange};
     use reth_db::Database as _;
 
     /// Build a `BlockMigrationService` whose only meaningful field is `db`.
