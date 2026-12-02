@@ -2080,7 +2080,15 @@ mod tests {
                 cmd_rx,
                 broadcast_rx,
             };
-            let task = tokio::spawn(parked_service.start());
+            // Poll once so `start` reads the parked assignment before the
+            // adopt below, then keep running the same future.
+            let mut parked_start = Box::pin(parked_service.start());
+            std::future::poll_fn(|cx| {
+                let _ = parked_start.as_mut().poll(cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let task = tokio::spawn(parked_start);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert_eq!(
                 metrics::tx_path_derive_failed_for_test(),
