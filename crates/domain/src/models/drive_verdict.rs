@@ -501,8 +501,9 @@ pub struct StartupDrives {
 
 /// The directory a configured drive path names: the nearest existing
 /// ancestor after `canonicalize`, joined with the part not created yet. A
-/// path with no existing ancestor, or with `..` in the missing part, is
-/// returned as written.
+/// path with no existing ancestor is returned as written. A `..` in the part
+/// not created yet is an error: it cannot be resolved before the directory
+/// exists, so two spellings of one directory could pass as different.
 fn resolve_drive_path(path: &Path) -> std::io::Result<PathBuf> {
     let mut missing = Vec::new();
     let mut ancestor = path;
@@ -519,6 +520,12 @@ fn resolve_drive_path(path: &Path) -> std::io::Result<PathBuf> {
                     (Some(parent), Some(name)) => {
                         missing.push(name);
                         ancestor = parent;
+                    }
+                    _ if ancestor.ends_with("..") => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "`..` follows a directory that does not exist yet; write the path without it",
+                        ));
                     }
                     _ => return Ok(path.to_path_buf()),
                 }
@@ -1180,6 +1187,31 @@ mod tests {
             "{message}"
         );
         assert!(!drive.exists());
+    }
+
+    /// `..` after a directory not created yet cannot be resolved, so it could
+    /// hide that two entries name one directory: startup refuses it. A `..`
+    /// inside the existing part still resolves.
+    #[test]
+    fn startup_refuses_dot_dot_after_a_missing_directory() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("dot_dot_after_missing")
+            .build();
+        let modules = tmp.path().join("storage_modules");
+        std::fs::create_dir(&modules).unwrap();
+        let hidden_alias = modules.join("new").join("..").join("drive");
+        let drive = modules.join("drive");
+        let err = read_startup_drives(&startup_config(), &[hidden_alias, drive.clone()], genesis())
+            .expect_err("`..` after a missing directory must stop startup");
+        let message = format!("{err:#}");
+        assert!(message.contains("configured drive 0"), "{message}");
+        assert!(message.contains("does not exist yet"), "{message}");
+        assert!(!modules.join("new").exists());
+        assert!(!drive.exists());
+
+        let resolvable = modules.join("..").join("storage_modules").join("other");
+        read_startup_drives(&startup_config(), &[resolvable, drive], genesis())
+            .expect("`..` inside the existing part resolves");
     }
 
     #[test]
