@@ -1518,7 +1518,7 @@ mod tests {
         );
         let assigned = [pa(1, Some(DataLedger::Publish), Some(0))];
         for in_sync in [true, false] {
-            let (d, _) = run(&[drive(0, rec(file.clone()))], &assigned, in_sync);
+            let (d, _) = run(&[drive(0, rec(file))], &assigned, in_sync);
             assert_eq!(
                 d[0].verdict,
                 DriveVerdict::Wait(WaitReason::RecordedNewerThanEpoch(h(1))),
@@ -1536,7 +1536,7 @@ mod tests {
             legacy_iterations() + 1,
         );
         let assigned = [pa(1, Some(DataLedger::Publish), Some(0))];
-        let (d, _) = run(&[drive(0, rec(file.clone()))], &assigned, false);
+        let (d, _) = run(&[drive(0, rec(file))], &assigned, false);
         assert_eq!(
             d[0].verdict,
             DriveVerdict::Wait(WaitReason::NoTrustedHeight(h(1)))
@@ -1638,8 +1638,10 @@ mod tests {
             .build();
         let path = tmp.path().join("drive");
         std::fs::create_dir_all(&path).unwrap();
-        let mut snapshot = crate::EpochSnapshot::default();
-        snapshot.epoch_height = 10;
+        let mut snapshot = crate::EpochSnapshot {
+            epoch_height: 10,
+            ..Default::default()
+        };
         let miner = snapshot.config.node_config.miner_address();
         let hash = h(1);
         let legacy = legacy_iterations();
