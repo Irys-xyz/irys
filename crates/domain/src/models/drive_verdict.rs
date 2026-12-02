@@ -66,7 +66,8 @@ pub enum DriveVerdict {
 /// Why a drive is left idle and untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitReason {
-    /// Another drive (lower id) holds the same assigned partition.
+    /// Another drive holds the same assigned partition and was chosen to
+    /// keep it (see [`first_holders`]).
     DuplicateHolder(H256),
     /// The drive's file records an assignment installed after the epoch it
     /// is judged on (for example a reorg that orphaned the epoch the drive
@@ -234,7 +235,7 @@ fn placement_key(a: &PartitionAssignment) -> (u32, H256) {
     (rank, a.partition_hash)
 }
 
-/// First holder (in id order) of each assigned hash.
+/// The drive chosen to keep each assigned hash when several hold it.
 ///
 /// A drive that could take the assignment at this epoch is preferred over one
 /// that must wait before it can leave its recorded ledger slot: otherwise the
