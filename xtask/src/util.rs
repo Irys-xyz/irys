@@ -1,7 +1,8 @@
 //! Shared helpers used across xtask commands.
 
-use crate::prune;
+use crate::{build_dups, prune};
 use cargo_metadata::{Message, MetadataCommand, TargetKind};
+use std::collections::HashSet;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -114,6 +115,8 @@ pub struct Collected {
     /// Cargo reported a successful build. A failed build lists only the units it reached, so its
     /// artifacts must not replace a complete usage record.
     pub build_succeeded: bool,
+    /// Package id of each unit that cargo compiled, not reused.
+    pub rebuilt_units: Vec<String>,
 }
 
 /// Run a cargo command with its JSON on stdout: echo every other stdout line, and collect what
@@ -145,6 +148,11 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
         }
         match serde_json::from_slice::<Message>(&line) {
             Ok(Message::CompilerArtifact(artifact)) => {
+                if !artifact.fresh {
+                    collected
+                        .rebuilt_units
+                        .push(artifact.package_id.repr.clone());
+                }
                 let test_exe = artifact.profile.test && !artifact.target.is_kind(TargetKind::Bin);
                 if let Some(exe) = artifact.executable {
                     if test_exe {
@@ -174,12 +182,59 @@ pub fn run_collecting(cmd: Cmd<'_>) -> eyre::Result<(Collected, eyre::Result<()>
         }
     }
     let status = child.wait()?;
+    report_rebuilt_dependencies(&collected.rebuilt_units);
     let result = if status.success() {
         Ok(())
     } else {
         Err(eyre::eyre!("command exited with {status}: {display}"))
     };
     Ok((collected, result))
+}
+
+/// Say which dependency units (not workspace members) a build compiled. Expected on a cold target
+/// dir, after a dependency change, and between check, build and clippy; otherwise it is duplicate
+/// work.
+fn report_rebuilt_dependencies(rebuilt_units: &[String]) {
+    if rebuilt_units.is_empty() {
+        return;
+    }
+    // Members by id: a local Reth checkout is a path dependency, not a member, and stays listed.
+    let members: HashSet<String> = match MetadataCommand::new().no_deps().exec() {
+        Ok(metadata) => metadata
+            .workspace_members
+            .into_iter()
+            .map(|id| id.repr)
+            .collect(),
+        Err(e) => {
+            tracing::debug!("rebuild report skipped: {e}");
+            return;
+        }
+    };
+    let rebuilt: Vec<&str> = rebuilt_units
+        .iter()
+        .filter(|id| !members.contains(*id))
+        .map(|id| build_dups::package_name(id))
+        .collect();
+    if rebuilt.is_empty() {
+        return;
+    }
+    let mut names = rebuilt.clone();
+    names.sort_unstable();
+    names.dedup();
+    const SHOWN: usize = 10;
+    let more = names.len().saturating_sub(SHOWN);
+    let suffix = if more > 0 {
+        format!(" and {more} more packages")
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "Rebuilt {} dependency unit(s): {}{suffix}. Expected on a cold target dir, after a \
+         dependency change, or between check, build and clippy; otherwise \
+         `cargo xtask build-dups` finds feature differences.",
+        rebuilt.len(),
+        names[..names.len().min(SHOWN)].join(", ")
+    );
 }
 
 /// Run a cargo build command through [`run_collecting`] and record what it used, so the unit

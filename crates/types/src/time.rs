@@ -1,5 +1,4 @@
 use alloy_rlp::{Decodable, Encodable};
-use arbitrary::Arbitrary;
 use bytes::Buf as _;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
@@ -33,19 +32,9 @@ use std::time::{Instant, SystemTime};
 /// let secs: u64 = ts.as_secs();
 /// ```
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Arbitrary,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(transparent)]
 pub struct UnixTimestamp(u64);
 
@@ -181,7 +170,8 @@ impl Compact for UnixTimestamp {
 /// Zero-cost newtype wrapper for Unix timestamps in milliseconds
 ///
 /// Represents milliseconds since the Unix epoch (1970-01-01 00:00:00 UTC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Arbitrary)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(transparent)]
 pub struct UnixTimestampMs(u128);
 

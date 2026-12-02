@@ -1,4 +1,6 @@
-// Public utility module (always compiled) — contains IrysNodeTest and helpers
+// Test utilities: IrysNodeTest and helpers. Test-only like the test modules, so the library is
+// empty outside `cfg(test)` and all dependencies are dev-dependencies.
+#[cfg(test)]
 pub mod utils;
 
 // Test modules — only compiled during `cargo test`

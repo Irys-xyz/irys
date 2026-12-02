@@ -1,9 +1,8 @@
 use crate::Versioned;
 pub use crate::{
-    Arbitrary, Base64, CommitmentValidationError, ConsensusConfig, H256, IrysAddress,
-    IrysSignature, IrysTransactionId, Node, PledgeDataProvider, Proof, Signature, U256,
-    address_base58_stringify, compare_commitment_transactions, ingress::IngressProof,
-    optional_string_u64, string_u64,
+    Base64, CommitmentValidationError, ConsensusConfig, H256, IrysAddress, IrysSignature,
+    IrysTransactionId, Node, PledgeDataProvider, Proof, Signature, U256, address_base58_stringify,
+    compare_commitment_transactions, ingress::IngressProof, optional_string_u64, string_u64,
 };
 use alloy_rlp::{Decodable, Encodable, Error as RlpError};
 use alloy_rlp::{RlpDecodable, RlpEncodable};
@@ -19,12 +18,12 @@ use serde::{Deserialize, Serialize};
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Hash,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 /// Stores deserialized fields from a JSON formatted commitment transaction.
 /// NOTE: be CAREFUL with using serde(default) it should ONLY be for `Option`al fields.
@@ -308,17 +307,9 @@ const U64_SIZE: usize = 8;
 const PARTITION_HASH_SIZE: usize = 32;
 
 #[derive(
-    PartialEq,
-    Debug,
-    Default,
-    Eq,
-    Clone,
-    Copy,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    arbitrary::Arbitrary,
+    PartialEq, Debug, Default, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum CommitmentTypeV1 {
     #[default]

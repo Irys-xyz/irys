@@ -140,6 +140,7 @@ impl PeerList {
         Ok(Self(Arc::new(RwLock::new(inner))))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn test_mock() -> Result<Self, PeerNetworkError> {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let inner = PeerListDataInner::new(

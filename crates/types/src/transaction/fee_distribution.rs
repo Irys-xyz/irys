@@ -34,8 +34,8 @@
 use crate::ingress::IngressProof;
 use crate::storage_pricing::{PRECISION_SCALE, mul_div};
 pub use crate::{
-    Arbitrary, Base64, BoundedFee, Compact, ConsensusConfig, H256, IrysAddress, IrysSignature,
-    Node, Proof, Signature, U256, address_base58_stringify, optional_string_u64, string_u64,
+    Base64, BoundedFee, Compact, ConsensusConfig, H256, IrysAddress, IrysSignature, Node, Proof,
+    Signature, U256, address_base58_stringify, optional_string_u64, string_u64,
 };
 use eyre::{OptionExt as _, ensure, eyre};
 use serde::{Deserialize, Serialize};

@@ -29,5 +29,15 @@ tracing.workspace = true
 tracing-error.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+workspace-hack.workspace = true
+irys-vdf = { workspace = true, features = ["test-utils"] }
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["bench", "test-utils"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-config = { workspace = true, features = ["test-utils"] }
+irys-api-client = { workspace = true, features = ["test-utils"] }
+irys-actors = { workspace = true, features = ["test-utils"] }
+
 [lints]
 workspace = true

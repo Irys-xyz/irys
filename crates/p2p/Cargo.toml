@@ -38,6 +38,8 @@ dashmap = "6.1.0"
 semver.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-database = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 irys-testing-utils.workspace = true
 # Enable the irys-vdf test-utils feature for p2p tests so the sealed VDF-state
@@ -47,7 +49,7 @@ irys-types = { workspace = true, features = ["test-utils"] }
 irys-api-client = { workspace = true, features = ["test-utils"] }
 irys-actors = { workspace = true, features = ["test-utils"] }
 irys-storage = { workspace = true, features = ["test-utils"] }
-irys-domain = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["test-utils", "bench"] }
 async-trait = "0.1"
 proptest.workspace = true
 rstest.workspace = true
