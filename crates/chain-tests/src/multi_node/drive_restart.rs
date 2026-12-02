@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use irys_chain::IrysNodeCtx;
 use irys_config::submodules::StorageSubmodulesConfig;
-use irys_domain::{ChunkType, PACKING_PARAMS_FILE_NAME};
+use irys_domain::{ChunkType, PACKING_PARAMS_FILE_NAME, PACKING_PARAMS_VERSION, PackingParams};
 use irys_types::storage::Interval;
 use irys_types::{DataLedger, H256, LedgerChunkOffset, NodeConfig, PartitionChunkOffset};
 
@@ -27,6 +27,7 @@ struct DriveState {
     data: Vec<Interval<PartitionChunkOffset>>,
     reset_incomplete: bool,
     packing_params: Vec<u8>,
+    parsed_packing_params: PackingParams,
 }
 
 fn drive_states(
@@ -41,8 +42,8 @@ fn drive_states(
         .map(|sm| {
             // A module's id is its index in the configured path list.
             let path = paths[sm.id].clone();
-            let params = std::fs::read(base.join(&path).join(PACKING_PARAMS_FILE_NAME))
-                .expect("packing params file");
+            let params_path = base.join(&path).join(PACKING_PARAMS_FILE_NAME);
+            let params = std::fs::read(&params_path).expect("packing params file");
             (
                 path,
                 DriveState {
@@ -51,6 +52,8 @@ fn drive_states(
                     data: sm.get_intervals(ChunkType::Data),
                     reset_incomplete: sm.reset_incomplete(),
                     packing_params: params,
+                    parsed_packing_params: PackingParams::from_toml(params_path)
+                        .expect("packing params to parse"),
                 },
             )
         })
@@ -130,8 +133,20 @@ async fn mined_node() -> eyre::Result<(
     Ok((node, base, paths, before))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PackingParamsComparison {
+    Exact,
+    AllowV2Stamp,
+}
+
 /// Every drive in `after` holds what it held in `before`, and none was reset.
-fn assert_unchanged(before: &BTreeMap<PathBuf, DriveState>, after: &BTreeMap<PathBuf, DriveState>) {
+fn assert_unchanged(
+    before: &BTreeMap<PathBuf, DriveState>,
+    after: &BTreeMap<PathBuf, DriveState>,
+    packing_params_comparison: PackingParamsComparison,
+    chain_id: u64,
+    genesis_hash: H256,
+) {
     for (path, state) in after {
         let old = &before[path];
         assert_eq!(
@@ -141,11 +156,60 @@ fn assert_unchanged(before: &BTreeMap<PathBuf, DriveState>, after: &BTreeMap<Pat
         assert_eq!(state.entropy, old.entropy, "{path:?} entropy changed");
         assert_eq!(state.data, old.data, "{path:?} Data intervals changed");
         assert!(!state.reset_incomplete, "{path:?} was reset");
-        assert_eq!(
-            String::from_utf8_lossy(&state.packing_params),
-            String::from_utf8_lossy(&old.packing_params),
-            "{path:?} packing params file changed"
-        );
+        match packing_params_comparison {
+            PackingParamsComparison::Exact => assert_eq!(
+                String::from_utf8_lossy(&state.packing_params),
+                String::from_utf8_lossy(&old.packing_params),
+                "{path:?} packing params file changed"
+            ),
+            PackingParamsComparison::AllowV2Stamp => {
+                let old_params = old.parsed_packing_params;
+                let new_params = state.parsed_packing_params;
+                assert_eq!(
+                    new_params.packing_address, old_params.packing_address,
+                    "{path:?} packing address changed"
+                );
+                assert_eq!(
+                    new_params.partition_hash, old_params.partition_hash,
+                    "{path:?} packing params partition changed"
+                );
+                assert_eq!(
+                    new_params.ledger, old_params.ledger,
+                    "{path:?} packing params ledger changed"
+                );
+                assert_eq!(
+                    new_params.slot, old_params.slot,
+                    "{path:?} packing params slot changed"
+                );
+
+                let mut normalized = new_params;
+                match new_params.version {
+                    None => {}
+                    Some(PACKING_PARAMS_VERSION) => {
+                        assert_eq!(
+                            new_params.chain_id,
+                            Some(chain_id),
+                            "{path:?} stamped with the wrong chain id"
+                        );
+                        assert_eq!(
+                            new_params.genesis_hash,
+                            Some(genesis_hash),
+                            "{path:?} stamped with the wrong genesis hash"
+                        );
+                        normalized.version = old_params.version;
+                        normalized.chain_id = old_params.chain_id;
+                        normalized.genesis_hash = old_params.genesis_hash;
+                        normalized.assigned_height = old_params.assigned_height;
+                        normalized.last_updated_height = old_params.last_updated_height;
+                    }
+                    version => panic!("{path:?} has unexpected packing params version {version:?}"),
+                }
+                assert_eq!(
+                    normalized, old_params,
+                    "{path:?} packing params changed by more than a v2 stamp"
+                );
+            }
+        }
     }
 }
 
@@ -155,9 +219,21 @@ fn assert_unchanged(before: &BTreeMap<PathBuf, DriveState>, after: &BTreeMap<Pat
 async fn restart_with_edited_paths(
     edit: impl FnOnce(&[PathBuf]) -> Vec<PathBuf>,
 ) -> eyre::Result<()> {
-    let (node, base, paths_before, before) = mined_node().await?;
+    restart_with_edited_paths_after_stop(edit, |_, _, _| Ok(()), PackingParamsComparison::Exact)
+        .await
+}
+
+async fn restart_with_edited_paths_after_stop(
+    edit: impl FnOnce(&[PathBuf]) -> Vec<PathBuf>,
+    after_stop: impl FnOnce(&Path, &[PathBuf], &mut BTreeMap<PathBuf, DriveState>) -> eyre::Result<()>,
+    packing_params_comparison: PackingParamsComparison,
+) -> eyre::Result<()> {
+    let (node, base, paths_before, mut before) = mined_node().await?;
+    let chain_id = node.node_ctx.config.consensus.chain_id;
+    let genesis_hash = node.node_ctx.genesis_hash;
 
     let stopped = node.stop().await;
+    after_stop(&base, &paths_before, &mut before)?;
     let paths_after = edit(&paths_before);
     let removed_files: Vec<_> = paths_before
         .iter()
@@ -178,7 +254,13 @@ async fn restart_with_edited_paths(
         },
         "every configured drive is opened"
     );
-    assert_unchanged(&before, &after);
+    assert_unchanged(
+        &before,
+        &after,
+        packing_params_comparison,
+        chain_id,
+        genesis_hash,
+    );
     // When every drive that held Data is still configured, the sentinel is
     // served with the same bytes: its Data was kept, not regenerated as
     // entropy by a wipe and repack.
@@ -273,6 +355,52 @@ async fn heavy_restart_with_a_path_removed_changes_no_drive() -> eyre::Result<()
         kept.remove(1);
         kept
     })
+    .await
+}
+
+/// Legacy v1 drive files remain assigned when one configured path is removed.
+#[test_log::test(tokio::test)]
+async fn heavy_restart_with_v1_drive_files_and_a_path_removed_changes_no_drive() -> eyre::Result<()>
+{
+    let rewrite_as_v1 = |base: &Path,
+                         paths: &[PathBuf],
+                         before: &mut BTreeMap<PathBuf, DriveState>|
+     -> eyre::Result<()> {
+        for (index, path) in paths.iter().enumerate() {
+            let params_path = base.join(path).join(PACKING_PARAMS_FILE_NAME);
+            let mut params = PackingParams::from_toml(&params_path)?;
+            let previous_height = params
+                .last_updated_height
+                .expect("v2 packing params have an assignment height");
+            params.version = None;
+            params.chain_id = None;
+            params.genesis_hash = None;
+            params.assigned_height = None;
+            params.last_updated_height = match index % 3 {
+                0 => None,
+                1 => Some(previous_height),
+                _ => Some(1_000_000),
+            };
+            params.write_to_disk(&params_path)?;
+
+            let written = PackingParams::from_toml(&params_path)?;
+            assert_eq!(written.version, None, "{path:?} was not written as v1");
+            let old = before.get_mut(path).expect("every drive was recorded");
+            old.packing_params = std::fs::read(&params_path)?;
+            old.parsed_packing_params = written;
+        }
+        Ok(())
+    };
+
+    restart_with_edited_paths_after_stop(
+        |paths| {
+            let mut kept = paths.to_vec();
+            kept.remove(1);
+            kept
+        },
+        rewrite_as_v1,
+        PackingParamsComparison::AllowV2Stamp,
+    )
     .await
 }
 
