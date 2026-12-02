@@ -903,10 +903,11 @@ impl BlockMigrationService {
                 }
             }
 
-            // Phase 3: Truncate block index
-            block_index.truncate_to_height(fork_parent_height)?;
-
-            // Phase 4: Roll back supply state
+            // Phase 3: Roll back supply state BEFORE truncating the block index.
+            // Persisting the rewound checkpoint first guarantees `supply_state.dat`
+            // never ends up ahead of the block index on a write failure or crash:
+            // if truncation fails after this write, startup backfill simply re-sums
+            // the gap between the lower checkpoint and the intact block index.
             if let Some(supply_state) = &self.supply_state {
                 let rolled_back_emissions: Vec<(u64, U256)> = rollback_infos
                     .iter()
@@ -915,15 +916,19 @@ impl BlockMigrationService {
                 supply_state.rollback_reward(fork_parent_height, &rolled_back_emissions)?;
             }
 
+            // Phase 4: Truncate block index
+            block_index.truncate_to_height(fork_parent_height)?;
+
             Ok(())
         };
 
         if let Err(err) = apply_rollback() {
             panic!(
                 "network-partition rollback failed after mutation began; aborting the \
-                 node to avoid running on partially-rolled-back state (storage modules \
-                 and the block index may be left inconsistent; the next start keeps the \
-                 block index and re-syncs the cleared storage ranges): {err:#}"
+                 node to avoid running on partially-rolled-back state (storage modules, \
+                 supply_state.dat and the block index may be left partially rolled back; \
+                 the next start keeps the block index, backfills supply_state.dat from \
+                 the lower checkpoint, and re-syncs the cleared storage ranges): {err:#}"
             );
         }
 
