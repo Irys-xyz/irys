@@ -580,9 +580,10 @@ pub fn read_startup_drives(
 
 /// For tests without a running node or service: [`read_startup_drives`],
 /// then the startup verdict for `snapshot`'s assignments to this miner
-/// applied where open accepts it: a `Keep` or a non-replacing `Reset`. Other
-/// actions stay parked because open refuses an assignment the file does not
-/// record. Panics where startup would fail.
+/// applied where open accepts it: a `Keep`, or a non-replacing `Reset` on a
+/// drive with no packing file. Other drives stay parked because open refuses
+/// an assignment the file does not record (a file with no partition records
+/// none). Panics where startup would fail.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn startup_storage_module_infos(
     snapshot: &crate::EpochSnapshot,
@@ -603,14 +604,17 @@ pub fn startup_storage_module_infos(
         in_sync: false,
         identity: &identity,
     });
-    for (info, decision) in parked.iter_mut().zip(&verdict.decisions) {
+    for ((info, decision), (_, file)) in parked.iter_mut().zip(&verdict.decisions).zip(&drives) {
         let open_assignment = match &decision.action {
-            DriveAction::Keep(assignment)
-            | DriveAction::Reset {
+            DriveAction::Keep(assignment) => Some(*assignment),
+            DriveAction::Reset {
                 assignment,
                 replaces: false,
-            } => Some(*assignment),
-            DriveAction::Idle
+            } if *file == DriveFile::Missing => Some(*assignment),
+            DriveAction::Reset {
+                replaces: false, ..
+            }
+            | DriveAction::Idle
             | DriveAction::GainLedger(_)
             | DriveAction::LeaveSlot(_)
             | DriveAction::Reset { replaces: true, .. }
