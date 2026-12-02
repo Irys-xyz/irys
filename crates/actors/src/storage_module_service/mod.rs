@@ -558,7 +558,9 @@ impl StorageModuleServiceInner {
         // worker checks the index again under its recovery gate.
         let indexed = self.block_index.read().get_item(update.epoch_height);
         self.unindexed = indexed.is_none().then(|| update.clone());
-        let orphaned = indexed.is_some_and(|item| item.block_hash != update.epoch_block_hash);
+        let indexed_hash = indexed.map(|item| item.block_hash);
+        let indexed_at_handler = indexed_hash == Some(update.epoch_block_hash);
+        let orphaned = indexed_hash.is_some_and(|hash| hash != update.epoch_block_hash);
         let UnindexedUpdate {
             assignments,
             epoch_height,
@@ -602,8 +604,14 @@ impl StorageModuleServiceInner {
                 }
                 continue;
             }
-            self.apply_decision(module, decision, epoch_height, epoch_block_hash)
-                .await?;
+            self.apply_decision(
+                module,
+                decision,
+                epoch_height,
+                epoch_block_hash,
+                indexed_at_handler,
+            )
+            .await?;
         }
         self.warn_if_assigned_without_mining(&modules);
         let startup = applied.is_some();
@@ -731,6 +739,7 @@ impl StorageModuleServiceInner {
         decision: &DriveDecision,
         epoch_height: u64,
         epoch_block_hash: H256,
+        indexed_at_handler: bool,
     ) -> Result<(), DriveFault> {
         if decision.action == DriveAction::Idle {
             self.idle_module(module);
@@ -752,10 +761,10 @@ impl StorageModuleServiceInner {
                 .get_item(epoch_height)
                 .map(|item| item.block_hash);
             let epoch_indexed = indexed_hash == Some(epoch_block_hash);
-            // A recovery after the handler's index read can replace this
-            // epoch block. Then the update is orphaned, as in the handler: it
-            // changes nothing, and a drive not already on its assignment parks.
-            let orphaned = indexed_hash.is_some() && !epoch_indexed;
+            // A recovery after the handler's read can replace or remove this
+            // epoch. Then the update is orphaned: it changes nothing, and a
+            // drive not already on its assignment parks.
+            let orphaned = !epoch_indexed && (indexed_hash.is_some() || indexed_at_handler);
             if orphaned {
                 if drive.partition_assignment().is_some()
                     && drive.partition_assignment() == action.assignment()
@@ -1921,11 +1930,57 @@ mod assignment_reset_tests {
         let module = Arc::clone(&harness.module);
         harness
             .inner
-            .apply_decision(&module, &decision, 50, H256::repeat_byte(0xAD))
+            .apply_decision(&module, &decision, 50, H256::repeat_byte(0xAD), true)
             .await
             .expect("no drive fault");
         assert!(harness.module.partition_assignment().is_none(), "parked");
         assert_eq!(file_slot(&harness), before, "capacity record kept");
+    }
+
+    /// If recovery removes an epoch after the handler saw it, the worker
+    /// treats the update as orphaned. A capacity module does not gain a slot.
+    #[tokio::test]
+    async fn worker_parks_a_drive_when_its_indexed_epoch_was_truncated() {
+        let mut harness = harness(None);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let assignment = publish_update(hash, miner)[0];
+        let decision = DriveDecision {
+            id: 0,
+            path: std::path::PathBuf::new(),
+            verdict: DriveVerdict::Ours,
+            action: DriveAction::GainLedger(assignment),
+            stamp_v2: false,
+        };
+        let before_file = std::fs::read(harness.path.join(irys_domain::PACKING_PARAMS_FILE_NAME))
+            .expect("packing file");
+        let before_recorded = harness.module.recorded_params();
+
+        // The handler saw height 50 before recovery truncated it.
+        harness
+            .inner
+            .block_index
+            .read()
+            .truncate_to_height(49)
+            .expect("truncate index");
+        let module = Arc::clone(&harness.module);
+        harness
+            .inner
+            .apply_decision(&module, &decision, 50, epoch_hash(50), true)
+            .await
+            .expect("no drive fault");
+
+        assert!(harness.module.partition_assignment().is_none(), "parked");
+        assert_eq!(
+            harness.module.recorded_params(),
+            before_recorded,
+            "in-memory packing params kept"
+        );
+        assert_eq!(
+            std::fs::read(harness.path.join(irys_domain::PACKING_PARAMS_FILE_NAME))
+                .expect("packing file"),
+            before_file,
+            "packing file kept"
+        );
     }
 
     /// An orphaned update changes nothing non-destructive either: a capacity
