@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796240939721,
+  "lastUpdate": 1796246080070,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25423,6 +25423,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000092,
             "range": "± 0.000005",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2673b7dcc495ee13e8fb50cb5786cba4e85d8718",
+          "message": "fix(types,domain,actors): commitment metadata Eq/Hash, deep-reorg diffing, unpledge status, and mempool commitment status (#1885)\n\n* fix(types,actors): ignore metadata in CommitmentTransaction Eq/Hash and strip on block seal\n\n`CommitmentV1WithMetadata` and `CommitmentV2WithMetadata` derived `PartialEq`,\n`Eq`, and `Hash` over node-local `metadata` (`included_height`), while\n`BlockProducerInner::create_block` cleared metadata on data transactions but\nleft it intact on `commitment_transactions`. A commitment stamped on a\ncompeting fork could leak into a locally produced block's `CommitmentSnapshot`\nand fail the epoch rollup equality check against wire-decoded peer blocks.\n\n- Implement wire-only `PartialEq`, `Eq`, and `Hash` on\n  `CommitmentV1WithMetadata` and `CommitmentV2WithMetadata` (ignoring\n  `metadata`, consistent with `Serialize`, `Compact`, and `Ord`).\n- Clear `metadata` on `commitment_txs` alongside `all_data_txs` when sealing\n  `BlockBody` in `block_producer.rs`.\n- Add unit test `commitment_eq_and_hash_ignore_node_local_metadata`.\n\nFixes #1508\n\n* fix(mempool): diff full divergent forks on reorg instead of slicing oldest blocks\n\n`ReorgEvent.old_fork` and `new_fork` are ordered oldest-first (`[LCA+1, ..., tip]`).\n`get_confirmed_range` sliced `fork[0..migration_depth.min(fork.len())]`, which\non deep reorgs (`fork.len() > block_migration_depth`) kept only the oldest\nblocks and dropped the tip blocks of both forks from orphan cleanup and\ndual-publish handling.\n\n- Remove `get_confirmed_range` and diff the full `old_fork` and `new_fork` via\n  `diff_reorg_system_ledgers` and `diff_reorg_data_ledgers`.\n- Update the stale `find_reorg_split` doc comment in `block_tree.rs`.\n- Add unit test `deep_reorg_diffs_entire_old_and_new_forks_including_tips`.\n\nFixes #1882\n\n* fix(domain): check unpledges and ownership in CommitmentSnapshot::get_commitment_status\n\n`CommitmentTypeV2::Unpledge` previously shared the `Pledge` arm in\n`get_commitment_status`, searching `commitments.pledges` instead of\n`commitments.unpledges` and skipping partition ownership checks. Duplicate or\nunowned unpledges therefore bypassed `block_discovery` prevalidation and\nreported `Unknown` in mempool status checks.\n\n- Give `CommitmentTypeV2::Unpledge` its own match arm checking `has_stake`,\n  `commitments.unpledges` (exact txid -> `Accepted`, same `partition_hash` ->\n  `UnpledgePending`), and partition ownership (`Unowned`).\n- Add unit test `get_commitment_status_handles_unpledge_lifecycle`.\n\nFixes #1883\n\n* fix(mempool): check live commitments before recent_valid_tx in mempool_commitment_tx_status\n\n`mempool_commitment_tx_status` checked `recent_valid_tx` (`ValidSeen`) before\n`valid_commitment_tx` and `pending_pledges` (`Valid`). Because every accepted\ncommitment is also added to `recent_valid_tx`, live commitments reported\n`ValidSeen` (`is_known_valid_and_present() == false`) until LRU eviction.\n\n- Check `valid_commitment_tx` and `pending_pledges` before `recent_valid_tx`\n  and `recent_invalid_tx`, matching `mempool_data_tx_status`.\n- Add unit test\n  `mempool_commitment_tx_status_prefers_live_entries_over_recent_valid_lru`.\n\nFixes #1884",
+          "timestamp": "2026-12-02T13:00:15-08:00",
+          "tree_id": "0aa10ab6016c6ebb7feae6e7917fa9c509844558",
+          "url": "https://github.com/Irys-xyz/irys/commit/2673b7dcc495ee13e8fb50cb5786cba4e85d8718"
+        },
+        "date": 1796246078183,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011419,
+            "range": "± 0.000465",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.112223,
+            "range": "± 0.003476",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.174421,
+            "range": "± 0.05784",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.705482,
+            "range": "± 0.344933",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.072458,
+            "range": "± 0.001022",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 739.152477,
+            "range": "± 15.409673",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 864.852711,
+            "range": "± 10.87201",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090021,
+            "range": "± 0.002017",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 913.126402,
+            "range": "± 20.671403",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1330.998968,
+            "range": "± 140.685648",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.043935,
+            "range": "± 0.033349",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 146.537672,
+            "range": "± 3.842037",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 181.528477,
+            "range": "± 1.492203",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000002",
             "unit": "ms/iter"
           }
         ]
