@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796230480373,
+  "lastUpdate": 1796240939721,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25315,6 +25315,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000093,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b667a622aeb266de5a37467d81d24b2cecef50a0",
+          "message": "perf(tests): cut cargo xtask test wall-clock runtime by 59% (#1878)\n\n* perf(tests): cut cargo xtask test wall-clock runtime by 59%\n\nReduce full `cargo xtask test` wall-clock runtime from ~412s (6m 52s) to\n167.4s real / 165.4s nextest (-59.4%), and cumulative test-seconds from\n~4,356s (~4,500s est.) to 1,681.0s (-61.4%), with 5,226/5,226 active tests\npassing and zero unique coverage lost.\n\nSix strategies employed (ordered by wall-clock / performance impact):\n1. Deduplicate and consolidate `irys-chain-tests` (384 -> 180 active tests,\n   -53.1%; 2,510.5s -> 1,437.9s; removes exact duplicates, unused peers,\n   3x45s hardfork waits, and shrinks reset_seed 60.8s -> 26.5s).\n2. Eliminate Split-DWARF backtrace capture on expected errors\n   (`RUST_LIB_BACKTRACE=0` in xtask + fresh-DB `DatabaseVersion::CURRENT`\n   stamping & `MdbxError::NotFound` match in `migration.rs`, saving ~1,200+\n   cumulative test-seconds across actors/p2p/domain/chain-tests).\n3. Remove `nextest-wrapper` 50ms polling loop (blocking `child.wait()` +\n   `signal_hook` SIGTERM handler, saving ~250 cumulative test-seconds across\n   5,226 tests; 0.88ms median wrapper overhead).\n4. Eliminate pure wall-clock `sleep()` waits and excessive packing iterations\n   in unit tests (~175 cumulative test-seconds saved, including the 66s+11s\n   `rate_limiting` DashMap sleeps and 80M-iter `test_packing_actor`).\n5. Add single-node `TestContext` in `crates/irys-reth` (61 -> 9 Reth node\n   boots, 183.4s -> 28.5s) and clean up dead/duplicate crate test binaries.\n6. Test-runner and CI scheduling hygiene (exclude Criterion benches via\n   `--lib --bins --tests`, re-ignore `vdf_reanchor` into `heavy-nightly.yml`,\n   anchor `/(^|::)serial_/` in `.config/nextest.toml`, and drop unnecessary\n   `heavy_` thread reservations on 10 lightweight tests).\n\n* fix(tests): address multireview blocking, coverage, and hygiene findings\n\nAddresses 35 verified findings from the 4-reviewer multireview pass (MR-001..MR-015,\nMR-017..MR-029, MR-031..MR-032, MR-034..MR-040):\n\n- Tooling & production bugs:\n  - Fix nextest-report extract_test_pattern to handle slash-delimited regex groups\n    like test(/(^|::)serial_/) and add unit tests against .config/nextest.toml (MR-003)\n  - Only inject default --lib --bins --tests in xtask test when caller passes no\n    explicit target selector before -- (MR-004)\n  - Register signal_hook::flag::register alongside Signals in nextest-wrapper so\n    fast child exit cannot race signals_handle.close() and drop SIGTERM (MR-007)\n  - Enforce timestamp <= now upper bound in BandwidthWindow::bytes_per_second_in_window_at\n    and assert exact multi-bucket BPS in peer_stats_test (MR-008, MR-012)\n- Vacuous / racy test fixes & coverage restoration:\n  - Free 1 genesis submodule via Phase-1 unpledge in partition_recovery_multi_epoch\n    and assert!(!affected_modules.is_empty()) so post-reorg clearing & re-packing\n    actually execute (MR-005)\n  - Use distinct debit/credit targets in irys-reth 7-shadow-tx test so pledge (-1)\n    and unpledge_refund (+1) cannot cancel (MR-006)\n  - Drain observed(blk2) and finalized(blk2 - migration_depth) before Phase E's\n    caught-up check in integration/block_stream.rs (MR-009)\n  - Replace silent if guard with assert!(block1_timestamp < aurora_activation) in\n    api/hardfork_tests.rs (MR-010)\n  - Raise local_retry_delay to 3s above 1.5s in-window polls in p2p chunk_announce\n    test (MR-011)\n  - Restore direct-to-validation_service BlockMissing check on shared node in\n    validation/mod.rs and update block_tree_service.rs references (MR-001)\n  - Restore single 2-node heavy_test_p2p_reth_gossip test in sync_chain_state.rs (MR-002)\n  - Add MDBX-only Storage/Commitment GET /v1/tx/{id} checks and fix Finalized wait\n    branch in api/client.rs (MR-013, MR-017)\n  - Add Phase C standalone post-epoch unstake coverage in unstake_refund.rs (MR-014, MR-034)\n  - Split serialized term_ledger_expiry node boots into parallel tests with\n    txs_per_block = 2 (MR-015)\n  - Give UnpledgePartitionNotOwned signer a real stake/pledge (MR-018), check\n    old_blocks[1].height in block_pool (MR-019), add legacy-cache-only migration\n    unit test (MR-020), restore (true, 2) in auto_stake.rs (MR-021), run\n    fork_recovery publish test with default enable_full_ingress_proof_validation=false\n    and real gossip (MR-022), scope Delta reward check to winning fork blocks (MR-023),\n    and restore spiky_/slow_heavy_ nextest prefixes (MR-024)\n- Dead code & stale docs cleanup (MR-025..MR-029, MR-031..MR-032, MR-035..MR-040)\n\n* fix(nextest-monitor): read CARGO_MANIFEST_DIR at runtime in nextest-report test\n\n* fix(tests): align multi-epoch reorg test with #1849 finality-gated drive verdicts\n\n* fix(tests): address second multireview findings (MR-001..004, MR-006..010)",
+          "timestamp": "2026-12-02T11:29:54-08:00",
+          "tree_id": "20d65e6bf75589f9babebe4a5f370b7818bec3ef",
+          "url": "https://github.com/Irys-xyz/irys/commit/b667a622aeb266de5a37467d81d24b2cecef50a0"
+        },
+        "date": 1796240938078,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007947,
+            "range": "± 0.000749",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079095,
+            "range": "± 0.006185",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.997024,
+            "range": "± 0.016774",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.145403,
+            "range": "± 0.180051",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.066354,
+            "range": "± 0.000826",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 660.16806,
+            "range": "± 3.30838",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 898.547709,
+            "range": "± 38.996323",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091769,
+            "range": "± 0.000163",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 922.498058,
+            "range": "± 37.374813",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1285.416642,
+            "range": "± 38.45025",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027901,
+            "range": "± 0.001933",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 142.487199,
+            "range": "± 1.716323",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.504881,
+            "range": "± 1.700173",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
+            "range": "± 0.000005",
             "unit": "ms/iter"
           }
         ]
