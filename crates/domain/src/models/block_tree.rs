@@ -876,10 +876,8 @@ impl BlockTree {
     /// parent pointers, the same source `update_longest_chain_cache` walks.
     ///
     /// Both `old_divergent` and `new_divergent` are oldest-first and exclude
-    /// the LCA itself, matching the existing `old_fork_blocks`/`new_fork_blocks`
-    /// contract observed by the mempool's `get_confirmed_range` (which slices
-    /// `fork[0..migration_depth]`, so the oldest-first ordering is load-bearing)
-    /// and other reorg consumers.
+    /// the LCA itself, matching the `old_fork`/`new_fork` ordering expected by
+    /// reorg consumers.
     ///
     /// Returns `Err` if either tip is missing from the cache, or if the walks
     /// exhaust without intersecting (cache miss before reaching a shared

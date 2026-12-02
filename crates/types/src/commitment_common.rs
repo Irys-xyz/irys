@@ -52,9 +52,12 @@ impl TryFrom<u8> for CommitmentStatus {
     }
 }
 
-// Wrapper structs to hold transaction + metadata for each version
-// These are transparent wrappers that delegate serde to the inner transaction
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+// Wrapper structs to hold transaction + metadata for each version.
+// These are transparent wrappers that delegate serde, equality, and hashing
+// strictly to the inner wire transaction — `metadata` is node-local state
+// (`#[serde(skip)]`, excluded from RLP/Compact) and must never affect
+// consensus comparisons such as epoch commitment rollup validation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CommitmentV1WithMetadata {
     #[serde(flatten)]
@@ -63,13 +66,41 @@ pub struct CommitmentV1WithMetadata {
     pub metadata: CommitmentTransactionMetadata,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+impl PartialEq for CommitmentV1WithMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.tx == other.tx
+    }
+}
+
+impl Eq for CommitmentV1WithMetadata {}
+
+impl std::hash::Hash for CommitmentV1WithMetadata {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tx.hash(state);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CommitmentV2WithMetadata {
     #[serde(flatten)]
     pub tx: CommitmentTransactionV2,
     #[serde(skip)]
     pub metadata: CommitmentTransactionMetadata,
+}
+
+impl PartialEq for CommitmentV2WithMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.tx == other.tx
+    }
+}
+
+impl Eq for CommitmentV2WithMetadata {}
+
+impl std::hash::Hash for CommitmentV2WithMetadata {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tx.hash(state);
+    }
 }
 
 // Commitment Transaction versioned wrapper with metadata
@@ -1021,5 +1052,40 @@ mod prop_serde_roundtrip_tests {
             metadata: Default::default(),
         });
         tx.set_commitment_type(CommitmentTypeV2::Stake);
+    }
+
+    #[test]
+    fn commitment_eq_and_hash_ignore_node_local_metadata() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher as _;
+
+        fn hash_of<T: std::hash::Hash>(val: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            val.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let v1_none = CommitmentTransaction::V1(CommitmentV1WithMetadata {
+            tx: crate::CommitmentTransactionV1::default(),
+            metadata: CommitmentTransactionMetadata::new(),
+        });
+        let mut v1_stamped = v1_none.clone();
+        v1_stamped.metadata_mut().included_height = Some(42);
+        assert_eq!(v1_none, v1_stamped);
+        assert_eq!(hash_of(&v1_none), hash_of(&v1_stamped));
+
+        let v2_none = CommitmentTransaction::V2(CommitmentV2WithMetadata {
+            tx: CommitmentTransactionV2::default(),
+            metadata: CommitmentTransactionMetadata::new(),
+        });
+        let mut v2_stamped = v2_none.clone();
+        v2_stamped.metadata_mut().included_height = Some(99);
+        assert_eq!(v2_none, v2_stamped);
+        assert_eq!(hash_of(&v2_none), hash_of(&v2_stamped));
+
+        // Wire field differences must still compare unequal.
+        let mut v2_other = v2_none.clone();
+        v2_other.set_id(H256::repeat_byte(0xAA));
+        assert_ne!(v2_none, v2_other);
     }
 }

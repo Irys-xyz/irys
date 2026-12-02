@@ -1990,9 +1990,9 @@ pub trait BlockProdStrategy {
             .map_err(BlockProductionError::irrecoverable)?;
 
         // Build BlockTransactions from the mempool bundle.
-        // Clear internal metadata (promoted_height, included_height) so block
-        // contents match wire format — metadata is mempool-internal state and
-        // must not leak into produced blocks.
+        // Clear internal metadata (promoted_height, included_height) on both data
+        // and commitment txs so block contents match wire format — metadata is
+        // mempool-internal state and must not leak into produced blocks.
         let mut all_data_txs = Vec::new();
         all_data_txs.extend(mempool_bundle.submit_txs);
         all_data_txs.extend(mempool_bundle.one_year_txs);
@@ -2001,10 +2001,14 @@ pub trait BlockProdStrategy {
         for tx in &mut all_data_txs {
             *tx.metadata_mut() = Default::default();
         }
+        let mut commitment_txs = mempool_bundle.commitment_txs;
+        for tx in &mut commitment_txs {
+            *tx.metadata_mut() = Default::default();
+        }
 
         let block_body = BlockBody {
             block_hash: irys_block.block_hash,
-            commitment_transactions: mempool_bundle.commitment_txs,
+            commitment_transactions: commitment_txs,
             data_transactions: all_data_txs,
         };
 
