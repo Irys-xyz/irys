@@ -7,7 +7,6 @@ Supported platforms: Linux, MacOS \
 Rust version: 1.86+ (stable)\
 Other dependencies:
  - clang & a C/C++ build toolchain
- - gmp
  - pkg-config
 
 The NVIDIA feature flag/CUDA accelerated matrix packing requires the latest CUDA toolkit (12.6+)\
@@ -31,18 +30,21 @@ Reth is a large git dependency. A few things make macOS in particular feel like 
   driver than rustc, so a clippy run will rebuild Reth relative to `cargo test`
   — that is inherent, not a config bug.
 - **Local Reth checkout.** For Reth work, clone `irys-xyz/reth-irys` to `ext/reth`
-  (gitignored) and uncomment the `path = "./ext/reth/..."` workspace deps in the
-  root `Cargo.toml`. Path deps incrementally compile like workspace members; git
-  deps do not.
+  (gitignored), check out the `rev` that the root `Cargo.toml` pins, and uncomment
+  the `[patch."https://github.com/irys-xyz/reth-irys"]` block there. Path deps
+  incrementally compile like workspace members; git deps do not. The patch also
+  replaces the Reth that `crates/workspace-hack` names, so the graph has one Reth.
+  While the patch is active, `Cargo.lock` changes and `cargo xtask workspace-hack`
+  fails: do not commit `Cargo.lock` or `crates/workspace-hack` then.
 
 `irys-types` does **not** depend on the umbrella `reth` crate. Its default `db`
 feature still pulls `reth-db` / mdbx-sys for Compact/Encode. Gateway (and any
 other git consumer that only needs `DataTransaction` / `IrysSigner` / chunks)
 should take `irys-types` with `default-features = false` — that leaves
-`reth-codecs` + ethereum primitives (no mdbx, no vendored OpenSSL).
+`reth-codecs` + ethereum primitives (no mdbx).
 
-On macOS, Gatekeeper scanning newly linked native artifacts (`reth-mdbx-sys`,
-vendored OpenSSL) is a separate cost on top of rustc.
+On macOS, Gatekeeper scanning newly linked native artifacts (`reth-mdbx-sys`)
+is a separate cost on top of rustc.
 
 
 # Configuring
@@ -57,7 +59,7 @@ You can optionally provide links to mounted filesystems, which will be automatic
 
 ## Logging
 The node supports [tracing_subscriber env_filter RUST_LOG directives](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives)\
-e.g `RUST_LOG="debug" cargo run --bin irys --release` will enable `debug` and higher level logging.
+e.g `RUST_LOG="debug" cargo run -p irys-node --bin irys --release` will enable `debug` and higher level logging.
 
 ## Notable configuration options
 These are the configuration options you *should* change when configuring a new node:

@@ -1922,10 +1922,6 @@ where
         }
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
     async fn handle_chunk_announce_v2(
         server: Data<Self>,
         request: web::Json<wire_types::GossipRequestV2<wire_types::ChunkAnnouncement>>,
@@ -1946,27 +1942,46 @@ where
             return error_response;
         }
         server.peer_list.set_is_online(&request.miner_address, true);
-        match server
-            .data_handler
-            .handle_chunk_announcement(request.peer_id, request.data)
-        {
-            Ok(()) => HttpResponse::Ok().json(GossipResponse::Accepted(())),
-            Err(GossipError::RateLimited) => HttpResponse::Ok()
+        // Acquire an announce permit on the async worker before queueing onto
+        // Actix's shared blocking threadpool so announcement bursts reject
+        // immediately instead of queuing behind blocking DB work.
+        let Ok(permit) =
+            Arc::clone(&server.data_handler.chunk_announce.announce_permits).try_acquire_owned()
+        else {
+            crate::metrics::record_chunk_announcement_capacity("concurrency");
+            crate::metrics::record_chunk_announcement_received("over_capacity");
+            return HttpResponse::Ok()
+                .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+        };
+        // Offload synchronous MDBX cache lookup (`announcement_is_held`) off the Actix worker thread.
+        let data_handler = Arc::clone(&server.data_handler);
+        let peer_id = request.peer_id;
+        let announcement = request.data;
+        let span = tracing::Span::current();
+        let outcome = web::block(move || {
+            let _entered = span.enter();
+            data_handler.handle_chunk_announcement_with_permit(peer_id, announcement, permit)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => HttpResponse::Ok().json(GossipResponse::Accepted(())),
+            Ok(Err(GossipError::RateLimited)) => HttpResponse::Ok()
                 .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited)),
-            Err(error) => {
+            Ok(Err(error)) => {
                 // Only `record_seen` fails here. The chunk is held, or its
                 // claim already has a fetch task, so the announcement is
                 // still accepted.
                 warn!(%error, "chunk announcement bookkeeping failed");
                 HttpResponse::Ok().json(GossipResponse::Accepted(()))
             }
+            Err(error) => {
+                warn!(%error, "chunk announcement blocking task cancelled");
+                HttpResponse::Ok()
+                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited))
+            }
         }
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
     async fn handle_chunk_fetch_v2(
         server: Data<Self>,
         request: web::Json<wire_types::GossipRequestV2<wire_types::ChunkAnnouncement>>,
@@ -1981,9 +1996,31 @@ where
         ) {
             return error_response;
         }
-        HttpResponse::Ok().json(chunk_fetch_response(
-            server.data_handler.handle_chunk_fetch(&request.data),
-        ))
+        // Acquire the serve permit on the async worker before queueing onto
+        // Actix's shared blocking threadpool so fetch bursts reject immediately
+        // without saturating blocking workers.
+        let Ok(permit) =
+            Arc::clone(&server.data_handler.chunk_announce.serve_permits).try_acquire_owned()
+        else {
+            return HttpResponse::Ok().json(chunk_fetch_response(Err(GossipError::RateLimited)));
+        };
+        // Offload synchronous 256 KiB MDBX read + SHA-256/merkle validation off the Actix worker thread.
+        let data_handler = Arc::clone(&server.data_handler);
+        let announcement = request.data;
+        let span = tracing::Span::current();
+        let outcome = web::block(move || {
+            let _entered = span.enter();
+            data_handler.handle_chunk_fetch_with_permit(&announcement, permit)
+        })
+        .await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                warn!(%error, "chunk fetch blocking task cancelled");
+                Err(GossipError::RateLimited)
+            }
+        };
+        HttpResponse::Ok().json(chunk_fetch_response(result))
     }
 
     pub fn routes() -> impl HttpServiceFactory {

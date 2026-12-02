@@ -60,7 +60,6 @@ use irys_vdf::last_step_checkpoints_is_valid;
 use irys_vdf::state::VdfStateReadonly;
 use itertools::*;
 use nodit::InclusiveInterval as _;
-use openssl::sha;
 use rayon::prelude::*;
 use reth::revm::primitives::{Address, FixedBytes};
 use reth::rpc::api::EngineApiClient as _;
@@ -1866,7 +1865,7 @@ pub async fn prevalidate_block(
     };
     poa_chunk_within_configured_len(poa_chunk, config.consensus.chunk_size)?;
 
-    let block_poa_hash: H256 = sha::sha256(poa_chunk).into();
+    let block_poa_hash: H256 = irys_types::hash_sha256(poa_chunk).into();
     if block.chunk_hash != block_poa_hash {
         return Err(PreValidationError::PoAChunkHashMismatch {
             expected: block.chunk_hash,
@@ -5231,7 +5230,7 @@ pub fn poa_is_valid(
             return Err(PreValidationError::PoAChunkPaddingNotZero { span });
         }
 
-        let poa_chunk_hash = sha::sha256(chunk_data);
+        let poa_chunk_hash = irys_types::hash_sha256(chunk_data);
 
         if poa_chunk_hash != data_path_result.leaf_hash {
             return Err(PreValidationError::PoAChunkHashMismatch {
@@ -8417,7 +8416,6 @@ mod tests {
         );
     }
 
-    use irys_config::StorageSubmodulesConfig;
     use irys_database::DatabaseProviderTestExt as _;
     use irys_database::add_genesis_commitments;
     use irys_domain::{
@@ -9382,19 +9380,8 @@ mod tests {
             .expect("test db setup");
         let block_index = BlockIndex::new_for_testing(db);
 
-        let storage_submodules_config = StorageSubmodulesConfig::load(
-            config.node_config.base_directory.clone(),
-            config.node_config.node_mode,
-        )
-        .expect("Expected to load storage submodules config");
-
         // Create an epoch snapshot for the genesis block
-        let epoch_snapshot = EpochSnapshot::new(
-            &storage_submodules_config,
-            genesis_block,
-            commitments,
-            &config,
-        );
+        let epoch_snapshot = EpochSnapshot::new(genesis_block, commitments, &config);
         info!("Genesis Epoch tasks complete.");
 
         let partition_hash = epoch_snapshot.ledgers.get_slots(DataLedger::Submit)[0].partitions[0];

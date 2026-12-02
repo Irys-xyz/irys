@@ -3699,7 +3699,9 @@ mod tests {
             .expect("one broadcast");
         let (msg, _span) = msg.into_parts();
         assert_eq!(msg.chunk_mode, ChunkBroadcastMode::Announce);
-        let GossipDataV2::Chunk(offered) = &msg.data else {
+        let irys_types::gossip::v2::GossipBroadcastDataV2::Data(GossipDataV2::Chunk(offered)) =
+            &msg.data
+        else {
             panic!("chunk broadcast");
         };
         assert_eq!(offered.data_size, served_size);

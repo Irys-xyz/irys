@@ -63,6 +63,51 @@ struct GossipRequestV2Ref<'a, T> {
     data: &'a T,
 }
 
+/// Lazily pre-serializes a `GossipDataV2` payload at most once across all peer
+/// tasks in a broadcast. Used by `ChunkBroadcastMode::Announce` so the ~350 KiB
+/// JSON chunk body is only allocated if a peer actually lacks the announce route
+/// (404) or is already remembered as lacking it.
+#[derive(Clone, Debug)]
+pub(crate) struct LazyPreserialized {
+    data: Arc<GossipDataV2>,
+    cached: Arc<std::sync::OnceLock<Option<(GossipRoutes, bytes::Bytes)>>>,
+}
+
+impl LazyPreserialized {
+    pub(crate) fn new(data: Arc<GossipDataV2>) -> Self {
+        Self {
+            data,
+            cached: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub(crate) fn get_or_serialize(
+        &self,
+        client: &GossipClient,
+    ) -> Option<(GossipRoutes, bytes::Bytes)> {
+        self.cached
+            .get_or_init(|| client.pre_serialize_for_broadcast(&self.data))
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_preserialized(route: GossipRoutes, body: bytes::Bytes) -> Self {
+        let cached = std::sync::OnceLock::new();
+        let _ = cached.set(Some((route, body)));
+        Self {
+            data: Arc::new(GossipDataV2::Chunk(Arc::new(
+                irys_types::UnpackedChunk::default(),
+            ))),
+            cached: Arc::new(cached),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_serialized(&self) -> bool {
+        self.cached.get().is_some()
+    }
+}
+
 /// Builds the base gossip URL for a given peer address and protocol version,
 /// e.g. `http://<addr>/gossip` for V1 or `http://<addr>/gossip/v2` for V2.
 fn gossip_base_url(addr: &SocketAddr, version: ProtocolVersion) -> String {
@@ -2001,13 +2046,13 @@ impl GossipClient {
         false
     }
 
-    /// Offer an announcement. On 404, remember the peer, then push the body
-    /// only when `push_fallback` carries one.
+    /// Offer an announcement. On 404, remember the peer, then lazily serialize
+    /// and push the body only when `push_fallback` is provided.
     pub(crate) fn send_chunk_announcement_detached(
         &self,
         peer: (&IrysPeerId, &PeerListItem),
         announcement: crate::wire_types::ChunkAnnouncement,
-        push_fallback: Option<(GossipRoutes, bytes::Bytes)>,
+        push_fallback: Option<LazyPreserialized>,
         peer_list: &PeerList,
         cache: Arc<GossipCache>,
         gossip_cache_key: GossipCacheKey,
@@ -2031,10 +2076,19 @@ impl GossipClient {
                                 // The 404 answered the admission above. Settle
                                 // that trial, then push without taking another.
                                 client.circuit_breaker.record_success(&peer_id);
-                                let Some((push_route, push_body)) = push_fallback else {
+                                let Some(lazy_fallback) = push_fallback else {
                                     debug!(
                                         ?peer_id,
                                         "peer lacks the chunk announce route; no body fallback"
+                                    );
+                                    return;
+                                };
+                                let Some((push_route, push_body)) =
+                                    lazy_fallback.get_or_serialize(&client)
+                                else {
+                                    warn!(
+                                        ?peer_id,
+                                        "failed to serialize fallback chunk body after 404"
                                     );
                                     return;
                                 };
@@ -4945,10 +4999,13 @@ mod tests {
                 chunk_path_hash: H256::zero(),
             };
 
+            let lazy = LazyPreserialized::new(Arc::new(GossipDataV2::Chunk(Arc::new(
+                irys_types::UnpackedChunk::default(),
+            ))));
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
                 announcement,
-                Some((GossipRoutes::Chunk, bytes::Bytes::from_static(b"{}"))),
+                Some(lazy.clone()),
                 &peer_list,
                 Arc::clone(&cache),
                 key,
@@ -4957,6 +5014,11 @@ mod tests {
                 Arc::strong_count(&cache) == 1
             })
             .await?;
+
+            assert!(
+                !lazy.is_serialized(),
+                "accepted announcement must not serialize the fallback chunk body"
+            );
 
             let scored = peer_list
                 .get_peer(&peer_id)
@@ -5015,7 +5077,10 @@ mod tests {
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
                 announcement,
-                Some((GossipRoutes::Chunk, bytes::Bytes::from_static(b"{}"))),
+                Some(LazyPreserialized::from_preserialized(
+                    GossipRoutes::Chunk,
+                    bytes::Bytes::from_static(b"{}"),
+                )),
                 &peer_list,
                 Arc::clone(&cache),
                 key,
@@ -5077,7 +5142,10 @@ mod tests {
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
                 announcement,
-                Some((GossipRoutes::Chunk, bytes::Bytes::from_static(b"{}"))),
+                Some(LazyPreserialized::from_preserialized(
+                    GossipRoutes::Chunk,
+                    bytes::Bytes::from_static(b"{}"),
+                )),
                 &peer_list,
                 Arc::clone(&cache),
                 key,

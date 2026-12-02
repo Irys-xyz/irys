@@ -76,6 +76,7 @@ impl CommitmentSnapshot {
         })
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_from_commitments(commitment_txs: Option<Vec<CommitmentTransaction>>) -> Self {
         let mut snapshot = Self::default();
 

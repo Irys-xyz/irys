@@ -92,6 +92,7 @@ pub use alloy_primitives::{/* Address, */ Signature};
 pub use app_state::*;
 #[cfg(feature = "db")]
 pub use arbiter_handle::*;
+#[cfg(feature = "arbitrary")]
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
 pub use conversions::{AddressParseError, parse_address, u256_from_le_bytes};

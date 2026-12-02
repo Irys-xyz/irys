@@ -4,12 +4,11 @@
 use eyre::Context as _;
 use irys_types::block_production::Seed;
 use irys_types::{H256, H256List, U256, VDFLimiterInfo, VdfConfig};
-use openssl::sha;
 use rayon::prelude::*;
 use sha2::compress256;
 use sha2::digest::generic_array::GenericArray;
 use sha2::digest::typenum::U64;
-use std::time::Duration;
+use sha2::{Digest as _, Sha256};
 
 pub mod metrics;
 #[cfg(target_arch = "x86_64")]
@@ -231,10 +230,10 @@ pub fn vdf_sha_verification(
         local_salt.to_little_endian(salt_bytes.as_mut());
 
         for _ in 0..num_iterations_per_checkpoint {
-            let mut hasher = sha::Sha256::new();
+            let mut hasher = Sha256::new();
             hasher.update(salt_bytes.as_bytes());
             hasher.update(local_seed.as_bytes());
-            local_seed = H256::from(hasher.finish());
+            local_seed = H256(hasher.finalize().into());
         }
 
         checkpoints[checkpoint_idx] = local_seed;
@@ -276,10 +275,10 @@ pub fn warn_mismatches(a: &H256List, b: &H256List) {
 /// calculating checkpoints after the reset.
 pub fn apply_reset_seed(seed: H256, reset_seed: H256) -> H256 {
     // Merge the current seed with the SHA256 has of the block hash.
-    let mut hasher = sha::Sha256::new();
+    let mut hasher = Sha256::new();
     hasher.update(seed.as_bytes());
     hasher.update(reset_seed.as_bytes());
-    H256::from(hasher.finish())
+    H256(hasher.finalize().into())
 }
 
 /// Build a rayon thread pool for VDF and prevalidation parallel work, sized
@@ -485,10 +484,11 @@ pub trait MiningBroadcaster {
 /// This function may not accurately provide an iteration count for tests, or when many VDF threads are run at the same time
 /// to calibrate that, run multiple instances of this function at the same time and take the lowest value
 /// (this is particularly notable on Heterogenous CPUs, with some higher and some lower performance cores)
+#[cfg(any(test, feature = "test-utils"))]
 pub fn calibrate_vdf(runs: u64) -> u64 {
     // let precision_perc = 0.05;
     let mut config = irys_types::NodeConfig::testing().vdf();
-    let target_secs = Duration::from_secs(1).as_secs_f64();
+    let target_secs = std::time::Duration::from_secs(1).as_secs_f64();
 
     let mut seed: H256 = H256::zero();
     let mut checkpoints: Vec<H256> = vec![H256::default(); config.num_checkpoints_in_vdf_step];

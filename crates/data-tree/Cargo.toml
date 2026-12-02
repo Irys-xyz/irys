@@ -18,6 +18,7 @@ thiserror.workspace = true
 rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
+workspace-hack.workspace = true
 hex.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true

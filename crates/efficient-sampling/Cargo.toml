@@ -7,10 +7,12 @@ version = "0.1.0"
 irys-types.workspace = true
 
 eyre.workspace = true
-openssl.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 rstest.workspace = true
 proptest.workspace = true
 test-log.workspace = true

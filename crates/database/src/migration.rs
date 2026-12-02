@@ -12,15 +12,14 @@ use tracing::debug;
 // Old DataTransactionHeaderV1 structure used in migration modules
 // This is kept for historical migration purposes only
 mod old_structures {
-    use irys_types::{Arbitrary, H256, IrysAddress, IrysSignature, transaction::BoundedFee};
+    use irys_types::{H256, IrysAddress, IrysSignature, transaction::BoundedFee};
     use reth_codecs::Compact;
     use serde::{Deserialize, Serialize};
 
     /// Old DataTransactionHeaderV1 WITH promoted_height field
     /// Used for v1_to_v2 migration - mirrors the structure before promoted_height was removed
-    #[derive(
-        Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Arbitrary, Compact,
-    )]
+    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Compact)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) struct DataTransactionHeaderV1WithPromotedHeight {
         pub id: H256,
         pub anchor: H256,
@@ -44,7 +43,8 @@ mod old_structures {
     }
 
     /// Old DataTransactionHeader enum (with discriminant)
-    #[derive(Clone, Debug, PartialEq, Eq, Arbitrary)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) enum DataTransactionHeaderOld {
         V1(DataTransactionHeaderV1WithPromotedHeight),
     }
@@ -147,13 +147,12 @@ mod old_structures {
 // At V2 the inline header still carries `bundle_format: Option<u64>`; the
 // rename to `metadata_format: u8` is what V2 → V3 performs.
 mod v2_structures {
-    use irys_types::{Arbitrary, H256, IrysAddress, IrysSignature, transaction::BoundedFee};
+    use irys_types::{H256, IrysAddress, IrysSignature, transaction::BoundedFee};
     use reth_codecs::Compact;
     use serde::{Deserialize, Serialize};
 
-    #[derive(
-        Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Arbitrary, Compact,
-    )]
+    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Compact)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) struct DataTransactionHeaderV1WithBundleFormat {
         pub id: H256,
         pub anchor: H256,
@@ -175,7 +174,8 @@ mod v2_structures {
     }
 
     /// V2-on-disk DataTransactionHeader enum wrapper (discriminant + inner).
-    #[derive(Clone, Debug, PartialEq, Eq, Arbitrary)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) enum DataTransactionHeaderV2 {
         V1(DataTransactionHeaderV1WithBundleFormat),
     }

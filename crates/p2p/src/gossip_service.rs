@@ -27,7 +27,9 @@ use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::execution_payload_cache::ExecutionPayloadCache;
 use irys_domain::{BlockIndexReadGuard, BlockTreeReadGuard, PeerList};
 use irys_types::Traced;
-use irys_types::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2, GossipDataV2};
+use irys_types::v2::{
+    ChunkBroadcastMode, GossipBroadcastDataV2, GossipBroadcastMessageV2, GossipDataV2,
+};
 use irys_types::{Config, IrysAddress, IrysPeerId, P2PGossipConfig, ProtocolVersion};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use reth_tasks::TaskExecutor;
@@ -349,20 +351,33 @@ impl P2PService {
             data,
             chunk_mode,
         } = broadcast_message;
-        let broadcast_data = Arc::new(data);
 
-        let announcement = if self.gossip_cfg.chunk_announce
-            && matches!(
-                chunk_mode,
-                ChunkBroadcastMode::Announce | ChunkBroadcastMode::AnnounceOnly
-            )
-            && let GossipDataV2::Chunk(chunk) = broadcast_data.as_ref()
-        {
-            Some(crate::wire_types::ChunkAnnouncement::from(chunk.as_ref()))
-        } else {
-            None
+        let (broadcast_data, effective_mode, announcement) = match data {
+            GossipBroadcastDataV2::ChunkAnnouncement(ann) => {
+                let announcement = self
+                    .gossip_cfg
+                    .chunk_announce
+                    .then(|| crate::wire_types::ChunkAnnouncement::from(ann));
+                (None, ChunkBroadcastMode::AnnounceOnly, announcement)
+            }
+            GossipBroadcastDataV2::Data(data) => {
+                let broadcast_data = Arc::new(data);
+                let announcement = if self.gossip_cfg.chunk_announce
+                    && matches!(
+                        chunk_mode,
+                        ChunkBroadcastMode::Announce | ChunkBroadcastMode::AnnounceOnly
+                    )
+                    && let GossipDataV2::Chunk(chunk) = broadcast_data.as_ref()
+                {
+                    Some(crate::wire_types::ChunkAnnouncement::from(chunk.as_ref()))
+                } else {
+                    None
+                };
+                (Some(broadcast_data), chunk_mode, announcement)
+            }
         };
-        if chunk_mode == ChunkBroadcastMode::AnnounceOnly && announcement.is_none() {
+
+        if effective_mode == ChunkBroadcastMode::AnnounceOnly && announcement.is_none() {
             debug!(
                 "Announce-only broadcast with announcements disabled, sending nothing: {}",
                 message_type_and_id
@@ -370,12 +385,23 @@ impl P2PService {
             return Ok(());
         }
 
-        // Pre-serialize once for all V2 peers (O(1) clone per peer instead of N serializations).
-        // An announce-only broadcast never sends the body, so it skips the work.
-        let preserialized = if chunk_mode == ChunkBroadcastMode::AnnounceOnly {
-            None
-        } else {
-            self.client.pre_serialize_for_broadcast(&broadcast_data)
+        // Pre-serialize once eagerly only when pushing full bodies to V2 peers.
+        // `Announce` defers serialization into `LazyPreserialized` so the
+        // ~350 KiB JSON chunk body is only allocated if a peer returns 404 or
+        // is already remembered as lacking the announce route.
+        // `AnnounceOnly` never pushes a body and skips serialization entirely.
+        let eager_preserialized = match (&broadcast_data, effective_mode) {
+            (Some(data), ChunkBroadcastMode::Push) => self.client.pre_serialize_for_broadcast(data),
+            (Some(data), ChunkBroadcastMode::Announce) if announcement.is_none() => {
+                self.client.pre_serialize_for_broadcast(data)
+            }
+            _ => None,
+        };
+        let lazy_preserialized = match (&broadcast_data, effective_mode) {
+            (Some(data), ChunkBroadcastMode::Announce) if announcement.is_some() => Some(
+                crate::gossip_client::LazyPreserialized::new(Arc::clone(data)),
+            ),
+            _ => None,
         };
 
         debug!("Broadcasting data to peers: {}", message_type_and_id);
@@ -419,7 +445,7 @@ impl P2PService {
                 let lacks_announce =
                     announcement.is_some() && self.client.peer_lacks_announce(&peer_miner_address);
                 let delivery = chunk_delivery(
-                    chunk_mode,
+                    effective_mode,
                     announcement.is_some(),
                     peer_entry.protocol_version,
                     lacks_announce,
@@ -431,17 +457,30 @@ impl P2PService {
                     (delivery, announcement)
                 {
                     let push_fallback = if fallback {
-                        preserialized.clone()
+                        lazy_preserialized.clone()
                     } else {
                         None
                     };
-                    // An announcement whose body failed to pre-serialise
-                    // takes the push path below, as it always has.
-                    if !fallback || push_fallback.is_some() {
-                        self.client.send_chunk_announcement_detached(
+                    self.client.send_chunk_announcement_detached(
+                        (&peer_miner_address, &peer_entry),
+                        announcement,
+                        push_fallback,
+                        peer_list,
+                        Arc::clone(&self.cache),
+                        key,
+                    );
+                    continue;
+                }
+                if peer_entry.protocol_version == ProtocolVersion::V2 {
+                    let preserialized = eager_preserialized.clone().or_else(|| {
+                        let lazy = lazy_preserialized.as_ref()?;
+                        lazy.get_or_serialize(&self.client)
+                    });
+                    if let Some((route, body)) = preserialized {
+                        self.client.send_preserialized_detached(
                             (&peer_miner_address, &peer_entry),
-                            announcement,
-                            push_fallback,
+                            route,
+                            body,
                             peer_list,
                             Arc::clone(&self.cache),
                             key,
@@ -449,34 +488,25 @@ impl P2PService {
                         continue;
                     }
                 }
-                if peer_entry.protocol_version == ProtocolVersion::V2
-                    && let Some((route, ref body)) = preserialized
-                {
-                    self.client.send_preserialized_detached(
+                if let Some(ref broadcast_data) = broadcast_data {
+                    // V1 peers or preserialization failure: fall back to existing path
+                    self.client.send_data_and_update_the_score_detached(
                         (&peer_miner_address, &peer_entry),
-                        route,
-                        body.clone(),
+                        Arc::clone(broadcast_data),
                         peer_list,
                         Arc::clone(&self.cache),
                         key,
                     );
-                    continue;
                 }
-                // V1 peers or preserialization failure: fall back to existing path
-                self.client.send_data_and_update_the_score_detached(
-                    (&peer_miner_address, &peer_entry),
-                    Arc::clone(&broadcast_data),
-                    peer_list,
-                    Arc::clone(&self.cache),
-                    key,
-                );
+            }
+
+            if !peers.is_empty() {
+                tokio::time::sleep(Duration::from_millis(
+                    self.gossip_cfg.broadcast_batch_throttle_interval,
+                ))
+                .await;
             }
         }
-
-        tokio::time::sleep(Duration::from_millis(
-            self.gossip_cfg.broadcast_batch_throttle_interval,
-        ))
-        .await;
 
         debug!("Node {:?}: Broadcast finished", self.client.mining_address);
         Ok(())

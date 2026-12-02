@@ -24,7 +24,6 @@ tokio-util.workspace = true
 lru.workspace = true
 reth-db.workspace = true
 eyre.workspace = true
-openssl.workspace = true
 irys-reth-node-bridge.workspace = true
 tracing.workspace = true
 opentelemetry.workspace = true
@@ -54,13 +53,15 @@ thiserror.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-actors = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-storage = { workspace = true, features = ["test-utils"] }
 irys-api-client = { workspace = true, features = ["test-utils"] }
-irys-domain = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["test-utils", "bench"] }
 irys-vdf = { workspace = true, features = ["test-utils"] }
 test-log.workspace = true
 rstest.workspace = true
@@ -78,4 +79,4 @@ workspace = true
 
 [features]
 nvidia = ["irys-packing/nvidia"]
-test-utils = ["irys-types/test-utils", "irys-config/test-utils"]
+test-utils = ["irys-types/test-utils", "irys-config/test-utils", "irys-domain/test-utils"]

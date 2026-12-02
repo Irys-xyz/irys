@@ -134,7 +134,6 @@ mod tests {
     use super::*;
     use crate::{EpochBlockData, PledgeEntry};
     use eyre::Result;
-    use irys_config::submodules::StorageSubmodulesConfig;
     use irys_types::{
         CommitmentStatus, CommitmentTransaction, Config, ConsensusConfig, DataLedger, H256,
         IrysAddress, NodeConfig, U256, UnixTimestamp, UnixTimestampMs, hardfork_config::Fission,
@@ -654,13 +653,7 @@ mod tests {
         ];
         activation_block.append_commitments(&activation_commitments)?;
 
-        let storage = StorageSubmodulesConfig::default();
-        let mut live = EpochSnapshot::new(
-            &storage,
-            genesis.clone(),
-            genesis_commitments.clone(),
-            &config,
-        );
+        let mut live = EpochSnapshot::new(genesis.clone(), genesis_commitments.clone(), &config);
         live.perform_epoch_tasks(&Some(genesis.clone()), &before, Vec::new())?;
         let pre_e = assignment_records(&live);
         assert!(
@@ -707,7 +700,7 @@ mod tests {
         }
 
         // Same entry point as block-tree restore: genesis `new`, then `replay_epoch_data`.
-        let mut replayed = EpochSnapshot::new(&storage, genesis, genesis_commitments, &config);
+        let mut replayed = EpochSnapshot::new(genesis, genesis_commitments, &config);
         replayed.replay_epoch_data(vec![
             EpochBlockData {
                 epoch_block: before,

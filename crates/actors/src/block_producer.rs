@@ -45,7 +45,6 @@ use irys_types::{
 use irys_vdf::state::VdfStateReadonly;
 use ledger_expiry::LedgerExpiryBalanceDelta;
 use nodit::interval::ii;
-use openssl::sha;
 use reth::{
     api::{ConsensusEngineHandle, NodeTypes, PayloadKind},
     core::primitives::SealedBlock,
@@ -175,7 +174,7 @@ fn assemble_poa(
         }
     };
     let poa_chunk = Base64(solution.chunk.clone());
-    let poa_chunk_hash = H256(sha::sha256(&poa_chunk.0));
+    let poa_chunk_hash = H256(irys_types::hash_sha256(&poa_chunk.0));
     let poa = PoaData {
         tx_path: tx_path.map(Base64),
         data_path: solution.data_path.clone().map(Base64),
