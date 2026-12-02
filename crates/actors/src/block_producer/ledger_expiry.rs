@@ -73,7 +73,7 @@ use irys_types::{
     BlockHeight, BlockIndexItem, Config, DataLedger, DataTransactionHeader, H256, IrysAddress,
     IrysBlockHeader, IrysTransactionId, LedgerChunkOffset, LedgerChunkRange, SealedBlock, U256,
     fee_distribution::TermFeeCharges,
-    hardfork_config::{Activation, Cascade, Fission, ForBlock, ForEpoch},
+    hardfork_config::{Activation, Cascade, ForBlock, ForEpoch},
     ledger_chunk_offset_ii,
 };
 use nodit::{InclusiveInterval as _, interval::ii};
@@ -1867,11 +1867,7 @@ fn aggregate_balance_deltas(
     // Fission is active for children of an epoch snapshot that has activated
     // it. Producer and validator both pass the parent epoch snapshot, so both
     // resolve the same state.
-    let fission: Activation<Fission> = epoch_snapshot
-        .consensus_context()
-        .resize()
-        .map(|resize| resize.params)
-        .into();
+    let fission = epoch_snapshot.consensus_context().fission();
     let mut balance_delta = LedgerExpiryBalanceDelta::default();
     transactions.sort_by(irys_types::DataTransactionHeader::compare_tx); // This ensures refunds will be sorted by tx_id
 
@@ -2323,6 +2319,7 @@ mod tests {
 
     /// `snapshot` with Fission activated on its branch.
     fn with_fission_activated(mut snapshot: EpochSnapshot) -> EpochSnapshot {
+        use irys_types::hardfork_config::Fission;
         use irys_types::partition_resize::PartitionResizeState;
         let consensus = &snapshot.config.consensus;
         snapshot.partition_resize = Some(PartitionResizeState {
@@ -2432,8 +2429,9 @@ mod tests {
     ) {
         let mut node_config = NodeConfig::testing();
         if fission_scheduled {
-            node_config.consensus.get_mut().hardforks.fission =
-                Some(Fission::proposed(UnixTimestamp::from_secs(0)));
+            node_config.consensus.get_mut().hardforks.fission = Some(
+                irys_types::hardfork_config::Fission::proposed(UnixTimestamp::from_secs(0)),
+            );
         }
         let config = Config::new_with_random_peer_id(node_config);
         let shared_reward_address = IrysAddress::repeat_byte(0xCC);
@@ -2475,6 +2473,66 @@ mod tests {
             expected_irys_ref.reverse();
         }
         assert_eq!(hash.to_bytes(), expected_irys_ref);
+    }
+
+    /// After Fission, dedup is scoped per expired transaction: two distinct
+    /// expired txs stored by two miners sharing one reward address XOR both tx
+    /// ids (once each, big-endian) into that address's rolling hash.
+    #[test]
+    fn fission_hashes_multiple_expired_txs_for_shared_reward_address() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let miner_a = IrysAddress::repeat_byte(0xAA);
+        let miner_b = IrysAddress::repeat_byte(0xBB);
+        let shared_reward = IrysAddress::repeat_byte(0xCC);
+        let term_fee = U256::from(3000);
+
+        let make_tx = |offset: usize| {
+            DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    id: H256(std::array::from_fn(|i| {
+                        u8::try_from(i + offset).expect("32B")
+                    })),
+                    term_fee: term_fee.into(),
+                    data_size: 100,
+                    ..Default::default()
+                },
+                metadata: irys_types::DataTransactionMetadata::new(),
+            })
+        };
+        let tx1 = make_tx(1);
+        let tx2 = make_tx(101);
+
+        let mut epoch_snapshot = empty_epoch_snapshot(&config);
+        for miner in [miner_a, miner_b] {
+            epoch_snapshot.commitment_state.stake_commitments.insert(
+                miner,
+                StakeEntry {
+                    id: H256::random(),
+                    commitment_status: CommitmentStatus::Active,
+                    signer: miner,
+                    amount: U256::from(10_000_u64),
+                    reward_address: shared_reward,
+                },
+            );
+        }
+        epoch_snapshot = with_fission_activated(epoch_snapshot);
+
+        let miners = Arc::new(vec![miner_a, miner_b]);
+        let tx_to_miners = BTreeMap::from([(tx1.id, Arc::clone(&miners)), (tx2.id, miners)]);
+        let deltas = aggregate_balance_deltas(
+            vec![tx1.clone(), tx2.clone()],
+            &tx_to_miners,
+            &epoch_snapshot,
+            &config,
+            false,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(deltas.reward_balance_increment.len(), 1);
+        let (_, hash) = deltas.reward_balance_increment[&shared_reward];
+        let expected_hash = U256::from_be_bytes(tx1.id.0) ^ U256::from_be_bytes(tx2.id.0);
+        assert_eq!(hash.to_bytes(), expected_hash.to_be_bytes());
     }
 
     #[test]
