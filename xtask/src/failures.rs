@@ -16,34 +16,6 @@ const FAILURES_FILENAME: &str = "failures.json";
 
 const STATS_FILENAME: &str = "stats";
 
-/// Walk up the directory tree to find the workspace root (contains Cargo.lock)
-fn find_workspace_root(start: &Path) -> Option<PathBuf> {
-    let mut current = start.to_path_buf();
-
-    loop {
-        // Check for Cargo.lock (indicates workspace root)
-        if current.join("Cargo.lock").exists() {
-            return Some(current);
-        }
-
-        // Check for Cargo.toml with [workspace] section
-        let cargo_toml = current.join("Cargo.toml");
-        if cargo_toml.exists()
-            && let Ok(content) = fs::read_to_string(&cargo_toml)
-            && content.contains("[workspace]")
-        {
-            return Some(current);
-        }
-
-        // Move up one directory
-        if !current.pop() {
-            break;
-        }
-    }
-
-    None
-}
-
 /// Get the target directory, using various environment variables and heuristics
 fn get_target_dir() -> PathBuf {
     // Try CARGO_TARGET_DIR if set (usually points to workspace target)
@@ -51,18 +23,7 @@ fn get_target_dir() -> PathBuf {
         return PathBuf::from(target_dir);
     }
 
-    // Try to find workspace root by looking for Cargo.lock
-    // Start from CARGO_MANIFEST_DIR if available, otherwise current dir
-    let start_dir = env::var("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-    if let Some(workspace_root) = find_workspace_root(&start_dir) {
-        return workspace_root.join("target");
-    }
-
-    // Last resort: use current directory's target
-    PathBuf::from("target")
+    crate::util::workspace_root().join("target")
 }
 
 /// Get the nextest-monitor directory path (contains both failures and stats)

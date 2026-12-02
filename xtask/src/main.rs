@@ -1043,9 +1043,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             args,
         } => {
             println!("multiversion integration tests");
-            let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .expect("xtask CARGO_MANIFEST_DIR must have a parent");
+            let workspace_root = xtask::util::workspace_root();
             let multiversion_dir = workspace_root.join("target/multiversion");
             // Deleting under the target dir may remove another xtask run's files: clean only
             // while no other run holds the run lock.

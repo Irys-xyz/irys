@@ -1,7 +1,11 @@
 use color_eyre::eyre;
 use irys_utils::shutdown::setup_panic_hook;
 use rand::{Rng as _, SeedableRng as _};
-use std::{fs::create_dir_all, path::PathBuf, sync::Once};
+use std::{
+    fs::create_dir_all,
+    path::{Path, PathBuf},
+    sync::Once,
+};
 pub use tempfile;
 use tempfile::TempDir;
 use tracing::debug;
@@ -30,8 +34,34 @@ pub fn initialize_tracing() {
     });
 }
 
-/// Constant used to make sure .tmp shows up in the right place all the time
-pub const CARGO_MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
+/// The workspace root, found at run time: the nearest ancestor holding `Cargo.lock` of the test's
+/// package directory (`CARGO_MANIFEST_DIR`, which cargo test and nextest set when they run a test)
+/// or of the current directory.
+///
+/// Not `env!("CARGO_MANIFEST_DIR")`: a path compiled in makes every test binary linking this crate
+/// specific to one checkout, so the build cache cannot reuse it in another worktree.
+///
+/// When no `Cargo.lock` is found, returns the start directory and prints a warning once to stderr.
+pub fn workspace_root() -> PathBuf {
+    let start = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .expect("neither CARGO_MANIFEST_DIR nor the current directory is available");
+    start
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").is_file())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            static WARN_NO_LOCKFILE: Once = Once::new();
+            WARN_NO_LOCKFILE.call_once(|| {
+                eprintln!(
+                    "warning: no Cargo.lock in {0} or any parent; test temp dirs go under {0}/.tmp. Set IRYS_CUSTOM_TMP_DIR to choose another place.",
+                    start.display()
+                );
+            });
+            start
+        })
+}
 
 pub fn tmp_base_dir() -> PathBuf {
     if let Ok(custom_tmp) = &std::env::var("IRYS_CUSTOM_TMP_DIR") {
@@ -58,8 +88,8 @@ pub fn tmp_base_dir() -> PathBuf {
         );
     }
 
-    // Default fallback — three levels up from crates/utils/testing-utils/ to workspace root
-    PathBuf::from(CARGO_MANIFEST_DIR).join("../../../.tmp")
+    // Default fallback: the workspace root
+    workspace_root().join(".tmp")
 }
 
 /// Builder for test temporary directories.

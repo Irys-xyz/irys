@@ -1668,7 +1668,11 @@ fn decode_hex(text: &str, label: &str) -> Vec<u8> {
 }
 
 fn vector_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors")
+    Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest"),
+    )
+    .join("vectors")
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(file_name: &str) -> T {
