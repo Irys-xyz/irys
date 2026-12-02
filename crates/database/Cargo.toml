@@ -5,13 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-test-utils = []
+test-utils = ["arbitrary"]
+# `Arbitrary` impls for fuzz and property tests. Off in release builds.
+arbitrary = ["dep:arbitrary", "irys-types/arbitrary", "alloy-primitives/arbitrary"]
 
 [dependencies]
 rayon.workspace = true
 alloy-primitives.workspace = true
 irys-config.workspace = true
-arbitrary = { workspace = true, features = ["derive"] }
+arbitrary = { workspace = true, features = ["derive"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 bytes.workspace = true
 modular-bitfield.workspace = true
@@ -53,6 +55,8 @@ name = "tx-path-derive-bench"
 path = "src/bin/tx_path_derive_bench.rs"
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-database = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 test-log.workspace = true

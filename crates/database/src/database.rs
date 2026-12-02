@@ -2433,6 +2433,7 @@ mod tests {
         block_header_by_hash, commitment_tx_by_txid, db::IrysDatabaseExt as _,
         insert_commitment_tx, tables::ConsensusTables,
     };
+    #[cfg(feature = "arbitrary")]
     use arbitrary::Arbitrary as _;
     use irys_types::{CommitmentTransaction, DataTransactionHeader, H256, IrysBlockHeader};
     use rand::Rng as _;

@@ -61,6 +61,8 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono"] }
 
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 tempfile = "3.0"
 
 [lints]

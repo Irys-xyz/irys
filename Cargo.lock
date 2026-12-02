@@ -4926,6 +4926,7 @@ dependencies = [
  "eyre",
  "fastrand",
  "futures",
+ "irys-actors",
  "irys-api-client",
  "irys-config",
  "irys-database",
@@ -4971,6 +4972,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "tracing-test",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4979,8 +4981,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "eyre",
+ "irys-actors",
+ "irys-api-client",
  "irys-api-server",
+ "irys-config",
+ "irys-database",
+ "irys-domain",
+ "irys-storage",
  "irys-types",
+ "irys-vdf",
  "proptest",
  "reqwest 0.12.28",
  "rstest",
@@ -4989,6 +4998,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5003,13 +5013,16 @@ dependencies = [
  "eyre",
  "hex",
  "irys-actors",
+ "irys-config",
  "irys-database",
  "irys-domain",
  "irys-reth-node-bridge",
  "irys-reward-curve",
+ "irys-storage",
  "irys-testing-utils",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "opentelemetry",
  "proptest",
  "reth",
@@ -5022,6 +5035,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-actix-web",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5035,6 +5049,7 @@ dependencies = [
  "rstest",
  "sha2",
  "test-log",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5082,6 +5097,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -5144,6 +5160,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5155,6 +5172,8 @@ dependencies = [
  "color-eyre",
  "eyre",
  "hex",
+ "irys-actors",
+ "irys-api-client",
  "irys-chain",
  "irys-config",
  "irys-database",
@@ -5166,6 +5185,7 @@ dependencies = [
  "irys-tui",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "k256",
  "proptest",
  "reth-node-core",
@@ -5184,6 +5204,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
  "zeroize",
  "zstd",
 ]
@@ -5194,6 +5215,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "eyre",
+ "irys-config",
  "irys-testing-utils",
  "irys-types",
  "proptest",
@@ -5202,6 +5224,7 @@ dependencies = [
  "test-log",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5216,6 +5239,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5227,6 +5251,7 @@ dependencies = [
  "bytes",
  "eyre",
  "irys-config",
+ "irys-database",
  "irys-testing-utils",
  "irys-types",
  "irys-utils",
@@ -5252,6 +5277,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5260,6 +5286,7 @@ version = "0.1.0"
 dependencies = [
  "eyre",
  "hex",
+ "irys-config",
  "irys-database",
  "irys-types",
  "reth-node-core",
@@ -5267,6 +5294,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5283,6 +5311,7 @@ dependencies = [
  "eyre",
  "irys-config",
  "irys-database",
+ "irys-domain",
  "irys-packing",
  "irys-reth-node-bridge",
  "irys-storage",
@@ -5313,6 +5342,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5327,6 +5357,7 @@ dependencies = [
  "sha2",
  "test-log",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5335,6 +5366,7 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 2.0.117",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5343,6 +5375,7 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 2.0.117",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5366,6 +5399,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5374,14 +5408,22 @@ version = "0.0.0"
 dependencies = [
  "dotenvy",
  "eyre",
+ "irys-actors",
+ "irys-api-client",
  "irys-chain",
+ "irys-config",
+ "irys-database",
+ "irys-domain",
+ "irys-storage",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "reth-cli-util",
  "tokio",
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5426,6 +5468,7 @@ dependencies = [
  "tracing",
  "tracing-actix-web",
  "tracing-opentelemetry",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5441,6 +5484,7 @@ dependencies = [
  "serde",
  "serde_json",
  "test-log",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5464,6 +5508,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5485,6 +5530,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5546,6 +5592,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5560,6 +5607,7 @@ dependencies = [
  "alloy-rpc-types-engine",
  "clap",
  "eyre",
+ "irys-config",
  "irys-database",
  "irys-reth",
  "irys-testing-utils",
@@ -5586,6 +5634,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5599,6 +5648,7 @@ dependencies = [
  "proptest",
  "rstest",
  "test-log",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5607,8 +5657,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "eyre",
+ "irys-config",
  "irys-database",
  "irys-domain",
+ "irys-storage",
  "irys-testing-utils",
  "irys-types",
  "libc",
@@ -5620,6 +5672,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5627,7 +5680,9 @@ name = "irys-storage"
 version = "0.1.0"
 dependencies = [
  "eyre",
+ "irys-config",
  "irys-database",
+ "irys-storage",
  "irys-testing-utils",
  "irys-types",
  "nodit",
@@ -5638,6 +5693,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5652,6 +5708,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5680,6 +5737,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5710,6 +5768,7 @@ dependencies = [
  "futures",
  "hex",
  "irys-macros-integer-tagged",
+ "irys-types",
  "k256",
  "modular-bitfield",
  "nodit",
@@ -5738,6 +5797,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "uint 0.9.5",
+ "workspace-hack",
  "zerocopy",
 ]
 
@@ -5767,6 +5827,7 @@ dependencies = [
  "tracing-error",
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5776,10 +5837,14 @@ dependencies = [
  "criterion",
  "eyre",
  "hex",
+ "irys-config",
+ "irys-database",
  "irys-domain",
  "irys-efficient-sampling",
+ "irys-storage",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "nodit",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -5793,6 +5858,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6737,6 +6803,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "toml 0.8.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -14589,6 +14656,227 @@ dependencies = [
 ]
 
 [[package]]
+name = "workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "actix-router",
+ "ahash 0.8.12",
+ "alloy-consensus",
+ "alloy-consensus-any",
+ "alloy-eip2124",
+ "alloy-eip2930",
+ "alloy-eip7702",
+ "alloy-eip7928",
+ "alloy-eips",
+ "alloy-evm",
+ "alloy-genesis",
+ "alloy-hardforks",
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-client",
+ "alloy-rpc-types-engine",
+ "alloy-rpc-types-eth",
+ "alloy-serde",
+ "alloy-signer-local",
+ "alloy-sol-macro",
+ "alloy-sol-macro-expander",
+ "alloy-sol-macro-input",
+ "alloy-sol-type-parser",
+ "alloy-sol-types",
+ "alloy-trie",
+ "alloy-tx-macros",
+ "arrayvec",
+ "backon",
+ "base64 0.21.7",
+ "base64 0.22.1",
+ "bindgen",
+ "bitflags 2.11.0",
+ "bitvec",
+ "blst",
+ "bs58",
+ "byteorder",
+ "bytes",
+ "c-kzg",
+ "cc",
+ "chrono",
+ "clap",
+ "clap_builder",
+ "const-hex",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "crunchy",
+ "crypto-common",
+ "dashmap",
+ "data-encoding",
+ "derive-where",
+ "derive_more",
+ "digest 0.10.7",
+ "ecdsa",
+ "either",
+ "elliptic-curve",
+ "errno",
+ "fastrand",
+ "fixed-map",
+ "foldhash 0.1.5",
+ "form_urlencoded",
+ "futures",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-timer",
+ "futures-util",
+ "generic-array",
+ "getrandom 0.2.17",
+ "hashbrown 0.14.5",
+ "hashbrown 0.15.5",
+ "hashbrown 0.16.1",
+ "hyper 1.9.0",
+ "hyper-rustls 0.27.7",
+ "hyper-util",
+ "indexmap 2.13.0",
+ "itertools 0.13.0",
+ "itertools 0.14.0",
+ "jsonrpsee-core",
+ "k256",
+ "libc",
+ "libz-sys",
+ "linux-raw-sys 0.12.1",
+ "lock_api",
+ "log",
+ "memchr",
+ "miniz_oxide",
+ "mio",
+ "nix",
+ "nom",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "nybbles",
+ "once_cell",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "parity-scale-codec",
+ "parking_lot",
+ "percent-encoding",
+ "portable-atomic",
+ "ppv-lite86",
+ "prettyplease",
+ "proc-macro2",
+ "proptest",
+ "quote",
+ "rand 0.8.5",
+ "rand 0.9.2",
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "reqwest 0.12.28",
+ "reth-chain-state",
+ "reth-chainspec",
+ "reth-cli-util",
+ "reth-codecs",
+ "reth-consensus",
+ "reth-db",
+ "reth-db-api",
+ "reth-db-models",
+ "reth-discv4",
+ "reth-downloaders",
+ "reth-engine-tree",
+ "reth-ethereum-engine-primitives",
+ "reth-ethereum-forks",
+ "reth-ethereum-primitives",
+ "reth-evm",
+ "reth-evm-ethereum",
+ "reth-execution-types",
+ "reth-metrics",
+ "reth-network",
+ "reth-network-p2p",
+ "reth-network-peers",
+ "reth-network-types",
+ "reth-nippy-jar",
+ "reth-node-builder",
+ "reth-payload-builder",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-prune-types",
+ "reth-revm",
+ "reth-stages",
+ "reth-stages-api",
+ "reth-stages-types",
+ "reth-static-file-types",
+ "reth-storage-api",
+ "reth-storage-errors",
+ "reth-tasks",
+ "reth-tracing",
+ "reth-transaction-pool",
+ "reth-trie",
+ "reth-trie-common",
+ "reth-trie-db",
+ "reth-trie-parallel",
+ "reth-trie-sparse",
+ "revm",
+ "revm-bytecode",
+ "revm-context",
+ "revm-context-interface",
+ "revm-handler",
+ "revm-inspector",
+ "revm-interpreter",
+ "revm-precompile",
+ "revm-primitives",
+ "revm-state",
+ "ring",
+ "ripemd",
+ "ruint",
+ "rust_decimal",
+ "rustc-hash",
+ "rustix 1.1.4",
+ "rustls 0.23.37",
+ "rustls-webpki 0.103.10",
+ "sec1",
+ "security-framework-sys",
+ "semver 1.0.27",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "serde_with",
+ "sha1",
+ "sha2",
+ "sha3",
+ "slab",
+ "smallvec",
+ "socket2 0.5.10",
+ "socket2 0.6.3",
+ "spki",
+ "sqlx-core",
+ "sqlx-sqlite",
+ "strum 0.27.2",
+ "syn 2.0.117",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-stream",
+ "tokio-util",
+ "toml_parser",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+ "tracing-subscriber 0.3.23",
+ "url",
+ "winnow 0.7.15",
+ "winnow 1.0.1",
+ "zerocopy",
+ "zeroize",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14658,15 +14946,18 @@ dependencies = [
  "eyre",
  "glob",
  "irys-testing-utils",
+ "irys-types",
  "nextest-monitor",
  "regex",
  "rstest",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "tempfile",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
  "xshell",
 ]
 

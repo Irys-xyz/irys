@@ -10,9 +10,8 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Arbitrary, Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList,
-    IrysSignature, Proof, U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256,
-    option_u64_stringify,
+    Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList, IrysSignature, Proof,
+    U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256, option_u64_stringify,
     partition::PartitionHash,
     resolve_proofs,
     serialization::{optional_string_u64, string_u64},
@@ -57,11 +56,11 @@ pub type EvmBlockHash = B256;
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct VDFLimiterInfo {
@@ -183,7 +182,8 @@ impl VDFLimiterInfo {
     }
 }
 
-#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Arbitrary, Display)]
+#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Display)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[integer_tagged(tag = "version")]
 pub enum IrysBlockHeader {
     #[integer_tagged(version = 1)]
@@ -431,11 +431,11 @@ impl Versioned for IrysBlockHeaderV1 {
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct IrysBlockHeaderV1 {
@@ -593,11 +593,11 @@ impl IrysBlockHeaderV1 {
     PartialEq,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 /// Stores deserialized fields from a `poa` (Proof of Access) JSON
@@ -627,11 +627,11 @@ pub type TxRoot = H256;
     PartialEq,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct DataTransactionLedger {
@@ -808,11 +808,11 @@ pub fn get_ingress_proofs(
     PartialEq,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemTransactionLedger {
@@ -985,10 +985,10 @@ pub struct CombinedBlockHeader {
     PartialOrd,
     Ord,
     Hash,
-    Arbitrary,
     Compact,
     strum::VariantArray,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u32)]
 #[derive(Default)]
 pub enum DataLedger {
@@ -1176,7 +1176,8 @@ pub struct BlockIndexItem {
 
 /// A [`BlockIndexItem`] contains a vec of [`LedgerIndexItem`]s which store the size
 /// and and the `tx_root` of the ledger in that block.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, Arbitrary, Compact)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LedgerIndexItem {
     /// The total number of chunks in this ledger since genesis
     #[serde(with = "string_u64")]

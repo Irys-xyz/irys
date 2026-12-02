@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use xshell::{Shell, cmd};
 
+use xtask::build_dups;
 use xtask::defects;
 use xtask::failures::{
     self, FailuresFile, RunResults, generate_nextest_config, get_failures_file_path,
     get_stats_file_path,
 };
 use xtask::flaky::{FlakyOptions, run_flaky};
+use xtask::incremental;
 use xtask::prune;
 use xtask::util::{
     CmdExt as _, NEXTEST_VERSION, RING_ENV_VARS, build_wrapper, lock_target_dir, record_run,
@@ -32,6 +34,8 @@ struct PruneWindow {
     prune_grace_minutes: u64,
     /// Keep a compilation unit that no recent xtask build recorded, and that the latest plain
     /// `cargo build` / `cargo run` does not use, for this many days after cargo last wrote it.
+    /// Also keep an incremental cache for this many days after rustc last wrote it. The cache of
+    /// a unit in use is kept at any age.
     #[clap(long, env = "XTASK_PRUNE_UNUSED_DAYS", default_value_t = DEFAULT_PRUNE_UNUSED_DAYS)]
     prune_unused_days: u64,
 }
@@ -39,9 +43,9 @@ struct PruneWindow {
 // Not on `cargo xtask prune`: that command ignores `XTASK_NO_PRUNE`.
 #[derive(clap::Args, Debug, Clone)]
 struct PruneArgs {
-    /// Keep old copies. By default a successful run deletes superseded test executables and
-    /// compilation units no live usage record still needs. `RUST_LOG=xtask=debug` logs each
-    /// decision.
+    /// Keep old copies. By default a successful run deletes superseded test executables,
+    /// compilation units no live usage record still needs, and old incremental caches.
+    /// `RUST_LOG=xtask=debug` logs each decision.
     #[clap(
         long,
         env = "XTASK_NO_PRUNE",
@@ -165,9 +169,11 @@ enum Commands {
         #[clap(last = true)]
         args: Vec<String>,
     },
-    /// Delete superseded test executables and unused compilation units recorded by earlier xtask runs.
+    /// Delete superseded test executables and unused compilation units recorded by earlier xtask
+    /// runs, and old incremental caches.
     ///
-    /// No compile. `XTASK_NO_PRUNE` does not apply.
+    /// No compile. `XTASK_NO_PRUNE` does not apply. Incremental caches are deleted also when no
+    /// usage record is live.
     Prune {
         #[clap(flatten)]
         window: PruneWindow,
@@ -180,6 +186,20 @@ enum Commands {
     UnusedDeps,
     /// Enforce the crate bans in `deny.toml`.
     Deny,
+    /// Check the `cargo hakari` workspace-hack crate: its contents are current, and every member
+    /// lists it under [dev-dependencies] only. `--fix` regenerates the contents.
+    WorkspaceHack {
+        #[clap(short, long, default_value_t = false)]
+        fix: bool,
+    },
+    /// Find units that `cargo check|build -p <member> --tests` builds again because it resolved
+    /// other features than the workspace build, and check that release binaries get no new
+    /// test-only features. Reads cargo's build plan; compiles nothing.
+    BuildDups {
+        /// Only check the release binaries (fast).
+        #[clap(long, default_value_t = false)]
+        release_guard: bool,
+    },
     EmissionSimulation,
     LocalChecks {
         #[clap(short, long, default_value_t = false)]
@@ -335,6 +355,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                         },
                 },
         } => {
+            let track = supports_prune(&args);
             if coverage && heap_profile {
                 return Err(eyre::eyre!(
                     "--coverage and --heap-profile cannot be used together"
@@ -581,7 +602,8 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             // Coverage builds into llvm-cov's own target dir and cleans it on every run.
             let user_has_message_format =
                 args.iter().any(|a| a.starts_with("--cargo-message-format"));
-            let prune = !no_prune && !coverage && !user_has_message_format;
+            let collect = !coverage && !user_has_message_format;
+            let prune = !no_prune && collect && track;
             if !prune {
                 tracing::debug!(
                     no_prune,
@@ -590,7 +612,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                     "stale executable prune skipped"
                 );
             }
-            if prune {
+            if collect {
                 // Cargo's JSON names every executable this run built; diagnostics stay human.
                 nextest_args.push("--cargo-message-format".to_string());
                 nextest_args.push("json-render-diagnostics".to_string());
@@ -600,18 +622,21 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             nextest_args.extend(args.iter().cloned());
 
             // Held until the prune: a concurrent run's prune must not remove what this run uses.
-            let run_lock = lock_target_dir();
+            let run_lock = track.then(lock_target_dir).flatten();
 
             // Run nextest
             let run_started = SystemTime::now();
-            let test_result = if prune {
+            let test_result = if collect {
                 let (collected, result) = run_collecting(cmd!(sh, "cargo {nextest_args...}"))?;
-                if collected.build_succeeded {
+                if track && collected.build_succeeded {
                     // Keyed by what selects the build, not by the generated config file's path.
+                    // Also with the prune off: the record keeps another run's prune off these units.
                     record_run(
                         &format!("test {} {}", heap_profile, args.join(" ")),
                         &collected.artifacts,
                     );
+                }
+                if prune && collected.build_succeeded {
                     let (keep_after, unused_before) =
                         prune_deadlines(run_started, prune_grace_minutes, prune_unused_days);
                     // `cargo xtask` is `cargo run -p xtask`, a build nothing else records; without
@@ -632,7 +657,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                         unused_before,
                         run_lock,
                     );
-                } else {
+                } else if prune {
                     // A failed build reached only part of the graph: its record would be partial,
                     // and a prune against it would delete units the next build needs.
                     tracing::debug!("build did not succeed; usage record and prune skipped");
@@ -773,32 +798,34 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             test_result?;
         }
         Commands::Check { args, prune } => {
+            let track = supports_prune(&args);
             let invocation = format!("check {}", args.join(" "));
             let args = with_workspace(args);
             println!("cargo check {}", args.join(" "));
+            let (args, collect) = with_cargo_json(args);
             run_cargo_then_prune(
-                cmd!(
-                    sh,
-                    "cargo check --message-format json-render-diagnostics {args...}"
-                ),
+                cmd!(sh, "cargo check {args...}"),
                 &invocation,
                 &prune,
+                collect,
+                track,
             )?;
         }
         Commands::FullCheck { args, prune } => {
+            let track = supports_prune(&args);
             let invocation = format!("full-check {}", args.join(" "));
             let args = with_workspace(args);
             println!(
                 "cargo check --all-features --all-targets {}",
                 args.join(" ")
             );
+            let (args, collect) = with_cargo_json(args);
             run_cargo_then_prune(
-                cmd!(
-                    sh,
-                    "cargo check --message-format json-render-diagnostics --all-features --all-targets {args...}"
-                ),
+                cmd!(sh, "cargo check --all-features --all-targets {args...}"),
                 &invocation,
                 &prune,
+                collect,
+                track,
             )?;
         }
         Commands::FullBacon { args } => {
@@ -807,16 +834,20 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             cmd!(sh, "bacon check-all {args...}").remove_and_run()?;
         }
         Commands::Clippy { args, prune } => {
+            let track = supports_prune(&args);
             println!("cargo clippy");
             let args = with_deny_warnings(args);
             let invocation = format!("clippy {}", args.join(" "));
+            let (args, collect) = with_cargo_json(args);
             run_cargo_then_prune(
                 cmd!(
                     sh,
-                    "cargo clippy --message-format json-render-diagnostics --workspace --tests --all-targets --locked {args...}"
+                    "cargo clippy --workspace --tests --all-targets --locked {args...}"
                 ),
                 &invocation,
                 &prune,
+                collect,
+                track,
             )?;
         }
         Commands::Prune { window } => run_manual_prune(&window)?,
@@ -861,12 +892,68 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
         Commands::UnusedDeps => {
             println!("unused deps");
             cmd!(sh, "cargo install --locked --version 0.8.0 cargo-machete").remove_and_run()?;
-            cmd!(sh, "cargo-machete").run()?;
+            // The workspace-hack crate's dependencies only unify features; no code uses them.
+            let metadata = MetadataCommand::new().no_deps().exec()?;
+            let member_dirs: Vec<String> = metadata
+                .workspace_packages()
+                .into_iter()
+                .filter(|package| package.name.as_str() != WORKSPACE_HACK)
+                .filter_map(|package| package.manifest_path.parent().map(ToString::to_string))
+                .collect();
+            cmd!(sh, "cargo-machete {member_dirs...}").run()?;
         }
         Commands::Deny => {
             println!("deny bans");
             cmd!(sh, "cargo install --locked --version 0.20.2 cargo-deny").remove_and_run()?;
             cmd!(sh, "cargo deny check bans").remove_and_run()?;
+        }
+        Commands::WorkspaceHack { fix } => {
+            println!("workspace-hack");
+            cmd!(sh, "cargo install --locked --version 0.9.39 cargo-hakari").remove_and_run()?;
+            if fix {
+                cmd!(sh, "cargo hakari generate").remove_and_run()?;
+            } else {
+                cmd!(sh, "cargo hakari generate --diff").remove_and_run()?;
+            }
+            cmd!(sh, "cargo hakari verify").remove_and_run()?;
+            let metadata = MetadataCommand::new().no_deps().exec()?;
+            check_workspace_hack_lines(&metadata)?;
+            check_test_only_members(&metadata)?;
+        }
+        Commands::BuildDups { release_guard } => {
+            let metadata = MetadataCommand::new().no_deps().exec()?;
+            let root = metadata.workspace_root.as_std_path();
+            build_dups::check_release(root)?;
+            if !release_guard {
+                let members = metadata
+                    .workspace_packages()
+                    .into_iter()
+                    .map(|package| {
+                        let manifest = package
+                            .manifest_path
+                            .strip_prefix(&metadata.workspace_root)
+                            .unwrap_or(&package.manifest_path);
+                        (package.name.to_string(), manifest.to_string())
+                    })
+                    .collect();
+                let manifest: toml::Table = fs::read_to_string(root.join("Cargo.toml"))?.parse()?;
+                let dependency_keys = manifest
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("dependencies"))
+                    .and_then(toml::Value::as_table)
+                    .map(|table| table.keys().cloned().collect())
+                    .unwrap_or_default();
+                let workspace = build_dups::Workspace {
+                    members,
+                    member_ids: metadata
+                        .workspace_members
+                        .iter()
+                        .map(|id| id.repr.clone())
+                        .collect(),
+                    dependency_keys,
+                };
+                build_dups::check_members(root, &workspace)?;
+            }
         }
         Commands::EmissionSimulation => {
             println!("block reward emission simulation");
@@ -901,6 +988,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                 )?;
                 run_command(Args::try_parse_from(["xtask", "clippy"])?.command, sh)?;
             }
+            run_command(Commands::WorkspaceHack { fix }, sh)?;
             run_command(Commands::UnusedDeps, sh)?;
             run_command(Commands::Deny, sh)?;
             run_command(Commands::Typos, sh)?;
@@ -1166,6 +1254,84 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
     Ok(())
 }
 
+const WORKSPACE_HACK: &str = "workspace-hack";
+
+/// Every member except the hack crate depends on it as a dev-dependency, and only as one. A
+/// missing, optional or target-specific line lets that member's tests build with their own feature
+/// set, which duplicates dependency builds. A normal or build dependency puts test-only features
+/// into release binaries. The default members are all members but the hack crate, so a command
+/// without `-p` or `--workspace` does not put them into a binary either.
+fn check_workspace_hack_lines(metadata: &cargo_metadata::Metadata) -> eyre::Result<()> {
+    let mut wrong = Vec::new();
+    for package in metadata.workspace_packages() {
+        if package.name.as_str() == WORKSPACE_HACK {
+            continue;
+        }
+        let lines: Vec<_> = package
+            .dependencies
+            .iter()
+            .filter(|dep| dep.name == WORKSPACE_HACK)
+            .collect();
+        let unifies = matches!(
+            lines.as_slice(),
+            [dep] if dep.kind == cargo_metadata::DependencyKind::Development
+                && dep.target.is_none()
+                && !dep.optional
+        );
+        if !unifies {
+            wrong.push(package.name.to_string());
+        }
+    }
+    eyre::ensure!(
+        wrong.is_empty(),
+        "put `workspace-hack.workspace = true` under [dev-dependencies] (not optional, not \
+         target-specific), and nowhere else, in: {}",
+        wrong.join(", ")
+    );
+    let not_default: Vec<String> = metadata
+        .workspace_packages()
+        .into_iter()
+        .filter(|package| {
+            let is_default = metadata.workspace_default_members.contains(&package.id);
+            is_default == (package.name.as_str() == WORKSPACE_HACK)
+        })
+        .map(|package| package.name.to_string())
+        .collect();
+    eyre::ensure!(
+        not_default.is_empty(),
+        "`default-members` in Cargo.toml must list every member but workspace-hack; fix: {}",
+        not_default.join(", ")
+    );
+    Ok(())
+}
+
+/// Default members whose library is empty outside `cfg(test)`. A normal or build dependency would
+/// put its features (`test-utils`) into every build that selects the workspace without `-p`, e.g.
+/// `cargo run --bin irys`.
+const TEST_ONLY_MEMBERS: [&str; 1] = ["irys-chain-tests"];
+
+fn check_test_only_members(metadata: &cargo_metadata::Metadata) -> eyre::Result<()> {
+    let mut wrong = Vec::new();
+    let members = metadata.workspace_packages();
+    for name in TEST_ONLY_MEMBERS {
+        let package = members
+            .iter()
+            .find(|package| package.name.as_str() == name)
+            .ok_or_else(|| eyre::eyre!("test-only package is not a workspace member: {name}"))?;
+        for dep in &package.dependencies {
+            if dep.kind != cargo_metadata::DependencyKind::Development {
+                wrong.push(format!("{} -> {}", package.name, dep.name));
+            }
+        }
+    }
+    eyre::ensure!(
+        wrong.is_empty(),
+        "move these to [dev-dependencies] (the library is test-only): {}",
+        wrong.join(", ")
+    );
+    Ok(())
+}
+
 /// `keep_after` is the older of the run start and the grace window. `unused_before` is that
 /// instant or the unused-unit age, whichever is earlier.
 fn prune_deadlines(
@@ -1183,7 +1349,12 @@ fn prune_deadlines(
     (keep_after, unused_before)
 }
 
-fn report_prune(executables: &prune::PruneReport, units: &prune::UnitPruneReport, keep_hint: bool) {
+fn report_prune(
+    executables: &prune::PruneReport,
+    units: &prune::UnitPruneReport,
+    caches: &incremental::IncrementalPruneReport,
+    keep_hint: bool,
+) {
     let hint = if keep_hint {
         " (XTASK_NO_PRUNE=1 keeps them)"
     } else {
@@ -1206,14 +1377,27 @@ fn report_prune(executables: &prune::PruneReport, units: &prune::UnitPruneReport
             units.removed_bytes / (1024 * 1024)
         );
     }
+    if caches.pruned_caches > 0 {
+        println!(
+            "Pruned {} unused incremental cache(s), {} MiB{hint}",
+            caches.pruned_caches,
+            caches.removed_bytes / (1024 * 1024)
+        );
+    }
+    for failure in executables
+        .failures
+        .iter()
+        .chain(&units.failures)
+        .chain(&caches.failures)
+    {
+        eprintln!("Warning: {failure}");
+    }
 }
 
 /// The exclusive lock, or `None` when another xtask run holds the shared lock.
 fn lock_for_prune(target_dir: &std::path::Path) -> eyre::Result<Option<fs::File>> {
-    match prune::try_lock_run_exclusive(target_dir) {
-        Ok(lock) => Ok(lock),
-        Err(e) => Err(eyre::eyre!("target dir lock failed: {e}")),
-    }
+    prune::try_lock_run_exclusive(target_dir)
+        .map_err(|e| eyre::eyre!("target dir lock failed: {e}"))
 }
 
 fn skipped_prune(target_dir: &std::path::Path) {
@@ -1223,8 +1407,7 @@ fn skipped_prune(target_dir: &std::path::Path) {
     );
 }
 
-/// Prune never fails a run: a failure to delete leaves disk as it was. It runs only when no other
-/// xtask run holds the target dir's run lock, so it cannot remove files another run still uses.
+/// Delete failures warn; pruning requires the exclusive xtask run lock.
 fn prune_after_run(
     built: &[PathBuf],
     keep_after: SystemTime,
@@ -1254,21 +1437,44 @@ fn prune_after_run(
             return;
         }
     };
-    let executables = match prune::prune_stale_executables(workspace_root, built, keep_after) {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("Warning: stale executable prune failed: {e}");
-            prune::PruneReport::default()
+    let executables = prune::prune_stale_executables(workspace_root, target_dir, built, keep_after);
+    let units = prune::prune_unused_units(target_dir, unused_before).unwrap_or_else(|e| {
+        prune::UnitPruneReport {
+            failures: vec![format!("{}: {e}", target_dir.display())],
+            ..prune::UnitPruneReport::default()
         }
-    };
-    let units = match prune::prune_unused_units(target_dir, unused_before) {
-        Ok(report) => report,
-        Err(e) => {
-            eprintln!("Warning: unused unit prune failed: {e}");
-            prune::UnitPruneReport::default()
-        }
-    };
-    report_prune(&executables, &units, true);
+    });
+    let caches = incremental::prune_incremental(target_dir, unused_before);
+    report_prune(&executables, &units, &caches, true);
+}
+
+/// Whether the metadata target directory applies to the forwarded cargo arguments.
+fn supports_prune(args: &[String]) -> bool {
+    let supported = !args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--target-dir" || arg.starts_with("--target-dir="));
+    if !supported {
+        eprintln!(
+            "Warning: --target-dir is not supported by the prune; use CARGO_TARGET_DIR. Run lock, usage record and prune skipped."
+        );
+    }
+    supported
+}
+
+/// Collect cargo artifacts unless the user chose a message format.
+fn with_cargo_json(mut args: Vec<String>) -> (Vec<String>, bool) {
+    let collect = !args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--message-format" || arg.starts_with("--message-format="));
+    if collect {
+        args.splice(
+            0..0,
+            ["--message-format".into(), "json-render-diagnostics".into()],
+        );
+    }
+    (args, collect)
 }
 
 /// Record a successful cargo build, then prune. The shared lock covers the build. The prune takes
@@ -1277,40 +1483,65 @@ fn run_cargo_then_prune(
     cmd: xshell::Cmd<'_>,
     invocation: &str,
     prune_args: &PruneArgs,
+    collect: bool,
+    track: bool,
 ) -> eyre::Result<()> {
     let run_started = SystemTime::now();
-    let run_lock = lock_target_dir();
+    let run_lock = track.then(lock_target_dir).flatten();
+    if !collect {
+        return cmd.remove_and_run().map_err(eyre::Report::from);
+    }
     let (collected, result) = run_collecting(cmd)?;
-    if collected.build_succeeded {
+    if track && collected.build_succeeded {
+        // Also with the prune off: the record keeps another run's prune off these units.
         record_run(invocation, &collected.artifacts);
-        if !prune_args.no_prune {
-            let (keep_after, unused_before) = prune_deadlines(
-                run_started,
-                prune_args.window.prune_grace_minutes,
-                prune_args.window.prune_unused_days,
-            );
-            prune_after_run(
-                &collected.test_executables,
-                keep_after,
-                unused_before,
-                run_lock,
-            );
-        }
+    }
+    if track && collected.build_succeeded && !prune_args.no_prune {
+        let (keep_after, unused_before) = prune_deadlines(
+            run_started,
+            prune_args.window.prune_grace_minutes,
+            prune_args.window.prune_unused_days,
+        );
+        prune_after_run(
+            &collected.test_executables,
+            keep_after,
+            unused_before,
+            run_lock,
+        );
     }
     result
 }
 
-/// `cargo xtask prune`: the same deletion as a build command, using usage records, with no compile.
-/// `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
+/// `cargo xtask prune`: the same deletion as a build command, with no compile. Units are pruned from
+/// usage records; incremental caches by age, except those of the units in use. `XTASK_NO_PRUNE` does not apply. A held run lock skips the deletion and the command still exits 0.
 fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
-    let workspace_root = metadata.workspace_root.as_std_path();
-    let target_dir = metadata.target_directory.as_std_path();
-    let _prune_lock = match lock_for_prune(target_dir)? {
-        Some(lock) => lock,
-        None => {
+    manual_prune(
+        metadata.workspace_root.as_std_path(),
+        metadata.target_directory.as_std_path(),
+        window,
+    );
+    Ok(())
+}
+
+/// The two passes do not depend on each other: a failure in one does not stop the other, and
+/// each prints its report. A directory or file that a pass could not read or delete is a
+/// warning, not an error of the command: the rest of the work is done. When the target dir
+/// cannot be locked, that is a warning too, and nothing is pruned.
+fn manual_prune(
+    workspace_root: &std::path::Path,
+    target_dir: &std::path::Path,
+    window: &PruneWindow,
+) {
+    let _prune_lock = match lock_for_prune(target_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
             skipped_prune(target_dir);
-            return Ok(());
+            return;
+        }
+        Err(e) => {
+            eprintln!("Warning: prune skipped, {e}");
+            return;
         }
     };
     let (keep_after, unused_before) = prune_deadlines(
@@ -1318,11 +1549,22 @@ fn run_manual_prune(window: &PruneWindow) -> eyre::Result<()> {
         window.prune_grace_minutes,
         window.prune_unused_days,
     );
-    match prune::prune_recorded(workspace_root, target_dir, keep_after, unused_before)? {
-        None => println!("No live usage records; nothing pruned."),
-        Some(report) => report_prune(&report.executables, &report.units, false),
+    let recorded = prune::prune_recorded(workspace_root, target_dir, keep_after, unused_before);
+    // Incremental caches are never needed for a correct build, so they go with or without records.
+    let caches = incremental::prune_incremental(target_dir, unused_before);
+    if matches!(recorded, Ok(None)) {
+        println!("No live usage records; no compilation units pruned.");
     }
-    Ok(())
+    let units = recorded.as_ref().ok().and_then(Option::as_ref);
+    report_prune(
+        units.map_or(&prune::PruneReport::default(), |report| &report.executables),
+        units.map_or(&prune::UnitPruneReport::default(), |report| &report.units),
+        &caches,
+        false,
+    );
+    if let Err(e) = recorded {
+        eprintln!("Warning: unit prune failed: {e}");
+    }
 }
 
 fn run_defects(action: DefectsAction) -> eyre::Result<()> {
@@ -1945,6 +2187,127 @@ mod coverage_mismatch_tests {
             other => panic!("expected prune, got {other:?}"),
         }
         assert!(Args::try_parse_from(["xtask", "prune", "--no-prune"]).is_err());
+    }
+
+    #[test]
+    fn manual_prune_prunes_nothing_when_it_cannot_lock_the_target_dir() {
+        let tmp = TempDirBuilder::new().build();
+        // The lock file cannot be made: a file is where the target dir must be.
+        let target = tmp.path().join("target");
+        fs::write(&target, b"").unwrap();
+        let window = PruneWindow {
+            prune_grace_minutes: DEFAULT_PRUNE_GRACE_MINUTES,
+            prune_unused_days: DEFAULT_PRUNE_UNUSED_DAYS,
+        };
+
+        // This is a warning: the call returns, and the command exits 0.
+        manual_prune(tmp.path(), &target, &window);
+
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn manual_prune_runs_the_cache_pass_when_the_unit_pass_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDirBuilder::new().build();
+        let target = tmp.path().join("target");
+        let deps = target.join("debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        let age = |path: &std::path::Path| {
+            let file = fs::File::open(path).unwrap();
+            file.set_modified(three_days_ago).unwrap();
+        };
+        let used = deps.join("libused-0123456789abcdef.rmeta");
+        let unused = deps.join("libunused-fedcba9876543210.rmeta");
+        for unit in [&used, &unused] {
+            fs::write(unit, b"").unwrap();
+            age(unit);
+        }
+        prune::record_usage(&target, "check", &[used]).unwrap();
+        fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+        let cache = target.join("debug/incremental/unused-1abc");
+        let session = cache.join("s-hond61b5m7-1ou68uz-ajen328g");
+        fs::create_dir_all(&session).unwrap();
+        age(&session);
+        age(&cache);
+        // The unit pass cannot delete the unused unit from a read-only directory.
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(deps.join("probe"), b"").is_ok() {
+            // This user (root) can write to a read-only directory, so the unit pass cannot fail.
+            return;
+        }
+        let window = PruneWindow {
+            prune_grace_minutes: DEFAULT_PRUNE_GRACE_MINUTES,
+            prune_unused_days: DEFAULT_PRUNE_UNUSED_DAYS,
+        };
+
+        // The failure of the unit pass is a warning.
+        manual_prune(tmp.path(), &target, &window);
+
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unused.exists());
+        assert!(!session.exists());
+    }
+
+    #[test]
+    fn test_only_packages_must_be_workspace_members() {
+        let id = "path+file:///workspace/tests#irys-chain-tests@0.1.0";
+        let mut metadata: cargo_metadata::Metadata = serde_json::from_value(serde_json::json!({
+            "packages": [{
+                "name": "irys-chain-tests", "version": "0.1.0", "id": id,
+                "dependencies": [], "targets": [], "features": {},
+                "manifest_path": "/workspace/tests/Cargo.toml"
+            }],
+            "workspace_members": [id], "workspace_root": "/workspace",
+            "target_directory": "/workspace/target", "version": 1
+        }))
+        .unwrap();
+        assert!(check_test_only_members(&metadata).is_ok());
+        // A dependency with this name is not enough.
+        metadata.workspace_members.clear();
+        let error = check_test_only_members(&metadata).unwrap_err().to_string();
+        assert!(error.contains("irys-chain-tests"), "{error}");
+        assert!(error.contains("not a workspace member"), "{error}");
+        metadata.packages.clear();
+        assert!(check_test_only_members(&metadata).is_err());
+    }
+
+    #[test]
+    fn target_dir_arguments_disable_prune_support() {
+        for args in [
+            vec!["--target-dir", "elsewhere"],
+            vec!["--target-dir=elsewhere"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert!(!supports_prune(&args));
+        }
+        assert!(supports_prune(&[]));
+        assert!(supports_prune(
+            &["--target=x86_64-unknown-linux-gnu".into()]
+        ));
+        assert!(supports_prune(&["--".into(), "--target-dir=filter".into()]));
+    }
+
+    #[test]
+    fn cargo_json_collection_preserves_user_message_formats() {
+        for args in [
+            vec!["--message-format", "short"],
+            vec!["--message-format=json"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let (forwarded, collect) = with_cargo_json(args.clone());
+            assert!(!collect);
+            assert_eq!(forwarded, args);
+        }
+        let (args, collect) = with_cargo_json(vec!["--tests".into()]);
+        assert!(collect);
+        assert_eq!(
+            args,
+            ["--message-format", "json-render-diagnostics", "--tests"]
+        );
+        let (_, collect) = with_cargo_json(vec!["--".into(), "--message-format=short".into()]);
+        assert!(collect);
     }
 
     #[test]

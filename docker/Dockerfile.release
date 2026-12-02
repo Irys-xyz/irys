@@ -43,8 +43,8 @@ ENV SOURCE_DATE_EPOCH=0 \
 
 RUN cargo build --release --bin irys -p irys-node --locked
 
-# Built in its own invocation: irys-cli enables extra features on shared crates
-# (e.g. irys-types/test-utils), which would otherwise be unified into the node binary.
+# Built in its own invocation: irys-cli enables extra features on shared crates, which would
+# otherwise be unified into the node binary.
 RUN cargo build --release --bin irys-cli -p irys-cli --locked
 
 RUN /bin/bash -o pipefail -c "sha256sum /workspace/target/release/irys /workspace/target/release/irys-cli | tee /workspace/binary_sha256.txt"
