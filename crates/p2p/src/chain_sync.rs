@@ -4,10 +4,8 @@ use crate::types::AdvisoryGossipError;
 use crate::{BlockPool, GossipClient, GossipError, GossipResult};
 use irys_actors::MempoolFacade;
 use irys_actors::block_discovery::BlockDiscoveryFacade;
-use irys_actors::reth_service::RethServiceMessage;
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::{BlockIndexReadGuard, PeerList, ScoreDecreaseReason};
-use irys_types::Traced;
 use irys_types::{
     BlockHash, BlockIndexItem, BlockIndexQuery, Config, DEFAULT_BLOCK_INDEX_QUERY_LIMIT,
     EvmBlockHash, IrysPeerId, MAX_BLOCK_INDEX_QUERY_LIMIT, NodeInfo, NodeMode, PeerListItem,
@@ -204,7 +202,6 @@ pub struct ChainSyncServiceInner<B: BlockDiscoveryFacade, M: MempoolFacade> {
     ///  much behind the network we are, if at all.
     is_sync_task_spawned: Arc<AtomicBool>,
     gossip_data_handler: Arc<GossipDataHandler<M, B>>,
-    reth_service: Option<mpsc::UnboundedSender<Traced<RethServiceMessage>>>,
     /// Controller for enabling/disabling VDF mining when sync is in progress.
     /// Wraps the single shared mining-enable `Arc<AtomicBool>` owned by
     /// `VdfState`.
@@ -340,7 +337,6 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
         block_index: BlockIndexReadGuard,
         block_pool: Arc<BlockPool<B, M>>,
         gossip_data_handler: Arc<GossipDataHandler<M, B>>,
-        reth_service: Option<mpsc::UnboundedSender<Traced<RethServiceMessage>>>,
         vdf_controller: VdfController,
         runtime_handle: tokio::runtime::Handle,
     ) -> Self {
@@ -352,7 +348,6 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
             block_pool,
             is_sync_task_spawned: Arc::new(AtomicBool::new(false)),
             gossip_data_handler,
-            reth_service,
             vdf_controller,
             is_update_whitelist_task_running: Arc::new(AtomicBool::new(false)),
             is_periodic_check_running: Arc::new(AtomicBool::new(false)),
@@ -503,7 +498,6 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
         let gossip_data_handler = self.gossip_data_handler.clone();
         let sync_task_slot = SyncTaskSlotGuard(Arc::clone(&self.is_sync_task_spawned));
         let block_pool = self.block_pool.clone();
-        let reth_service = self.reth_service.clone();
         let vdf_controller = self.vdf_controller.clone();
         let block_index = self.block_index.clone();
         let start_sync_from_height = block_index.read().latest_height();
@@ -540,7 +534,7 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
                 let vdf_sync_pause = VdfSyncPause::begin(vdf_controller);
 
                 if let Err(err) = block_pool
-                    .repair_missing_payloads_if_any(reth_service, Arc::clone(&gossip_data_handler))
+                    .repair_missing_payloads_if_any(Arc::clone(&gossip_data_handler))
                     .await
                 {
                     error!(
@@ -4904,7 +4898,6 @@ mod tests {
                 handler.block_index.clone(),
                 Arc::clone(&handler.block_pool),
                 Arc::clone(&handler),
-                None,
                 controller.clone(),
                 tokio::runtime::Handle::current(),
             );
@@ -5020,7 +5013,6 @@ mod tests {
             handler.block_index.clone(),
             Arc::clone(&handler.block_pool),
             Arc::clone(&handler),
-            None,
             VdfController::new(&Arc::new(AtomicBool::new(false))),
             tokio::runtime::Handle::current(),
         );
@@ -5092,7 +5084,6 @@ mod tests {
             handler.block_index.clone(),
             Arc::clone(&handler.block_pool),
             Arc::clone(&handler),
-            None,
             VdfController::new(&Arc::new(AtomicBool::new(false))),
             tokio::runtime::Handle::current(),
         );

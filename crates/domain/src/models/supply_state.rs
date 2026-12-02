@@ -86,13 +86,26 @@ pub struct SupplyStateData {
     pub first_migration_height: Option<u64>,
 }
 
-#[derive(Debug)]
-pub struct SupplyState {
-    inner: RwLock<SupplyStateData>,
-    ready: AtomicBool,
-    first_migration_notify: Notify,
+#[derive(Debug, Clone, Copy, Default)]
+struct SupplyStateInner {
+    data: SupplyStateData,
     persisted_backfill_height: Option<u64>,
     persisted_backfill_value: U256,
+    /// Upper height covered by the in-flight `do_backfill` scan (initialized to
+    /// `first_migration_height - 1` on the first migration, and lowered by any
+    /// rollback that cuts below it before backfill completes).
+    backfill_end: Option<u64>,
+    /// Emissions in `(persisted_backfill_height + 1)..=backfill_end` that were
+    /// rolled back before `add_historical_sum_and_mark_ready` ran, so any
+    /// in-flight `historical_sum` that already read those heights is corrected.
+    backfill_overcount: U256,
+}
+
+#[derive(Debug)]
+pub struct SupplyState {
+    inner: RwLock<SupplyStateInner>,
+    ready: AtomicBool,
+    first_migration_notify: Notify,
     state_file: PathBuf,
 }
 
@@ -116,21 +129,31 @@ impl SupplyState {
 
         // Runtime state starts fresh - will be reconstructed
         Ok(Self {
-            inner: RwLock::new(SupplyStateData::default()),
+            inner: RwLock::new(SupplyStateInner {
+                data: SupplyStateData::default(),
+                persisted_backfill_height: persisted.backfill_height,
+                persisted_backfill_value: persisted.backfill_value,
+                backfill_end: None,
+                backfill_overcount: U256::zero(),
+            }),
             ready: AtomicBool::new(false),
             first_migration_notify: Notify::new(),
-            persisted_backfill_height: persisted.backfill_height,
-            persisted_backfill_value: persisted.backfill_value,
             state_file,
         })
     }
 
     pub fn persisted_backfill_height(&self) -> Option<u64> {
-        self.persisted_backfill_height
+        self.inner
+            .read()
+            .expect("supply state read lock poisoned")
+            .persisted_backfill_height
     }
 
     pub fn persisted_backfill_value(&self) -> U256 {
-        self.persisted_backfill_value
+        self.inner
+            .read()
+            .expect("supply state read lock poisoned")
+            .persisted_backfill_value
     }
 
     pub fn is_ready(&self) -> bool {
@@ -138,7 +161,10 @@ impl SupplyState {
     }
 
     pub fn get(&self) -> SupplyStateData {
-        *self.inner.read().expect("supply state read lock poisoned")
+        self.inner
+            .read()
+            .expect("supply state read lock poisoned")
+            .data
     }
 
     pub fn first_migration_height(&self) -> Option<u64> {
@@ -174,25 +200,112 @@ impl SupplyState {
     }
 
     /// Rolls back block rewards during network partition recovery.
-    pub fn rollback_reward(&self, target_height: u64, reward_sum: U256) {
-        let mut data = self
+    ///
+    /// Rewinds both runtime supply totals and, when the rollback crosses
+    /// `persisted_backfill_height`, the persisted backfill checkpoint in
+    /// memory and on disk so the replacement block at `target_height + 1`
+    /// is not rejected as overlapping a stale checkpoint.
+    pub fn rollback_reward(
+        &self,
+        target_height: u64,
+        rolled_back_emissions: &[(u64, U256)],
+    ) -> Result<()> {
+        let mut inner = self
             .inner
             .write()
             .expect("supply state write lock poisoned");
-        data.cumulative_emitted = data.cumulative_emitted.saturating_sub(reward_sum);
-        data.height = target_height;
+
+        let is_ready = self.ready.load(Ordering::Acquire);
+        let old_persisted_height = inner.persisted_backfill_height;
+
+        // If the rollback cuts into the persisted backfill checkpoint, rewind
+        // the checkpoint on disk first so a crash leaves the file consistent
+        // with the truncated block index.
+        let mut new_persisted = None;
+        if let Some(persisted_height) = old_persisted_height
+            && persisted_height > target_height
+        {
+            let persisted_rollback_sum = rolled_back_emissions
+                .iter()
+                .filter(|(h, _)| *h <= persisted_height)
+                .fold(U256::zero(), |acc, (_, e)| acc.saturating_add(*e));
+            let new_value = inner
+                .persisted_backfill_value
+                .saturating_sub(persisted_rollback_sum);
+            let persisted = PersistedSupplyState {
+                backfill_height: Some(target_height),
+                backfill_value: new_value,
+                first_migration_height: inner.data.first_migration_height,
+            };
+            save_to_file(&self.state_file, &persisted)?;
+            new_persisted = Some((Some(target_height), new_value));
+        }
+
+        if is_ready {
+            // Runtime `cumulative_emitted` covers 0..=data.height.
+            let total_rollback_sum = rolled_back_emissions
+                .iter()
+                .fold(U256::zero(), |acc, (_, e)| acc.saturating_add(*e));
+            inner.data.cumulative_emitted = inner
+                .data
+                .cumulative_emitted
+                .saturating_sub(total_rollback_sum);
+            inner.data.height = target_height;
+        } else if inner.data.first_migration_height.is_some() {
+            // Before backfill finishes, heights are partitioned into three
+            // disjoint intervals:
+            //   1. `..=old_persisted_height` (persisted_backfill_value)
+            //   2. `(old_persisted_height + 1)..=backfill_end` (in-flight backfill)
+            //   3. `(backfill_end + 1)..=data.height` (runtime cumulative_emitted)
+            let old_backfill_end = inner.backfill_end;
+            let live_rollback_sum = rolled_back_emissions
+                .iter()
+                .filter(|(h, _)| old_backfill_end.is_none_or(|end| *h > end))
+                .fold(U256::zero(), |acc, (_, e)| acc.saturating_add(*e));
+            let in_flight_backfill_rollback_sum = rolled_back_emissions
+                .iter()
+                .filter(|(h, _)| {
+                    old_persisted_height.is_none_or(|bh| *h > bh)
+                        && old_backfill_end.is_some_and(|end| *h <= end)
+                })
+                .fold(U256::zero(), |acc, (_, e)| acc.saturating_add(*e));
+
+            inner.data.cumulative_emitted = inner
+                .data
+                .cumulative_emitted
+                .saturating_sub(live_rollback_sum);
+            inner.data.height = target_height;
+            inner.backfill_overcount = inner
+                .backfill_overcount
+                .saturating_add(in_flight_backfill_rollback_sum);
+            if let Some(end) = old_backfill_end
+                && target_height < end
+            {
+                inner.backfill_end = Some(target_height);
+            }
+        }
+        // When `first_migration_height` is still `None`, no live migration has
+        // happened yet; `data` stays at its fresh default and only the
+        // persisted checkpoint above (if crossed) is rewound.
+
+        if let Some((height, value)) = new_persisted {
+            inner.persisted_backfill_height = height;
+            inner.persisted_backfill_value = value;
+        }
+
+        Ok(())
     }
 
     pub fn add_block_reward(&self, height: u64, reward_amount: U256) -> Result<()> {
         let is_first_migration = {
-            let mut data = self
+            let mut inner = self
                 .inner
                 .write()
                 .expect("supply state write lock poisoned");
 
-            let is_first = data.first_migration_height.is_none();
+            let is_first = inner.data.first_migration_height.is_none();
             if is_first
-                && let Some(persisted_height) = self.persisted_backfill_height
+                && let Some(persisted_height) = inner.persisted_backfill_height
                 && height <= persisted_height
             {
                 eyre::bail!(
@@ -202,9 +315,10 @@ impl SupplyState {
                 );
             }
             let first_migration = if is_first {
+                inner.backfill_end = height.checked_sub(1);
                 Some(height)
             } else {
-                let expected = data.height.saturating_add(1);
+                let expected = inner.data.height.saturating_add(1);
                 if height != expected {
                     eyre::bail!(
                         "Supply state height mismatch: expected {}, got {}",
@@ -212,13 +326,13 @@ impl SupplyState {
                         height
                     );
                 }
-                data.first_migration_height
+                inner.data.first_migration_height
             };
 
             // Update runtime state only - no persistence needed here
-            *data = SupplyStateData {
+            inner.data = SupplyStateData {
                 height,
-                cumulative_emitted: data.cumulative_emitted.saturating_add(reward_amount),
+                cumulative_emitted: inner.data.cumulative_emitted.saturating_add(reward_amount),
                 first_migration_height: first_migration,
             };
             is_first
@@ -236,33 +350,37 @@ impl SupplyState {
             return Ok(());
         }
 
-        // Calculate values under read lock
-        let (persisted, new_backfill_value) = {
-            let data = self.inner.read().expect("supply state read lock poisoned");
-            let new_backfill_value = self.persisted_backfill_value.saturating_add(historical_sum);
-            let new_backfill_height = data.first_migration_height.and_then(|h| h.checked_sub(1));
-
-            let persisted = PersistedSupplyState {
-                backfill_height: new_backfill_height,
-                backfill_value: new_backfill_value,
-                first_migration_height: data.first_migration_height,
-            };
-            (persisted, new_backfill_value)
-        };
-
         {
-            let mut data = self
+            let mut inner = self
                 .inner
                 .write()
                 .expect("supply state write lock poisoned");
             // Double-check: another thread may have called this concurrently.
-            // Persist only when we're the winning thread to ensure consistency
-            // between persisted and runtime state. Holds write lock during I/O,
-            // acceptable for rare backfill completion.
+            // Persist under the write lock so any concurrent `rollback_reward`
+            // sees either the pre-backfill or post-backfill state atomically.
             if !self.ready.load(Ordering::Acquire) {
+                let effective_historical = historical_sum.saturating_sub(inner.backfill_overcount);
+                let new_backfill_value = inner
+                    .persisted_backfill_value
+                    .saturating_add(effective_historical);
+                let new_backfill_height = inner
+                    .backfill_end
+                    .or_else(|| inner.data.first_migration_height?.checked_sub(1));
+
+                let persisted = PersistedSupplyState {
+                    backfill_height: new_backfill_height,
+                    backfill_value: new_backfill_value,
+                    first_migration_height: inner.data.first_migration_height,
+                };
+
                 save_to_file(&self.state_file, &persisted)?;
-                data.cumulative_emitted =
-                    data.cumulative_emitted.saturating_add(new_backfill_value);
+                inner.persisted_backfill_height = new_backfill_height;
+                inner.persisted_backfill_value = new_backfill_value;
+                inner.backfill_overcount = U256::zero();
+                inner.data.cumulative_emitted = inner
+                    .data
+                    .cumulative_emitted
+                    .saturating_add(new_backfill_value);
                 self.ready.store(true, Ordering::Release);
             }
         }
@@ -355,11 +473,15 @@ mod tests {
         let state_file = temp_dir.path().join(FILE_NAME);
 
         let state = SupplyState {
-            inner: RwLock::new(SupplyStateData::default()),
+            inner: RwLock::new(SupplyStateInner {
+                data: SupplyStateData::default(),
+                persisted_backfill_height: backfill_height,
+                persisted_backfill_value: backfill_value,
+                backfill_end: None,
+                backfill_overcount: U256::zero(),
+            }),
             ready: AtomicBool::new(false),
             first_migration_notify: Notify::new(),
-            persisted_backfill_height: backfill_height,
-            persisted_backfill_value: backfill_value,
             state_file,
         };
         (temp_dir, state)
@@ -505,11 +627,9 @@ mod tests {
         // First run: complete backfill
         {
             let state = SupplyState {
-                inner: RwLock::new(SupplyStateData::default()),
+                inner: RwLock::new(SupplyStateInner::default()),
                 ready: AtomicBool::new(false),
                 first_migration_notify: Notify::new(),
-                persisted_backfill_height: None,
-                persisted_backfill_value: U256::zero(),
                 state_file: state_file.clone(),
             };
 
@@ -531,11 +651,15 @@ mod tests {
 
         // Second run: simulate restart - runtime resets but backfill point loaded
         let state = SupplyState {
-            inner: RwLock::new(SupplyStateData::default()), // Reset runtime
-            ready: AtomicBool::new(false),                  // Reset ready
+            inner: RwLock::new(SupplyStateInner {
+                data: SupplyStateData::default(), // Reset runtime
+                persisted_backfill_height: persisted.backfill_height,
+                persisted_backfill_value: persisted.backfill_value,
+                backfill_end: None,
+                backfill_overcount: U256::zero(),
+            }),
+            ready: AtomicBool::new(false), // Reset ready
             first_migration_notify: Notify::new(),
-            persisted_backfill_height: persisted.backfill_height,
-            persisted_backfill_value: persisted.backfill_value,
             state_file,
         };
 
@@ -635,5 +759,121 @@ mod tests {
         assert!(state.is_ready());
         assert_eq!(state.cumulative_emitted(), expected_total);
         assert_eq!(state.height(), first_migration_height + migration_count - 1);
+    }
+
+    #[test]
+    fn rollback_before_first_migration_rewinds_persisted_backfill_checkpoint() {
+        // Simulates a restart where `supply_state.dat` checkpointed height 99
+        // (100 blocks at 10 each = 1000) and the block index holds 0..=100.
+        // A shallow post-restart reorg forks at height 98 before any migration
+        // has occurred in the new process.
+        let (dir, state) = create_test_supply_state_with_backfill(Some(99), U256::from(1000));
+
+        state
+            .rollback_reward(98, &[(99, U256::from(10)), (100, U256::from(10))])
+            .expect("rollback before first migration");
+
+        assert_eq!(state.persisted_backfill_height(), Some(98));
+        assert_eq!(state.persisted_backfill_value(), U256::from(990));
+        assert_eq!(state.first_migration_height(), None);
+        assert!(!state.is_ready());
+
+        // The replacement block at height 99 must be accepted instead of
+        // failing with an overlap against the stale height-99 checkpoint.
+        state
+            .add_block_reward(99, U256::from(15))
+            .expect("replacement block 99 accepted");
+        assert_eq!(state.first_migration_height(), Some(99));
+
+        // No additional backfill needed (99 - 1 == 98 == persisted_backfill_height).
+        state
+            .add_historical_sum_and_mark_ready(U256::zero())
+            .expect("backfill completes");
+        assert!(state.is_ready());
+        assert_eq!(state.cumulative_emitted(), U256::from(1005));
+
+        // Reloading from disk reflects the rewound checkpoint.
+        let persisted = load_from_file(&dir.path().join(FILE_NAME)).expect("load supply state");
+        assert_eq!(persisted.backfill_height, Some(98));
+        assert_eq!(persisted.backfill_value, U256::from(990));
+    }
+
+    #[test]
+    fn rollback_after_ready_rewinds_persisted_backfill_checkpoint() {
+        let dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("supply-state-rollback-ready-")
+            .build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        std::fs::create_dir_all(config.block_index_dir()).unwrap();
+        save_to_file(
+            &config.block_index_dir().join(FILE_NAME),
+            &PersistedSupplyState {
+                backfill_height: Some(95),
+                backfill_value: U256::from(960),
+                first_migration_height: Some(96),
+            },
+        )
+        .unwrap();
+        let state = SupplyState::new(&config).expect("load initial supply state");
+
+        state.add_block_reward(100, U256::from(10)).unwrap();
+        // Heights 96..=99 sum to 40 -> persisted checkpoint advances to 99 with 1000.
+        state
+            .add_historical_sum_and_mark_ready(U256::from(40))
+            .unwrap();
+        assert!(state.is_ready());
+        assert_eq!(state.persisted_backfill_height(), Some(99));
+        assert_eq!(state.cumulative_emitted(), U256::from(1010));
+
+        // Roll back past the checkpoint at 99 to height 98.
+        state
+            .rollback_reward(98, &[(99, U256::from(10)), (100, U256::from(10))])
+            .unwrap();
+        assert_eq!(state.height(), 98);
+        assert_eq!(state.cumulative_emitted(), U256::from(990));
+        assert_eq!(state.persisted_backfill_height(), Some(98));
+        assert_eq!(state.persisted_backfill_value(), U256::from(990));
+
+        // A subsequent restart sees height 98 on disk, so migrating 99 succeeds.
+        let reloaded = SupplyState::new(&config).expect("reload supply state");
+        assert_eq!(reloaded.persisted_backfill_height(), Some(98));
+        assert_eq!(reloaded.persisted_backfill_value(), U256::from(990));
+        reloaded
+            .add_block_reward(99, U256::from(12))
+            .expect("replacement block 99 accepted after restart");
+    }
+
+    #[test]
+    fn rollback_during_in_flight_backfill_adjusts_historical_sum() {
+        let (_dir, state) = create_test_supply_state_with_backfill(Some(95), U256::from(960));
+
+        state.add_block_reward(100, U256::from(10)).unwrap();
+        state.add_block_reward(101, U256::from(10)).unwrap();
+        // Backfill started and summed 96..=99 (40), but has not completed yet.
+        // Roll back to 98 (removing 99 from the backfill range and 100..=101 from live).
+        state
+            .rollback_reward(
+                98,
+                &[
+                    (99, U256::from(10)),
+                    (100, U256::from(10)),
+                    (101, U256::from(10)),
+                ],
+            )
+            .unwrap();
+        // Replacement block 99 arrives before backfill finishes.
+        state.add_block_reward(99, U256::from(25)).unwrap();
+
+        // In-flight backfill completes with its pre-rollback sum for 96..=99.
+        state
+            .add_historical_sum_and_mark_ready(U256::from(40))
+            .unwrap();
+
+        assert!(state.is_ready());
+        assert_eq!(state.persisted_backfill_height(), Some(98));
+        assert_eq!(state.persisted_backfill_value(), U256::from(990));
+        // 0..=98 (990) + replacement 99 (25) = 1015
+        assert_eq!(state.cumulative_emitted(), U256::from(1015));
     }
 }

@@ -420,6 +420,7 @@ async fn start_reth_node(
     chainspec: Arc<ChainSpec>,
     config: Config,
     latest_evm_block_hash: irys_types::EvmBlockHash,
+    index_tip_height: u64,
 ) -> eyre::Result<(RethNodeHandle, RethNode)> {
     let random_ports = config.node_config.reth.network.use_random_ports;
     let (node_handle, _reth_node_adapter) = irys_reth_node_bridge::node::run_node(
@@ -427,6 +428,7 @@ async fn start_reth_node(
         task_executor.clone(),
         config.node_config.clone(),
         latest_evm_block_hash,
+        index_tip_height,
         random_ports,
     )
     .in_current_span()
@@ -1443,6 +1445,7 @@ impl IrysNode {
             reth_chainspec,
             config.clone(),
             latest_block.evm_block_hash,
+            latest_block_height,
         )
         .in_current_span()
         .await
@@ -2158,7 +2161,6 @@ impl IrysNode {
         let block_status_provider = BlockStatusProvider::new(
             block_index_guard.clone(),
             block_tree_guard.clone(),
-            config.consensus.block_tree_depth,
             u64::from(config.consensus.block_migration_depth),
         );
 
@@ -2305,7 +2307,6 @@ impl IrysNode {
             Arc::clone(&block_pool),
             Arc::clone(&gossip_data_handler),
             (chain_sync_tx, chain_sync_rx),
-            service_senders.reth_service.clone(),
             vdf_controller.clone(),
         );
 
@@ -2319,6 +2320,10 @@ impl IrysNode {
                 config.consensus.block_tree_depth as usize,
             )?
         };
+        // Persist the startup finalized block before sending the initial FCU; when no
+        // record exists yet (first start after an upgrade, or after an operator rollback
+        // deleted it), this establishes the durable `FinalizedBlock` floor.
+        fcu_markers.store_finalized_block(&irys_db)?;
 
         let (fcu_tx, fcu_rx) = oneshot::channel();
         service_senders
@@ -2877,7 +2882,6 @@ impl IrysNode {
             UnboundedSender<SyncChainServiceMessage>,
             UnboundedReceiver<SyncChainServiceMessage>,
         ),
-        reth_service: UnboundedSender<Traced<RethServiceMessage>>,
         vdf_controller: VdfController,
     ) -> (SyncChainServiceFacade, TokioServiceHandle) {
         let facade = SyncChainServiceFacade::new(tx);
@@ -2889,7 +2893,6 @@ impl IrysNode {
             block_index_guard,
             block_pool,
             gossip_data_handler,
-            Some(reth_service),
             vdf_controller,
             runtime_handle,
         );

@@ -251,22 +251,7 @@ pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
                 latest, target_height, remove_count
             );
 
-            use irys_database::reth_db::transaction::DbTxMut as _;
-            use irys_database::scoped_tx::{Consensus, begin_scoped_rw};
-            let rw_tx = begin_scoped_rw::<Consensus>(db.consensus().as_ref())?;
-
-            for h in (target_height + 1)..=latest {
-                if let Some(item) = block_index.get_item(h) {
-                    info!("Removing block {}@{}", &item.block_hash, h);
-                    rw_tx
-                        .delete::<irys_database::tables::IrysBlockHeaders>(item.block_hash, None)?;
-                }
-            }
-
-            irys_database::delete_block_index_range(&rw_tx, (target_height + 1)..=latest)?;
-
-            use irys_database::reth_db::transaction::DbTx as _;
-            rw_tx.commit()?;
+            rollback_block_index_to(&db, &block_index, target_height, latest)?;
 
             info!("Rollback complete. New tip is at height {}", target_height);
             Ok(())
@@ -492,5 +477,157 @@ pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
 
             app_result
         }
+    }
+}
+
+/// Truncates the block index and deletes block headers above `target_height` in
+/// a single consensus DB transaction, deleting the `FinalizedBlock` record when
+/// `target_height` rolls back below it.
+fn rollback_block_index_to(
+    db: &irys_database::DatabaseProvider,
+    block_index: &irys_domain::BlockIndex,
+    target_height: u64,
+    latest: u64,
+) -> eyre::Result<()> {
+    use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
+    use irys_database::scoped_tx::{Consensus, begin_scoped_rw};
+
+    let rw_tx = begin_scoped_rw::<Consensus>(db.consensus().as_ref())?;
+
+    for h in (target_height + 1)..=latest {
+        if let Some(item) = block_index.get_item(h) {
+            info!("Removing block {}@{}", &item.block_hash, h);
+            rw_tx.delete::<irys_database::tables::IrysBlockHeaders>(item.block_hash, None)?;
+        }
+    }
+
+    irys_database::delete_block_index_range(&rw_tx, (target_height + 1)..=latest)?;
+
+    // A rollback below the finalized block rewinds finality. The node refuses
+    // to start with a finalized block that is not in the index, so delete the
+    // record; the node then derives finalized from the index again.
+    if let Some(finalized) = irys_database::finalized_block(&rw_tx)?
+        && finalized.height > target_height
+    {
+        warn!(
+            "Rolling back below finalized block {}@{}; deleting the finalized block record",
+            &finalized.block_hash, finalized.height
+        );
+        irys_database::delete_finalized_block(&rw_tx)?;
+    }
+
+    rw_tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irys_database::{
+        DatabaseProvider, DatabaseProviderTestExt as _, FinalizedBlock, advance_finalized_block,
+        block_header_by_hash, db::IrysDatabaseExt as _, finalized_block, insert_block_header,
+    };
+    use irys_domain::BlockIndex;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::{H256, IrysBlockHeader};
+
+    fn setup_index_with_finalized(
+        tip_height: u64,
+        finalized_height: u64,
+    ) -> (
+        irys_testing_utils::utils::tempfile::TempDir,
+        DatabaseProvider,
+        BlockIndex,
+        Vec<IrysBlockHeader>,
+    ) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+
+        let db = DatabaseProvider::for_testing(
+            &node_config.base_directory,
+            &node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let block_index = BlockIndex::new_for_testing(db.clone());
+
+        let mut headers = Vec::new();
+        for height in 0..=tip_height {
+            let mut header = IrysBlockHeader::default();
+            header.height = height;
+            header.block_hash = H256::from_low_u64_be(height + 1);
+            db.update_eyre_at("insert_block_header", |tx| insert_block_header(tx, &header))
+                .expect("insert header");
+            block_index
+                .push_item(
+                    &irys_types::BlockIndexItem {
+                        block_hash: header.block_hash,
+                        num_ledgers: 0,
+                        ledgers: vec![],
+                    },
+                    height,
+                )
+                .expect("push block index item");
+            headers.push(header);
+        }
+
+        let finalized_header = &headers[finalized_height as usize];
+        db.update_eyre_at("advance_finalized_block", |tx| {
+            advance_finalized_block(
+                tx,
+                &FinalizedBlock {
+                    height: finalized_header.height,
+                    block_hash: finalized_header.block_hash,
+                },
+            )
+        })
+        .expect("store finalized block");
+
+        (dir, db, block_index, headers)
+    }
+
+    #[test]
+    fn rollback_below_finalized_deletes_finalized_record_and_truncates_index() {
+        let (_dir, db, block_index, headers) = setup_index_with_finalized(5, 3);
+
+        rollback_block_index_to(&db, &block_index, 2, 5).expect("rollback below finalized");
+
+        assert_eq!(block_index.latest_height(), 2);
+        assert!(block_index.get_item(3).is_none());
+        assert_eq!(
+            db.view_eyre(finalized_block).expect("read finalized"),
+            None,
+            "rolling back below finalized height must delete FinalizedBlock"
+        );
+        assert!(
+            db.view_eyre(|tx| block_header_by_hash(tx, &headers[3].block_hash, false))
+                .expect("read header 3")
+                .is_none(),
+            "removed block header must be deleted"
+        );
+        assert!(
+            db.view_eyre(|tx| block_header_by_hash(tx, &headers[2].block_hash, false))
+                .expect("read header 2")
+                .is_some(),
+            "target height header must remain"
+        );
+    }
+
+    #[test]
+    fn rollback_to_finalized_height_preserves_finalized_record() {
+        let (_dir, db, block_index, headers) = setup_index_with_finalized(5, 3);
+
+        rollback_block_index_to(&db, &block_index, 3, 5).expect("rollback to finalized");
+
+        assert_eq!(block_index.latest_height(), 3);
+        assert!(block_index.get_item(4).is_none());
+        assert_eq!(
+            db.view_eyre(finalized_block).expect("read finalized"),
+            Some(FinalizedBlock {
+                height: 3,
+                block_hash: headers[3].block_hash,
+            }),
+            "rolling back to finalized height must keep FinalizedBlock"
+        );
     }
 }
