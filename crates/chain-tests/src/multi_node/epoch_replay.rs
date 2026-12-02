@@ -8,6 +8,7 @@ use irys_types::DataLedger;
 use irys_types::{H256, IrysAddress, NodeConfig, irys::IrysSigner};
 use std::fs;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, info};
 
 macro_rules! assert_ok {
@@ -264,6 +265,40 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
     assert_eq!(genesis_parts_after, genesis_parts_before);
     assert_eq!(signer1_parts_after, signer1_parts_before);
 
+    // Wait for the storage module service to apply the replayed assignment.
+    let peer_assignment_before = peer_sm_infos_before[0]
+        .partition_assignment
+        .expect("peer assignment before replay");
+    let assignment_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(coverage_adjusted_timeout(30_u64));
+    loop {
+        let sm_infos = irys_domain::drive_verdict::startup_storage_module_infos(
+            &restarted_node
+                .node_ctx
+                .block_tree_guard
+                .read()
+                .canonical_epoch_snapshot(),
+            &restarted_node.submodule_paths(),
+            restarted_node.node_ctx.genesis_hash,
+        );
+        let ready = sm_infos.iter().any(|info| {
+            info.partition_assignment.is_some_and(|assignment| {
+                assignment.partition_hash == peer_assignment_before.partition_hash
+                    && assignment.ledger_id == Some(DataLedger::Publish as u32)
+                    && assignment.slot_index == Some(0)
+            })
+        });
+        if ready {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < assignment_deadline,
+            "timed out waiting for the peer Publish slot 0 assignment; found: {sm_infos:#?}"
+        );
+        tokio::time::sleep_until((now + Duration::from_millis(200)).min(assignment_deadline)).await;
+    }
+
     // Verify peer has correct data ledger assignment from offline period
     let sm_infos_after = irys_domain::drive_verdict::startup_storage_module_infos(
         &restarted_node
@@ -275,7 +310,6 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
         restarted_node.node_ctx.genesis_hash,
     );
 
-    let peer_assignment_before = peer_sm_infos_before[0].partition_assignment.unwrap();
     let peer_assignment_after = sm_infos_after
         .iter()
         .filter_map(|info| info.partition_assignment)
