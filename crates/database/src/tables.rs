@@ -36,7 +36,7 @@ macro_rules! add_wrapper_struct {
         $(
             /// Wrapper struct enabling `Compact` derivation so it can be used directly as a table value.
             #[derive(Debug, Clone, Default, Serialize, Deserialize, Compact)]
-            #[derive(arbitrary::Arbitrary)] //#[add_arbitrary_tests(compact)]
+            #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))] //#[add_arbitrary_tests(compact)]
             pub struct $wrapper(pub $name);
 
             impl From<$name> for $wrapper {

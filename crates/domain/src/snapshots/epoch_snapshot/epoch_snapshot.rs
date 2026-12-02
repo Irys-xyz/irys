@@ -7,7 +7,7 @@ use eyre::{Error, Result};
 use irys_database::{ExpiringPartitionInfo, Ledgers};
 use irys_types::Config;
 use irys_types::{
-    CommitmentStatus, DataLedger, H256, IrysBlockHeader, NodeConfig, SimpleRNG, SystemLedger,
+    CommitmentStatus, DataLedger, H256, IrysBlockHeader, SimpleRNG, SystemLedger,
     partition::{PartitionAssignment, PartitionHash},
 };
 use irys_types::{
@@ -44,9 +44,10 @@ pub struct EpochSnapshot {
     pub epoch_height: u64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for EpochSnapshot {
     fn default() -> Self {
-        let node_config = NodeConfig::testing();
+        let node_config = irys_types::NodeConfig::testing();
         let config = Config::new_with_random_peer_id(node_config);
         Self {
             ledgers: Ledgers::new(&config.consensus, ForBlock::inactive()),

@@ -636,6 +636,7 @@ impl<'de> serde::Deserialize<'de> for IrysAddress {
 }
 
 #[cfg_attr(docsrs, doc(cfg(feature = "arbitrary")))]
+#[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for IrysAddress {
     #[inline]
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -651,6 +652,7 @@ impl<'a> arbitrary::Arbitrary<'a> for IrysAddress {
     }
 }
 #[cfg_attr(docsrs, doc(cfg(feature = "arbitrary")))]
+#[cfg(feature = "arbitrary")]
 impl proptest::arbitrary::Arbitrary for IrysAddress {
     type Parameters =
         <alloy_primitives::FixedBytes<20> as proptest::arbitrary::Arbitrary>::Parameters;

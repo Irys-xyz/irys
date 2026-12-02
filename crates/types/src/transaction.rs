@@ -1,7 +1,7 @@
 pub use crate::{
-    Arbitrary, Base64, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2, Compact,
-    ConsensusConfig, DataTransactionMetadata, H256, IrysAddress, IrysSignature, Node, Proof,
-    Signature, TxChunkOffset, U256, UnpackedChunk, address_base58_stringify, decode_rlp_version,
+    Base64, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2, Compact, ConsensusConfig,
+    DataTransactionMetadata, H256, IrysAddress, IrysSignature, Node, Proof, Signature,
+    TxChunkOffset, U256, UnpackedChunk, address_base58_stringify, decode_rlp_version,
     encode_rlp_version,
     ingress::IngressProof,
     optional_string_u64, string_u64,
@@ -69,7 +69,8 @@ pub enum CommitmentValidationError {
 // Wrapper struct to hold transaction + metadata
 // This is a transparent wrapper that delegates serde to the inner transaction
 // DO NOT IMPLEMENT EQ OR PARTIALEQ - USE .eq_tx INSTEAD
-#[derive(Clone, Debug, Default, Arbitrary, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DataTransactionHeaderV1WithMetadata {
     #[serde(flatten)]
     pub tx: DataTransactionHeaderV1,
@@ -78,7 +79,8 @@ pub struct DataTransactionHeaderV1WithMetadata {
 }
 
 // DO NOT IMPLEMENT EQ OR PARTIALEQ - USE .eq_tx INSTEAD
-#[derive(Clone, Debug, IntegerTagged, Arbitrary)]
+#[derive(Clone, Debug, IntegerTagged)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 #[integer_tagged(tag = "version")]
 pub enum DataTransactionHeader {
@@ -266,11 +268,11 @@ impl Versioned for DataTransactionHeaderV1 {
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 /// Stores deserialized fields from a JSON formatted Irys transaction header.
 /// will decode from strings or numeric literals for u64 fields, due to JS's max safe int being 2^53-1 instead of 2^64
@@ -869,7 +871,8 @@ mod tests {
         // this tests multiple versions, as well as deeper structures.
         // as we don't have any V2/nested versioned structures right now
 
-        #[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Arbitrary)]
+        #[derive(Clone, Debug, Eq, IntegerTagged, PartialEq)]
+        #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
         #[repr(u8)]
         #[integer_tagged(tag = "version")]
         enum DataTransactionHeader2 {

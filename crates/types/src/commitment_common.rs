@@ -1,9 +1,9 @@
 use crate::CommitmentTypeV2;
 pub use crate::{
-    Arbitrary, Base64, CommitmentTransactionMetadata, CommitmentTransactionV1,
-    CommitmentTransactionV2, CommitmentTypeV1, CommitmentValidationError, Compact, ConsensusConfig,
-    H256, IrysAddress, IrysSignature, Node, PledgeDataProvider, Proof, Signature, U256,
-    address_base58_stringify, decode_rlp_version, encode_rlp_version,
+    Base64, CommitmentTransactionMetadata, CommitmentTransactionV1, CommitmentTransactionV2,
+    CommitmentTypeV1, CommitmentValidationError, Compact, ConsensusConfig, H256, IrysAddress,
+    IrysSignature, Node, PledgeDataProvider, Proof, Signature, U256, address_base58_stringify,
+    decode_rlp_version, encode_rlp_version,
     ingress::IngressProof,
     optional_string_u64, string_u64,
     versioning::{
@@ -16,22 +16,11 @@ use alloy_rlp::Encodable as _;
 use irys_macros_integer_tagged::IntegerTagged;
 use serde::{Deserialize, Serialize};
 
-#[derive(
-    PartialEq,
-    Debug,
-    Default,
-    Eq,
-    Clone,
-    Copy,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    arbitrary::Arbitrary,
-    Compact,
-)]
-
 // these do NOT start with 0, as RLP does not like "leading zeros"
-
+#[derive(
+    PartialEq, Debug, Default, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize, Compact,
+)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum CommitmentStatus {
     #[default]
     /// Stake is pending epoch activation
@@ -65,7 +54,8 @@ impl TryFrom<u8> for CommitmentStatus {
 
 // Wrapper structs to hold transaction + metadata for each version
 // These are transparent wrappers that delegate serde to the inner transaction
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Arbitrary, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CommitmentV1WithMetadata {
     #[serde(flatten)]
     pub tx: CommitmentTransactionV1,
@@ -73,7 +63,8 @@ pub struct CommitmentV1WithMetadata {
     pub metadata: CommitmentTransactionMetadata,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Arbitrary, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CommitmentV2WithMetadata {
     #[serde(flatten)]
     pub tx: CommitmentTransactionV2,
@@ -82,7 +73,8 @@ pub struct CommitmentV2WithMetadata {
 }
 
 // Commitment Transaction versioned wrapper with metadata
-#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Arbitrary, Hash)]
+#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 #[integer_tagged(tag = "version")]
 pub enum CommitmentTransaction {

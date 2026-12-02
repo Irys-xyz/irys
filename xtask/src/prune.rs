@@ -12,8 +12,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use crate::target_fs::{TargetDir, entry_names, failure, try_lock_profile};
 
 /// What one prune pass removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,7 +25,9 @@ pub struct PruneReport {
     /// Every file removed: executables plus their `.d` and `.dwo` siblings.
     pub removed_files: Vec<PathBuf>,
     pub removed_executables: usize,
+    /// The bytes whose last hard link the pass removed.
     pub removed_bytes: u64,
+    pub failures: Vec<String>,
 }
 
 /// Why an executable in `deps/` is removed.
@@ -39,101 +45,126 @@ enum Stale {
 /// after `keep_after` is kept: a concurrent or recent run may still use it.
 pub fn prune_stale_executables(
     workspace_root: &Path,
+    target_dir: &Path,
     built: &[PathBuf],
     keep_after: SystemTime,
-) -> io::Result<PruneReport> {
+) -> PruneReport {
     let mut report = PruneReport::default();
     let dirs: HashSet<&Path> = built
         .iter()
         .filter_map(|exe| exe.parent())
         .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
         .collect();
+    let target = match TargetDir::open(target_dir) {
+        Ok(Some(target)) => target,
+        Ok(None) => return report,
+        Err(e) => {
+            report.failures.push(failure(target_dir, &e));
+            return report;
+        }
+    };
 
     for dir in dirs {
-        // `debug` or `release` may be a symlink while `deps` is a real directory.
-        // Refuse that `deps` unless it resolves inside the canonical target, so
-        // the deletes below cannot unlink files in the tree the profile points at.
-        let Some(target_dir) = dir
-            .parent()
-            .and_then(|profile| profile.parent())
-            .and_then(|target| target.canonicalize().ok())
-        else {
-            tracing::debug!(
-                deps = %dir.display(),
-                "executable prune skipped: target dir does not resolve"
-            );
-            continue;
-        };
-        match dir.canonicalize() {
-            Ok(real) if real.starts_with(&target_dir) => {}
-            Ok(real) => {
-                tracing::debug!(
-                    deps = %real.display(),
-                    "skip deps: resolves outside the target dir"
-                );
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(deps = %dir.display(), "skip deps: {e}");
-                continue;
-            }
+        if let Err(e) = prune_stale_in(workspace_root, built, keep_after, dir, &target, &mut report)
+        {
+            report.failures.push(failure(dir, &e));
         }
-        let current: HashSet<&Path> = built
-            .iter()
-            .filter(|exe| exe.parent() == Some(dir))
-            .map(PathBuf::as_path)
-            .collect();
-        let mut keys = HashSet::new();
-        for exe in &current {
-            match target_key(workspace_root, exe) {
-                Some(key) => {
-                    keys.insert(key);
-                }
-                None => {
-                    tracing::debug!(exe = %exe.display(), "built executable has no readable crate root; its old copies are kept")
-                }
-            }
-        }
+    }
+    report
+}
 
-        let Some(entries) = open_real_dir(dir)? else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if current.contains(path.as_path()) || executable_stem(&path).is_none() {
-                continue;
+/// Remove the stale executables in one `deps/` directory `dir`.
+fn prune_stale_in(
+    workspace_root: &Path,
+    built: &[PathBuf],
+    keep_after: SystemTime,
+    dir: &Path,
+    target: &TargetDir,
+    report: &mut PruneReport,
+) -> io::Result<()> {
+    // `debug` or `release` may be a symlink while `deps` is a real directory.
+    // Refuse that `deps` unless it resolves inside the canonical target, so
+    // the deletes below cannot unlink files in the tree the profile points at.
+    let real_dir = match dir.canonicalize() {
+        Ok(real) if real.starts_with(target.path()) => real,
+        Ok(real) => {
+            tracing::debug!(
+                deps = %real.display(),
+                "skip deps: resolves outside the target dir"
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::debug!(deps = %dir.display(), "skip deps: {e}");
+            return Ok(());
+        }
+    };
+    let Some(profile) = target.open_dir(real_dir.parent().expect("deps has a parent"))? else {
+        return Ok(());
+    };
+    let Some(_lock) = try_lock_profile(&profile)? else {
+        return Ok(());
+    };
+    let current: HashSet<PathBuf> = built
+        .iter()
+        .filter(|exe| exe.parent() == Some(dir))
+        .filter_map(|exe| exe.canonicalize().ok())
+        .collect();
+    let mut keys = HashSet::new();
+    for exe in &current {
+        match target_key(workspace_root, exe) {
+            Some(key) => {
+                keys.insert(key);
             }
-            let Some(key) = target_key(workspace_root, &path) else {
-                tracing::debug!(exe = %path.display(), "kept: no readable crate root in its .d file");
-                continue;
-            };
-            let reason = if !key.root.exists() {
-                Stale::Orphaned
-            } else if keys.contains(&key) {
-                Stale::Superseded
-            } else {
-                tracing::debug!(exe = %path.display(), root = %key.root.display(), "kept: not a target this run built");
-                continue;
-            };
-            let meta = match fs::metadata(&path) {
-                Ok(meta) => meta,
-                // A concurrent prune of this target dir removed it first.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let (modified, accessed) = (meta.modified()?, meta.accessed()?);
-            if modified > keep_after || accessed > keep_after {
-                tracing::debug!(exe = %path.display(), ?reason, ?modified, ?accessed, "kept: used within the grace period");
-                continue;
-            }
-            tracing::debug!(exe = %path.display(), root = %key.root.display(), ?reason, "removing");
-            remove_with_siblings(dir, &path, &target_dir, &mut report)?;
-            if let Some(id) = path.file_name().and_then(|n| n.to_str()) {
-                remove_fingerprint(dir, id, &target_dir);
+            None => {
+                tracing::debug!(exe = %exe.display(), "built executable has no readable crate root; its old copies are kept")
             }
         }
     }
-    Ok(report)
+
+    let Some(entries) = read_real_dir(&real_dir)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if current.contains(path.as_path()) || executable_stem(&path).is_none() {
+            continue;
+        }
+        let Some(key) = target_key(workspace_root, &path) else {
+            tracing::debug!(exe = %path.display(), "kept: no readable crate root in its .d file");
+            continue;
+        };
+        let reason = if !key.root.exists() {
+            Stale::Orphaned
+        } else if keys.contains(&key) {
+            Stale::Superseded
+        } else {
+            tracing::debug!(exe = %path.display(), root = %key.root.display(), "kept: not a target this run built");
+            continue;
+        };
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            // A concurrent prune of this target dir removed it first.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        // Cargo hard-links an uplifted binary into the profile directory.
+        if meta.nlink() > 1 {
+            tracing::debug!(exe = %path.display(), "kept: executable has another hard link");
+            continue;
+        }
+        let (modified, accessed) = (meta.modified()?, meta.accessed()?);
+        if modified > keep_after || accessed > keep_after {
+            tracing::debug!(exe = %path.display(), ?reason, ?modified, ?accessed, "kept: used within the grace period");
+            continue;
+        }
+        tracing::debug!(exe = %path.display(), root = %key.root.display(), ?reason, "removing");
+        remove_with_siblings(&real_dir, &path, target, report)?;
+        if let Some(id) = path.file_name().and_then(|n| n.to_str()) {
+            remove_fingerprint(&real_dir, id, target);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -175,7 +206,7 @@ fn crate_root(dep_info: &str) -> Option<&Path> {
 fn remove_with_siblings(
     dir: &Path,
     exe: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     report: &mut PruneReport,
 ) -> io::Result<()> {
     let name = exe
@@ -194,22 +225,15 @@ fn remove_with_siblings(
             doomed.push(path);
         }
     }
-    let mut exe_removed = false;
     for path in doomed {
-        // `dir` may be reached through a profile symlink. Unlink only entries
-        // whose parent resolves inside the canonical target.
-        if !delete_inside(target_dir, &path) {
-            continue;
-        }
         // A file a concurrent prune already removed is skipped, not an error.
-        if let Some(len) = remove_path(&path)? {
-            exe_removed |= path == exe;
+        if let Some(len) = target.delete(&path)? {
+            if path == exe {
+                report.removed_executables += 1;
+            }
             report.removed_bytes += len;
             report.removed_files.push(path);
         }
-    }
-    if exe_removed {
-        report.removed_executables += 1;
     }
     Ok(())
 }
@@ -218,21 +242,21 @@ fn remove_with_siblings(
 /// exclusively: `cargo clean` would unlink the lock file too, and a run that started meanwhile
 /// would lock a new file and build into the directory being deleted.
 pub fn clean_target_dir(target_dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(target_dir)? {
-        let entry = entry?;
-        if entry.file_name() == RUN_LOCK {
+    let Some(target) = TargetDir::open(target_dir)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "target directory does not exist",
+        ));
+    };
+    for name in entry_names(target.fd())? {
+        if name.to_bytes() == RUN_LOCK.as_bytes() {
             continue;
         }
-        let removed = if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())
-        } else {
-            fs::remove_file(entry.path())
-        };
-        match removed {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        target.delete(
+            &target
+                .path()
+                .join(std::ffi::OsStr::from_bytes(name.to_bytes())),
+        )?;
     }
     Ok(())
 }
@@ -322,12 +346,17 @@ pub fn prune_recorded(
     keep_after: SystemTime,
     unused_before: SystemTime,
 ) -> io::Result<Option<RecordedPrune>> {
-    let target_dir = match target_dir.canonicalize() {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let target = match TargetDir::open(target_dir)? {
+        Some(target) => target,
+        None => return Ok(None),
     };
-    let used = live_usage(&target_dir.join(USAGE_DIR), &target_dir, unused_before)?;
+    let target_dir = target.path();
+    let used = live_usage(
+        &target_dir.join(USAGE_DIR),
+        target_dir,
+        unused_before,
+        Some(&target),
+    )?;
     if used.is_empty() {
         return Ok(None);
     }
@@ -341,8 +370,11 @@ pub fn prune_recorded(
         .cloned()
         .collect();
     built.sort();
-    let executables = prune_stale_executables(workspace_root, &built, keep_after)?;
-    let units = prune_unused_units(&target_dir, unused_before)?;
+    let executables = prune_stale_executables(workspace_root, target_dir, &built, keep_after);
+    let units = prune_unused_units(target_dir, unused_before).unwrap_or_else(|e| UnitPruneReport {
+        failures: vec![failure(target_dir, &e)],
+        ..UnitPruneReport::default()
+    });
     Ok(Some(RecordedPrune { executables, units }))
 }
 
@@ -353,7 +385,9 @@ pub struct UnitPruneReport {
     pub removed_build_dirs: usize,
     /// `.fingerprint` dirs whose unit is already gone.
     pub removed_fingerprints: usize,
+    /// The bytes whose last hard link the pass removed.
     pub removed_bytes: u64,
+    pub failures: Vec<String>,
 }
 
 /// Remove compilation units that nothing is known to use.
@@ -362,7 +396,7 @@ pub struct UnitPruneReport {
 /// rlib, rmeta, proc-macro shared object or executable, its `.d` and its `.dwo` files, plus its
 /// `.fingerprint/<name>-<hash>` dir. A unit is in use when a live usage record names one of its
 /// files, or when it is in the dependency closure of an artifact cargo uplifted into the profile
-/// dir (see [`uplifted_closure`]): that closure is what the latest plain `cargo build` or
+/// dir (see `closure_of_uplifted`): that closure is what the latest plain `cargo build` or
 /// `cargo run` uses, which no record covers. Any other unit is removed once cargo last wrote it, and
 /// any executable of it last ran, before `unused_before`. A build-script directory under `build/` follows the same rules.
 ///
@@ -379,76 +413,194 @@ pub fn prune_unused_units(
     unused_before: SystemTime,
 ) -> io::Result<UnitPruneReport> {
     let mut report = UnitPruneReport::default();
-    let target_dir = match target_dir.canonicalize() {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+    let target = match TargetDir::open(target_dir)? {
+        Some(target) => target,
+        None => {
             tracing::debug!("target dir does not exist; unit prune skipped");
             return Ok(report);
         }
-        Err(e) => return Err(e),
     };
-    let used = live_usage(&target_dir.join(USAGE_DIR), &target_dir, unused_before)?;
+    let target_dir = target.path();
+    let used = live_usage(
+        &target_dir.join(USAGE_DIR),
+        target_dir,
+        unused_before,
+        Some(&target),
+    )?;
     if used.is_empty() {
         tracing::debug!("no live usage record; unit prune skipped");
         return Ok(report);
     }
 
-    let deps_dirs: HashSet<&Path> = used
-        .iter()
-        .filter_map(|p| p.parent())
-        .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
-        .collect();
-    for dir in deps_dirs {
-        let Some(profile) = dir.parent() else {
-            continue;
-        };
-        // `dir` came from a resolved usage path, so this profile should already lie inside
-        // the target. Resolve it again and refuse it when it does not.
-        let profile = match profile.canonicalize() {
-            Ok(profile) if profile.starts_with(&target_dir) => profile,
-            Ok(profile) => {
-                tracing::debug!(
-                    profile = %profile.display(),
-                    "skip profile: resolves outside the target dir"
-                );
-                continue;
-            }
+    for profile in recorded_profile_paths(&used) {
+        let locked = target.open_dir(profile).and_then(|dir| match dir {
+            Some(dir) => try_lock_profile(&dir),
+            None => Ok(None),
+        });
+        let _lock = match locked {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
             Err(e) => {
-                tracing::debug!(profile = %profile.display(), "skip profile: {e}");
+                report
+                    .failures
+                    .push(failure(&profile.join(".cargo-lock"), &e));
                 continue;
             }
         };
-        // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
-        // the uplifted roots alone would drop dependency units the graph would have kept.
-        let Some(uplifted) = uplifted_closure(&profile, &target_dir)? else {
-            tracing::debug!(
-                profile = %profile.display(),
-                "skip profile: fingerprint dir is not inside the target"
-            );
+        let recorded = recorded_profile(target_dir, profile);
+        let profile = recorded.path;
+        let Some(uplifted) = recorded.uplifted else {
             continue;
         };
-        tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
-        for unit_dir in UNIT_DIRS {
-            prune_deps_units(
-                &profile.join(unit_dir),
-                &target_dir,
-                &used,
-                &uplifted,
-                unused_before,
-                &mut report,
-            )?;
-        }
-        prune_build_dirs(
-            &profile.join("build"),
-            &target_dir,
+        if let Err(e) = prune_profile_units(
+            &profile,
+            &target,
             &used,
             &uplifted,
             unused_before,
             &mut report,
-        )?;
-        prune_orphan_fingerprints(&profile, &target_dir, &uplifted, unused_before, &mut report)?;
+        ) {
+            report.failures.push(failure(&profile, &e));
+        }
     }
     Ok(report)
+}
+
+/// Remove the unused units, build-script dirs and orphan fingerprints of one profile.
+fn prune_profile_units(
+    profile: &Path,
+    target: &TargetDir,
+    used: &HashSet<PathBuf>,
+    uplifted: &HashSet<String>,
+    unused_before: SystemTime,
+    report: &mut UnitPruneReport,
+) -> io::Result<()> {
+    for unit_dir in UNIT_DIRS {
+        prune_deps_units(
+            &profile.join(unit_dir),
+            target,
+            used,
+            uplifted,
+            unused_before,
+            report,
+        )?;
+    }
+    prune_build_dirs(
+        &profile.join("build"),
+        target,
+        used,
+        uplifted,
+        unused_before,
+        report,
+    )?;
+    prune_orphan_fingerprints(profile, target, uplifted, unused_before, report)?;
+    Ok(())
+}
+
+/// A profile directory that has a `deps/` file in a live usage record.
+struct RecordedProfile {
+    path: PathBuf,
+    /// The uplifted closure. `None` when the profile is refused or the closure cannot be read.
+    uplifted: Option<HashSet<String>>,
+}
+
+/// Each profile directory that has a `deps/` file in `used`.
+fn recorded_profile_paths(used: &HashSet<PathBuf>) -> HashSet<&Path> {
+    used.iter()
+        .filter_map(|p| p.parent())
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "deps"))
+        .filter_map(Path::parent)
+        .collect()
+}
+
+/// Read the closure after the caller takes the profile lock.
+fn recorded_profile(target_dir: &Path, profile: &Path) -> RecordedProfile {
+    // The profile came from a resolved usage path, so it should already lie inside
+    // the target. Resolve it again and refuse it when it does not.
+    let refused = |path: &Path| RecordedProfile {
+        path: path.to_path_buf(),
+        uplifted: None,
+    };
+    let profile = match profile.canonicalize() {
+        Ok(profile) if profile.starts_with(target_dir) => profile,
+        Ok(resolved) => {
+            tracing::debug!(
+                profile = %resolved.display(),
+                "skip profile: resolves outside the target dir"
+            );
+            return refused(profile);
+        }
+        Err(e) => {
+            tracing::debug!(profile = %profile.display(), "skip profile: {e}");
+            return refused(profile);
+        }
+    };
+    // `None`: `.fingerprint` is outside the target or does not resolve. Pruning from
+    // the uplifted roots alone would drop dependency units the graph would have kept.
+    let mut unread = false;
+    let Some(uplifted) = closure_of_uplifted(&profile, target_dir, &mut unread) else {
+        tracing::debug!(
+            profile = %profile.display(),
+            "skip profile: fingerprint dir is not inside the target"
+        );
+        return refused(&profile);
+    };
+    if unread {
+        tracing::debug!(profile = %profile.display(), "skip profile: uplifted closure could not be read");
+        return refused(&profile);
+    }
+    tracing::debug!(units = uplifted.len(), profile = %profile.display(), "uplifted closure");
+    RecordedProfile {
+        path: profile,
+        uplifted: Some(uplifted),
+    }
+}
+
+/// What is known about the units in use in one profile directory.
+pub(crate) enum UnitsInUse {
+    /// The hashes of the units in use.
+    Known(HashSet<String>),
+    /// The units in use could not be read in full. A caller that keeps what is in use must keep
+    /// all of the profile.
+    Unknown,
+}
+
+/// The hashes of the units in use in a locked profile: the units that a live usage record
+/// names, and the uplifted closure. These are the units the unit prune keeps without a look at
+/// their age. `None` when no usage record names this profile. `target_dir` is canonical. Nothing is deleted: the
+/// unit prune removes expired records.
+///
+/// A profile is [`UnitsInUse::Unknown`] when it is one that the unit prune does not touch, or
+/// when a file or directory of its uplifted closure could not be read.
+pub(crate) fn units_in_use(
+    target_dir: &Path,
+    profile: &Path,
+    unused_before: SystemTime,
+) -> io::Result<Option<UnitsInUse>> {
+    let used = live_usage(&target_dir.join(USAGE_DIR), target_dir, unused_before, None)?;
+    if !recorded_profile_paths(&used).contains(profile) {
+        return Ok(None);
+    }
+    let recorded = recorded_profile(target_dir, profile);
+    let profile = recorded.path;
+    let units = match recorded.uplifted {
+        Some(mut hashes) => {
+            hashes.extend(used.iter().filter_map(|path| {
+                let mut parts = path.strip_prefix(&profile).ok()?.iter();
+                // A build script's executable (`build/<package>-<hash>/build-script-build`)
+                // has no hash in its file name: its directory names the unit.
+                let id = if parts.next()? == "build" {
+                    parts.next()?.to_str()?
+                } else {
+                    unit_id(path.file_name()?.to_str()?)?
+                };
+                Some(unit_hash(id).to_owned())
+            }));
+            UnitsInUse::Known(hashes)
+        }
+        None => UnitsInUse::Unknown,
+    };
+    Ok(Some(units))
 }
 
 /// Remove `.fingerprint` dirs whose unit has no files left in `deps/` or `build/`, such as those an
@@ -456,7 +608,7 @@ pub fn prune_unused_units(
 /// `unused_before` rule like every other unit.
 fn prune_orphan_fingerprints(
     profile: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     uplifted: &HashSet<String>,
     unused_before: SystemTime,
     report: &mut UnitPruneReport,
@@ -481,17 +633,13 @@ fn prune_orphan_fingerprints(
         if touched > unused_before {
             continue;
         }
-        if !delete_inside(target_dir, &dir) {
-            continue;
-        }
-        let bytes = dir_size(&dir);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {
+        match target.delete(&dir) {
+            Ok(Some(bytes)) => {
                 report.removed_bytes += bytes;
                 report.removed_fingerprints += 1;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Ok(None) => {}
+            Err(e) => report.failures.push(failure(&dir, &e)),
         }
     }
     Ok(())
@@ -511,15 +659,45 @@ fn prune_orphan_fingerprints(
 /// not resolve. The caller skips unit deletion for that profile: a closure of only the uplifted
 /// roots would drop dependency units the graph would have kept. A symlink that resolves inside
 /// `target_dir` is walked. A missing fingerprint directory still returns only the uplifted roots.
-pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<HashSet<String>>> {
+///
+/// `unread` is set when a file or directory of the closure could not be read: the closure can then
+/// lack units.
+fn closure_of_uplifted(
+    profile: &Path,
+    target_dir: &Path,
+    unread: &mut bool,
+) -> Option<HashSet<String>> {
     use std::os::unix::fs::MetadataExt as _;
+    // A directory that is missing or is a symlink has no files to read.
+    let files_in = |dir: &Path, unread: &mut bool| match read_real_dir(dir) {
+        Ok(Some(entries)) => entries
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry.path()),
+                Err(_) => {
+                    *unread = true;
+                    None
+                }
+            })
+            .collect(),
+        Ok(None) => Vec::new(),
+        Err(_) => {
+            *unread = true;
+            Vec::new()
+        }
+    };
     let mut fingerprints = profile.join(".fingerprint");
     // Hashed unit files: libraries and binaries in `deps/`, examples in `examples/`.
     let mut by_inode = std::collections::HashMap::new();
     for dir in UNIT_DIRS {
-        for path in fingerprint_files(&profile.join(dir)) {
+        for path in files_in(&profile.join(dir), unread) {
             if let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(unit_id) {
-                let meta = fs::metadata(&path)?;
+                let meta = match fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        *unread |= e.kind() != io::ErrorKind::NotFound;
+                        continue;
+                    }
+                };
                 by_inode.insert((meta.dev(), meta.ino()), unit_hash(id).to_owned());
             }
         }
@@ -527,13 +705,18 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
     // Uplifted files are the unhashed names (`target/debug/irys`, `examples/dupsort`).
     let mut roots = Vec::new();
     for dir in [profile.to_path_buf(), profile.join("examples")] {
-        for path in fingerprint_files(&dir) {
+        for path in files_in(&dir, unread) {
             let uplifted_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| unit_id(n).is_none());
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    // A symlink to a file that is gone is not an uplifted file.
+                    *unread |= e.kind() != io::ErrorKind::NotFound;
+                    continue;
+                }
             };
             if uplifted_name
                 && meta.is_file()
@@ -552,43 +735,61 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
                     fingerprints = %real.display(),
                     "fingerprint dir resolves outside the target dir"
                 );
-                return Ok(None);
+                return None;
             }
             Err(e) => {
                 tracing::debug!(
                     fingerprints = %fingerprints.display(),
                     "fingerprint dir does not resolve: {e}"
                 );
-                return Ok(None);
+                return None;
             }
         },
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // Without fingerprints cargo rebuilds everything anyway; still keep the roots.
-            return Ok(Some(roots.into_iter().collect()));
+            return Some(roots.into_iter().collect());
         }
-        Err(e) => return Err(e),
+        Err(_) => {
+            *unread = true;
+            return Some(roots.into_iter().collect());
+        }
     }
 
-    let unit_dirs: Vec<String> = match open_real_dir(&fingerprints)? {
-        Some(entries) => entries
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+    let unit_dirs: Vec<String> = match read_real_dir(&fingerprints) {
+        Ok(Some(entries)) => entries
+            .filter_map(|entry| match entry {
+                Ok(entry) => entry.file_name().into_string().ok(),
+                Err(_) => {
+                    *unread = true;
+                    None
+                }
+            })
             .collect(),
         // The directory disappeared after the metadata check. Keep the roots.
-        None => return Ok(Some(roots.into_iter().collect())),
+        Ok(None) => return Some(roots.into_iter().collect()),
+        Err(_) => {
+            *unread = true;
+            return Some(roots.into_iter().collect());
+        }
     };
     // Unit hash -> its fingerprint dir, and fingerprint hash (as cargo writes it) -> unit hash.
     let dir_of: std::collections::HashMap<&str, &String> =
         unit_dirs.iter().map(|d| (unit_hash(d), d)).collect();
     let mut by_hash = std::collections::HashMap::new();
     for unit in &unit_dirs {
-        for file in fingerprint_files(&fingerprints.join(unit)) {
+        for file in files_in(&fingerprints.join(unit), unread) {
             let is_hash_file = file
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.contains('.') && !n.starts_with("dep-"));
-            if is_hash_file && let Ok(hash) = fs::read_to_string(&file) {
-                by_hash.insert(hash.trim().to_owned(), unit_hash(unit).to_owned());
+            if is_hash_file {
+                match fs::read_to_string(&file) {
+                    Ok(hash) => {
+                        by_hash.insert(hash.trim().to_owned(), unit_hash(unit).to_owned());
+                    }
+                    Err(_) => *unread = true,
+                }
             }
         }
     }
@@ -601,12 +802,15 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
         let Some(dir) = dir_of.get(unit.as_str()) else {
             continue;
         };
-        for file in fingerprint_files(&fingerprints.join(dir)) {
+        for file in files_in(&fingerprints.join(dir), unread) {
             if file.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let Ok(json) = fs::read(&file) else { continue };
-            let Ok(fingerprint) = serde_json::from_slice::<FingerprintDeps>(&json) else {
+            let fingerprint = fs::read(&file)
+                .ok()
+                .and_then(|json| serde_json::from_slice::<FingerprintDeps>(&json).ok());
+            let Some(fingerprint) = fingerprint else {
+                *unread = true;
                 continue;
             };
             for dep in fingerprint.deps {
@@ -618,7 +822,7 @@ pub fn uplifted_closure(profile: &Path, target_dir: &Path) -> io::Result<Option<
             }
         }
     }
-    Ok(Some(closure))
+    Some(closure)
 }
 
 /// The `<hash>` of a `<name>-<hash>` unit id or dir name.
@@ -642,7 +846,7 @@ fn hex_le(hash: u64) -> String {
 }
 
 fn fingerprint_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(Some(entries)) = open_real_dir(dir) else {
+    let Ok(Some(entries)) = read_real_dir(dir) else {
         return Vec::new();
     };
     entries.filter_map(|e| e.ok().map(|e| e.path())).collect()
@@ -654,20 +858,25 @@ fn fingerprint_files(dir: &Path) -> Vec<PathBuf> {
 /// A symlink at `usage_dir` is not a usage directory. Following it would delete aged files in
 /// the directory it points at, and would let that directory name units to prune. Nothing is
 /// read and nothing is deleted.
+///
+/// An expired record is not live. It is deleted only when `target` is present.
 fn live_usage(
     usage_dir: &Path,
     target_dir: &Path,
     unused_before: SystemTime,
+    target: Option<&TargetDir>,
 ) -> io::Result<HashSet<PathBuf>> {
     let mut used = HashSet::new();
-    let Some(entries) = open_real_dir(usage_dir)? else {
+    let Some(entries) = read_real_dir(usage_dir)? else {
         return Ok(used);
     };
     for entry in entries {
         let path = entry?.path();
         if fs::metadata(&path)?.modified()? < unused_before {
             tracing::debug!(record = %path.display(), "usage record expired");
-            fs::remove_file(&path)?;
+            if let Some(target) = target {
+                target.delete(&path)?;
+            }
             continue;
         }
         let body = fs::read_to_string(&path)?;
@@ -720,7 +929,7 @@ fn unit_id(name: &str) -> Option<&str> {
 
 fn prune_deps_units(
     dir: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     used: &HashSet<PathBuf>,
     uplifted: &HashSet<String>,
     unused_before: SystemTime,
@@ -728,7 +937,7 @@ fn prune_deps_units(
 ) -> io::Result<()> {
     let mut units: std::collections::HashMap<String, Vec<PathBuf>> =
         std::collections::HashMap::new();
-    let Some(entries) = open_real_dir(dir)? else {
+    let Some(entries) = read_real_dir(dir)? else {
         return Ok(());
     };
     for entry in entries {
@@ -737,7 +946,7 @@ fn prune_deps_units(
             units.entry(id.to_owned()).or_default().push(path);
         }
     }
-    for (id, files) in &units {
+    'units: for (id, files) in &units {
         if uplifted.contains(unit_hash(id)) {
             continue;
         }
@@ -754,19 +963,23 @@ fn prune_deps_units(
         tracing::debug!(unit = %id, "removing unit");
         let mut removed_any = false;
         for file in files {
-            if !delete_inside(target_dir, file) {
-                continue;
-            }
-            if let Some(len) = remove_path(file)? {
-                report.removed_bytes += len;
-                removed_any = true;
+            match target.delete(file) {
+                Ok(Some(len)) => {
+                    report.removed_bytes += len;
+                    removed_any = true;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    report.failures.push(failure(file, &e));
+                    continue 'units;
+                }
             }
         }
         // Only a unit this pass removed loses its fingerprint; one whose files were all already
         // gone is left to the orphan sweep.
         if removed_any {
             report.removed_units += 1;
-            remove_fingerprint(dir, id, target_dir);
+            remove_fingerprint(dir, id, target);
         }
     }
     Ok(())
@@ -775,7 +988,7 @@ fn prune_deps_units(
 /// Remove the `.fingerprint` dir next to `deps` of the unit with id `id`. Without the unit's
 /// files it describes nothing, and cargo rebuilds a unit that has no fingerprint. The dir is found
 /// by hash, since it carries the package name and `id` the crate name.
-fn remove_fingerprint(deps: &Path, id: &str, target_dir: &Path) {
+fn remove_fingerprint(deps: &Path, id: &str, target: &TargetDir) {
     let Some(fingerprints) = deps.parent().map(|profile| profile.join(".fingerprint")) else {
         return;
     };
@@ -785,35 +998,26 @@ fn remove_fingerprint(deps: &Path, id: &str, target_dir: &Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| unit_hash(n) == hash)
+            && let Err(e) = target.delete(&dir)
         {
-            if !delete_inside(target_dir, &dir) {
-                continue;
-            }
-            if let Err(e) = fs::remove_dir_all(&dir)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                tracing::debug!(dir = %dir.display(), "fingerprint dir not removed: {e}");
-            }
+            tracing::debug!(dir = %dir.display(), "fingerprint dir not removed: {e}");
         }
     }
 }
 
 fn prune_build_dirs(
     build: &Path,
-    target_dir: &Path,
+    target: &TargetDir,
     used: &HashSet<PathBuf>,
     uplifted: &HashSet<String>,
     unused_before: SystemTime,
     report: &mut UnitPruneReport,
 ) -> io::Result<()> {
-    let Some(entries) = open_real_dir(build)? else {
+    let Some(entries) = read_real_dir(build)? else {
         return Ok(());
     };
     for entry in entries {
         let dir = entry?.path();
-        if !delete_inside(target_dir, &dir) {
-            continue;
-        }
         if !dir.is_dir()
             || used.iter().any(|p| p.starts_with(&dir))
             || dir
@@ -831,14 +1035,13 @@ fn prune_build_dirs(
             continue;
         }
         tracing::debug!(dir = %dir.display(), "removing build-script dir");
-        let bytes = dir_size(&dir);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {
+        match target.delete(&dir) {
+            Ok(Some(bytes)) => {
                 report.removed_bytes += bytes;
                 report.removed_build_dirs += 1;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Ok(None) => {}
+            Err(e) => report.failures.push(failure(&dir, &e)),
         }
     }
     Ok(())
@@ -888,7 +1091,7 @@ fn last_touched(files: &[PathBuf]) -> io::Result<Option<SystemTime>> {
 /// A symlink is not opened. `deps`, `examples`, `build` and `.fingerprint` are reached through
 /// this, and following one would list whatever tree it points at. `Ok(None)` means the directory
 /// is missing or is a symlink.
-fn open_real_dir(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
+fn read_real_dir(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             tracing::debug!(dir = %dir.display(), "not followed: symlinked directory");
@@ -898,68 +1101,6 @@ fn open_real_dir(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-/// `true` when `path`'s parent resolves inside the canonical `target_dir`.
-///
-/// The last component is not resolved, so a symlink there is unlinked and not followed.
-/// A parent outside the target is skipped and logged.
-fn delete_inside(target_dir: &Path, path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        tracing::debug!(path = %path.display(), "skip delete: path has no parent");
-        return false;
-    };
-    match parent.canonicalize() {
-        Ok(resolved) if resolved.starts_with(target_dir) => true,
-        Ok(resolved) => {
-            tracing::debug!(
-                path = %path.display(),
-                parent = %resolved.display(),
-                "skip delete: parent resolves outside the target dir"
-            );
-            false
-        }
-        Err(e) => {
-            tracing::debug!(
-                path = %path.display(),
-                "skip delete: parent does not resolve inside the target dir: {e}"
-            );
-            false
-        }
-    }
-}
-
-/// Remove a unit's file, or a directory such as the `<name>-<hash>.dSYM` bundle rustc writes on
-/// macOS with `split-debuginfo = "packed"`. Returns the bytes freed, or `None` when it was already
-/// gone (a concurrent prune).
-fn remove_path(path: &Path) -> io::Result<Option<u64>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let (len, removed) = if meta.is_dir() {
-        (dir_size(path), fs::remove_dir_all(path))
-    } else {
-        (meta.len(), fs::remove_file(path))
-    };
-    match removed {
-        Ok(()) => Ok(Some(len)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn dir_size(dir: &Path) -> u64 {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => dir_size(&e.path()),
-            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
-        })
-        .sum()
 }
 
 #[cfg(test)]
@@ -1005,7 +1146,12 @@ mod tests {
 
         fn prune(&self, built: &[PathBuf]) -> PruneReport {
             let later = SystemTime::now() + Duration::from_secs(60);
-            prune_stale_executables(self.root.path(), built, later).unwrap()
+            prune_stale_executables(
+                self.root.path(),
+                &self.root.path().join("target"),
+                built,
+                later,
+            )
         }
 
         fn names(&self) -> Vec<String> {
@@ -1049,12 +1195,63 @@ mod tests {
         fs::remove_file(&exe).unwrap();
 
         let mut report = PruneReport::default();
-        let target = f.root.path().join("target").canonicalize().unwrap();
-        remove_with_siblings(&f.deps(), &exe, &target, &mut report).unwrap();
+        let target = TargetDir::open(&f.root.path().join("target"))
+            .unwrap()
+            .unwrap();
+        let deps = target.path().join("debug/deps");
+        let exe = deps.join(exe.file_name().unwrap());
+        remove_with_siblings(&deps, &exe, &target, &mut report).unwrap();
 
         assert_eq!(report.removed_executables, 0);
         assert_eq!(report.removed_files.len(), 2);
         assert!(f.names().is_empty());
+    }
+
+    #[test]
+    fn counts_a_removed_executable_when_a_sibling_delete_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new();
+        let exe = f.exe("it-00000000000000bb", CDN);
+        let locked = f.deps().join("it-00000000000000bb.dSYM/Contents");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("DWARF"), b"dwarf").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(locked.join("probe"), b"").is_ok() {
+            // Root ignores the mode.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let mut report = PruneReport::default();
+        let target = TargetDir::open(&f.root.path().join("target"))
+            .unwrap()
+            .unwrap();
+        let deps = target.path().join("debug/deps");
+        let exe = deps.join(exe.file_name().unwrap());
+        let result = remove_with_siblings(&deps, &exe, &target, &mut report);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(report.removed_executables, 1);
+        assert!(!exe.exists());
+    }
+
+    #[test]
+    fn a_cargo_lock_keeps_stale_executables() {
+        let f = Fixture::new();
+        f.source(CDN);
+        let current = f.exe("it-00000000000000aa", CDN);
+        let stale = f.exe("it-00000000000000bb", CDN);
+        let held = fs::File::create(f.deps().parent().unwrap().join(".cargo-lock")).unwrap();
+        held.lock().unwrap();
+
+        assert_eq!(
+            f.prune(std::slice::from_ref(&current)),
+            PruneReport::default()
+        );
+        assert!(stale.exists());
+        drop(held);
+        assert_eq!(f.prune(&[current]).removed_executables, 1);
     }
 
     #[test]
@@ -1089,7 +1286,12 @@ mod tests {
         f.exe("it-00000000000000bb", CDN);
 
         let keep_after = SystemTime::now() - Duration::from_secs(60);
-        let report = prune_stale_executables(f.root.path(), &[current], keep_after).unwrap();
+        let report = prune_stale_executables(
+            f.root.path(),
+            &f.root.path().join("target"),
+            &[current],
+            keep_after,
+        );
 
         assert_eq!(report, PruneReport::default());
     }
@@ -1112,7 +1314,12 @@ mod tests {
             .unwrap();
 
         let keep_after = now - Duration::from_secs(3600);
-        let report = prune_stale_executables(f.root.path(), &[current], keep_after).unwrap();
+        let report = prune_stale_executables(
+            f.root.path(),
+            &f.root.path().join("target"),
+            &[current],
+            keep_after,
+        );
 
         assert_eq!(report, PruneReport::default());
     }
@@ -1168,6 +1375,34 @@ mod tests {
     }
 
     #[test]
+    fn does_not_delete_executables_through_a_symlinked_target_triple() {
+        let f = Fixture::new();
+        f.source(CDN);
+        let current = f.exe("it-00000000000000aa", CDN);
+        let stale = f.exe("it-00000000000000bb", CDN);
+        let outside = TempDirBuilder::new().build();
+        fs::rename(
+            f.root.path().join("target/debug"),
+            outside.path().join("debug"),
+        )
+        .unwrap();
+        let triple = f.root.path().join("target/x86_64-unknown-linux-gnu");
+        std::os::unix::fs::symlink(outside.path(), &triple).unwrap();
+        let current = triple.join("debug/deps").join(current.file_name().unwrap());
+
+        let report = f.prune(&[current]);
+
+        assert!(
+            outside
+                .path()
+                .join("debug/deps")
+                .join(stale.file_name().unwrap())
+                .exists()
+        );
+        assert_eq!(report, PruneReport::default());
+    }
+
+    #[test]
     fn executable_stem_needs_a_sixteen_hex_hash_and_no_extension() {
         assert_eq!(
             executable_stem(Path::new("deps/it-0123456789abcdef")),
@@ -1208,6 +1443,29 @@ mod tests {
         assert!(current.exists());
         assert!(!f.deps().join("it-00000000000000bb").exists());
         assert!(rlib.exists());
+    }
+
+    #[test]
+    fn prune_recorded_keeps_a_hard_linked_plain_binary() {
+        let f = Fixture::new();
+        f.source(CDN);
+        let test = f.exe("gateway-00000000000000aa", CDN);
+        let bin = f.exe("gateway-00000000000000bb", CDN);
+        let target = f.root.path().join("target");
+        fs::hard_link(&bin, target.join("debug/gateway")).unwrap();
+        record_usage(&target, "test", &[test]).unwrap();
+
+        let report = prune_recorded(
+            f.root.path(),
+            &target,
+            SystemTime::now() + Duration::from_secs(60),
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(bin.exists());
+        assert_eq!(report.executables, PruneReport::default());
     }
 
     #[test]
@@ -1543,6 +1801,123 @@ mod tests {
             assert!(!old.exists());
             assert!(!t.fingerprints().join("my-gw-00000000000000bb").exists());
             assert!(recent.exists());
+        }
+
+        #[test]
+        fn an_unreadable_fingerprint_dir_does_not_stop_the_next_profile() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let used = t.lib("used-00000000000000aa", "used.rs", HOUR);
+            let old = t.lib("old-00000000000000bb", "old.rs", 48 * HOUR);
+            let release = t.target().join("release/deps");
+            fs::create_dir_all(&release).unwrap();
+            let release_used = release.join(used.file_name().unwrap());
+            let release_old = release.join(old.file_name().unwrap());
+            fs::copy(&used, &release_used).unwrap();
+            fs::copy(&old, &release_old).unwrap();
+            age_file(&release_old, 48 * HOUR);
+            t.record(&[used, release_used]);
+            fs::create_dir_all(t.fingerprints()).unwrap();
+            fs::set_permissions(t.fingerprints(), fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = fs::read_dir(t.fingerprints()).is_err();
+            let report = unreadable.then(|| t.prune());
+            fs::set_permissions(t.fingerprints(), fs::Permissions::from_mode(0o755)).unwrap();
+            // Root can read mode 000 directories.
+            if let Some(report) = report {
+                assert_eq!(report.removed_units, 1);
+                assert!(old.exists());
+                assert!(!release_old.exists());
+            }
+        }
+
+        #[test]
+        fn a_failed_unit_does_not_stop_the_next_unit_in_the_profile() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let used = t.lib("used-00000000000000aa", "used.rs", HOUR);
+            t.lib("old-00000000000000bb", "old.rs", 48 * HOUR);
+            // The deps unit fails before the pass reaches the examples unit.
+            let examples = t.target().join("debug/examples");
+            fs::create_dir_all(&examples).unwrap();
+            let next = examples.join("example-00000000000000cc");
+            fs::write(&next, b"example").unwrap();
+            age_file(&next, 48 * HOUR);
+            t.record(&[used]);
+            fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o555)).unwrap();
+            if fs::write(t.deps().join("probe"), b"").is_ok() {
+                // Root can write to a read-only directory.
+                fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+
+            let report = t.prune();
+            fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert!(!next.exists());
+            assert_eq!(report.removed_units, 1);
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(report.failures[0].contains("old-00000000000000bb"));
+        }
+
+        #[test]
+        fn a_failed_profile_does_not_stop_the_next_profile() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let used = t.lib("used-00000000000000aa", "used.rs", HOUR);
+            let old = t.lib("old-00000000000000bb", "old.rs", 48 * HOUR);
+            let release = t.target().join("release/deps");
+            fs::create_dir_all(&release).unwrap();
+            let release_used = release.join(used.file_name().unwrap());
+            let release_old = release.join(old.file_name().unwrap());
+            fs::copy(&used, &release_used).unwrap();
+            fs::copy(&old, &release_old).unwrap();
+            age_file(&release_old, 48 * HOUR);
+            t.record(&[used, release_used]);
+            // The closure is readable, but deletes in this profile fail.
+            fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o555)).unwrap();
+            if fs::write(t.deps().join("probe"), b"").is_ok() {
+                fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+            let report = t.prune();
+            fs::set_permissions(t.deps(), fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+            assert!(
+                report.failures[0].starts_with(
+                    t.target()
+                        .canonicalize()
+                        .unwrap()
+                        .join("debug")
+                        .to_str()
+                        .unwrap()
+                )
+            );
+            assert_eq!(report.removed_units, 1);
+            assert!(old.exists());
+            assert!(!release_old.exists());
+        }
+
+        #[test]
+        fn keeps_old_units_when_an_uplifted_fingerprint_is_unreadable() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let t = Target::new();
+            let bin = t.exe("gateway-00000000000000b1", 48 * HOUR);
+            fs::hard_link(&bin, t.target().join("debug/gateway")).unwrap();
+            t.fingerprint("gateway-00000000000000b1", "bin-gateway", 0xb1, &[]);
+            let old = t.lib("old-00000000000000e1", "crates/old/src/lib.rs", 48 * HOUR);
+            t.record(&[bin]);
+            let fingerprint = t
+                .fingerprints()
+                .join("gateway-00000000000000b1/bin-gateway");
+            fs::set_permissions(&fingerprint, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = fs::read(&fingerprint).is_err();
+            let report = unreadable.then(|| t.prune());
+            fs::set_permissions(&fingerprint, fs::Permissions::from_mode(0o644)).unwrap();
+            // Root can read mode 000 files.
+            if let Some(report) = report {
+                assert_eq!(report, UnitPruneReport::default());
+                assert!(old.exists());
+            }
         }
 
         #[test]

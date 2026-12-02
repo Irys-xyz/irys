@@ -1,6 +1,6 @@
 pub use crate::versions::ProtocolVersion;
 use crate::{
-    Arbitrary, H256, IrysPeerId, IrysSignature, RethPeerInfo, decode_address, encode_address,
+    H256, IrysPeerId, IrysSignature, RethPeerInfo, decode_address, encode_address,
     serialization::string_u64,
 };
 use crate::{IrysAddress, U256};
@@ -270,9 +270,8 @@ where
     size
 }
 
-#[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, Hash, Eq, PartialEq, Arbitrary,
-)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, Hash, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[serde(deny_unknown_fields)]
 pub struct PeerAddress {
     pub gossip: SocketAddr,

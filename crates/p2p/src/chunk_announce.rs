@@ -27,6 +27,10 @@ pub struct ChunkAnnounceLimits {
     pub max_backlog: usize,
     pub max_concurrent_fetches: usize,
     pub max_concurrent_serves: usize,
+    /// Concurrent chunk announcements allowed onto Actix's blocking pool.
+    /// Sized generously because each check reads only the small index row,
+    /// while still bounding blocking-pool queueing under bursts.
+    pub max_concurrent_announces: usize,
     /// Fixed claim lifetime, including queue residence and local recovery.
     pub claim_ttl: Duration,
     /// Network budget after acquiring an active slot; the HTTP timeout may be shorter.
@@ -52,6 +56,7 @@ impl Default for ChunkAnnounceLimits {
             max_backlog: 12,
             max_concurrent_fetches: 32,
             max_concurrent_serves: 16,
+            max_concurrent_announces: 128,
             claim_ttl: Duration::from_secs(300),
             fetch_timeout: Duration::from_secs(60),
             local_retry_delay: Duration::from_secs(8),
@@ -129,6 +134,7 @@ pub struct ChunkAnnounceState {
     broadcasts_attempted: AtomicU64,
     pub(crate) fetch_permits: Arc<Semaphore>,
     pub(crate) serve_permits: Arc<Semaphore>,
+    pub(crate) announce_permits: Arc<Semaphore>,
     /// Fetch tasks for live claims. `None` once `stop_fetches` has run.
     fetch_tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -157,6 +163,7 @@ impl ChunkAnnounceState {
             broadcasts_attempted: AtomicU64::new(0),
             fetch_permits: Arc::new(Semaphore::new(limits.max_concurrent_fetches)),
             serve_permits: Arc::new(Semaphore::new(limits.max_concurrent_serves)),
+            announce_permits: Arc::new(Semaphore::new(limits.max_concurrent_announces)),
             fetch_tasks: Mutex::new(Some(JoinSet::new())),
         }
     }
@@ -293,6 +300,27 @@ impl ChunkAnnounceState {
         };
         // The claims guard is dropped above; per_peer is locked only after.
         self.release_peer(&released);
+    }
+
+    /// `source` answered `RateLimited`. Rotate it to the back of the backlog
+    /// and promote the front backlog announcer into its active slot so a
+    /// waiting announcer gets a turn this round, while keeping `source`'s
+    /// reservation for later rounds. With an empty backlog `source` stays in
+    /// place.
+    pub(crate) fn source_rate_limited(&self, announcement: &ChunkAnnouncement, source: IrysPeerId) {
+        let Some(mut claim) = self.claims.get_mut(&ClaimKey::from(announcement)) else {
+            return;
+        };
+        let Some(position) = claim.sources.iter().position(|slot| *slot == source) else {
+            return;
+        };
+        let Some(next) = claim.backlog.pop_front() else {
+            return;
+        };
+        if let Some(slot) = claim.sources.get_mut(position) {
+            *slot = next;
+        }
+        claim.backlog.push_back(source);
     }
 
     /// Remove a claim and release every reservation it holds.
@@ -572,6 +600,67 @@ mod tests {
             None,
             "already tried this round"
         );
+    }
+
+    #[test]
+    fn a_rate_limited_source_rotates_to_backlog_and_keeps_reservation() {
+        let state = ChunkAnnounceState::with_limits(ChunkAnnounceLimits {
+            max_backlog: 2,
+            ..limits(10, 1, 1)
+        });
+        let announcement = claim(H256::random(), 0);
+        assert_eq!(
+            state.admit(&announcement, peer(1)),
+            AnnounceDecision::StartFetch
+        );
+        assert_eq!(
+            state.admit(&announcement, peer(2)),
+            AnnounceDecision::Joined
+        );
+        assert_eq!(
+            state.admit(&announcement, peer(3)),
+            AnnounceDecision::Joined
+        );
+        assert_eq!(state.sources(&announcement), vec![peer(1)]);
+        assert_eq!(state.backlog(&announcement), vec![peer(2), peer(3)]);
+
+        state.source_rate_limited(&announcement, peer(1));
+        assert_eq!(state.sources(&announcement), vec![peer(2)]);
+        assert_eq!(state.backlog(&announcement), vec![peer(3), peer(1)]);
+        assert_eq!(
+            state.next_source(&announcement, &[peer(1)]),
+            Some(peer(2)),
+            "promoted backlog announcer is tried in the same round"
+        );
+        // max_per_peer is 1: peer 1 still holds its reservation on this claim.
+        assert_eq!(
+            state.admit(&claim(H256::random(), 0), peer(1)),
+            AnnounceDecision::OverCapacity
+        );
+
+        // Rotating through every peer terminates the round once all are in `tried`.
+        state.source_rate_limited(&announcement, peer(2));
+        assert_eq!(
+            state.next_source(&announcement, &[peer(1), peer(2)]),
+            Some(peer(3))
+        );
+        state.source_rate_limited(&announcement, peer(3));
+        assert_eq!(state.sources(&announcement), vec![peer(1)]);
+        assert_eq!(
+            state.next_source(&announcement, &[peer(1), peer(2), peer(3)]),
+            None,
+            "already-tried peer is not re-asked in the same round"
+        );
+        // Next round (`tried` empty) asks peer 1 again.
+        assert_eq!(state.next_source(&announcement, &[]), Some(peer(1)));
+
+        // With an empty backlog, `source_rate_limited` keeps the source in place.
+        let solo_claim = claim(H256::random(), 0);
+        let solo_state = ChunkAnnounceState::with_limits(limits(10, 10, 1));
+        solo_state.admit(&solo_claim, peer(9));
+        solo_state.source_rate_limited(&solo_claim, peer(9));
+        assert_eq!(solo_state.sources(&solo_claim), vec![peer(9)]);
+        assert!(solo_state.backlog(&solo_claim).is_empty());
     }
 
     #[test]

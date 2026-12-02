@@ -1,14 +1,15 @@
 #![allow(clippy::manual_div_ceil, clippy::assign_op_pattern)]
 
-use crate::Arbitrary;
 use crate::ingress::IngressProof;
 use alloy_primitives::{FixedBytes, bytes};
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
+#[cfg(feature = "arbitrary")]
 use arbitrary::Unstructured;
 use bytes::Buf as _;
 use derive_more::Deref;
 use eyre::Error;
 use eyre::eyre;
+#[cfg(feature = "arbitrary")]
 use rand::RngCore as _;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
@@ -196,7 +197,8 @@ mod u256_le_be_to_from_tests {
 }
 
 // Manually implement Arbitrary for U256
-impl<'a> Arbitrary<'a> for U256 {
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for U256 {
     fn arbitrary(_u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let mut rng = rand::thread_rng();
         let mut bytes = [0_u8; 32]; // 32 bytes for 256 bits
@@ -279,7 +281,8 @@ impl H256 {
 }
 
 // Manually implement Arbitrary for H256
-impl<'a> Arbitrary<'a> for H256 {
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for H256 {
     fn arbitrary(_u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         Ok(Self::random())
     }
@@ -334,12 +337,12 @@ impl Decodable for H256 {
     Default,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Deref,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IngressProofsList(pub Vec<IngressProof>);
 
 impl From<Vec<IngressProof>> for IngressProofsList {
@@ -566,7 +569,8 @@ impl Decompress for H256 {
 /// A struct of [`Vec<u8>`] used for all `base64_url` encoded fields. This is
 /// used for large fields like proof chunk data.
 
-#[derive(Default, Debug, Clone, Eq, PartialEq, Arbitrary, RlpDecodable, RlpEncodable)]
+#[derive(Default, Debug, Clone, Eq, PartialEq, RlpDecodable, RlpEncodable)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Base64(pub Vec<u8>);
 
 impl std::fmt::Display for Base64 {
@@ -689,7 +693,8 @@ impl<'de> Deserialize<'de> for Base64 {
 // H256List Type
 //------------------------------------------------------------------------------
 /// A struct of [`Vec<H256>`] used for lists of [`Base64`] encoded hashes
-#[derive(Default, Clone, Eq, PartialEq, Arbitrary, RlpEncodable, RlpDecodable, Deref, Compact)]
+#[derive(Default, Clone, Eq, PartialEq, RlpEncodable, RlpDecodable, Deref, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct H256List(pub Vec<H256>);
 
 impl H256List {

@@ -9,7 +9,6 @@ use sha2::compress256;
 use sha2::digest::generic_array::GenericArray;
 use sha2::digest::typenum::U64;
 use sha2::{Digest as _, Sha256};
-use std::time::Duration;
 
 pub mod metrics;
 #[cfg(target_arch = "x86_64")]
@@ -485,10 +484,11 @@ pub trait MiningBroadcaster {
 /// This function may not accurately provide an iteration count for tests, or when many VDF threads are run at the same time
 /// to calibrate that, run multiple instances of this function at the same time and take the lowest value
 /// (this is particularly notable on Heterogenous CPUs, with some higher and some lower performance cores)
+#[cfg(any(test, feature = "test-utils"))]
 pub fn calibrate_vdf(runs: u64) -> u64 {
     // let precision_perc = 0.05;
     let mut config = irys_types::NodeConfig::testing().vdf();
-    let target_secs = Duration::from_secs(1).as_secs_f64();
+    let target_secs = std::time::Duration::from_secs(1).as_secs_f64();
 
     let mut seed: H256 = H256::zero();
     let mut checkpoints: Vec<H256> = vec![H256::default(); config.num_checkpoints_in_vdf_step];

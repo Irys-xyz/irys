@@ -48,6 +48,21 @@ const FAILED_HEADER_FETCH_CAPACITY: u64 = 10_000;
 /// Header fetches for pushed bodies above this number wait for a permit.
 const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 
+/// Spreads concurrent receivers' initial fetch delay across `[0.5x, 1.5x]` of
+/// `base` so peers that receive the same announcement simultaneously do not
+/// stampede the announcer's serve permits. A zero delay stays zero so fast
+/// deterministic tests remain immediate.
+fn jittered_fetch_delay(base: Duration) -> Duration {
+    use rand::Rng as _;
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let half_ms = base_ms / 2;
+    let max_ms = base_ms.saturating_add(half_ms);
+    Duration::from_millis(rand::thread_rng().gen_range(half_ms..=max_ms))
+}
+
 /// A fetched body answers a claim when it names the same chunk.
 /// `data_size` is not compared: the source stamps its live cached root
 /// size, which any later header can raise while that size is unconfirmed.
@@ -65,6 +80,10 @@ enum SourceOutcome {
     Held,
     /// The source had no usable body; a backlog announcer may take its slot.
     Failed,
+    /// The source answered `RateLimited`: rotate it to the back of the backlog
+    /// so a waiting announcer gets a turn this round while keeping the busy
+    /// source eligible for later rounds.
+    RateLimited,
     /// The body was valid but no row exists yet (parked, still committing);
     /// the source is not at fault. Try the next source.
     NextSource,
@@ -262,6 +281,7 @@ where
     /// row only after validating path, length, byte range and leaf hash,
     /// and commits it before replying. A DB error counts as not held, so
     /// the caller fetches rather than drops the chunk.
+    #[cfg(test)]
     pub(crate) fn chunk_is_held(&self, hash: &irys_types::ChunkPathHash) -> bool {
         match self.block_pool.db.view_cache_eyre(|tx| {
             Ok(irys_database::cached_chunk_by_chunk_path_hash(tx, hash)?.is_some())
@@ -274,6 +294,48 @@ where
         }
     }
 
+    /// Metadata-first possession check for `(data_root, tx_offset, hash)`.
+    /// Avoids decoding the 256 KiB chunk body when the small index row matches,
+    /// falling back to `CachedChunks` only on an index miss.
+    fn chunk_coords_are_held(
+        &self,
+        data_root: irys_types::DataRoot,
+        tx_offset: irys_types::TxChunkOffset,
+        hash: &irys_types::ChunkPathHash,
+    ) -> bool {
+        match self.block_pool.db.view_cache_eyre(|tx| {
+            irys_database::cached_chunk_is_held(tx, data_root, tx_offset, hash)
+        }) {
+            Ok(held) => held,
+            Err(error) => {
+                warn!(%error, chunk.path_hash = %hash, "chunk cache lookup failed");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn announcement_is_held(
+        &self,
+        announcement: &crate::wire_types::ChunkAnnouncement,
+    ) -> bool {
+        self.chunk_coords_are_held(
+            announcement.data_root,
+            announcement.tx_offset,
+            &announcement.chunk_path_hash,
+        )
+    }
+
+    /// "I have this chunk" from an authenticated peer, holding an announce
+    /// concurrency permit for the lifetime of the blocking job.
+    pub(crate) fn handle_chunk_announcement_with_permit(
+        self: &Arc<Self>,
+        announcer: IrysPeerId,
+        announcement: crate::wire_types::ChunkAnnouncement,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> GossipResult<()> {
+        self.handle_chunk_announcement(announcer, announcement)
+    }
+
     /// "I have this chunk" from an authenticated peer (design, receiving an
     /// announcement, steps 2-5).
     pub(crate) fn handle_chunk_announcement(
@@ -284,7 +346,7 @@ where
         use crate::chunk_announce::AnnounceDecision;
         self.chunk_announce.record_announcement();
         let key = GossipCacheKey::Chunk(announcement.chunk_path_hash);
-        if self.chunk_is_held(&announcement.chunk_path_hash) {
+        if self.announcement_is_held(&announcement) {
             crate::metrics::record_chunk_announcement_received("held");
             return self.cache.record_seen(announcer, key);
         }
@@ -322,8 +384,11 @@ where
     async fn run_chunk_fetch(self: Arc<Self>, guard: crate::chunk_announce::ClaimGuard) {
         let claim = *guard.announcement();
         let limits = self.chunk_announce.limits();
+        let initial_delay = jittered_fetch_delay(Duration::from_millis(
+            self.config.node_config.p2p_gossip.chunk_fetch_delay_ms,
+        ));
         let delays = [
-            Duration::from_millis(self.config.node_config.p2p_gossip.chunk_fetch_delay_ms),
+            initial_delay,
             limits.later_round_delays[0],
             limits.later_round_delays[1],
         ];
@@ -360,7 +425,7 @@ where
             while self.chunk_announce.is_arriving(&hash) {
                 tokio::time::sleep(poll).await;
             }
-            if self.chunk_is_held(&hash) {
+            if self.announcement_is_held(claim) {
                 return true;
             }
             // Local pressure preserves the source; the fixed claim lifetime bounds recovery.
@@ -369,6 +434,9 @@ where
                 match self.fetch_from_source(claim, source).await {
                     SourceOutcome::Held => return true,
                     SourceOutcome::Failed => self.chunk_announce.source_failed(claim, source),
+                    SourceOutcome::RateLimited => {
+                        self.chunk_announce.source_rate_limited(claim, source);
+                    }
                     SourceOutcome::NextSource => {}
                     SourceOutcome::RetryLocal => {
                         let _phase = crate::metrics::ChunkFetchPhase::start("cooldown");
@@ -380,7 +448,7 @@ where
                 tried.push(source);
             }
         }
-        self.chunk_is_held(&hash)
+        self.announcement_is_held(claim)
     }
 
     async fn fetch_from_source(
@@ -389,7 +457,7 @@ where
         source: IrysPeerId,
     ) -> SourceOutcome {
         let hash = claim.chunk_path_hash;
-        if self.chunk_is_held(&hash) {
+        if self.announcement_is_held(claim) {
             return SourceOutcome::Held;
         }
         let Some(peer) = self.peer_list.peer_by_id(&source) else {
@@ -406,7 +474,7 @@ where
             return SourceOutcome::Stopped;
         };
         // A push or another source may have committed the row during the wait.
-        if self.chunk_is_held(&hash) {
+        if self.announcement_is_held(claim) {
             return SourceOutcome::Held;
         }
         let fetched = {
@@ -423,6 +491,17 @@ where
         };
         let body = match fetched {
             Ok(Some(body)) => body,
+            // Transient serve-permit saturation on the remote peer: rotate to
+            // the back of the backlog so waiting announcers get tried in this
+            // round while keeping this source eligible for later rounds.
+            Err(GossipError::RateLimited) => {
+                debug!(
+                    peer = ?source,
+                    chunk.path_hash = %hash,
+                    "chunk fetch source rate limited; rotating to backlog for next round"
+                );
+                return SourceOutcome::RateLimited;
+            }
             Ok(None) | Err(_) => return SourceOutcome::Failed,
         };
         if !body_matches_claim(&body, claim)
@@ -439,7 +518,7 @@ where
             self.ingest_fetched_chunk(body).await
         };
         // Possession, not the ingest reply, decides success.
-        if self.chunk_is_held(&hash) {
+        if self.announcement_is_held(claim) {
             self.chunk_announce.record_fetch_body();
             crate::metrics::record_chunk_body_received("fetch");
             if let Err(error) = self.cache.record_seen(source, GossipCacheKey::Chunk(hash)) {
@@ -459,8 +538,9 @@ where
         use irys_actors::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
         let limits = self.chunk_announce.limits();
         let attempts = limits.overload_backoff.len() + 1;
+        let hash = chunk.chunk_path_hash();
         for attempt in 0..attempts {
-            if self.chunk_is_held(&chunk.chunk_path_hash()) {
+            if self.chunk_coords_are_held(chunk.data_root, chunk.tx_offset, &hash) {
                 return FetchedIngest::Settled;
             }
             let reply = tokio::time::timeout(
@@ -493,13 +573,11 @@ where
 
     /// Serve an announced chunk from the local chunk cache. `data_size` comes
     /// from local `CachedDataRoots`; a hash mismatch or reclaimed body is `None`.
-    pub(crate) fn handle_chunk_fetch(
+    pub(crate) fn handle_chunk_fetch_with_permit(
         &self,
         request: &crate::wire_types::ChunkAnnouncement,
+        _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> GossipResult<Option<UnpackedChunk>> {
-        let Ok(_permit) = Arc::clone(&self.chunk_announce.serve_permits).try_acquire_owned() else {
-            return Err(GossipError::RateLimited);
-        };
         let chunk_size = self.config.consensus.chunk_size;
         let cached = self
             .block_pool
@@ -3492,5 +3570,22 @@ mod tests {
         let mut c = claim;
         c.chunk_path_hash = H256::random();
         assert!(!body_matches_claim(&chunk, &c));
+    }
+
+    #[test]
+    fn jittered_fetch_delay_preserves_zero_and_bounds_nonzero() {
+        use super::jittered_fetch_delay;
+        use std::time::Duration;
+
+        assert_eq!(jittered_fetch_delay(Duration::ZERO), Duration::ZERO);
+
+        let base = Duration::from_millis(500);
+        for _ in 0..100 {
+            let delay = jittered_fetch_delay(base);
+            assert!(
+                delay >= Duration::from_millis(250) && delay <= Duration::from_millis(750),
+                "unexpected jittered delay: {delay:?}"
+            );
+        }
     }
 }

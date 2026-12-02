@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
     Hash,
     Serialize,
     Deserialize,
-    arbitrary::Arbitrary,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CommitmentTransactionMetadata {
     /// Height of the block where this transaction was first included in the commitment ledger
     pub included_height: Option<u64>,
@@ -64,9 +64,9 @@ impl CommitmentTransactionMetadata {
     Hash,
     Serialize,
     Deserialize,
-    arbitrary::Arbitrary,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DataTransactionMetadata {
     /// Height of the block where this transaction was first included in the Submit ledger
     pub included_height: Option<u64>,
