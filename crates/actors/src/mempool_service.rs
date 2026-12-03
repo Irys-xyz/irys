@@ -1172,7 +1172,21 @@ impl AtomicMempoolState {
         &self,
         tx: &DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
-        self.write().await?.insert_tx_and_mark_valid(tx)
+        self.insert_tx_and_mark_valid_with_funding(tx, true).await
+    }
+
+    /// Inserts tx into the mempool and marks it as recently valid, recording whether its
+    /// funding was verified on the canonical chain. Unverified transactions cannot evict
+    /// existing entries when the mempool is at capacity, and are evicted ahead of funded
+    /// transactions regardless of claimed `term_fee`.
+    pub async fn insert_tx_and_mark_valid_with_funding(
+        &self,
+        tx: &DataTransactionHeader,
+        funding_verified: bool,
+    ) -> Result<(), TxIngressError> {
+        self.write()
+            .await?
+            .insert_tx_and_mark_valid_with_funding(tx, funding_verified)
     }
 
     pub async fn all_valid_commitment_txs_cloned(
@@ -1232,10 +1246,38 @@ impl AtomicMempoolState {
         match self.write().await {
             Ok(mut g) => {
                 g.valid_submit_ledger_tx.remove(tx_id);
+                g.unfunded_submit_txs.remove(tx_id);
             }
             Err(e) => warn!(
                 ?e,
                 "Mempool write lock contention; skipping remove_valid_submit_ledger_tx"
+            ),
+        }
+    }
+
+    /// Drops unconfirmed data transactions that failed canonical funding checks during
+    /// block selection, freeing their mempool slots while keeping `recent_valid_tx` intact
+    /// so identical unfunded gossip payloads are not immediately re-admitted.
+    pub async fn remove_unfunded_submit_txs(&self, tx_ids: &[H256]) {
+        if tx_ids.is_empty() {
+            return;
+        }
+        match self.write().await {
+            Ok(mut g) => {
+                for tx_id in tx_ids {
+                    let is_unconfirmed = g
+                        .valid_submit_ledger_tx
+                        .get(tx_id)
+                        .is_some_and(|tx| tx.metadata().included_height.is_none());
+                    if is_unconfirmed {
+                        g.valid_submit_ledger_tx.remove(tx_id);
+                        g.unfunded_submit_txs.remove(tx_id);
+                    }
+                }
+            }
+            Err(e) => warn!(
+                ?e,
+                "Mempool write lock contention; skipping remove_unfunded_submit_txs"
             ),
         }
     }
@@ -1454,6 +1496,7 @@ impl AtomicMempoolState {
         };
         for txid in submit_tx_ids {
             guard.valid_submit_ledger_tx.remove(txid);
+            guard.unfunded_submit_txs.remove(txid);
             guard.recent_valid_tx.pop(txid);
         }
     }
@@ -1920,6 +1963,10 @@ impl AtomicMempoolState {
 pub struct MempoolState {
     /// bounded map with manual capacity enforcement
     pub valid_submit_ledger_tx: HashMap<H256, DataTransactionHeader>,
+    /// Subset of `valid_submit_ledger_tx` whose canonical-chain funding was NOT verified on ingress
+    /// (e.g., fork-relative gossiped transactions). These entries cannot evict existing mempool
+    /// entries and are always evicted before funded transactions regardless of claimed `term_fee`.
+    pub unfunded_submit_txs: HashSet<H256>,
     pub max_submit_txs: usize,
     /// bounded map with manual capacity enforcement
     pub valid_commitment_tx: HashMap<IrysAddress, Vec<CommitmentTransaction>>,
@@ -1945,6 +1992,7 @@ pub fn create_state(
     let max_pending_pledge_items = config.max_pending_pledge_items;
     MempoolState {
         valid_submit_ledger_tx: HashMap::new(),
+        unfunded_submit_txs: HashSet::new(),
         max_submit_txs: config.max_valid_submit_txs,
         valid_commitment_tx: HashMap::new(),
         max_commitment_addresses: config.max_valid_commitment_addresses,
@@ -1960,12 +2008,28 @@ pub fn create_state(
 }
 
 impl MempoolState {
-    /// Insert data tx with bounds enforcement.
-    /// Evicts lowest fee tx if at capacity.
+    /// Insert a funding-verified data tx with bounds enforcement.
+    /// Evicts lowest fee tx if at capacity (preferring unfunded txs first).
     /// Returns error only if capacity is exceeded and no transaction can be evicted.
     pub fn bounded_insert_data_tx(
         &mut self,
         tx: DataTransactionHeader,
+    ) -> Result<(), TxIngressError> {
+        self.bounded_insert_data_tx_with_funding(tx, true)
+    }
+
+    /// Insert data tx with bounds enforcement and funding-aware eviction policy.
+    ///
+    /// - When `funding_verified == false` (e.g., a gossiped tx whose signer is unfunded on the
+    ///   canonical chain), the tx is admitted only if there is spare capacity; it can never evict
+    ///   existing transactions by claiming an arbitrary `term_fee`.
+    /// - When `funding_verified == true` and the pool is at capacity, any unfunded tx is evicted
+    ///   first regardless of its claimed `term_fee`; only when all resident txs are funded does
+    ///   standard lowest-`user_fee` eviction apply.
+    pub fn bounded_insert_data_tx_with_funding(
+        &mut self,
+        tx: DataTransactionHeader,
+        funding_verified: bool,
     ) -> Result<(), TxIngressError> {
         use std::collections::hash_map::Entry;
 
@@ -1977,13 +2041,37 @@ impl MempoolState {
             let merged_metadata = entry.get().metadata().merge(tx.metadata());
             let mut new_tx = tx;
             new_tx.set_metadata(merged_metadata);
+            if funding_verified {
+                self.unfunded_submit_txs.remove(&new_tx.id);
+            }
             entry.insert(new_tx);
             return Ok(());
         }
 
-        // If at capacity, evict lowest fee tx
+        // If at capacity, enforce funding-aware eviction
         if self.valid_submit_ledger_tx.len() >= self.max_submit_txs {
-            if let Some((evict_id, evicted_fee)) = self.find_lowest_fee_data_tx() {
+            if !funding_verified {
+                warn!(
+                    new.tx_id = ?tx.id,
+                    new.fee = ?tx.user_fee(),
+                    "Rejecting unfunded gossip tx: mempool full"
+                );
+                return Err(TxIngressError::MempoolFull(
+                    "Mempool full and transaction is not funded on canonical chain".to_string(),
+                ));
+            }
+
+            if let Some((evict_id, evicted_fee)) = self.find_lowest_fee_unfunded_data_tx() {
+                self.valid_submit_ledger_tx.remove(&evict_id);
+                self.unfunded_submit_txs.remove(&evict_id);
+                warn!(
+                    evicted.tx_id = ?evict_id,
+                    evicted.fee = ?evicted_fee,
+                    new.tx_id = ?tx.id,
+                    new.fee = ?tx.user_fee(),
+                    "Mempool full: evicted unfunded data tx for funded tx"
+                );
+            } else if let Some((evict_id, evicted_fee)) = self.find_lowest_fee_data_tx() {
                 let new_fee = tx.user_fee();
                 // Only evict if new tx has higher fee
                 if new_fee <= evicted_fee {
@@ -1999,6 +2087,7 @@ impl MempoolState {
                 }
 
                 self.valid_submit_ledger_tx.remove(&evict_id);
+                self.unfunded_submit_txs.remove(&evict_id);
                 warn!(
                     evicted.tx_id = ?evict_id,
                     evicted.fee = ?evicted_fee,
@@ -2013,8 +2102,26 @@ impl MempoolState {
             }
         }
 
-        self.valid_submit_ledger_tx.insert(tx.id, tx);
+        let tx_id = tx.id;
+        self.valid_submit_ledger_tx.insert(tx_id, tx);
+        if funding_verified {
+            self.unfunded_submit_txs.remove(&tx_id);
+        } else {
+            self.unfunded_submit_txs.insert(tx_id);
+        }
         Ok(())
+    }
+
+    /// Find lowest fee unfunded data transaction for eviction.
+    /// Returns (tx_id, fee) tuple. Ties are broken by tx id for determinism.
+    fn find_lowest_fee_unfunded_data_tx(&self) -> Option<(H256, BoundedFee)> {
+        self.unfunded_submit_txs
+            .iter()
+            .filter_map(|id| self.valid_submit_ledger_tx.get(id).map(|tx| (id, tx)))
+            .min_by(|(id_a, tx_a), (id_b, tx_b)| {
+                BoundedFee::cmp_fee_then_id((&tx_a.user_fee(), id_a), (&tx_b.user_fee(), id_b))
+            })
+            .map(|(id, wrapped_tx)| (*id, wrapped_tx.user_fee()))
     }
 
     /// Find lowest fee data transaction for eviction.
@@ -2139,6 +2246,7 @@ impl MempoolState {
     pub fn batch_prune_data_txs(&mut self, expired: &[(H256, H256)]) {
         for &(tx_id, anchor) in expired {
             self.valid_submit_ledger_tx.remove(&tx_id);
+            self.unfunded_submit_txs.remove(&tx_id);
             warn!(
                 "Tx {} is invalid: {:?}",
                 &tx_id,
@@ -2184,7 +2292,16 @@ impl MempoolState {
         &mut self,
         tx: &DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
-        self.bounded_insert_data_tx(tx.clone())?;
+        self.insert_tx_and_mark_valid_with_funding(tx, true)
+    }
+
+    /// Inserts tx into the mempool with funding status and marks it as recently valid.
+    pub fn insert_tx_and_mark_valid_with_funding(
+        &mut self,
+        tx: &DataTransactionHeader,
+        funding_verified: bool,
+    ) -> Result<(), TxIngressError> {
+        self.bounded_insert_data_tx_with_funding(tx.clone(), funding_verified)?;
         self.recent_valid_tx.put(tx.id, ());
         Ok(())
     }
@@ -2908,6 +3025,7 @@ mod bounded_mempool_tests {
     ) -> MempoolState {
         MempoolState {
             valid_submit_ledger_tx: HashMap::new(),
+            unfunded_submit_txs: HashSet::new(),
             max_submit_txs: max_data,
             valid_commitment_tx: HashMap::new(),
             max_commitment_addresses: max_addresses,
@@ -2986,6 +3104,105 @@ mod bounded_mempool_tests {
         assert!(state.valid_submit_ledger_tx.contains_key(&tx2.id));
         assert!(state.valid_submit_ledger_tx.contains_key(&tx3.id));
         assert!(!state.valid_submit_ledger_tx.contains_key(&tx_low_fee.id));
+    }
+
+    #[test]
+    fn test_unfunded_data_tx_cannot_evict_funded_tx_regardless_of_fee() {
+        let mut state = create_test_mempool_state(2, 10, 10);
+
+        let funded_a = create_test_data_tx(100);
+        let funded_b = create_test_data_tx(200);
+        let unfunded_whale = create_test_data_tx(u64::MAX);
+
+        state
+            .bounded_insert_data_tx_with_funding(funded_a.clone(), true)
+            .unwrap();
+        state
+            .bounded_insert_data_tx_with_funding(funded_b.clone(), true)
+            .unwrap();
+
+        let result = state.bounded_insert_data_tx_with_funding(unfunded_whale.clone(), false);
+        assert!(
+            matches!(result, Err(TxIngressError::MempoolFull(_))),
+            "unfunded gossip tx must not evict funded txs; got {result:?}"
+        );
+        assert_eq!(state.valid_submit_ledger_tx.len(), 2);
+        assert!(state.valid_submit_ledger_tx.contains_key(&funded_a.id));
+        assert!(state.valid_submit_ledger_tx.contains_key(&funded_b.id));
+        assert!(
+            !state
+                .valid_submit_ledger_tx
+                .contains_key(&unfunded_whale.id)
+        );
+        assert!(state.unfunded_submit_txs.is_empty());
+    }
+
+    #[test]
+    fn test_funded_data_tx_evicts_unfunded_tx_regardless_of_claimed_fee() {
+        let mut state = create_test_mempool_state(2, 10, 10);
+
+        // Attacker fills spare capacity with unfunded gossip txs claiming huge term_fee.
+        let unfunded_a = create_test_data_tx(10_000_000);
+        let unfunded_b = create_test_data_tx(20_000_000);
+        state
+            .bounded_insert_data_tx_with_funding(unfunded_a.clone(), false)
+            .unwrap();
+        state
+            .bounded_insert_data_tx_with_funding(unfunded_b.clone(), false)
+            .unwrap();
+
+        // Another unfunded tx cannot churn the pool when at capacity.
+        let unfunded_c = create_test_data_tx(30_000_000);
+        assert!(matches!(
+            state.bounded_insert_data_tx_with_funding(unfunded_c, false),
+            Err(TxIngressError::MempoolFull(_))
+        ));
+
+        // An honest funded tx with a modest fee evicts the lowest-fee unfunded tx immediately.
+        let honest_funded = create_test_data_tx(50);
+        state
+            .bounded_insert_data_tx_with_funding(honest_funded.clone(), true)
+            .unwrap();
+        assert_eq!(state.valid_submit_ledger_tx.len(), 2);
+        assert!(state.valid_submit_ledger_tx.contains_key(&honest_funded.id));
+        assert!(!state.valid_submit_ledger_tx.contains_key(&unfunded_a.id));
+        assert!(!state.unfunded_submit_txs.contains(&unfunded_a.id));
+        assert!(state.unfunded_submit_txs.contains(&unfunded_b.id));
+        assert!(!state.unfunded_submit_txs.contains(&honest_funded.id));
+    }
+
+    #[tokio::test]
+    async fn test_remove_unfunded_submit_txs_drops_only_unconfirmed() {
+        let state = AtomicMempoolState::new(create_test_mempool_state(4, 10, 10));
+
+        let unconfirmed_unfunded = create_test_data_tx(500);
+        let mut confirmed_tx = create_test_data_tx(600);
+        confirmed_tx.metadata_mut().included_height = Some(10);
+
+        state
+            .insert_tx_and_mark_valid_with_funding(&unconfirmed_unfunded, false)
+            .await
+            .unwrap();
+        state
+            .insert_tx_and_mark_valid_with_funding(&confirmed_tx, true)
+            .await
+            .unwrap();
+
+        state
+            .remove_unfunded_submit_txs(&[unconfirmed_unfunded.id, confirmed_tx.id])
+            .await;
+
+        let guard = state.read().await.unwrap();
+        assert!(
+            !guard
+                .valid_submit_ledger_tx
+                .contains_key(&unconfirmed_unfunded.id)
+        );
+        assert!(!guard.unfunded_submit_txs.contains(&unconfirmed_unfunded.id));
+        // Still tracked in recent_valid_tx so identical unfunded gossip isn't immediately re-admitted.
+        assert!(guard.recent_valid_tx.contains(&unconfirmed_unfunded.id));
+        // Confirmed tx is never dropped by selector cleanup.
+        assert!(guard.valid_submit_ledger_tx.contains_key(&confirmed_tx.id));
     }
 
     // ========================================================================
@@ -3169,6 +3386,7 @@ mod test_helpers {
     pub(super) fn empty_mempool_state() -> MempoolState {
         MempoolState {
             valid_submit_ledger_tx: HashMap::new(),
+            unfunded_submit_txs: HashSet::new(),
             max_submit_txs: 100,
             valid_commitment_tx: HashMap::new(),
             max_commitment_addresses: 100,
