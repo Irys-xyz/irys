@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796276974998,
+  "lastUpdate": 1796310334868,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25963,6 +25963,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000098,
             "range": "± 0.000006",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "69c81d8998e02355ced1568584cc5a4c63efade9",
+          "message": "build: make test builds reusable across worktrees, and shrink test executables (#1877)\n\n* test: read CARGO_MANIFEST_DIR at run time\n\n`env!(\"CARGO_MANIFEST_DIR\")` compiles the checkout path into the output,\nso the build cache (kache) keeps that unit local to one worktree.\ntesting-utils' `pub const CARGO_MANIFEST_DIR` was linked into nearly\nevery test binary.\n\n- testing-utils: `workspace_root()` finds the nearest ancestor with\n  `Cargo.lock` of CARGO_MANIFEST_DIR (or of the current directory), and\n  warns once if there is none. `tmp_base_dir()` uses it. The constant is\n  removed. The p2p fixtures and multiversion-tests use it too.\n- xtask: `util::workspace_root()` does the same search, so the xtask\n  binary also works when run directly. failures.rs uses it in place of\n  its own copy.\n- The types config tests and data-tree read CARGO_MANIFEST_DIR at run\n  time. cargo test, nextest and `cargo xtask` set it.\n\n* build: fixed SOURCE_DATE_EPOCH and a path map for jemalloc\n\nTwo build inputs changed the cache key in each worktree or on each\nbuild. `.cargo/config.toml` [env]:\n\n- `SOURCE_DATE_EPOCH = \"0\"`: reth-node-core's vergen build stamp\n  otherwise changed the key of the whole reth graph on every\n  build-script run. Dockerfile.release already sets the same value. A\n  value already in the environment still wins.\n- `EXTRA_CFLAGS = \"-ffile-prefix-map=$(CURDIR)=.\"`: read only by\n  jemalloc's configure. jemalloc always builds with -g3 in OUT_DIR, so\n  its debug info recorded the per-checkout path, and every executable\n  that links it got a new key in each worktree. make expands $(CURDIR)\n  to the build directory.\n\n* build: link jemalloc only into the irys binary\n\nThe irys binary set its global allocator through `reth-cli-util/jemalloc`.\nreth depends on reth-cli-util, so with the feature on, every binary that\ndepends on reth linked jemalloc, test binaries included.\n\nirys-node now depends on tikv-jemallocator directly (unix only, as\nbefore). jemalloc stays the allocator of every irys build, with no\nfeature to pass. `cargo test` does not build irys-node, so no test binary\nlinks jemalloc.\n\n* test: fewer and smaller test executables\n\n- Integration tests are one `tests/integration` binary per crate\n  (actors 5 -> 2, types 6 -> 1, domain and data-tree 2 -> 1; chain's\n  single file moves too, for one layout). Each `tests/*.rs` file linked\n  the crate graph again. The actors cache commit metric test keeps its\n  own binary: it sets the process-global meter provider.\n- In one binary, `cargo test` runs the tests of all modules in one\n  process, so the actors tests no longer set RUST_LOG at run time.\n- Bins and libs with no tests set `test = false`.\n- Dependencies have no debug info in dev builds. Their debug info was\n  most of each test binary's (irys_chain_tests: 310M of debug sections\n  before, 74M after). heap-profile keeps full debug info for heaptrack.\n\n`cargo test --workspace --no-run` went from 60 executables to 39.\n\n* docs: build cache rules, and scripts to find what makes a worktree recompile\n\ndocs/99-reference/08-build-cache.md has the rules that keep builds\nreusable across worktrees, the parts of kache's keys that matter, the\ndiagnosis steps, and the fixes already in place.\n\nWith these rules, a second fresh worktree builds\n`cargo test --workspace --no-run` in about 20s instead of 21 min. Only\n3 build-script runs compile; every other unit comes from the cache.\n\nscripts/build-cache/:\n- cross-worktree-check.sh: builds in two fresh worktrees with the\n  current changes and lists what the second compiled.\n- key-diff.sh: diffs one crate's kache key inputs between two checkouts.\n- scan-paths.sh: finds static libraries and executables that contain the\n  checkout path.\n- kache-events.py: summarises kache's events for one checkout.\n\nAGENTS.md points to the doc.\n\n* test(xtask): build test targets only in xtask test and flaky\n\n`--lib` and `--bins` select every lib and bin, including targets with\n`test = false`, so `xtask test` built 11 test executables that run no\ntests. One was the `irys` binary, which links jemalloc. `--tests` alone\nkeeps every target that has tests, and still leaves out the benches.\n`xtask clippy` still builds all targets, so examples and benches still\ncompile in CI.\n\nflaky uses the same target set as `xtask test`, so it changes too.\n\n* chore: move env source_date_epoch comment",
+          "timestamp": "2026-12-03T14:43:53Z",
+          "tree_id": "befc92aec5733d83b0e67fcc50f0f1208b5e149b",
+          "url": "https://github.com/Irys-xyz/irys/commit/69c81d8998e02355ced1568584cc5a4c63efade9"
+        },
+        "date": 1796310333197,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010042,
+            "range": "± 0.000914",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078484,
+            "range": "± 0.001818",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.790867,
+            "range": "± 0.071491",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.195575,
+            "range": "± 0.053185",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065437,
+            "range": "± 0.000389",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.645425,
+            "range": "± 7.362454",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 865.798527,
+            "range": "± 40.065184",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091721,
+            "range": "± 0.00005",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 918.238634,
+            "range": "± 4.029498",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1205.544848,
+            "range": "± 3.821959",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027791,
+            "range": "± 0.001232",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.122015,
+            "range": "± 0.575822",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.89594,
+            "range": "± 1.377272",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
+            "range": "± 0.000004",
             "unit": "ms/iter"
           }
         ]
