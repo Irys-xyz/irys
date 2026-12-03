@@ -253,6 +253,12 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
                 reward_address,
             )
             .await?;
+        let Some(captured_post_parent_steps) = self
+            .capture_post_parent_steps(&prev_block_header, solution)
+            .await?
+        else {
+            return Ok(None);
+        };
         let block_result = self
             .produce_block_without_broadcasting(
                 solution,
@@ -264,7 +270,7 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
                 &prev_block_ema_snapshot,
                 final_treasury,
                 reward_address,
-                None,
+                captured_post_parent_steps,
             )
             .await?;
         Ok(block_result.map(|(block, stats)| (block, stats, eth_built_payload)))

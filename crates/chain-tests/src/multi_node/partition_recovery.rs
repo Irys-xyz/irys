@@ -617,7 +617,7 @@ async fn post_tx_with_chunks(
 
 /// End-to-end: a deep reorg that crosses a VDF reset boundary must heal the
 /// minority node's in-place-poisoned seed buffer via the
-/// `maybe_reanchor_vdf_after_reorg` gate → `apply_reanchor` path, so the node
+/// `maybe_reanchor_vdf_after_reorg` gate → `heal_tail` path, so the node
 /// converges to canonical AND keeps mining blocks the network accepts.
 ///
 /// A heavy, full-stack, multi-node spec (two nodes, packing, autonomous mining
@@ -626,7 +626,7 @@ async fn post_tx_with_chunks(
 /// divergence window at real step pacing), and `spiky_` caps how many
 /// CPU-spiking tests run beside it. The re-anchor mechanism is also covered
 /// deterministically by faster unit tests (`handle_reanchored` recall-range
-/// rebuild, `apply_reanchor` incl. multi-boundary tail recomputation, the
+/// rebuild, `heal_tail` incl. multi-boundary tail recomputation, the
 /// `first_divergent_boundary` tests, the loop's reset-seed self-healing tests,
 /// the fast-forward generation-drop test, and the heal-aware
 /// `wait_for_step_or_suspect` stall tests); this spec proves the pieces compose
@@ -815,7 +815,7 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
     );
 
     // Guard against a trivial pass: the re-anchor generation only bumps when
-    // `apply_reanchor` returns `Healed`, so a non-zero generation is direct
+    // `heal_tail` returns `Healed`, so a non-zero generation is direct
     // evidence the gate → heal path executed on genesis (a reorg that missed the
     // boundary would leave the buffer un-poisoned and pass every other assert).
     // The heal lands asynchronously on the VDF thread's next loop iteration, so

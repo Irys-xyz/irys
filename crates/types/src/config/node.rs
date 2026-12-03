@@ -1555,12 +1555,12 @@ pub struct VdfNodeConfig {
     /// trip as a local-infrastructure failure ("never mislabel a block as
     /// Valid or Invalid"; see design/docs/vdf-validation-stall-detection.md)
     /// and panic the process so the supervisor restarts it clean:
-    ///   1. `wait_for_step` — `ensure_vdf_is_valid` calls it once at the start
-    ///      (waiting for the previous VDF step) and once at the end (waiting
-    ///      for `global_step` to reach the block's `global_step_number` after
-    ///      all batches have been enqueued). A `WaitForStepError::Stalled`
-    ///      from either site panics the validation task.
-    ///   2. `fast_forward_validated_steps` — per-step send timeout (and the
+    ///   1. `wait_for_step_or_suspect` / `wait_for_step_or_reanchor_on_branch` —
+    ///      `ensure_vdf_is_valid` calls them at Stage A (waiting for the parent's
+    ///      last step) and Stage E (waiting for `global_step` to reach the block's
+    ///      `global_step_number` after all batches have been enqueued). A
+    ///      `WaitForStepError::Stalled` from either site panics the validation task.
+    ///   2. `VdfFastForwardSender::send_batch` — per-step send timeout (and the
     ///      receiver-closed arm) into the bounded `vdf_fast_forward` channel.
     ///      A consumer that stays stuck for this long, or has dropped the
     ///      receiver, panics — see the call site for why.

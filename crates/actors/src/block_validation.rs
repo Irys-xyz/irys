@@ -1540,15 +1540,6 @@ mod recall_range_error_tests {
     use super::*;
 
     #[test]
-    fn recall_range_error_is_internal() {
-        let steps_err = RecallRangeError::StepsUnavailable(eyre::eyre!("steps missing"));
-        assert!(steps_err.is_internal(), "StepsUnavailable must be internal");
-
-        let mismatch_err = RecallRangeError::Mismatch(eyre::eyre!("range mismatch"));
-        assert!(!mismatch_err.is_internal(), "Mismatch must not be internal");
-    }
-
-    #[test]
     fn validation_error_recall_range_steps_unavailable_is_soft_internal() {
         let err = ValidationError::RecallRangeStepsUnavailable("no steps".into());
         assert_eq!(err.classify(), ErrorClass::SoftInternal);
@@ -3938,15 +3929,6 @@ pub enum RecallRangeError {
     /// Consensus mismatch — peer-attributable.
     #[error("recall range mismatch: {0}")]
     Mismatch(eyre::Report),
-}
-
-impl RecallRangeError {
-    /// Returns `true` when the error reflects a local node-side condition
-    /// (missing ancestry, DB read error, or worker join failure) rather than a
-    /// peer-attributable defect.
-    pub fn is_internal(&self) -> bool {
-        matches!(self, Self::StepsUnavailable(_) | Self::TaskJoin(_))
-    }
 }
 
 /// Hash-keyed bounded cache `(block_hash, want_start) -> (tip_step, steps)`

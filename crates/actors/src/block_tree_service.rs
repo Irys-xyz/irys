@@ -238,7 +238,6 @@ struct TipMove {
 /// discards in a single block window. See the field doc for full rationale.
 const SOFT_INTERNAL_DISCARD_LRU_CAPACITY: usize = 4096;
 
-/// Watchdog cadence for re-anchor retries on a quiet network (matches
 /// Periodic backstop for suspect VDF re-anchor retries.
 const VDF_REANCHOR_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1736,29 +1735,25 @@ impl BlockTreeServiceInner {
             return;
         }
         let generation = signals.generation();
+        // Mark this generation handled up front for the immediate `wait_for_suspect`
+        // arm so no early-return path can leave `wait_for_suspect` busy-spinning.
+        if !is_watchdog {
+            self.handled_suspect_generation = Some(generation);
+        }
         let canonical_tip = match self.cache.read() {
             Ok(cache) => cache.get_block(&cache.tip).cloned(),
             Err(_) => {
                 error!("block tree cache read lock poisoned in VDF re-anchor watchdog");
-                if !is_watchdog {
-                    self.handled_suspect_generation = Some(generation);
-                }
                 return;
             }
         };
         let Some(canonical_tip) = canonical_tip else {
             error!("canonical tip missing from cache in VDF re-anchor watchdog");
-            if !is_watchdog {
-                self.handled_suspect_generation = Some(generation);
-            }
             return;
         };
         let live_step = self.vdf_state.current_step();
         let inputs = (generation, canonical_tip.block_hash, live_step);
         if self.vdf_reanchor_watchdog_last_sent == Some(inputs) {
-            if !is_watchdog {
-                self.handled_suspect_generation = Some(generation);
-            }
             return;
         }
         if is_watchdog {
@@ -1773,9 +1768,7 @@ impl BlockTreeServiceInner {
                 generation, live_step, "Sending immediate VDF re-anchor"
             );
         }
-        if !self.publish_reanchor_for_tip(&canonical_tip, generation, live_step) && !is_watchdog {
-            self.handled_suspect_generation = Some(generation);
-        }
+        self.publish_reanchor_for_tip(&canonical_tip, generation, live_step);
     }
 
     /// Shared discard path for soft `InternalFailure` and `Invalid` results.
@@ -2959,14 +2952,14 @@ mod tests {
                 .is_buffer_suspect(),
             "a shallow cross-boundary reorg must mark the buffer suspect"
         );
-        // MR-008: Direct reorg publish must record both `handled_suspect_generation`
+        // Direct reorg publish must record both `handled_suspect_generation`
         // and `vdf_reanchor_watchdog_last_sent` so `wait_for_suspect` and the
         // watchdog do not immediately double-send for the same tip/live_step.
         assert_eq!(h.inner.handled_suspect_generation, Some(0));
         assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_some());
     }
 
-    /// MR-004: When the LCA ends on a reset boundary `B` with distinct `seed`
+    /// When the LCA ends on a reset boundary `B` with distinct `seed`
     /// and `next_seed`, a shallow reorg replacing a short child (`B + k < B + rf`)
     /// with a boundary-spanning sibling (`B + rf`) diverges immediately at `B + 1`
     /// and must queue a re-anchor even though `B + rf < first_divergent_boundary(B, rf)`.

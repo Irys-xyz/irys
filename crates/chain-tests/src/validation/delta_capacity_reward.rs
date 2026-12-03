@@ -288,7 +288,7 @@ impl BlockProdStrategy for FullRewardStrategy {
         prev_block_ema_snapshot: &EmaSnapshot,
         treasury: U256,
         reward_address: irys_types::IrysAddress,
-        captured_post_parent_steps: Option<irys_types::H256List>,
+        captured_post_parent_steps: irys_types::H256List,
     ) -> Result<
         Option<(Arc<SealedBlock>, Option<AdjustmentStats>)>,
         irys_actors::block_producer::BlockProductionError,

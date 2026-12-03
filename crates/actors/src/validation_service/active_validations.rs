@@ -587,7 +587,8 @@ impl<S: VdfSpawnStrategy> VdfScheduler<S> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
             return None;
         }
-        // Only `WaitPrevStep`/`WaitFinalCatchUp` are skipped, and not because
+        // Outside an active re-anchor (handled for `FastForwardBatch` above),
+        // only `WaitPrevStep`/`WaitFinalCatchUp` are skipped, and not because
         // they have a redundant check — they need a *different kind* of check.
         // The watchdog measures stage wall-clock duration; `wait_for_step`
         // measures `global_step` advancement. These are different things, and
@@ -2793,6 +2794,7 @@ mod tests {
                     cancel,
                     PROGRESS_TIMEOUT,
                     &self.reanchor_signals,
+                    None,
                 )
                 .await
             }

@@ -33,6 +33,7 @@ use irys_vdf::state::{
 };
 use irys_vdf::verify::is_seed_data_valid;
 use reth::tasks::shutdown::Shutdown;
+use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -155,11 +156,17 @@ fn has_diverged_vdf_ancestor(
     block_tree_guard: &BlockTreeReadGuard,
     vdf_state: &VdfStateReadonly,
     block: &IrysBlockHeader,
+    vdf_completed_blocks: Option<&Mutex<HashSet<BlockHash>>>,
 ) -> bool {
     let local_step = vdf_state.current_step();
     if local_step == 0 {
         return false;
     }
+    let parent_vdf_in_flight = vdf_completed_blocks.is_some_and(|set| {
+        set.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&block.previous_block_hash)
+    });
     let (parent_prev_check, overlapping) = {
         let tree = block_tree_guard.read();
         let tip_hash = tree.tip;
@@ -190,12 +197,13 @@ fn has_diverged_vdf_ancestor(
         {
             let info = &parent.vdf_limiter_info;
             let first_step = info.first_step_number();
-            let already_valid = matches!(
-                state,
-                irys_domain::ChainState::NotOnchain(irys_domain::BlockState::ValidBlock)
-                    | irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock)
-            );
-            if (already_valid && info.global_step_number > local_step)
+            let parent_vdf_done = parent_vdf_in_flight
+                || matches!(
+                    state,
+                    irys_domain::ChainState::NotOnchain(irys_domain::BlockState::ValidBlock)
+                        | irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock)
+                );
+            if (parent_vdf_done && info.global_step_number > local_step)
                 || first_step.saturating_sub(1) > local_step
             {
                 return true;
@@ -225,13 +233,17 @@ pub(crate) async fn wait_for_parent_last_step(
     cancel: Arc<AtomicU8>,
     progress_timeout: Duration,
     reanchor_signals: &ReanchorSignals,
+    vdf_completed_blocks: Option<&Mutex<HashSet<BlockHash>>>,
 ) -> eyre::Result<()> {
+    if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
+        return Err(WaitForStepError::Cancelled.into());
+    }
     if let Some(reason) = block_tree_absence_reason(block_tree_guard, block) {
         return Err(VdfTaskLeftBlockTree { reason }.into());
     }
     let prev_step = block.vdf_limiter_info.first_step_number().saturating_sub(1);
     if vdf_state.current_step() < prev_step
-        && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block)
+        && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block, vdf_completed_blocks)
     {
         debug!(block.hash = %block.block_hash, prev_step, "Stage A: skipping local VDF wait on diverged branch");
         return Ok(());
@@ -239,10 +251,21 @@ pub(crate) async fn wait_for_parent_last_step(
     let wait_result = vdf_state
         .wait_for_step_or_suspect(prev_step, cancel, progress_timeout, reanchor_signals)
         .await;
-    if wait_result.is_err()
-        && let Some(reason) = block_tree_absence_reason(block_tree_guard, block)
-    {
-        return Err(VdfTaskLeftBlockTree { reason }.into());
+    if let Err(ref err) = wait_result {
+        if let Some(reason) = block_tree_absence_reason(block_tree_guard, block) {
+            return Err(VdfTaskLeftBlockTree { reason }.into());
+        }
+        // Re-evaluate divergence before surfacing a fatal stall: a mid-wait reorg
+        // or parent validation completion can move the parent onto a competing branch.
+        if matches!(
+            err.downcast_ref::<WaitForStepError>(),
+            Some(WaitForStepError::Stalled { .. })
+        ) && vdf_state.current_step() < prev_step
+            && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block, vdf_completed_blocks)
+        {
+            debug!(block.hash = %block.block_hash, prev_step, "Stage A: skipping local VDF wait after mid-wait divergence");
+            return Ok(());
+        }
     }
     wait_result
 }
@@ -420,6 +443,10 @@ pub(crate) struct ValidationServiceInner {
     /// Bounded hash-keyed cache of fork-local VDF recall windows so consecutive
     /// blocks on any branch extend their parent's prefix in O(1) without MDBX.
     pub(crate) recall_window_cache: Arc<RecallWindowCache>,
+    /// Blocks whose VDF stage completed (`Valid`) and whose concurrent stages are
+    /// still in flight (`ValidationScheduled`), so pipelined child Stage A skips
+    /// waiting on a competing parent that already skipped fast-forward.
+    pub(crate) vdf_completed_blocks: Arc<Mutex<HashSet<BlockHash>>>,
 }
 
 impl ValidationService {
@@ -476,6 +503,7 @@ impl ValidationService {
                         chain_sync_state,
                         reward_curve,
                         recall_window_cache: Arc::new(RecallWindowCache::new()),
+                        vdf_completed_blocks: Arc::new(Mutex::new(HashSet::new())),
                     }),
                 };
 
@@ -585,6 +613,11 @@ impl ValidationService {
                         Ok((hash, vdf_result, task)) => match vdf_result {
                             VdfValidationResult::Valid => {
                                 metrics::record_validation_result("vdf", "valid");
+                                self.inner
+                                    .vdf_completed_blocks
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .insert(hash);
                                 coordinator.spawn_concurrent(task);
                             }
                             VdfValidationResult::Invalid(vdf_error) => {
@@ -707,6 +740,11 @@ impl ValidationService {
                     match result {
                         Some(Ok((id, validation))) => {
                             coordinator.concurrent_task_blocks.remove(&id);
+                            self.inner
+                                .vdf_completed_blocks
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&validation.block_hash);
                             // The block produced a verdict — clear any
                             // accumulated cancel-retry counter so a future
                             // resubmission of the same hash starts fresh
@@ -724,6 +762,13 @@ impl ValidationService {
                         }
                         Some(Err(e)) => {
                             let removed = coordinator.concurrent_task_blocks.remove(&e.id());
+                            if let Some((hash, ..)) = &removed {
+                                self.inner
+                                    .vdf_completed_blocks
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(hash);
+                            }
                             if e.is_cancelled() {
                                 // JoinError::Cancelled here is unexpected: the
                                 // only intentional cancel path is
@@ -1221,12 +1266,12 @@ impl ValidationServiceInner {
             "ensure_vdf_is_valid: waiting for previous step"
         );
         let wait_started = Instant::now();
-        // Heal-aware wait: a deep-reorg re-anchor legitimately freezes the step
-        // counter for the duration of the tail recompute (up to ~2*reset_frequency
-        // steps). Suppress the never-mislabel `Stalled` panic while the buffer is
-        // suspect — this stage only needs liveness (its real invariant,
-        // `prev_output == parent.output`, was proven block-rootedly in
-        // `prevalidate_block`), so a heal landing mid-wait is transparent.
+        // Heal-aware wait: a re-anchor legitimately freezes the step counter
+        // while replaying `(c_step + 1)..=live_step`. Suppress the never-mislabel
+        // `Stalled` panic while the buffer is suspect — this stage only needs
+        // liveness (its real invariant, `prev_output == parent.output`, was
+        // proven block-rootedly in `prevalidate_block`), so a heal landing
+        // mid-wait is transparent.
         let wait_result = wait_for_parent_last_step(
             &self.block_tree_guard,
             &self.vdf_state,
@@ -1234,6 +1279,7 @@ impl ValidationServiceInner {
             Arc::clone(&cancel),
             progress_timeout,
             &self.service_senders.vdf_reanchor_signals,
+            Some(&self.vdf_completed_blocks),
         )
         .await;
         metrics::record_vdf_step_wait_duration_ms(wait_started.elapsed().as_secs_f64() * 1000.0);
@@ -2019,13 +2065,42 @@ mod tests {
         );
     }
 
+    fn insert_stage_a_headers(
+        tree: &mut irys_domain::BlockTree,
+        genesis: &IrysBlockHeader,
+        entries: &[(&IrysBlockHeader, irys_domain::ChainState)],
+    ) {
+        use irys_domain::{CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
+        use irys_types::BlockBody;
+
+        for &(hdr, state) in entries {
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    Arc::new(hdr.clone()),
+                    BlockBody {
+                        block_hash: hdr.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            tree.add_common(
+                hdr.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                EmaSnapshot::genesis(genesis),
+                state,
+            )
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn stage_a_skips_wait_for_child_of_diverged_competing_branch() {
-        use irys_domain::{
-            BlockState, BlockTree, ChainState, CommitmentSnapshot, EmaSnapshot, EpochSnapshot,
-        };
+        use irys_domain::{BlockState, BlockTree, ChainState};
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockBody, ConsensusConfig, SealedBlock};
+        use irys_types::ConsensusConfig;
 
         let config = ConsensusConfig::testing();
         let mut genesis = IrysBlockHeader::new_mock_header();
@@ -2059,33 +2134,17 @@ mod tests {
         child.test_sign();
 
         let mut tree = BlockTree::new(&genesis, config);
-        for (hdr, state) in [
-            (&parent, ChainState::NotOnchain(BlockState::ValidBlock)),
-            (
-                &child,
-                ChainState::NotOnchain(BlockState::ValidationScheduled),
-            ),
-        ] {
-            let sealed = Arc::new(
-                SealedBlock::new(
-                    Arc::new(hdr.clone()),
-                    BlockBody {
-                        block_hash: hdr.block_hash,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
-            tree.add_common(
-                hdr.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                EmaSnapshot::genesis(&genesis),
-                state,
-            )
-            .unwrap();
-        }
+        insert_stage_a_headers(
+            &mut tree,
+            &genesis,
+            &[
+                (&parent, ChainState::NotOnchain(BlockState::ValidBlock)),
+                (
+                    &child,
+                    ChainState::NotOnchain(BlockState::ValidationScheduled),
+                ),
+            ],
+        );
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
 
         // Local VDF buffer sits at step 2 on branch A (A2 != B2) and is not advancing.
@@ -2101,6 +2160,23 @@ mod tests {
         let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
         let (_tx, _rx, signals) = irys_vdf::fast_forward_channel();
 
+        // Pre-cancelled tasks must still observe Cancelled even on a diverged branch.
+        let cancelled = wait_for_parent_last_step(
+            &block_tree_guard,
+            &vdf_state,
+            &child,
+            Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
+            Duration::from_millis(100),
+            &signals,
+            None,
+        )
+        .await
+        .expect_err("pre-cancelled Stage A task must return Cancelled");
+        assert!(matches!(
+            cancelled.downcast_ref::<WaitForStepError>(),
+            Some(WaitForStepError::Cancelled)
+        ));
+
         wait_for_parent_last_step(
             &block_tree_guard,
             &vdf_state,
@@ -2108,6 +2184,7 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
+            None,
         )
         .await
         .expect("child of diverged competing branch must not stall Stage A waiting on local VDF");
@@ -2119,12 +2196,9 @@ mod tests {
     /// Stage A must not wait on `parent.last_step` and panic on a non-mining node.
     #[tokio::test]
     async fn stage_a_skips_wait_when_non_canonical_parent_starts_ahead_of_local_step() {
-        use irys_domain::{
-            BlockState, BlockTree, BlockTreeReadGuard, ChainState, CommitmentSnapshot, EmaSnapshot,
-            EpochSnapshot,
-        };
+        use irys_domain::{BlockState, BlockTree, BlockTreeReadGuard, ChainState};
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{BlockBody, ConsensusConfig, H256, H256List, SealedBlock};
+        use irys_types::{ConsensusConfig, H256, H256List};
 
         let config = ConsensusConfig::testing();
         let mut genesis = IrysBlockHeader::new_mock_header();
@@ -2183,32 +2257,16 @@ mod tests {
         c2.test_sign();
 
         let mut tree = BlockTree::new(&genesis, config);
-        for (hdr, state) in [
-            (&c1, ChainState::Onchain),
-            (&c2, ChainState::Onchain),
-            (&x1, ChainState::NotOnchain(BlockState::ValidBlock)),
-            (&x2, ChainState::NotOnchain(BlockState::ValidationScheduled)),
-        ] {
-            let sealed = Arc::new(
-                SealedBlock::new(
-                    Arc::new(hdr.clone()),
-                    BlockBody {
-                        block_hash: hdr.block_hash,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
-            tree.add_common(
-                hdr.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                EmaSnapshot::genesis(&genesis),
-                state,
-            )
-            .unwrap();
-        }
+        insert_stage_a_headers(
+            &mut tree,
+            &genesis,
+            &[
+                (&c1, ChainState::Onchain),
+                (&c2, ChainState::Onchain),
+                (&x1, ChainState::NotOnchain(BlockState::ValidBlock)),
+                (&x2, ChainState::NotOnchain(BlockState::ValidationScheduled)),
+            ],
+        );
         tree.tip = c2.block_hash;
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
 
@@ -2236,6 +2294,7 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
+            None,
         )
         .await
         .expect("child of already-validated non-canonical parent ahead of local_step must not stall Stage A");
@@ -2266,37 +2325,28 @@ mod tests {
         x2_overlap.test_sign();
 
         let mut tree2 = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
-        for (hdr, state) in [
-            (&c1, ChainState::Onchain),
-            (&x1_overlap, ChainState::NotOnchain(BlockState::ValidBlock)),
-            (
-                &x2_overlap,
-                ChainState::NotOnchain(BlockState::ValidationScheduled),
-            ),
-        ] {
-            let sealed = Arc::new(
-                SealedBlock::new(
-                    Arc::new(hdr.clone()),
-                    BlockBody {
-                        block_hash: hdr.block_hash,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
-            tree2
-                .add_common(
-                    hdr.block_hash,
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    EmaSnapshot::genesis(&genesis),
-                    state,
-                )
-                .unwrap();
-        }
+        insert_stage_a_headers(
+            &mut tree2,
+            &genesis,
+            &[
+                (&c1, ChainState::Onchain),
+                (
+                    &x1_overlap,
+                    ChainState::NotOnchain(BlockState::ValidationScheduled),
+                ),
+                (
+                    &x2_overlap,
+                    ChainState::NotOnchain(BlockState::ValidationScheduled),
+                ),
+            ],
+        );
         tree2.tip = c1.block_hash;
         let guard2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree2)));
+
+        // Pipelined child whose competing parent finished VDF (recorded in
+        // `vdf_completed_blocks`) while concurrent stages are still running
+        // (`ValidationScheduled`) must also skip Stage A without stalling.
+        let vdf_completed = Mutex::new(HashSet::from([x1_overlap.block_hash]));
         wait_for_parent_last_step(
             &guard2,
             &vdf_state,
@@ -2304,9 +2354,10 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
+            Some(&vdf_completed),
         )
         .await
-        .expect("child of already-validated overlapping non-canonical parent ending ahead of local_step must not stall Stage A");
+        .expect("pipelined child of VDF-completed overlapping non-canonical parent must not stall Stage A");
 
         // Negative control: a child extending the canonical tip (`c2 -> c3` with
         // `local_step = 3 < c2.global_step_number = 4`) must NOT skip Stage A.
@@ -2318,29 +2369,11 @@ mod tests {
         c3.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x05)]);
         c3.vdf_limiter_info.output = H256::repeat_byte(0x05);
         c3.test_sign();
-        {
-            let sealed = Arc::new(
-                SealedBlock::new(
-                    Arc::new(c3.clone()),
-                    BlockBody {
-                        block_hash: c3.block_hash,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
-            block_tree_guard
-                .write()
-                .add_common(
-                    c3.block_hash,
-                    &sealed,
-                    Arc::new(CommitmentSnapshot::default()),
-                    Arc::new(EpochSnapshot::default()),
-                    EmaSnapshot::genesis(&genesis),
-                    ChainState::NotOnchain(BlockState::ValidationScheduled),
-                )
-                .unwrap();
-        }
+        insert_stage_a_headers(
+            &mut block_tree_guard.write(),
+            &genesis,
+            &[(&c3, ChainState::NotOnchain(BlockState::ValidationScheduled))],
+        );
         let err = wait_for_parent_last_step(
             &block_tree_guard,
             &vdf_state,
@@ -2348,6 +2381,7 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
+            None,
         )
         .await
         .expect_err("child extending canonical tip must still wait and stall in Stage A");
@@ -2358,5 +2392,33 @@ mod tests {
             ),
             "expected WaitForStepError::Stalled, got {err:?}"
         );
+
+        // Mid-wait reorg / parent-completion: `c3` enters Stage A while extending
+        // canonical tip `c2`, then `tree.tip` switches away to `x1` (making `c2`
+        // a non-canonical `ValidBlock` ahead of `local_step`). Stage A must
+        // re-evaluate divergence on timeout and return `Ok(())` instead of `Stalled`.
+        let guard_reorg = block_tree_guard.clone();
+        let new_tip = x1.block_hash;
+        let old_tip = c2.block_hash;
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let mut tree = guard_reorg.write();
+            tree.tip = new_tip;
+            if let Some(entry) = tree.blocks.get_mut(&old_tip) {
+                entry.chain_state = ChainState::NotOnchain(BlockState::ValidBlock);
+            }
+        });
+        wait_for_parent_last_step(
+            &block_tree_guard,
+            &vdf_state,
+            &c3,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+            Duration::from_millis(100),
+            &signals,
+            None,
+        )
+        .await
+        .expect("mid-wait reorg demoting parent off canonical tip must skip instead of stalling");
+        flipper.await.unwrap();
     }
 }

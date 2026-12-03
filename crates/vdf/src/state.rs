@@ -119,7 +119,7 @@ impl VdfState {
     }
 
     /// Inclusive `(first_step, last_step)` currently held in `self.seeds`.
-    pub(crate) fn stored_window_bounds(&self) -> Option<(u64, u64)> {
+    pub fn stored_window_bounds(&self) -> Option<(u64, u64)> {
         let len = self.seeds.len() as u64;
         let last = self.current_step();
         (len > 0 && last > 0).then(|| (last.saturating_sub(len) + 1, last))
@@ -207,12 +207,6 @@ impl VdfState {
         ))
     }
 
-    /// Replace the seed buffer with `corrected`; leave the step counter untouched.
-    pub fn reanchor_seeds(&mut self, corrected: VecDeque<Seed>) {
-        let (current, canonical) = (self.current_step(), self.canonical_step());
-        self.reanchor_seeds_to(corrected, current, canonical, true);
-    }
-
     /// Replace `self.seeds` with `corrected` ending at `target_step >= current`,
     /// updating `canonical_step` and (when `mark_canonical_unverified`) raising
     /// `unverified_until_step` so header-reloaded seeds are not trusted on the fast path.
@@ -225,19 +219,19 @@ impl VdfState {
     ) {
         assert!(
             !corrected.is_empty(),
-            "reanchor_seeds requires non-empty window"
+            "reanchor_seeds_to requires non-empty window"
         );
         let current = self.current_step();
         assert!(
             target_step >= current,
-            "reanchor_seeds must not move global_step backwards (current={current}, target={target_step})"
+            "reanchor_seeds_to must not move global_step backwards (current={current}, target={target_step})"
         );
         self.set_canonical_step(canonical_step);
         let max_retained = u64::try_from(self.capacity.saturating_mul(2).max(1))
             .expect("max retained seeds must fit in u64");
         let retained = target_step
             .saturating_sub(self.minimum_step_to_keep)
-            .min(max_retained);
+            .clamp(1, max_retained);
         self.seeds = corrected;
         while self.seeds.len() as u64 > retained {
             self.seeds.pop_front();
@@ -373,11 +367,16 @@ impl VdfStateReadonly {
     /// Atomically checks under one read lock that `[start - 1 ..= end]` is stored,
     /// locally verified (`start > unverified_until_step`), and matches `(prev_seed, steps)`.
     pub fn matches_verified_batch(&self, prev_seed: H256, start: u64, steps: &[H256]) -> bool {
+        if steps.is_empty() || start == 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add((steps.len() - 1) as u64) else {
+            return false;
+        };
         let guard = self.read();
         let Some((first, last)) = guard.stored_window_bounds() else {
             return false;
         };
-        let end = start + steps.len() as u64 - 1;
         if start <= guard.unverified_until_step || start - 1 < first || end > last {
             return false;
         }
@@ -1311,7 +1310,7 @@ mod tests {
 
         // Canonical window of the same length (steps 1..=10), different values.
         let canonical: VecDeque<Seed> = (1..=10).map(|i| Seed(H256::from_low_u64_be(i))).collect();
-        state.reanchor_seeds(canonical.clone());
+        state.reanchor_seeds_to(canonical.clone(), 10, 0, true);
 
         // Counter is unchanged (forward, never rewound).
         assert_eq!(state.current_step(), 10);
@@ -1335,7 +1334,7 @@ mod tests {
         // vdf_state_at uses capacity 64; install a 70-seed window at step 70.
         let mut state = vdf_state_at(70);
         let corrected: VecDeque<Seed> = (1..=70).map(|i| Seed(H256::from_low_u64_be(i))).collect();
-        state.reanchor_seeds(corrected);
+        state.reanchor_seeds_to(corrected, 70, 70, true);
 
         assert_eq!(state.current_step(), 70);
         assert_eq!(state.seeds.len(), 64, "trimmed to capacity");
@@ -1343,6 +1342,19 @@ mod tests {
         let steps = state.get_steps(ii(7, 70)).expect("range available");
         let expected: Vec<H256> = (7..=70).map(H256::from_low_u64_be).collect();
         assert_eq!(steps.0, expected);
+
+        // Even when `canonical_step >= target_step + capacity`, `reanchor_seeds_to`
+        // must keep at least 1 seed so the non-empty buffer invariant holds.
+        let single: VecDeque<Seed> = (1..=10).map(|i| Seed(H256::from_low_u64_be(i))).collect();
+        state.reanchor_seeds_to(single, 70, 200, true);
+        assert_eq!(state.seeds.len(), 1);
+        assert_eq!(state.get_last_step_and_seed().0, 70);
+
+        // `matches_verified_batch` must safely return false on empty/zero-start inputs.
+        let ro = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
+        assert!(!ro.matches_verified_batch(H256::zero(), 0, &[H256::zero()]));
+        assert!(!ro.matches_verified_batch(H256::zero(), 1, &[]));
+        assert!(!ro.matches_verified_batch(H256::zero(), u64::MAX, &[H256::zero(); 2]));
     }
 
     /// Regression: `VdfStateReadonly::read()` previously called `.unwrap()`,
@@ -1441,8 +1453,8 @@ mod tests {
         assert!(result.is_ok(), "wait should succeed when state advances");
     }
 
-    /// The re-anchor race (heal applies after `send_validated_batch`'s check,
-    /// before `run_vdf` drains — the queued steps are dropped as stale): the
+    /// The re-anchor race (heal applies after `VdfFastForwardSender::send_batch`'s
+    /// check, before `run_vdf` drains — the queued steps are dropped as stale): the
     /// generation-aware wait must abort with `VdfReanchorGenerationChanged`
     /// as soon as the heal applies, instead of freezing until the `Stalled`
     /// error escalates to the never-mislabel panic.

@@ -57,7 +57,7 @@ impl ReanchorSignals {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// After `reanchor_seeds`: bump generation and clear suspect (`run_vdf` only).
+    /// After `reanchor_seeds_to`: bump generation and clear suspect (`run_vdf` only).
     pub(crate) fn record_heal_applied(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.buffer_suspect.store(false, Ordering::Release);

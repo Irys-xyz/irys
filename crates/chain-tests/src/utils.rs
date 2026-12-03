@@ -333,7 +333,6 @@ pub async fn capacity_chunk_solution(
     }
 
     // Fallback: if no valid solution found, return the best-effort solution for the latest step (may fail prevalidation)
-    // Use the latest AVAILABLE step — the VDF may be paused.
     let current_step = vdf_steps_guard.current_step();
     let steps: H256List = vdf_steps_guard
         .read()
