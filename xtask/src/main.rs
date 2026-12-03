@@ -523,9 +523,10 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             if !user_has_package {
                 nextest_args.push("--workspace".to_string());
             }
-            // Only inject default target selectors (lib + bins + integration tests,
-            // excluding benches) when the caller did not specify a target selector
-            // before any nested `--` (the test-binary separator), so
+            // Only inject the default target selector (`--tests`: every target with
+            // `test = true`, so not benches or `test = false` targets) when the caller
+            // did not specify a target selector before any nested `--` (the
+            // test-binary separator), so
             // `cargo xtask test -- --lib` / `-- --test foo` / `-- --all-targets`
             // work without clap duplicate-argument errors.
             let user_has_target_selector =
@@ -548,8 +549,6 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
                         || a.starts_with("--example=")
                 });
             if !user_has_target_selector {
-                nextest_args.push("--lib".to_string());
-                nextest_args.push("--bins".to_string());
                 nextest_args.push("--tests".to_string());
             }
 
@@ -1043,9 +1042,7 @@ fn run_command(command: Commands, sh: &Shell) -> eyre::Result<()> {
             args,
         } => {
             println!("multiversion integration tests");
-            let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .expect("xtask CARGO_MANIFEST_DIR must have a parent");
+            let workspace_root = xtask::util::workspace_root();
             let multiversion_dir = workspace_root.join("target/multiversion");
             // Deleting under the target dir may remove another xtask run's files: clean only
             // while no other run holds the run lock.

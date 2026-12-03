@@ -1355,6 +1355,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use toml;
 
+    /// `crates/config/templates`, found from the test's package directory at run time: an
+    /// `env!("CARGO_MANIFEST_DIR")` would tie this crate's test binary to one checkout.
+    pub(super) fn templates_dir() -> PathBuf {
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest");
+        PathBuf::from(manifest_dir)
+            .parent()
+            .expect("crates/types has a parent directory")
+            .join("config")
+            .join("templates")
+    }
+
     /// Publish storage fees pay for the ingress proof total before Delta and for the
     /// slot replica count from Delta.
     #[test]
@@ -1949,12 +1961,7 @@ mod tests {
 
     #[test]
     fn test_parse_testnet_config_template() {
-        let template_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates")
-            .join("testnet_config.toml");
+        let template_path = templates_dir().join("testnet_config.toml");
 
         println!("path: {template_path:?}");
 
@@ -1974,12 +1981,7 @@ mod tests {
 
     #[test]
     fn test_parse_mainnet_config_template() {
-        let template_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates")
-            .join("mainnet_config.toml");
+        let template_path = templates_dir().join("mainnet_config.toml");
 
         println!("path: {template_path:?}");
 
@@ -2723,11 +2725,7 @@ mod validate_tests {
     /// defaults to production).
     #[test]
     fn validate_accepts_shipped_consensus_presets_and_templates() {
-        let templates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates");
+        let templates_dir = super::tests::templates_dir();
         let mut node_configs = Vec::new();
         for (label, consensus) in [
             ("mainnet preset", ConsensusConfig::mainnet()),

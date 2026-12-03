@@ -11,6 +11,9 @@ authors.workspace = true
 [[bin]]
 name = "irys-tui"
 path = "src/bin/main.rs"
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
 
 
 [dependencies]

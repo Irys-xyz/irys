@@ -17,7 +17,10 @@ fn commitment_tx_signature_signing_serialization() -> eyre::Result<()> {
         r#priv: SigningKey,
     }
 
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut path = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest"),
+    );
     path.push("tests/fixtures/commitments.json");
     let test_data = std::fs::read_to_string(path)?;
 

@@ -246,9 +246,6 @@ async fn add_slots_test() {
 
 #[tokio::test]
 async fn unique_addresses_per_slot_test() {
-    // SAFETY: test code; env var set before other threads spawn.
-    unsafe { std::env::set_var("RUST_LOG", "debug") };
-
     let tmp_dir = TempDirBuilder::new()
         .prefix("unique_addresses_per_slot_test")
         .with_tracing()
@@ -1063,8 +1060,6 @@ async fn epoch_blocks_reinitialization_test() {
 
 #[tokio::test]
 async fn partitions_assignment_determinism_test() {
-    // SAFETY: test code; env var set before other threads spawn.
-    unsafe { std::env::set_var("RUST_LOG", "debug") };
     let tmp_dir = TempDirBuilder::new()
         .prefix("partitions_assignment_determinism_test")
         .with_tracing()
