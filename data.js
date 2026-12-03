@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796255009692,
+  "lastUpdate": 1796256156035,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25638,6 +25638,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.00009,
+            "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "02a3d8a4b0690b5a0931b91daac70cf7b763ab8d",
+          "message": "fix(rewards): count each tx once in a reward address's rolling hash after Fission (#1823)\n\n* fix(rewards): count each tx once in a reward address's rolling hash after Fission\n\nIngress proof rewards and term-fee rewards XOR the tx id into the reward\naddress's rolling hash once per charge. Signers or miners that share one\nreward address and are paid for the same tx cancel the tx id, so the hash\nloses it. From Fission (resolved from the parent epoch snapshot on both\nproducer and validator) the tx id goes in once per (reward address, tx).\nAmounts and pre-Fission output are unchanged.\n\n* fix(rewards): reject an ingress reward sum that overflows instead of panicking\n\nThe ingress proof reward sum per reward address used an unchecked U256 add,\nwhich panics on overflow. The summed amounts come from peer-supplied publish\ntx fees, so an overflow now returns TreasuryArithmetic and the validator\nrejects the block. The expiry reward sums (per tx and across ledgers) use a\nchecked add in place of a silent saturation. No valid chain can overflow\nthese sums, so no valid block changes.\n\n* fix(rewards): keep tx id byte order in the term-fee reward hash after Fission\n\nThe term-fee reward rolling hash read each tx id little-endian, and the\nhash is written out big-endian, so a single tx's TermFeeReward irys_ref was\nthe tx id byte-reversed. The ingress proof reward hash reads the tx id\nbig-endian. From Fission (resolved from the parent epoch snapshot on both\nproducer and validator) the term-fee hash reads it big-endian too, so\nirys_ref is a plain XOR of tx ids. Pre-Fission output is unchanged.\n\n* test(rewards): use a tx id with distinct bytes in the ingress reward hash tests\n\nThe tx id had all bytes equal, so it read the same in either byte order\nand the irys_ref assertions could not detect a byte-order change.\n\n* refactor(types,actors): add EpochConsensusContext::fission helper and multi-tx rolling-hash tests\n\n- Add `EpochConsensusContext::fission(&self) -> Activation<Fission>` so\n  `shadow_tx_generator` and `ledger_expiry` share one resolution helper.\n- Add multi-tx regression tests confirming per-tx rolling-hash deduplication\n  XORs multiple distinct tx ids for a shared reward address after Fission.\n\n* test(actors): populate pending Fission config in epoch snapshot test\n\n* fix(actors): make expiry merge atomic on overflow and expand Fission reward tests\n\n---------\n\nCo-authored-by: Dan MacDonald <samuraidan@gmail.com>",
+          "timestamp": "2026-12-02T15:24:47-08:00",
+          "tree_id": "e16d650eaaed5a6a37cd41d45b2b22b07244970b",
+          "url": "https://github.com/Irys-xyz/irys/commit/02a3d8a4b0690b5a0931b91daac70cf7b763ab8d"
+        },
+        "date": 1796256152854,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010928,
+            "range": "± 0.000378",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.112651,
+            "range": "± 0.00701",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.130499,
+            "range": "± 0.037287",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.206471,
+            "range": "± 0.749113",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.073009,
+            "range": "± 0.002623",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 729.094261,
+            "range": "± 39.458177",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 851.723123,
+            "range": "± 3.277039",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090103,
+            "range": "± 0.001694",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 922.424151,
+            "range": "± 76.260627",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1174.961471,
+            "range": "± 183.636191",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026379,
+            "range": "± 0.000795",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.074367,
+            "range": "± 0.959374",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.596423,
+            "range": "± 0.490769",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000095,
             "range": "± 0.000003",
             "unit": "ms/iter"
           }
