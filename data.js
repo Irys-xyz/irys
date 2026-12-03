@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796276090657,
+  "lastUpdate": 1796276974998,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25855,6 +25855,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bfc1ddba1bf7a1c69fb278cf3241839c0d0b2c74",
+          "message": "fix(actors): remove node-local cache check in discovery and prevent unfunded mempool eviction (#1888)",
+          "timestamp": "2026-12-02T21:21:01-08:00",
+          "tree_id": "b920778f8f5ffdcaa9e7b627d42203f94938a598",
+          "url": "https://github.com/Irys-xyz/irys/commit/bfc1ddba1bf7a1c69fb278cf3241839c0d0b2c74"
+        },
+        "date": 1796276970793,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007945,
+            "range": "± 0.000096",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079345,
+            "range": "± 0.00178",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.798661,
+            "range": "± 0.033854",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.124302,
+            "range": "± 0.13076",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.066449,
+            "range": "± 0.001315",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 664.099943,
+            "range": "± 1.810139",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 864.925546,
+            "range": "± 3.951236",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.092381,
+            "range": "± 0.003847",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 941.810112,
+            "range": "± 6.372129",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1210.648737,
+            "range": "± 9.379528",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026795,
+            "range": "± 0.000667",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 180.757033,
+            "range": "± 15.70809",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 188.594144,
+            "range": "± 11.590255",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000098,
+            "range": "± 0.000006",
             "unit": "ms/iter"
           }
         ]
