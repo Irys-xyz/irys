@@ -212,22 +212,13 @@ pub fn run_vdf<B: BlockProvider>(
                     canonical_global_step_number = vdf_info.global_step_number;
                 }
 
-                if global_step_number == 0
-                    && proposed_ff_step.global_step_number == 1
-                    && proposed_ff_step
-                        .prev_step
-                        .is_some_and(|expected_prev| expected_prev != hash)
-                {
-                    warn!(
-                        prev = global_step_number,
-                        proposed = proposed_ff_step.global_step_number,
-                        expected_prev = ?proposed_ff_step.prev_step,
-                        actual_genesis = ?hash,
-                        "Fast-forward step 1 predecessor does not match genesis seed; ignoring"
-                    );
-                    continue;
-                }
-
+                // Note: at `global_step_number == 0`, `hash` has already been folded
+                // by `reset_applied_anchor_hash` during startup (`0 % rf == 0`), so
+                // `hash` no longer equals the raw genesis output carried in
+                // `proposed_ff_step.prev_step`. Step 1 never uses the `#1807` buffer
+                // fast path (`batch_start_step_number >= 2`), and for every step >= 2
+                // `store_step_chained` verifies `expected_prev` atomically against the
+                // raw (unfolded) tail in `vdf_state.seeds`.
                 let prev_step = global_step_number;
                 let Some(returned) = store_step(
                     proposed_ff_step.step,
@@ -1476,6 +1467,94 @@ mod tests {
             stored.0[1], branch_a_step_2,
             "cross-branch step B2 must be rejected so A2 (not B2) occupies step 2"
         );
+    }
+
+    /// Regression: at genesis startup (`global_step_number == 0`), `init_vdf_thread`
+    /// folds the genesis hash via `reset_applied_anchor_hash`. A fast-forward batch
+    /// starting at step 1 carries the raw (unfolded) genesis hash in `prev_step` and
+    /// must still be accepted so genesis-start sync does not stall.
+    #[tokio::test]
+    async fn genesis_start_accepts_step_1_ff_after_anchor_fold() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().vdf.reset_frequency = 4;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let raw_genesis = H256::repeat_byte(0x10);
+        let genesis_reset_seed = H256::repeat_byte(0x20);
+        let folded_genesis = reset_applied_anchor_hash(
+            config.vdf.reset_frequency as u64,
+            0,
+            raw_genesis,
+            genesis_reset_seed,
+        );
+        assert_ne!(
+            folded_genesis, raw_genesis,
+            "step 0 anchor fold must differ from raw genesis hash"
+        );
+
+        let step_1 = H256::repeat_byte(0x31);
+        let step_2 = H256::repeat_byte(0x32);
+
+        let vdf_state = mocked_vdf_service(&config);
+        let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
+
+        let (ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+        ff_tx
+            .send(Traced::new(VdfStep {
+                step: step_1,
+                global_step_number: 1,
+                prev_step: Some(raw_genesis),
+                generation: 0,
+            }))
+            .await
+            .unwrap();
+        ff_tx
+            .send(Traced::new(VdfStep {
+                step: step_2,
+                global_step_number: 2,
+                prev_step: Some(step_1),
+                generation: 0,
+            }))
+            .await
+            .unwrap();
+
+        let chain_sync_state = ChainSyncState::new(true, false);
+        let shutdown_token = CancellationToken::new();
+        let vdf_thread = std::thread::spawn({
+            let config = config.clone();
+            let shutdown_token = shutdown_token.clone();
+            let vdf_state = vdf_state.clone();
+            move || {
+                run_vdf(
+                    &config.vdf,
+                    0,
+                    folded_genesis,
+                    genesis_reset_seed,
+                    ff_rx,
+                    crate::reanchor_channel().1,
+                    crate::vdf_utils::ReanchorSignals::new(),
+                    MockMining,
+                    vdf_state,
+                    MockBlockProvider::new(),
+                    chain_sync_state,
+                    shutdown_token,
+                )
+            }
+        });
+
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        vdf_steps_guard
+            .wait_for_step(2, cancel, Duration::from_secs(5))
+            .await
+            .expect(
+                "genesis-start sync must accept step 1 (with raw genesis prev_step) and step 2",
+            );
+        shutdown_token.cancel();
+        vdf_thread.join().unwrap();
+
+        let stored = vdf_steps_guard.get_steps(ii(1, 2)).unwrap();
+        assert_eq!(stored.0, vec![step_1, step_2]);
     }
 
     mod boundary_gate {

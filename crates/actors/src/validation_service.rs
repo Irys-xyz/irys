@@ -1207,21 +1207,13 @@ impl ValidationServiceInner {
 
         // Stage C/D: validate VDF steps in bounded batches and fast-forward
         // each validated prefix immediately.
-        // Only fast-forward validated steps into the local VDF buffer when this
-        // block chains from the local buffer's output at `prev_output_step_number`.
-        // A competing fork whose `prev_output` diverges from our local buffer must
-        // never splice its steps onto our buffer tail (and must not stall waiting
-        // for a paused/branch-A buffer to reach fork B's step number). `run_vdf`
-        // enforces the same predecessor check atomically under the write lock.
-        let chains_from_local_buffer = if prev_output_step_number == 0 {
-            true
-        } else {
-            match self.vdf_state.get_step(prev_output_step_number) {
-                Ok(local_prev) => local_prev == vdf_info.prev_output,
-                // Evicted from the local window: let `run_vdf`'s atomic tail check decide.
-                Err(_) => true,
-            }
-        };
+        // Only fast-forward validated steps into the local VDF buffer (and wait for
+        // local catch-up) when this block's predecessor AND every overlapping step
+        // already in the buffer match. Re-checked before each batch and before
+        // `WaitFinalCatchUp` so a buffer that advanced onto a competing branch
+        // across a reset boundary (sharing `prev_output` at the boundary step) does
+        // not attempt a rejected cross-branch splice or stall `WaitFinalCatchUp`.
+        let mut fast_forwarded_all_batches = true;
 
         let total_batches = vdf_info.steps.len().div_ceil(validation_batch_size);
         for (batch_index, batch_steps) in vdf_info.steps.0.chunks(validation_batch_size).enumerate()
@@ -1276,7 +1268,14 @@ impl ValidationServiceInner {
                 .await?;
             }
 
-            if chains_from_local_buffer {
+            if fast_forwarded_all_batches
+                && self.vdf_state.matches_local_overlap(
+                    prev_output_step_number,
+                    vdf_info.prev_output,
+                    first_step_number,
+                    &vdf_info.steps.0,
+                )
+            {
                 record_vdf_task_progress(
                     &stage_signal,
                     &progress_signal,
@@ -1299,6 +1298,7 @@ impl ValidationServiceInner {
                     )
                     .await?;
             } else {
+                fast_forwarded_all_batches = false;
                 debug!(
                     vdf.batch_index = batch_index + 1,
                     vdf.total_batches = total_batches,
@@ -1308,7 +1308,14 @@ impl ValidationServiceInner {
             }
         }
 
-        if chains_from_local_buffer {
+        if fast_forwarded_all_batches
+            && self.vdf_state.matches_local_overlap(
+                prev_output_step_number,
+                vdf_info.prev_output,
+                first_step_number,
+                &vdf_info.steps.0,
+            )
+        {
             record_vdf_task_progress(
                 &stage_signal,
                 &progress_signal,

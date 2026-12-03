@@ -297,6 +297,60 @@ impl VdfStateReadonly {
             .ok_or(eyre!("Step not found"))
     }
 
+    /// Returns `true` if every step in `[prev_output_step_number..=last_step]` that is
+    /// currently stored in the local VDF buffer matches `(prev_output, steps)`.
+    ///
+    /// Used by validation before fast-forwarding or waiting for final catch-up: if
+    /// either `prev_output` or any overlapping step already in the buffer disagrees
+    /// (for instance, the buffer crossed a reset boundary on a competing fork's seed
+    /// after a shared boundary step), the block belongs to a competing VDF branch and
+    /// must not be fast-forwarded onto (or waited on against) the local buffer.
+    pub fn matches_local_overlap(
+        &self,
+        prev_output_step_number: u64,
+        prev_output: H256,
+        first_step_number: u64,
+        steps: &[H256],
+    ) -> bool {
+        let guard = self.read();
+        let stored_len = guard.seeds.len() as u64;
+        let stored_last = guard.current_step();
+        if stored_len == 0 || stored_last == 0 {
+            return true;
+        }
+        let stored_first = stored_last.saturating_sub(stored_len) + 1;
+        if stored_first > stored_last {
+            return true;
+        }
+
+        if prev_output_step_number >= stored_first && prev_output_step_number <= stored_last {
+            let idx = (prev_output_step_number - stored_first) as usize;
+            if guard.seeds[idx].0 != prev_output {
+                return false;
+            }
+        }
+
+        if let Some(last_step) = steps
+            .len()
+            .checked_sub(1)
+            .and_then(|d| first_step_number.checked_add(d as u64))
+        {
+            let overlap_start = first_step_number.max(stored_first);
+            let overlap_end = last_step.min(stored_last);
+            if overlap_start <= overlap_end {
+                for step_num in overlap_start..=overlap_end {
+                    let buf_idx = (step_num - stored_first) as usize;
+                    let block_idx = (step_num - first_step_number) as usize;
+                    if guard.seeds[buf_idx].0 != steps[block_idx] {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
     /// Wait until `desired_step_number`, or cancel / progress stall.
     pub async fn wait_for_step(
         &self,
@@ -1752,6 +1806,40 @@ mod tests {
         assert!(
             msg.contains("is invalid") || msg.contains("found a mismatch"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn matches_local_overlap_detects_post_boundary_divergence() {
+        let mut state = VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        let shared_16 = H256::repeat_byte(0x16);
+        let loser_17 = H256::repeat_byte(0xAA);
+        let winner_17 = H256::repeat_byte(0xBB);
+        let winner_18 = H256::repeat_byte(0xCC);
+        for s in 1..=15_u64 {
+            state.store_step(Seed(H256::from_low_u64_be(s)), s);
+        }
+        state.store_step(Seed(shared_16), 16);
+        state.store_step(Seed(loser_17), 17);
+        let guard = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
+
+        // Shared prev_output (step 16) matches, but overlapping step 17 diverges
+        // (buffer has loser_17 while block has winner_17).
+        assert!(
+            !guard.matches_local_overlap(16, shared_16, 17, &[winner_17, winner_18]),
+            "disagreement in overlapping step 17 must be detected as a competing branch"
+        );
+
+        // Matching overlap (loser_17) returns true so fast-forward proceeds normally.
+        assert!(
+            guard.matches_local_overlap(16, shared_16, 17, &[loser_17, winner_18]),
+            "matching prev_output and overlapping step must allow fast-forward"
+        );
+
+        // Diverging prev_output also returns false.
+        assert!(
+            !guard.matches_local_overlap(16, H256::repeat_byte(0x99), 17, &[loser_17]),
+            "mismatched prev_output must be detected as a competing branch"
         );
     }
 }
