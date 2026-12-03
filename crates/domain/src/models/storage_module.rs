@@ -621,6 +621,10 @@ pub(crate) enum SyncPausePoint {
     /// `read_durable_bodies` has copied the packed bytes. It has not
     /// unpacked them.
     AfterDurableBodiesRead,
+    /// `read_durable_bodies` has accepted the copied placement. The index
+    /// read and the unpack have not run. A reset here clears the metadata.
+    /// `Ok(None)` would tell migration the replica does not hold the chunk.
+    AfterDurableBodiesCheck,
     /// A ledger span is translated to partition offsets. The body read
     /// has not started. A slot move in this gap must not label the new
     /// slot's bytes with the old ledger offsets.
@@ -9989,6 +9993,10 @@ impl StorageModule {
                 "placement changed before the durable body unpack"
             ));
         }
+        // The check above has returned. The index read is next. A reset in
+        // this gap clears the metadata, and a missing row is `None`.
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesCheck);
         let chunk_size = usize::try_from(self.config.consensus.chunk_size)
             .wrap_err("configured chunk size does not fit usize")?;
         // Entropy and pending offsets have no proof row to read. Skip the
@@ -10015,6 +10023,14 @@ impl StorageModule {
                 metas.get(&offset),
                 token.assignment,
             )?);
+        }
+        // The index read and the unpack used live state. A missing row is
+        // `None`, which the caller reads as "this replica does not hold it".
+        // A placement change in that gap is the same error as the check above.
+        if !self.placement_unchanged(&token) {
+            return Err(eyre::eyre!(
+                "placement changed before the durable body unpack"
+            ));
         }
         Ok(bodies)
     }
@@ -19602,6 +19618,23 @@ mod tests {
         Ok(())
     }
 
+    /// The first check has passed. A reset before the index read clears the
+    /// metadata. The read must be an error, not `Ok([None])`.
+    #[test]
+    fn a_reset_after_the_durable_body_check_is_an_error() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("durable_reset_after_check")?;
+        let error =
+            durable_read_paused_at(&storage, SyncPausePoint::AfterDurableBodiesCheck, || {
+                storage.reset().expect("reset");
+            })?;
+        eyre::ensure!(
+            durable_placement_error(&error),
+            "reset after the durable check was not an error: {error}"
+        );
+        Ok(())
+    }
+
     /// The assignment can leave and return before the check. Entropy identity
     /// matches again. The generation does not, so the copied bytes are not
     /// unpacked.
@@ -19630,7 +19663,16 @@ mod tests {
         storage: &StorageModule,
         during: impl FnOnce() + Send,
     ) -> eyre::Result<String> {
-        storage.pause_next_sync_at(SyncPausePoint::AfterDurableBodiesRead);
+        durable_read_paused_at(storage, SyncPausePoint::AfterDurableBodiesRead, during)
+    }
+
+    /// `durable_read_during_pause` at `point`.
+    fn durable_read_paused_at(
+        storage: &StorageModule,
+        point: SyncPausePoint,
+        during: impl FnOnce() + Send,
+    ) -> eyre::Result<String> {
+        storage.pause_next_sync_at(point);
         let storage_ref = storage;
         std::thread::scope(|scope| {
             let _release = SyncPauseRelease(storage_ref);
@@ -19644,7 +19686,7 @@ mod tests {
             });
             assert!(
                 storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
-                "durable read did not pause after the body read"
+                "durable read did not pause at {point:?}"
             );
             during();
             storage_ref.release_sync_pause();
