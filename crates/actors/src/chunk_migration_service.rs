@@ -1470,6 +1470,55 @@ mod tests {
         Ok(())
     }
 
+    /// Stops the migration test thread when the test ends, including on
+    /// error. The worker holds a sender for the channel it reads, so that
+    /// channel never closes. This oneshot is the stop.
+    struct StopMigrationWorker {
+        stop: Option<oneshot::Sender<()>>,
+        finished: Option<std::sync::mpsc::Receiver<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        module: Arc<StorageModule>,
+    }
+
+    impl StopMigrationWorker {
+        fn signal_stop(&mut self) {
+            // Release first. The worker may be inside the registration pause,
+            // and it cannot observe the stop until that wait returns.
+            self.module.release_registration_pause();
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+        }
+
+        /// `bound` is the failure limit. A stopped thread has already
+        /// returned, so the join itself does not wait out the bound.
+        fn join_within(mut self, bound: Duration) -> eyre::Result<()> {
+            self.signal_stop();
+            let finished = self
+                .finished
+                .take()
+                .ok_or_else(|| eyre::eyre!("migration worker finish channel is gone"))?;
+            if finished.recv_timeout(bound).is_err() {
+                eyre::bail!("migration worker did not stop within {bound:?}");
+            }
+            self.worker
+                .take()
+                .ok_or_else(|| eyre::eyre!("migration worker handle is gone"))?
+                .join()
+                .map_err(|_| eyre::eyre!("migration worker panicked"))?;
+            Ok(())
+        }
+    }
+
+    impl Drop for StopMigrationWorker {
+        fn drop(&mut self) {
+            self.signal_stop();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
     /// A clean heal clears the retry flag. A registration that then loses
     /// its placement must set the flag again. The next heal, with no
     /// assignment update, writes the rows the cancelled registration did not.
@@ -1512,19 +1561,36 @@ mod tests {
         let mut migration_rx = receivers.chunk_migration;
         let mut migration = f.service_inner_with(senders.clone());
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker_thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("migration test runtime");
+            let mut stop_rx = std::pin::pin!(stop_rx);
             rt.block_on(async move {
-                while let Some(traced) = migration_rx.recv().await {
-                    let (msg, _span) = traced.into_parts();
-                    migration.handle_message(msg).await;
-                    let _ = done_tx.send(());
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        traced = migration_rx.recv() => {
+                            let Some(traced) = traced else { break };
+                            let (msg, _span) = traced.into_parts();
+                            migration.handle_message(msg).await;
+                            let _ = done_tx.send(());
+                        }
+                    }
                 }
             });
+            let _ = finished_tx.send(());
         });
+        let worker = StopMigrationWorker {
+            stop: Some(stop_tx),
+            finished: Some(finished_rx),
+            worker: Some(worker_thread),
+            module: Arc::clone(&f.sm),
+        };
 
         eyre::ensure!(
             storage.index_heal_needs_retry(),
@@ -1621,7 +1687,7 @@ mod tests {
             f.sm.partition_assignment() == assignment,
             "heal changed the assignment"
         );
-        drop(worker);
+        worker.join_within(Duration::from_secs(5))?;
         drop(shutdown_tx);
         Ok(())
     }
