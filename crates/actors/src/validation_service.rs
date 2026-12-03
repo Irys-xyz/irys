@@ -1207,12 +1207,33 @@ impl ValidationServiceInner {
 
         // Stage C/D: validate VDF steps in bounded batches and fast-forward
         // each validated prefix immediately.
+        // Only fast-forward validated steps into the local VDF buffer when this
+        // block chains from the local buffer's output at `prev_output_step_number`.
+        // A competing fork whose `prev_output` diverges from our local buffer must
+        // never splice its steps onto our buffer tail (and must not stall waiting
+        // for a paused/branch-A buffer to reach fork B's step number). `run_vdf`
+        // enforces the same predecessor check atomically under the write lock.
+        let chains_from_local_buffer = if prev_output_step_number == 0 {
+            true
+        } else {
+            match self.vdf_state.get_step(prev_output_step_number) {
+                Ok(local_prev) => local_prev == vdf_info.prev_output,
+                // Evicted from the local window: let `run_vdf`'s atomic tail check decide.
+                Err(_) => true,
+            }
+        };
+
         let total_batches = vdf_info.steps.len().div_ceil(validation_batch_size);
         for (batch_index, batch_steps) in vdf_info.steps.0.chunks(validation_batch_size).enumerate()
         {
             let batch_start_index = batch_index * validation_batch_size;
             let batch_start_step_number = first_step_number + batch_start_index as u64;
             let batch_end_step_number = batch_start_step_number + batch_steps.len() as u64 - 1;
+            let batch_prev_seed = if batch_start_index == 0 {
+                vdf_info.prev_output
+            } else {
+                vdf_info.steps[batch_start_index - 1]
+            };
 
             record_vdf_task_progress(&stage_signal, &progress_signal, VdfTaskStage::ValidateBatch);
             if skip_vdf_validation {
@@ -1255,66 +1276,78 @@ impl ValidationServiceInner {
                 .await?;
             }
 
+            if chains_from_local_buffer {
+                record_vdf_task_progress(
+                    &stage_signal,
+                    &progress_signal,
+                    VdfTaskStage::FastForwardBatch,
+                );
+                debug!(
+                    stage = VdfTaskStage::FastForwardBatch.as_str(),
+                    vdf.batch_index = batch_index + 1,
+                    vdf.total_batches = total_batches,
+                    vdf.batch_end_step = batch_end_step_number,
+                    "ensure_vdf_is_valid: enqueueing validated VDF batch for fast-forward"
+                );
+                vdf_ff
+                    .send_validated_batch(
+                        batch_start_step_number,
+                        batch_prev_seed,
+                        batch_steps,
+                        progress_timeout,
+                        captured_generation,
+                    )
+                    .await?;
+            } else {
+                debug!(
+                    vdf.batch_index = batch_index + 1,
+                    vdf.total_batches = total_batches,
+                    vdf.batch_end_step = batch_end_step_number,
+                    "ensure_vdf_is_valid: skipping fast-forward for block on a competing VDF branch"
+                );
+            }
+        }
+
+        if chains_from_local_buffer {
             record_vdf_task_progress(
                 &stage_signal,
                 &progress_signal,
-                VdfTaskStage::FastForwardBatch,
+                VdfTaskStage::WaitFinalCatchUp,
             );
             debug!(
-                stage = VdfTaskStage::FastForwardBatch.as_str(),
-                vdf.batch_index = batch_index + 1,
-                vdf.total_batches = total_batches,
-                vdf.batch_end_step = batch_end_step_number,
-                "ensure_vdf_is_valid: enqueueing validated VDF batch for fast-forward"
+                stage = VdfTaskStage::WaitFinalCatchUp.as_str(),
+                vdf.global_step_number = vdf_info.global_step_number,
+                "ensure_vdf_is_valid: waiting for fast-forward to reach block end"
             );
-            vdf_ff
-                .send_validated_batch(
-                    batch_start_step_number,
-                    batch_steps,
+            let final_wait_started = Instant::now();
+            // Generation-aware wait: if a heal applied after `send_validated_batch`'s
+            // check but before `run_vdf` drained the channel, the batch above was
+            // dropped as stale and this step may never arrive through fast-forward.
+            // Without the watch that race dead-ends — a paused/FF-driven VDF freezes
+            // into the `Stalled` never-mislabel panic, a free-running one keeps the
+            // progress check alive until the live counter walks the whole backlog.
+            // The generation abort routes to the same `VdfReanchorGenerationChanged`
+            // → `Cancelled` requeue lane as the send-side check.
+            //
+            // No block-tree absence check here, unlike Stage A: this block's steps
+            // are already validated and sent to fast-forward, so a `Stalled` wait
+            // means the VDF writer stopped. That is a node fault whether or not the
+            // block is still in the tree, so the stall panics.
+            let final_wait_result = self
+                .vdf_state
+                .wait_for_step_or_reanchor(
+                    vdf_info.global_step_number,
+                    Arc::clone(&cancel),
                     progress_timeout,
+                    &self.service_senders.vdf_reanchor_signals,
                     captured_generation,
                 )
-                .await?;
+                .await;
+            metrics::record_vdf_step_wait_duration_ms(
+                final_wait_started.elapsed().as_secs_f64() * 1000.0,
+            );
+            final_wait_result?;
         }
-
-        record_vdf_task_progress(
-            &stage_signal,
-            &progress_signal,
-            VdfTaskStage::WaitFinalCatchUp,
-        );
-        debug!(
-            stage = VdfTaskStage::WaitFinalCatchUp.as_str(),
-            vdf.global_step_number = vdf_info.global_step_number,
-            "ensure_vdf_is_valid: waiting for fast-forward to reach block end"
-        );
-        let final_wait_started = Instant::now();
-        // Generation-aware wait: if a heal applied after `send_validated_batch`'s
-        // check but before `run_vdf` drained the channel, the batch above was
-        // dropped as stale and this step may never arrive through fast-forward.
-        // Without the watch that race dead-ends — a paused/FF-driven VDF freezes
-        // into the `Stalled` never-mislabel panic, a free-running one keeps the
-        // progress check alive until the live counter walks the whole backlog.
-        // The generation abort routes to the same `VdfReanchorGenerationChanged`
-        // → `Cancelled` requeue lane as the send-side check.
-        //
-        // No block-tree absence check here, unlike Stage A: this block's steps
-        // are already validated and sent to fast-forward, so a `Stalled` wait
-        // means the VDF writer stopped. That is a node fault whether or not the
-        // block is still in the tree, so the stall panics.
-        let final_wait_result = self
-            .vdf_state
-            .wait_for_step_or_reanchor(
-                vdf_info.global_step_number,
-                Arc::clone(&cancel),
-                progress_timeout,
-                &self.service_senders.vdf_reanchor_signals,
-                captured_generation,
-            )
-            .await;
-        metrics::record_vdf_step_wait_duration_ms(
-            final_wait_started.elapsed().as_secs_f64() * 1000.0,
-        );
-        final_wait_result?;
 
         // Write completed_at before the stage atomic so a watchdog reading
         // stage == Completed is guaranteed to find completed_at = Some(_).
@@ -1661,9 +1694,15 @@ mod tests {
         .expect("valid prefix should be accepted");
 
         let captured = tx.current_generation();
-        tx.send_validated_batch(1, &vdf_info.steps.0[..1], Duration::from_secs(1), captured)
-            .await
-            .expect("validated prefix should fast-forward");
+        tx.send_validated_batch(
+            1,
+            vdf_info.prev_output,
+            &vdf_info.steps.0[..1],
+            Duration::from_secs(1),
+            captured,
+        )
+        .await
+        .expect("validated prefix should fast-forward");
         let (ff_step, _span) = rx
             .recv()
             .await
@@ -1671,6 +1710,7 @@ mod tests {
             .into_parts();
         assert_eq!(ff_step.global_step_number, 1);
         assert_eq!(ff_step.step, vdf_info.steps[0]);
+        assert_eq!(ff_step.prev_step, Some(vdf_info.prev_output));
         assert!(
             rx.try_recv().is_err(),
             "only the validated prefix should be emitted"

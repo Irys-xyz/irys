@@ -212,9 +212,26 @@ pub fn run_vdf<B: BlockProvider>(
                     canonical_global_step_number = vdf_info.global_step_number;
                 }
 
+                if global_step_number == 0
+                    && proposed_ff_step.global_step_number == 1
+                    && proposed_ff_step
+                        .prev_step
+                        .is_some_and(|expected_prev| expected_prev != hash)
+                {
+                    warn!(
+                        prev = global_step_number,
+                        proposed = proposed_ff_step.global_step_number,
+                        expected_prev = ?proposed_ff_step.prev_step,
+                        actual_genesis = ?hash,
+                        "Fast-forward step 1 predecessor does not match genesis seed; ignoring"
+                    );
+                    continue;
+                }
+
                 let prev_step = global_step_number;
                 let Some(returned) = store_step(
                     proposed_ff_step.step,
+                    proposed_ff_step.prev_step,
                     &vdf_state,
                     proposed_ff_step.global_step_number,
                     canonical_global_step_number,
@@ -226,13 +243,13 @@ pub fn run_vdf<B: BlockProvider>(
                     return;
                 };
                 if returned == prev_step {
-                    // Gap rejected — leave hash and global_step_number
-                    // untouched so the VDF state stays consistent. Normal
-                    // stepping will close the gap.
+                    // Gap or cross-branch predecessor mismatch rejected — leave
+                    // hash and global_step_number untouched so the VDF state
+                    // stays consistent. Normal stepping will close any gap.
                     warn!(
                         prev = prev_step,
                         proposed = proposed_ff_step.global_step_number,
-                        "Fast-forward step had a gap; VDF will catch up via normal stepping"
+                        "Fast-forward step rejected (gap or predecessor mismatch); leaving VDF state unchanged"
                     );
                     continue;
                 }
@@ -368,6 +385,7 @@ pub fn run_vdf<B: BlockProvider>(
 
         let Some(returned) = store_step(
             hash,
+            None,
             &vdf_state,
             global_step_number + 1,
             canonical_global_step_number,
@@ -562,6 +580,7 @@ pub fn is_reset_boundary_blocked(
 #[must_use]
 fn store_step(
     hash: H256,
+    expected_prev_seed: Option<H256>,
     vdf_state: &AtomicVdfState,
     new_global_step_number: u64,
     canonical_global_step_number: u64,
@@ -575,9 +594,10 @@ fn store_step(
     };
 
     vdf_guard.set_canonical_step(canonical_global_step_number);
-    // VdfState owns the single step counter; store_step publishes it under
-    // this write guard.
-    let global_step_number = vdf_guard.store_step(Seed(hash), new_global_step_number);
+    // VdfState owns the single step counter; store_step_chained publishes it
+    // under this write guard only if contiguous and matching expected_prev_seed.
+    let global_step_number =
+        vdf_guard.store_step_chained(Seed(hash), expected_prev_seed, new_global_step_number);
     Some(global_step_number)
 }
 
@@ -950,6 +970,7 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: H256::random(),
                 global_step_number: 1,
+                prev_step: None,
                 generation: 0,
             }))
             .await
@@ -1089,6 +1110,7 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: stale_seed,
                 global_step_number: 1,
+                prev_step: None,
                 generation: 0,
             }))
             .await
@@ -1097,6 +1119,7 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: fresh_seed,
                 global_step_number: 1,
+                prev_step: None,
                 generation: 1,
             }))
             .await
@@ -1291,6 +1314,7 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: bad_ff_seed,
                 global_step_number: gap_target_step,
+                prev_step: None,
                 generation: 0,
             }))
             .await
@@ -1360,6 +1384,97 @@ mod tests {
         assert_eq!(
             stored_step_1, expected_hash,
             "step 1 must derive from initial_seed, not from the rejected FF's bad seed"
+        );
+    }
+
+    /// Regression: a fast-forward batch from a competing fork whose predecessor
+    /// does not match the current buffer tail must be refused, preventing
+    /// `[A1, B2]` splicing that would otherwise satisfy the `#1807` predecessor
+    /// fast-path check for a forged block claiming `prev_output = A1, steps = [B2]`.
+    #[tokio::test]
+    async fn rejected_cross_branch_ff_does_not_splice_onto_buffer_tail() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().vdf.reset_frequency = 1_000;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let branch_a_step_1 = H256::repeat_byte(0xA1);
+        let branch_b_step_1 = H256::repeat_byte(0xB1);
+        let branch_b_step_2 = H256::repeat_byte(0xB2);
+        let branch_a_step_2 = H256::repeat_byte(0xA2);
+
+        let vdf_state = mocked_vdf_service(&config);
+        let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
+
+        let (ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+        // Step 1 establishes branch A at the tail.
+        ff_tx
+            .send(Traced::new(VdfStep {
+                step: branch_a_step_1,
+                global_step_number: 1,
+                prev_step: None,
+                generation: 0,
+            }))
+            .await
+            .unwrap();
+        // Competing fork B attempts to fast-forward step 2 chaining from B1 != A1.
+        ff_tx
+            .send(Traced::new(VdfStep {
+                step: branch_b_step_2,
+                global_step_number: 2,
+                prev_step: Some(branch_b_step_1),
+                generation: 0,
+            }))
+            .await
+            .unwrap();
+        // Branch A's genuine step 2 chaining from A1 must still be accepted afterwards.
+        ff_tx
+            .send(Traced::new(VdfStep {
+                step: branch_a_step_2,
+                global_step_number: 2,
+                prev_step: Some(branch_a_step_1),
+                generation: 0,
+            }))
+            .await
+            .unwrap();
+
+        let chain_sync_state = ChainSyncState::new(true, false);
+        let shutdown_token = CancellationToken::new();
+        let vdf_thread = std::thread::spawn({
+            let config = config.clone();
+            let shutdown_token = shutdown_token.clone();
+            let vdf_state = vdf_state.clone();
+            move || {
+                run_vdf(
+                    &config.vdf,
+                    0,
+                    H256::repeat_byte(0x01),
+                    H256::repeat_byte(0x02),
+                    ff_rx,
+                    crate::reanchor_channel().1,
+                    crate::vdf_utils::ReanchorSignals::new(),
+                    MockMining,
+                    vdf_state,
+                    MockBlockProvider::new(),
+                    chain_sync_state,
+                    shutdown_token,
+                )
+            }
+        });
+
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        vdf_steps_guard
+            .wait_for_step(2, cancel, Duration::from_secs(5))
+            .await
+            .expect("branch A step 2 should be applied after refusing branch B splice");
+        shutdown_token.cancel();
+        vdf_thread.join().unwrap();
+
+        let stored = vdf_steps_guard.get_steps(ii(1, 2)).unwrap();
+        assert_eq!(stored.0[0], branch_a_step_1);
+        assert_eq!(
+            stored.0[1], branch_a_step_2,
+            "cross-branch step B2 must be rejected so A2 (not B2) occupies step 2"
         );
     }
 

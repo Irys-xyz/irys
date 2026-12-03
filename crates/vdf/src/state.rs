@@ -109,6 +109,22 @@ impl VdfState {
     }
 
     pub fn store_step(&mut self, seed: Seed, global_step: u64) -> u64 {
+        self.store_step_chained(seed, None, global_step)
+    }
+
+    /// Appends `seed` at `global_step` when contiguous (`current + 1 == global_step`).
+    ///
+    /// When `expected_prev_seed` is `Some(prev)` and the buffer already holds a tail
+    /// (`current > 0`), refuses to append if `self.seeds.back() != Some(prev)`. This
+    /// preserves the invariant that adjacent entries in the buffer chain from one
+    /// another (a competing fork's fast-forward batch can never splice onto a
+    /// different branch's tail and later satisfy the `#1807` predecessor check).
+    pub fn store_step_chained(
+        &mut self,
+        seed: Seed,
+        expected_prev_seed: Option<H256>,
+        global_step: u64,
+    ) -> u64 {
         let current = self.current_step();
         if current >= global_step {
             return current;
@@ -126,6 +142,20 @@ impl VdfState {
                 proposed = global_step,
                 gap = global_step.saturating_sub(current + 1),
                 "VDF state would have a gap; ignoring step (VDF will catch up via normal stepping)"
+            );
+            return current;
+        }
+        if let Some(expected_prev) = expected_prev_seed
+            && current > 0
+            && let Some(tail) = self.seeds.back()
+            && tail.0 != expected_prev
+        {
+            tracing::warn!(
+                current = current,
+                proposed = global_step,
+                expected_prev = ?expected_prev,
+                actual_tail = ?tail.0,
+                "Refusing cross-branch VDF fast-forward step: predecessor does not match local buffer tail"
             );
             return current;
         }
@@ -1651,7 +1681,11 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
         )
         .expect_err("fast path must reject copied buffer steps whose prev_output does not chain");
-        assert!(err.to_string().contains("is invalid"), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is invalid") || msg.contains("found a mismatch"),
+            "{msg}"
+        );
 
         // With the real `prev_output` (step 1), the same batch passes.
         let valid = VDFLimiterInfo {
@@ -1714,6 +1748,10 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
         )
         .expect_err("fast path must recompute across reset boundaries to check vdf_info.seed");
-        assert!(err.to_string().contains("is invalid"), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is invalid") || msg.contains("found a mismatch"),
+            "{msg}"
+        );
     }
 }

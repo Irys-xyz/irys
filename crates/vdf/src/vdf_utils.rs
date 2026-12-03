@@ -110,10 +110,13 @@ impl VdfFastForwardSender {
     }
 
     /// Replay a pre-validated step batch, stamped with `captured_generation`.
+    /// `prev_step` is the raw (pre-reset) output of `start_step_number - 1` that
+    /// `steps[0]` was validated to chain from.
     /// Fails with [`VdfReanchorGenerationChanged`] if a heal applied since capture.
     pub async fn send_validated_batch(
         &self,
         start_step_number: u64,
+        prev_step: H256,
         steps: &[H256],
         send_timeout: Duration,
         captured_generation: u64,
@@ -128,6 +131,7 @@ impl VdfFastForwardSender {
         }
         fast_forward_validated_steps(
             start_step_number,
+            prev_step,
             steps,
             &self.sender,
             &self.signals,
@@ -211,6 +215,7 @@ pub fn reanchor_channel() -> (VdfReanchorSender, ReanchorReceiver) {
 #[tracing::instrument(level = "trace", skip_all, err)]
 pub(crate) async fn fast_forward_validated_steps(
     start_step_number: u64,
+    prev_step: H256,
     steps: &[H256],
     vdf_fast_forward_sender: &Sender<Traced<VdfStep>>,
     signals: &ReanchorSignals,
@@ -224,11 +229,13 @@ pub(crate) async fn fast_forward_validated_steps(
         end_step_number
     );
     for (i, hash) in steps.iter().enumerate() {
+        let expected_prev = if i == 0 { prev_step } else { steps[i - 1] };
         match timeout(
             send_timeout,
             vdf_fast_forward_sender.send(Traced::new(VdfStep {
                 step: *hash,
                 global_step_number: start_step_number + i as u64,
+                prev_step: Some(expected_prev),
                 generation,
             })),
         )
@@ -335,15 +342,17 @@ mod tests {
         let captured = sender.current_generation();
         assert_eq!(captured, 2);
 
+        let batch_prev = H256::from_low_u64_be(9);
         let steps = [H256::from_low_u64_be(1), H256::from_low_u64_be(2)];
         sender
-            .send_validated_batch(10, &steps, Duration::from_secs(1), captured)
+            .send_validated_batch(10, batch_prev, &steps, Duration::from_secs(1), captured)
             .await
             .expect("validated batch should send");
 
         let (first, _span) = rx.recv().await.expect("first step").into_parts();
         assert_eq!(first.global_step_number, 10);
         assert_eq!(first.step, steps[0]);
+        assert_eq!(first.prev_step, Some(batch_prev));
         assert_eq!(
             first.generation, captured,
             "steps carry the captured generation"
@@ -351,6 +360,7 @@ mod tests {
         let (second, _span) = rx.recv().await.expect("second step").into_parts();
         assert_eq!(second.global_step_number, 11);
         assert_eq!(second.step, steps[1]);
+        assert_eq!(second.prev_step, Some(steps[0]));
         assert_eq!(
             second.generation, captured,
             "steps carry the captured generation"
@@ -369,7 +379,13 @@ mod tests {
         signals.record_heal_applied();
 
         let err = sender
-            .send_validated_batch(1, &[H256::zero()], Duration::from_secs(1), captured)
+            .send_validated_batch(
+                1,
+                H256::zero(),
+                &[H256::zero()],
+                Duration::from_secs(1),
+                captured,
+            )
             .await
             .expect_err("stale captured generation must be rejected");
         let changed = err
@@ -435,7 +451,13 @@ mod tests {
         drop(rx);
         let captured = sender.current_generation();
         let error = sender
-            .send_validated_batch(7, &[H256::zero()], Duration::from_millis(50), captured)
+            .send_validated_batch(
+                7,
+                H256::zero(),
+                &[H256::zero()],
+                Duration::from_millis(50),
+                captured,
+            )
             .await
             .expect_err("a shutdown stop must fail the send");
         let stopped = error
@@ -454,7 +476,13 @@ mod tests {
         drop(rx);
         let captured = sender.current_generation();
         sender
-            .send_validated_batch(1, &[H256::zero()], Duration::from_millis(50), captured)
+            .send_validated_batch(
+                1,
+                H256::zero(),
+                &[H256::zero()],
+                Duration::from_millis(50),
+                captured,
+            )
             .await
             .expect("must panic before returning");
     }
@@ -470,7 +498,7 @@ mod tests {
         let steps = vec![H256::zero(); VDF_FAST_FORWARD_CHANNEL_CAPACITY + 1];
         let captured = sender.current_generation();
         sender
-            .send_validated_batch(1, &steps, Duration::from_millis(50), captured)
+            .send_validated_batch(1, H256::zero(), &steps, Duration::from_millis(50), captured)
             .await
             .expect("must panic before returning");
     }
