@@ -30,6 +30,11 @@ static CHUNK_READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
+/// `token` was captured for a module selected to serve `ledger`.
+fn token_on_requested_ledger(token: &crate::PlacementToken, ledger: DataLedger) -> bool {
+    token.assignment.and_then(|assignment| assignment.ledger_id) == Some(ledger as u32)
+}
+
 fn note_chunk_read(caller: &'static str, source: &'static str, outcome: &'static str) {
     CHUNK_READS.add(
         1,
@@ -184,7 +189,16 @@ impl ChunkProvider {
             note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
             return Ok(None);
         };
-        match module.generate_full_chunk_ledger_offset(ledger_offset) {
+        // Selected for `ledger`. The token is not captured yet. A ledger
+        // change here must not serve the new ledger at this offset.
+        #[cfg(test)]
+        module.wait_if_sync_paused(super::storage_module::SyncPausePoint::AfterServeModuleSelected);
+        let token = module.placement_token();
+        if !token_on_requested_ledger(&token, ledger) {
+            note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
+            return Ok(None);
+        }
+        match module.generate_full_chunk_ledger_offset_for_placement(ledger_offset, &token) {
             Ok(Some(packed)) => {
                 note_chunk_read(SERVE_LEDGER, "storage_module", "hit");
                 Ok(Some(packed))
@@ -235,9 +249,20 @@ impl ChunkProvider {
         let mut read_failures = 0_u64;
         let mut last_read_error: Option<eyre::Report> = None;
         for module in modules {
+            // Selected for `ledger`. The token is not captured yet. A ledger
+            // change here must not serve the new ledger at this offset.
+            #[cfg(test)]
+            module.wait_if_sync_paused(
+                super::storage_module::SyncPausePoint::AfterServeModuleSelected,
+            );
             // Captured before the translation. A slot move after this must
             // not label the new slot's bytes with this ledger range.
             let token = module.placement_token();
+            // The module was selected for `ledger`. The token may name
+            // another ledger. Skip it. This is not a failed read.
+            if !token_on_requested_ledger(&token, ledger) {
+                continue;
+            }
             let module_range = match token.ledger_range() {
                 Ok(range) => range,
                 Err(error) => {
@@ -1663,6 +1688,115 @@ mod tests {
             "a slot move before the cache lookup returned a body under slot A's ledger offset: {span:?}"
         );
         Ok(())
+    }
+
+    /// The module is selected for Submit, then its ledger becomes Publish
+    /// before the token is captured. The same slot still covers the offset.
+    /// Neither serve route may return that body for the Submit offset.
+    #[test]
+    fn a_ledger_change_before_the_span_token_returns_nothing() -> eyre::Result<()> {
+        let served = served_after_ledger_change(true)?;
+        eyre::ensure!(
+            !served,
+            "span returned a body for the submit offset after the ledger change"
+        );
+        Ok(())
+    }
+
+    /// The single-offset route, same ledger change as the span test.
+    #[test]
+    fn a_ledger_change_before_the_offset_token_returns_nothing() -> eyre::Result<()> {
+        let served = served_after_ledger_change(false)?;
+        eyre::ensure!(
+            !served,
+            "the offset route returned a body for the submit offset after the ledger change"
+        );
+        Ok(())
+    }
+
+    /// `span` selects the span route. Otherwise the single-offset route.
+    fn served_after_ledger_change(span: bool) -> eyre::Result<bool> {
+        let (tmp, config) = opened_span("serve-ledger-change", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let mut submit = sm.partition_assignment().expect("assigned");
+        submit.ledger_id = Some(DataLedger::Submit as u32);
+        sm.set_memory_assignment(Some(submit));
+        let (tx, bytes) = one_chunk(&config, 0x11);
+        pack_entropy(&sm, &config, 0);
+        index_one(&sm, &tx, 0);
+        write_one(&sm, &tx, &bytes);
+        sm.sync_pending_chunks()?;
+        let sm = Arc::new(sm);
+        let before = sm.partition_assignment().expect("assigned");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
+
+        if span {
+            let preview = provider.get_unpacked_chunks_by_ledger_span(
+                DataLedger::Submit,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )?;
+            eyre::ensure!(
+                preview.len() == 1 && preview[0].1.bytes.0 == bytes,
+                "span did not serve the submit chunk before the ledger change: {preview:?}"
+            );
+        } else {
+            let preview = provider
+                .get_chunk_by_ledger_offset(DataLedger::Submit, LedgerChunkOffset::from(0))?;
+            eyre::ensure!(
+                preview.is_some(),
+                "the offset route did not serve the submit chunk before the ledger change"
+            );
+        }
+
+        sm.pause_next_sync_at(
+            crate::models::storage_module::SyncPausePoint::AfterServeModuleSelected,
+        );
+        let reading = Arc::clone(&sm);
+        std::thread::scope(|scope| -> eyre::Result<bool> {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served = if span {
+                    provider
+                        .get_unpacked_chunks_by_ledger_span(
+                            DataLedger::Submit,
+                            LedgerChunkOffset::from(0),
+                            LedgerChunkOffset::from(0),
+                        )
+                        .map(|chunks| !chunks.is_empty())
+                } else {
+                    provider
+                        .get_chunk_by_ledger_offset(DataLedger::Submit, LedgerChunkOffset::from(0))
+                        .map(|chunk| chunk.is_some())
+                };
+                let _ = done_tx.send(served);
+            });
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_sync_pause();
+                }
+            }
+            let _release = Release(&reading);
+            eyre::ensure!(
+                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause before the token capture"
+            );
+            let mut moved = before;
+            moved.ledger_id = Some(DataLedger::Publish as u32);
+            eyre::ensure!(
+                moved.slot_index == before.slot_index
+                    && moved.entropy_identity() == before.entropy_identity(),
+                "the ledger change moved the slot or the entropy identity"
+            );
+            reading.set_memory_assignment(Some(moved));
+            reading.release_sync_pause();
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("serve did not finish"))?
+                .map_err(|error| eyre::eyre!("serve failed: {error}"))
+        })
     }
 
     /// A storage read error is not a hole. A hole stays absent. A span fails

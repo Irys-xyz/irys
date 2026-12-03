@@ -633,6 +633,10 @@ pub(crate) enum SyncPausePoint {
     /// not run. The lookup reads the live index, so a slot move here must
     /// not label the new slot's cached body with the old ledger offset.
     AfterSpanPreCacheCheck,
+    /// A serve route has selected this module for the requested ledger.
+    /// The placement token has not been captured. A ledger change here
+    /// must not serve the new ledger's bytes at the requested offset.
+    AfterServeModuleSelected,
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
     /// recall can pass the barrier without waiting for that syscall.
     AfterChunkFileBarrier,
@@ -10176,18 +10180,28 @@ impl StorageModule {
         &self,
         ledger_offset: LedgerChunkOffset,
     ) -> Result<Option<PackedChunk>> {
+        let token = self.placement_token();
+        self.generate_full_chunk_ledger_offset_for_placement(ledger_offset, &token)
+    }
+
+    /// [`Self::generate_full_chunk_ledger_offset`] for a caller that already
+    /// captured `token`. The translation and the body read use that token.
+    pub(crate) fn generate_full_chunk_ledger_offset_for_placement(
+        &self,
+        ledger_offset: LedgerChunkOffset,
+        token: &PlacementToken,
+    ) -> Result<Option<PackedChunk>> {
         // Translate with the captured slot. A move before the body read must
         // not return the new slot's bytes for this ledger offset.
-        let token = self.placement_token();
         let partition_offset = token.partition_offset(ledger_offset)?;
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterLedgerTranslation);
-        if !self.placement_unchanged(&token) {
+        if !self.placement_unchanged(token) {
             return Ok(None);
         }
 
         Ok(self
-            .generate_full_chunks_for_placement(partition_offset, partition_offset, &token)?
+            .generate_full_chunks_for_placement(partition_offset, partition_offset, token)?
             .remove(&partition_offset))
     }
 
