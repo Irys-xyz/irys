@@ -2658,14 +2658,18 @@ impl StorageModule {
     /// ledger, slot, genesis, trusted assigned height and packing
     /// iterations: open never reconciles files that disagree, and a file
     /// that records nothing (or is missing) beside one that records a
-    /// partition disagrees too. Files that record no partition and missing
-    /// files are alike: a module whose files are all of those is fresh, and
-    /// the missing ones are written at open. The error names each file and
-    /// what it records. Production modules have one submodule; a split store
-    /// needs the operator.
+    /// partition disagrees too. A missing iteration count is the consensus
+    /// count, the same value [`PackingParams::backfill_recorded_packing`]
+    /// writes, so it agrees with a file that already records that count.
+    /// The params here stay as read: the caller writes the backfill.
+    /// Files that record no partition and missing files are alike: a module
+    /// whose files are all of those is fresh, and the missing ones are
+    /// written at open. The error names each file and what it records.
+    /// Production modules have one submodule; a split store needs the operator.
     fn refuse_disagreeing_files(
         module_id: usize,
         files: &[(PathBuf, Option<PackingParams>)],
+        consensus: &irys_types::ConsensusConfig,
     ) -> eyre::Result<()> {
         let record = |params: &Option<PackingParams>| {
             params.and_then(|p| {
@@ -2681,10 +2685,27 @@ impl StorageModule {
                 })
             })
         };
-        let first = files.first().map(|(_, params)| record(params));
+        // Compare the count open will store, not the raw `Option`. A crash
+        // between the two backfill writes leaves one file filled and one
+        // still empty. Those files name one packing.
+        let effective = |params: &Option<PackingParams>| {
+            let p = params.as_ref()?;
+            let hash = p.partition_hash?;
+            let mut filled = *p;
+            filled.backfill_recorded_packing(consensus);
+            Some((
+                hash,
+                p.ledger,
+                p.slot,
+                p.genesis_hash,
+                p.trusted_assigned_height(),
+                filled.entropy_packing_iterations,
+            ))
+        };
+        let first = files.first().map(|(_, params)| effective(params));
         if files
             .iter()
-            .all(|(_, params)| Some(record(params)) == first)
+            .all(|(_, params)| Some(effective(params)) == first)
         {
             return Ok(());
         }
@@ -2766,7 +2787,7 @@ impl StorageModule {
                 Ok((path, params))
             })
             .collect::<eyre::Result<Vec<_>>>()?;
-        Self::refuse_disagreeing_files(storage_module_info.id, &files)?;
+        Self::refuse_disagreeing_files(storage_module_info.id, &files, &config.consensus)?;
         // A bench split writes its own labels before the first open.
         #[cfg(feature = "bench")]
         let check_labels = split.is_none();
@@ -17134,6 +17155,58 @@ mod tests {
             fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
         ];
         assert_eq!(files_after, files_before, "a refused open changed a file");
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Open writes the iteration backfill one file at a time. A crash can
+    /// leave one file with the consensus count and the next file still
+    /// omitting it. That omission is the same count. Open must finish the
+    /// backfill and keep the labels and index rows.
+    #[test]
+    fn open_backfills_a_missing_iteration_count_beside_the_default() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_backfill_one_iteration")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let root = H256::repeat_byte(0x49);
+        let slot = submit_slot(&config, H256::repeat_byte(0x5F), 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        seed_two_submodules(&storage, root)?;
+        drop(storage);
+
+        let default_iterations = config.consensus.entropy_packing_iterations;
+        let path0 = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        let path1 = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        let kept = PackingParams::from_toml(&path0)?;
+        assert_eq!(kept.entropy_packing_iterations, Some(default_iterations));
+        let mut omitted = PackingParams::from_toml(&path1)?;
+        omitted.entropy_packing_iterations = None;
+        omitted.write_to_disk(&path1)?;
+
+        // A file with no iteration count does not match an assignment, so
+        // startup opens it parked. That open is the one that fills the count.
+        let storage = two_submodules(tmp.path(), &config, None)?;
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
+        assert_eq!(live_label(&storage, 1), Some(ChunkType::Entropy));
+        assert_eq!(live_label(&storage, 2), Some(ChunkType::Data));
+        assert_eq!(live_label(&storage, 3), Some(ChunkType::Entropy));
+        assert_eq!(tx_rows_in(&storage, 0, 1)?, 1);
+        assert_eq!(tx_rows_in(&storage, 2, 3)?, 1);
+        assert!(
+            !storage.collect_data_root_infos(root)?.0.is_empty(),
+            "reopen dropped the data-root rows"
+        );
+        drop(storage);
+
+        for path in [&path0, &path1] {
+            assert_eq!(
+                PackingParams::from_toml(path)?.entropy_packing_iterations,
+                Some(default_iterations),
+                "{}",
+                path.display()
+            );
+        }
         drop(tmp);
         Ok(())
     }
