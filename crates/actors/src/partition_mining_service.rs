@@ -70,6 +70,80 @@ pub struct PartitionMiningServiceInner {
     /// open the index.
     #[cfg(test)]
     data_path_lookups: std::sync::atomic::AtomicU64,
+    /// Stops once, after a winning hash and before `SolutionContext`.
+    /// A test can change the placement in that gap. `Arc` so the test
+    /// thread can release the wait while `mine` holds `&mut self`.
+    #[cfg(test)]
+    solution_pause: Arc<SolutionPauseGate>,
+}
+
+/// One-shot barrier on the winning-hash path. The mining thread waits.
+/// The test thread resets the module, then releases.
+#[cfg(test)]
+#[derive(Debug)]
+struct SolutionPauseGate {
+    state: std::sync::Mutex<SolutionPauseState>,
+    arrived: std::sync::Condvar,
+    release: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct SolutionPauseState {
+    armed: bool,
+    arrived: bool,
+    release: bool,
+}
+
+#[cfg(test)]
+impl SolutionPauseGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SolutionPauseState {
+                armed: false,
+                arrived: false,
+                release: false,
+            }),
+            arrived: std::sync::Condvar::new(),
+            release: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.armed = true;
+        state.arrived = false;
+        state.release = false;
+    }
+
+    fn wait_arrived(&self, timeout: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .arrived
+            .wait_timeout_while(state, timeout, |state| !state.arrived)
+            .unwrap();
+        state.arrived
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.release = true;
+        self.release.notify_all();
+    }
+
+    /// Returns at once when no test armed the barrier.
+    fn wait_if_armed(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.arrived = true;
+        self.arrived.notify_all();
+        while !state.release {
+            state = self.release.wait(state).unwrap();
+        }
+    }
 }
 
 /// What the derive job must compare against the rebuilt path.
@@ -204,6 +278,8 @@ impl PartitionMiningServiceInner {
             tx_path_pool: tx_path_pool.map(TxPathPool),
             #[cfg(test)]
             data_path_lookups: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            solution_pause: Arc::new(SolutionPauseGate::new()),
         }
     }
 
@@ -367,8 +443,11 @@ impl PartitionMiningServiceInner {
         if self.resize.is_some_and(|r| vdf_step < r.sampling_origin) {
             return Ok(None);
         }
-        let partition_hash = match self.storage_module.partition_hash() {
-            Some(p) => p,
+        // Captured before the recall read. The solution names this hash.
+        // A later read of the assignment can be a different placement.
+        let token = self.storage_module.placement_token();
+        let partition_hash = match token.assignment.map(|assignment| assignment.partition_hash) {
+            Some(hash) => hash,
             None => {
                 warn!("No partition assigned!");
                 return Ok(None);
@@ -445,9 +524,24 @@ impl PartitionMiningServiceInner {
                 (TxPathSource::Stored(None), None)
             };
 
+            // After the recall bytes are copied and a hash has won. A test
+            // resets the module here. The solution is not built yet.
+            #[cfg(test)]
+            self.solution_pause.wait_if_armed();
+            // One check per winning hash, not per chunk. The copied bytes
+            // belong to `token`. A change, including a round trip, makes
+            // this hash a placement the module no longer holds.
+            if !self.storage_module.placement_unchanged(&token) {
+                debug!(
+                    storage_module.id = self.storage_module.id,
+                    "dropped a mining solution; the placement changed"
+                );
+                return Ok(None);
+            }
+
             let ledger_offset = ledger_chunk_offset(
-                self.storage_module
-                    .partition_assignment()
+                token
+                    .assignment
                     .and_then(|assignment| assignment.slot_index),
                 self.geometry.partition_chunks,
                 *partition_chunk_offset,
@@ -1385,6 +1479,49 @@ mod tests {
             0,
             "an entropy win reads no proof path"
         );
+    }
+
+    /// The recall bytes are already copied. A reset before the solution is
+    /// built must not submit that hash: validation would reject it, and the
+    /// hash names a placement the module no longer holds.
+    #[test]
+    fn a_reset_between_the_recall_read_and_the_solution_drops_it() -> eyre::Result<()> {
+        let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(10);
+        let chunk = vec![0_u8; config.consensus.chunk_size as usize];
+        for offset in 1..10_u32 {
+            storage_module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                chunk.clone(),
+                ChunkType::Entropy,
+            );
+        }
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync entropy writes");
+
+        let mut inner = recall_inner(&config, Arc::clone(&storage_module), vdf_state);
+        inner.solution_pause.arm();
+        let pause = Arc::clone(&inner.solution_pause);
+        let solution = std::thread::scope(|scope| {
+            let pause = Arc::clone(&pause);
+            let storage_module = Arc::clone(&storage_module);
+            scope.spawn(move || {
+                let arrived = pause.wait_arrived(std::time::Duration::from_secs(5));
+                if arrived {
+                    storage_module
+                        .reset()
+                        .expect("reset during the solution pause");
+                }
+                pause.release();
+            });
+            inner.test_mine_partition_with_seed(H256::repeat_byte(0x11), 1, &H256List::default())
+        });
+        eyre::ensure!(
+            solution.is_none(),
+            "a reset between the recall read and the solution returned partition {} in {solution:?}",
+            partition_hash
+        );
+        Ok(())
     }
 
     const DATA_CHUNKS: u64 = 4;
