@@ -822,7 +822,7 @@ fn check_roots(file: &VectorFile<RootCase>) {
                 let chunk_index = u32::try_from(chunk_index).expect("chunk index fits");
                 // spec §4: layer 0 holds `chunk_leaf(c, R_c)`. The stored leaf
                 // binds the file's chunk root without hashing the chunk again.
-                // `tests/spec_reference.rs` re-derives each root from the bytes.
+                // `tests/integration/spec_reference.rs` re-derives each root from the bytes.
                 let root = NodeHash::from(decode_hash(expected_root));
                 let stored_leaf = tree
                     .chunk_leaf(chunk_index)
@@ -1668,7 +1668,11 @@ fn decode_hex(text: &str, label: &str) -> Vec<u8> {
 }
 
 fn vector_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors")
+    Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest"),
+    )
+    .join("vectors")
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(file_name: &str) -> T {

@@ -138,8 +138,11 @@ impl Inner {
         &self,
         tx: &DataTransactionHeader,
         expiry_height: u64,
+        funding_verified: bool,
     ) -> Result<(), TxIngressError> {
-        self.mempool_state.insert_tx_and_mark_valid(tx).await?;
+        self.mempool_state
+            .insert_tx_and_mark_valid_with_funding(tx, funding_verified)
+            .await?;
         self.cache_data_root_with_expiry(tx, expiry_height);
         // Notify the ChunkIngressService to process any pending chunks for this data root
         if let Err(e) = self
@@ -216,8 +219,14 @@ impl Inner {
             }
         }
 
+        // Check canonical funding to gate eviction priority without rejecting
+        // fork-relative gossip when the mempool has spare capacity. An unfunded
+        // gossip tx can never evict resident txs by claiming an arbitrary `term_fee`.
+        let funding_verified = self.is_data_tx_funded(&tx);
+
         // Shared post-processing
-        self.postprocess_data_ingress(&tx, expiry_height).await
+        self.postprocess_data_ingress(&tx, expiry_height, funding_verified)
+            .await
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root))]
@@ -279,8 +288,30 @@ impl Inner {
             }
         }
 
-        // Shared post-processing
-        self.postprocess_data_ingress(&tx, expiry_height).await
+        // Shared post-processing (API path already verified funding above)
+        self.postprocess_data_ingress(&tx, expiry_height, true)
+            .await
+    }
+
+    /// Returns whether the signer has sufficient balance on the canonical chain (including
+    /// pending EVM transactions) to cover `tx.total_cost()`. Used by gossip ingress to decide
+    /// eviction eligibility without rejecting fork-relative transactions while capacity remains.
+    fn is_data_tx_funded(&self, tx: &DataTransactionHeader) -> bool {
+        match self
+            .reth_node_adapter
+            .get_balance_irys_canonical_and_pending(tx.signer, None)
+        {
+            Ok(balance) => balance >= tx.total_cost(),
+            Err(e) => {
+                tracing::debug!(
+                    tx.id = %tx.id,
+                    tx.signer = %tx.signer,
+                    tx.error = %e,
+                    "Failed to fetch balance for gossiped data tx; treating as unfunded for eviction"
+                );
+                false
+            }
+        }
     }
 
     /// Validates that a data transaction has sufficient balance to cover its fees.

@@ -556,6 +556,8 @@ pub async fn select_best_txs(
 
     // Select data transactions in fee-priority order, respecting funding limits
     // and maximum transaction count per block
+    let mut individually_unfunded_tx_ids: Vec<H256> = Vec::new();
+    let mut pending_balances_cache: HashMap<IrysAddress, Option<U256>> = HashMap::new();
     for tx in submit_ledger_txs {
         // Validate fees based on ledger type
         let Ok(ledger) = irys_types::DataLedger::try_from(tx.ledger_id) else {
@@ -808,7 +810,39 @@ pub async fn select_best_txs(
                 tx.validation_failed_reason = "insufficient_funds",
                 "Data transaction failed funding check"
             );
+            // Drop transactions that cannot cover their own fee on either the parent block or
+            // the canonical+pending view (matching API ingress), so unfunded gossip txs do not
+            // linger in the mempool until anchor expiry. Transactions that only failed due to
+            // cumulative spend from earlier txs in the same block or a pending EVM funding
+            // transfer are preserved.
+            let balance_at_parent = balances
+                .get(&tx.signer())
+                .copied()
+                .unwrap_or_else(U256::zero);
+            if balance_at_parent < tx.total_cost() {
+                let pending_balance =
+                    *pending_balances_cache
+                        .entry(tx.signer())
+                        .or_insert_with(|| {
+                            ctx.reth_adapter
+                                .get_balance_irys_canonical_and_pending(tx.signer(), None)
+                                .ok()
+                        });
+                if pending_balance.is_some_and(|bal| bal < tx.total_cost()) {
+                    individually_unfunded_tx_ids.push(tx.id);
+                }
+            }
         }
+    }
+
+    if !individually_unfunded_tx_ids.is_empty() {
+        debug!(
+            dropped_count = individually_unfunded_tx_ids.len(),
+            "Dropping individually unfunded data transactions from mempool"
+        );
+        mempool_state
+            .remove_unfunded_submit_txs(&individually_unfunded_tx_ids)
+            .await;
     }
 
     // note: publish txs are sorted internally by the get_publish_txs_and_proofs fn

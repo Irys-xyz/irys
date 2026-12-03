@@ -1,8 +1,10 @@
 use actix_web::{
     App, HttpResponse, HttpServer,
-    dev::{HttpServiceFactory, Server},
+    body::{EitherBody, MessageBody},
+    dev::{HttpServiceFactory, Server, ServiceRequest, ServiceResponse},
     error::InternalError,
-    middleware,
+    http::header::CONTENT_ENCODING,
+    middleware::{self, Next, from_fn},
     web::{self, Data, Json, JsonConfig, Redirect},
 };
 use futures::StreamExt as _;
@@ -28,6 +30,7 @@ pub fn run_server(state: PackingWorkerState, listener: TcpListener) -> Server {
 
     HttpServer::new(move || {
         App::new()
+            .wrap(from_fn(reject_compressed_requests))
             .wrap(middleware::Logger::new("%r %s %D ms"))
             .app_data(Data::new(state.clone()))
             .app_data(
@@ -46,6 +49,26 @@ pub fn run_server(state: PackingWorkerState, listener: TcpListener) -> Server {
     .listen(listener)
     .unwrap()
     .run()
+}
+
+/// Rejects HTTP requests that declare any non-`identity` `Content-Encoding`
+/// so Actix's `Json` extractor never inflates compressed bodies before enforcing
+/// `JsonConfig::limit`.
+async fn reject_compressed_requests(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<EitherBody<impl MessageBody>>, actix_web::Error> {
+    let has_unsupported_encoding = req.headers().get_all(CONTENT_ENCODING).any(|val| {
+        val.to_str()
+            .map(|s| !s.trim().eq_ignore_ascii_case("identity"))
+            .unwrap_or(true)
+    });
+    if has_unsupported_encoding {
+        let resp = HttpResponse::UnsupportedMediaType()
+            .body("Compressed request bodies (Content-Encoding) are not supported");
+        return Ok(req.into_response(resp).map_into_right_body());
+    }
+    Ok(next.call(req).await?.map_into_left_body())
 }
 
 pub async fn process_packing_job(

@@ -254,6 +254,16 @@ impl CommitmentTransactionV2 {
             CommitmentTypeV2::Pledge {
                 pledge_count_before_executing,
             } => {
+                // Reject u64::MAX before computing decay: count + 1 overflows u64 and
+                // calculate_pledge_value_at_count would otherwise fall back to base value.
+                if pledge_count_before_executing.checked_add(1).is_none() {
+                    return Err(CommitmentValidationError::InvalidPledgeValue {
+                        provided: self.value,
+                        expected: U256::zero(),
+                        pledge_count: *pledge_count_before_executing,
+                    });
+                }
+
                 // For pledge, validate using the embedded pledge count
                 let expected_value =
                     Self::calculate_pledge_value_at_count(config, *pledge_count_before_executing);
@@ -833,6 +843,30 @@ mod tests {
             tx.validate_value(&config),
             Err(CommitmentValidationError::InvalidUpdateRewardAddressValue { provided })
                 if provided == U256::from(1_u8)
+        ));
+    }
+
+    #[test]
+    fn validate_value_pledge_u64_max_returns_err_without_panicking() {
+        let config = ConsensusConfig::testing();
+        let tx = CommitmentTransactionV2 {
+            id: H256::zero(),
+            signer: IrysAddress::from([1_u8; 20]),
+            commitment_type: CommitmentTypeV2::Pledge {
+                pledge_count_before_executing: u64::MAX,
+            },
+            anchor: H256::zero(),
+            chain_id: config.chain_id,
+            fee: config.mempool.commitment_fee,
+            value: config.pledge_base_value.amount,
+            signature: IrysSignature::default(),
+        };
+        assert!(matches!(
+            tx.validate_value(&config),
+            Err(CommitmentValidationError::InvalidPledgeValue {
+                pledge_count: u64::MAX,
+                ..
+            })
         ));
     }
 }

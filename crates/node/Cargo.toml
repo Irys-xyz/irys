@@ -11,6 +11,9 @@ publish = false
 [[bin]]
 name = "irys"
 path = "src/main.rs"
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
 
 [features]
 nvidia = ["irys-chain/nvidia"]
@@ -23,11 +26,17 @@ irys-utils.workspace = true
 
 dotenvy = "0.15"
 eyre.workspace = true
-reth-cli-util = { workspace = true, features = ["jemalloc"] }
+reth-cli-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing.workspace = true
 tracing-error.workspace = true
 tracing-subscriber.workspace = true
+
+# The global allocator of the `irys` binary. A direct dependency, not `reth-cli-util/jemalloc`:
+# reth depends on reth-cli-util, so that feature would link jemalloc into every binary that
+# depends on reth, test binaries included.
+[target.'cfg(unix)'.dependencies]
+tikv-jemallocator = "0.6"
 
 [dev-dependencies]
 workspace-hack.workspace = true

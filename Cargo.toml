@@ -452,6 +452,19 @@ split-debuginfo = "unpacked"
 [profile.dev.build-override]
 debug = "line-tables-only"
 
+# Dependencies (everything outside this workspace): no debug info. Their debug info was most of
+# each test binary's (irys_chain_tests: 310M of debug sections before, 74M after), and every test
+# binary carried it again. Backtraces keep function names in dependencies (from the symbol table)
+# and file:line in irys code. This also covers their build scripts and proc-macros: a package
+# override wins over build-override. To get dependency line numbers for one build, pass
+# --config 'profile.dev.package."*".debug="line-tables-only"'.
+[profile.dev.package."*"]
+debug = false
+
+# heaptrack needs full debug info in dependencies too, for allocation sites inside them.
+[profile.heap-profile.package."*"]
+debug = 2
+
 # always optimise crypto
 [profile.dev.package.irys-vdf]
 opt-level = 3

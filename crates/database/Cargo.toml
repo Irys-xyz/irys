@@ -49,6 +49,9 @@ path = "src/bin/submodule_index_migrate.rs"
 # MDBX-SUBMODULE-INDEX: remove this bin once the rollback window is closed.
 name = "submodule-index-convert"
 path = "src/bin/submodule_index_convert.rs"
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
 
 [[bin]]
 name = "tx-path-derive-bench"

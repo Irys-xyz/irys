@@ -13,8 +13,9 @@ use tracing_subscriber::{
 #[cfg(feature = "telemetry")]
 use irys_utils::init_telemetry;
 
+#[cfg(unix)]
 #[global_allocator]
-static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[tokio::main]
 #[tracing::instrument(level = "trace", skip_all)]

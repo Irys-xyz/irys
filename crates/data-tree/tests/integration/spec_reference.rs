@@ -9,7 +9,6 @@
 //! - C compares the crate with the reference over many geometries, sizes,
 //!   indexes and mutated inputs (module `differential`, the only user of the crate).
 
-#[path = "spec_reference/reference.rs"]
 mod reference;
 
 use std::collections::{BTreeSet, HashMap};
@@ -72,7 +71,11 @@ fn sha256_matches_fips_known_answers() {
 // ---------------------------------------------------------------------------
 
 fn vector_directory() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors")
+    Path::new(
+        &std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest"),
+    )
+    .join("vectors")
 }
 
 fn read_vector_file<T: for<'de> Deserialize<'de>>(file_name: &str) -> VectorFile<T> {
