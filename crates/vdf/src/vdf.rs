@@ -153,7 +153,7 @@ pub fn run_vdf<B: BlockProvider>(
                     seeds: req.canonical_seeds,
                     anchor_step: req.c_step,
                     target_step,
-                    fold_target_step: target_step,
+                    fold_target_step: target_step.saturating_add(1),
                     c_step: req.c_step,
                     tip_seed: req.seed,
                     tip_next_seed: req.next_seed,
@@ -304,7 +304,7 @@ pub fn run_vdf<B: BlockProvider>(
             };
 
             if let Some(min_step) = stored_first {
-                free_run_folds.retain(|&b, _| b >= min_step);
+                free_run_folds.retain(|&b, _| b >= min_step || b == c_step);
             }
 
             // 2. Free-run boundary fold check against `tip_child_reset_seed` for `global_step + 1`.
@@ -315,8 +315,20 @@ pub fn run_vdf<B: BlockProvider>(
                 && vdf_reset_frequency > 0
             {
                 let prospective_step = global_step_number.saturating_add(1);
-                let first_boundary = c_step
-                    .max(stored_first.unwrap_or(1))
+                // Keep checking a stalled boundary tip even after it ages below
+                // `stored_first` (e.g. `2 * capacity <= reset_frequency`) so
+                // free-run pauses and re-anchors instead of hashing the switch
+                // step on the stale `seed` lineage.
+                let scan_floor = if is_reset_boundary(c_step, vdf_reset_frequency)
+                    && vdf_info.seed != vdf_info.next_seed
+                    && prospective_step >= c_step.saturating_add(vdf_reset_frequency)
+                    && free_run_folds.get(&c_step) != Some(&vdf_info.next_seed)
+                {
+                    c_step
+                } else {
+                    c_step.max(stored_first.unwrap_or(1))
+                };
+                let first_boundary = scan_floor
                     .div_ceil(vdf_reset_frequency)
                     .max(1)
                     .saturating_mul(vdf_reset_frequency);
@@ -2249,6 +2261,143 @@ mod tests {
             guard.get_steps(ii(5, 8)).unwrap().0,
             expected_under_next,
             "buffer steps 5..=8 must match tip.next_seed lineage"
+        );
+    }
+
+    /// When `2 * capacity <= reset_frequency`, a stalled boundary tip (`c_step = 10`,
+    /// `seed != next_seed`) ages out of the retained seed buffer before step `19`.
+    /// Free-run must pause and mark suspect at step 19 instead of hashing step 20 on
+    /// the stale `seed` lineage, and a canonical `ReanchorRequest` must heal it onto
+    /// `next_seed` so step 20 is broadcast on the right lineage.
+    #[tokio::test]
+    async fn stalled_boundary_tip_evicted_before_seed_switch_marks_suspect_and_heals() {
+        struct RecordingMining(std::sync::Arc<std::sync::Mutex<Vec<(u64, H256)>>>);
+        impl MiningBroadcaster for RecordingMining {
+            fn broadcast(&self, seed: Seed, _checkpoints: H256List, global_step: u64) {
+                self.0.lock().unwrap().push((global_step, seed.0));
+            }
+            fn broadcast_reanchored(&self) {}
+        }
+
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().vdf.reset_frequency = 10;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 25;
+        node_config
+            .consensus
+            .get_mut()
+            .vdf
+            .num_checkpoints_in_vdf_step = 25;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let tip_seed = H256::repeat_byte(0x11);
+        let tip_next_seed = H256::repeat_byte(0x22);
+        let raw_step_10 = H256::repeat_byte(0xAA);
+
+        let compute_from_10 = |fold_seed: H256| -> Vec<H256> {
+            let mut running = apply_reset_seed(raw_step_10, fold_seed);
+            let mut cps = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
+            let mut out = Vec::new();
+            for step in 11..=20_u64 {
+                let salt = U256::from(step_number_to_salt_number(&config.vdf, step - 1));
+                vdf_sha(
+                    salt,
+                    &mut running,
+                    config.vdf.num_checkpoints_in_vdf_step,
+                    config.vdf.num_iterations_per_checkpoint(),
+                    &mut cps,
+                );
+                out.push(running);
+            }
+            out
+        };
+        let expected_under_next = compute_from_10(tip_next_seed);
+
+        // `capacity = 4` -> `max_retained = 8 <= reset_frequency (10)`.
+        let vdf_state = Arc::new(std::sync::RwLock::new(crate::state::VdfState::new(
+            4,
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+        let canonical_window: Vec<H256> = (1..=9)
+            .map(H256::from_low_u64_be)
+            .chain(std::iter::once(raw_step_10))
+            .collect();
+        {
+            let mut g = vdf_state.write().unwrap();
+            for (i, h) in canonical_window.iter().enumerate() {
+                let step = (i + 1) as u64;
+                g.set_canonical_step(step);
+                g.store_step(Seed(*h), step);
+            }
+        }
+        enable_mining(&vdf_state);
+
+        let mut tip = IrysBlockHeader::new_mock_header();
+        tip.vdf_limiter_info.global_step_number = 10;
+        tip.vdf_limiter_info.output = raw_step_10;
+        tip.vdf_limiter_info.seed = tip_seed;
+        tip.vdf_limiter_info.next_seed = tip_next_seed;
+        tip.vdf_limiter_info.steps = H256List(vec![raw_step_10]);
+
+        let (_ff_tx, ff_rx, signals) = crate::vdf_utils::fast_forward_channel();
+        let (reanchor_tx, reanchor_rx) = crate::vdf_utils::reanchor_channel();
+        let shutdown_token = CancellationToken::new();
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let vdf_cfg = config.vdf.clone();
+        let state_bg = Arc::clone(&vdf_state);
+        let signals_bg = signals.clone();
+        let shutdown_bg = shutdown_token.clone();
+        let bcast_bg = Arc::clone(&broadcasts);
+        let handle = std::thread::spawn(move || {
+            run_vdf(
+                &vdf_cfg,
+                10,
+                reset_applied_anchor_hash(10, 10, raw_step_10, tip_seed),
+                tip_next_seed,
+                ff_rx,
+                reanchor_rx,
+                signals_bg,
+                RecordingMining(bcast_bg),
+                state_bg,
+                MockBlockProvider(tip),
+                ChainSyncState::new(false, false),
+                shutdown_bg,
+            );
+        });
+
+        // Must pause & mark suspect at step 19 without broadcasting step 20 on stale `tip_seed`.
+        tokio::time::timeout(Duration::from_secs(5), signals.wait_for_suspect(None))
+            .await
+            .expect("evicted stalled boundary tip must mark buffer suspect before step 20");
+        let guard = VdfStateReadonly::new(Arc::clone(&vdf_state));
+        assert_eq!(guard.current_step(), 19);
+        assert!(
+            broadcasts.lock().unwrap().iter().all(|&(s, _)| s < 20),
+            "step 20 must never be broadcast before re-anchoring onto tip.next_seed"
+        );
+
+        // Deliver canonical re-anchor -> heals 11..=19 onto `tip_next_seed` and broadcasts step 20.
+        assert!(reanchor_tx.try_send(crate::vdf_utils::ReanchorRequest {
+            canonical_seeds: canonical_window.iter().copied().map(Seed).collect(),
+            c_step: 10,
+            seed: tip_seed,
+            next_seed: tip_next_seed,
+        }));
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        guard
+            .wait_for_step(20, cancel, Duration::from_secs(5))
+            .await
+            .expect("re-anchored loop must advance and broadcast step 20");
+
+        shutdown_token.cancel();
+        handle.join().unwrap();
+
+        let recorded = broadcasts.lock().unwrap().clone();
+        assert_eq!(
+            recorded.iter().find(|&&(s, _)| s == 20).map(|&(_, h)| h),
+            Some(*expected_under_next.last().unwrap()),
+            "step 20 broadcast must match tip.next_seed lineage after re-anchor"
         );
     }
 

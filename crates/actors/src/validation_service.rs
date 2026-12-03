@@ -166,16 +166,20 @@ fn has_diverged_vdf_ancestor(
         if let Some((parent, state)) = tree.get_block_and_status(&block.previous_block_hash) {
             let info = &parent.vdf_limiter_info;
             let first_step = info.first_step_number();
-            if !matches!(state, irys_domain::ChainState::Onchain) && first_step > local_step {
+            if !matches!(state, irys_domain::ChainState::Onchain) {
                 let already_valid = matches!(
                     state,
                     irys_domain::ChainState::NotOnchain(irys_domain::BlockState::ValidBlock)
                         | irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock)
                 );
-                if already_valid || first_step - 1 > local_step {
+                if (already_valid && info.global_step_number > local_step)
+                    || first_step.saturating_sub(1) > local_step
+                {
                     return true;
                 }
-                parent_prev_check = Some(info.prev_output);
+                if first_step > local_step {
+                    parent_prev_check = Some(info.prev_output);
+                }
             }
         }
         let mut cursor = block.previous_block_hash;
@@ -2214,5 +2218,69 @@ mod tests {
         )
         .await
         .expect("child of already-validated non-canonical parent ahead of local_step must not stall Stage A");
+
+        // Also cover an already-validated non-canonical parent that OVERLAPS
+        // `local_step = 3` (`steps 2..=5`, matching buffer at 2..=3) while ending ahead of it.
+        let mut x1_overlap = IrysBlockHeader::new_mock_header();
+        x1_overlap.height = 1;
+        x1_overlap.previous_block_hash = genesis.block_hash;
+        x1_overlap.vdf_limiter_info.global_step_number = 5;
+        x1_overlap.vdf_limiter_info.prev_output = H256::repeat_byte(0x01);
+        x1_overlap.vdf_limiter_info.steps = H256List(vec![
+            H256::repeat_byte(0x02),
+            H256::repeat_byte(0x03),
+            H256::repeat_byte(0x04),
+            H256::repeat_byte(0x05),
+        ]);
+        x1_overlap.block_hash = H256::repeat_byte(0xC1);
+
+        let mut x2_overlap = IrysBlockHeader::new_mock_header();
+        x2_overlap.height = 2;
+        x2_overlap.previous_block_hash = x1_overlap.block_hash;
+        x2_overlap.vdf_limiter_info.global_step_number = 6;
+        x2_overlap.vdf_limiter_info.prev_output = H256::repeat_byte(0x05);
+        x2_overlap.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x06)]);
+        x2_overlap.block_hash = H256::repeat_byte(0xC2);
+
+        let mut tree2 = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
+        for (hdr, state) in [
+            (&x1_overlap, ChainState::NotOnchain(BlockState::ValidBlock)),
+            (
+                &x2_overlap,
+                ChainState::NotOnchain(BlockState::ValidationScheduled),
+            ),
+        ] {
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    Arc::new(hdr.clone()),
+                    BlockBody {
+                        block_hash: hdr.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            tree2
+                .add_common(
+                    hdr.block_hash,
+                    &sealed,
+                    Arc::new(CommitmentSnapshot::default()),
+                    Arc::new(EpochSnapshot::default()),
+                    EmaSnapshot::genesis(&genesis),
+                    state,
+                )
+                .unwrap();
+        }
+        let guard2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree2)));
+        wait_for_parent_last_step(
+            &guard2,
+            &vdf_state,
+            &x2_overlap,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+            Duration::from_millis(100),
+            &signals,
+        )
+        .await
+        .expect("child of already-validated overlapping non-canonical parent ending ahead of local_step must not stall Stage A");
     }
 }

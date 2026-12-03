@@ -169,7 +169,7 @@ impl VdfState {
         let vdf_depth = usize::try_from(global_step.saturating_sub(self.minimum_step_to_keep))
             .unwrap_or(usize::MAX)
             .min(max_retained);
-        while self.seeds.len() >= vdf_depth {
+        while !self.seeds.is_empty() && self.seeds.len() >= vdf_depth {
             self.seeds.pop_front();
         }
         self.seeds.push_back(seed);
@@ -2141,5 +2141,24 @@ mod tests {
             .await
             .expect("mid-wait branch divergence must exit cleanly instead of stalling into panic");
         assert_eq!(guard.current_step(), 17);
+    }
+
+    #[test]
+    fn store_step_chained_handles_zero_vdf_depth_without_hanging() {
+        let mut state = VdfState::new(4, 0, Arc::new(AtomicBool::new(false)));
+        state.store_step(Seed(H256::repeat_byte(0x01)), 1);
+        // Canonical step > global_step + capacity drives `vdf_depth` to 0.
+        state.set_canonical_step(20);
+        assert_eq!(
+            state.store_step_chained(
+                Seed(H256::repeat_byte(0x02)),
+                Some(H256::repeat_byte(0x01)),
+                true,
+                2,
+            ),
+            2
+        );
+        assert_eq!(state.seeds.len(), 1);
+        assert_eq!(state.seeds.back().unwrap().0, H256::repeat_byte(0x02));
     }
 }
