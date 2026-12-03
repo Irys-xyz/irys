@@ -5756,6 +5756,8 @@ mod tests {
         }
         if let Some(params) = fission {
             // The drive keeps the first 4 chunks; the chain view is back to 10.
+            // Logical widths move first. Truncation refuses any other order.
+            sm.set_partition_chunks(params.partition_chunks)?;
             sm.finalize_partition_resize(&irys_types::partition_resize::PartitionResizeState {
                 params,
                 activation_height: sm.config.consensus.epoch.num_blocks_in_epoch,

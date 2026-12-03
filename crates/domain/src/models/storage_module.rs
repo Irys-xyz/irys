@@ -3530,7 +3530,9 @@ impl StorageModule {
     /// Assignment, generation, and partition widths, taken under one lock.
     ///
     /// The widths are loaded while the placement lock is held, so they match
-    /// the generation. A resize takes that write lock across its swap and bump.
+    /// the generation. A logical width change takes that write lock and bumps.
+    /// Physical truncation does not take the lock. It runs only after the
+    /// widths already equal its target, and it refuses otherwise.
     pub fn placement_token(&self) -> PlacementToken {
         let placement = self.placement.read().unwrap();
         PlacementToken {
