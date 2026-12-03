@@ -65,9 +65,6 @@ impl BlockStatus {
 pub struct BlockStatusProvider {
     block_index_read_guard: BlockIndexReadGuard,
     block_tree_read_guard: BlockTreeReadGuard,
-    /// Confirmation depth (in blocks) past which a reset seed is treated as final by
-    /// the VDF reset-boundary gate. Equals `block_migration_depth`.
-    block_migration_depth: u64,
 }
 
 impl Default for BlockStatusProvider {
@@ -80,12 +77,10 @@ impl BlockStatusProvider {
     pub fn new(
         block_index_read_guard: BlockIndexReadGuard,
         block_tree_read_guard: BlockTreeReadGuard,
-        block_migration_depth: u64,
     ) -> Self {
         Self {
             block_tree_read_guard,
             block_index_read_guard,
-            block_migration_depth,
         }
     }
 
@@ -257,7 +252,6 @@ impl BlockStatusProvider {
                 node_config.consensus_config(),
             )))),
             block_index_read_guard: BlockIndexReadGuard::new(BlockIndex::new_for_testing(db)),
-            block_migration_depth: u64::from(node_config.consensus_config().block_migration_depth),
         }
     }
 
@@ -484,8 +478,6 @@ impl BlockProvider for BlockStatusProvider {
             .unwrap_or(tip.header().vdf_limiter_info.next_seed);
         Some(CanonicalVdfSnapshot {
             vdf_info: tip.header().vdf_limiter_info.clone(),
-            confirmed_global_step_number: binding
-                .confirmed_canonical_step(self.block_migration_depth),
             reset_seed_for_step,
         })
     }
@@ -514,17 +506,11 @@ mod tests {
     }
 
     #[test]
-    fn canonical_vdf_snapshot_reports_confirmed_step() {
+    fn canonical_vdf_snapshot_reports_genesis_tip() {
         let (provider, genesis, _tmp) = mock_provider();
         let snap = provider
             .canonical_vdf_snapshot(genesis.vdf_limiter_info.global_step_number)
             .expect("a canonical snapshot");
-        // Genesis is the only (and deepest) canonical block, so it is the confirmed tip
-        // regardless of `block_migration_depth`.
-        assert_eq!(
-            snap.confirmed_global_step_number,
-            genesis.vdf_limiter_info.global_step_number
-        );
         assert_eq!(
             snap.vdf_info.global_step_number,
             genesis.vdf_limiter_info.global_step_number

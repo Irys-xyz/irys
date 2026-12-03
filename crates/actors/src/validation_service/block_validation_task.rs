@@ -670,6 +670,28 @@ impl BlockValidationTask {
                     );
                     ValidationError::RecallRangeStepsUnavailable(err.to_string()).into()
                 }
+                Err(RecallRangeError::TaskJoin(err)) => {
+                    if err.is_panic() {
+                        tracing::error!(
+                            custom.error = ?err,
+                            "recall range validation blocking task panicked"
+                        );
+                        ValidationError::TaskPanicked {
+                            task: "recall_range".to_string(),
+                            details: format!("{err:?}"),
+                        }
+                        .into()
+                    } else {
+                        tracing::debug!(
+                            custom.error = ?err,
+                            "recall range validation blocking task cancelled"
+                        );
+                        ValidationError::ValidationCancelled {
+                            reason: ValidationCancelReason::ChannelClosed,
+                        }
+                        .into()
+                    }
+                }
                 Err(RecallRangeError::Mismatch(err)) => {
                     tracing::error!(
                         custom.error = ?err,

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 const SECONDS_TO_WAIT: usize = 30;
 
 #[test_log::test(tokio::test)]
-async fn heavy_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs() -> eyre::Result<()> {
+async fn slow_heavy3_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs() -> eyre::Result<()>
+{
     let block_migration_depth: u32 = 6;
     let reset_frequency = 120_usize;
 

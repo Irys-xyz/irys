@@ -161,9 +161,13 @@ pub struct BlockTreeServiceInner {
     /// Lock-free VDF view; the re-anchor gate uses the live step so free-run
     /// boundary crossings that tip headers have not yet reached are visible.
     vdf_state: VdfStateReadonly,
-    /// Last `(tip hash, live step)` the suspect-watchdog published; cleared when
-    /// suspect clears so identical inputs are not re-fired.
+    /// Last `(tip hash, live step)` the suspect-watchdog (or direct reorg publish)
+    /// sent; cleared when suspect clears so identical inputs are not re-fired.
     vdf_reanchor_watchdog_last_sent: Option<(BlockHash, u64)>,
+    /// Re-anchor generation for which a suspect episode has already been published
+    /// (by either a direct reorg publish or the immediate `wait_for_suspect` arm),
+    /// preventing duplicate sends and spurious watchdog triggers.
+    handled_suspect_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +412,7 @@ impl BlockTreeService {
                         lifecycle_timestamps,
                         vdf_state,
                         vdf_reanchor_watchdog_last_sent: None,
+                        handled_suspect_generation: None,
                     },
                 };
                 if let Err(e) = block_tree_service.start().await {
@@ -440,7 +445,6 @@ impl BlockTreeService {
         let mut vdf_reanchor_watchdog = tokio::time::interval(VDF_REANCHOR_WATCHDOG_INTERVAL);
         vdf_reanchor_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let reanchor_signals = self.inner.service_senders.vdf_reanchor_signals.clone();
-        let mut handled_suspect_generation: Option<u64> = None;
 
         loop {
             tokio::select! {
@@ -453,16 +457,15 @@ impl BlockTreeService {
                 }
                 // Wake immediately when `run_vdf` marks the buffer suspect (e.g.
                 // canonical tip output mismatch after a shallow reorg or late block).
-                generation = reanchor_signals.wait_for_suspect(handled_suspect_generation) => {
-                    self.inner.vdf_reanchor_watchdog_last_sent = None;
-                    if self.inner.retry_vdf_reanchor_if_suspect() {
-                        handled_suspect_generation = Some(generation);
+                generation = reanchor_signals.wait_for_suspect(self.inner.handled_suspect_generation) => {
+                    if self.inner.retry_vdf_reanchor_if_suspect(false) {
+                        self.inner.handled_suspect_generation = Some(generation);
                     }
                 }
                 // At most one tick per interval, so despite the biased order
                 // this cannot starve the message arm below.
                 _ = vdf_reanchor_watchdog.tick() => {
-                    let _ = self.inner.retry_vdf_reanchor_if_suspect();
+                    let _ = self.inner.retry_vdf_reanchor_if_suspect(true);
                 }
                 // Handle messages
                 traced = self.msg_rx.recv() => {
@@ -1538,7 +1541,7 @@ impl BlockTreeServiceInner {
         // Broadcast reorg event if applicable
         let reorg_occurred = reorg_event.is_some();
         if let Some(reorg_event) = reorg_event {
-            // Deep reorg may poison VDF seeds; re-anchor before reorg fans out.
+            // Cross-boundary reorg may poison VDF seeds; re-anchor before reorg fans out.
             self.maybe_reanchor_vdf_after_reorg(&new_tip, &reorg_event);
 
             if let Err(e) = self.service_senders.reorg_events.send(reorg_event) {
@@ -1622,14 +1625,19 @@ impl BlockTreeServiceInner {
     /// Queue a VDF seed-buffer re-anchor after any reorg (shallow or deep)
     /// that may have crossed a divergent reset boundary. See
     /// `design/docs/vdf-reset-seed-fork-handling.md`.
-    fn maybe_reanchor_vdf_after_reorg(&self, canonical_tip: &IrysBlockHeader, reorg: &ReorgEvent) {
+    fn maybe_reanchor_vdf_after_reorg(
+        &mut self,
+        canonical_tip: &IrysBlockHeader,
+        reorg: &ReorgEvent,
+    ) {
         let reset_frequency = u64::try_from(self.config.consensus.vdf.reset_frequency)
             .expect("VDF reset_frequency must fit in u64");
         if reset_frequency == 0 {
             return;
         }
         let c_step = canonical_tip.vdf_limiter_info.global_step_number;
-        let lca_step = reorg.fork_parent.vdf_limiter_info.global_step_number;
+        let lca_info = &reorg.fork_parent.vdf_limiter_info;
+        let lca_step = lca_info.global_step_number;
 
         // Max of tip, old-fork tip, and live VDF step — free-run can cross a
         // boundary before either tip header has.
@@ -1639,7 +1647,18 @@ impl BlockTreeServiceInner {
         let live_step = self.vdf_state.current_step();
         let crossing_step = c_step.max(old_fork_tip_step).max(live_step);
 
-        if !reorg_crossed_divergent_boundary(lca_step, crossing_step, reset_frequency) {
+        // When the LCA itself ends on a reset boundary `B` with distinct `seed`
+        // and `next_seed`, a short child ending `< B + rf` folds `lca.seed` at `B`
+        // while a sibling spanning `>= B + rf` folds `lca.next_seed` at `B`
+        // (diverging immediately at `B + 1`, well before `B + 2 * rf`).
+        let boundary_lca_diverged = lca_step > 0
+            && lca_step.is_multiple_of(reset_frequency)
+            && lca_info.seed != lca_info.next_seed
+            && crossing_step >= lca_step.saturating_add(reset_frequency);
+
+        if !boundary_lca_diverged
+            && !reorg_crossed_divergent_boundary(lca_step, crossing_step, reset_frequency)
+        {
             return;
         }
 
@@ -1647,15 +1666,23 @@ impl BlockTreeServiceInner {
             c_step,
             lca_step,
             live_step,
+            reorg_depth = reorg.old_fork.len(),
+            boundary_lca_diverged,
             first_divergent_boundary = first_divergent_boundary(lca_step, reset_frequency),
-            "Deep reorg crossed a divergent VDF reset boundary; queuing a seed-buffer re-anchor"
+            "Reorg crossed a divergent VDF reset boundary; queuing a seed-buffer re-anchor"
         );
         // Mark suspect before publish so validation never trusts the buffer
         // after a heal could clear first (record_heal_applied clears suspect).
         self.service_senders
             .vdf_reanchor_signals
             .mark_buffer_suspect();
-        if !self.send_reanchor_request(canonical_tip) {
+        if self.send_reanchor_request(canonical_tip) {
+            // Record the direct publish so `wait_for_suspect` and the watchdog
+            // do not immediately re-walk MDBX and double-send for the same episode.
+            let generation = self.service_senders.vdf_reanchor_signals.generation();
+            self.handled_suspect_generation = Some(generation);
+            self.vdf_reanchor_watchdog_last_sent = Some((canonical_tip.block_hash, live_step));
+        } else {
             warn!(
                 c_step,
                 "VDF re-anchor not queued after marking buffer suspect; \
@@ -1712,15 +1739,19 @@ impl BlockTreeServiceInner {
 
     /// While the buffer is suspect, re-send a re-anchor if tip/live-step inputs
     /// changed (quiet-network backstop; never clears suspect itself).
+    /// `is_watchdog` distinguishes periodic watchdog retries (which warn and
+    /// increment the watchdog retry metric) from immediate `wait_for_suspect`
+    /// wakeups triggered by `run_vdf`.
     /// Returns `true` when this suspect episode was handled (so the immediate
     /// `wait_for_suspect` listener does not re-fire under the same generation).
-    fn retry_vdf_reanchor_if_suspect(&mut self) -> bool {
+    fn retry_vdf_reanchor_if_suspect(&mut self, is_watchdog: bool) -> bool {
         if !self
             .service_senders
             .vdf_reanchor_signals
             .is_buffer_suspect()
         {
             self.vdf_reanchor_watchdog_last_sent = None;
+            self.handled_suspect_generation = None;
             return false;
         }
 
@@ -1759,12 +1790,20 @@ impl BlockTreeServiceInner {
             return true;
         }
 
-        warn!(
-            c_step = canonical_tip.vdf_limiter_info.global_step_number,
-            live_step = inputs.1,
-            "VDF buffer suspect with no message-driven retry; watchdog re-firing the re-anchor request"
-        );
-        metrics::record_vdf_reanchor_watchdog_retry();
+        if is_watchdog {
+            warn!(
+                c_step = canonical_tip.vdf_limiter_info.global_step_number,
+                live_step = inputs.1,
+                "VDF buffer suspect with no message-driven retry; watchdog re-firing the re-anchor request"
+            );
+            metrics::record_vdf_reanchor_watchdog_retry();
+        } else {
+            info!(
+                c_step = canonical_tip.vdf_limiter_info.global_step_number,
+                live_step = inputs.1,
+                "VDF buffer marked suspect; sending immediate re-anchor request"
+            );
+        }
         if self.send_reanchor_request(&canonical_tip) {
             self.vdf_reanchor_watchdog_last_sent = Some(inputs);
         }
@@ -2582,6 +2621,7 @@ mod tests {
                 lifecycle_timestamps: Arc::new(BlockTreeLifecycleTimestamps::default()),
                 vdf_state,
                 vdf_reanchor_watchdog_last_sent: None,
+                handled_suspect_generation: None,
             };
 
             Self {
@@ -2951,6 +2991,45 @@ mod tests {
                 .is_buffer_suspect(),
             "a shallow cross-boundary reorg must mark the buffer suspect"
         );
+        // MR-008: Direct reorg publish must record both `handled_suspect_generation`
+        // and `vdf_reanchor_watchdog_last_sent` so `wait_for_suspect` and the
+        // watchdog do not immediately double-send for the same tip/live_step.
+        assert_eq!(h.inner.handled_suspect_generation, Some(0));
+        assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_some());
+    }
+
+    /// MR-004: When the LCA ends on a reset boundary `B` with distinct `seed`
+    /// and `next_seed`, a shallow reorg replacing a short child (`B + k < B + rf`)
+    /// with a boundary-spanning sibling (`B + rf`) diverges immediately at `B + 1`
+    /// and must queue a re-anchor even though `B + rf < first_divergent_boundary(B, rf)`.
+    #[test]
+    fn boundary_ending_lca_reorg_spanning_next_reset_queues_reanchor() {
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let cc = c.consensus.get_mut();
+            cc.block_migration_depth = 4;
+            cc.vdf.reset_frequency = 10;
+        });
+        // LCA ends exactly on boundary 10 with distinct seed != next_seed.
+        // New canonical tip spans 11..=20 (crossing boundary 20 -> folds lca.next_seed at 10).
+        let (tip, _) = canonical_tip(20, H256::repeat_byte(0xAA));
+        let mut reorg = reorg_from(10, 1, tip.block_hash);
+        let mut lca = (*reorg.fork_parent).clone();
+        lca.vdf_limiter_info.seed = H256::repeat_byte(0x11);
+        lca.vdf_limiter_info.next_seed = H256::repeat_byte(0x22);
+        reorg.fork_parent = Arc::new(lca);
+
+        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
+
+        assert!(
+            h.vdf_reanchor_rx.borrow_and_update().is_some(),
+            "boundary-ending LCA reorg spanning B + reset_frequency must queue a re-anchor"
+        );
+        assert!(
+            h.inner
+                .service_senders
+                .vdf_reanchor_signals
+                .is_buffer_suspect()
+        );
     }
 
     #[test]
@@ -3120,7 +3199,7 @@ mod tests {
             cc.vdf.reset_frequency = 4;
         });
 
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
 
         assert!(
             h.vdf_reanchor_rx.borrow_and_update().is_none(),
@@ -3148,7 +3227,7 @@ mod tests {
             .mark_buffer_suspect();
 
         // Tick 1: fresh inputs → read the cache tip and publish.
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
@@ -3165,7 +3244,7 @@ mod tests {
         );
 
         // Tick 2: identical inputs → suppressed (no new value on the channel).
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         assert!(
             !h.vdf_reanchor_rx.has_changed().unwrap(),
             "an identical-inputs tick must not re-publish"
@@ -3175,7 +3254,7 @@ mod tests {
         // (only the tip hash moves; the live step stays 0).
         let (tip2_hdr, _) = canonical_tip(21, H256::repeat_byte(0x98));
         make_cache_tip(&mut h, tip2_hdr, 7000);
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
@@ -3197,8 +3276,8 @@ mod tests {
             .vdf_reanchor_signals
             .mark_buffer_suspect();
 
-        h.inner.retry_vdf_reanchor_if_suspect();
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
+        h.inner.retry_vdf_reanchor_if_suspect(true);
 
         assert!(
             h.vdf_reanchor_rx.borrow_and_update().is_none(),
@@ -3226,7 +3305,7 @@ mod tests {
             .service_senders
             .vdf_reanchor_signals
             .mark_buffer_suspect();
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         assert!(
             h.vdf_reanchor_rx.borrow_and_update().is_some(),
             "the first suspect episode must publish"
@@ -3237,7 +3316,7 @@ mod tests {
             .service_senders
             .vdf_reanchor_signals
             .test_record_heal_applied();
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         assert!(
             !h.vdf_reanchor_rx.has_changed().unwrap(),
             "a not-suspect tick must not publish"
@@ -3252,7 +3331,7 @@ mod tests {
             .service_senders
             .vdf_reanchor_signals
             .mark_buffer_suspect();
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()

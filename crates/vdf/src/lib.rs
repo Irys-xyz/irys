@@ -466,6 +466,12 @@ pub struct VdfStep {
     /// competing fork's fast-forward batch from splicing onto a different
     /// branch's buffer tail.
     pub prev_step: H256,
+    /// When `global_step_number - 1` is a positive VDF reset boundary, the
+    /// reset seed folded into `prev_step` to produce `step` (`None` for
+    /// non-boundary transitions). `run_vdf` records this seed in its
+    /// boundary-fold table so a competing fork sharing the raw boundary output
+    /// cannot masquerade as the canonical fold.
+    pub reset_seed: Option<H256>,
     /// Whether this step's SHA-256 transition from `prev_step` was locally
     /// verified (`true`) or imported without hashing during trusted sync
     /// (`false`). Full VDF validation only reuses locally verified buffer
@@ -482,12 +488,12 @@ pub struct VdfStep {
 pub trait MiningBroadcaster {
     fn broadcast(&self, seed: Seed, checkpoints: H256List, global_step: u64);
 
-    /// Signal that the VDF seed buffer was re-anchored in place after a deep
-    /// reorg (values rewritten, step counter unchanged — see
-    /// [`state::VdfState::reanchor_seeds`]). Miners must discard any recall-range
-    /// rotation derived from the pre-heal (poisoned) seeds and rebuild it from
-    /// the healed buffer; a value-only rewrite leaves the step *numbers*
-    /// consecutive, so the gap-driven reconstruction never triggers on its own.
+    /// Signal that the VDF seed buffer was re-anchored or repaired in place
+    /// (after a shallow/deep reorg or free-run tail recompute — see
+    /// [`state::VdfState::reanchor_seeds_to`]). Miners must discard any
+    /// recall-range rotation derived from the pre-heal seeds and rebuild it
+    /// from the healed buffer: seeds may change in place without a step gap,
+    /// and when `c_step > live_step` the step counter may advance monotonically.
     fn broadcast_reanchored(&self);
 }
 

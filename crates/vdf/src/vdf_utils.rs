@@ -152,13 +152,16 @@ impl VdfFastForwardSender {
 
     /// Replay a pre-validated step batch, stamped with `captured_generation`.
     /// `prev_step` is the raw (pre-reset) output of `start_step_number - 1` that
-    /// `steps[0]` was validated to chain from.
+    /// `steps[0]` was validated to chain from. `boundary_reset`, when `Some((seed, rf))`,
+    /// stamps `VdfStep.reset_seed = Some(seed)` on every step whose predecessor
+    /// `step - 1` is a positive multiple of `rf`.
     /// Fails with [`VdfReanchorGenerationChanged`] if a heal applied since capture.
     pub async fn send_validated_batch(
         &self,
         start_step_number: u64,
         prev_step: H256,
         steps: &[H256],
+        boundary_reset: Option<(H256, u64)>,
         send_timeout: Duration,
         captured_generation: u64,
     ) -> eyre::Result<()> {
@@ -166,6 +169,7 @@ impl VdfFastForwardSender {
             start_step_number,
             prev_step,
             steps,
+            boundary_reset,
             true,
             send_timeout,
             captured_generation,
@@ -181,6 +185,7 @@ impl VdfFastForwardSender {
         start_step_number: u64,
         prev_step: H256,
         steps: &[H256],
+        boundary_reset: Option<(H256, u64)>,
         send_timeout: Duration,
         captured_generation: u64,
     ) -> eyre::Result<()> {
@@ -188,6 +193,7 @@ impl VdfFastForwardSender {
             start_step_number,
             prev_step,
             steps,
+            boundary_reset,
             false,
             send_timeout,
             captured_generation,
@@ -195,11 +201,16 @@ impl VdfFastForwardSender {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper shared by send_validated_batch and send_trusted_batch"
+    )]
     async fn send_batch_with_provenance(
         &self,
         start_step_number: u64,
         prev_step: H256,
         steps: &[H256],
+        boundary_reset: Option<(H256, u64)>,
         verified: bool,
         send_timeout: Duration,
         captured_generation: u64,
@@ -216,6 +227,7 @@ impl VdfFastForwardSender {
             start_step_number,
             prev_step,
             steps,
+            boundary_reset,
             verified,
             &self.sender,
             &self.signals,
@@ -244,7 +256,9 @@ pub fn fast_forward_channel() -> (
     )
 }
 
-/// Heal the seed buffer to canonical without moving the step counter.
+/// Heal the seed buffer to canonical while preserving step-counter monotonicity
+/// (retaining a live tail when `live_step > c_step`, or advancing to `c_step`
+/// when `c_step > live_step`).
 #[derive(Debug, Clone)]
 pub struct ReanchorRequest {
     /// Canonical seeds for `[c_step - len + 1, c_step]`, oldest first.
@@ -320,11 +334,16 @@ pub fn reanchor_channel() -> (VdfReanchorSender, ReanchorReceiver) {
 }
 
 /// Replay a contiguous validated prefix of VDF steps into local state.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fast-forward loop carrying provenance, boundary reset seed, and channel handles"
+)]
 #[tracing::instrument(level = "trace", skip_all, err)]
 pub(crate) async fn fast_forward_validated_steps(
     start_step_number: u64,
     prev_step: H256,
     steps: &[H256],
+    boundary_reset: Option<(H256, u64)>,
     verified: bool,
     vdf_fast_forward_sender: &Sender<Traced<VdfStep>>,
     signals: &ReanchorSignals,
@@ -339,12 +358,17 @@ pub(crate) async fn fast_forward_validated_steps(
     );
     for (i, hash) in steps.iter().enumerate() {
         let expected_prev = if i == 0 { prev_step } else { steps[i - 1] };
+        let step_num = start_step_number + i as u64;
+        let reset_seed = boundary_reset.and_then(|(seed, rf)| {
+            (rf > 0 && step_num > 1 && (step_num - 1).is_multiple_of(rf)).then_some(seed)
+        });
         match timeout(
             send_timeout,
             vdf_fast_forward_sender.send(Traced::new(VdfStep {
                 step: *hash,
-                global_step_number: start_step_number + i as u64,
+                global_step_number: step_num,
                 prev_step: expected_prev,
+                reset_seed,
                 verified,
                 generation,
             })),
@@ -454,8 +478,16 @@ mod tests {
 
         let batch_prev = H256::from_low_u64_be(9);
         let steps = [H256::from_low_u64_be(1), H256::from_low_u64_be(2)];
+        let block_seed = H256::repeat_byte(0xAA);
         sender
-            .send_validated_batch(10, batch_prev, &steps, Duration::from_secs(1), captured)
+            .send_validated_batch(
+                10,
+                batch_prev,
+                &steps,
+                Some((block_seed, 10)),
+                Duration::from_secs(1),
+                captured,
+            )
             .await
             .expect("validated batch should send");
 
@@ -463,6 +495,7 @@ mod tests {
         assert_eq!(first.global_step_number, 10);
         assert_eq!(first.step, steps[0]);
         assert_eq!(first.prev_step, batch_prev);
+        assert_eq!(first.reset_seed, None);
         assert!(first.verified);
         assert_eq!(
             first.generation, captured,
@@ -472,6 +505,11 @@ mod tests {
         assert_eq!(second.global_step_number, 11);
         assert_eq!(second.step, steps[1]);
         assert_eq!(second.prev_step, steps[0]);
+        assert_eq!(
+            second.reset_seed,
+            Some(block_seed),
+            "post-boundary step 11 must carry boundary 10's reset seed"
+        );
         assert!(second.verified);
         assert_eq!(
             second.generation, captured,
@@ -495,6 +533,7 @@ mod tests {
                 1,
                 H256::zero(),
                 &[H256::zero()],
+                None,
                 Duration::from_secs(1),
                 captured,
             )
@@ -624,6 +663,7 @@ mod tests {
                 7,
                 H256::zero(),
                 &[H256::zero()],
+                None,
                 Duration::from_millis(50),
                 captured,
             )
@@ -649,6 +689,7 @@ mod tests {
                 1,
                 H256::zero(),
                 &[H256::zero()],
+                None,
                 Duration::from_millis(50),
                 captured,
             )
@@ -667,7 +708,14 @@ mod tests {
         let steps = vec![H256::zero(); VDF_FAST_FORWARD_CHANNEL_CAPACITY + 1];
         let captured = sender.current_generation();
         sender
-            .send_validated_batch(1, H256::zero(), &steps, Duration::from_millis(50), captured)
+            .send_validated_batch(
+                1,
+                H256::zero(),
+                &steps,
+                None,
+                Duration::from_millis(50),
+                captured,
+            )
             .await
             .expect("must panic before returning");
     }

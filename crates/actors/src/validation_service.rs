@@ -151,8 +151,8 @@ pub(crate) fn block_tree_absence_reason(
 /// ancestor in `block_tree` overlaps and disagrees with the local `vdf_state`
 /// buffer. Such ancestors intentionally skipped fast-forwarding onto the
 /// local buffer, so Stage A waiting for `vdf_state` to reach
-/// `prev_output_step_number` would stall indefinitely on non-mining or
-/// boundary-gated nodes.
+/// `prev_output_step_number` would stall indefinitely on nodes whose VDF is not
+/// free-running.
 fn has_diverged_vdf_ancestor(
     block_tree_guard: &BlockTreeReadGuard,
     vdf_state: &VdfStateReadonly,
@@ -198,7 +198,7 @@ fn has_diverged_vdf_ancestor(
 /// unchanged — except when the block's ancestry in `block_tree` has already
 /// diverged from the local VDF buffer (a competing VDF branch whose parent
 /// skipped fast-forward), in which case waiting on the local buffer would
-/// stall and panic on non-mining or boundary-gated nodes.
+/// stall and panic on nodes whose VDF is not free-running.
 pub(crate) async fn wait_for_parent_last_step(
     block_tree_guard: &BlockTreeReadGuard,
     vdf_state: &VdfStateReadonly,
@@ -1387,6 +1387,7 @@ async fn validate_and_fast_forward_vdf_batches(
         // requires contiguity with `stored_last` so a child on a competing
         // branch whose parent skipped FF does not attempt a gap push; later
         // batches may sit ahead of `stored_last` while batch 0..k drain.
+        let rf = vdf_config.reset_frequency as u64;
         let batch_matches = if batch_index == 0 {
             vdf_state.matches_local_overlap_contiguous(
                 batch_prev_seed,
@@ -1409,12 +1410,14 @@ async fn validate_and_fast_forward_vdf_batches(
                 vdf.batch_end_step = batch_end_step_number,
                 "ensure_vdf_is_valid: enqueueing validated VDF batch for fast-forward"
             );
+            let boundary_reset = Some((vdf_info.seed, rf));
             if skip_vdf_validation {
                 vdf_ff
                     .send_trusted_batch(
                         batch_start_step_number,
                         batch_prev_seed,
                         batch_steps,
+                        boundary_reset,
                         progress_timeout,
                         captured_generation,
                     )
@@ -1425,6 +1428,7 @@ async fn validate_and_fast_forward_vdf_batches(
                         batch_start_step_number,
                         batch_prev_seed,
                         batch_steps,
+                        boundary_reset,
                         progress_timeout,
                         captured_generation,
                     )
@@ -1839,6 +1843,7 @@ mod tests {
             1,
             vdf_info.prev_output,
             &vdf_info.steps.0[..1],
+            Some((vdf_info.seed, config.vdf.reset_frequency as u64)),
             Duration::from_secs(1),
             captured,
         )

@@ -2158,11 +2158,8 @@ impl IrysNode {
         let block_discovery_facade =
             BlockDiscoveryFacadeImpl::new(service_senders.block_discovery.clone());
 
-        let block_status_provider = BlockStatusProvider::new(
-            block_index_guard.clone(),
-            block_tree_guard.clone(),
-            u64::from(config.consensus.block_migration_depth),
-        );
+        let block_status_provider =
+            BlockStatusProvider::new(block_index_guard.clone(), block_tree_guard.clone());
 
         // The storage module service applies every assignment change. Every
         // module opened parked, so it applies the startup verdict now.
@@ -2717,6 +2714,7 @@ impl IrysNode {
             reth_node_adapter,
             chunk_ingress_state,
             tx_path_fail_streak: std::sync::atomic::AtomicU32::new(0),
+            recall_window_cache: Arc::new(irys_actors::block_validation::RecallWindowCache::new()),
         });
 
         // Spawn the service and get the handle

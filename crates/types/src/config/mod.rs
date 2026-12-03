@@ -2777,8 +2777,8 @@ mod validate_tests {
     }
 
     #[test]
-    fn validate_rejects_reset_frequency_below_confirmation_gate() {
-        // One step below the gate's liveness floor (2x the confirmation lag), computed from
+    fn validate_rejects_reset_frequency_below_reorg_recompute_heuristic() {
+        // One step below the 2x confirmation-lag reorg-recompute heuristic, computed from
         // the config so the test stays correct if the testing defaults change.
         let cfg = config_with_consensus(|c| {
             let floor = 2 * c.block_migration_depth as u64 * c.difficulty_adjustment.block_time;
