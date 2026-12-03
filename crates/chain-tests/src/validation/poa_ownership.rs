@@ -264,6 +264,7 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
                 &prev_block_ema_snapshot,
                 final_treasury,
                 reward_address,
+                None,
             )
             .await?;
         Ok(block_result.map(|(block, stats)| (block, stats, eth_built_payload)))

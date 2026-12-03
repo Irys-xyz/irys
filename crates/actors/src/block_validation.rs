@@ -4201,12 +4201,21 @@ pub(crate) fn build_fork_local_step_window_arc(
     if want_start > want_end {
         return None;
     }
+    let cacheable = want_end == block.vdf_limiter_info.global_step_number;
+    // Direct cache hit for `block` itself (e.g. repeated producer solutions
+    // evaluated against the same parent) — avoids allocating `result` or
+    // touching BlockTree/MDBX at all.
+    if cacheable
+        && let Some(cached) = cache.and_then(|c| c.get(&block.block_hash, want_start, want_end))
+    {
+        return Some(cached);
+    }
+
     let len = usize::try_from(want_end - want_start + 1).ok()?;
     let mut result: Vec<H256> = vec![H256::zero(); len];
 
     copy_header_step_segment(block, want_start, want_end, &mut result)?;
     let block_first = block.vdf_limiter_info.first_step_number();
-    let cacheable = want_end == block.vdf_limiter_info.global_step_number;
     let finish = |result: Vec<H256>| -> Arc<H256List> {
         let shared = Arc::new(H256List(result));
         if cacheable && let Some(cache) = cache {
@@ -4237,14 +4246,17 @@ pub(crate) fn build_fork_local_step_window_arc(
     let need_db = {
         let tree = block_tree_guard.read();
         let mut remaining = false;
+        let mut first_iter = true;
         loop {
-            if let Some(cached) =
-                cache.and_then(|c| c.get(&next_hash, want_start, expected_parent_last))
+            if !first_iter
+                && let Some(cached) =
+                    cache.and_then(|c| c.get(&next_hash, want_start, expected_parent_last))
                 && cached.0.len() <= result.len()
             {
                 result[..cached.0.len()].copy_from_slice(&cached.0);
                 break;
             }
+            first_iter = false;
             let Some(ancestor) = tree.get_block(&next_hash) else {
                 remaining = true;
                 break;
@@ -4484,6 +4496,35 @@ mod fork_local_window_tests {
             build_fork_local_step_window_from_tree_or_db(&b3, 3, 12, &tree_b2, &db_b1, None)
                 .is_none(),
             "non-contiguous ancestry in DB must yield None"
+        );
+    }
+
+    /// Repeated requests for the same block (e.g. multiple producer solutions
+    /// evaluated against one parent) must hit `RecallWindowCache` directly by
+    /// `block.block_hash` without touching `BlockTree` or MDBX.
+    #[test]
+    fn repeated_request_for_same_block_hits_cache_directly() {
+        let genesis = genesis_header();
+        let b1 = vdf_header(1, genesis.block_hash, 1, &[1, 2, 3, 4]);
+        let b2 = vdf_header(2, b1.block_hash, 5, &[5, 6, 7, 8]);
+        let (tree, db, _tmp1) = make_tree_and_db(&genesis, &[b1, b2.clone()], &[]);
+        let cache = RecallWindowCache::new();
+
+        // Cold call walks ancestry and caches under `b2.block_hash`.
+        let first = build_fork_local_step_window_arc(&b2, 3, 8, &tree, &db, Some(&cache))
+            .expect("cold build must succeed");
+        assert_eq!(first.0, expected(3..=8));
+
+        // Second call with empty BlockTree + empty DB must still succeed via direct cache hit.
+        let (empty_tree, empty_db, _tmp2) = make_tree_and_db(&genesis, &[], &[]);
+        let second =
+            build_fork_local_step_window_arc(&b2, 3, 8, &empty_tree, &empty_db, Some(&cache))
+                .expect(
+                    "second lookup for the identical block must hit RecallWindowCache directly",
+                );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "direct cache hit must return the same Arc without re-allocating"
         );
     }
 }

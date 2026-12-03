@@ -108,11 +108,20 @@ pub fn run_vdf<B: BlockProvider>(
     );
     let vdf_reset_frequency = config.reset_frequency as u64;
     let mut last_paused_log: Option<Instant> = None;
-    // Reset seeds folded by this loop at boundaries >= canonical tip. Kept
-    // local to `run_vdf` so a late block or shallow reorg that changes a
-    // free-run boundary fold is detected and healed in place without extra
-    // cross-crate state.
+    // Reset seeds folded by this loop at boundaries within the retained seed
+    // window. Kept local to `run_vdf` so a late block or shallow/backward reorg
+    // that changes a free-run boundary fold is detected and healed in place
+    // without extra cross-crate state.
     let mut free_run_folds: BTreeMap<u64, H256> = BTreeMap::new();
+    // Canonical `(c_step, output)` last verified against our current lineage.
+    // Prevents an infinite re-anchor loop if a stalled tip ages below the
+    // bounded `2 * capacity` rolling seed window while still flagging any
+    // unverified out-of-window anchor as suspect.
+    let mut last_verified_canonical_anchor: Option<(u64, H256)> = None;
+    // Memoizes the last clean Check #2 fold evaluation `(c_step, seed,
+    // next_seed, crossed_tip_next_boundary)` so stationary-tip steps stay O(1).
+    let mut last_fold_check: Option<(u64, H256, H256, bool)> = None;
+    let mut folds_dirty = true;
     if vdf_reset_frequency > 0
         && global_step_number > 0
         && global_step_number.is_multiple_of(vdf_reset_frequency)
@@ -152,6 +161,10 @@ pub fn run_vdf<B: BlockProvider>(
         };
         if let Some(request) = pending_reanchor {
             reanchor_signals.mark_buffer_suspect();
+            let request_anchor = request
+                .canonical_seeds
+                .back()
+                .map(|seed| (request.c_step, seed.0));
             let outcome = apply_reanchor(
                 request,
                 config,
@@ -173,6 +186,9 @@ pub fn run_vdf<B: BlockProvider>(
                     hash = new_hash;
                     next_reset_seed = new_next_seed;
                     free_run_folds = new_free_run_folds;
+                    last_verified_canonical_anchor = request_anchor;
+                    last_fold_check = None;
+                    folds_dirty = true;
                     chain_sync_state.record_vdf_step(global_step_number);
                     metrics::record_vdf_global_step(global_step_number);
                     reanchor_signals.record_heal_applied();
@@ -273,11 +289,18 @@ pub fn run_vdf<B: BlockProvider>(
                     && let Some(applied_reset_seed) = proposed_ff_step.reset_seed
                 {
                     free_run_folds.insert(prev_step, applied_reset_seed);
+                    folds_dirty = true;
                 }
                 global_step_number = returned;
                 hash = proposed_ff_step.step;
                 chain_sync_state.record_vdf_step(global_step_number);
                 metrics::record_vdf_global_step(global_step_number);
+                if vdf_reset_frequency > 0
+                    && global_step_number > 0
+                    && global_step_number.is_multiple_of(vdf_reset_frequency)
+                {
+                    folds_dirty = true;
+                }
                 hash = fold_step_boundary(
                     global_step_number,
                     hash,
@@ -302,7 +325,6 @@ pub fn run_vdf<B: BlockProvider>(
         {
             next_reset_seed = reset_seed_for_step;
             canonical_global_step_number = vdf_info.global_step_number;
-            free_run_folds.retain(|&b, _| b >= canonical_global_step_number);
             debug!(
                 "Canonical global step number: {}, next reset seed: {:?}, prev output: {:?}, global_step: {:?}",
                 canonical_global_step_number,
@@ -316,81 +338,141 @@ pub fn run_vdf<B: BlockProvider>(
             //
             // 1. Canonical tip divergence check:
             //    - When `c_step <= global_step_number`, verify `buffer[c_step] == c_output`.
-            //      An out-of-window anchor (`Err(_)`) is treated as unverified (`false`)
-            //      so canonical reconstruction runs before any in-place tail reuse.
-            //    - When `c_step > global_step_number` (with non-empty tip steps), check
-            //      whether the tip's overlapping steps disagree with the buffer OR leave
-            //      an unbridgeable gap ahead of `global_step_number` (preventing a
-            //      non-mining node from freezing below `c_step` until `BlockTree::prune`).
+            //      An out-of-window anchor (`Err(_)`) is treated as healthy ONLY if
+            //      that exact `(c_step, c_output)` was already verified on this
+            //      lineage (preventing an infinite re-anchor loop when a stalled tip
+            //      ages past the bounded `2 * capacity` rolling window); any other
+            //      out-of-window anchor is marked suspect.
+            //    - When `c_step > global_step_number` (with non-empty tip steps):
+            //      if free-run is disabled and no fast-forward step is queued, mark
+            //      suspect unconditionally so `apply_reanchor` advances monotonically
+            //      to `c_step` (even when the retained prefix agrees); otherwise
+            //      check overlap/predecessor/gap against the buffer.
             let c_step = vdf_info.global_step_number;
             let c_output = vdf_info.output;
-            if !reanchor_signals.is_buffer_suspect() && c_step > 0 && c_output != H256::zero() {
-                let tip_matches = match vdf_state.read() {
-                    Ok(guard) => {
-                        if c_step <= global_step_number {
-                            matches!(
-                                guard.get_steps(ii(c_step, c_step)),
-                                Ok(stored) if stored.0[0] == c_output
-                            )
+            let mining_enabled = is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed);
+            let stored_first = match vdf_state.read() {
+                Ok(guard) => {
+                    let first = guard.stored_window_bounds().map(|(s, _)| s);
+                    if !reanchor_signals.is_buffer_suspect()
+                        && c_step > 0
+                        && c_output != H256::zero()
+                    {
+                        let mut verified_anchor_hit = false;
+                        let tip_matches = if c_step <= global_step_number {
+                            match guard.get_steps(ii(c_step, c_step)) {
+                                Ok(stored) => {
+                                    let ok = stored.0[0] == c_output;
+                                    if ok {
+                                        verified_anchor_hit = true;
+                                    }
+                                    ok
+                                }
+                                Err(_) => {
+                                    last_verified_canonical_anchor == Some((c_step, c_output))
+                                }
+                            }
                         } else if !vdf_info.steps.is_empty() {
-                            let c_first = vdf_info.first_step_number();
-                            if c_first <= global_step_number {
-                                guard.matches_local_overlap_inner(
-                                    vdf_info.prev_output,
-                                    c_first,
-                                    &vdf_info.steps.0,
-                                    false,
-                                )
-                            } else if c_first == global_step_number.saturating_add(1) {
-                                global_step_number == 0
-                                    || matches!(
-                                        guard.get_steps(ii(global_step_number, global_step_number)),
-                                        Ok(stored) if stored.0[0] == vdf_info.prev_output
-                                    )
+                            if !mining_enabled && fast_forward_receiver.is_empty() {
+                                false
                             } else {
-                                // Gap strictly ahead of `global_step_number + 1`: if no
-                                // fast-forward step is queued to bridge it, mark suspect
-                                // so `apply_reanchor` advances monotonically to `c_step`.
-                                !fast_forward_receiver.is_empty()
+                                let c_first = vdf_info.first_step_number();
+                                if c_first <= global_step_number {
+                                    guard.matches_local_overlap_inner(
+                                        vdf_info.prev_output,
+                                        c_first,
+                                        &vdf_info.steps.0,
+                                        false,
+                                    )
+                                } else if c_first == global_step_number.saturating_add(1) {
+                                    global_step_number == 0
+                                        || matches!(
+                                            guard.get_steps(ii(
+                                                global_step_number,
+                                                global_step_number
+                                            )),
+                                            Ok(stored) if stored.0[0] == vdf_info.prev_output
+                                        )
+                                } else {
+                                    // Gap strictly ahead of `global_step_number + 1`: if no
+                                    // fast-forward step is queued to bridge it, mark suspect
+                                    // so `apply_reanchor` advances monotonically to `c_step`.
+                                    !fast_forward_receiver.is_empty()
+                                }
                             }
                         } else {
                             true
+                        };
+                        if verified_anchor_hit {
+                            last_verified_canonical_anchor = Some((c_step, c_output));
+                        }
+                        if !tip_matches {
+                            last_verified_canonical_anchor = None;
+                            last_fold_check = None;
+                            folds_dirty = true;
+                            warn!(
+                                vdf.c_step = c_step,
+                                vdf.global_step_number = global_step_number,
+                                "Local VDF buffer disagrees with canonical tip (or lags behind an unbridgeable gap); marking buffer suspect for re-anchor"
+                            );
+                            reanchor_signals.mark_buffer_suspect();
                         }
                     }
-                    Err(_) => {
-                        error!(
-                            "VDF state read lock poisoned during canonical tip check; exiting VDF thread"
-                        );
-                        return;
-                    }
-                };
-                if !tip_matches {
-                    warn!(
-                        vdf.c_step = c_step,
-                        vdf.global_step_number = global_step_number,
-                        "Local VDF buffer disagrees with canonical tip (or lags behind an unbridgeable gap); marking buffer suspect for re-anchor"
+                    first
+                }
+                Err(_) => {
+                    error!(
+                        "VDF state read lock poisoned during canonical tip check; exiting VDF thread"
                     );
-                    reanchor_signals.mark_buffer_suspect();
+                    return;
+                }
+            };
+
+            // Retain `free_run_folds` over the buffer's retained seed window
+            // (not `>= c_step`): keeps fold tracking bounded during stalled-tip
+            // free-run while preserving earlier boundaries if a reorg moves
+            // `c_step` backwards onto a reset boundary.
+            if let Some(min_step) = stored_first {
+                while free_run_folds
+                    .first_key_value()
+                    .is_some_and(|(&b, _)| b < min_step)
+                {
+                    free_run_folds.pop_first();
                 }
             }
 
             // 2. Free-run boundary fold check (at/above canonical tip): when
             //    mining is enabled and `buffer[c_step]` matches canonical, verify
-            //    every recorded fold `b` in `[c_step..=global_step_number]` against
-            //    the seed a child reaching `prospective_step = global_step_number + 1`
-            //    would fold. Checking `prospective_step` ensures a boundary-ending
-            //    tip repairs BEFORE computing/broadcasting `c_step + reset_frequency`,
-            //    and checking `b == global_step_number` re-folds `hash` in place
-            //    in O(1) without wasting a SHA step on a stale boundary fold.
+            //    every positive reset boundary in `[scan_floor..=global_step_number]`
+            //    against the seed a child reaching `prospective_step = global_step_number + 1`
+            //    would fold (treating missing entries as stale so backward reorgs
+            //    after restart also heal). Memoized per `(c_step, seed, next_seed,
+            //    crossed_tip_next_boundary)` and `folds_dirty` so stationary-tip
+            //    iterations stay O(1).
             if !reanchor_signals.is_buffer_suspect()
-                && is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed)
+                && mining_enabled
                 && c_step > 0
                 && global_step_number >= c_step
                 && vdf_reset_frequency > 0
             {
                 let prospective_step = global_step_number.saturating_add(1);
-                let first_stale = free_run_folds.iter().find_map(|(&boundary, &folded)| {
-                    if boundary >= c_step && boundary <= global_step_number {
+                let crossed_tip_next_boundary = c_step.is_multiple_of(vdf_reset_frequency)
+                    && prospective_step >= c_step.saturating_add(vdf_reset_frequency);
+                let fold_check_key = (
+                    c_step,
+                    vdf_info.seed,
+                    vdf_info.next_seed,
+                    crossed_tip_next_boundary,
+                );
+                if folds_dirty || last_fold_check != Some(fold_check_key) {
+                    let scan_floor = c_step.max(stored_first.unwrap_or(1));
+                    let first_boundary = scan_floor
+                        .div_ceil(vdf_reset_frequency)
+                        .max(1)
+                        .saturating_mul(vdf_reset_frequency);
+                    let mut first_stale = None;
+                    let mut boundary = first_boundary;
+                    while boundary <= global_step_number {
                         let expected = tip_child_reset_seed(
                             c_step,
                             vdf_info.seed,
@@ -399,100 +481,114 @@ pub fn run_vdf<B: BlockProvider>(
                             prospective_step,
                             vdf_reset_frequency,
                         );
-                        (folded != expected).then_some((boundary, expected))
-                    } else {
-                        None
-                    }
-                });
-
-                if let Some((stale_boundary, expected_seed)) = first_stale {
-                    if stale_boundary == global_step_number {
-                        // No stored steps exist past `stale_boundary` yet; only
-                        // the carried `hash` needs re-folding from raw buffer state.
-                        let raw_step = match vdf_state.read() {
-                            Ok(guard) => {
-                                guard.get_steps(ii(global_step_number, global_step_number))
-                            }
-                            Err(_) => {
-                                error!(
-                                    "VDF state read lock poisoned during boundary re-fold; exiting"
-                                );
-                                return;
-                            }
+                        if free_run_folds.get(&boundary) != Some(&expected) {
+                            first_stale = Some((boundary, expected));
+                            break;
+                        }
+                        let Some(next) = boundary.checked_add(vdf_reset_frequency) else {
+                            break;
                         };
-                        match raw_step {
-                            Ok(raw) => {
-                                hash = process_reset(
-                                    global_step_number,
-                                    raw.0[0],
-                                    vdf_reset_frequency,
-                                    expected_seed,
-                                );
-                                free_run_folds.insert(global_step_number, expected_seed);
-                                info!(
-                                    vdf.stale_boundary = stale_boundary,
-                                    vdf.c_step = c_step,
-                                    "Re-folded carried VDF hash at current boundary before next step"
-                                );
+                        boundary = next;
+                    }
+
+                    if let Some((stale_boundary, expected_seed)) = first_stale {
+                        if stale_boundary == global_step_number {
+                            // No stored steps exist past `stale_boundary` yet; only
+                            // the carried `hash` needs re-folding from raw buffer state.
+                            let raw_step = match vdf_state.read() {
+                                Ok(guard) => {
+                                    guard.get_steps(ii(global_step_number, global_step_number))
+                                }
+                                Err(_) => {
+                                    error!(
+                                        "VDF state read lock poisoned during boundary re-fold; exiting"
+                                    );
+                                    return;
+                                }
+                            };
+                            match raw_step {
+                                Ok(raw) => {
+                                    hash = process_reset(
+                                        global_step_number,
+                                        raw.0[0],
+                                        vdf_reset_frequency,
+                                        expected_seed,
+                                    );
+                                    free_run_folds.insert(global_step_number, expected_seed);
+                                    last_fold_check = Some(fold_check_key);
+                                    folds_dirty = false;
+                                    info!(
+                                        vdf.stale_boundary = stale_boundary,
+                                        vdf.c_step = c_step,
+                                        "Re-folded carried VDF hash at current boundary before next step"
+                                    );
+                                }
+                                Err(_) => {
+                                    reanchor_signals.mark_buffer_suspect();
+                                    continue;
+                                }
                             }
-                            Err(_) => {
-                                reanchor_signals.mark_buffer_suspect();
-                                continue;
+                        } else {
+                            warn!(
+                                vdf.stale_boundary = stale_boundary,
+                                vdf.c_step = c_step,
+                                vdf.global_step_number = global_step_number,
+                                vdf.prospective_step = prospective_step,
+                                "Free-run VDF boundary fold disagrees with canonical tip; recomputing tail in place"
+                            );
+                            reanchor_signals.set_recompute_in_progress(true);
+                            let outcome = recompute_free_run_tail_in_place(
+                                stale_boundary,
+                                c_step,
+                                vdf_info.seed,
+                                vdf_info.next_seed,
+                                config,
+                                &vdf_state,
+                                global_step_number,
+                                prospective_step,
+                                &free_run_folds,
+                                &mut checkpoints,
+                                &shutdown_token,
+                                &mut fast_forward_receiver,
+                            );
+                            match outcome {
+                                ReanchorOutcome::Healed {
+                                    new_step,
+                                    new_hash,
+                                    new_next_seed,
+                                    new_free_run_folds,
+                                } => {
+                                    global_step_number = new_step;
+                                    hash = new_hash;
+                                    next_reset_seed = new_next_seed;
+                                    free_run_folds = new_free_run_folds;
+                                    last_fold_check = Some(fold_check_key);
+                                    folds_dirty = false;
+                                    reanchor_signals.record_heal_applied();
+                                    reanchor_signals.set_recompute_in_progress(false);
+                                    info!(
+                                        vdf.stale_boundary = stale_boundary,
+                                        vdf.global_step_number = global_step_number,
+                                        "Recomputed stale free-run VDF tail in place"
+                                    );
+                                    broadcast_mining_service.broadcast_reanchored();
+                                }
+                                ReanchorOutcome::Skipped => {
+                                    last_fold_check = None;
+                                    folds_dirty = true;
+                                    reanchor_signals.set_recompute_in_progress(false);
+                                    reanchor_signals.mark_buffer_suspect();
+                                }
+                                ReanchorOutcome::PoisonedLock => {
+                                    reanchor_signals.set_recompute_in_progress(false);
+                                    return;
+                                }
                             }
+                            continue;
                         }
                     } else {
-                        warn!(
-                            vdf.stale_boundary = stale_boundary,
-                            vdf.c_step = c_step,
-                            vdf.global_step_number = global_step_number,
-                            vdf.prospective_step = prospective_step,
-                            "Free-run VDF boundary fold disagrees with canonical tip; recomputing tail in place"
-                        );
-                        reanchor_signals.set_recompute_in_progress(true);
-                        let outcome = recompute_free_run_tail_in_place(
-                            stale_boundary,
-                            c_step,
-                            vdf_info.seed,
-                            vdf_info.next_seed,
-                            config,
-                            &vdf_state,
-                            global_step_number,
-                            prospective_step,
-                            &free_run_folds,
-                            &mut checkpoints,
-                            &shutdown_token,
-                            &mut fast_forward_receiver,
-                        );
-                        match outcome {
-                            ReanchorOutcome::Healed {
-                                new_step,
-                                new_hash,
-                                new_next_seed,
-                                new_free_run_folds,
-                            } => {
-                                global_step_number = new_step;
-                                hash = new_hash;
-                                next_reset_seed = new_next_seed;
-                                free_run_folds = new_free_run_folds;
-                                reanchor_signals.record_heal_applied();
-                                reanchor_signals.set_recompute_in_progress(false);
-                                info!(
-                                    vdf.stale_boundary = stale_boundary,
-                                    vdf.global_step_number = global_step_number,
-                                    "Recomputed stale free-run VDF tail in place"
-                                );
-                                broadcast_mining_service.broadcast_reanchored();
-                            }
-                            ReanchorOutcome::Skipped => {
-                                reanchor_signals.set_recompute_in_progress(false);
-                                reanchor_signals.mark_buffer_suspect();
-                            }
-                            ReanchorOutcome::PoisonedLock => {
-                                reanchor_signals.set_recompute_in_progress(false);
-                                return;
-                            }
-                        }
-                        continue;
+                        last_fold_check = Some(fold_check_key);
+                        folds_dirty = false;
                     }
                 }
             }
@@ -586,6 +682,12 @@ pub fn run_vdf<B: BlockProvider>(
             global_step_number,
         );
 
+        if vdf_reset_frequency > 0
+            && global_step_number > 0
+            && global_step_number.is_multiple_of(vdf_reset_frequency)
+        {
+            folds_dirty = true;
+        }
         hash = fold_step_boundary(
             global_step_number,
             hash,
@@ -2696,6 +2798,270 @@ mod tests {
         );
     }
 
+    /// When free-run is disabled (`is_mining_enabled == false`) and the canonical
+    /// tip sits ahead of `global_step_number` with an agreeing immediate predecessor
+    /// (`c_first == global_step_number + 1`) and an empty fast-forward channel,
+    /// `run_vdf` must mark the buffer suspect so `apply_reanchor` imports the
+    /// remaining canonical steps instead of freezing below `c_step`.
+    #[tokio::test]
+    async fn tip_ahead_agreeing_predecessor_with_empty_ff_marks_suspect_when_mining_disabled() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().vdf.reset_frequency = 10;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 4;
+        node_config
+            .consensus
+            .get_mut()
+            .vdf
+            .num_checkpoints_in_vdf_step = 4;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let vdf_state = mocked_vdf_service(&config);
+        let step_5 = H256::from_low_u64_be(5);
+        {
+            let mut g = vdf_state.write().unwrap();
+            for s in 1..=5_u64 {
+                g.store_step(Seed(H256::from_low_u64_be(s)), s);
+            }
+        }
+        // Mining remains disabled; canonical tip spans 6..=8 with prev_output == buffer[5].
+        let provider = ControllableBlockProvider::new();
+        let mut tip_info = IrysBlockHeader::new_mock_header().vdf_limiter_info.clone();
+        tip_info.global_step_number = 8;
+        tip_info.prev_output = step_5;
+        tip_info.steps = H256List(vec![
+            H256::from_low_u64_be(6),
+            H256::from_low_u64_be(7),
+            H256::from_low_u64_be(8),
+        ]);
+        tip_info.output = H256::from_low_u64_be(8);
+        provider.set_full_info(tip_info);
+
+        let signals = crate::vdf_utils::ReanchorSignals::new();
+        let (_ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+        let (_reanchor_tx, reanchor_rx) = crate::reanchor_channel();
+        let shutdown_token = CancellationToken::new();
+
+        let handle = std::thread::spawn({
+            let config = config.clone();
+            let provider = provider.clone();
+            let signals = signals.clone();
+            let shutdown_token = shutdown_token.clone();
+            let vdf_state = vdf_state.clone();
+            move || {
+                run_vdf(
+                    &config.vdf,
+                    5,
+                    step_5,
+                    H256::repeat_byte(0xAA),
+                    ff_rx,
+                    reanchor_rx,
+                    signals,
+                    MockMining,
+                    vdf_state,
+                    provider,
+                    ChainSyncState::new(false, false),
+                    shutdown_token,
+                )
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !signals.is_buffer_suspect() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown_token.cancel();
+        handle.join().unwrap();
+
+        assert!(
+            signals.is_buffer_suspect(),
+            "non-mining node with empty FF channel behind agreeing canonical tip must mark suspect"
+        );
+    }
+
+    /// If canonical tip advances past reset boundary `B` (say step 6 with `rf = 4`)
+    /// and then reorgs backwards onto a heavier fork ending at `B` (step 4) sharing
+    /// the raw boundary output `O_4` with a distinct `next_seed`, `run_vdf` must
+    /// retain/check boundary `B` and repair `5..=7` in place before computing step 8.
+    #[tokio::test]
+    async fn backward_reorg_onto_reset_boundary_repairs_tail_before_next_boundary() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().vdf.reset_frequency = 4;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 4;
+        node_config
+            .consensus
+            .get_mut()
+            .vdf
+            .num_checkpoints_in_vdf_step = 4;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let raw_step_4 = H256::repeat_byte(0x44);
+        let old_seed = H256::repeat_byte(0x11);
+        let new_next_seed = H256::repeat_byte(0x22);
+
+        let compute_from_4 = |fold_seed: H256| -> Vec<H256> {
+            let mut running = apply_reset_seed(raw_step_4, fold_seed);
+            let mut cps = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
+            let mut out = Vec::new();
+            for step in 5..=8_u64 {
+                let salt = U256::from(step_number_to_salt_number(&config.vdf, step - 1));
+                vdf_sha(
+                    salt,
+                    &mut running,
+                    config.vdf.num_checkpoints_in_vdf_step,
+                    config.vdf.num_iterations_per_checkpoint(),
+                    &mut cps,
+                );
+                out.push(running);
+            }
+            out
+        };
+        let old_chain = compute_from_4(old_seed);
+        let repaired_chain = compute_from_4(new_next_seed);
+        assert_ne!(old_chain[3], repaired_chain[3]);
+
+        // Start as if the node was already at canonical tip step 6 (past boundary 4),
+        // so `free_run_folds` has no entry for boundary 4 (simulating restart or prior tip > 4).
+        let vdf_state = mocked_vdf_service(&config);
+        {
+            let mut g = vdf_state.write().unwrap();
+            for s in 1..=3_u64 {
+                g.store_step(Seed(H256::from_low_u64_be(s)), s);
+            }
+            g.store_step(Seed(raw_step_4), 4);
+            g.store_step(Seed(old_chain[0]), 5);
+            g.store_step(Seed(old_chain[1]), 6);
+        }
+        enable_mining(&vdf_state);
+        let guard = VdfStateReadonly::new(vdf_state.clone());
+
+        // Reorg moves canonical tip backwards to boundary 4 with `seed = old_seed`
+        // and `next_seed = new_next_seed`.
+        let provider = ControllableBlockProvider::new();
+        provider.set_snapshot(old_seed, new_next_seed, 4, raw_step_4);
+
+        let signals = crate::vdf_utils::ReanchorSignals::new();
+        let (_ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+        let shutdown_token = CancellationToken::new();
+
+        let handle = std::thread::spawn({
+            let config = config.clone();
+            let provider = provider.clone();
+            let signals = signals.clone();
+            let shutdown_token = shutdown_token.clone();
+            let vdf_state = vdf_state.clone();
+            move || {
+                run_vdf(
+                    &config.vdf,
+                    6,
+                    old_chain[1],
+                    old_seed,
+                    ff_rx,
+                    crate::reanchor_channel().1,
+                    signals,
+                    MockMining,
+                    vdf_state,
+                    provider,
+                    ChainSyncState::new(false, false),
+                    shutdown_token,
+                )
+            }
+        });
+
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        guard
+            .wait_for_step(8, cancel, Duration::from_secs(5))
+            .await
+            .expect("must advance through step 8");
+
+        shutdown_token.cancel();
+        handle.join().unwrap();
+
+        assert_eq!(
+            guard.get_steps(ii(5, 8)).unwrap().0,
+            repaired_chain,
+            "backward reorg onto boundary 4 must repair steps 5..=8 onto new_next_seed"
+        );
+    }
+
+    /// With the confirmation gate removed, free-running past `2 * capacity`
+    /// while the canonical tip stays stalled must keep `VdfState::seeds`
+    /// strictly bounded (`<= 2 * capacity`) without tripping an infinite
+    /// out-of-window re-anchor loop once the already-verified tip ages out.
+    #[tokio::test]
+    async fn stalled_canonical_tip_caps_retained_seeds_without_infinite_reanchor() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().vdf.reset_frequency = 4;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 4;
+        node_config
+            .consensus
+            .get_mut()
+            .vdf
+            .num_checkpoints_in_vdf_step = 4;
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let capacity = 8_usize;
+        let step_1 = H256::repeat_byte(0x11);
+        let mut state = crate::state::VdfState::new(
+            capacity,
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        state.store_step(Seed(step_1), 1);
+        let vdf_state: AtomicVdfState = Arc::new(std::sync::RwLock::new(state));
+        let guard = VdfStateReadonly::new(vdf_state.clone());
+
+        let provider = ControllableBlockProvider::new();
+        provider.set_snapshot(H256::repeat_byte(0xAA), H256::repeat_byte(0xBB), 1, step_1);
+
+        let signals = crate::vdf_utils::ReanchorSignals::new();
+        let (_ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+        let shutdown_token = CancellationToken::new();
+
+        let handle = std::thread::spawn({
+            let config = config.clone();
+            let provider = provider.clone();
+            let signals = signals.clone();
+            let shutdown_token = shutdown_token.clone();
+            let vdf_state = vdf_state.clone();
+            move || {
+                run_vdf(
+                    &config.vdf,
+                    1,
+                    step_1,
+                    H256::repeat_byte(0xBB),
+                    ff_rx,
+                    crate::reanchor_channel().1,
+                    signals,
+                    MockMining,
+                    vdf_state,
+                    provider,
+                    ChainSyncState::new(false, false),
+                    shutdown_token,
+                )
+            }
+        });
+
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        guard
+            .wait_for_step(25, cancel, Duration::from_secs(5))
+            .await
+            .expect("must keep stepping past 2 * capacity while canonical tip is stalled");
+
+        shutdown_token.cancel();
+        handle.join().unwrap();
+
+        let retained_len = vdf_state.read().unwrap().seeds.len();
+        assert!(
+            retained_len <= capacity * 2,
+            "retained seeds ({retained_len}) must stay bounded by 2 * capacity ({})",
+            capacity * 2
+        );
+        assert!(
+            !signals.is_buffer_suspect(),
+            "aging out an already-verified stationary canonical anchor must not mark suspect"
+        );
+    }
+
     mod apply_reanchor_tests {
         use super::super::{ReanchorOutcome, apply_reanchor, process_reset};
         use crate::state::{AtomicVdfState, VdfState};
@@ -3104,11 +3470,17 @@ mod tests {
             }
 
             let guard = vdf_state.read().unwrap();
-            assert_eq!(guard.seeds.len(), live_step as usize);
+            let max_retained = capacity * 2;
             assert_eq!(
-                guard.get_steps(ii(1, live_step)).unwrap().0,
-                expected,
-                "must retain and accurately recompute full window from c_step.saturating_sub(capacity) through live_step"
+                guard.seeds.len(),
+                max_retained,
+                "retained window must stay capped at 2 * capacity even on long free-run tails"
+            );
+            let retained_first = live_step - max_retained as u64 + 1;
+            assert_eq!(
+                guard.get_steps(ii(retained_first, live_step)).unwrap().0,
+                expected[(retained_first - 1) as usize..],
+                "must accurately recompute and retain the latest 2 * capacity steps through live_step"
             );
             assert_eq!(new_hash, running);
         }

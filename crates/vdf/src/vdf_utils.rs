@@ -100,6 +100,11 @@ impl ReanchorSignals {
     pub async fn wait_for_suspect(&self, handled_generation: Option<u64>) -> u64 {
         loop {
             let notified = self.suspect_notify.notified();
+            tokio::pin!(notified);
+            // Register as a waiter BEFORE checking the atomics so a concurrent
+            // `notify_waiters()` (which stores no permit) cannot be lost in the
+            // check-to-poll window.
+            notified.as_mut().enable();
             let generation = self.generation();
             if self.is_buffer_suspect()
                 && !self.is_recompute_in_progress()
@@ -586,36 +591,44 @@ mod tests {
     #[tokio::test]
     async fn wait_for_suspect_wakes_once_per_generation_and_skips_recompute() {
         let signals = ReanchorSignals::new();
-        // While recompute_in_progress is true, marking suspect must not wake waiter.
+        // While recompute_in_progress is true, marking suspect must keep a parked
+        // waiter asleep; clearing recompute_in_progress must wake that same waiter.
         signals.set_recompute_in_progress(true);
         signals.mark_buffer_suspect();
+
+        let waiter0 = tokio::spawn({
+            let signals = signals.clone();
+            async move { signals.wait_for_suspect(None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), signals.wait_for_suspect(None))
-                .await
-                .is_err()
+            !waiter0.is_finished(),
+            "waiter must stay parked while recompute_in_progress is true"
         );
-        // Clearing recompute_in_progress while still suspect wakes waiter.
         signals.set_recompute_in_progress(false);
-        let gen0 = tokio::time::timeout(Duration::from_secs(1), signals.wait_for_suspect(None))
+        let gen0 = tokio::time::timeout(Duration::from_secs(1), waiter0)
             .await
-            .expect("must wake once recompute finishes with suspect still set");
+            .expect("clearing recompute_in_progress must wake the parked waiter")
+            .expect("waiter task must not panic");
         assert_eq!(gen0, 0);
 
-        // Passing handled_generation = Some(0) stays asleep until a heal bumps generation.
+        // Passing handled_generation = Some(0) keeps a parked waiter asleep until a
+        // heal bumps generation and a new suspect episode notifies it.
+        let waiter1 = tokio::spawn({
+            let signals = signals.clone();
+            async move { signals.wait_for_suspect(Some(gen0)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(50),
-                signals.wait_for_suspect(Some(gen0)),
-            )
-            .await
-            .is_err()
+            !waiter1.is_finished(),
+            "waiter must stay parked for already-handled generation 0"
         );
         signals.record_heal_applied();
         signals.mark_buffer_suspect();
-        let gen1 =
-            tokio::time::timeout(Duration::from_secs(1), signals.wait_for_suspect(Some(gen0)))
-                .await
-                .expect("new suspect episode under generation 1 must wake");
+        let gen1 = tokio::time::timeout(Duration::from_secs(1), waiter1)
+            .await
+            .expect("new suspect episode under generation 1 must wake the parked waiter")
+            .expect("waiter task must not panic");
         assert_eq!(gen1, 1);
     }
 

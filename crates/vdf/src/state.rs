@@ -120,7 +120,7 @@ impl VdfState {
 
     /// Returns the inclusive `(first_step, last_step)` window currently held in
     /// `self.seeds`, or `None` when the buffer is empty.
-    fn stored_window_bounds(&self) -> Option<(u64, u64)> {
+    pub(crate) fn stored_window_bounds(&self) -> Option<(u64, u64)> {
         let stored_len = self.seeds.len() as u64;
         let stored_last = self.current_step();
         if stored_len == 0 || stored_last == 0 {
@@ -128,6 +128,13 @@ impl VdfState {
         }
         let stored_first = stored_last.saturating_sub(stored_len) + 1;
         Some((stored_first, stored_last))
+    }
+
+    /// Upper bound on retained seeds: a full `capacity` behind the canonical tip
+    /// plus up to `capacity` free-run steps ahead of it. Prevents unbounded
+    /// growth when free-run advances indefinitely on a stalled canonical tip.
+    fn max_retained_seeds(&self) -> usize {
+        self.capacity.saturating_mul(2).max(1)
     }
 
     /// Appends `seed` at `global_step` when contiguous (`current + 1 == global_step`).
@@ -181,12 +188,13 @@ impl VdfState {
             );
             return current;
         }
-        // Saturating to usize::MAX means seeds.len() >= vdf_depth is always
-        // false, so the buffer never trims in this edge case. Safe — only
-        // unrealistic step counts (well past usize::MAX) would hit this.
+        // Keep every step from `minimum_step_to_keep` through `global_step` up to
+        // `max_retained_seeds()` so normal free-run preserves full canonical lookback
+        // while a prolonged canonical-tip stall cannot grow `seeds` without bound.
         let vdf_depth = usize::try_from(global_step.saturating_sub(self.minimum_step_to_keep))
-            .unwrap_or(usize::MAX);
-        if self.seeds.len() >= vdf_depth {
+            .unwrap_or(usize::MAX)
+            .min(self.max_retained_seeds());
+        while self.seeds.len() >= vdf_depth {
             self.seeds.pop_front();
         }
         self.seeds.push_back(seed);
@@ -274,9 +282,13 @@ impl VdfState {
             "reanchor_seeds must never move global_step backwards (current={current}, target={target_step})"
         );
         let capacity = u64::try_from(self.capacity).expect("VDF capacity must fit in u64");
+        let max_retained =
+            u64::try_from(self.max_retained_seeds()).expect("max retained seeds must fit in u64");
         self.global_step_from_the_latest_canonical_block = canonical_step;
         self.minimum_step_to_keep = canonical_step.saturating_sub(capacity);
-        let retained = target_step.saturating_sub(self.minimum_step_to_keep);
+        let retained = target_step
+            .saturating_sub(self.minimum_step_to_keep)
+            .min(max_retained);
         self.seeds = corrected;
         while self.seeds.len() as u64 > retained {
             self.seeds.pop_front();
