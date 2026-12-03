@@ -418,6 +418,32 @@ pub fn last_step_checkpoints_is_valid(
     }
 }
 
+/// Computes one VDF step into a caller-provided `checkpoints` slice, applying
+/// reset-seed entropy when `step - 1` is a positive reset boundary.
+pub fn compute_step_into(
+    config: &VdfConfig,
+    step: u64,
+    input_seed: H256,
+    reset_seed: H256,
+    checkpoints: &mut [H256],
+) -> H256 {
+    let prev_step = step.saturating_sub(1);
+    let salt = U256::from(step_number_to_salt_number(config, prev_step));
+    let mut seed = input_seed;
+    let rf = config.reset_frequency as u64;
+    if rf > 0 && prev_step > 0 && prev_step.is_multiple_of(rf) {
+        seed = apply_reset_seed(seed, reset_seed);
+    }
+    vdf_sha(
+        salt,
+        &mut seed,
+        config.num_checkpoints_in_vdf_step,
+        config.num_iterations_per_checkpoint(),
+        checkpoints,
+    );
+    seed
+}
+
 /// Computes VDF checkpoints for a given step, applying reset-seed entropy when at a reset boundary.
 ///
 /// Returns `(final_seed, checkpoints)`.
@@ -427,19 +453,8 @@ pub fn compute_step_checkpoints(
     input_seed: H256,
     reset_seed: H256,
 ) -> (H256, Vec<H256>) {
-    let salt = U256::from(step_number_to_salt_number(config, step.saturating_sub(1)));
-    let mut seed = input_seed;
-    if step > 1 && (step - 1).is_multiple_of(config.reset_frequency as u64) {
-        seed = apply_reset_seed(seed, reset_seed);
-    }
     let mut checkpoints = vec![H256::default(); config.num_checkpoints_in_vdf_step];
-    vdf_sha(
-        salt,
-        &mut seed,
-        config.num_checkpoints_in_vdf_step,
-        config.num_iterations_per_checkpoint(),
-        &mut checkpoints,
-    );
+    let seed = compute_step_into(config, step, input_seed, reset_seed, &mut checkpoints);
     (seed, checkpoints)
 }
 

@@ -192,7 +192,7 @@ async fn slow_heavy3_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs(
     let canonical_suffix = genesis
         .get_blocks(fork_parent_height + 1, peer_tip.height)
         .await?;
-    let _checked_blocks = wait_for_canonical_vdf_buffer(
+    wait_for_canonical_vdf_buffer(
         &genesis,
         &canonical_suffix,
         diverged_step,
@@ -357,12 +357,12 @@ async fn wait_for_canonical_vdf_buffer(
     diverged_step: u64,
     expected_diverged_output: H256,
     timeout: Duration,
-) -> eyre::Result<usize> {
+) -> eyre::Result<()> {
     let deadline = Instant::now() + timeout;
     let reanchor_signals = &node.node_ctx.service_senders.vdf_reanchor_signals;
 
     loop {
-        let (all_hold, checked_blocks, status) = {
+        let (all_hold, status) = {
             let state = node.node_ctx.vdf_steps_guard.read();
             let current_step = state.current_step();
             let first_buffered_step = current_step
@@ -426,11 +426,11 @@ async fn wait_for_canonical_vdf_buffer(
                     "checked {checked_blocks} blocks in buffer {first_buffered_step}..={current_step}"
                 )
             });
-            (all_hold, checked_blocks, status)
+            (all_hold, status)
         };
 
         if all_hold {
-            return Ok(checked_blocks);
+            return Ok(());
         }
         if Instant::now() >= deadline {
             eyre::bail!(

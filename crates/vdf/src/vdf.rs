@@ -259,6 +259,7 @@ pub fn run_vdf<B: BlockProvider>(
         }
 
         let mining_enabled = is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed);
+        let mut suppress_mining_broadcast = false;
         let canonical_snapshot = block_provider.canonical_vdf_snapshot(global_step_number);
         if let Some(CanonicalVdfSnapshot {
             ref vdf_info,
@@ -352,12 +353,15 @@ pub fn run_vdf<B: BlockProvider>(
                             vdf_reset_frequency,
                         );
                         // Preserve a fast-forwarded canonical child's `next_seed`
-                        // fold at `c_step` while its remaining batches validate.
+                        // fold at `c_step` while its remaining batches validate,
+                        // and suppress mining broadcasts until `c_step + rf` so
+                        // miners cannot build an invalid shorter child on `tip.next_seed`.
                         if b == c_step
                             && expected == vdf_info.seed
                             && ff_next_seed_fold == Some((c_step, vdf_info.next_seed))
                             && free_run_folds.get(&b) == Some(&vdf_info.next_seed)
                         {
+                            suppress_mining_broadcast = true;
                             return None;
                         }
                         (free_run_folds.get(&b) != Some(&expected)).then_some((b, expected))
@@ -543,11 +547,13 @@ pub fn run_vdf<B: BlockProvider>(
         metrics::record_vdf_global_step(global_step_number);
         info!("Seed created {} step number {}", hash, global_step_number);
 
-        broadcast_mining_service.broadcast(
-            Seed(hash),
-            H256List(checkpoints.clone()), // clone: checkpoints reused across loop iterations
-            global_step_number,
-        );
+        if !suppress_mining_broadcast {
+            broadcast_mining_service.broadcast(
+                Seed(hash),
+                H256List(checkpoints.clone()), // clone: checkpoints reused across loop iterations
+                global_step_number,
+            );
+        }
 
         hash = fold_step_boundary(
             global_step_number,
@@ -2724,12 +2730,43 @@ mod tests {
             .await
             .expect("batch 0 send");
 
+        struct PauseAfterStep6Provider {
+            inner: ControllableBlockProvider,
+            mining_flag: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl BlockProvider for PauseAfterStep6Provider {
+            fn canonical_vdf_snapshot(&self, step_number: u64) -> Option<CanonicalVdfSnapshot> {
+                // `mining_enabled` was already loaded as `true` for the step-6
+                // iteration, so clearing the flag here lets step 6 run its fold
+                // check + step-7 hash while guaranteeing step 7 pauses before step 8.
+                if step_number >= 6 {
+                    self.mining_flag
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.inner.canonical_vdf_snapshot(step_number)
+            }
+        }
+
+        struct RecordingMining(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+        impl MiningBroadcaster for RecordingMining {
+            fn broadcast(&self, _seed: Seed, _checkpoints: H256List, global_step: u64) {
+                self.0.lock().unwrap().push(global_step);
+            }
+            fn broadcast_reanchored(&self) {}
+        }
+
+        let broadcasted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mining_flag = vdf_state.read().unwrap().mining_flag();
+        let pause_provider = PauseAfterStep6Provider {
+            inner: provider.clone(),
+            mining_flag,
+        };
         let handle = std::thread::spawn({
             let config = config.clone();
-            let provider = provider.clone();
             let signals = signals.clone();
             let shutdown_token = shutdown_token.clone();
             let vdf_state = vdf_state.clone();
+            let broadcasted = std::sync::Arc::clone(&broadcasted);
             move || {
                 run_vdf(
                     &config.vdf,
@@ -2739,9 +2776,9 @@ mod tests {
                     ff_rx,
                     crate::reanchor_channel().1,
                     signals,
-                    MockMining,
+                    RecordingMining(broadcasted),
                     vdf_state,
-                    provider,
+                    pause_provider,
                     ChainSyncState::new(false, false),
                     shutdown_token,
                 )
@@ -2749,10 +2786,18 @@ mod tests {
         });
 
         let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        // Step 7 proves the post-Batch-0 fold check ran while mining was enabled;
+        // `PauseAtStep7Provider` then pauses mining synchronously before step 8 so
+        // only Batch 1 can advance the buffer to step 8.
         guard
-            .wait_for_step(6, Arc::clone(&cancel), Duration::from_secs(5))
+            .wait_for_step(7, Arc::clone(&cancel), Duration::from_secs(5))
             .await
-            .expect("batch 0 must advance to step 6");
+            .expect("batch 0 + suppressed step 7 must advance without stalling");
+        assert_eq!(
+            guard.current_step(),
+            7,
+            "free-run must pause at step 7 before Batch 1 is sent"
+        );
         assert_eq!(
             signals.generation(),
             0,
@@ -2763,8 +2808,13 @@ mod tests {
             child_steps[..2],
             "Batch 0 steps must remain intact on tip.next_seed lineage"
         );
+        assert!(
+            !broadcasted.lock().unwrap().contains(&7),
+            "short-child step 7 on preserved tip.next_seed fold must not be broadcast to miners"
+        );
 
-        // Batch 1 (steps 7..=8) stamped with original `gen0` must still succeed.
+        // Batch 1 (steps 7..=8) stamped with original `gen0` must still succeed
+        // and advance to step 8 while mining is paused.
         ff_tx
             .send_batch(
                 7,

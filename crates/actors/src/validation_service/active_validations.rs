@@ -2794,7 +2794,6 @@ mod tests {
                     cancel,
                     PROGRESS_TIMEOUT,
                     &self.reanchor_signals,
-                    None,
                 )
                 .await
             }

@@ -1296,11 +1296,11 @@ mod tests {
         assert_eq!(returned, expected);
     }
 
-    /// `reanchor_seeds` replaces the buffer with a canonical window, keeps the
+    /// `reanchor_seeds_to` replaces the buffer with a canonical window, keeps the
     /// step counter forward (no backward store), and re-maps `get_steps` onto
     /// the corrected values.
     #[test]
-    fn reanchor_seeds_replaces_buffer_and_keeps_counter() {
+    fn reanchor_seeds_to_replaces_buffer_and_keeps_counter() {
         // Buffer at step 10 holding "poisoned" values for steps 1..=10.
         let mut state = vdf_state_at(10);
         state.seeds = (0..10)

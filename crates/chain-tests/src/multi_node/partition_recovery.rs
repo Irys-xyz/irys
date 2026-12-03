@@ -814,12 +814,11 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
         "genesis must converge to the canonical tip after the boundary-crossing reorg"
     );
 
-    // Guard against a trivial pass: the re-anchor generation only bumps when
-    // `heal_tail` returns `Healed`, so a non-zero generation is direct
-    // evidence the gate → heal path executed on genesis (a reorg that missed the
-    // boundary would leave the buffer un-poisoned and pass every other assert).
-    // The heal lands asynchronously on the VDF thread's next loop iteration, so
-    // poll rather than assert the instant the height converges.
+    // Guard against a trivial pass: `generation` bumps only when `heal_tail`
+    // commits a heal, confirming that VDF tail healing ran on genesis (a reorg
+    // that missed the boundary would leave the buffer untouched). The heal lands
+    // asynchronously on the VDF thread's next loop iteration, so poll rather than
+    // assert the instant the height converges.
     let reanchor_signals = &genesis.node_ctx.service_senders.vdf_reanchor_signals;
     let mut heal_fired = false;
     for _ in 0..(seconds_to_wait * 20) {

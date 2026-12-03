@@ -33,7 +33,6 @@ use irys_vdf::state::{
 };
 use irys_vdf::verify::is_seed_data_valid;
 use reth::tasks::shutdown::Shutdown;
-use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -156,18 +155,12 @@ fn has_diverged_vdf_ancestor(
     block_tree_guard: &BlockTreeReadGuard,
     vdf_state: &VdfStateReadonly,
     block: &IrysBlockHeader,
-    vdf_completed_blocks: Option<&Mutex<HashSet<BlockHash>>>,
 ) -> bool {
     let local_step = vdf_state.current_step();
     if local_step == 0 {
         return false;
     }
-    let parent_vdf_in_flight = vdf_completed_blocks.is_some_and(|set| {
-        set.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&block.previous_block_hash)
-    });
-    let (parent_prev_check, overlapping) = {
+    let overlapping = {
         let tree = block_tree_guard.read();
         let tip_hash = tree.tip;
         let tip_height = tree.get_block(&tip_hash).map_or(0, |b| b.height);
@@ -191,33 +184,17 @@ fn has_diverged_vdf_ancestor(
             }
             cursor = ancestor.previous_block_hash;
         }
-        let mut parent_prev_check = None;
+        // Any side-fork parent (`!extends_canonical_tip`) ending ahead of `local_step`
+        // will not be reached by canonical `run_vdf` on a non-mining node, regardless
+        // of whether the parent is still `ValidationScheduled` or already `ValidBlock`.
         if !extends_canonical_tip
-            && let Some((parent, state)) = tree.get_block_and_status(&block.previous_block_hash)
+            && let Some(parent) = tree.get_block(&block.previous_block_hash)
+            && parent.vdf_limiter_info.global_step_number > local_step
         {
-            let info = &parent.vdf_limiter_info;
-            let first_step = info.first_step_number();
-            let parent_vdf_done = parent_vdf_in_flight
-                || matches!(
-                    state,
-                    irys_domain::ChainState::NotOnchain(irys_domain::BlockState::ValidBlock)
-                        | irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock)
-                );
-            if (parent_vdf_done && info.global_step_number > local_step)
-                || first_step.saturating_sub(1) > local_step
-            {
-                return true;
-            }
-            if first_step > local_step {
-                parent_prev_check = Some(info.prev_output);
-            }
+            return true;
         }
-        (parent_prev_check, found)
+        found
     };
-    if parent_prev_check.is_some_and(|prev| vdf_state.get_step(local_step).is_ok_and(|s| s != prev))
-    {
-        return true;
-    }
     overlapping.is_some_and(|(prev, first, steps)| {
         !vdf_state.matches_local_overlap(prev, first, &steps, false)
     })
@@ -233,17 +210,16 @@ pub(crate) async fn wait_for_parent_last_step(
     cancel: Arc<AtomicU8>,
     progress_timeout: Duration,
     reanchor_signals: &ReanchorSignals,
-    vdf_completed_blocks: Option<&Mutex<HashSet<BlockHash>>>,
 ) -> eyre::Result<()> {
-    if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
-        return Err(WaitForStepError::Cancelled.into());
-    }
     if let Some(reason) = block_tree_absence_reason(block_tree_guard, block) {
         return Err(VdfTaskLeftBlockTree { reason }.into());
     }
+    if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
+        return Err(WaitForStepError::Cancelled.into());
+    }
     let prev_step = block.vdf_limiter_info.first_step_number().saturating_sub(1);
     if vdf_state.current_step() < prev_step
-        && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block, vdf_completed_blocks)
+        && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block)
     {
         debug!(block.hash = %block.block_hash, prev_step, "Stage A: skipping local VDF wait on diverged branch");
         return Ok(());
@@ -255,15 +231,16 @@ pub(crate) async fn wait_for_parent_last_step(
         if let Some(reason) = block_tree_absence_reason(block_tree_guard, block) {
             return Err(VdfTaskLeftBlockTree { reason }.into());
         }
-        // Re-evaluate divergence before surfacing a fatal stall: a mid-wait reorg
-        // or parent validation completion can move the parent onto a competing branch.
+        // Re-evaluate step arrival and divergence before surfacing a fatal stall:
+        // local VDF may have caught up right after the inner sample, or a mid-wait
+        // reorg may have moved the parent onto a competing branch.
         if matches!(
             err.downcast_ref::<WaitForStepError>(),
             Some(WaitForStepError::Stalled { .. })
-        ) && vdf_state.current_step() < prev_step
-            && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block, vdf_completed_blocks)
+        ) && (vdf_state.current_step() >= prev_step
+            || has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block))
         {
-            debug!(block.hash = %block.block_hash, prev_step, "Stage A: skipping local VDF wait after mid-wait divergence");
+            debug!(block.hash = %block.block_hash, prev_step, "Stage A: recovered after Stalled (step arrived or branch diverged)");
             return Ok(());
         }
     }
@@ -443,10 +420,6 @@ pub(crate) struct ValidationServiceInner {
     /// Bounded hash-keyed cache of fork-local VDF recall windows so consecutive
     /// blocks on any branch extend their parent's prefix in O(1) without MDBX.
     pub(crate) recall_window_cache: Arc<RecallWindowCache>,
-    /// Blocks whose VDF stage completed (`Valid`) and whose concurrent stages are
-    /// still in flight (`ValidationScheduled`), so pipelined child Stage A skips
-    /// waiting on a competing parent that already skipped fast-forward.
-    pub(crate) vdf_completed_blocks: Arc<Mutex<HashSet<BlockHash>>>,
 }
 
 impl ValidationService {
@@ -503,7 +476,6 @@ impl ValidationService {
                         chain_sync_state,
                         reward_curve,
                         recall_window_cache: Arc::new(RecallWindowCache::new()),
-                        vdf_completed_blocks: Arc::new(Mutex::new(HashSet::new())),
                     }),
                 };
 
@@ -613,11 +585,6 @@ impl ValidationService {
                         Ok((hash, vdf_result, task)) => match vdf_result {
                             VdfValidationResult::Valid => {
                                 metrics::record_validation_result("vdf", "valid");
-                                self.inner
-                                    .vdf_completed_blocks
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .insert(hash);
                                 coordinator.spawn_concurrent(task);
                             }
                             VdfValidationResult::Invalid(vdf_error) => {
@@ -740,11 +707,6 @@ impl ValidationService {
                     match result {
                         Some(Ok((id, validation))) => {
                             coordinator.concurrent_task_blocks.remove(&id);
-                            self.inner
-                                .vdf_completed_blocks
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&validation.block_hash);
                             // The block produced a verdict — clear any
                             // accumulated cancel-retry counter so a future
                             // resubmission of the same hash starts fresh
@@ -762,13 +724,6 @@ impl ValidationService {
                         }
                         Some(Err(e)) => {
                             let removed = coordinator.concurrent_task_blocks.remove(&e.id());
-                            if let Some((hash, ..)) = &removed {
-                                self.inner
-                                    .vdf_completed_blocks
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .remove(hash);
-                            }
                             if e.is_cancelled() {
                                 // JoinError::Cancelled here is unexpected: the
                                 // only intentional cancel path is
@@ -1279,7 +1234,6 @@ impl ValidationServiceInner {
             Arc::clone(&cancel),
             progress_timeout,
             &self.service_senders.vdf_reanchor_signals,
-            Some(&self.vdf_completed_blocks),
         )
         .await;
         metrics::record_vdf_step_wait_duration_ms(wait_started.elapsed().as_secs_f64() * 1000.0);
@@ -2168,7 +2122,6 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
             Duration::from_millis(100),
             &signals,
-            None,
         )
         .await
         .expect_err("pre-cancelled Stage A task must return Cancelled");
@@ -2177,6 +2130,23 @@ mod tests {
             Some(WaitForStepError::Cancelled)
         ));
 
+        // Pre-cancelled tasks whose block left the tree must prioritize
+        // `VdfTaskLeftBlockTree` over `Cancelled` (finalize rather than requeue).
+        let mut absent = child.clone();
+        absent.height = 99;
+        absent.test_sign();
+        let evicted = wait_for_parent_last_step(
+            &block_tree_guard,
+            &vdf_state,
+            &absent,
+            Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
+            Duration::from_millis(100),
+            &signals,
+        )
+        .await
+        .expect_err("pre-cancelled evicted block must return VdfTaskLeftBlockTree");
+        assert!(evicted.downcast_ref::<VdfTaskLeftBlockTree>().is_some());
+
         wait_for_parent_last_step(
             &block_tree_guard,
             &vdf_state,
@@ -2184,7 +2154,6 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
-            None,
         )
         .await
         .expect("child of diverged competing branch must not stall Stage A waiting on local VDF");
@@ -2294,7 +2263,6 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
-            None,
         )
         .await
         .expect("child of already-validated non-canonical parent ahead of local_step must not stall Stage A");
@@ -2343,10 +2311,8 @@ mod tests {
         tree2.tip = c1.block_hash;
         let guard2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree2)));
 
-        // Pipelined child whose competing parent finished VDF (recorded in
-        // `vdf_completed_blocks`) while concurrent stages are still running
-        // (`ValidationScheduled`) must also skip Stage A without stalling.
-        let vdf_completed = Mutex::new(HashSet::from([x1_overlap.block_hash]));
+        // Pipelined child whose competing parent is still `ValidationScheduled`
+        // (or in async handoff to BlockTreeService) must skip Stage A without stalling.
         wait_for_parent_last_step(
             &guard2,
             &vdf_state,
@@ -2354,10 +2320,9 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
-            Some(&vdf_completed),
         )
         .await
-        .expect("pipelined child of VDF-completed overlapping non-canonical parent must not stall Stage A");
+        .expect("pipelined child of non-canonical overlapping parent must not stall Stage A");
 
         // Negative control: a child extending the canonical tip (`c2 -> c3` with
         // `local_step = 3 < c2.global_step_number = 4`) must NOT skip Stage A.
@@ -2381,7 +2346,6 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
-            None,
         )
         .await
         .expect_err("child extending canonical tip must still wait and stall in Stage A");
@@ -2393,10 +2357,9 @@ mod tests {
             "expected WaitForStepError::Stalled, got {err:?}"
         );
 
-        // Mid-wait reorg / parent-completion: `c3` enters Stage A while extending
-        // canonical tip `c2`, then `tree.tip` switches away to `x1` (making `c2`
-        // a non-canonical `ValidBlock` ahead of `local_step`). Stage A must
-        // re-evaluate divergence on timeout and return `Ok(())` instead of `Stalled`.
+        // Mid-wait reorg: `c3` enters Stage A while extending canonical tip `c2`,
+        // then `tree.tip` switches away to `x1`. Stage A must re-evaluate divergence
+        // on timeout and return `Ok(())` instead of `Stalled`.
         let guard_reorg = block_tree_guard.clone();
         let new_tip = x1.block_hash;
         let old_tip = c2.block_hash;
@@ -2415,7 +2378,6 @@ mod tests {
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
-            None,
         )
         .await
         .expect("mid-wait reorg demoting parent off canonical tip must skip instead of stalling");

@@ -1558,8 +1558,10 @@ pub struct VdfNodeConfig {
     ///   1. `wait_for_step_or_suspect` / `wait_for_step_or_reanchor_on_branch` —
     ///      `ensure_vdf_is_valid` calls them at Stage A (waiting for the parent's
     ///      last step) and Stage E (waiting for `global_step` to reach the block's
-    ///      `global_step_number` after all batches have been enqueued). A
-    ///      `WaitForStepError::Stalled` from either site panics the validation task.
+    ///      `global_step_number` after all batches have been enqueued). An
+    ///      unresolved `WaitForStepError::Stalled` outside shutdown panics the
+    ///      validation task (Stage A first checks if the step arrived or the
+    ///      ancestry diverged onto a competing branch).
     ///   2. `VdfFastForwardSender::send_batch` — per-step send timeout (and the
     ///      receiver-closed arm) into the bounded `vdf_fast_forward` channel.
     ///      A consumer that stays stuck for this long, or has dropped the
