@@ -11,11 +11,12 @@ use crate::{
     gossip_data_handler::GossipDataHandler,
     types::{GossipError, GossipResult, InternalGossipError, InvalidDataError},
 };
-use actix_web::dev::HttpServiceFactory;
 use actix_web::{
     App, HttpResponse, HttpServer,
-    dev::Server,
-    http::header::ContentType,
+    body::{EitherBody, MessageBody},
+    dev::{HttpServiceFactory, Server, ServiceRequest, ServiceResponse},
+    http::header::{CONTENT_ENCODING, ContentType},
+    middleware::{Next, from_fn},
     web::{self, Data},
 };
 use irys_actors::{block_discovery::BlockDiscoveryFacade, mempool_service::MempoolFacade};
@@ -2183,6 +2184,7 @@ where
             App::new()
                 .app_data(Data::new(server.clone()))
                 .app_data(web::JsonConfig::default().limit(100 * 1024 * 1024))
+                .wrap(from_fn(reject_compressed_requests))
                 .wrap(TracingLogger::default())
                 .service(Self::routes())
         })
@@ -2204,6 +2206,26 @@ where
 
         Ok(server_handle.run())
     }
+}
+
+/// Rejects gossip HTTP requests that declare any non-`identity` `Content-Encoding`
+/// so Actix's `Json` extractor never inflates compressed bodies before enforcing
+/// `JsonConfig::limit`.
+async fn reject_compressed_requests(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<EitherBody<impl MessageBody>>, actix_web::Error> {
+    let has_unsupported_encoding = req.headers().get_all(CONTENT_ENCODING).any(|val| {
+        val.to_str()
+            .map(|s| !s.trim().eq_ignore_ascii_case("identity"))
+            .unwrap_or(true)
+    });
+    if has_unsupported_encoding {
+        let resp = HttpResponse::UnsupportedMediaType()
+            .body("Compressed request bodies (Content-Encoding) are not supported");
+        return Ok(req.into_response(resp).map_into_right_body());
+    }
+    Ok(next.call(req).await?.map_into_left_body())
 }
 
 #[cfg(test)]
@@ -2556,5 +2578,49 @@ mod tests {
         );
         let peer = peer_list.peer_by_mining_address(&miner).unwrap();
         assert_eq!(peer.reputation_score.get(), expected_score);
+    }
+
+    #[actix_web::test]
+    async fn gossip_server_rejects_compressed_request_bodies() {
+        use actix_web::{
+            http::{StatusCode, header},
+            test,
+        };
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::JsonConfig::default().limit(1024))
+                .wrap(from_fn(reject_compressed_requests))
+                .route(
+                    "/gossip/test",
+                    web::post().to(|body: web::Json<serde_json::Value>| async move {
+                        HttpResponse::Ok().json(body.into_inner())
+                    }),
+                ),
+        )
+        .await;
+
+        for encoding in ["br", "gzip", "deflate", "zstd"] {
+            let req = test::TestRequest::post()
+                .uri("/gossip/test")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .insert_header((header::CONTENT_ENCODING, encoding))
+                .set_payload(vec![0_u8; 32])
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "gossip server must reject {encoding:?} with 415 before decompression"
+            );
+        }
+
+        let req = test::TestRequest::post()
+            .uri("/gossip/test")
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .set_payload(r#"{"ok":true}"#)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
