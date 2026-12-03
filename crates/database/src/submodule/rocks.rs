@@ -9237,6 +9237,42 @@ mod tests {
         Ok(())
     }
 
+    /// A reset in progress replaces a different packing record. After the
+    /// marker is cleared, that replacement is refused and the stored record
+    /// stays.
+    #[test]
+    fn reset_marker_replaces_a_different_packing_record() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_packing_reset");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let packing = PackingRecord {
+            packing_address: [9_u8; 20],
+            iterations: 7,
+            chunk_size: 32,
+            chain_id: 1,
+        };
+        let other = PackingRecord {
+            iterations: 9,
+            ..packing
+        };
+        store.bind_packing_identity(None, &packing)?;
+        store.set_reset_in_progress()?;
+        store.bind_packing_identity(None, &other)?;
+        let stored = store
+            .read_raw_metadata(MetadataKey::PackingRecord)?
+            .expect("packing record");
+        assert_eq!(stored.as_slice(), other.encode().as_slice());
+        store.clear_reset_in_progress()?;
+        let err = store
+            .bind_packing_identity(None, &packing)
+            .expect_err("a different record is refused once the marker is clear");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        let stored = store
+            .read_raw_metadata(MetadataKey::PackingRecord)?
+            .expect("packing record");
+        assert_eq!(stored.as_slice(), other.encode().as_slice());
+        Ok(())
+    }
+
     #[test]
     fn metadata_flags_are_written_raw_and_read_as_set() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_raw_flags");

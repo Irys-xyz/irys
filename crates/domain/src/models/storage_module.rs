@@ -2938,6 +2938,8 @@ impl StorageModule {
         // any wipe. `None` does not bind a partition: the reset clear would
         // drop one bound here, and a different partition must refuse only
         // after that clear. MDBX ignores this call.
+        // The first bind must run while the reset marker is set: it replaces
+        // the record of an unfinished packing reset.
         for (index, _partition, packing) in &pack_binds {
             index.bind_packing_identity(None, packing)?;
         }
@@ -16396,6 +16398,95 @@ mod tests {
             reopened.recorded_params().entropy_packing_iterations,
             Some(next.packing.iterations())
         );
+        drop(reopened);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A crash after the packing file is renamed and before the RocksDB
+    /// rebind leaves the marker set and the old record in the index. Open
+    /// replaces that record while the marker is still set, then clears it.
+    /// The wipe already committed, so every offset stays uninitialized.
+    #[test]
+    fn crash_after_the_packing_file_rebinds_on_open() -> eyre::Result<()> {
+        let (tmp, config, storage) = open_assigned_module("packing_reset_file_crash", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        let next = PartitionAssignment {
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: held.packing.iterations() + 1,
+            },
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        storage.fail_next_sync_at(SyncFailurePoint::AssignmentFileWritten);
+        let err = storage
+            .hold(
+                DriveAction::Reset {
+                    assignment: next,
+                    replaces: true,
+                },
+                10,
+                true,
+            )
+            .expect_err("the store fails after the file rename");
+        assert!(
+            format!("{err:#}").contains("AssignmentFileWritten"),
+            "{err:#}"
+        );
+        let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        assert_eq!(
+            PackingParams::from_toml(&params_path)?.entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        let mut info = crc_hold_info(tmp.path(), &config);
+        info.partition_assignment = None;
+        let reopened = StorageModule::new(&info, &config)?;
+        let recorded = reopened.recorded_params();
+        assert_eq!(
+            recorded.entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        let record = packing_record_from_params(&recorded, config.consensus.chain_id)?;
+        assert_eq!(record.iterations, next.packing.iterations());
+        let (_, submodule) = reopened.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        assert!(
+            !submodule.db.reset_in_progress()?,
+            "open clears the reset marker"
+        );
+        submodule
+            .db
+            .bind_packing_identity(recorded.partition_hash, &record)?;
+        let old = PackingRecord {
+            iterations: held.packing.iterations(),
+            ..record
+        };
+        let refused = submodule
+            .db
+            .bind_packing_identity(recorded.partition_hash, &old)
+            .expect_err("the old packing must not still be the record");
+        assert!(
+            refused.to_string().contains("does not match"),
+            "{refused}"
+        );
+        for offset in 0..4 {
+            assert_eq!(
+                reopened.get_chunk_type(&PartitionChunkOffset::from(offset)),
+                Some(ChunkType::Uninitialized),
+                "offset {offset}"
+            );
+            assert_eq!(
+                file_label(&reopened, offset)?,
+                Some(ChunkType::Uninitialized),
+                "file offset {offset}"
+            );
+        }
         drop(reopened);
         drop(tmp);
         Ok(())
