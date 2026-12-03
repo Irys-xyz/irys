@@ -4851,17 +4851,23 @@ impl StorageModule {
             }
             DriveAction::Release => recorded.partition_hash.is_some(),
         };
-        if !current_matches_record || !action_matches_record {
+        // Idle and Release carry no assignment. Any other action must name
+        // this miner. A foreign miner would mine and serve the wrong entropy.
+        let wrong_miner = action
+            .assignment()
+            .is_some_and(|next| next.miner_address != self.config.node_config.miner_address());
+        if !current_matches_record || !action_matches_record || wrong_miner {
             return Err(self.drive_fault(
                 "verify the drive action",
                 eyre!(
                     "action {action:?} does not match assignment {:?} and recorded \
-                     partition/slot/packing ({:?}, {:?}, {:?}, {:?})",
+                     partition/slot/packing ({:?}, {:?}, {:?}, {:?}); configured miner {}",
                     placement.assignment,
                     recorded.partition_hash,
                     recorded.ledger,
                     recorded.slot,
-                    recorded.entropy_packing_iterations
+                    recorded.entropy_packing_iterations,
+                    self.config.node_config.miner_address()
                 ),
             ));
         }
@@ -16562,6 +16568,37 @@ mod tests {
         Ok(())
     }
 
+    /// Keep for another miner is a drive fault. The file and the assignment
+    /// would then name different entropy. Idle and Release carry no
+    /// assignment, so this check does not see them. Production only passes
+    /// this miner's assignments.
+    #[test]
+    fn keep_for_another_miner_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, config, storage) = open_assigned_module("foreign_miner_keep", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let miner = config.node_config.miner_address();
+        assert_eq!(held.miner_address, miner);
+        let foreign = PartitionAssignment {
+            miner_address: irys_types::IrysAddress::repeat_byte(0x42),
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(DriveAction::Keep(foreign), 10, true)
+            .expect_err("another miner's assignment is a drive fault");
+        let text = err.to_string();
+        assert!(text.contains("does not match"), "{text}");
+        assert!(text.contains(&miner.to_string()), "{text}");
+        assert!(text.contains(&foreign.miner_address.to_string()), "{text}");
+        assert_eq!(storage.partition_assignment(), Some(held));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
     /// A slot move that also changes packing must not keep the old entropy.
     #[test]
     fn leave_slot_with_a_different_packing_is_a_drive_fault() -> eyre::Result<()> {
@@ -19501,25 +19538,24 @@ mod tests {
         Ok(())
     }
 
-    /// The label on a served chunk is the assignment's miner. The configured
-    /// miner address is a different value and must not be written on the chunk.
+    /// A served chunk names this miner's address. Hold installs only that
+    /// miner, so the assignment and the config are the same address. A label
+    /// that is empty or some other address fails here. This cannot tell the
+    /// two sources apart.
     #[test]
     fn a_served_chunk_is_labelled_with_the_assignment_miner() -> eyre::Result<()> {
         let (_tmp, config, storage, _plaintext) =
             module_with_one_data_chunk("serve_assignment_miner")?;
-        let assigned_miner = irys_types::IrysAddress::repeat_byte(0x42);
-        assert_ne!(assigned_miner, config.node_config.miner_address());
-        {
-            let mut assignment = storage.partition_assignment().expect("assigned");
-            assignment.miner_address = assigned_miner;
-            storage.set_memory_assignment(Some(assignment));
-        }
+        let assignment = storage.partition_assignment().expect("assigned");
+        let miner = config.node_config.miner_address();
+        assert_eq!(assignment.miner_address, miner);
         let served = storage
             .generate_full_chunks(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
         let chunk = served
             .get(&PartitionChunkOffset::from(0))
             .expect("the offset is served");
-        assert_eq!(chunk.packing_address, assigned_miner);
+        assert_eq!(chunk.packing_address, assignment.miner_address);
+        assert_eq!(chunk.packing_address, miner);
         Ok(())
     }
 
@@ -26188,7 +26224,7 @@ mod tests {
             partition_assignment: Some(irys_types::partition::PartitionAssignment {
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(0),
-                miner_address: irys_types::IrysAddress::from([0xAA; 20]),
+                miner_address: config.node_config.miner_address(),
                 partition_hash: H256::repeat_byte(0x11),
                 packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
