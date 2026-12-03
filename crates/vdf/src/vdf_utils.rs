@@ -5,6 +5,7 @@ use irys_types::block_production::Seed;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
@@ -15,14 +16,17 @@ use tokio::time::{Duration, timeout};
 pub const VDF_FAST_FORWARD_CHANNEL_CAPACITY: usize = 4_096;
 
 /// Shared re-anchor generation + buffer-suspect flag (FF senders, `run_vdf`,
-/// block-tree gate). Generation bumps on applied heal; suspect is set while a
-/// heal is pending/running. Also records whether `run_vdf` stopped because the
-/// node is shutting down.
+/// block-tree gate, validation watchdog). Generation bumps on applied heal;
+/// suspect is set while a heal is pending/running; `recompute_in_progress` is
+/// set while `run_vdf` rewrites its tail in place. Also records whether
+/// `run_vdf` stopped because the node is shutting down.
 #[derive(Debug, Clone)]
 pub struct ReanchorSignals {
     generation: Arc<AtomicU64>,
     buffer_suspect: Arc<AtomicBool>,
+    recompute_in_progress: Arc<AtomicBool>,
     stopped_for_shutdown: Arc<AtomicBool>,
+    suspect_notify: Arc<Notify>,
 }
 
 impl ReanchorSignals {
@@ -30,7 +34,9 @@ impl ReanchorSignals {
         Self {
             generation: Arc::new(AtomicU64::new(0)),
             buffer_suspect: Arc::new(AtomicBool::new(false)),
+            recompute_in_progress: Arc::new(AtomicBool::new(false)),
             stopped_for_shutdown: Arc::new(AtomicBool::new(false)),
+            suspect_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -55,19 +61,54 @@ impl ReanchorSignals {
     pub(crate) fn record_heal_applied(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.buffer_suspect.store(false, Ordering::Release);
+        self.suspect_notify.notify_waiters();
         crate::metrics::record_buffer_suspect(false);
         crate::metrics::record_reanchor_healed();
     }
 
-    /// Mark buffer untrusted (gate before queue; `run_vdf` on consume). Release.
+    /// Mark buffer untrusted (gate before queue; `run_vdf` on consume or mismatch). Release.
     pub fn mark_buffer_suspect(&self) {
         self.buffer_suspect.store(true, Ordering::Release);
+        self.suspect_notify.notify_waiters();
         crate::metrics::record_buffer_suspect(true);
     }
 
     /// True while a re-anchor is pending/running — do not trust the seed buffer.
     pub fn is_buffer_suspect(&self) -> bool {
         self.buffer_suspect.load(Ordering::Acquire)
+    }
+
+    /// Mark whether `run_vdf` is actively rewriting/recomputing its tail.
+    pub(crate) fn set_recompute_in_progress(&self, in_progress: bool) {
+        self.recompute_in_progress
+            .store(in_progress, Ordering::Release);
+        if !in_progress {
+            self.suspect_notify.notify_waiters();
+        }
+    }
+
+    /// True while `run_vdf` is actively recomputing its tail during a heal or
+    /// reset-seed repair. Watchdogs and step waiters treat this as active heal
+    /// progress rather than a stall.
+    pub fn is_recompute_in_progress(&self) -> bool {
+        self.recompute_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Waits until the buffer is marked suspect (not already being repaired by
+    /// `run_vdf`) under a generation other than `handled_generation`. Returns
+    /// the current generation so callers fire at most once per heal generation.
+    pub async fn wait_for_suspect(&self, handled_generation: Option<u64>) -> u64 {
+        loop {
+            let notified = self.suspect_notify.notified();
+            let generation = self.generation();
+            if self.is_buffer_suspect()
+                && !self.is_recompute_in_progress()
+                && handled_generation != Some(generation)
+            {
+                return generation;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -214,6 +255,30 @@ pub struct ReanchorRequest {
     pub seed: H256,
     /// `next_seed` for the first boundary strictly after `c_step`.
     pub next_seed: H256,
+}
+
+/// Reset seed a child of the canonical tip (at `c_step`, carrying `(tip_seed,
+/// tip_next_seed)`) would fold at `boundary` (`boundary >= c_step`) when the
+/// child reaches `live_step`. Mirrors `VDFLimiterInfo::calculate_seeds`:
+/// - For any boundary strictly above `c_step`, the child's range contains that
+///   reset step, so it folds `tip_next_seed`.
+/// - When `boundary == c_step`, the child's range `(c_step + 1..=live_step)`
+///   contains the next reset step iff `live_step >= c_step + reset_frequency`;
+///   in that case it folds `tip_next_seed`, otherwise `tip_seed`.
+#[must_use]
+pub fn tip_child_reset_seed(
+    c_step: u64,
+    tip_seed: H256,
+    tip_next_seed: H256,
+    boundary: u64,
+    live_step: u64,
+    reset_frequency: u64,
+) -> H256 {
+    if boundary > c_step || live_step >= c_step.saturating_add(reset_frequency) {
+        tip_next_seed
+    } else {
+        tip_seed
+    }
 }
 
 /// First reset boundary where forks splitting at `lca_step` can fold different seeds.
@@ -456,6 +521,63 @@ mod tests {
         signals.record_heal_applied();
         assert!(!signals.is_buffer_suspect());
         assert_eq!(signals.generation(), 1);
+    }
+
+    #[test]
+    fn tip_child_reset_seed_matches_calculate_seeds_rule() {
+        let tip_seed = H256::repeat_byte(0x11);
+        let tip_next = H256::repeat_byte(0x22);
+        // Boundary strictly above c_step always folds tip.next_seed.
+        assert_eq!(
+            tip_child_reset_seed(8, tip_seed, tip_next, 10, 12, 5),
+            tip_next
+        );
+        // Boundary equal to c_step folds tip.seed while live_step < c_step + rf.
+        assert_eq!(
+            tip_child_reset_seed(10, tip_seed, tip_next, 10, 14, 5),
+            tip_seed
+        );
+        // Once live_step reaches c_step + rf, child spans next boundary -> tip.next_seed.
+        assert_eq!(
+            tip_child_reset_seed(10, tip_seed, tip_next, 10, 15, 5),
+            tip_next
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_suspect_wakes_once_per_generation_and_skips_recompute() {
+        let signals = ReanchorSignals::new();
+        // While recompute_in_progress is true, marking suspect must not wake waiter.
+        signals.set_recompute_in_progress(true);
+        signals.mark_buffer_suspect();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), signals.wait_for_suspect(None))
+                .await
+                .is_err()
+        );
+        // Clearing recompute_in_progress while still suspect wakes waiter.
+        signals.set_recompute_in_progress(false);
+        let gen0 = tokio::time::timeout(Duration::from_secs(1), signals.wait_for_suspect(None))
+            .await
+            .expect("must wake once recompute finishes with suspect still set");
+        assert_eq!(gen0, 0);
+
+        // Passing handled_generation = Some(0) stays asleep until a heal bumps generation.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                signals.wait_for_suspect(Some(gen0)),
+            )
+            .await
+            .is_err()
+        );
+        signals.record_heal_applied();
+        signals.mark_buffer_suspect();
+        let gen1 =
+            tokio::time::timeout(Duration::from_secs(1), signals.wait_for_suspect(Some(gen0)))
+                .await
+                .expect("new suspect episode under generation 1 must wake");
+        assert_eq!(gen1, 1);
     }
 
     /// Latest-value re-anchor channel: a newer request replaces an unconsumed

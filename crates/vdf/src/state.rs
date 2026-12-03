@@ -228,14 +228,23 @@ impl VdfState {
     /// Seeds must end at the current step (`get_steps` maps by counter).
     pub fn reanchor_seeds(&mut self, corrected: VecDeque<Seed>) {
         let current = self.current_step();
-        self.reanchor_seeds_to(corrected, current);
+        let canonical = self.global_step_from_the_latest_canonical_block;
+        self.reanchor_seeds_to(corrected, current, canonical);
     }
 
-    /// Replace the seed buffer with `corrected`, ending at `target_step`.
-    /// `target_step` must never move `global_step` backwards; when a deep reorg
+    /// Replace the seed buffer with `corrected`, ending at `target_step` with
+    /// canonical tip at `canonical_step`.
+    /// `target_step` must never move `global_step` backwards; when a reorg
     /// adopts a competing branch whose tip is ahead of `current_step()`, this
-    /// advances the counter monotonically to `target_step`.
-    pub fn reanchor_seeds_to(&mut self, corrected: VecDeque<Seed>, target_step: u64) {
+    /// advances the counter monotonically to `target_step`. Retains every step
+    /// from `canonical_step - capacity` through `target_step` so long free-run
+    /// tails past `canonical_step` are preserved just like `store_step_chained`.
+    pub fn reanchor_seeds_to(
+        &mut self,
+        corrected: VecDeque<Seed>,
+        target_step: u64,
+        canonical_step: u64,
+    ) {
         assert!(
             !corrected.is_empty(),
             "reanchor_seeds requires a non-empty canonical window"
@@ -246,12 +255,11 @@ impl VdfState {
             "reanchor_seeds must never move global_step backwards (current={current}, target={target_step})"
         );
         let capacity = u64::try_from(self.capacity).expect("VDF capacity must fit in u64");
-        self.minimum_step_to_keep = target_step.saturating_sub(capacity);
-        if target_step > self.global_step_from_the_latest_canonical_block {
-            self.global_step_from_the_latest_canonical_block = target_step;
-        }
+        self.global_step_from_the_latest_canonical_block = canonical_step;
+        self.minimum_step_to_keep = canonical_step.saturating_sub(capacity);
+        let retained = target_step.saturating_sub(self.minimum_step_to_keep);
         self.seeds = corrected;
-        while self.seeds.len() > self.capacity {
+        while self.seeds.len() as u64 > retained {
             self.seeds.pop_front();
         }
         if target_step > current {
@@ -572,12 +580,15 @@ impl VdfStateReadonly {
                 return Ok(());
             }
 
-            // While suspect, counter freeze is expected (heal in progress).
+            // While suspect or recomputing, counter freeze is expected (heal in progress).
             let advanced = current_step > last_observed_step;
             if advanced {
                 last_observed_step = current_step;
             }
-            if advanced || signals.is_some_and(ReanchorSignals::is_buffer_suspect) {
+            let heal_in_progress = signals.is_some_and(|signals| {
+                signals.is_buffer_suspect() || signals.is_recompute_in_progress()
+            });
+            if advanced || heal_in_progress {
                 last_progress_at = Instant::now();
             } else if last_progress_at.elapsed() >= progress_timeout {
                 if let Some((prev_output, first_step_number, steps)) = branch_overlap

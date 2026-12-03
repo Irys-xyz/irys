@@ -439,6 +439,8 @@ impl BlockTreeService {
         // `retry_vdf_reanchor_if_suspect`.
         let mut vdf_reanchor_watchdog = tokio::time::interval(VDF_REANCHOR_WATCHDOG_INTERVAL);
         vdf_reanchor_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let reanchor_signals = self.inner.service_senders.vdf_reanchor_signals.clone();
+        let mut handled_suspect_generation: Option<u64> = None;
 
         loop {
             tokio::select! {
@@ -449,10 +451,18 @@ impl BlockTreeService {
                     info!("Shutdown signal received for block tree service");
                     break;
                 }
+                // Wake immediately when `run_vdf` marks the buffer suspect (e.g.
+                // canonical tip output mismatch after a shallow reorg or late block).
+                generation = reanchor_signals.wait_for_suspect(handled_suspect_generation) => {
+                    self.inner.vdf_reanchor_watchdog_last_sent = None;
+                    if self.inner.retry_vdf_reanchor_if_suspect() {
+                        handled_suspect_generation = Some(generation);
+                    }
+                }
                 // At most one tick per interval, so despite the biased order
                 // this cannot starve the message arm below.
                 _ = vdf_reanchor_watchdog.tick() => {
-                    self.inner.retry_vdf_reanchor_if_suspect();
+                    let _ = self.inner.retry_vdf_reanchor_if_suspect();
                 }
                 // Handle messages
                 traced = self.msg_rx.recv() => {
@@ -1609,17 +1619,10 @@ impl BlockTreeServiceInner {
         Ok(())
     }
 
-    /// Queue a VDF seed-buffer re-anchor after a deep reorg that may have
-    /// crossed a divergent reset boundary. See
-    /// `design/docs/vdf-reset-seed-confirmation-gate.md`.
+    /// Queue a VDF seed-buffer re-anchor after any reorg (shallow or deep)
+    /// that may have crossed a divergent reset boundary. See
+    /// `design/docs/vdf-reset-seed-fork-handling.md`.
     fn maybe_reanchor_vdf_after_reorg(&self, canonical_tip: &IrysBlockHeader, reorg: &ReorgEvent) {
-        // Shallow reorgs stay inside the confirmation gate's safe window.
-        let migration_depth = usize::try_from(self.config.consensus.block_migration_depth)
-            .expect("block_migration_depth must fit in usize");
-        if reorg.old_fork.len() <= migration_depth {
-            return;
-        }
-
         let reset_frequency = u64::try_from(self.config.consensus.vdf.reset_frequency)
             .expect("VDF reset_frequency must fit in u64");
         if reset_frequency == 0 {
@@ -1709,14 +1712,26 @@ impl BlockTreeServiceInner {
 
     /// While the buffer is suspect, re-send a re-anchor if tip/live-step inputs
     /// changed (quiet-network backstop; never clears suspect itself).
-    fn retry_vdf_reanchor_if_suspect(&mut self) {
+    /// Returns `true` when this suspect episode was handled (so the immediate
+    /// `wait_for_suspect` listener does not re-fire under the same generation).
+    fn retry_vdf_reanchor_if_suspect(&mut self) -> bool {
         if !self
             .service_senders
             .vdf_reanchor_signals
             .is_buffer_suspect()
         {
             self.vdf_reanchor_watchdog_last_sent = None;
-            return;
+            return false;
+        }
+
+        // `run_vdf` re-marks suspect while consuming a queued request; avoid
+        // republishing a duplicate request for the heal already in progress.
+        if self
+            .service_senders
+            .vdf_reanchor_signals
+            .is_recompute_in_progress()
+        {
+            return false;
         }
 
         // Drop the cache guard before send_reanchor_request takes its own reads.
@@ -1726,12 +1741,12 @@ impl BlockTreeServiceInner {
                 error!(
                     "block tree cache read lock poisoned in the VDF re-anchor watchdog; skipping tick"
                 );
-                return;
+                return true;
             }
         };
         let Some(canonical_tip) = canonical_tip else {
             error!("canonical tip missing from cache in the VDF re-anchor watchdog; skipping tick");
-            return;
+            return true;
         };
 
         let inputs = (canonical_tip.block_hash, self.vdf_state.current_step());
@@ -1741,7 +1756,7 @@ impl BlockTreeServiceInner {
                 live_step = inputs.1,
                 "VDF buffer still suspect; watchdog inputs unchanged, awaiting fresher state"
             );
-            return;
+            return true;
         }
 
         warn!(
@@ -1753,6 +1768,7 @@ impl BlockTreeServiceInner {
         if self.send_reanchor_request(&canonical_tip) {
             self.vdf_reanchor_watchdog_last_sent = Some(inputs);
         }
+        true
     }
 
     /// Shared discard path for soft `InternalFailure` and `Invalid` results.
@@ -2908,29 +2924,32 @@ mod tests {
         );
     }
 
+    /// Without the reset-boundary confirmation gate, even a shallow reorg
+    /// (`old_fork.len() <= block_migration_depth`) can cross a divergent reset
+    /// boundary and must queue a re-anchor request immediately.
     #[test]
-    fn shallow_reorg_does_not_queue_reanchor() {
+    fn shallow_cross_boundary_reorg_queues_reanchor() {
         let mut h = DiscardHarness::new_with_config(|c| {
             let cc = c.consensus.get_mut();
             cc.block_migration_depth = 1;
             cc.vdf.reset_frequency = 4;
         });
         let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
-        // old_fork depth 1 == block_migration_depth(1) → not a deep reorg.
+        // old_fork depth 1 == block_migration_depth(1), crossing boundary 12.
         let reorg = reorg_from(5, 1, tip.block_hash);
 
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
 
         assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_none(),
-            "a shallow reorg must not queue a re-anchor"
+            h.vdf_reanchor_rx.borrow_and_update().is_some(),
+            "a shallow cross-boundary reorg must queue a re-anchor"
         );
         assert!(
-            !h.inner
+            h.inner
                 .service_senders
                 .vdf_reanchor_signals
                 .is_buffer_suspect(),
-            "a shallow reorg must not mark the buffer suspect"
+            "a shallow cross-boundary reorg must mark the buffer suspect"
         );
     }
 

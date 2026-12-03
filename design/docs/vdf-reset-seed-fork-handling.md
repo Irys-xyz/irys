@@ -1,0 +1,30 @@
+# VDF Reset-Seed Fork Handling
+
+## Status
+
+Accepted. Replaces the reset-seed confirmation gate (`vdf-reset-seed-confirmation-gate.md`).
+
+## Context
+
+At each reset boundary `B` (a positive multiple of `reset_frequency`), `run_vdf` folds a reset seed derived from the canonical chain into the running VDF hash before computing step `B + 1`. Because the canonical chain can change after `run_vdf` has crossed `B` (a shallow or deep reorg replacing the rotation block, a late block arriving after free-run guessed past the tip, or a boundary-ending tip whose child reaches the next boundary), the previously folded seed can become stale.
+
+The earlier `#1447` confirmation gate parked free-running VDF at `B` until the block `block_migration_depth` deep had reached `B - reset_frequency`. That tied VDF liveness to block arrival: if block production slowed below `reset_frequency / block_migration_depth` steps per block (e.g., after a large hashrate drop on mainnet), free-run parked, miners received no new steps, no new blocks could confirm, and the chain halted permanently.
+
+## Decision
+
+1. **Never gate free-run on block confirmation.** `run_vdf` always crosses reset boundaries without parking, folding `tip_child_reset_seed` at/above the canonical tip (mirroring `VDFLimiterInfo::calculate_seeds`).
+2. **Validation never relies on buffer correctness across forks or reset boundaries (#1807 / #1808).**
+   - `vdf_step_batch_is_valid` only takes the buffer fast path when `batch_start_step_number >= 2`, `!contains_reset`, `batch_start_step_number > unverified_until_step`, `buffer[start - 1] == previous_seed`, and `buffer[start..=end] == batch_steps`. Otherwise it recomputes from the block's own `prev_output` and `seed`.
+   - `recall_recall_range_is_valid` validates strictly against the candidate's own block ancestry (offloaded to `spawn_blocking` using a single MDBX read transaction and a bounded cryptographic hash-keyed `RecallWindowCache`).
+   - `store_step_chained` enforces `expected_prev` atomically under the write lock (`VdfStep.prev_step: H256`), preventing competing branches from splicing onto the buffer tail. Competing-branch blocks skip fast-forward and `WaitFinalCatchUp` without stalling child Stage A or wedging re-anchor (`c_step > live_step` heals monotonically).
+3. **Unified self-healing in `run_vdf` + `block_tree_service`.**
+   - **Canonical tip output check**: when `c_step <= live_step` and `buffer[c_step] != canonical_tip.output`, `run_vdf` marks the buffer suspect, waking `block_tree_service` immediately via `ReanchorSignals::wait_for_suspect` to publish a `ReanchorRequest`.
+   - **Shallow and deep reorg re-anchor**: `block_tree_service::maybe_reanchor_vdf_after_reorg` publishes a `ReanchorRequest` for any reorg (shallow or deep) that crosses a divergent reset boundary. `apply_reanchor` releases the watch borrow before healing, recomputes any free-run tail across arbitrarily many boundaries using `tip_child_reset_seed`, drains `fast_forward_receiver` between recomputed steps so the bounded channel never fills, and preserves long free-run tails (`canonical_step - capacity`).
+   - **In-place free-run fold repair**: `run_vdf` tracks its own free-run boundary folds at `b >= c_step` locally. When `buffer[c_step]` matches canonical but a free-run fold disagrees with `tip_child_reset_seed`, `recompute_free_run_tail_in_place` reuses `[stored_first..=b]` directly from `vdf_state` and recomputes only `(b + 1)..=live_step`.
+   - **Watchdog safety**: `VdfScheduler::abort_stalled_current` and `wait_for_step_inner` treat `is_buffer_suspect() || is_recompute_in_progress()` as active heal progress rather than a stall.
+
+## Consequences
+
+- VDF progress never depends on block arrival; the slow-chain confirmation-gate deadlock cannot occur.
+- No per-boundary seed map is required in `VdfState`, `VdfBootstrap`, `DbVdfSeedSource`, `BlockProvider`, or `ReanchorRequest`.
+- A stale free-run reset seed costs at most recomputing the affected tail at ~1 step/sec while keeping validation sound and unblocked.

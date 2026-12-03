@@ -13,4 +13,5 @@ pub(crate) mod peer_discovery;
 pub(crate) mod replica_custody;
 pub(crate) mod sync_chain_state;
 pub(crate) mod validation;
+pub(crate) mod vdf_reset_seed_fork;
 pub(crate) mod vdf_validation_progress;

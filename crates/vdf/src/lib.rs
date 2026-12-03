@@ -22,6 +22,7 @@ pub use vdf_utils::{
     ReanchorReceiver, ReanchorRequest, ReanchorSignals, VdfFastForwardSender,
     VdfFastForwardStopped, VdfReanchorGenerationChanged, VdfReanchorSender, fast_forward_channel,
     first_divergent_boundary, reanchor_channel, reorg_crossed_divergent_boundary,
+    tip_child_reset_seed,
 };
 
 const SHA256_IV: [u32; 8] = [
