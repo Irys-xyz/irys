@@ -1,6 +1,6 @@
 use crate::metrics;
 use crate::state::AtomicVdfState;
-use crate::vdf_utils::{ReanchorReceiver, ReanchorRequest, ReanchorSignals, tip_child_reset_seed};
+use crate::vdf_utils::{ReanchorReceiver, ReanchorSignals, tip_child_reset_seed};
 use crate::{MiningBroadcaster, VdfStep, apply_reset_seed, step_number_to_salt_number, vdf_sha};
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_types::block_provider::{BlockProvider, CanonicalVdfSnapshot};
@@ -108,26 +108,13 @@ pub fn run_vdf<B: BlockProvider>(
     );
     let vdf_reset_frequency = config.reset_frequency as u64;
     let mut last_paused_log: Option<Instant> = None;
-    // Reset seeds folded by this loop at boundaries within the retained seed
-    // window. Kept local to `run_vdf` so a late block or shallow/backward reorg
-    // that changes a free-run boundary fold is detected and healed in place
-    // without extra cross-crate state.
+    // Reset seeds folded at boundaries within the retained seed window.
     let mut free_run_folds: BTreeMap<u64, H256> = BTreeMap::new();
-    // Canonical `(c_step, output)` last verified against our current lineage.
-    // Prevents an infinite re-anchor loop if a stalled tip ages below the
-    // bounded `2 * capacity` rolling seed window while still flagging any
-    // unverified out-of-window anchor as suspect.
+    // Last `(c_step, output)` verified on this lineage so a stalled tip aging
+    // past the `2 * capacity` rolling window does not trigger an infinite heal loop.
     let mut last_verified_canonical_anchor: Option<(u64, H256)> = None;
-    // Memoizes the last clean Check #2 fold evaluation `(c_step, seed,
-    // next_seed, crossed_tip_next_boundary)` so stationary-tip steps stay O(1).
-    let mut last_fold_check: Option<(u64, H256, H256, bool)> = None;
-    let mut folds_dirty = true;
-    if vdf_reset_frequency > 0
-        && global_step_number > 0
-        && global_step_number.is_multiple_of(vdf_reset_frequency)
-    {
-        // `init_vdf_thread` folds the canonical tip's own `seed` (not `next_seed`)
-        // into `current_vdf_hash` when restarting on a boundary step.
+    if is_reset_boundary(global_step_number, vdf_reset_frequency) {
+        // `init_vdf_thread` folds the tip's own `seed` when restarting on a boundary.
         let startup_fold_seed = block_provider
             .canonical_vdf_snapshot(global_step_number)
             .filter(|s| s.vdf_info.global_step_number == global_step_number)
@@ -144,11 +131,8 @@ pub fn run_vdf<B: BlockProvider>(
             break;
         }
 
-        // Latest-value re-anchor: mark recompute in progress BEFORE
-        // `borrow_and_update()` so a concurrent watchdog/suspect publish cannot
-        // re-dirty the watch channel in the window between consumption and heal.
-        // Clone the request out immediately so the watch read lock is released
-        // before the tail recompute runs.
+        // Latest-value re-anchor: mark recompute BEFORE `borrow_and_update()` so
+        // a concurrent watchdog/suspect publish cannot re-dirty the watch channel.
         let pending_reanchor = if reanchor_receiver.has_changed().unwrap_or(false) {
             reanchor_signals.set_recompute_in_progress(true);
             let req = reanchor_receiver.borrow_and_update().clone();
@@ -159,58 +143,55 @@ pub fn run_vdf<B: BlockProvider>(
         } else {
             None
         };
-        if let Some(request) = pending_reanchor {
+        if let Some(req) = pending_reanchor {
             reanchor_signals.mark_buffer_suspect();
-            let request_anchor = request
-                .canonical_seeds
-                .back()
-                .map(|seed| (request.c_step, seed.0));
-            let outcome = apply_reanchor(
-                request,
+            let request_anchor = req.canonical_seeds.back().map(|s| (req.c_step, s.0));
+            let target_step = global_step_number.max(req.c_step);
+            let new_next_seed = req.next_seed;
+            let outcome = heal_tail(
+                TailHeal {
+                    seeds: req.canonical_seeds,
+                    anchor_step: req.c_step,
+                    target_step,
+                    fold_target_step: target_step,
+                    c_step: req.c_step,
+                    tip_seed: req.seed,
+                    tip_next_seed: req.next_seed,
+                    folds: BTreeMap::new(),
+                    mark_canonical_unverified: true,
+                },
                 config,
                 &vdf_state,
-                global_step_number,
                 &mut checkpoints,
                 &shutdown_token,
                 &mut fast_forward_receiver,
             );
             match outcome {
-                ReanchorOutcome::Healed {
-                    new_step,
-                    new_hash,
-                    new_next_seed,
-                    new_free_run_folds,
-                } => {
-                    // Bump generation + clear suspect; stale-stamped FF steps drop.
+                HealResult::Healed(new_step, new_hash, new_folds) => {
                     global_step_number = new_step;
                     hash = new_hash;
                     next_reset_seed = new_next_seed;
-                    free_run_folds = new_free_run_folds;
+                    free_run_folds = new_folds;
                     last_verified_canonical_anchor = request_anchor;
-                    last_fold_check = None;
-                    folds_dirty = true;
                     chain_sync_state.record_vdf_step(global_step_number);
                     metrics::record_vdf_global_step(global_step_number);
                     reanchor_signals.record_heal_applied();
                     reanchor_signals.set_recompute_in_progress(false);
                     info!(
                         vdf.global_step_number = global_step_number,
-                        "VDF buffer re-anchored to canonical after reorg"
+                        "VDF buffer re-anchored"
                     );
-                    // Notify miners: step numbers or seeds were healed.
                     broadcast_mining_service.broadcast_reanchored();
                 }
-                // Buffer untouched; the suspect flag stays set, so the
-                // block-tree gate/watchdog retries with fresher inputs.
-                ReanchorOutcome::Skipped => {
+                HealResult::Skipped => {
                     reanchor_signals.set_recompute_in_progress(false);
                     metrics::record_reanchor_skipped();
                     warn!(
                         vdf.global_step_number = global_step_number,
-                        "VDF re-anchor skipped; buffer remains suspect until a fresher tip heals"
+                        "VDF re-anchor skipped"
                     );
                 }
-                ReanchorOutcome::PoisonedLock => {
+                HealResult::PoisonedLock => {
                     reanchor_signals.set_recompute_in_progress(false);
                     return;
                 }
@@ -223,37 +204,15 @@ pub fn run_vdf<B: BlockProvider>(
             let (proposed_ff_step, _entered) = traced_ff_step.into_inner();
             // Drop steps validated against a pre-heal buffer.
             if proposed_ff_step.generation < reanchor_signals.generation() {
-                debug!(
-                    vdf.ff_step = proposed_ff_step.global_step_number,
-                    vdf.step_generation = proposed_ff_step.generation,
-                    "Dropping stale fast-forward step from before a re-anchor"
-                );
                 continue;
             }
-            // if the step number is ahead of local nodes vdf steps
             if global_step_number < proposed_ff_step.global_step_number {
-                debug!(
-                    "Fastforward Step {:?} with Seed {:?}",
-                    proposed_ff_step.global_step_number, proposed_ff_step.step
-                );
-
-                // FF replays validated steps only. Per-step reset seed, not tip next_seed.
-                let mut ff_snapshot = None;
-                if let Some(snapshot) = block_provider
-                    .canonical_vdf_snapshot(proposed_ff_step.global_step_number.saturating_sub(1))
-                {
+                let ff_snapshot = block_provider
+                    .canonical_vdf_snapshot(proposed_ff_step.global_step_number.saturating_sub(1));
+                if let Some(ref snapshot) = ff_snapshot {
                     next_reset_seed = snapshot.reset_seed_for_step;
                     canonical_global_step_number = snapshot.vdf_info.global_step_number;
-                    ff_snapshot = Some(snapshot);
                 }
-
-                // Production startup (`create_state`) enforces a one-based
-                // genesis contract (`global_step_number >= 1`), so for every
-                // production fast-forward step `store_step_chained` verifies
-                // `proposed_ff_step.prev_step` atomically against the raw
-                // (unfolded) tail in `vdf_state.seeds`. Only empty-state test
-                // harnesses start at `global_step_number == 0`, where step 1
-                // has no buffer tail to compare against.
                 let prev_step = global_step_number;
                 let Some(returned) = store_step(
                     proposed_ff_step.step,
@@ -263,44 +222,26 @@ pub fn run_vdf<B: BlockProvider>(
                     proposed_ff_step.global_step_number,
                     canonical_global_step_number,
                 ) else {
-                    error!(
-                        vdf.proposed_step = proposed_ff_step.global_step_number,
-                        "VDF thread exiting: store_step failed during fast-forward (lock poisoned)"
-                    );
+                    error!("VDF thread exiting: store_step lock poisoned during fast-forward");
                     return;
                 };
                 if returned == prev_step {
-                    // Gap or cross-branch predecessor mismatch rejected — leave
-                    // hash and global_step_number untouched so the VDF state
-                    // stays consistent. Normal stepping will close any gap.
                     warn!(
                         prev = prev_step,
                         proposed = proposed_ff_step.global_step_number,
-                        "Fast-forward step rejected (gap or predecessor mismatch); leaving VDF state unchanged"
+                        "FF step rejected"
                     );
                     continue;
                 }
-                // Record the actual reset seed that produced a post-boundary step
-                // (so a competing branch sharing the raw boundary output cannot
-                // masquerade under the canonical tip's fold).
-                if vdf_reset_frequency > 0
-                    && prev_step > 0
-                    && prev_step.is_multiple_of(vdf_reset_frequency)
+                if is_reset_boundary(prev_step, vdf_reset_frequency)
                     && let Some(applied_reset_seed) = proposed_ff_step.reset_seed
                 {
                     free_run_folds.insert(prev_step, applied_reset_seed);
-                    folds_dirty = true;
                 }
                 global_step_number = returned;
                 hash = proposed_ff_step.step;
                 chain_sync_state.record_vdf_step(global_step_number);
                 metrics::record_vdf_global_step(global_step_number);
-                if vdf_reset_frequency > 0
-                    && global_step_number > 0
-                    && global_step_number.is_multiple_of(vdf_reset_frequency)
-                {
-                    folds_dirty = true;
-                }
                 hash = fold_step_boundary(
                     global_step_number,
                     hash,
@@ -308,11 +249,6 @@ pub fn run_vdf<B: BlockProvider>(
                     ff_snapshot.as_ref(),
                     next_reset_seed,
                     &mut free_run_folds,
-                );
-            } else {
-                debug!(
-                    "Fastforward Step {} is not ahead of {}",
-                    proposed_ff_step.global_step_number, global_step_number
                 );
             }
         }
@@ -325,95 +261,36 @@ pub fn run_vdf<B: BlockProvider>(
         {
             next_reset_seed = reset_seed_for_step;
             canonical_global_step_number = vdf_info.global_step_number;
-            debug!(
-                "Canonical global step number: {}, next reset seed: {:?}, prev output: {:?}, global_step: {:?}",
-                canonical_global_step_number,
-                next_reset_seed,
-                vdf_info.prev_output,
-                global_step_number
-            );
 
-            // Unified self-healing (replaces the #1447 confirmation gate so
-            // slow chains can never deadlock at a reset boundary):
-            //
-            // 1. Canonical tip divergence check:
-            //    - When `c_step <= global_step_number`, verify `buffer[c_step] == c_output`.
-            //      An out-of-window anchor (`Err(_)`) is treated as healthy ONLY if
-            //      that exact `(c_step, c_output)` was already verified on this
-            //      lineage (preventing an infinite re-anchor loop when a stalled tip
-            //      ages past the bounded `2 * capacity` rolling window); any other
-            //      out-of-window anchor is marked suspect.
-            //    - When `c_step > global_step_number` (with non-empty tip steps):
-            //      if free-run is disabled and no fast-forward step is queued, mark
-            //      suspect unconditionally so `apply_reanchor` advances monotonically
-            //      to `c_step` (even when the retained prefix agrees); otherwise
-            //      check overlap/predecessor/gap against the buffer.
+            // Unified self-healing (replaces the #1447 confirmation gate so slow
+            // chains never deadlock at a reset boundary).
+            // 1. Canonical tip divergence / unbridgeable-lag check.
             let c_step = vdf_info.global_step_number;
-            let c_output = vdf_info.output;
             let mining_enabled = is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed);
             let stored_first = match vdf_state.read() {
                 Ok(guard) => {
                     let first = guard.stored_window_bounds().map(|(s, _)| s);
                     if !reanchor_signals.is_buffer_suspect()
                         && c_step > 0
-                        && c_output != H256::zero()
+                        && vdf_info.output != H256::zero()
                     {
-                        let mut verified_anchor_hit = false;
-                        let tip_matches = if c_step <= global_step_number {
-                            match guard.get_steps(ii(c_step, c_step)) {
-                                Ok(stored) => {
-                                    let ok = stored.0[0] == c_output;
-                                    if ok {
-                                        verified_anchor_hit = true;
-                                    }
-                                    ok
-                                }
-                                Err(_) => {
-                                    last_verified_canonical_anchor == Some((c_step, c_output))
-                                }
-                            }
-                        } else if !vdf_info.steps.is_empty() {
-                            if !mining_enabled && fast_forward_receiver.is_empty() {
-                                false
-                            } else {
-                                let c_first = vdf_info.first_step_number();
-                                if c_first <= global_step_number {
-                                    guard.matches_local_overlap_inner(
-                                        vdf_info.prev_output,
-                                        c_first,
-                                        &vdf_info.steps.0,
-                                        false,
-                                    )
-                                } else if c_first == global_step_number.saturating_add(1) {
-                                    global_step_number == 0
-                                        || matches!(
-                                            guard.get_steps(ii(
-                                                global_step_number,
-                                                global_step_number
-                                            )),
-                                            Ok(stored) if stored.0[0] == vdf_info.prev_output
-                                        )
-                                } else {
-                                    // Gap strictly ahead of `global_step_number + 1`: if no
-                                    // fast-forward step is queued to bridge it, mark suspect
-                                    // so `apply_reanchor` advances monotonically to `c_step`.
-                                    !fast_forward_receiver.is_empty()
-                                }
-                            }
-                        } else {
-                            true
-                        };
-                        if verified_anchor_hit {
-                            last_verified_canonical_anchor = Some((c_step, c_output));
+                        let (tip_matches, anchor_hit) = canonical_tip_matches(
+                            &guard,
+                            vdf_info,
+                            global_step_number,
+                            mining_enabled,
+                            fast_forward_receiver.is_empty(),
+                            last_verified_canonical_anchor,
+                        );
+                        if anchor_hit {
+                            last_verified_canonical_anchor = Some((c_step, vdf_info.output));
                         }
                         if !tip_matches {
                             last_verified_canonical_anchor = None;
-                            last_fold_check = None;
-                            folds_dirty = true;
                             warn!(
-                                vdf.c_step = c_step,
-                                vdf.global_step_number = global_step_number,
-                                "Local VDF buffer disagrees with canonical tip (or lags behind an unbridgeable gap); marking buffer suspect for re-anchor"
+                                c_step,
+                                global_step_number,
+                                "VDF buffer disagrees with canonical tip; marking suspect"
                             );
                             reanchor_signals.mark_buffer_suspect();
                         }
@@ -421,34 +298,16 @@ pub fn run_vdf<B: BlockProvider>(
                     first
                 }
                 Err(_) => {
-                    error!(
-                        "VDF state read lock poisoned during canonical tip check; exiting VDF thread"
-                    );
+                    error!("VDF state read lock poisoned during canonical tip check; exiting");
                     return;
                 }
             };
 
-            // Retain `free_run_folds` over the buffer's retained seed window
-            // (not `>= c_step`): keeps fold tracking bounded during stalled-tip
-            // free-run while preserving earlier boundaries if a reorg moves
-            // `c_step` backwards onto a reset boundary.
             if let Some(min_step) = stored_first {
-                while free_run_folds
-                    .first_key_value()
-                    .is_some_and(|(&b, _)| b < min_step)
-                {
-                    free_run_folds.pop_first();
-                }
+                free_run_folds.retain(|&b, _| b >= min_step);
             }
 
-            // 2. Free-run boundary fold check (at/above canonical tip): when
-            //    mining is enabled and `buffer[c_step]` matches canonical, verify
-            //    every positive reset boundary in `[scan_floor..=global_step_number]`
-            //    against the seed a child reaching `prospective_step = global_step_number + 1`
-            //    would fold (treating missing entries as stale so backward reorgs
-            //    after restart also heal). Memoized per `(c_step, seed, next_seed,
-            //    crossed_tip_next_boundary)` and `folds_dirty` so stationary-tip
-            //    iterations stay O(1).
+            // 2. Free-run boundary fold check against `tip_child_reset_seed` for `global_step + 1`.
             if !reanchor_signals.is_buffer_suspect()
                 && mining_enabled
                 && c_step > 0
@@ -456,139 +315,119 @@ pub fn run_vdf<B: BlockProvider>(
                 && vdf_reset_frequency > 0
             {
                 let prospective_step = global_step_number.saturating_add(1);
-                let crossed_tip_next_boundary = c_step.is_multiple_of(vdf_reset_frequency)
-                    && prospective_step >= c_step.saturating_add(vdf_reset_frequency);
-                let fold_check_key = (
-                    c_step,
-                    vdf_info.seed,
-                    vdf_info.next_seed,
-                    crossed_tip_next_boundary,
-                );
-                if folds_dirty || last_fold_check != Some(fold_check_key) {
-                    let scan_floor = c_step.max(stored_first.unwrap_or(1));
-                    let first_boundary = scan_floor
-                        .div_ceil(vdf_reset_frequency)
-                        .max(1)
-                        .saturating_mul(vdf_reset_frequency);
-                    let mut first_stale = None;
-                    let mut boundary = first_boundary;
-                    while boundary <= global_step_number {
+                let first_boundary = c_step
+                    .max(stored_first.unwrap_or(1))
+                    .div_ceil(vdf_reset_frequency)
+                    .max(1)
+                    .saturating_mul(vdf_reset_frequency);
+                let first_stale = (first_boundary..=global_step_number)
+                    .step_by(config.reset_frequency)
+                    .find_map(|b| {
                         let expected = tip_child_reset_seed(
                             c_step,
                             vdf_info.seed,
                             vdf_info.next_seed,
-                            boundary,
+                            b,
                             prospective_step,
                             vdf_reset_frequency,
                         );
-                        if free_run_folds.get(&boundary) != Some(&expected) {
-                            first_stale = Some((boundary, expected));
-                            break;
-                        }
-                        let Some(next) = boundary.checked_add(vdf_reset_frequency) else {
-                            break;
-                        };
-                        boundary = next;
-                    }
+                        (free_run_folds.get(&b) != Some(&expected)).then_some((b, expected))
+                    });
 
-                    if let Some((stale_boundary, expected_seed)) = first_stale {
-                        if stale_boundary == global_step_number {
-                            // No stored steps exist past `stale_boundary` yet; only
-                            // the carried `hash` needs re-folding from raw buffer state.
-                            let raw_step = match vdf_state.read() {
-                                Ok(guard) => {
-                                    guard.get_steps(ii(global_step_number, global_step_number))
-                                }
-                                Err(_) => {
-                                    error!(
-                                        "VDF state read lock poisoned during boundary re-fold; exiting"
-                                    );
-                                    return;
-                                }
-                            };
-                            match raw_step {
-                                Ok(raw) => {
-                                    hash = process_reset(
-                                        global_step_number,
-                                        raw.0[0],
-                                        vdf_reset_frequency,
-                                        expected_seed,
-                                    );
-                                    free_run_folds.insert(global_step_number, expected_seed);
-                                    last_fold_check = Some(fold_check_key);
-                                    folds_dirty = false;
-                                    info!(
-                                        vdf.stale_boundary = stale_boundary,
-                                        vdf.c_step = c_step,
-                                        "Re-folded carried VDF hash at current boundary before next step"
-                                    );
-                                }
-                                Err(_) => {
-                                    reanchor_signals.mark_buffer_suspect();
-                                    continue;
-                                }
+                if let Some((stale_boundary, expected_seed)) = first_stale {
+                    if stale_boundary == global_step_number {
+                        // No stored steps past `stale_boundary`: re-fold carried `hash` only.
+                        let Ok(guard) = vdf_state.read() else {
+                            error!("VDF state read lock poisoned during boundary re-fold; exiting");
+                            return;
+                        };
+                        match guard.get_steps(ii(global_step_number, global_step_number)) {
+                            Ok(raw) => {
+                                hash = process_reset(
+                                    global_step_number,
+                                    raw.0[0],
+                                    vdf_reset_frequency,
+                                    expected_seed,
+                                );
+                                free_run_folds.insert(global_step_number, expected_seed);
                             }
-                        } else {
-                            warn!(
-                                vdf.stale_boundary = stale_boundary,
-                                vdf.c_step = c_step,
-                                vdf.global_step_number = global_step_number,
-                                vdf.prospective_step = prospective_step,
-                                "Free-run VDF boundary fold disagrees with canonical tip; recomputing tail in place"
-                            );
-                            reanchor_signals.set_recompute_in_progress(true);
-                            let outcome = recompute_free_run_tail_in_place(
-                                stale_boundary,
-                                c_step,
-                                vdf_info.seed,
-                                vdf_info.next_seed,
-                                config,
-                                &vdf_state,
-                                global_step_number,
-                                prospective_step,
-                                &free_run_folds,
-                                &mut checkpoints,
-                                &shutdown_token,
-                                &mut fast_forward_receiver,
-                            );
-                            match outcome {
-                                ReanchorOutcome::Healed {
-                                    new_step,
-                                    new_hash,
-                                    new_next_seed,
-                                    new_free_run_folds,
-                                } => {
-                                    global_step_number = new_step;
-                                    hash = new_hash;
-                                    next_reset_seed = new_next_seed;
-                                    free_run_folds = new_free_run_folds;
-                                    last_fold_check = Some(fold_check_key);
-                                    folds_dirty = false;
-                                    reanchor_signals.record_heal_applied();
-                                    reanchor_signals.set_recompute_in_progress(false);
-                                    info!(
-                                        vdf.stale_boundary = stale_boundary,
-                                        vdf.global_step_number = global_step_number,
-                                        "Recomputed stale free-run VDF tail in place"
-                                    );
-                                    broadcast_mining_service.broadcast_reanchored();
-                                }
-                                ReanchorOutcome::Skipped => {
-                                    last_fold_check = None;
-                                    folds_dirty = true;
-                                    reanchor_signals.set_recompute_in_progress(false);
-                                    reanchor_signals.mark_buffer_suspect();
-                                }
-                                ReanchorOutcome::PoisonedLock => {
-                                    reanchor_signals.set_recompute_in_progress(false);
-                                    return;
-                                }
+                            Err(_) => {
+                                reanchor_signals.mark_buffer_suspect();
+                                continue;
                             }
-                            continue;
                         }
                     } else {
-                        last_fold_check = Some(fold_check_key);
-                        folds_dirty = false;
+                        warn!(
+                            stale_boundary,
+                            c_step,
+                            global_step_number,
+                            "Free-run VDF boundary fold stale; recomputing tail"
+                        );
+                        let prefix: Option<VecDeque<Seed>> = match vdf_state.read() {
+                            Ok(guard) => guard.stored_window_bounds().and_then(|(first, last)| {
+                                (last == global_step_number
+                                    && stale_boundary >= first
+                                    && stale_boundary <= last)
+                                    .then(|| {
+                                        let len = usize::try_from(stale_boundary - first + 1)
+                                            .unwrap_or(0);
+                                        guard.seeds.iter().take(len).cloned().collect()
+                                    })
+                            }),
+                            Err(_) => {
+                                error!(
+                                    "VDF state read lock poisoned during free-run repair; exiting"
+                                );
+                                return;
+                            }
+                        };
+                        let Some(prefix) = prefix else {
+                            reanchor_signals.mark_buffer_suspect();
+                            continue;
+                        };
+                        let prior_folds = free_run_folds
+                            .range(c_step..stale_boundary)
+                            .map(|(&b, &s)| (b, s))
+                            .collect();
+                        reanchor_signals.set_recompute_in_progress(true);
+                        let outcome = heal_tail(
+                            TailHeal {
+                                seeds: prefix,
+                                anchor_step: stale_boundary,
+                                target_step: global_step_number,
+                                fold_target_step: prospective_step,
+                                c_step,
+                                tip_seed: vdf_info.seed,
+                                tip_next_seed: vdf_info.next_seed,
+                                folds: prior_folds,
+                                mark_canonical_unverified: false,
+                            },
+                            config,
+                            &vdf_state,
+                            &mut checkpoints,
+                            &shutdown_token,
+                            &mut fast_forward_receiver,
+                        );
+                        match outcome {
+                            HealResult::Healed(new_step, new_hash, new_folds) => {
+                                global_step_number = new_step;
+                                hash = new_hash;
+                                next_reset_seed = vdf_info.next_seed;
+                                free_run_folds = new_folds;
+                                reanchor_signals.record_heal_applied();
+                                reanchor_signals.set_recompute_in_progress(false);
+                                broadcast_mining_service.broadcast_reanchored();
+                            }
+                            HealResult::Skipped => {
+                                reanchor_signals.set_recompute_in_progress(false);
+                                reanchor_signals.mark_buffer_suspect();
+                            }
+                            HealResult::PoisonedLock => {
+                                reanchor_signals.set_recompute_in_progress(false);
+                                return;
+                            }
+                        }
+                        continue;
                     }
                 }
             }
@@ -682,12 +521,6 @@ pub fn run_vdf<B: BlockProvider>(
             global_step_number,
         );
 
-        if vdf_reset_frequency > 0
-            && global_step_number > 0
-            && global_step_number.is_multiple_of(vdf_reset_frequency)
-        {
-            folds_dirty = true;
-        }
         hash = fold_step_boundary(
             global_step_number,
             hash,
@@ -700,37 +533,78 @@ pub fn run_vdf<B: BlockProvider>(
     debug!(vdf.global_step_number = ?global_step_number, "VDF thread stopped");
 }
 
-/// Apply the reset-boundary fold (if `step` is a positive multiple of
-/// `reset_frequency`) and record the folded seed in `free_run_folds`.
-/// Shared by the fast-forward and local-stepping paths in [`run_vdf`].
+const fn is_reset_boundary(step: u64, reset_frequency: u64) -> bool {
+    reset_frequency > 0 && step > 0 && step.is_multiple_of(reset_frequency)
+}
+
+/// Checks whether the local buffer agrees with canonical `vdf_info` (and can
+/// reach it without a re-anchor). Returns `(matches, verified_anchor_hit)`.
+fn canonical_tip_matches(
+    guard: &crate::state::VdfState,
+    vdf_info: &irys_types::VDFLimiterInfo,
+    global_step: u64,
+    mining_enabled: bool,
+    ff_empty: bool,
+    last_verified_anchor: Option<(u64, H256)>,
+) -> (bool, bool) {
+    let c_step = vdf_info.global_step_number;
+    if c_step <= global_step {
+        return match guard.get_steps(ii(c_step, c_step)) {
+            Ok(stored) => {
+                let ok = stored.0[0] == vdf_info.output;
+                (ok, ok)
+            }
+            Err(_) => (
+                last_verified_anchor == Some((c_step, vdf_info.output)),
+                false,
+            ),
+        };
+    }
+    if vdf_info.steps.is_empty() {
+        return (true, false);
+    }
+    if !mining_enabled && ff_empty {
+        return (false, false);
+    }
+    let c_first = vdf_info.first_step_number();
+    let ok = if c_first <= global_step {
+        guard.matches_local_overlap(vdf_info.prev_output, c_first, &vdf_info.steps.0, false)
+    } else if c_first == global_step.saturating_add(1) {
+        global_step == 0
+            || matches!(guard.get_steps(ii(global_step, global_step)), Ok(s) if s.0[0] == vdf_info.prev_output)
+    } else {
+        !ff_empty
+    };
+    (ok, false)
+}
+
+/// Fold reset entropy at a positive boundary and record it in `free_run_folds`.
 #[must_use]
 fn fold_step_boundary(
     step: u64,
     hash: H256,
-    reset_frequency: u64,
+    rf: u64,
     snapshot: Option<&CanonicalVdfSnapshot>,
-    fallback_reset_seed: H256,
+    fallback_seed: H256,
     free_run_folds: &mut BTreeMap<u64, H256>,
 ) -> H256 {
-    let fold_seed = if reset_frequency > 0 && step > 0 && step.is_multiple_of(reset_frequency) {
-        let seed = snapshot
-            .filter(|s| s.vdf_info.global_step_number > 0 && step >= s.vdf_info.global_step_number)
-            .map_or(fallback_reset_seed, |s| {
-                tip_child_reset_seed(
-                    s.vdf_info.global_step_number,
-                    s.vdf_info.seed,
-                    s.vdf_info.next_seed,
-                    step,
-                    step.saturating_add(1),
-                    reset_frequency,
-                )
-            });
-        free_run_folds.insert(step, seed);
-        seed
-    } else {
-        fallback_reset_seed
-    };
-    process_reset(step, hash, reset_frequency, fold_seed)
+    if !is_reset_boundary(step, rf) {
+        return hash;
+    }
+    let seed = snapshot
+        .filter(|s| s.vdf_info.global_step_number > 0 && step >= s.vdf_info.global_step_number)
+        .map_or(fallback_seed, |s| {
+            tip_child_reset_seed(
+                s.vdf_info.global_step_number,
+                s.vdf_info.seed,
+                s.vdf_info.next_seed,
+                step,
+                step.saturating_add(1),
+                rf,
+            )
+        });
+    free_run_folds.insert(step, seed);
+    process_reset(step, hash, rf, seed)
 }
 
 #[must_use]
@@ -751,70 +625,75 @@ pub fn process_reset(
     }
 }
 
-/// Fold the reset-boundary entropy into a VDF ANCHOR hash before it seeds [`run_vdf`].
-///
-/// The step buffer stores RAW step outputs — `process_reset` applies the reset fold to the carried
-/// hash only AFTER a step is stored (the loop tail), and fast-forward stores values verbatim. So a
-/// hash read back from the buffer via `get_last_step_and_seed` at (re-)anchor time is unfolded. When
-/// the anchor `step` is itself a reset boundary, the first `vdf_sha` for `step + 1` must run on the
-/// hash WITH boundary `step`'s reset folded in, or that first step diverges from the canonical
-/// lineage. This is rare (only when the anchor lands exactly on a boundary) and non-safety
-/// (validation recomputes from each block's own seed), but it mis-steps local mining until it heals.
-///
-/// `seed` is boundary `step`'s reset seed: the anchoring block's OWN `vdf_limiter_info.seed`. When a
-/// block's step range contains a reset boundary, `IrysBlockHeader::set_seeds` pins that boundary's
-/// entropy in `seed` (while `next_seed` targets the NEXT boundary above the block — what the loop
-/// applies going forward). A no-op when `step` is not a boundary.
+/// Fold boundary `step`'s reset `seed` into a raw anchor hash from the buffer
+/// (the buffer stores unfolded outputs; no-op when `step` is not a boundary).
 #[must_use]
 pub fn reset_applied_anchor_hash(reset_frequency: u64, step: u64, hash: H256, seed: H256) -> H256 {
     process_reset(step, hash, reset_frequency, seed)
 }
 
-/// Drain and discard bounded fast-forward input between recomputed tail steps
-/// so validation never hits a send-timeout panic while a long rewrite/re-anchor
-/// is running. Every queued step was stamped under the pre-heal generation and
-/// would be dropped after `record_heal_applied()` bumps the generation.
-fn drain_fast_forward_channel(fast_forward_receiver: &mut Receiver<Traced<VdfStep>>) {
-    while fast_forward_receiver.try_recv().is_ok() {}
-}
-
-/// Shared tail replay for [`apply_reanchor`] and [`recompute_free_run_tail_in_place`]:
-/// steps `(anchor_step + 1)..=target_step` from `running`, draining fast-forward
-/// input between steps and folding `tip_child_reset_seed` (evaluated at
-/// `fold_target_step`) at every boundary crossed. Returns `None` if cancelled by
-/// `shutdown_token`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared tail-replay kernel carrying anchor, canonical tip seeds, and loop buffers"
-)]
-fn recompute_tail_steps(
+struct TailHeal {
+    seeds: VecDeque<Seed>,
     anchor_step: u64,
-    mut running: H256,
     target_step: u64,
     fold_target_step: u64,
     c_step: u64,
     tip_seed: H256,
     tip_next_seed: H256,
+    folds: BTreeMap<u64, H256>,
+    mark_canonical_unverified: bool,
+}
+
+enum HealResult {
+    Healed(u64, H256, BTreeMap<u64, H256>),
+    Skipped,
+    PoisonedLock,
+}
+
+/// Unified tail rewrite for both canonical re-anchors and in-place free-run
+/// boundary repairs: folds `anchor_step` if on a reset boundary, replays
+/// `(anchor_step + 1)..=target_step` draining `fast_forward_receiver` between
+/// steps (so validation never stalls), and commits to `vdf_state`.
+#[must_use]
+fn heal_tail(
+    mut plan: TailHeal,
     config: &irys_types::VdfConfig,
-    out_seeds: &mut VecDeque<Seed>,
-    free_run_folds: &mut BTreeMap<u64, H256>,
+    vdf_state: &AtomicVdfState,
     checkpoints: &mut [H256],
     shutdown_token: &CancellationToken,
     fast_forward_receiver: &mut Receiver<Traced<VdfStep>>,
-) -> Option<H256> {
-    let reset_frequency = config.reset_frequency as u64;
-    for step in (anchor_step + 1)..=target_step {
+) -> HealResult {
+    let Some(anchor_seed) = plan.seeds.back().map(|s| s.0) else {
+        return HealResult::Skipped;
+    };
+    let rf = config.reset_frequency as u64;
+    let fold_at = |step: u64, raw: H256, folds: &mut BTreeMap<u64, H256>| -> H256 {
+        if !is_reset_boundary(step, rf) {
+            return raw;
+        }
+        let seed = tip_child_reset_seed(
+            plan.c_step,
+            plan.tip_seed,
+            plan.tip_next_seed,
+            step,
+            plan.fold_target_step,
+            rf,
+        );
+        folds.insert(step, seed);
+        process_reset(step, raw, rf, seed)
+    };
+
+    let mut running = fold_at(plan.anchor_step, anchor_seed, &mut plan.folds);
+    for step in (plan.anchor_step + 1)..=plan.target_step {
         if shutdown_token.is_cancelled() {
             warn!(
-                c_step,
-                anchor_step,
-                target_step,
-                step,
-                "VDF tail recompute aborted by shutdown; buffer left untouched"
+                plan.c_step,
+                plan.anchor_step, plan.target_step, step, "VDF tail heal aborted by shutdown"
             );
-            return None;
+            return HealResult::Skipped;
         }
-        drain_fast_forward_channel(fast_forward_receiver);
+        // Drain stale pre-heal FF steps so bounded channel never stalls validation.
+        while fast_forward_receiver.try_recv().is_ok() {}
         let salt = U256::from(step_number_to_salt_number(config, step - 1));
         let mut step_seed = running;
         vdf_sha(
@@ -824,229 +703,23 @@ fn recompute_tail_steps(
             config.num_iterations_per_checkpoint(),
             checkpoints,
         );
-        out_seeds.push_back(Seed(step_seed));
-        running = if reset_frequency > 0 && step.is_multiple_of(reset_frequency) {
-            let fold_seed = tip_child_reset_seed(
-                c_step,
-                tip_seed,
-                tip_next_seed,
-                step,
-                fold_target_step,
-                reset_frequency,
-            );
-            free_run_folds.insert(step, fold_seed);
-            process_reset(step, step_seed, reset_frequency, fold_seed)
-        } else {
-            step_seed
-        };
+        plan.seeds.push_back(Seed(step_seed));
+        running = fold_at(step, step_seed, &mut plan.folds);
     }
-    Some(running)
-}
-
-/// Outcome of an [`apply_reanchor`] or [`recompute_free_run_tail_in_place`] attempt.
-enum ReanchorOutcome {
-    /// The buffer was rewritten to canonical. Carries the loop's resulting
-    /// `new_step` (`live_step.max(c_step)`), running `hash` (the seed feeding
-    /// `new_step + 1`), `next_reset_seed`, and updated free-run boundary folds.
-    Healed {
-        new_step: u64,
-        new_hash: H256,
-        new_next_seed: H256,
-        new_free_run_folds: BTreeMap<u64, H256>,
-    },
-    /// The request was not applied and the buffer is untouched (unusable window
-    /// or shutdown mid-recompute).
-    Skipped,
-    /// The state write lock was poisoned; the caller must exit the VDF thread.
-    PoisonedLock,
-}
-
-/// Apply a re-anchor: write canonical `[floor, c_step]` and recompute any
-/// free-run tail `(c_step, live_step]` using `tip_child_reset_seed` across as
-/// many boundaries as the tail spans (never skipping on a second boundary).
-/// When `c_step > live_step` (e.g. adopting a competing branch whose validation
-/// skipped fast-forward), advances the step counter monotonically to `c_step`
-/// with no tail recompute. Drains `fast_forward_receiver` between recomputed
-/// steps so the bounded channel never stalls validation.
-#[must_use]
-fn apply_reanchor(
-    request: ReanchorRequest,
-    config: &irys_types::VdfConfig,
-    vdf_state: &AtomicVdfState,
-    live_step: u64,
-    checkpoints: &mut [H256],
-    shutdown_token: &CancellationToken,
-    fast_forward_receiver: &mut Receiver<Traced<VdfStep>>,
-) -> ReanchorOutcome {
-    let ReanchorRequest {
-        mut canonical_seeds,
-        c_step,
-        seed,
-        next_seed,
-    } = request;
-    let reset_frequency = config.reset_frequency as u64;
-
-    let Some(tip_seed) = canonical_seeds.back().map(|s| s.0) else {
-        warn!(
-            c_step,
-            live_step, "VDF re-anchor request had no seeds; skipping"
-        );
-        return ReanchorOutcome::Skipped;
-    };
-    let target_step = live_step.max(c_step);
-    let mut new_free_run_folds = BTreeMap::new();
-
-    // Free-run tail: same salt → vdf_sha → `tip_child_reset_seed` boundary fold
-    // as the main loop. Empty when `c_step >= live_step`.
-    let anchor_running =
-        if reset_frequency > 0 && c_step > 0 && c_step.is_multiple_of(reset_frequency) {
-            let fold_seed = tip_child_reset_seed(
-                c_step,
-                seed,
-                next_seed,
-                c_step,
-                target_step,
-                reset_frequency,
-            );
-            new_free_run_folds.insert(c_step, fold_seed);
-            process_reset(c_step, tip_seed, reset_frequency, fold_seed)
-        } else {
-            tip_seed
-        };
-
-    let Some(running) = recompute_tail_steps(
-        c_step,
-        anchor_running,
-        target_step,
-        target_step,
-        c_step,
-        seed,
-        next_seed,
-        config,
-        &mut canonical_seeds,
-        &mut new_free_run_folds,
-        checkpoints,
-        shutdown_token,
-        fast_forward_receiver,
-    ) else {
-        return ReanchorOutcome::Skipped;
-    };
 
     match vdf_state.write() {
-        Ok(mut guard) => guard.reanchor_seeds_to(canonical_seeds, target_step, c_step),
+        Ok(mut guard) => guard.reanchor_seeds_to(
+            plan.seeds,
+            plan.target_step,
+            plan.c_step,
+            plan.mark_canonical_unverified,
+        ),
         Err(_) => {
-            error!("VDF state write lock poisoned during re-anchor; exiting VDF thread");
-            return ReanchorOutcome::PoisonedLock;
+            error!("VDF state write lock poisoned during tail heal; exiting");
+            return HealResult::PoisonedLock;
         }
     }
-
-    ReanchorOutcome::Healed {
-        new_step: target_step,
-        new_hash: running,
-        new_next_seed: next_seed,
-        new_free_run_folds,
-    }
-}
-
-/// In-place repair when `buffer[c_step]` already matches canonical, but a
-/// free-run boundary fold at `stale_boundary >= c_step` disagrees with
-/// `tip_child_reset_seed` (evaluated for `fold_target_step`). Reuses
-/// `[stored_first..=stale_boundary]` directly from `vdf_state` and recomputes
-/// only `(stale_boundary + 1)..=live_step`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares the exact tail-recompute and FF-drain inputs with apply_reanchor"
-)]
-#[must_use]
-fn recompute_free_run_tail_in_place(
-    stale_boundary: u64,
-    c_step: u64,
-    tip_seed: H256,
-    tip_next_seed: H256,
-    config: &irys_types::VdfConfig,
-    vdf_state: &AtomicVdfState,
-    live_step: u64,
-    fold_target_step: u64,
-    existing_folds: &BTreeMap<u64, H256>,
-    checkpoints: &mut [H256],
-    shutdown_token: &CancellationToken,
-    fast_forward_receiver: &mut Receiver<Traced<VdfStep>>,
-) -> ReanchorOutcome {
-    let reset_frequency = config.reset_frequency as u64;
-    let mut prefix: VecDeque<Seed> = match vdf_state.read() {
-        Ok(guard) => {
-            let stored_len = guard.seeds.len() as u64;
-            let stored_last = guard.current_step();
-            if stored_len == 0 || stored_last != live_step {
-                return ReanchorOutcome::Skipped;
-            }
-            let stored_first = stored_last.saturating_sub(stored_len) + 1;
-            if stale_boundary < stored_first || stale_boundary > stored_last {
-                return ReanchorOutcome::Skipped;
-            }
-            let prefix_len = usize::try_from(stale_boundary - stored_first + 1).unwrap_or(0);
-            guard.seeds.iter().take(prefix_len).cloned().collect()
-        }
-        Err(_) => {
-            error!("VDF state read lock poisoned during free-run tail recompute; exiting");
-            return ReanchorOutcome::PoisonedLock;
-        }
-    };
-    let Some(anchor_seed) = prefix.back().map(|s| s.0) else {
-        return ReanchorOutcome::Skipped;
-    };
-
-    let mut new_free_run_folds: BTreeMap<u64, H256> = existing_folds
-        .iter()
-        .filter(|&(&b, _)| b >= c_step && b < stale_boundary)
-        .map(|(&b, &s)| (b, s))
-        .collect();
-
-    let fold_seed = tip_child_reset_seed(
-        c_step,
-        tip_seed,
-        tip_next_seed,
-        stale_boundary,
-        fold_target_step,
-        reset_frequency,
-    );
-    new_free_run_folds.insert(stale_boundary, fold_seed);
-    let anchor_running = process_reset(stale_boundary, anchor_seed, reset_frequency, fold_seed);
-
-    let Some(running) = recompute_tail_steps(
-        stale_boundary,
-        anchor_running,
-        live_step,
-        fold_target_step,
-        c_step,
-        tip_seed,
-        tip_next_seed,
-        config,
-        &mut prefix,
-        &mut new_free_run_folds,
-        checkpoints,
-        shutdown_token,
-        fast_forward_receiver,
-    ) else {
-        return ReanchorOutcome::Skipped;
-    };
-
-    match vdf_state.write() {
-        Ok(mut guard) => {
-            guard.reanchor_seeds_to_with_provenance(prefix, live_step, c_step, false);
-        }
-        Err(_) => {
-            error!("VDF state write lock poisoned during free-run tail recompute; exiting");
-            return ReanchorOutcome::PoisonedLock;
-        }
-    }
-
-    ReanchorOutcome::Healed {
-        new_step: live_step,
-        new_hash: running,
-        new_next_seed: tip_next_seed,
-        new_free_run_folds,
-    }
+    HealResult::Healed(plan.target_step, running, plan.folds)
 }
 
 /// Returns `None` if the VDF state write lock is poisoned, so the VDF loop can
@@ -3063,17 +2736,69 @@ mod tests {
     }
 
     mod apply_reanchor_tests {
-        use super::super::{ReanchorOutcome, apply_reanchor, process_reset};
+        use super::super::{HealResult, TailHeal, heal_tail, process_reset};
         use crate::state::{AtomicVdfState, VdfState};
         use crate::vdf_utils::ReanchorRequest;
-        use crate::{apply_reset_seed, step_number_to_salt_number, vdf_sha};
-        use irys_types::{Config, H256, NodeConfig, U256, VdfConfig, block_production::Seed};
+        use crate::{VdfStep, apply_reset_seed, step_number_to_salt_number, vdf_sha};
+        use irys_types::{
+            Config, H256, NodeConfig, Traced, U256, VdfConfig, block_production::Seed,
+        };
         use nodit::interval::ii;
-        use std::collections::VecDeque;
+        use std::collections::{BTreeMap, VecDeque};
         use std::sync::Arc;
         use std::sync::RwLock;
         use std::sync::atomic::AtomicBool;
+        use tokio::sync::mpsc::Receiver;
         use tokio_util::sync::CancellationToken;
+
+        enum ReanchorOutcome {
+            Healed {
+                new_step: u64,
+                new_hash: H256,
+                new_next_seed: H256,
+            },
+            Skipped,
+            PoisonedLock,
+        }
+
+        fn apply_reanchor(
+            req: ReanchorRequest,
+            config: &VdfConfig,
+            vdf_state: &AtomicVdfState,
+            live_step: u64,
+            checkpoints: &mut [H256],
+            shutdown_token: &CancellationToken,
+            ff_rx: &mut Receiver<Traced<VdfStep>>,
+        ) -> ReanchorOutcome {
+            let target_step = live_step.max(req.c_step);
+            let new_next_seed = req.next_seed;
+            match heal_tail(
+                TailHeal {
+                    seeds: req.canonical_seeds,
+                    anchor_step: req.c_step,
+                    target_step,
+                    fold_target_step: target_step,
+                    c_step: req.c_step,
+                    tip_seed: req.seed,
+                    tip_next_seed: req.next_seed,
+                    folds: BTreeMap::new(),
+                    mark_canonical_unverified: true,
+                },
+                config,
+                vdf_state,
+                checkpoints,
+                shutdown_token,
+                ff_rx,
+            ) {
+                HealResult::Healed(new_step, new_hash, _) => ReanchorOutcome::Healed {
+                    new_step,
+                    new_hash,
+                    new_next_seed,
+                },
+                HealResult::Skipped => ReanchorOutcome::Skipped,
+                HealResult::PoisonedLock => ReanchorOutcome::PoisonedLock,
+            }
+        }
 
         /// Canonical seed values for steps `[1, live]`, derived exactly as
         /// `run_vdf`: `salt(step-1)` -> `vdf_sha` -> keep the pre-reset value ->

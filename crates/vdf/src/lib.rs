@@ -460,22 +460,11 @@ pub const fn step_number_to_salt_number(config: &VdfConfig, step_number: u64) ->
 pub struct VdfStep {
     pub step: H256,
     pub global_step_number: u64,
-    /// Raw (pre-reset) output of `global_step_number - 1` that this step was
-    /// validated to chain from. `run_vdf` verifies that the local buffer's
-    /// current tail matches `prev_step` before appending, preventing a
-    /// competing fork's fast-forward batch from splicing onto a different
-    /// branch's buffer tail.
+    /// Raw (pre-reset) output of `global_step_number - 1`; checked against the local buffer tail.
     pub prev_step: H256,
-    /// When `global_step_number - 1` is a positive VDF reset boundary, the
-    /// reset seed folded into `prev_step` to produce `step` (`None` for
-    /// non-boundary transitions). `run_vdf` records this seed in its
-    /// boundary-fold table so a competing fork sharing the raw boundary output
-    /// cannot masquerade as the canonical fold.
+    /// Reset seed folded at `global_step_number - 1` when it is a positive reset boundary.
     pub reset_seed: Option<H256>,
-    /// Whether this step's SHA-256 transition from `prev_step` was locally
-    /// verified (`true`) or imported without hashing during trusted sync
-    /// (`false`). Full VDF validation only reuses locally verified buffer
-    /// entries on its fast path.
+    /// `true` if locally SHA-verified; `false` for trusted-sync imports (excluded from fast path).
     pub verified: bool,
     /// The re-anchor generation this step was validated under (stamped by
     /// [`vdf_utils::VdfFastForwardSender`]). `run_vdf` drops a step whose

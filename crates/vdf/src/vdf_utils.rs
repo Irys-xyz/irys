@@ -87,23 +87,17 @@ impl ReanchorSignals {
         }
     }
 
-    /// True while `run_vdf` is actively recomputing its tail during a heal or
-    /// reset-seed repair. Watchdogs and step waiters treat this as active heal
-    /// progress rather than a stall.
+    /// True while `run_vdf` is recomputing its tail (treated as active progress, not a stall).
     pub fn is_recompute_in_progress(&self) -> bool {
         self.recompute_in_progress.load(Ordering::Acquire)
     }
 
-    /// Waits until the buffer is marked suspect (not already being repaired by
-    /// `run_vdf`) under a generation other than `handled_generation`. Returns
-    /// the current generation so callers fire at most once per heal generation.
+    /// Waits until suspect (and not already recomputing) under a generation != `handled_generation`.
     pub async fn wait_for_suspect(&self, handled_generation: Option<u64>) -> u64 {
         loop {
             let notified = self.suspect_notify.notified();
             tokio::pin!(notified);
-            // Register as a waiter BEFORE checking the atomics so a concurrent
-            // `notify_waiters()` (which stores no permit) cannot be lost in the
-            // check-to-poll window.
+            // Register BEFORE checking atomics so `notify_waiters()` cannot be lost.
             notified.as_mut().enable();
             let generation = self.generation();
             if self.is_buffer_suspect()
@@ -150,67 +144,18 @@ pub struct VdfFastForwardSender {
 }
 
 impl VdfFastForwardSender {
-    /// Capture before validation; pass into [`Self::send_validated_batch`].
+    /// Capture before validation; pass into [`Self::send_batch`].
     pub fn current_generation(&self) -> u64 {
         self.signals.generation()
     }
 
-    /// Replay a pre-validated step batch, stamped with `captured_generation`.
-    /// `prev_step` is the raw (pre-reset) output of `start_step_number - 1` that
-    /// `steps[0]` was validated to chain from. `boundary_reset`, when `Some((seed, rf))`,
-    /// stamps `VdfStep.reset_seed = Some(seed)` on every step whose predecessor
-    /// `step - 1` is a positive multiple of `rf`.
+    /// Replay a contiguous step batch into `run_vdf`, stamped with `captured_generation`,
+    /// `prev_step` (raw predecessor of `start_step_number`), optional boundary `(seed, rf)`,
+    /// and `verified` (`false` for trusted-sync imports so full validation recomputes them).
     /// Fails with [`VdfReanchorGenerationChanged`] if a heal applied since capture.
-    pub async fn send_validated_batch(
-        &self,
-        start_step_number: u64,
-        prev_step: H256,
-        steps: &[H256],
-        boundary_reset: Option<(H256, u64)>,
-        send_timeout: Duration,
-        captured_generation: u64,
-    ) -> eyre::Result<()> {
-        self.send_batch_with_provenance(
-            start_step_number,
-            prev_step,
-            steps,
-            boundary_reset,
-            true,
-            send_timeout,
-            captured_generation,
-        )
-        .await
-    }
-
-    /// Replay a trusted-sync step batch imported without local VDF hashing.
-    /// Steps are marked `verified = false` so full validation never reuses
-    /// them on the buffer fast path without recomputing.
-    pub async fn send_trusted_batch(
-        &self,
-        start_step_number: u64,
-        prev_step: H256,
-        steps: &[H256],
-        boundary_reset: Option<(H256, u64)>,
-        send_timeout: Duration,
-        captured_generation: u64,
-    ) -> eyre::Result<()> {
-        self.send_batch_with_provenance(
-            start_step_number,
-            prev_step,
-            steps,
-            boundary_reset,
-            false,
-            send_timeout,
-            captured_generation,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper shared by send_validated_batch and send_trusted_batch"
-    )]
-    async fn send_batch_with_provenance(
+    #[expect(clippy::too_many_arguments, reason = "fast-forward batch inputs")]
+    #[tracing::instrument(level = "trace", skip_all, err)]
+    pub async fn send_batch(
         &self,
         start_step_number: u64,
         prev_step: H256,
@@ -228,18 +173,48 @@ impl VdfFastForwardSender {
             }
             .into());
         }
-        fast_forward_validated_steps(
-            start_step_number,
-            prev_step,
-            steps,
-            boundary_reset,
-            verified,
-            &self.sender,
-            &self.signals,
-            captured_generation,
-            send_timeout,
-        )
-        .await
+        for (i, hash) in steps.iter().enumerate() {
+            let expected_prev = if i == 0 { prev_step } else { steps[i - 1] };
+            let step_num = start_step_number + i as u64;
+            let reset_seed = boundary_reset.and_then(|(seed, rf)| {
+                (rf > 0 && step_num > 1 && (step_num - 1).is_multiple_of(rf)).then_some(seed)
+            });
+            match timeout(
+                send_timeout,
+                self.sender.send(Traced::new(VdfStep {
+                    step: *hash,
+                    global_step_number: step_num,
+                    prev_step: expected_prev,
+                    reset_seed,
+                    verified,
+                    generation: captured_generation,
+                })),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    // Graceful shutdown exits `run_vdf` before validation drains: requeue.
+                    // Otherwise `run_vdf` died (poisoned lock): panic so supervisor restarts
+                    // rather than mislabeling blocks (see vdf-validation-stall-detection.md).
+                    if self.signals.is_stopped_for_shutdown() {
+                        return Err(VdfFastForwardStopped { step: step_num }.into());
+                    }
+                    panic!(
+                        "VDF fast-forward channel closed (receiver dropped) while sending step {step_num}; \
+                         run_vdf has exited"
+                    );
+                }
+                Err(_) => {
+                    // Full bounded channel for `send_timeout` means `run_vdf` is dead or deadlocked;
+                    // panic to preserve never-mislabel (see vdf-validation-stall-detection.md).
+                    panic!(
+                        "VDF fast-forward channel remained full for {send_timeout:?} while sending step {step_num}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -276,14 +251,8 @@ pub struct ReanchorRequest {
     pub next_seed: H256,
 }
 
-/// Reset seed a child of the canonical tip (at `c_step`, carrying `(tip_seed,
-/// tip_next_seed)`) would fold at `boundary` (`boundary >= c_step`) when the
-/// child reaches `live_step`. Mirrors `VDFLimiterInfo::calculate_seeds`:
-/// - For any boundary strictly above `c_step`, the child's range contains that
-///   reset step, so it folds `tip_next_seed`.
-/// - When `boundary == c_step`, the child's range `(c_step + 1..=live_step)`
-///   contains the next reset step iff `live_step >= c_step + reset_frequency`;
-///   in that case it folds `tip_next_seed`, otherwise `tip_seed`.
+/// Reset seed a child of tip `(c_step, tip_seed, tip_next_seed)` folds at
+/// `boundary >= c_step` when reaching `live_step` (mirrors `VDFLimiterInfo::calculate_seeds`).
 #[must_use]
 pub fn tip_child_reset_seed(
     c_step: u64,
@@ -338,103 +307,6 @@ pub fn reanchor_channel() -> (VdfReanchorSender, ReanchorReceiver) {
     (VdfReanchorSender(tx), rx)
 }
 
-/// Replay a contiguous validated prefix of VDF steps into local state.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal fast-forward loop carrying provenance, boundary reset seed, and channel handles"
-)]
-#[tracing::instrument(level = "trace", skip_all, err)]
-pub(crate) async fn fast_forward_validated_steps(
-    start_step_number: u64,
-    prev_step: H256,
-    steps: &[H256],
-    boundary_reset: Option<(H256, u64)>,
-    verified: bool,
-    vdf_fast_forward_sender: &Sender<Traced<VdfStep>>,
-    signals: &ReanchorSignals,
-    generation: u64,
-    send_timeout: Duration,
-) -> eyre::Result<()> {
-    let end_step_number = start_step_number + steps.len().saturating_sub(1) as u64;
-    tracing::trace!(
-        "VDF FF: validated batch step range: {}-{}",
-        start_step_number,
-        end_step_number
-    );
-    for (i, hash) in steps.iter().enumerate() {
-        let expected_prev = if i == 0 { prev_step } else { steps[i - 1] };
-        let step_num = start_step_number + i as u64;
-        let reset_seed = boundary_reset.and_then(|(seed, rf)| {
-            (rf > 0 && step_num > 1 && (step_num - 1).is_multiple_of(rf)).then_some(seed)
-        });
-        match timeout(
-            send_timeout,
-            vdf_fast_forward_sender.send(Traced::new(VdfStep {
-                step: *hash,
-                global_step_number: step_num,
-                prev_step: expected_prev,
-                reset_seed,
-                verified,
-                generation,
-            })),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                // `run_vdf` exits on the shutdown token before the lifecycle stops
-                // block intake, so validation can still be draining when the
-                // receiver goes. That exit is requested, not a fault: requeue the
-                // batch instead of panicking an orderly shutdown.
-                if signals.is_stopped_for_shutdown() {
-                    return Err(VdfFastForwardStopped {
-                        step: start_step_number + i as u64,
-                    }
-                    .into());
-                }
-                // Otherwise the channel closed because `run_vdf` died
-                // (e.g., graceful exit on a poisoned VDF state lock; see
-                // crates/vdf/src/vdf.rs `run_vdf`). This is the same local-
-                // infrastructure failure class as the send-timeout arm below —
-                // the consumer is dead either way. Panic for the same reason: a
-                // dead VDF thread cannot validate any block, so surfacing this
-                // as an Err that the caller turns into Invalid would silently
-                // fork us off the network on a programmer-error condition. The
-                // global panic hook raises SIGINT and the 45 s shutdown watchdog
-                // forces process abort, letting the supervisor restart clean.
-                // See design/docs/vdf-validation-stall-detection.md.
-                panic!(
-                    "VDF fast-forward channel closed (receiver dropped) while sending step {}; \
-                     run_vdf has exited",
-                    start_step_number + i as u64
-                );
-            }
-            Err(_) => {
-                // Send timeout means the bounded vdf_fast_forward channel stayed full
-                // for `send_timeout` (the configured progress_timeout, default 15s).
-                // `run_vdf` fully drains this channel between every ~1s SHA step
-                // (see crates/vdf/src/vdf.rs:99), so a healthy consumer cannot fall
-                // this far behind — a trip here means run_vdf is dead (poisoned-lock
-                // exit) or deadlocked.
-                //
-                // Governing rule: never mislabel a block as Valid or Invalid. With
-                // run_vdf dead we can't validate any block, so surfacing this as an
-                // Err that the caller turns into Invalid would silently fork us off
-                // the network on a programmer-error condition. Panic instead — the
-                // global panic hook (setup_panic_hook) raises SIGINT and the 45s
-                // shutdown watchdog forces process abort, letting the supervisor
-                // restart the node clean. See design/docs/vdf-validation-stall-detection.md.
-                panic!(
-                    "VDF fast-forward channel remained full for {:?} while sending step {}",
-                    send_timeout,
-                    start_step_number + i as u64
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,11 +357,12 @@ mod tests {
         let steps = [H256::from_low_u64_be(1), H256::from_low_u64_be(2)];
         let block_seed = H256::repeat_byte(0xAA);
         sender
-            .send_validated_batch(
+            .send_batch(
                 10,
                 batch_prev,
                 &steps,
                 Some((block_seed, 10)),
+                true,
                 Duration::from_secs(1),
                 captured,
             )
@@ -534,11 +407,12 @@ mod tests {
         signals.record_heal_applied();
 
         let err = sender
-            .send_validated_batch(
+            .send_batch(
                 1,
                 H256::zero(),
                 &[H256::zero()],
                 None,
+                true,
                 Duration::from_secs(1),
                 captured,
             )
@@ -672,11 +546,12 @@ mod tests {
         drop(rx);
         let captured = sender.current_generation();
         let error = sender
-            .send_validated_batch(
+            .send_batch(
                 7,
                 H256::zero(),
                 &[H256::zero()],
                 None,
+                true,
                 Duration::from_millis(50),
                 captured,
             )
@@ -698,11 +573,12 @@ mod tests {
         drop(rx);
         let captured = sender.current_generation();
         sender
-            .send_validated_batch(
+            .send_batch(
                 1,
                 H256::zero(),
                 &[H256::zero()],
                 None,
+                true,
                 Duration::from_millis(50),
                 captured,
             )
@@ -721,11 +597,12 @@ mod tests {
         let steps = vec![H256::zero(); VDF_FAST_FORWARD_CHANNEL_CAPACITY + 1];
         let captured = sender.current_generation();
         sender
-            .send_validated_batch(
+            .send_batch(
                 1,
                 H256::zero(),
                 &steps,
                 None,
+                true,
                 Duration::from_millis(50),
                 captured,
             )

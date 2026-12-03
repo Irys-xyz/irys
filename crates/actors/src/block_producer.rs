@@ -958,25 +958,27 @@ pub trait BlockProdStrategy {
         }
     }
 
-    /// A solution read with stale sampling geometry (a miner that has not yet
-    /// adopted the parent epoch's resize) must not be sealed. Every rejection
-    /// is logged: a silent drop hides a miner stuck on the old geometry.
-    async fn solution_fits_partition_geometry(
+    fn capture_post_parent_steps(
         &self,
-        solution: &SolutionContext,
-        prev_block_header: &IrysBlockHeader,
-        post_parent_steps: &H256List,
-    ) -> eyre::Result<bool> {
-        let inner = self.inner();
-        check_solution_fits_partition_geometry(
-            solution,
-            prev_block_header,
-            &inner.block_tree_guard,
-            &inner.db,
-            post_parent_steps,
-            &inner.recall_window_cache,
-        )
-        .await
+        prev_last: u64,
+        vdf_step: u64,
+        block_height: u64,
+    ) -> Result<H256List, BlockProductionError> {
+        if prev_last + 1 > vdf_step.saturating_sub(1) {
+            return Ok(H256List::new());
+        }
+        self.inner()
+            .vdf_steps_guard
+            .get_steps(ii(prev_last + 1, vdf_step - 1))
+            .map_err(|e| {
+                eyre!(
+                    "VDF steps {}..={} unavailable for block {block_height}: {e:?}",
+                    prev_last + 1,
+                    vdf_step - 1
+                )
+            })
+            // Bounded/re-anchorable VDF window: missing range is recoverable.
+            .map_err(BlockProductionError::recoverable("vdf_steps_unavailable"))
     }
 
     /// Core block production logic that can be used for both initial production and rebuilds.
@@ -1054,40 +1056,27 @@ pub trait BlockProdStrategy {
             return Ok(None);
         }
 
-        // Capture the post-parent VDF suffix ONCE before checking geometry and
-        // building the Reth payload so an in-place tail repair during payload
-        // building cannot swap the suffix between validation and header sealing.
-        let prev_last = prev_block_header.vdf_limiter_info.global_step_number;
-        let captured_post_parent_steps = if prev_last + 1 > solution.vdf_step - 1 {
-            H256List::new()
-        } else {
-            self.inner()
-                .vdf_steps_guard
-                .get_steps(ii(prev_last + 1, solution.vdf_step - 1))
-                .map_err(|e| {
-                    eyre!(
-                        "VDF step range {}..={} unavailable while producing block {}, reason: {:?}, aborting",
-                        prev_last + 1,
-                        solution.vdf_step - 1,
-                        prev_block_header.height + 1,
-                        e
-                    )
-                })
-                // The VDF state keeps a bounded window of steps and can be
-                // re-anchored, so a missing range is not proof of a local bug.
-                .map_err(BlockProductionError::recoverable("vdf_steps_unavailable"))?
-        };
+        // Capture the post-parent VDF suffix once before geometry check and
+        // Reth payload build so an in-place tail repair cannot swap it mid-build.
+        let captured_post_parent_steps = self.capture_post_parent_steps(
+            prev_block_header.vdf_limiter_info.global_step_number,
+            solution.vdf_step,
+            prev_block_header.height + 1,
+        )?;
 
         // After Fission the parent epoch's geometry decides which recall range
         // the solution may come from. Checked before the Reth payload is built.
-        if !self
-            .solution_fits_partition_geometry(
-                solution,
-                &prev_block_header,
-                &captured_post_parent_steps,
-            )
-            .await
-            .map_err(BlockProductionError::recoverable("partition_geometry"))?
+        let inner = self.inner();
+        if !check_solution_fits_partition_geometry(
+            solution,
+            &prev_block_header,
+            &inner.block_tree_guard,
+            &inner.db,
+            &captured_post_parent_steps,
+            &inner.recall_window_cache,
+        )
+        .await
+        .map_err(BlockProductionError::recoverable("partition_geometry"))?
         {
             return Ok(None);
         }
@@ -1738,29 +1727,11 @@ pub trait BlockProdStrategy {
 
         let mut steps = match captured_post_parent_steps {
             Some(captured) => captured,
-            None if prev_block_header.vdf_limiter_info.global_step_number + 1
-                > solution.vdf_step - 1 =>
-            {
-                H256List::new()
-            }
-            None => self
-                .inner()
-                .vdf_steps_guard
-                .get_steps(ii(
-                    prev_block_header.vdf_limiter_info.global_step_number + 1,
-                    solution.vdf_step - 1,
-                ))
-                .map_err(|e| {
-                    eyre!(
-                        "VDF step range {} unavailable while producing block {}, reason: {:?}, aborting",
-                        solution.vdf_step,
-                        &block_height,
-                        e
-                    )
-                })
-                // The VDF state keeps a bounded window of steps and can be
-                // re-anchored, so a missing range is not proof of a local bug.
-                .map_err(BlockProductionError::recoverable("vdf_steps_unavailable"))?,
+            None => self.capture_post_parent_steps(
+                prev_block_header.vdf_limiter_info.global_step_number,
+                solution.vdf_step,
+                block_height,
+            )?,
         };
         steps.push(solution.seed.0);
 
@@ -2650,6 +2621,110 @@ pub fn calculate_chunks_added(txs: &[DataTransactionHeader], chunk_size: u64) ->
     bytes_added / chunk_size
 }
 
+/// Offloaded, hash-cached Fission partition-geometry recall check using the
+/// immutable `post_parent_steps` captured once before payload building.
+async fn check_solution_fits_partition_geometry(
+    solution: &SolutionContext,
+    prev_block_header: &IrysBlockHeader,
+    block_tree_guard: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    post_parent_steps: &H256List,
+    recall_window_cache: &Arc<crate::block_validation::RecallWindowCache>,
+) -> eyre::Result<bool> {
+    let consensus_context = block_tree_guard
+        .read()
+        .get_epoch_snapshot(&prev_block_header.block_hash)
+        .ok_or_else(|| {
+            eyre!(
+                "parent epoch snapshot missing for {}",
+                prev_block_header.block_hash
+            )
+        })?
+        .consensus_context();
+    if !consensus_context.resize_configured() {
+        return Ok(true);
+    }
+    let geometry = consensus_context.geometry();
+    if solution.vdf_step < geometry.sampling_origin
+        || u64::from(solution.chunk_offset) >= geometry.partition_chunks
+    {
+        warn!(
+            solution.vdf_step,
+            solution.chunk_offset, "dropping solution outside active partition geometry"
+        );
+        return Ok(false);
+    }
+    let count = geometry.recall_ranges();
+    let start = irys_efficient_sampling::reset_step_from_origin(
+        solution.vdf_step,
+        count,
+        geometry.sampling_origin,
+    )?;
+    let prev_last = prev_block_header.vdf_limiter_info.global_step_number;
+    let mut seeds = H256List::new();
+    if start < solution.vdf_step {
+        if start <= prev_last {
+            let (parent_owned, tree_guard, db_owned, cache_owned) = (
+                prev_block_header.clone(),
+                block_tree_guard.clone(),
+                db.clone(),
+                Arc::clone(recall_window_cache),
+            );
+            let hist_window = tokio::task::spawn_blocking(move || {
+                crate::block_validation::build_fork_local_step_window_arc(
+                    &parent_owned,
+                    start,
+                    &tree_guard,
+                    &db_owned,
+                    Some(cache_owned.as_ref()),
+                )
+            })
+            .await
+            .map_err(|e| eyre!("producer recall-range ancestry task failed: {e}"))?;
+            let Some(hist_window) = hist_window else {
+                warn!(
+                    solution.vdf_step,
+                    window.start = start,
+                    "recall-range ancestry window unavailable; dropping solution"
+                );
+                return Ok(false);
+            };
+            let hist_len = usize::try_from(prev_last.min(solution.vdf_step - 1) - start + 1)?;
+            seeds.0.extend_from_slice(&hist_window.0[..hist_len]);
+        }
+        let post_start = (prev_last + 1).max(start);
+        if post_start < solution.vdf_step {
+            let expected_len = usize::try_from(solution.vdf_step.saturating_sub(prev_last + 1))?;
+            if post_parent_steps.0.len() != expected_len {
+                warn!(
+                    solution.vdf_step,
+                    captured = post_parent_steps.0.len(),
+                    expected = expected_len,
+                    "captured post-parent VDF window mismatch; dropping solution"
+                );
+                return Ok(false);
+            }
+            let offset = usize::try_from(post_start - (prev_last + 1))?;
+            seeds.0.extend_from_slice(&post_parent_steps.0[offset..]);
+        }
+    }
+    seeds.push(solution.seed.0);
+    let expected = u64::try_from(irys_efficient_sampling::get_recall_range(
+        usize::try_from(count)?,
+        &seeds,
+        &solution.partition_hash,
+    )?)?;
+    let actual = u64::from(solution.chunk_offset) / geometry.recall_chunks;
+    if actual != expected {
+        warn!(
+            solution.vdf_step,
+            solution.chunk_offset, expected, actual, "dropping solution from wrong recall range"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod test_budget_tests {
     use super::apply_test_budget_after_production;
@@ -3399,119 +3474,4 @@ mod retry_tests {
             "solution with captured post-parent suffix must validate against ancestry + captured suffix"
         );
     }
-}
-
-/// Offloaded, hash-cached Fission partition-geometry recall check shared by
-/// `BlockProdStrategy::solution_fits_partition_geometry` and unit tests.
-/// Uses the immutable `post_parent_steps` captured once before payload building
-/// (covering `(prev_last + 1)..solution.vdf_step`) so an in-place VDF tail
-/// repair cannot change the suffix between geometry validation and sealing.
-async fn check_solution_fits_partition_geometry(
-    solution: &SolutionContext,
-    prev_block_header: &IrysBlockHeader,
-    block_tree_guard: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
-    post_parent_steps: &H256List,
-    recall_window_cache: &Arc<crate::block_validation::RecallWindowCache>,
-) -> eyre::Result<bool> {
-    let consensus_context = {
-        let tree = block_tree_guard.read();
-        tree.get_epoch_snapshot(&prev_block_header.block_hash)
-            .ok_or_else(|| {
-                eyre!(
-                    "parent epoch snapshot missing for {}",
-                    prev_block_header.block_hash
-                )
-            })?
-            .consensus_context()
-    };
-    if !consensus_context.resize_configured() {
-        return Ok(true);
-    }
-    let geometry = consensus_context.geometry();
-    let origin = geometry.sampling_origin;
-    if solution.vdf_step < origin || u64::from(solution.chunk_offset) >= geometry.partition_chunks {
-        warn!(
-            solution.vdf_step = solution.vdf_step,
-            solution.chunk_offset = solution.chunk_offset,
-            geometry.sampling_origin = origin,
-            geometry.partition_chunks = geometry.partition_chunks,
-            "dropping solution outside the active partition geometry"
-        );
-        return Ok(false);
-    }
-    let count = geometry.recall_ranges();
-    let start = irys_efficient_sampling::reset_step_from_origin(solution.vdf_step, count, origin)?;
-    let prev_last = prev_block_header.vdf_limiter_info.global_step_number;
-    let mut seeds = H256List::new();
-    if start < solution.vdf_step {
-        if start <= prev_last {
-            let hist_end = prev_last.min(solution.vdf_step - 1);
-            let parent_owned = prev_block_header.clone();
-            let tree_guard = block_tree_guard.clone();
-            let db_owned = db.clone();
-            let cache_owned = Arc::clone(recall_window_cache);
-            let hist_window = tokio::task::spawn_blocking(move || {
-                crate::block_validation::build_fork_local_step_window_arc(
-                    &parent_owned,
-                    start,
-                    hist_end,
-                    &tree_guard,
-                    &db_owned,
-                    Some(cache_owned.as_ref()),
-                )
-            })
-            .await
-            .map_err(|e| eyre!("producer recall-range ancestry task failed: {e}"))?;
-            let Some(hist_window) = hist_window else {
-                warn!(
-                    solution.vdf_step = solution.vdf_step,
-                    window.start = start,
-                    "recall-range ancestry window unavailable; dropping solution"
-                );
-                return Ok(false);
-            };
-            seeds.0.extend_from_slice(&hist_window.0);
-        }
-        let post_start = (prev_last + 1).max(start);
-        if post_start < solution.vdf_step {
-            let expected_post_len =
-                usize::try_from(solution.vdf_step.saturating_sub(prev_last + 1))
-                    .map_err(|_| eyre!("post-parent step range exceeds usize"))?;
-            if post_parent_steps.0.len() != expected_post_len {
-                warn!(
-                    solution.vdf_step = solution.vdf_step,
-                    window.start = post_start,
-                    captured = post_parent_steps.0.len(),
-                    expected = expected_post_len,
-                    "captured post-parent VDF window length mismatch; dropping solution"
-                );
-                return Ok(false);
-            }
-            let slice_offset = usize::try_from(post_start - (prev_last + 1))
-                .map_err(|_| eyre!("post-parent slice offset exceeds usize"))?;
-            seeds
-                .0
-                .extend_from_slice(&post_parent_steps.0[slice_offset..]);
-        }
-    }
-    seeds.push(solution.seed.0);
-    let expected = irys_efficient_sampling::get_recall_range(
-        usize::try_from(count).map_err(|_| eyre!("recall range count exceeds usize"))?,
-        &seeds,
-        &solution.partition_hash,
-    )?;
-    let expected = u64::try_from(expected).map_err(|_| eyre!("recall range index exceeds u64"))?;
-    let actual = u64::from(solution.chunk_offset) / geometry.recall_chunks;
-    if actual != expected {
-        warn!(
-            solution.vdf_step = solution.vdf_step,
-            solution.chunk_offset = solution.chunk_offset,
-            recall_range.expected = expected,
-            recall_range.actual = actual,
-            "dropping solution from the wrong recall range for the active geometry"
-        );
-        return Ok(false);
-    }
-    Ok(true)
 }

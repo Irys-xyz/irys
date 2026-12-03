@@ -118,36 +118,17 @@ impl VdfState {
         self.store_step_chained(seed, None, true, global_step)
     }
 
-    /// Returns the inclusive `(first_step, last_step)` window currently held in
-    /// `self.seeds`, or `None` when the buffer is empty.
+    /// Inclusive `(first_step, last_step)` currently held in `self.seeds`.
     pub(crate) fn stored_window_bounds(&self) -> Option<(u64, u64)> {
-        let stored_len = self.seeds.len() as u64;
-        let stored_last = self.current_step();
-        if stored_len == 0 || stored_last == 0 {
-            return None;
-        }
-        let stored_first = stored_last.saturating_sub(stored_len) + 1;
-        Some((stored_first, stored_last))
+        let len = self.seeds.len() as u64;
+        let last = self.current_step();
+        (len > 0 && last > 0).then(|| (last.saturating_sub(len) + 1, last))
     }
 
-    /// Upper bound on retained seeds: a full `capacity` behind the canonical tip
-    /// plus up to `capacity` free-run steps ahead of it. Prevents unbounded
-    /// growth when free-run advances indefinitely on a stalled canonical tip.
-    fn max_retained_seeds(&self) -> usize {
-        self.capacity.saturating_mul(2).max(1)
-    }
-
-    /// Appends `seed` at `global_step` when contiguous (`current + 1 == global_step`).
-    ///
-    /// When `expected_prev_seed` is `Some(prev)` and `current > 0`, refuses to
-    /// append unless `self.seeds.back().map(|s| s.0) == Some(prev)`. This
-    /// preserves the invariant that adjacent entries in the buffer chain from one
-    /// another (a competing fork's fast-forward batch can never splice onto a
-    /// different branch's tail and later satisfy the `#1807` predecessor check).
-    ///
-    /// When `verified` is `false` (trusted-sync import without local hashing),
-    /// raises `unverified_until_step` so full VDF verification recomputes any
-    /// batch overlapping unverified entries.
+    /// Appends `seed` at `global_step` if contiguous (`current + 1 == global_step`)
+    /// and (when `expected_prev_seed` is `Some` and `current > 0`) chained from the
+    /// current buffer tail. `verified == false` raises `unverified_until_step` so
+    /// full validation never reuses trusted-sync entries without hashing.
     pub fn store_step_chained(
         &mut self,
         seed: Seed,
@@ -160,15 +141,9 @@ impl VdfState {
             return current;
         }
         if current + 1 != global_step {
-            // Gap path: previously panicked, now log and no-op so the VDF
-            // loop catches up via normal stepping. Callers detect the no-op
-            // by observing the returned step == self.current_step().
-            //
-            // pop_front MUST stay in the sequential branch below — a stale
-            // pop_front here silently shrinks the seed buffer on every gap
-            // until `get_last_step_and_seed` panics on an empty deque.
+            // Gap path: log and no-op (pop_front must stay in the sequential branch).
             error!(
-                current = current,
+                current,
                 proposed = global_step,
                 gap = global_step.saturating_sub(current + 1),
                 "VDF state would have a gap; ignoring step (VDF will catch up via normal stepping)"
@@ -179,21 +154,21 @@ impl VdfState {
             && current > 0
             && self.seeds.back().map(|s| s.0) != Some(expected_prev)
         {
-            tracing::warn!(
-                current = current,
+            warn!(
+                current,
                 proposed = global_step,
-                expected_prev = ?expected_prev,
+                ?expected_prev,
                 actual_tail = ?self.seeds.back().map(|s| s.0),
-                "Refusing cross-branch VDF fast-forward step: predecessor does not match local buffer tail"
+                "Refusing cross-branch VDF fast-forward step: predecessor mismatch"
             );
             return current;
         }
-        // Keep every step from `minimum_step_to_keep` through `global_step` up to
-        // `max_retained_seeds()` so normal free-run preserves full canonical lookback
-        // while a prolonged canonical-tip stall cannot grow `seeds` without bound.
+        // Retain `[minimum_step_to_keep..=global_step]` capped at `2 * capacity`
+        // so normal free-run keeps full canonical lookback without unbounded growth.
+        let max_retained = self.capacity.saturating_mul(2).max(1);
         let vdf_depth = usize::try_from(global_step.saturating_sub(self.minimum_step_to_keep))
             .unwrap_or(usize::MAX)
-            .min(self.max_retained_seeds());
+            .min(max_retained);
         while self.seeds.len() >= vdf_depth {
             self.seeds.pop_front();
         }
@@ -233,39 +208,15 @@ impl VdfState {
     }
 
     /// Replace the seed buffer with `corrected`; leave the step counter untouched.
-    /// Seeds must end at the current step (`get_steps` maps by counter).
     pub fn reanchor_seeds(&mut self, corrected: VecDeque<Seed>) {
-        let current = self.current_step();
-        let canonical = self.global_step_from_the_latest_canonical_block;
-        self.reanchor_seeds_to(corrected, current, canonical);
+        let (current, canonical) = (self.current_step(), self.canonical_step());
+        self.reanchor_seeds_to(corrected, current, canonical, true);
     }
 
-    /// Replace the seed buffer with `corrected`, ending at `target_step` with
-    /// canonical tip at `canonical_step`.
-    /// `target_step` must never move `global_step` backwards; when a reorg
-    /// adopts a competing branch whose tip is ahead of `current_step()`, this
-    /// advances the counter monotonically to `target_step`. Retains every step
-    /// from `canonical_step - capacity` through `target_step` so long free-run
-    /// tails past `canonical_step` are preserved just like `store_step_chained`.
-    ///
-    /// Conservatively raises `unverified_until_step` to `canonical_step` so
-    /// canonical header steps reloaded from `BlockTree`/DB (which may include
-    /// trusted-sync blocks) are never reused by the full-validation fast path
-    /// without local hashing, while any locally recomputed tail above
-    /// `canonical_step` remains eligible.
+    /// Replace `self.seeds` with `corrected` ending at `target_step >= current`,
+    /// updating `canonical_step` and (when `mark_canonical_unverified`) raising
+    /// `unverified_until_step` so header-reloaded seeds are not trusted on the fast path.
     pub fn reanchor_seeds_to(
-        &mut self,
-        corrected: VecDeque<Seed>,
-        target_step: u64,
-        canonical_step: u64,
-    ) {
-        self.reanchor_seeds_to_with_provenance(corrected, target_step, canonical_step, true);
-    }
-
-    /// Same as [`Self::reanchor_seeds_to`], allowing in-place free-run repairs
-    /// (whose prefix comes from `self.seeds` itself and whose tail was hashed
-    /// locally) to keep the existing `unverified_until_step` watermark.
-    pub fn reanchor_seeds_to_with_provenance(
         &mut self,
         corrected: VecDeque<Seed>,
         target_step: u64,
@@ -274,18 +225,16 @@ impl VdfState {
     ) {
         assert!(
             !corrected.is_empty(),
-            "reanchor_seeds requires a non-empty canonical window"
+            "reanchor_seeds requires non-empty window"
         );
         let current = self.current_step();
         assert!(
             target_step >= current,
-            "reanchor_seeds must never move global_step backwards (current={current}, target={target_step})"
+            "reanchor_seeds must not move global_step backwards (current={current}, target={target_step})"
         );
-        let capacity = u64::try_from(self.capacity).expect("VDF capacity must fit in u64");
-        let max_retained =
-            u64::try_from(self.max_retained_seeds()).expect("max retained seeds must fit in u64");
-        self.global_step_from_the_latest_canonical_block = canonical_step;
-        self.minimum_step_to_keep = canonical_step.saturating_sub(capacity);
+        self.set_canonical_step(canonical_step);
+        let max_retained = u64::try_from(self.capacity.saturating_mul(2).max(1))
+            .expect("max retained seeds must fit in u64");
         let retained = target_step
             .saturating_sub(self.minimum_step_to_keep)
             .min(max_retained);
@@ -301,48 +250,35 @@ impl VdfState {
         }
     }
 
-    pub(crate) fn matches_local_overlap_inner(
+    pub(crate) fn matches_local_overlap(
         &self,
         prev_output: H256,
-        first_step_number: u64,
+        first_step: u64,
         steps: &[H256],
         require_contiguous: bool,
     ) -> bool {
-        let Some((stored_first, stored_last)) = self.stored_window_bounds() else {
+        let Some((first, last)) = self.stored_window_bounds() else {
             return true;
         };
-
-        let prev_output_step_number = first_step_number.saturating_sub(1);
-        if require_contiguous && prev_output_step_number > stored_last {
+        let prev_step = first_step.saturating_sub(1);
+        if require_contiguous && prev_step > last {
             return false;
         }
-
-        if prev_output_step_number >= stored_first && prev_output_step_number <= stored_last {
-            let idx = (prev_output_step_number - stored_first) as usize;
-            if self.seeds[idx].0 != prev_output {
-                return false;
-            }
+        if prev_step >= first
+            && prev_step <= last
+            && self.seeds[(prev_step - first) as usize].0 != prev_output
+        {
+            return false;
         }
-
-        if let Some(last_step) = steps
+        let Some(end) = steps
             .len()
             .checked_sub(1)
-            .and_then(|d| first_step_number.checked_add(d as u64))
-        {
-            let overlap_start = first_step_number.max(stored_first);
-            let overlap_end = last_step.min(stored_last);
-            if overlap_start <= overlap_end {
-                for step_num in overlap_start..=overlap_end {
-                    let buf_idx = (step_num - stored_first) as usize;
-                    let block_idx = (step_num - first_step_number) as usize;
-                    if self.seeds[buf_idx].0 != steps[block_idx] {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        true
+            .and_then(|d| first_step.checked_add(d as u64))
+        else {
+            return true;
+        };
+        (first_step.max(first)..=end.min(last))
+            .all(|s| self.seeds[(s - first) as usize].0 == steps[(s - first_step) as usize])
     }
 }
 
@@ -420,71 +356,37 @@ impl VdfStateReadonly {
             .ok_or(eyre!("Step not found"))
     }
 
-    /// Returns `true` if every step in `[first_step_number - 1 ..= last_step]`
-    /// that is currently stored in the local VDF buffer matches `(prev_output, steps)`.
-    ///
-    /// Use [`Self::matches_local_overlap_contiguous`] for a block's initial batch
-    /// (where `first_step_number - 1` must already be present in a non-empty buffer
-    /// so `store_step_chained` will not reject the batch as a gap), and this
-    /// method for subsequent in-flight batches whose predecessor was already
-    /// enqueued to fast-forward.
+    /// True when every stored step in `[first_step - 1 ..= last_step]` matches
+    /// `(prev_output, steps)`. Set `require_contiguous` for a block's initial batch
+    /// so a competing branch cannot attempt a non-contiguous gap push.
     pub fn matches_local_overlap(
         &self,
         prev_output: H256,
-        first_step_number: u64,
-        steps: &[H256],
-    ) -> bool {
-        self.matches_local_overlap_inner(prev_output, first_step_number, steps, false)
-    }
-
-    /// Like [`Self::matches_local_overlap`], and additionally requires that when
-    /// the local buffer is non-empty it has already reached
-    /// `first_step_number - 1` (preventing a block on a competing branch whose
-    /// parent skipped fast-forward from attempting a non-contiguous gap push).
-    pub fn matches_local_overlap_contiguous(
-        &self,
-        prev_output: H256,
-        first_step_number: u64,
-        steps: &[H256],
-    ) -> bool {
-        self.matches_local_overlap_inner(prev_output, first_step_number, steps, true)
-    }
-
-    fn matches_local_overlap_inner(
-        &self,
-        prev_output: H256,
-        first_step_number: u64,
+        first_step: u64,
         steps: &[H256],
         require_contiguous: bool,
     ) -> bool {
-        self.read().matches_local_overlap_inner(
-            prev_output,
-            first_step_number,
-            steps,
-            require_contiguous,
-        )
+        self.read()
+            .matches_local_overlap(prev_output, first_step, steps, require_contiguous)
     }
 
-    /// Highest global step imported without local VDF hashing (trusted sync,
-    /// disk bootstrap, or canonical header re-anchor).
-    pub fn unverified_until_step(&self) -> u64 {
-        self.read().unverified_until_step
-    }
-
-    /// Atomically verify that `min_verified_start` lies strictly above
-    /// `unverified_until_step` and read `range` under a single read lock.
-    /// Returns `None` if `min_verified_start <= unverified_until_step` so the
-    /// caller falls back to full recomputation without a TOCTOU window.
-    pub fn get_verified_steps(
-        &self,
-        range: Interval<u64>,
-        min_verified_start: u64,
-    ) -> Option<eyre::Result<H256List>> {
+    /// Atomically checks under one read lock that `[start - 1 ..= end]` is stored,
+    /// locally verified (`start > unverified_until_step`), and matches `(prev_seed, steps)`.
+    pub fn matches_verified_batch(&self, prev_seed: H256, start: u64, steps: &[H256]) -> bool {
         let guard = self.read();
-        if min_verified_start <= guard.unverified_until_step {
-            return None;
+        let Some((first, last)) = guard.stored_window_bounds() else {
+            return false;
+        };
+        let end = start + steps.len() as u64 - 1;
+        if start <= guard.unverified_until_step || start - 1 < first || end > last {
+            return false;
         }
-        Some(guard.get_steps(range))
+        let idx = (start - 1 - first) as usize;
+        guard.seeds[idx].0 == prev_seed
+            && steps
+                .iter()
+                .enumerate()
+                .all(|(i, s)| guard.seeds[idx + 1 + i].0 == *s)
     }
 
     /// Wait until `desired_step_number`, or cancel / progress stall.
@@ -494,19 +396,11 @@ impl VdfStateReadonly {
         cancel: Arc<AtomicU8>,
         progress_timeout: std::time::Duration,
     ) -> eyre::Result<()> {
-        self.wait_for_step_inner(
-            desired_step_number,
-            cancel,
-            progress_timeout,
-            None,
-            None,
-            None,
-        )
-        .await
+        self.wait_for_step_inner(desired_step_number, cancel, progress_timeout, None, None)
+            .await
     }
 
-    /// Like [`Self::wait_for_step`], but holds the stall timer open while the
-    /// buffer is suspect (heal freezes the counter). Does not abort on generation change.
+    /// Like [`Self::wait_for_step`], holding the stall timer open while suspect.
     pub async fn wait_for_step_or_suspect(
         &self,
         desired_step_number: u64,
@@ -520,23 +414,15 @@ impl VdfStateReadonly {
             progress_timeout,
             Some(signals),
             None,
-            None,
         )
         .await
     }
 
     /// Like [`Self::wait_for_step`], aborting with [`VdfReanchorGenerationChanged`]
-    /// when generation moves past `captured_generation` (FF catch-up requeue path),
-    /// and re-checking that the local VDF buffer still agrees with
-    /// `(prev_output, first_step_number, steps)` whenever the step counter advances
-    /// (and before declaring a stall).
-    ///
-    /// Prevents a TOCTOU stall/panic in `WaitFinalCatchUp` when `run_vdf`
-    /// steps onto a competing branch after fast-forward steps were enqueued and
-    /// `store_step_chained` refuses to splice them onto the diverged tail.
+    /// on heal and exiting cleanly if the buffer diverges onto a competing branch.
     #[expect(
         clippy::too_many_arguments,
-        reason = "wait parameters plus captured generation and branch-overlap slice"
+        reason = "wait + generation + branch overlap"
     )]
     pub async fn wait_for_step_or_reanchor_on_branch(
         &self,
@@ -554,8 +440,7 @@ impl VdfStateReadonly {
             cancel,
             progress_timeout,
             Some(signals),
-            Some(captured_generation),
-            Some((prev_output, first_step_number, steps)),
+            Some((captured_generation, prev_output, first_step_number, steps)),
         )
         .await
     }
@@ -566,8 +451,7 @@ impl VdfStateReadonly {
         cancel: Arc<AtomicU8>,
         progress_timeout: std::time::Duration,
         signals: Option<&ReanchorSignals>,
-        captured_generation: Option<u64>,
-        branch_overlap: Option<(H256, u64, &[H256])>,
+        branch_reanchor: Option<(u64, H256, u64, &[H256])>,
     ) -> eyre::Result<()> {
         use tokio::time::Instant;
 
@@ -576,75 +460,46 @@ impl VdfStateReadonly {
         let mut last_overlap_checked_step = u64::MAX;
         let mut last_progress_at = Instant::now();
         let mut attempts = 0_u32;
+        let branch_diverged = || {
+            branch_reanchor.is_some_and(|(_, prev, first, steps)| {
+                !self.matches_local_overlap(prev, first, steps, true)
+            })
+        };
 
         loop {
             if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
-                warn!(
-                    vdf.desired_step = desired_step_number,
-                    vdf.current_step = last_observed_step,
-                    "VDF wait cancelled"
-                );
                 return Err(WaitForStepError::Cancelled.into());
             }
 
-            // Checked before the success return: a generation change means the
-            // steps this waiter depends on were validated against a pre-heal
-            // buffer, so the whole task must requeue and revalidate — even if
-            // the counter has meanwhile reached the desired step. Only the
-            // generation-aware callers pass `captured_generation`.
-            if let (Some(signals), Some(captured)) = (signals, captured_generation) {
+            // Checked before success return: a heal means steps must revalidate.
+            if let (Some(signals), Some((captured, _, _, _))) = (signals, branch_reanchor) {
                 let current = signals.generation();
                 if current != captured {
-                    warn!(
-                        vdf.desired_step = desired_step_number,
-                        vdf.captured_generation = captured,
-                        vdf.current_generation = current,
-                        "VDF wait aborted: a re-anchor heal applied mid-validation"
-                    );
                     return Err(VdfReanchorGenerationChanged { captured, current }.into());
                 }
             }
 
             let current_step = self.current_step();
-
-            if let Some((prev_output, first_step_number, steps)) = branch_overlap
-                && current_step != last_overlap_checked_step
-            {
+            if current_step != last_overlap_checked_step {
                 last_overlap_checked_step = current_step;
-                if !self.matches_local_overlap_contiguous(prev_output, first_step_number, steps) {
-                    debug!(
-                        vdf.desired_step = desired_step_number,
-                        vdf.current_step = current_step,
-                        "Local VDF buffer diverged onto a competing branch during catch-up wait; exiting wait cleanly"
-                    );
+                if branch_diverged() {
                     return Ok(());
                 }
             }
-
             if current_step >= desired_step_number {
-                debug!(vdf.desired_step = desired_step_number, "VDF step available");
                 return Ok(());
             }
 
-            // While suspect or recomputing, counter freeze is expected (heal in progress).
             let advanced = current_step > last_observed_step;
             if advanced {
                 last_observed_step = current_step;
             }
-            let heal_in_progress = signals.is_some_and(|signals| {
-                signals.is_buffer_suspect() || signals.is_recompute_in_progress()
-            });
+            let heal_in_progress =
+                signals.is_some_and(|s| s.is_buffer_suspect() || s.is_recompute_in_progress());
             if advanced || heal_in_progress {
                 last_progress_at = Instant::now();
             } else if last_progress_at.elapsed() >= progress_timeout {
-                if let Some((prev_output, first_step_number, steps)) = branch_overlap
-                    && !self.matches_local_overlap_contiguous(prev_output, first_step_number, steps)
-                {
-                    debug!(
-                        vdf.desired_step = desired_step_number,
-                        vdf.current_step = current_step,
-                        "Local VDF buffer diverged onto a competing branch before stall timeout; exiting wait cleanly"
-                    );
+                if branch_diverged() {
                     return Ok(());
                 }
                 return Err(WaitForStepError::Stalled {
@@ -828,10 +683,7 @@ pub enum CancelEnum {
     Cancelled = 2,
 }
 
-/// Returns the raw (pre-reset) predecessor seed for the batch starting at
-/// `batch_start_index` inside `vdf_info.steps`. Shared by both batch
-/// verification (`vdf_step_batch_is_valid`) and fast-forward stamping
-/// (`ensure_vdf_is_valid`) so both paths agree on the exact predecessor.
+/// Raw (pre-reset) predecessor seed for `vdf_info.steps[batch_start_index]`.
 pub fn batch_prev_seed(vdf_info: &VDFLimiterInfo, batch_start_index: usize) -> H256 {
     if batch_start_index == 0 {
         vdf_info.prev_output
@@ -870,52 +722,21 @@ pub fn vdf_step_batch_is_valid(
     let batch_end_step_number = batch_start_step_number + batch_steps.len() as u64 - 1;
     let previous_seed = batch_prev_seed(vdf_info, batch_range.start);
 
-    // Fast-path: if the local buffer holds both the immediate predecessor step
-    // (`previous_seed`) and the entire batch in one contiguous range, AND every
-    // transition in the batch was locally verified (strictly past any trusted-sync
-    // unverified watermark), AND no VDF reset boundary falls inside the batch
-    // (where `vdf_info.seed` is mixed in), the buffer already proves every step
-    // in `batch_steps` is the deterministic SHA256 chain from `previous_seed`.
-    // Requiring `buffer[start - 1] == previous_seed` and `!contains_reset`
-    // prevents a fork block from copying canonical steps without chaining from
-    // its own `prev_output` / `seed`.
+    // Fast path: locally verified contiguous `[start - 1 ..= end]` matching
+    // `(previous_seed, batch_steps)` with no reset boundary inside proves the
+    // SHA chain without re-hashing; otherwise recompute from the block's own seed.
     let contains_reset = (batch_start_step_number - 1..batch_end_step_number)
         .any(|prev_step| prev_step > 0 && prev_step.is_multiple_of(config.reset_frequency as u64));
 
     if batch_start_step_number >= 2
         && !contains_reset
-        && let Some(verified_steps) = vdf_steps_guard.get_verified_steps(
-            ii(batch_start_step_number - 1, batch_end_step_number),
+        && vdf_steps_guard.matches_verified_batch(
+            previous_seed,
             batch_start_step_number,
+            batch_steps,
         )
     {
-        match verified_steps {
-            Ok(steps) => {
-                tracing::debug!(
-                    vdf.batch_start = batch_start_step_number,
-                    vdf.batch_end = batch_end_step_number,
-                    "Validating VDF steps from VdfStepsReadGuard!"
-                );
-                if steps.0.first() == Some(&previous_seed) && &steps.0[1..] == batch_steps {
-                    // Checkpoints already proven in prevalidate; do not re-hash here.
-                    return Ok(());
-                }
-
-                // Mismatch (predecessor seed or batch steps): recompute from the block
-                // (buffer may belong to another fork or be poisoned by a cross-boundary reorg).
-                tracing::debug!(
-                    vdf.batch_start = batch_start_step_number,
-                    vdf.batch_end = batch_end_step_number,
-                    "Local VDF buffer disagrees with the block's seed or claimed steps; recomputing from the block's own seed"
-                );
-            }
-            Err(err) => tracing::debug!(
-                vdf.batch_start = batch_start_step_number,
-                vdf.batch_end = batch_end_step_number,
-                "Unable to get full steps range from VdfStepsReadGuard: {:?} so calculating vdf batch for validation",
-                err.to_string()
-            ),
-        }
+        return Ok(());
     }
 
     if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
@@ -2085,7 +1906,7 @@ mod tests {
         state.store_step_chained(Seed(bogus_step_2), Some(canonical_steps[0]), false, 2);
         state.store_step_chained(Seed(canonical_steps[2]), Some(bogus_step_2), false, 3);
         let guard = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
-        assert_eq!(guard.unverified_until_step(), 3);
+        assert_eq!(guard.read().unverified_until_step, 3);
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -2137,14 +1958,19 @@ mod tests {
         let mut reanchored = VdfState::new(64, 4, Arc::new(AtomicBool::new(false)));
         reanchored.seeds = (1..=4).map(|i| Seed(H256::repeat_byte(i))).collect();
         // Canonical re-anchor reloads steps 1..=6 from headers and hashes tail 7..=8 locally.
-        reanchored.reanchor_seeds_to((1..=8).map(|i| Seed(H256::repeat_byte(i))).collect(), 8, 6);
+        reanchored.reanchor_seeds_to(
+            (1..=8).map(|i| Seed(H256::repeat_byte(i))).collect(),
+            8,
+            6,
+            true,
+        );
         assert_eq!(
             reanchored.unverified_until_step, 6,
             "canonical re-anchor must raise watermark to canonical_step while leaving hashed tail eligible"
         );
 
         // In-place free-run repair keeps existing watermark untouched.
-        reanchored.reanchor_seeds_to_with_provenance(
+        reanchored.reanchor_seeds_to(
             (1..=8).map(|i| Seed(H256::repeat_byte(i + 10))).collect(),
             8,
             7,
@@ -2188,31 +2014,31 @@ mod tests {
         // Shared prev_output (step 16) matches, but overlapping step 17 diverges
         // (buffer has loser_17 while block has winner_17).
         assert!(
-            !guard.matches_local_overlap(shared_16, 17, &[winner_17, winner_18]),
+            !guard.matches_local_overlap(shared_16, 17, &[winner_17, winner_18], false),
             "disagreement in overlapping step 17 must be detected as a competing branch"
         );
 
         // Matching overlap (loser_17) returns true so fast-forward proceeds normally.
         assert!(
-            guard.matches_local_overlap(shared_16, 17, &[loser_17, winner_18]),
+            guard.matches_local_overlap(shared_16, 17, &[loser_17, winner_18], false),
             "matching prev_output and overlapping step must allow fast-forward"
         );
 
         // Diverging prev_output also returns false.
         assert!(
-            !guard.matches_local_overlap(H256::repeat_byte(0x99), 17, &[loser_17]),
+            !guard.matches_local_overlap(H256::repeat_byte(0x99), 17, &[loser_17], false),
             "mismatched prev_output must be detected as a competing branch"
         );
 
         // A block strictly ahead of stored_last (prev_output_step > stored_last)
-        // cannot fast-forward contiguously (`matches_local_overlap_contiguous` is false),
-        // while `matches_local_overlap` (used for subsequent in-flight batches) allows it.
+        // cannot fast-forward contiguously (`require_contiguous = true`),
+        // while `require_contiguous = false` (subsequent in-flight batches) allows it.
         assert!(
-            !guard.matches_local_overlap_contiguous(winner_18, 19, &[H256::repeat_byte(0xDD)]),
+            !guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)], true),
             "non-contiguous block ahead of stored_last must not attempt initial fast-forward"
         );
         assert!(
-            guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)]),
+            guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)], false),
             "subsequent in-flight batch ahead of stored_last has no disagreeing overlap"
         );
     }
@@ -2225,7 +2051,7 @@ mod tests {
             0,
             Arc::new(AtomicBool::new(false)),
         ))));
-        assert!(empty.matches_local_overlap(H256::zero(), 1, &[H256::repeat_byte(0x01)]));
+        assert!(empty.matches_local_overlap(H256::zero(), 1, &[H256::repeat_byte(0x01)], false));
 
         // Trimmed buffer: capacity 4, canonical advances so only steps 5..=8 remain
         // (stored_first == 5, stored_last == 8).
@@ -2242,7 +2068,8 @@ mod tests {
             guard.matches_local_overlap(
                 H256::repeat_byte(0xFF),
                 5,
-                &[H256::from_low_u64_be(5), H256::from_low_u64_be(6)]
+                &[H256::from_low_u64_be(5), H256::from_low_u64_be(6)],
+                false,
             ),
             "matching trimmed-buffer overlap at stored_first must return true"
         );
@@ -2250,7 +2077,8 @@ mod tests {
             !guard.matches_local_overlap(
                 H256::repeat_byte(0xFF),
                 5,
-                &[H256::repeat_byte(0xEE), H256::from_low_u64_be(6)]
+                &[H256::repeat_byte(0xEE), H256::from_low_u64_be(6)],
+                false,
             ),
             "mismatch at stored_first must be detected even when prev_output is trimmed"
         );
@@ -2258,12 +2086,14 @@ mod tests {
         assert!(guard.matches_local_overlap(
             H256::from_low_u64_be(8),
             9,
-            &[H256::from_low_u64_be(9)]
+            &[H256::from_low_u64_be(9)],
+            false,
         ));
         assert!(!guard.matches_local_overlap(
             H256::repeat_byte(0xEE),
             9,
-            &[H256::from_low_u64_be(9)]
+            &[H256::from_low_u64_be(9)],
+            false,
         ));
     }
 

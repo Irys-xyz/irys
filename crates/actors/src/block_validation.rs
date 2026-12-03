@@ -3955,87 +3955,47 @@ impl RecallRangeError {
     }
 }
 
-/// Small bounded cache of fork-local VDF step windows keyed strictly by
-/// `(block_hash, want_start)`. Because keys are cryptographic block hashes,
-/// competing forks at the same height never alias (`#1808`), while consecutive
-/// blocks on any branch perform O(1) ancestor lookups (copying the cached
-/// prefix once and sharing the finished `Arc<H256List>` with zero second clone)
-/// without touching MDBX.
-#[derive(Debug, Default)]
+/// Hash-keyed bounded cache `(block_hash, want_start) -> (tip_step, steps)`
+/// so competing forks at the same height never alias (`#1808`).
+#[derive(Debug)]
 pub struct RecallWindowCache {
-    entries: std::sync::Mutex<std::collections::VecDeque<RecallWindowEntry>>,
+    entries: std::sync::Mutex<lru::LruCache<(BlockHash, u64), (u64, Arc<H256List>)>>,
 }
 
-#[derive(Debug, Clone)]
-struct RecallWindowEntry {
-    block_hash: BlockHash,
-    want_start: u64,
-    tip_step: u64,
-    steps: Arc<H256List>,
+impl Default for RecallWindowCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RecallWindowCache {
-    const MAX_ENTRIES: usize = 4;
-
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4).expect("non-zero cache size"),
+            )),
+        }
     }
 
-    fn get(
-        &self,
-        block_hash: &BlockHash,
-        want_start: u64,
-        expected_tip_step: u64,
-    ) -> Option<Arc<H256List>> {
-        let guard = self
-            .entries
+    fn get(&self, block_hash: &BlockHash, want_start: u64, tip_step: u64) -> Option<Arc<H256List>> {
+        self.entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().find_map(|entry| {
-            if entry.block_hash == *block_hash
-                && entry.want_start == want_start
-                && entry.tip_step == expected_tip_step
-            {
-                Some(Arc::clone(&entry.steps))
-            } else {
-                None
-            }
-        })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(*block_hash, want_start))
+            .filter(|(t, _)| *t == tip_step)
+            .map(|(_, steps)| Arc::clone(steps))
     }
 
     fn insert(&self, block_hash: BlockHash, want_start: u64, tip_step: u64, steps: Arc<H256List>) {
-        let mut guard = self
-            .entries
+        self.entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = guard
-            .iter()
-            .position(|e| e.block_hash == block_hash && e.want_start == want_start)
-        {
-            guard.remove(pos);
-        }
-        while guard.len() >= Self::MAX_ENTRIES {
-            guard.pop_front();
-        }
-        guard.push_back(RecallWindowEntry {
-            block_hash,
-            want_start,
-            tip_step,
-            steps,
-        });
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put((block_hash, want_start), (tip_step, steps));
     }
 }
 
-/// Validate the block's VDF recall range.
-///
-/// `geometry` is the parent epoch snapshot's (`EpochSnapshot::geometry`), so an
-/// activation block E itself is still checked under the legacy layout.
-///
-/// Validates that `block`'s PoA recall range matches the VDF step window
-/// reconstructed directly from `block`'s own ancestry (tree/DB). Never trusts
-/// the node-local mutable VDF seed buffer, so a block on a side fork cannot
-/// pass recall validation using the canonical buffer's steps; missing
-/// ancestors return soft `StepsUnavailable`.
+/// Validate `block`'s PoA recall range from its own ancestry (never the local
+/// mutable VDF buffer). `geometry` is the parent epoch snapshot's geometry.
 pub async fn recall_recall_range_is_valid(
     block: &IrysBlockHeader,
     geometry: PartitionGeometry,
@@ -4045,9 +4005,8 @@ pub async fn recall_recall_range_is_valid(
     recall_recall_range_is_valid_with_cache(block, geometry, block_tree_guard, db, None).await
 }
 
-/// Same as [`recall_recall_range_is_valid`], using an optional hash-keyed
-/// [`RecallWindowCache`] and offloading the ancestry walk onto
-/// `tokio::task::spawn_blocking` so MDBX reads never block Tokio workers.
+/// Same as [`recall_recall_range_is_valid`] with an optional [`RecallWindowCache`],
+/// offloading the ancestry walk onto `spawn_blocking` so MDBX reads never block Tokio.
 pub(crate) async fn recall_recall_range_is_valid_with_cache(
     block: &IrysBlockHeader,
     geometry: PartitionGeometry,
@@ -4067,10 +4026,7 @@ pub(crate) async fn recall_recall_range_is_valid_with_cache(
         geometry.sampling_origin,
     )
     .map_err(RecallRangeError::Mismatch)?;
-    info!(
-        "Validating recall ranges steps from: {} to: {}",
-        reset_step_number, global_step_number
-    );
+    info!("Validating recall ranges steps from: {reset_step_number} to: {global_step_number}");
 
     let recall_offset =
         usize::try_from(u64::from(block.poa.partition_chunk_offset) / geometry.recall_chunks)
@@ -4081,15 +4037,12 @@ pub(crate) async fn recall_recall_range_is_valid_with_cache(
         RecallRangeError::StepsUnavailable(eyre::eyre!("recall range count too large"))
     })?;
 
-    let block_owned = block.clone();
-    let block_tree_guard = block_tree_guard.clone();
-    let db = db.clone();
+    let (block_owned, tree_guard, db) = (block.clone(), block_tree_guard.clone(), db.clone());
     tokio::task::spawn_blocking(move || {
         let Some(fork_steps) = build_fork_local_step_window_arc(
             &block_owned,
             reset_step_number,
-            global_step_number,
-            &block_tree_guard,
+            &tree_guard,
             &db,
             cache.as_deref(),
         ) else {
@@ -4097,7 +4050,6 @@ pub(crate) async fn recall_recall_range_is_valid_with_cache(
                 "fork-local step window unavailable for steps {reset_step_number}..={global_step_number}"
             )));
         };
-
         irys_efficient_sampling::recall_range_is_valid(
             recall_offset,
             num_ranges,
@@ -4110,120 +4062,51 @@ pub(crate) async fn recall_recall_range_is_valid_with_cache(
     .map_err(RecallRangeError::TaskJoin)?
 }
 
-/// Copies the intersection of `header`'s VDF steps with `[want_start, want_end]`
-/// into `result` (whose index 0 corresponds to `want_start`). Returns `None` if
-/// `header`'s `steps` slice is shorter than its declared `[first_step, last_step]`.
-fn copy_header_step_segment(
-    header: &IrysBlockHeader,
-    want_start: u64,
-    want_end: u64,
-    result: &mut [H256],
-) -> Option<()> {
-    let info = &header.vdf_limiter_info;
-    let h_first = info.first_step_number();
-    let h_last = info.global_step_number;
-    let seg_start = want_start.max(h_first);
-    let seg_end = want_end.min(h_last);
-    if seg_start <= seg_end {
-        let src_start = usize::try_from(seg_start - h_first).ok()?;
-        let src_end = usize::try_from(seg_end - h_first).ok()?;
-        let dst_start = usize::try_from(seg_start - want_start).ok()?;
-        let dst_end = usize::try_from(seg_end - want_start).ok()?;
-        let src = info.steps.0.get(src_start..=src_end)?;
-        result[dst_start..=dst_end].copy_from_slice(src);
-    }
-    Some(())
-}
-
-/// Result of applying one resolved ancestor header during the ancestry walk.
-enum AncestorStep {
-    /// Window `[want_start, want_end]` is now completely populated.
-    Complete,
-    /// Continue walking to `(previous_block_hash, expected_parent_last)`.
-    Continue {
-        next_hash: BlockHash,
-        expected_parent_last: u64,
-    },
-    /// Ancestry is non-contiguous, truncated, or hit genesis before `want_start`.
-    Invalid,
-}
-
-/// Shared per-ancestor step for both the in-memory `BlockTree` loop and the
-/// MDBX read-tx loop in [`build_fork_local_step_window_arc`].
-fn apply_ancestor_header(
-    ancestor: &IrysBlockHeader,
-    source_label: &'static str,
-    want_start: u64,
-    want_end: u64,
-    expected_parent_last: u64,
-    result: &mut [H256],
-) -> AncestorStep {
-    if ancestor.vdf_limiter_info.global_step_number != expected_parent_last {
-        tracing::warn!(
-            block.hash = %ancestor.block_hash,
-            source = source_label,
-            parent_last_step = ancestor.vdf_limiter_info.global_step_number,
-            child_first_step = expected_parent_last + 1,
-            "fork-local VDF window: non-contiguous ancestry; treating window as unavailable"
-        );
-        return AncestorStep::Invalid;
-    }
-    if copy_header_step_segment(ancestor, want_start, want_end, result).is_none() {
-        return AncestorStep::Invalid;
-    }
-    let h_first = ancestor.vdf_limiter_info.first_step_number();
-    if h_first <= want_start {
-        return AncestorStep::Complete;
-    }
-    if ancestor.height == 0 {
-        return AncestorStep::Invalid;
-    }
-    AncestorStep::Continue {
-        next_hash: ancestor.previous_block_hash,
-        expected_parent_last: h_first - 1,
-    }
-}
-
-/// Rebuild VDF steps `[want_start, want_end]` from `block`'s ancestry using
-/// `block_tree_guard` (borrowing headers without cloning) and at most one
-/// shared MDBX read transaction for DB-resident ancestors.
-///
-/// Shares the finished `Arc<H256List>` with `cache` (zero second allocation)
-/// when `want_end == block.vdf_limiter_info.global_step_number`.
+/// Rebuild VDF steps `[want_start, block.global_step_number]` from `block`'s
+/// ancestry (one `BlockTree` read lock, then at most one shared MDBX read tx).
 pub(crate) fn build_fork_local_step_window_arc(
     block: &IrysBlockHeader,
     want_start: u64,
-    want_end: u64,
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     cache: Option<&RecallWindowCache>,
 ) -> Option<Arc<H256List>> {
+    let want_end = block.vdf_limiter_info.global_step_number;
     if want_start > want_end {
         return None;
     }
-    let cacheable = want_end == block.vdf_limiter_info.global_step_number;
-    // Direct cache hit for `block` itself (e.g. repeated producer solutions
-    // evaluated against the same parent) — avoids allocating `result` or
-    // touching BlockTree/MDBX at all.
-    if cacheable
-        && let Some(cached) = cache.and_then(|c| c.get(&block.block_hash, want_start, want_end))
-    {
+    if let Some(cached) = cache.and_then(|c| c.get(&block.block_hash, want_start, want_end)) {
         return Some(cached);
     }
 
-    let len = usize::try_from(want_end - want_start + 1).ok()?;
-    let mut result: Vec<H256> = vec![H256::zero(); len];
-
-    copy_header_step_segment(block, want_start, want_end, &mut result)?;
-    let block_first = block.vdf_limiter_info.first_step_number();
+    let copy_seg = |h: &IrysBlockHeader, out: &mut [H256]| -> Option<()> {
+        let info = &h.vdf_limiter_info;
+        let h_first = info.first_step_number();
+        let (s, e) = (
+            want_start.max(h_first),
+            want_end.min(info.global_step_number),
+        );
+        if s <= e {
+            let src = info
+                .steps
+                .0
+                .get(usize::try_from(s - h_first).ok()?..=usize::try_from(e - h_first).ok()?)?;
+            out[usize::try_from(s - want_start).ok()?..=usize::try_from(e - want_start).ok()?]
+                .copy_from_slice(src);
+        }
+        Some(())
+    };
+    let mut result = vec![H256::zero(); usize::try_from(want_end - want_start + 1).ok()?];
+    copy_seg(block, &mut result)?;
     let finish = |result: Vec<H256>| -> Arc<H256List> {
         let shared = Arc::new(H256List(result));
-        if cacheable && let Some(cache) = cache {
-            cache.insert(block.block_hash, want_start, want_end, Arc::clone(&shared));
+        if let Some(c) = cache {
+            c.insert(block.block_hash, want_start, want_end, Arc::clone(&shared));
         }
         shared
     };
 
+    let block_first = block.vdf_limiter_info.first_step_number();
     if block_first <= want_start {
         return Some(finish(result));
     }
@@ -4231,122 +4114,80 @@ pub(crate) fn build_fork_local_step_window_arc(
         return None;
     }
 
-    let mut expected_parent_last = block_first - 1;
-    let mut next_hash = block.previous_block_hash;
-
-    // Fast path: immediate parent already cached for this exact `(hash, want_start)`.
-    if let Some(cached) = cache.and_then(|c| c.get(&next_hash, want_start, expected_parent_last))
-        && cached.0.len() <= result.len()
-    {
-        result[..cached.0.len()].copy_from_slice(&cached.0);
-        return Some(finish(result));
-    }
-
-    // Walk in-memory BlockTree under a single read lock without cloning headers.
-    let need_db = {
-        let tree = block_tree_guard.read();
-        let mut remaining = false;
-        let mut first_iter = true;
-        loop {
-            if !first_iter
-                && let Some(cached) =
-                    cache.and_then(|c| c.get(&next_hash, want_start, expected_parent_last))
-                && cached.0.len() <= result.len()
-            {
-                result[..cached.0.len()].copy_from_slice(&cached.0);
-                break;
-            }
-            first_iter = false;
-            let Some(ancestor) = tree.get_block(&next_hash) else {
-                remaining = true;
-                break;
-            };
-            match apply_ancestor_header(
-                ancestor,
-                "block_tree",
-                want_start,
-                want_end,
-                expected_parent_last,
-                &mut result,
-            ) {
-                AncestorStep::Complete => break,
-                AncestorStep::Invalid => return None,
-                AncestorStep::Continue {
-                    next_hash: nh,
-                    expected_parent_last: epl,
-                } => {
-                    next_hash = nh;
-                    expected_parent_last = epl;
-                }
-            }
+    let (mut next_hash, mut expected_last) = (block.previous_block_hash, block_first - 1);
+    let apply = |a: &IrysBlockHeader,
+                 nh: &mut BlockHash,
+                 exp: &mut u64,
+                 out: &mut [H256]|
+     -> Option<bool> {
+        if a.vdf_limiter_info.global_step_number != *exp {
+            tracing::warn!(block.hash = %a.block_hash, "fork-local VDF window: non-contiguous ancestry");
+            return None;
         }
-        remaining
+        copy_seg(a, out)?;
+        let h_first = a.vdf_limiter_info.first_step_number();
+        if h_first <= want_start {
+            return Some(true);
+        }
+        if a.height == 0 {
+            return None;
+        }
+        *nh = a.previous_block_hash;
+        *exp = h_first - 1;
+        Some(false)
+    };
+    let try_cache = |h: &BlockHash, tip: u64, out: &mut [H256]| -> bool {
+        if let Some(c) = cache.and_then(|c| c.get(h, want_start, tip))
+            && c.0.len() <= out.len()
+        {
+            out[..c.0.len()].copy_from_slice(&c.0);
+            return true;
+        }
+        false
     };
 
+    if try_cache(&next_hash, expected_last, &mut result) {
+        return Some(finish(result));
+    }
+    let need_db = {
+        let tree = block_tree_guard.read();
+        loop {
+            let Some(ancestor) = tree.get_block(&next_hash) else {
+                break true;
+            };
+            if apply(ancestor, &mut next_hash, &mut expected_last, &mut result)?
+                || try_cache(&next_hash, expected_last, &mut result)
+            {
+                break false;
+            }
+        }
+    };
     if !need_db {
         return Some(finish(result));
     }
-
-    // Walk all remaining DB-resident ancestors inside a single MDBX read tx.
     let db_ok = db.view_eyre(|tx| {
         loop {
-            if let Some(cached) =
-                cache.and_then(|c| c.get(&next_hash, want_start, expected_parent_last))
-                && cached.0.len() <= result.len()
-            {
-                result[..cached.0.len()].copy_from_slice(&cached.0);
-                return Ok(true);
-            }
             let Some(ancestor) = block_header_by_hash(tx, &next_hash, false)? else {
                 return Ok(false);
             };
-            match apply_ancestor_header(
-                &ancestor,
-                "db",
-                want_start,
-                want_end,
-                expected_parent_last,
-                &mut result,
-            ) {
-                AncestorStep::Complete => return Ok(true),
-                AncestorStep::Invalid => return Ok(false),
-                AncestorStep::Continue {
-                    next_hash: nh,
-                    expected_parent_last: epl,
-                } => {
-                    next_hash = nh;
-                    expected_parent_last = epl;
+            match apply(&ancestor, &mut next_hash, &mut expected_last, &mut result) {
+                Some(true) => return Ok(true),
+                Some(false) if try_cache(&next_hash, expected_last, &mut result) => {
+                    return Ok(true);
                 }
+                Some(false) => {}
+                None => return Ok(false),
             }
         }
     });
-
     match db_ok {
         Ok(true) => Some(finish(result)),
         Ok(false) => None,
         Err(e) => {
-            tracing::warn!(
-                block.hash = %next_hash,
-                error = ?e,
-                "VDF ancestry resolve: DB read failed; treating ancestor as unavailable"
-            );
+            tracing::warn!(block.hash = %next_hash, error = ?e, "VDF ancestry DB read failed");
             None
         }
     }
-}
-
-/// Owned `H256List` convenience wrapper over [`build_fork_local_step_window_arc`]
-/// for callers (`block_producer`, `block_tree_service`) that own the resulting steps.
-pub(crate) fn build_fork_local_step_window_from_tree_or_db(
-    block: &IrysBlockHeader,
-    want_start: u64,
-    want_end: u64,
-    block_tree_guard: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
-    cache: Option<&RecallWindowCache>,
-) -> Option<H256List> {
-    build_fork_local_step_window_arc(block, want_start, want_end, block_tree_guard, db, cache)
-        .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
 }
 
 #[cfg(test)]
@@ -4438,8 +4279,8 @@ mod fork_local_window_tests {
         let (tree, db, _tmp) = make_tree_and_db(&genesis, &[], &[]);
 
         // [9,12] lies entirely inside b3; neither tree nor DB is consulted.
-        let out = build_fork_local_step_window_from_tree_or_db(&b3, 9, 12, &tree, &db, None)
-            .expect("window buildable");
+        let out =
+            build_fork_local_step_window_arc(&b3, 9, &tree, &db, None).expect("window buildable");
         assert_eq!(out.0, expected(9..=12));
     }
 
@@ -4452,7 +4293,7 @@ mod fork_local_window_tests {
         let b3 = vdf_header(3, b2.block_hash, 9, &[9, 10, 11, 12]);
         let (tree, db, _tmp) = make_tree_and_db(&b2, &[], &[b1]);
 
-        let out = build_fork_local_step_window_from_tree_or_db(&b3, 3, 12, &tree, &db, None)
+        let out = build_fork_local_step_window_arc(&b3, 3, &tree, &db, None)
             .expect("window must straddle BlockTree and MDBX cleanly");
         assert_eq!(out.0, expected(3..=12));
     }
@@ -4465,7 +4306,7 @@ mod fork_local_window_tests {
         let b3 = vdf_header(3, b2.block_hash, 9, &[9, 10, 11, 12]);
         let (tree, db, _tmp) = make_tree_and_db(&genesis, &[], &[]);
 
-        let out = build_fork_local_step_window_from_tree_or_db(&b3, 3, 12, &tree, &db, None);
+        let out = build_fork_local_step_window_arc(&b3, 3, &tree, &db, None);
         assert!(
             out.is_none(),
             "an unavailable ancestor must yield None (soft StepsUnavailable), never a partial window"
@@ -4485,16 +4326,14 @@ mod fork_local_window_tests {
         let (tree_both, db_empty, _tmp1) =
             make_tree_and_db(&genesis, &[b1.clone(), b2.clone()], &[]);
         assert!(
-            build_fork_local_step_window_from_tree_or_db(&b3, 3, 12, &tree_both, &db_empty, None)
-                .is_none(),
+            build_fork_local_step_window_arc(&b3, 3, &tree_both, &db_empty, None).is_none(),
             "non-contiguous ancestry in BlockTree must yield None"
         );
 
         // Case 2: gap detected inside MDBX walk (b2 is tree root, gapped b1 in DB).
         let (tree_b2, db_b1, _tmp2) = make_tree_and_db(&b2, &[], &[b1]);
         assert!(
-            build_fork_local_step_window_from_tree_or_db(&b3, 3, 12, &tree_b2, &db_b1, None)
-                .is_none(),
+            build_fork_local_step_window_arc(&b3, 3, &tree_b2, &db_b1, None).is_none(),
             "non-contiguous ancestry in DB must yield None"
         );
     }
@@ -4511,17 +4350,14 @@ mod fork_local_window_tests {
         let cache = RecallWindowCache::new();
 
         // Cold call walks ancestry and caches under `b2.block_hash`.
-        let first = build_fork_local_step_window_arc(&b2, 3, 8, &tree, &db, Some(&cache))
+        let first = build_fork_local_step_window_arc(&b2, 3, &tree, &db, Some(&cache))
             .expect("cold build must succeed");
         assert_eq!(first.0, expected(3..=8));
 
         // Second call with empty BlockTree + empty DB must still succeed via direct cache hit.
         let (empty_tree, empty_db, _tmp2) = make_tree_and_db(&genesis, &[], &[]);
-        let second =
-            build_fork_local_step_window_arc(&b2, 3, 8, &empty_tree, &empty_db, Some(&cache))
-                .expect(
-                    "second lookup for the identical block must hit RecallWindowCache directly",
-                );
+        let second = build_fork_local_step_window_arc(&b2, 3, &empty_tree, &empty_db, Some(&cache))
+            .expect("second lookup for the identical block must hit RecallWindowCache directly");
         assert!(
             Arc::ptr_eq(&first, &second),
             "direct cache hit must return the same Arc without re-allocating"
@@ -4766,7 +4602,6 @@ mod recall_range_ancestry_authority_tests {
         let canon_parent_window = build_fork_local_step_window_arc(
             &canon_parent,
             1,
-            2,
             &block_tree_guard,
             &db,
             Some(&cache),
