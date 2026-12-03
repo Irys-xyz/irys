@@ -190,6 +190,11 @@ pub struct PackingService {
     #[cfg(all(test, not(feature = "nvidia")))]
     pack_pause: Arc<Mutex<Option<Arc<strategies::cpu::PackPause>>>>,
 
+    /// Shared with the CPU strategy. Tests pause a computed chunk at the
+    /// entropy write.
+    #[cfg(all(test, not(feature = "nvidia")))]
+    write_gate: Arc<Mutex<Option<Arc<strategies::cpu::WriteGate>>>>,
+
     /// Jobs this process has finished after taking them, including a drop.
     /// Idle can be true before the worker dequeues a request.
     #[cfg(test)]
@@ -206,6 +211,8 @@ impl PackingService {
         let runtime_handle = tokio::runtime::Handle::current();
         #[cfg(all(test, not(feature = "nvidia")))]
         let pack_pause = Arc::new(Mutex::new(None));
+        #[cfg(all(test, not(feature = "nvidia")))]
+        let write_gate = Arc::new(Mutex::new(None));
 
         // Initialize local packing strategy based on PACKING_TYPE
         let local_strategy: Arc<dyn PackingStrategy> = match PACKING_TYPE {
@@ -221,6 +228,10 @@ impl PackingService {
                     #[cfg(all(test, not(feature = "nvidia")))]
                     pack_pause.clone(),
                     // No test drives the pause under nvidia.
+                    #[cfg(all(test, feature = "nvidia"))]
+                    Arc::new(Mutex::new(None)),
+                    #[cfg(all(test, not(feature = "nvidia")))]
+                    write_gate.clone(),
                     #[cfg(all(test, feature = "nvidia"))]
                     Arc::new(Mutex::new(None)),
                 ))
@@ -239,6 +250,8 @@ impl PackingService {
                         runtime_handle,
                         packing_config.chain_id,
                         packing_config.concurrency,
+                        #[cfg(test)]
+                        Arc::new(Mutex::new(None)),
                         #[cfg(test)]
                         Arc::new(Mutex::new(None)),
                     ))
@@ -277,6 +290,8 @@ impl PackingService {
             remote_strategy,
             #[cfg(all(test, not(feature = "nvidia")))]
             pack_pause,
+            #[cfg(all(test, not(feature = "nvidia")))]
+            write_gate,
             #[cfg(test)]
             jobs_finished: Arc::new(AtomicUsize::new(0)),
         }
@@ -290,6 +305,11 @@ impl PackingService {
     #[cfg(all(test, not(feature = "nvidia")))]
     fn set_pack_pause_for_test(&self, pause: Option<Arc<strategies::cpu::PackPause>>) {
         *self.pack_pause.lock().expect("pack pause") = pause;
+    }
+
+    #[cfg(all(test, not(feature = "nvidia")))]
+    fn set_write_gate_for_test(&self, gate: Option<Arc<strategies::cpu::WriteGate>>) {
+        *self.write_gate.lock().expect("write gate") = gate;
     }
 
     /// Try to poll a job from any non-empty queue, or wait for new work
@@ -356,6 +376,7 @@ impl PackingService {
             // this request must not write its bytes. The update that installed
             // the new assignment queues its own pack.
             let captured = next_range.assignment();
+            let captured_identity = captured.entropy_identity();
             let current = match storage_module.partition_assignment() {
                 Some(v) => v,
                 None => {
@@ -363,7 +384,7 @@ impl PackingService {
                     continue;
                 }
             };
-            if current.entropy_identity() != captured.entropy_identity() {
+            if current.entropy_identity() != captured_identity {
                 debug!(
                     target: "irys::packing",
                     storage_module_id = storage_module.id,
@@ -382,11 +403,8 @@ impl PackingService {
 
             // Re-check labels before this attempt. A retry of the original
             // range must not pack Data, or Entropy that already landed.
-            let targets = entropy_target_ranges(
-                &storage_module,
-                captured.entropy_identity(),
-                job_chunk_range,
-            );
+            let targets =
+                entropy_target_ranges(&storage_module, captured_identity, job_chunk_range);
             if targets.is_empty() {
                 continue;
             }
@@ -435,18 +453,13 @@ impl PackingService {
                     // pack. Data must not be queued again.
                     // One interval: a partition-sized span is not one checksum
                     // offset per chunk. The storage-module tick sends it.
-                    let same_identity =
-                        storage_module
-                            .partition_assignment()
-                            .is_some_and(|current| {
-                                current.entropy_identity() == captured.entropy_identity()
-                            });
+                    let same_identity = storage_module
+                        .partition_assignment()
+                        .is_some_and(|current| current.entropy_identity() == captured_identity);
                     if same_identity {
-                        for span in entropy_target_ranges(
-                            &storage_module,
-                            captured.entropy_identity(),
-                            target,
-                        ) {
+                        for span in
+                            entropy_target_ranges(&storage_module, captured_identity, target)
+                        {
                             storage_module.requeue_packing_range(span.0);
                         }
                     }
@@ -1007,16 +1020,15 @@ mod tests {
         Ok(())
     }
 
-    /// The hash and the miner stay. Only the packing changes while the pack
-    /// is paused, and the pack then fails before it reads gaps. The old job
-    /// must not come back: its bytes were packed for the previous packing.
+    /// The pack is paused, then told to fail before it hashes. After the
+    /// packing changes, that failed job must not come back. The failure
+    /// returns before any chunk is hashed, so this test does not check a write.
     #[cfg(not(feature = "nvidia"))]
     #[test_log::test(tokio::test)]
-    async fn packing_change_during_pack_does_not_requeue_the_old_range() -> eyre::Result<()> {
+    async fn packing_change_before_hash_does_not_requeue_the_failed_job() -> eyre::Result<()> {
         use std::sync::Arc;
 
         use super::strategies::cpu::PackPause;
-        use irys_domain::ChunkType;
         use irys_types::partition_packing::PartitionPacking;
         use tokio::sync::Notify;
 
@@ -1100,11 +1112,6 @@ mod tests {
             .wait_for_idle(Some(Duration::from_secs(10)))
             .await?;
 
-        assert_ne!(
-            storage_module.get_chunk_type(&PartitionChunkOffset(0)),
-            Some(ChunkType::Entropy),
-            "the old job must not write entropy for the new packing"
-        );
         let ranges = storage_module.take_crc_repair_ranges();
         assert!(
             ranges.is_empty(),
@@ -1114,6 +1121,104 @@ mod tests {
         assert!(
             packs.is_empty(),
             "a packing change must not queue another pack of the old span, still queued: {packs:?}"
+        );
+        Ok(())
+    }
+
+    /// A computed chunk waits at the write. A packing change then rejects
+    /// that write. The old identity is not packed again. A successful write
+    /// after the reset would leave entropy at offset 0.
+    #[cfg(not(feature = "nvidia"))]
+    #[test_log::test(tokio::test)]
+    async fn packing_change_before_the_write_rejects_the_old_bytes() -> eyre::Result<()> {
+        use std::sync::Arc;
+
+        use super::strategies::cpu::WriteGate;
+        use irys_domain::ChunkType;
+        use irys_types::partition_packing::PartitionPacking;
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("repack_write_rejected")
+            .build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp_dir.path().to_path_buf();
+        let consensus = node_config.consensus_config();
+        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
+            entropy_packing_iterations: 1,
+            num_chunks_in_partition: 4,
+            chunk_size: 32,
+            ..consensus
+        });
+        let config = Config::new_with_random_peer_id(node_config);
+        let partition_hash = PartitionHash::zero();
+        let recorded = PartitionPacking::legacy(&config.consensus);
+        let submodule_dir = tmp_dir.path().join("hdd0");
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: recorded,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+
+        let packing = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        let gate = Arc::new(WriteGate::new());
+        packing.set_write_gate_for_test(Some(Arc::clone(&gate)));
+        handle.send(request)?;
+
+        let gate_for_wait = Arc::clone(&gate);
+        let reached = tokio::task::spawn_blocking(move || {
+            gate_for_wait.wait_arrived(Duration::from_secs(10))
+        })
+        .await
+        .expect("gate wait");
+        assert!(reached, "the computed chunk reaches the write");
+
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: recorded.iterations() + 1,
+        };
+        storage_module.reset_with_assignment(
+            Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: next_packing,
+            }),
+            4,
+        )?;
+        gate.release();
+        handle
+            .waiter()
+            .wait_for_idle(Some(Duration::from_secs(10)))
+            .await?;
+
+        assert_eq!(
+            storage_module.get_chunk_type(&PartitionChunkOffset(0)),
+            Some(ChunkType::Uninitialized),
+            "the write for the old packing must be rejected"
+        );
+        let ranges = storage_module.take_crc_repair_ranges();
+        assert!(
+            ranges.is_empty(),
+            "a rejected write must not requeue the old pack, still queued: {ranges:?}"
+        );
+        let packs = storage_module.take_packing_ranges();
+        assert!(
+            packs.is_empty(),
+            "a rejected write must not queue another pack of the old span, still queued: {packs:?}"
         );
         Ok(())
     }

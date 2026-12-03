@@ -1334,9 +1334,11 @@ impl PackingParams {
     }
 
     /// The file records exactly `assignment`'s partition, ledger, slot and packing.
-    /// Absent iterations do not match: open backfills them before a verdict.
+    /// Absent iterations do not match. Open fills them before the module is
+    /// used. `startup_storage_module_infos` judges the raw file, so a file
+    /// with no iterations stays parked.
     pub fn records(&self, assignment: &PartitionAssignment) -> bool {
-        recorded_packing(self) == Some(assignment.packing)
+        self.recorded_packing() == Some(assignment.packing)
             && (self.partition_hash, self.ledger, self.slot)
                 == (
                     Some(assignment.partition_hash),
@@ -1414,17 +1416,16 @@ impl PackingParams {
         }
         filled
     }
+
+    /// Packing the file records. Absent iterations are not a packing: the
+    /// bytes are not known to match any assignment.
+    pub fn recorded_packing(&self) -> Option<PartitionPacking> {
+        self.entropy_packing_iterations
+            .map(|iterations| PartitionPacking::Sha256Matrix { iterations })
+    }
 }
 
 pub static PACKING_PARAMS_FILE_NAME: &str = "packing_params.toml";
-
-/// Packing the file records. Absent iterations are not a packing: the bytes
-/// are not known to match any assignment.
-fn recorded_packing(params: &PackingParams) -> Option<PartitionPacking> {
-    params
-        .entropy_packing_iterations
-        .map(|iterations| PartitionPacking::Sha256Matrix { iterations })
-}
 
 /// Where a submodule directory named in a [`StorageModuleInfo`] lives:
 /// `base_directory.join(dir)`. The storage submodules config resolves its
@@ -1556,15 +1557,10 @@ fn validate_existing_packing_params(
     let recorded = packing_record_from_params(&filled, config.consensus.chain_id)?;
     // An installed assignment's bytes are valid only for its packing. A
     // parked module has no assignment: the file's own count is the record.
-    let iterations = match assignment {
-        Some(assignment) => assignment.packing.iterations(),
-        None => filled.entropy_packing_iterations.ok_or_else(|| {
-            eyre!(
-                "packing params at {} have no entropy_packing_iterations",
-                params_path.display()
-            )
-        })?,
-    };
+    // `packing_record_from_params` already refused a file with no count.
+    let iterations = assignment.map_or(recorded.iterations, |assignment| {
+        assignment.packing.iterations()
+    });
     let expected = expected_packing_record(config, iterations);
     if let Err(err) = packing_params_valid_for_module(&recorded, &expected) {
         return Err(eyre!("{err} at {}", params_path.display()));
@@ -3338,9 +3334,9 @@ impl StorageModule {
 
     /// Take back the partition this module's file records, in memory only.
     /// Applies when the module holds no assignment in memory and its file
-    /// records `assignment`'s hash, ledger and slot (open refuses submodule
-    /// files that disagree); no file is rewritten. Returns whether the
-    /// assignment was installed.
+    /// records `assignment`'s hash, ledger, slot and packing (open refuses
+    /// submodule files that disagree); no file is rewritten. Returns whether
+    /// the assignment was installed.
     pub fn adopt_recorded(&self, assignment: PartitionAssignment) -> bool {
         let mut placement = self.placement.write().unwrap();
         if placement.assignment.is_some() {
@@ -4834,12 +4830,12 @@ impl StorageModule {
             DriveAction::GainLedger(next) => {
                 recorded.partition_hash == Some(next.partition_hash)
                     && recorded.ledger.is_none()
-                    && recorded_packing(&recorded) == Some(next.packing)
+                    && recorded.recorded_packing() == Some(next.packing)
                     && !recorded.records(next)
             }
             DriveAction::LeaveSlot(next) => {
                 recorded.partition_hash == Some(next.partition_hash)
-                    && recorded_packing(&recorded) == Some(next.packing)
+                    && recorded.recorded_packing() == Some(next.packing)
                     && recorded.leaves_ledger_for(next)
             }
             DriveAction::Reset {
@@ -4849,10 +4845,9 @@ impl StorageModule {
                 // Same hash is a reset only when the packing changed. The
                 // bytes are the wrong entropy, so they are wiped. The same
                 // packing is a drive fault: those bytes already match.
-                let hash_differs = recorded.partition_hash != Some(next.partition_hash);
-                let same_hash_repack = recorded.partition_hash == Some(next.partition_hash)
-                    && recorded_packing(&recorded) != Some(next.packing);
-                (hash_differs || same_hash_repack) && recorded.partition_hash.is_some() == *replaces
+                (recorded.partition_hash, recorded.recorded_packing())
+                    != (Some(next.partition_hash), Some(next.packing))
+                    && recorded.partition_hash.is_some() == *replaces
             }
             DriveAction::Release => recorded.partition_hash.is_some(),
         };
@@ -8991,17 +8986,11 @@ impl StorageModule {
                 miner_address: recorded.packing_address,
                 ledger_id: recorded.ledger,
                 slot_index: recorded.slot,
-                // Only the slot selects the range below.
-                packing: recorded.entropy_packing_iterations.map_or_else(
-                    || {
-                        irys_types::partition_packing::PartitionPacking::legacy(
-                            &self.config.consensus,
-                        )
-                    },
-                    |iterations| irys_types::partition_packing::PartitionPacking::Sha256Matrix {
-                        iterations,
-                    },
-                ),
+                // Only the slot selects the range below. A file with no
+                // recorded count still uses the legacy packing.
+                packing: recorded.recorded_packing().unwrap_or_else(|| {
+                    irys_types::partition_packing::PartitionPacking::legacy(&self.config.consensus)
+                }),
             })
         });
         let Some(slot) = slot.filter(|slot| slot.ledger_id == Some(ledger as u32)) else {
@@ -16477,10 +16466,7 @@ mod tests {
             .db
             .bind_packing_identity(recorded.partition_hash, &old)
             .expect_err("the old packing must not still be the record");
-        assert!(
-            refused.to_string().contains("does not match"),
-            "{refused}"
-        );
+        assert!(refused.to_string().contains("does not match"), "{refused}");
         for offset in 0..4 {
             assert_eq!(
                 reopened.get_chunk_type(&PartitionChunkOffset::from(offset)),

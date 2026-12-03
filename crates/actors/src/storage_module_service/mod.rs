@@ -643,7 +643,7 @@ impl StorageModuleServiceInner {
         inputs: &VerdictInputs<'_>,
     ) {
         macro_rules! log_decision {
-            ($level:ident, $id:expr, $decision:expr, $recorded_hash:expr, $target:expr) => {
+            ($level:ident, $id:expr, $decision:expr, $recorded_hash:expr, $recorded_iterations:expr, $target:expr) => {
                 $level!(
                     storage_module.id = $id,
                     storage_module.path = %$decision.path.display(),
@@ -651,7 +651,9 @@ impl StorageModuleServiceInner {
                     drive.reason = %$decision.verdict.reason(),
                     drive.action = $decision.action.name(),
                     partition.recorded_hash = ?$recorded_hash,
+                    partition.recorded_iterations = ?$recorded_iterations,
                     partition.hash = ?$target.map(|pa| pa.partition_hash),
+                    partition.packing = ?$target.map(|pa| pa.packing),
                     partition.ledger_id = ?$target.and_then(|pa| pa.ledger_id),
                     partition.slot_index = ?$target.and_then(|pa| pa.slot_index),
                     epoch.height = inputs.epoch_height,
@@ -676,6 +678,10 @@ impl StorageModuleServiceInner {
                 | WaitReason::NoTrustedHeight(hash)
                 | WaitReason::NotProvablyReleased(hash) => hash,
             });
+            let recorded_iterations = match &inputs.drives[decision.id].1 {
+                DriveFile::Recorded(params) => params.entropy_packing_iterations,
+                DriveFile::Missing => None,
+            };
             if matches!(
                 wait_reason,
                 Some(
@@ -684,9 +690,23 @@ impl StorageModuleServiceInner {
                         | WaitReason::NoTrustedHeight(_)
                 )
             ) {
-                log_decision!(warn, id, decision, recorded_hash, target);
+                log_decision!(
+                    warn,
+                    id,
+                    decision,
+                    recorded_hash,
+                    recorded_iterations,
+                    target
+                );
             } else {
-                log_decision!(info, id, decision, recorded_hash, target);
+                log_decision!(
+                    info,
+                    id,
+                    decision,
+                    recorded_hash,
+                    recorded_iterations,
+                    target
+                );
             }
             self.last_decisions.insert(id, now);
         }
@@ -2436,6 +2456,60 @@ mod assignment_reset_tests {
         assert_eq!(queued[0].packing(), assignment.packing);
     }
 
+    /// Same hash, another packing, and the file has no trusted height. An
+    /// out-of-sync epoch must not reset it. The module parks, so it does not
+    /// mine the wrong entropy, and the bytes stay.
+    #[tokio::test]
+    async fn same_hash_new_packing_without_a_trusted_height_parks() {
+        use irys_domain::storage_module::ChunkType;
+
+        let mut harness = open_harness_with(None, |_| {}, false);
+        write_synced_entropy(&harness.module);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let mut assignment = capacity_assignment(hash, miner);
+        assignment.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: assignment.packing.iterations() + 1,
+        };
+        apply_update(&mut harness, Arc::new(vec![assignment]), 5).await;
+        assert!(
+            harness.module.partition_assignment().is_none(),
+            "wrong entropy must not keep mining"
+        );
+        assert_eq!(chunk_type(&harness.module), Some(ChunkType::Entropy));
+        assert!(drain_packing(&mut harness).is_empty());
+        let reason = harness
+            .inner
+            .last_decisions
+            .get(&0)
+            .map(|(verdict, _)| verdict.reason())
+            .expect("a decision");
+        assert!(reason.contains("no trusted assigned height"), "{reason}");
+    }
+
+    /// Same hash, another packing, on an epoch the block index does not hold.
+    /// The reset would wipe the bytes, so it waits and the module parks.
+    /// Wrong entropy must not keep mining.
+    #[tokio::test]
+    async fn same_hash_new_packing_on_an_unindexed_epoch_parks() {
+        use irys_domain::storage_module::ChunkType;
+
+        let mut harness = harness(None);
+        write_synced_entropy(&harness.module);
+        let (hash, miner) = assigned_hash_and_miner(&harness.module);
+        let mut assignment = capacity_assignment(hash, miner);
+        assignment.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: assignment.packing.iterations() + 1,
+        };
+        apply_update(&mut harness, Arc::new(vec![assignment]), UNINDEXED_HEIGHT).await;
+        assert!(
+            harness.module.partition_assignment().is_none(),
+            "wrong entropy must not keep mining"
+        );
+        assert_eq!(chunk_type(&harness.module), Some(ChunkType::Entropy));
+        assert!(!harness.module.reset_incomplete());
+        assert!(drain_packing(&mut harness).is_empty());
+    }
+
     fn assigned_hash_and_miner(module: &StorageModule) -> (H256, irys_types::IrysAddress) {
         let assignment = module.partition_assignment().expect("assigned");
         (assignment.partition_hash, assignment.miner_address)
@@ -3544,7 +3618,9 @@ mod assignment_reset_tests {
                 .last_decisions
                 .get(&0)
                 .map(|(v, _)| v.reason()),
-            Some(format!("recorded partition {hash} is newer than the epoch"))
+            Some(format!(
+                "recorded partition {hash} is newer than the epoch; it cannot leave its slot or change its packing"
+            ))
         );
     }
 

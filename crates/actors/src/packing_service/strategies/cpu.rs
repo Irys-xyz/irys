@@ -152,6 +152,7 @@ impl CpuPackingStrategy {
         chain_id: u64,
         concurrency: u16,
         #[cfg(test)] pack_pause: Arc<Mutex<Option<Arc<PackPause>>>>,
+        #[cfg(test)] write_gate: Arc<Mutex<Option<Arc<WriteGate>>>>,
     ) -> Self {
         let priority = config.node_config.packing.local.cpu_packing_thread_priority;
         // Rayon reads 0 threads as one per CPU. A node with no local packing
@@ -186,7 +187,7 @@ impl CpuPackingStrategy {
             #[cfg(test)]
             pack_pause,
             #[cfg(test)]
-            write_gate: Arc::new(Mutex::new(None)),
+            write_gate,
         }
     }
 
@@ -365,11 +366,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     let wrote = storage_module_clone.write_entropy_chunk(
                         PartitionChunkOffset::from(i),
                         out,
-                        irys_types::partition::EntropyIdentity {
-                            partition_hash,
-                            miner_address: mining_address,
-                            packing,
-                        },
+                        packed_for,
                     );
                     drop(permit);
                     notify.notify_waiters();
@@ -505,6 +502,7 @@ mod tests {
             tokio::runtime::Handle::current(),
             config.consensus.chain_id,
             CONCURRENCY,
+            Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(None)),
         )
     }
@@ -708,6 +706,42 @@ mod tests {
             module.get_chunk_type(&PartitionChunkOffset(1)),
             Some(ChunkType::Entropy),
             "the uninitialized tail is still packed"
+        );
+    }
+
+    /// The assignment changed and this range has no gaps for the old identity.
+    /// `pack` returns an error and leaves the labels uninitialized.
+    #[test_log::test(tokio::test)]
+    async fn pack_returns_err_when_the_identity_changed_and_no_gaps_remain() {
+        let (_tmp, config, module, hash) = test_module_span("cpu_identity_gone", 2);
+        let previous = module.partition_assignment().expect("assigned");
+        let mut next = previous;
+        next.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: previous.packing.iterations() + 1,
+        };
+        module.assign_partition(next, 1).expect("reassign");
+        let result = strategy(config)
+            .pack(
+                &module,
+                PartitionChunkRange(partition_chunk_offset_ii!(0, 1)),
+                previous.miner_address,
+                hash,
+                module.id,
+                100,
+                previous.packing,
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "a pack for an identity the module no longer holds must fail, got {result:?}"
+        );
+        assert_eq!(
+            module.get_chunk_type(&PartitionChunkOffset::from(0)),
+            Some(ChunkType::Uninitialized)
+        );
+        assert_eq!(
+            module.get_chunk_type(&PartitionChunkOffset::from(1)),
+            Some(ChunkType::Uninitialized)
         );
     }
 

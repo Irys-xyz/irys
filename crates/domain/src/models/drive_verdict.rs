@@ -71,11 +71,12 @@ pub enum WaitReason {
     DuplicateHolder(H256),
     /// The drive's file records an assignment installed after the epoch it
     /// is judged on (for example a reorg that orphaned the epoch the drive
-    /// applied). Only a later epoch can change that.
+    /// applied). Only a later epoch can make it leave its slot or change
+    /// its packing.
     RecordedNewerThanEpoch(H256),
     /// The file records no trusted assigned height. An out-of-sync epoch
-    /// cannot make it leave a slot, and an unassigned release cannot be
-    /// proven. An in-sync assigned epoch stamps one.
+    /// cannot make it leave a slot or change its packing, and an unassigned
+    /// release cannot be proven. An in-sync assigned epoch stamps one.
     NoTrustedHeight(H256),
     /// The drive is unassigned and its file is v1 or has an incomplete v2
     /// chain identity.
@@ -89,12 +90,15 @@ impl std::fmt::Display for WaitReason {
                 write!(f, "recorded partition {hash} has another holder")
             }
             Self::RecordedNewerThanEpoch(hash) => {
-                write!(f, "recorded partition {hash} is newer than the epoch")
+                write!(
+                    f,
+                    "recorded partition {hash} is newer than the epoch; it cannot leave its slot or change its packing"
+                )
             }
             Self::NoTrustedHeight(hash) => {
                 write!(
                     f,
-                    "recorded partition {hash} has no trusted assigned height; it cannot leave its slot out of sync or prove release"
+                    "recorded partition {hash} has no trusted assigned height; it cannot leave its slot or change its packing out of sync or prove release"
                 )
             }
             Self::NotProvablyReleased(hash) => {
@@ -238,14 +242,15 @@ fn placement_key(a: &PartitionAssignment) -> (u32, H256) {
 /// The drive chosen to keep each assigned hash when several hold it.
 ///
 /// A drive whose recorded packing matches the assignment is preferred over
-/// one whose packing does not. The mismatch holds the wrong entropy, and
-/// choosing it would wipe the drive that has the right bytes, even when that
-/// drive must wait. Among matches, a drive that can take the assignment now
-/// is preferred over one that must wait before it leaves its slot: otherwise
-/// the first drive in config order would wait and leave the partition
-/// unserved. Among those, one whose recorded slot already matches is
-/// preferred: another holder would have to leave its slot first. Config
-/// order only breaks ties, and it is the only rank when no packing matches.
+/// one whose packing does not. Choosing the mismatch resets that drive and
+/// parks the drive that has the right bytes. A match is preferred so those
+/// bytes are not repacked for nothing. Among matches, a drive that can take
+/// the assignment now is preferred over one that must wait before it leaves
+/// its slot: otherwise the first drive in config order would wait and leave
+/// the partition unserved. Among those, one whose
+/// recorded slot already matches is preferred: another holder would have to
+/// leave its slot first. Config order only breaks ties, and it is the only
+/// rank when no packing matches.
 fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
     let by_hash: HashMap<H256, PartitionAssignment> = inputs
         .assignments
@@ -262,7 +267,7 @@ fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
             && let Some(new) = by_hash.get(&h)
         {
             first.entry(h).or_insert(i);
-            if recorded_packing(p) != Some(new.packing) {
+            if p.recorded_packing() != Some(new.packing) {
                 continue;
             }
             matching.entry(h).or_insert(i);
@@ -280,25 +285,16 @@ fn first_holders(inputs: &VerdictInputs<'_>) -> HashMap<H256, usize> {
     first
 }
 
-/// Packing the file records. Absent iterations are not a packing.
-fn recorded_packing(
-    params: &PackingParams,
-) -> Option<irys_types::partition_packing::PartitionPacking> {
-    params.entropy_packing_iterations.map(|iterations| {
-        irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations }
-    })
-}
-
 /// The file records an assignment installed after the epoch judged here.
 ///
-/// A drive that records `new`'s partition on another ledger slot with such
-/// a record waits for a later epoch. Only leaving a ledger slot waits. A
-/// drive that records capacity and is given a ledger slot by an older epoch
-/// takes it: a reorg made that epoch canonical again, the slot is this
-/// drive's on that chain, and gaining a slot destroys nothing (data is
-/// written over entropy only where data goes). Leaving would relabel and
-/// repack the slot's data, so it is held back. Foreign genesis files are
-/// refused before verdicts are computed.
+/// A drive that records `new`'s partition on another ledger slot, or with
+/// another packing, waits for a later epoch when this is true. Leaving a
+/// ledger slot or changing packing waits. A drive that records capacity and
+/// is given a ledger slot by an older epoch takes it: a reorg made that
+/// epoch canonical again, the slot is this drive's on that chain, and
+/// gaining a slot destroys nothing (data is written over entropy only where
+/// data goes). Leaving would relabel and repack the slot's data, so it is
+/// held back. Foreign genesis files are refused before verdicts are computed.
 fn recorded_newer(inputs: &VerdictInputs<'_>, p: &PackingParams) -> bool {
     p.trusted_assigned_height()
         .is_some_and(|h| h > inputs.epoch_height)
@@ -417,7 +413,7 @@ fn classify(
         // The bytes were packed for another packing. Taking the assignment
         // wipes them, so the same waits as a slot exit apply, whatever the
         // ledger and slot.
-        if recorded_packing(p) != Some(new.packing) {
+        if p.recorded_packing() != Some(new.packing) {
             if recorded_newer {
                 return Classified::wait(WaitReason::RecordedNewerThanEpoch(hash));
             }
@@ -626,7 +622,9 @@ pub fn read_startup_drives(
 /// applied where open accepts it: a `Keep`, or a non-replacing `Reset` on a
 /// drive with no packing file. Other drives stay parked because open refuses
 /// an assignment the file does not record (a file with no partition records
-/// none). Panics where startup would fail.
+/// none). This judges the raw files. A file with no iterations does not
+/// match, so it stays parked; open fills that count later. Panics where
+/// startup would fail.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn startup_storage_module_infos(
     snapshot: &crate::EpochSnapshot,
@@ -1115,7 +1113,10 @@ mod tests {
         );
         assert_eq!(
             d[0].verdict.reason(),
-            format!("recorded partition {} is newer than the epoch", h(1))
+            format!(
+                "recorded partition {} is newer than the epoch; it cannot leave its slot or change its packing",
+                h(1)
+            )
         );
         assert_eq!(d[0].action, DriveAction::Idle);
         assert!(!d[0].stamp_v2);
@@ -1145,7 +1146,7 @@ mod tests {
         assert_eq!(
             d[0].verdict.reason(),
             format!(
-                "recorded partition {} has no trusted assigned height; it cannot leave its slot out of sync or prove release",
+                "recorded partition {} has no trusted assigned height; it cannot leave its slot or change its packing out of sync or prove release",
                 h(1)
             )
         );
@@ -1164,7 +1165,10 @@ mod tests {
         );
         assert_eq!(
             d[0].verdict.reason(),
-            format!("recorded partition {} is newer than the epoch", h(1))
+            format!(
+                "recorded partition {} is newer than the epoch; it cannot leave its slot or change its packing",
+                h(1)
+            )
         );
     }
 
@@ -1603,8 +1607,61 @@ mod tests {
         assert!(unplaced.is_empty());
     }
 
-    /// A packing match that must wait still beats a mismatch that could reset now.
-    /// Wiping the mismatch would throw away the only drive that has the right entropy.
+    /// No drive has the assignment's packing. Config order chooses the reset.
+    /// The other holder waits. Swapping the drives swaps which file is reset,
+    /// and the first drive in the slice is still the one that resets.
+    #[test]
+    fn config_order_resets_the_first_mismatch_when_none_match() {
+        let earlier = with_iterations(
+            v2(1, Some(DataLedger::Publish), Some(0), 50),
+            legacy_iterations() + 1,
+        );
+        let later = with_iterations(
+            v2(1, Some(DataLedger::Submit), Some(3), 50),
+            legacy_iterations() + 2,
+        );
+        let assigned = [pa(1, Some(DataLedger::Publish), Some(0))];
+        let (d, unplaced) = run(
+            &[drive(0, rec(earlier)), drive(1, rec(later))],
+            &assigned,
+            true,
+        );
+        assert_eq!(
+            d[0].action,
+            DriveAction::Reset {
+                assignment: assigned[0],
+                replaces: true,
+            }
+        );
+        assert_eq!(
+            d[1].verdict,
+            DriveVerdict::Wait(WaitReason::DuplicateHolder(h(1)))
+        );
+        assert_eq!(d[1].action, DriveAction::Idle);
+        assert!(unplaced.is_empty());
+
+        let (swapped, _) = run(
+            &[drive(0, rec(later)), drive(1, rec(earlier))],
+            &assigned,
+            true,
+        );
+        assert_eq!(
+            swapped[0].action,
+            DriveAction::Reset {
+                assignment: assigned[0],
+                replaces: true,
+            }
+        );
+        assert_eq!(
+            swapped[1].verdict,
+            DriveVerdict::Wait(WaitReason::DuplicateHolder(h(1)))
+        );
+        assert_eq!(swapped[1].action, DriveAction::Idle);
+    }
+
+    /// A packing match that must wait still beats a mismatch.
+    /// Choosing the mismatch would reset that drive and park the matching
+    /// one. The match is preferred so the right entropy is not repacked.
     #[test]
     fn waiting_packing_match_beats_a_mismatch() {
         let wrong = with_iterations(
