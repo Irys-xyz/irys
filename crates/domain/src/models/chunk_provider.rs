@@ -235,7 +235,10 @@ impl ChunkProvider {
         let mut read_failures = 0_u64;
         let mut last_read_error: Option<eyre::Report> = None;
         for module in modules {
-            let module_range = match module.get_storage_module_ledger_offsets() {
+            // Captured before the translation. A slot move after this must
+            // not label the new slot's bytes with this ledger range.
+            let token = module.placement_token();
+            let module_range = match token.ledger_range() {
                 Ok(range) => range,
                 Err(error) => {
                     debug!(
@@ -250,7 +253,7 @@ impl ChunkProvider {
             else {
                 continue;
             };
-            let partition_range = match module.make_range_partition_relative(overlap) {
+            let partition_range = match token.partition_range(overlap) {
                 Ok(range) => range,
                 Err(error) => {
                     debug!(
@@ -263,11 +266,27 @@ impl ChunkProvider {
             };
             let start = partition_range.start();
             let end = partition_range.end();
+            // Translation used the slot above. The body read has not started.
+            // A slot move here must not label the new slot with this range.
+            #[cfg(test)]
+            module
+                .wait_if_sync_paused(super::storage_module::SyncPausePoint::AfterLedgerTranslation);
+            if !module.placement_unchanged(&token) {
+                continue;
+            }
             // A one-offset overlap errors when the index names a chunk the disk
             // does not hold. Read that module offset by offset and keep the rest.
-            let mut batch = match module.generate_full_chunks(start, end) {
-                Ok(packed) => Some(packed),
+            let mut batch = match module.generate_full_chunks_for_placement(start, end, &token) {
+                Ok(packed) => {
+                    if !module.placement_unchanged(&token) {
+                        continue;
+                    }
+                    Some(packed)
+                }
                 Err(error) => {
+                    if !module.placement_unchanged(&token) {
+                        continue;
+                    }
                     debug!(
                         error = %error,
                         "chunk span read failed; reading each offset"
@@ -278,6 +297,11 @@ impl ChunkProvider {
             let ledger_start = *module_range.start();
             let mut cursor = start.0;
             loop {
+                // A change after the batch must not label or fill from cache
+                // under the old ledger offsets.
+                if !module.placement_unchanged(&token) {
+                    break;
+                }
                 let partition_offset = PartitionChunkOffset(cursor);
                 let ledger_offset = LedgerChunkOffset::from(ledger_start + u64::from(cursor));
                 // `Could not find chunk bytes on disk` is a hole: the index
@@ -287,7 +311,14 @@ impl ChunkProvider {
                 let packed = if let Some(map) = batch.as_mut() {
                     map.remove(&partition_offset)
                 } else {
-                    match module.generate_full_chunk(partition_offset) {
+                    match module
+                        .generate_full_chunks_for_placement(
+                            partition_offset,
+                            partition_offset,
+                            &token,
+                        )
+                        .map(|mut packed| packed.remove(&partition_offset))
+                    {
                         Ok(chunk) => chunk,
                         Err(error) if missing_on_disk(&error) => {
                             debug!(
@@ -310,6 +341,12 @@ impl ChunkProvider {
                         }
                     }
                 };
+                // The offset read can return an empty map when the placement
+                // changed. That looks like a hole, and a cache hit would
+                // label these ledger offsets with another slot's bytes.
+                if !module.placement_unchanged(&token) {
+                    break;
+                }
                 if let Some(packed) = packed {
                     match unpack_packed(&self.config, &packed) {
                         Ok(unpacked) => {
@@ -1492,6 +1529,55 @@ mod tests {
                 .is_none()
         );
 
+        Ok(())
+    }
+
+    /// The span translates the ledger range, then reads. A same-identity slot
+    /// move in that gap must not return the old slot's bytes under the old
+    /// ledger offset.
+    #[test]
+    fn a_slot_move_between_span_translation_and_the_read_returns_nothing() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("span-slot-move", 8);
+        let sm = assigned(&config, 0, 0, "hdd0", 8);
+        let (tx, bytes) = one_chunk(&config, 1);
+        pack_entropy(&sm, &config, 0);
+        index_one(&sm, &tx, 0);
+        write_one(&sm, &tx, &bytes);
+        sm.sync_pending_chunks()?;
+        let sm = Arc::new(sm);
+        let before = sm.partition_assignment().expect("assigned");
+        sm.pause_next_sync_at(
+            crate::models::storage_module::SyncPausePoint::AfterLedgerTranslation,
+        );
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
+        let reading = Arc::clone(&sm);
+        let span = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let span = provider.get_unpacked_chunks_by_ledger_span(
+                    DataLedger::Publish,
+                    LedgerChunkOffset::from(0),
+                    LedgerChunkOffset::from(0),
+                );
+                let _ = tx.send(span);
+            });
+            assert!(
+                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "span did not pause after the ledger translation"
+            );
+            let mut moved = before;
+            moved.slot_index = Some(1);
+            assert_eq!(moved.entropy_identity(), before.entropy_identity());
+            reading.set_memory_assignment(Some(moved));
+            reading.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("span finished")
+        })?;
+        eyre::ensure!(
+            span.is_empty(),
+            "a slot move between translation and the read returned {span:?}"
+        );
         Ok(())
     }
 

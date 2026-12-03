@@ -619,7 +619,7 @@ fn fill_submit_misses(
                             storage_module.id = module.id,
                             partition.offset = %place,
                             ?error,
-                            "Submit module body read failed; skipping module"
+                            "Submit module body was not read; skipping module"
                         );
                         skip_module = true;
                         break;

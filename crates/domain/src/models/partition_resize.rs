@@ -79,16 +79,30 @@ impl StorageModule {
             chunks > 0 && chunks <= self.config.consensus.num_chunks_in_partition,
             "invalid logical partition size"
         );
-        self.canonical_partition_chunks
-            .store(chunks, Ordering::Release);
         let retained = self.retained_chunks.load(Ordering::Acquire);
         let bound = chunks.min(retained);
+        // Unchanged widths are the hot path: two atomics, no assignment lock.
+        if self.canonical_partition_chunks.load(Ordering::Acquire) == chunks
+            && self.partition_chunks.load(Ordering::Acquire) == bound
+        {
+            return Ok(());
+        }
+        // The write lock covers the swap and the bump. A reader that holds
+        // the read lock sees either the old pair or the new pair, never a
+        // new width at the old generation.
+        let mut placement = self.placement.write().unwrap();
+        let canonical_prev = self
+            .canonical_partition_chunks
+            .swap(chunks, Ordering::AcqRel);
         let previous = self.partition_chunks.swap(bound, Ordering::AcqRel);
         if bound > previous {
             // A branch without the activation became canonical. The suffix
             // hidden by the smaller bound was never packed; the storage-module
             // service picks it up with `take_regrown_suffix`.
             self.regrown_from.fetch_min(previous, Ordering::AcqRel);
+        }
+        if canonical_prev != chunks || previous != bound {
+            placement.bump();
         }
         Ok(())
     }
