@@ -9295,7 +9295,8 @@ impl StorageModule {
     /// The rows are computed for the assignment and placement generation
     /// captured at the start. The commit holds the placement read lock and
     /// writes only when both are still current. A mismatch, including
-    /// `None`, drops the rows and returns `Ok`. This path does not take
+    /// `None`, drops the rows and returns an error. `Ok` would tell the
+    /// caller the index is complete. This path does not take
     /// `sync_in_progress`.
     pub fn index_transaction_data_in(
         &self,
@@ -9333,7 +9334,8 @@ impl StorageModule {
             let current = placement.assignment;
             drop(placement);
             self.note_registration_dropped(captured, current);
-            return Ok(());
+            // The caller must not treat a dropped commit as a finished index.
+            return Err(eyre::eyre!("placement changed before the index commit"));
         }
 
         // The read lock is still held. A rollback that needs the write lock
@@ -14869,7 +14871,11 @@ mod tests {
                 if !(dropped.reset_finished_while_paused
                     && dropped.rows.is_empty()
                     && storage.partition_assignment().is_none()
-                    && dropped.registration_drops == 1)
+                    && dropped.registration_drops == 1
+                    && dropped
+                        .index_error
+                        .as_deref()
+                        .is_some_and(placement_change_error))
                 {
                     case_errors.push(format!(
                         "unassign: {dropped:?} assignment={:?}",
@@ -14882,6 +14888,7 @@ mod tests {
                 let kept = race_registration(&storage, Some(original), height, "same-slot")?;
                 if !(kept.reset_finished_while_paused
                     && kept.rows.is_present()
+                    && kept.index_error.is_none()
                     && storage.partition_assignment() == Some(original)
                     && kept.registration_drops == dropped.registration_drops)
                 {
@@ -14893,7 +14900,11 @@ mod tests {
                 if !(moved.reset_finished_while_paused
                     && moved.rows.is_empty()
                     && storage.partition_assignment() == Some(other_slot)
-                    && moved.registration_drops == kept.registration_drops + 1)
+                    && moved.registration_drops == kept.registration_drops + 1
+                    && moved
+                        .index_error
+                        .as_deref()
+                        .is_some_and(placement_change_error))
                 {
                     case_errors.push(format!(
                         "other-slot: {moved:?} assignment={:?}",
@@ -14908,7 +14919,11 @@ mod tests {
                 if !(expired.reset_finished_while_paused
                     && expired.rows.is_empty()
                     && storage.partition_assignment() == Some(capacity)
-                    && expired.registration_drops == moved.registration_drops + 1)
+                    && expired.registration_drops == moved.registration_drops + 1
+                    && expired
+                        .index_error
+                        .as_deref()
+                        .is_some_and(placement_change_error))
                 {
                     case_errors.push(format!(
                         "expiry-capacity: {expired:?} assignment={:?}",
@@ -14990,9 +15005,14 @@ mod tests {
                         "rollback changed the assignment"
                     );
                     storage.release_registration_pause();
-                    result_rx
+                    let indexed = result_rx
                         .recv_timeout(Duration::from_secs(5))
-                        .map_err(|_| eyre::eyre!("registration did not finish after release"))??;
+                        .map_err(|_| eyre::eyre!("registration did not finish after release"))?;
+                    let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
+                    eyre::ensure!(
+                        placement_change_error(&message),
+                        "in-flight registration after rollback returned {message:?}"
+                    );
                     Ok(())
                 })?;
                 let restored = registration_rows(&storage)?;
@@ -17219,6 +17239,8 @@ mod tests {
         rows: RegistrationRows,
         reset_finished_while_paused: bool,
         registration_drops: u64,
+        /// `Some` when the registration returned an error the caller can see.
+        index_error: Option<String>,
     }
 
     impl std::fmt::Debug for RaceOutcome {
@@ -17231,8 +17253,13 @@ mod tests {
                     &self.reset_finished_while_paused,
                 )
                 .field("registration_drops", &self.registration_drops)
+                .field("index_error", &self.index_error)
                 .finish()
         }
+    }
+
+    fn placement_change_error(error: &str) -> bool {
+        error.contains("placement changed before the index commit")
     }
 
     fn registration_rows(storage: &StorageModule) -> eyre::Result<RegistrationRows> {
@@ -17292,48 +17319,53 @@ mod tests {
     ) -> eyre::Result<RaceOutcome> {
         storage.pause_next_registration_at(RegistrationPausePoint::AfterRowsComputed);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
-        let reset_finished_while_paused = std::thread::scope(|scope| -> eyre::Result<bool> {
-            struct ReleasePause<'a>(&'a StorageModule);
-            impl Drop for ReleasePause<'_> {
-                fn drop(&mut self) {
-                    self.0.release_registration_pause();
+        let (reset_finished_while_paused, index_error) =
+            std::thread::scope(|scope| -> eyre::Result<(bool, Option<String>)> {
+                struct ReleasePause<'a>(&'a StorageModule);
+                impl Drop for ReleasePause<'_> {
+                    fn drop(&mut self) {
+                        self.0.release_registration_pause();
+                    }
                 }
-            }
-            let _release = ReleasePause(storage);
-            scope.spawn(|| {
-                let result = index_one(storage, 1);
-                let _ = result_tx.send(result);
-            });
-            eyre::ensure!(
-                storage.wait_for_registration_pause(Duration::from_secs(5)),
-                "registration did not pause after computing its rows"
-            );
-            let (reset_tx, reset_rx) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let result = storage.reset_with_assignment(next, update_height);
-                let _ = reset_tx.send(result);
-            });
-            let finished = reset_rx.recv_timeout(Duration::from_secs(5));
-            let reset_finished_while_paused = match &finished {
-                Ok(Ok(_)) => true,
-                Ok(Err(err)) => eyre::bail!("reset failed while registration was paused: {err}"),
-                Err(_) => false,
-            };
-            storage.release_registration_pause();
-            result_rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| eyre::eyre!("registration did not finish after release"))??;
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished {
-                reset_rx
+                let _release = ReleasePause(storage);
+                scope.spawn(|| {
+                    let result = index_one(storage, 1);
+                    let _ = result_tx.send(result);
+                });
+                eyre::ensure!(
+                    storage.wait_for_registration_pause(Duration::from_secs(5)),
+                    "registration did not pause after computing its rows"
+                );
+                let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let result = storage.reset_with_assignment(next, update_height);
+                    let _ = reset_tx.send(result);
+                });
+                let finished = reset_rx.recv_timeout(Duration::from_secs(5));
+                let reset_finished_while_paused = match &finished {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(err)) => {
+                        eyre::bail!("reset failed while registration was paused: {err}")
+                    }
+                    Err(_) => false,
+                };
+                storage.release_registration_pause();
+                let indexed = result_rx
                     .recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| eyre::eyre!("reset did not finish after release"))??;
-            }
-            Ok(reset_finished_while_paused)
-        })?;
+                    .map_err(|_| eyre::eyre!("registration did not finish after release"))?;
+                let index_error = indexed.err().map(|err| err.to_string());
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished {
+                    reset_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| eyre::eyre!("reset did not finish after release"))??;
+                }
+                Ok((reset_finished_while_paused, index_error))
+            })?;
         Ok(RaceOutcome {
             rows: registration_rows(storage)?,
             reset_finished_while_paused,
             registration_drops: storage.registration_drops.load(Ordering::SeqCst),
+            index_error,
         })
     }
 
