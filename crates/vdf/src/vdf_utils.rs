@@ -15,9 +15,9 @@ use tokio::time::{Duration, timeout};
 pub const VDF_FAST_FORWARD_CHANNEL_CAPACITY: usize = 4_096;
 
 /// Shared re-anchor generation + buffer-suspect flag (FF senders, `run_vdf`,
-/// block-tree gate, recall-range validation). Generation bumps on applied heal;
-/// suspect is set while a heal is pending/running. Also records whether
-/// `run_vdf` stopped because the node is shutting down.
+/// block-tree gate). Generation bumps on applied heal; suspect is set while a
+/// heal is pending/running. Also records whether `run_vdf` stopped because the
+/// node is shutting down.
 #[derive(Debug, Clone)]
 pub struct ReanchorSignals {
     generation: Arc<AtomicU64>,
@@ -121,6 +121,48 @@ impl VdfFastForwardSender {
         send_timeout: Duration,
         captured_generation: u64,
     ) -> eyre::Result<()> {
+        self.send_batch_with_provenance(
+            start_step_number,
+            prev_step,
+            steps,
+            true,
+            send_timeout,
+            captured_generation,
+        )
+        .await
+    }
+
+    /// Replay a trusted-sync step batch imported without local VDF hashing.
+    /// Steps are marked `verified = false` so full validation never reuses
+    /// them on the buffer fast path without recomputing.
+    pub async fn send_trusted_batch(
+        &self,
+        start_step_number: u64,
+        prev_step: H256,
+        steps: &[H256],
+        send_timeout: Duration,
+        captured_generation: u64,
+    ) -> eyre::Result<()> {
+        self.send_batch_with_provenance(
+            start_step_number,
+            prev_step,
+            steps,
+            false,
+            send_timeout,
+            captured_generation,
+        )
+        .await
+    }
+
+    async fn send_batch_with_provenance(
+        &self,
+        start_step_number: u64,
+        prev_step: H256,
+        steps: &[H256],
+        verified: bool,
+        send_timeout: Duration,
+        captured_generation: u64,
+    ) -> eyre::Result<()> {
         let current = self.signals.generation();
         if current != captured_generation {
             return Err(VdfReanchorGenerationChanged {
@@ -133,6 +175,7 @@ impl VdfFastForwardSender {
             start_step_number,
             prev_step,
             steps,
+            verified,
             &self.sender,
             &self.signals,
             captured_generation,
@@ -217,6 +260,7 @@ pub(crate) async fn fast_forward_validated_steps(
     start_step_number: u64,
     prev_step: H256,
     steps: &[H256],
+    verified: bool,
     vdf_fast_forward_sender: &Sender<Traced<VdfStep>>,
     signals: &ReanchorSignals,
     generation: u64,
@@ -235,7 +279,8 @@ pub(crate) async fn fast_forward_validated_steps(
             vdf_fast_forward_sender.send(Traced::new(VdfStep {
                 step: *hash,
                 global_step_number: start_step_number + i as u64,
-                prev_step: Some(expected_prev),
+                prev_step: expected_prev,
+                verified,
                 generation,
             })),
         )
@@ -352,7 +397,8 @@ mod tests {
         let (first, _span) = rx.recv().await.expect("first step").into_parts();
         assert_eq!(first.global_step_number, 10);
         assert_eq!(first.step, steps[0]);
-        assert_eq!(first.prev_step, Some(batch_prev));
+        assert_eq!(first.prev_step, batch_prev);
+        assert!(first.verified);
         assert_eq!(
             first.generation, captured,
             "steps carry the captured generation"
@@ -360,7 +406,8 @@ mod tests {
         let (second, _span) = rx.recv().await.expect("second step").into_parts();
         assert_eq!(second.global_step_number, 11);
         assert_eq!(second.step, steps[1]);
-        assert_eq!(second.prev_step, Some(steps[0]));
+        assert_eq!(second.prev_step, steps[0]);
+        assert!(second.verified);
         assert_eq!(
             second.generation, captured,
             "steps carry the captured generation"

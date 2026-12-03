@@ -1,9 +1,7 @@
 use crate::{
     StorageModuleServiceMessage,
     block_migration_service::BlockMigrationService,
-    block_validation::{
-        PreValidationError, build_fork_local_step_window, resolve_header_tree_or_db,
-    },
+    block_validation::PreValidationError,
     chunk_ingress_service::ChunkIngressMessage,
     mempool_service::MempoolServiceMessage,
     metrics,
@@ -1673,9 +1671,14 @@ impl BlockTreeServiceInner {
         let capacity = u64::try_from(calc_capacity(&self.config)).expect("capacity fits in u64");
         let want_start = c_step.saturating_sub(capacity.saturating_sub(1)).max(1);
         let block_tree_guard = BlockTreeReadGuard::new(Arc::clone(&self.cache));
-        let resolve = |hash: &H256| resolve_header_tree_or_db(&block_tree_guard, &self.db, hash);
-        let Some(window) = build_fork_local_step_window(canonical_tip, want_start, c_step, resolve)
-        else {
+        let Some(window) = crate::block_validation::build_fork_local_step_window_from_tree_or_db(
+            canonical_tip,
+            want_start,
+            c_step,
+            &block_tree_guard,
+            &self.db,
+            None,
+        ) else {
             warn!(
                 c_step,
                 want_start,

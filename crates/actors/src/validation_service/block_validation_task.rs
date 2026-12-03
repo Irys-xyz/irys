@@ -24,8 +24,8 @@
 use crate::block_tree_service::ValidationResult;
 use crate::block_validation::{
     RecallRangeError, SubmitPayloadError, ValidationCancelReason, ValidationError,
-    commitment_txs_are_valid, data_txs_are_valid, poa_is_valid, recall_recall_range_is_valid,
-    shadow_transactions_are_valid, submit_payload_to_reth,
+    commitment_txs_are_valid, data_txs_are_valid, poa_is_valid, shadow_transactions_are_valid,
+    submit_payload_to_reth,
 };
 use crate::metrics;
 use crate::validation_service::ValidationServiceInner;
@@ -649,11 +649,12 @@ impl BlockValidationTask {
         let recall_captures = Arc::clone(&stage_captures);
         let recall_task = async move {
             let started = Instant::now();
-            let outcome = recall_recall_range_is_valid(
+            let outcome = crate::block_validation::recall_recall_range_is_valid_with_cache(
                 block,
                 geometry,
                 &self.service_inner.block_tree_guard,
                 &self.service_inner.db,
+                Some(Arc::clone(&self.service_inner.recall_window_cache)),
             )
             .await;
             metrics::record_validation_stage_duration_ms(
@@ -665,7 +666,7 @@ impl BlockValidationTask {
                 Err(RecallRangeError::StepsUnavailable(err)) => {
                     tracing::warn!(
                         custom.error = ?err,
-                        "recall range validation: local VDF steps unavailable (soft internal)"
+                        "recall range validation: ancestry step window unavailable (soft internal)"
                     );
                     ValidationError::RecallRangeStepsUnavailable(err.to_string()).into()
                 }

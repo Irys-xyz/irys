@@ -12,7 +12,7 @@
 //!     results of a child block.
 use crate::{
     block_tree_service::{BlockStateUpdated, ReorgEvent, ValidationResult},
-    block_validation::{ValidationCancelReason, ValidationError},
+    block_validation::{RecallWindowCache, ValidationCancelReason, ValidationError},
     mempool_guard::MempoolReadGuard,
     metrics,
     services::ServiceSenders,
@@ -28,7 +28,9 @@ use irys_types::{
     BlockHash, Config, IrysBlockHeader, SealedBlock, SendTraced as _, TokioServiceHandle, Traced,
 };
 use irys_vdf::ReanchorSignals;
-use irys_vdf::state::{VdfStateReadonly, vdf_step_batch_is_valid};
+use irys_vdf::state::{
+    CancelEnum, VdfStateReadonly, WaitForStepError, batch_prev_seed, vdf_step_batch_is_valid,
+};
 use irys_vdf::verify::is_seed_data_valid;
 use reth::tasks::shutdown::Shutdown;
 use std::sync::{
@@ -145,6 +147,44 @@ pub(crate) fn block_tree_absence_reason(
     }
 }
 
+/// Returns `true` when `block` belongs to a competing VDF branch whose
+/// ancestor in `block_tree` overlaps and disagrees with the local `vdf_state`
+/// buffer. Such ancestors intentionally skipped fast-forwarding onto the
+/// local buffer, so Stage A waiting for `vdf_state` to reach
+/// `prev_output_step_number` would stall indefinitely on non-mining or
+/// boundary-gated nodes.
+fn has_diverged_vdf_ancestor(
+    block_tree_guard: &BlockTreeReadGuard,
+    vdf_state: &VdfStateReadonly,
+    block: &IrysBlockHeader,
+) -> bool {
+    let local_step = vdf_state.current_step();
+    if local_step == 0 {
+        return false;
+    }
+    let overlapping_ancestor = {
+        let tree = block_tree_guard.read();
+        let mut cursor_hash = block.previous_block_hash;
+        let mut found = None;
+        while let Some(ancestor) = tree.get_block(&cursor_hash) {
+            let info = &ancestor.vdf_limiter_info;
+            let first_step = info.first_step_number();
+            if first_step <= local_step {
+                found = Some((info.prev_output, first_step, info.steps.0.clone()));
+                break;
+            }
+            if ancestor.height == 0 {
+                break;
+            }
+            cursor_hash = ancestor.previous_block_hash;
+        }
+        found
+    };
+    overlapping_ancestor.is_some_and(|(prev_output, first_step, steps)| {
+        !vdf_state.matches_local_overlap(prev_output, first_step, &steps)
+    })
+}
+
 /// Stage A: wait until the local VDF has the parent's last step.
 ///
 /// When a parent fails VDF validation, it and its children leave the block
@@ -155,7 +195,10 @@ pub(crate) fn block_tree_absence_reason(
 /// before the wait, and when the wait ends with an error (the validation
 /// service fires `cancel` when the running task's block or parent leaves the
 /// tree). For a block and parent still in the tree, the wait result is
-/// unchanged.
+/// unchanged — except when the block's ancestry in `block_tree` has already
+/// diverged from the local VDF buffer (a competing VDF branch whose parent
+/// skipped fast-forward), in which case waiting on the local buffer would
+/// stall and panic on non-mining or boundary-gated nodes.
 pub(crate) async fn wait_for_parent_last_step(
     block_tree_guard: &BlockTreeReadGuard,
     vdf_state: &VdfStateReadonly,
@@ -168,6 +211,17 @@ pub(crate) async fn wait_for_parent_last_step(
         return Err(VdfTaskLeftBlockTree { reason }.into());
     }
     let prev_output_step_number = block.vdf_limiter_info.first_step_number().saturating_sub(1);
+    if vdf_state.current_step() < prev_output_step_number
+        && has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block)
+    {
+        debug!(
+            block.hash = %block.block_hash,
+            vdf.prev_output_step_number = prev_output_step_number,
+            vdf.local_step = vdf_state.current_step(),
+            "Stage A: skipping local VDF wait for child on a diverged competing VDF branch"
+        );
+        return Ok(());
+    }
     let wait_result = vdf_state
         .wait_for_step_or_suspect(
             prev_output_step_number,
@@ -341,7 +395,7 @@ pub(crate) struct ValidationServiceInner {
     /// the block-discovery pool: a task here is a whole VDF step (~1s of
     /// hashing), and rayon has no priority lanes, so prevalidation jobs
     /// injected into a shared pool would wait behind an in-flight batch.
-    pub(crate) pool: rayon::ThreadPool,
+    pub(crate) pool: Arc<rayon::ThreadPool>,
     /// Execution payload provider for shadow transaction validation
     pub(crate) execution_payload_provider: ExecutionPayloadCache,
     /// Toggle to enable/disable validation message processing
@@ -354,6 +408,9 @@ pub(crate) struct ValidationServiceInner {
     /// The node's block reward curve, shared with block production and
     /// prevalidation.
     pub(crate) reward_curve: Arc<HalvingCurve>,
+    /// Bounded hash-keyed cache of fork-local VDF recall windows so consecutive
+    /// blocks on any branch extend their parent's prefix in O(1) without MDBX.
+    pub(crate) recall_window_cache: Arc<RecallWindowCache>,
 }
 
 impl ValidationService {
@@ -395,7 +452,7 @@ impl ValidationService {
                     reorg_rx,
                     block_state_rx,
                     inner: Arc::new(ValidationServiceInner {
-                        pool: irys_vdf::build_verification_pool(&config.vdf),
+                        pool: Arc::new(irys_vdf::build_verification_pool(&config.vdf)),
                         block_index_guard,
                         vdf_state: vdf_state_readonly,
                         config,
@@ -409,6 +466,7 @@ impl ValidationService {
                         validation_enabled: validation_enabled_clone,
                         chain_sync_state,
                         reward_curve,
+                        recall_window_cache: Arc::new(RecallWindowCache::new()),
                     }),
                 };
 
@@ -1205,156 +1263,22 @@ impl ValidationServiceInner {
             .await?;
         }
 
-        // Stage C/D: validate VDF steps in bounded batches and fast-forward
-        // each validated prefix immediately.
-        // Only fast-forward validated steps into the local VDF buffer (and wait for
-        // local catch-up) when this block's predecessor AND every overlapping step
-        // already in the buffer match. Re-checked before each batch and before
-        // `WaitFinalCatchUp` so a buffer that advanced onto a competing branch
-        // across a reset boundary (sharing `prev_output` at the boundary step) does
-        // not attempt a rejected cross-branch splice or stall `WaitFinalCatchUp`.
-        let mut fast_forwarded_all_batches = true;
-
-        let total_batches = vdf_info.steps.len().div_ceil(validation_batch_size);
-        for (batch_index, batch_steps) in vdf_info.steps.0.chunks(validation_batch_size).enumerate()
-        {
-            let batch_start_index = batch_index * validation_batch_size;
-            let batch_start_step_number = first_step_number + batch_start_index as u64;
-            let batch_end_step_number = batch_start_step_number + batch_steps.len() as u64 - 1;
-            let batch_prev_seed = if batch_start_index == 0 {
-                vdf_info.prev_output
-            } else {
-                vdf_info.steps[batch_start_index - 1]
-            };
-
-            record_vdf_task_progress(&stage_signal, &progress_signal, VdfTaskStage::ValidateBatch);
-            if skip_vdf_validation {
-                debug!(
-                    stage = VdfTaskStage::ValidateBatch.as_str(),
-                    vdf.batch_index = batch_index + 1,
-                    vdf.total_batches = total_batches,
-                    vdf.batch_start_step = batch_start_step_number,
-                    vdf.batch_end_step = batch_end_step_number,
-                    "ensure_vdf_is_valid: skipping VDF batch validation"
-                );
-            } else {
-                info!(
-                    stage = VdfTaskStage::ValidateBatch.as_str(),
-                    vdf.batch_index = batch_index + 1,
-                    vdf.total_batches = total_batches,
-                    vdf.batch_start_step = batch_start_step_number,
-                    vdf.batch_end_step = batch_end_step_number,
-                    "ensure_vdf_is_valid: validating VDF batch"
-                );
-
-                let batch_range = batch_start_index..batch_start_index + batch_steps.len();
-                let is_final_batch = batch_end_step_number == vdf_info.global_step_number;
-                let vdf_info_for_batch = Arc::clone(&vdf_info);
-                let vdf_state_for_batch = self.vdf_state.clone();
-                let vdf_config_for_batch = vdf_config.clone();
-                let this_inner = Arc::clone(&self);
-                let cancel_for_blocking = Arc::clone(&cancel);
-                run_on_verification_pool(&self.pool, VdfTaskStage::ValidateBatch, move || {
-                    vdf_step_batch_is_valid(
-                        &this_inner.pool,
-                        &vdf_info_for_batch,
-                        &vdf_config_for_batch,
-                        &vdf_state_for_batch,
-                        batch_range,
-                        is_final_batch,
-                        cancel_for_blocking,
-                    )
-                })
-                .await?;
-            }
-
-            if fast_forwarded_all_batches
-                && self.vdf_state.matches_local_overlap(
-                    prev_output_step_number,
-                    vdf_info.prev_output,
-                    first_step_number,
-                    &vdf_info.steps.0,
-                )
-            {
-                record_vdf_task_progress(
-                    &stage_signal,
-                    &progress_signal,
-                    VdfTaskStage::FastForwardBatch,
-                );
-                debug!(
-                    stage = VdfTaskStage::FastForwardBatch.as_str(),
-                    vdf.batch_index = batch_index + 1,
-                    vdf.total_batches = total_batches,
-                    vdf.batch_end_step = batch_end_step_number,
-                    "ensure_vdf_is_valid: enqueueing validated VDF batch for fast-forward"
-                );
-                vdf_ff
-                    .send_validated_batch(
-                        batch_start_step_number,
-                        batch_prev_seed,
-                        batch_steps,
-                        progress_timeout,
-                        captured_generation,
-                    )
-                    .await?;
-            } else {
-                fast_forwarded_all_batches = false;
-                debug!(
-                    vdf.batch_index = batch_index + 1,
-                    vdf.total_batches = total_batches,
-                    vdf.batch_end_step = batch_end_step_number,
-                    "ensure_vdf_is_valid: skipping fast-forward for block on a competing VDF branch"
-                );
-            }
-        }
-
-        if fast_forwarded_all_batches
-            && self.vdf_state.matches_local_overlap(
-                prev_output_step_number,
-                vdf_info.prev_output,
-                first_step_number,
-                &vdf_info.steps.0,
-            )
-        {
-            record_vdf_task_progress(
-                &stage_signal,
-                &progress_signal,
-                VdfTaskStage::WaitFinalCatchUp,
-            );
-            debug!(
-                stage = VdfTaskStage::WaitFinalCatchUp.as_str(),
-                vdf.global_step_number = vdf_info.global_step_number,
-                "ensure_vdf_is_valid: waiting for fast-forward to reach block end"
-            );
-            let final_wait_started = Instant::now();
-            // Generation-aware wait: if a heal applied after `send_validated_batch`'s
-            // check but before `run_vdf` drained the channel, the batch above was
-            // dropped as stale and this step may never arrive through fast-forward.
-            // Without the watch that race dead-ends — a paused/FF-driven VDF freezes
-            // into the `Stalled` never-mislabel panic, a free-running one keeps the
-            // progress check alive until the live counter walks the whole backlog.
-            // The generation abort routes to the same `VdfReanchorGenerationChanged`
-            // → `Cancelled` requeue lane as the send-side check.
-            //
-            // No block-tree absence check here, unlike Stage A: this block's steps
-            // are already validated and sent to fast-forward, so a `Stalled` wait
-            // means the VDF writer stopped. That is a node fault whether or not the
-            // block is still in the tree, so the stall panics.
-            let final_wait_result = self
-                .vdf_state
-                .wait_for_step_or_reanchor(
-                    vdf_info.global_step_number,
-                    Arc::clone(&cancel),
-                    progress_timeout,
-                    &self.service_senders.vdf_reanchor_signals,
-                    captured_generation,
-                )
-                .await;
-            metrics::record_vdf_step_wait_duration_ms(
-                final_wait_started.elapsed().as_secs_f64() * 1000.0,
-            );
-            final_wait_result?;
-        }
+        validate_and_fast_forward_vdf_batches(
+            &self.pool,
+            &self.vdf_state,
+            &vdf_config,
+            vdf_info,
+            &vdf_ff,
+            &self.service_senders.vdf_reanchor_signals,
+            captured_generation,
+            validation_batch_size,
+            progress_timeout,
+            skip_vdf_validation,
+            cancel,
+            &stage_signal,
+            &progress_signal,
+        )
+        .await?;
 
         // Write completed_at before the stage atomic so a watchdog reading
         // stage == Completed is guaranteed to find completed_at = Some(_).
@@ -1366,11 +1290,218 @@ impl ValidationServiceInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         record_vdf_task_progress(&stage_signal, &progress_signal, VdfTaskStage::Completed);
         info!(
-            vdf.global_step_number = vdf_info.global_step_number,
+            vdf.global_step_number = block.vdf_limiter_info.global_step_number,
             "ensure_vdf_is_valid: completed successfully"
         );
         Ok(())
     }
+}
+
+/// Stage C/D + `WaitFinalCatchUp` + final generation/cancellation checks for
+/// [`ValidationServiceInner::ensure_vdf_is_valid`]. Extracted so the full
+/// competing-branch skip, generation-recheck, and cancellation paths can be
+/// unit-tested directly without spinning up Reth/Mempool services.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors ensure_vdf_is_valid's Stage C/D state without coupling to ValidationServiceInner"
+)]
+async fn validate_and_fast_forward_vdf_batches(
+    pool: &Arc<rayon::ThreadPool>,
+    vdf_state: &VdfStateReadonly,
+    vdf_config: &irys_types::VdfConfig,
+    vdf_info: Arc<irys_types::VDFLimiterInfo>,
+    vdf_ff: &irys_vdf::VdfFastForwardSender,
+    reanchor_signals: &ReanchorSignals,
+    captured_generation: u64,
+    validation_batch_size: usize,
+    progress_timeout: Duration,
+    skip_vdf_validation: bool,
+    cancel: Arc<AtomicU8>,
+    stage_signal: &Arc<AtomicU8>,
+    progress_signal: &Arc<Mutex<Instant>>,
+) -> eyre::Result<()> {
+    let first_step_number = vdf_info.first_step_number();
+    // Stage C/D: validate VDF steps in bounded batches and fast-forward
+    // each validated prefix immediately.
+    // Only fast-forward validated steps into the local VDF buffer (and wait for
+    // local catch-up) when this block's predecessor AND every overlapping step
+    // already in the buffer match. Re-checked before each batch and before
+    // `WaitFinalCatchUp` so a buffer that advanced onto a competing branch
+    // across a reset boundary (sharing `prev_output` at the boundary step) does
+    // not attempt a rejected cross-branch splice or stall `WaitFinalCatchUp`.
+    let mut fast_forwarded_all_batches = true;
+
+    let total_batches = vdf_info.steps.len().div_ceil(validation_batch_size);
+    for (batch_index, batch_steps) in vdf_info.steps.0.chunks(validation_batch_size).enumerate() {
+        let batch_start_index = batch_index * validation_batch_size;
+        let batch_start_step_number = first_step_number + batch_start_index as u64;
+        let batch_end_step_number = batch_start_step_number + batch_steps.len() as u64 - 1;
+        let batch_prev_seed = batch_prev_seed(&vdf_info, batch_start_index);
+
+        record_vdf_task_progress(stage_signal, progress_signal, VdfTaskStage::ValidateBatch);
+        if skip_vdf_validation {
+            debug!(
+                stage = VdfTaskStage::ValidateBatch.as_str(),
+                vdf.batch_index = batch_index + 1,
+                vdf.total_batches = total_batches,
+                vdf.batch_start_step = batch_start_step_number,
+                vdf.batch_end_step = batch_end_step_number,
+                "ensure_vdf_is_valid: skipping VDF batch validation"
+            );
+        } else {
+            info!(
+                stage = VdfTaskStage::ValidateBatch.as_str(),
+                vdf.batch_index = batch_index + 1,
+                vdf.total_batches = total_batches,
+                vdf.batch_start_step = batch_start_step_number,
+                vdf.batch_end_step = batch_end_step_number,
+                "ensure_vdf_is_valid: validating VDF batch"
+            );
+
+            let batch_range = batch_start_index..batch_start_index + batch_steps.len();
+            let is_final_batch = batch_end_step_number == vdf_info.global_step_number;
+            let vdf_info_for_batch = Arc::clone(&vdf_info);
+            let vdf_state_for_batch = vdf_state.clone();
+            let vdf_config_for_batch = vdf_config.clone();
+            let pool_for_batch = Arc::clone(pool);
+            let cancel_for_blocking = Arc::clone(&cancel);
+            run_on_verification_pool(pool, VdfTaskStage::ValidateBatch, move || {
+                vdf_step_batch_is_valid(
+                    &pool_for_batch,
+                    &vdf_info_for_batch,
+                    &vdf_config_for_batch,
+                    &vdf_state_for_batch,
+                    batch_range,
+                    is_final_batch,
+                    cancel_for_blocking,
+                )
+            })
+            .await?;
+        }
+
+        // Check overlap only for the current batch (O(batch_len) instead of
+        // rescanning the full block on every batch). Batch 0 additionally
+        // requires contiguity with `stored_last` so a child on a competing
+        // branch whose parent skipped FF does not attempt a gap push; later
+        // batches may sit ahead of `stored_last` while batch 0..k drain.
+        let batch_matches = if batch_index == 0 {
+            vdf_state.matches_local_overlap_contiguous(
+                batch_prev_seed,
+                batch_start_step_number,
+                batch_steps,
+            )
+        } else {
+            vdf_state.matches_local_overlap(batch_prev_seed, batch_start_step_number, batch_steps)
+        };
+        if fast_forwarded_all_batches && batch_matches {
+            record_vdf_task_progress(
+                stage_signal,
+                progress_signal,
+                VdfTaskStage::FastForwardBatch,
+            );
+            debug!(
+                stage = VdfTaskStage::FastForwardBatch.as_str(),
+                vdf.batch_index = batch_index + 1,
+                vdf.total_batches = total_batches,
+                vdf.batch_end_step = batch_end_step_number,
+                "ensure_vdf_is_valid: enqueueing validated VDF batch for fast-forward"
+            );
+            if skip_vdf_validation {
+                vdf_ff
+                    .send_trusted_batch(
+                        batch_start_step_number,
+                        batch_prev_seed,
+                        batch_steps,
+                        progress_timeout,
+                        captured_generation,
+                    )
+                    .await?;
+            } else {
+                vdf_ff
+                    .send_validated_batch(
+                        batch_start_step_number,
+                        batch_prev_seed,
+                        batch_steps,
+                        progress_timeout,
+                        captured_generation,
+                    )
+                    .await?;
+            }
+        } else {
+            fast_forwarded_all_batches = false;
+            debug!(
+                vdf.batch_index = batch_index + 1,
+                vdf.total_batches = total_batches,
+                vdf.batch_end_step = batch_end_step_number,
+                "ensure_vdf_is_valid: skipping fast-forward for block on a competing VDF branch"
+            );
+        }
+    }
+
+    if fast_forwarded_all_batches
+        && vdf_state.matches_local_overlap_contiguous(
+            vdf_info.prev_output,
+            first_step_number,
+            &vdf_info.steps.0,
+        )
+    {
+        record_vdf_task_progress(
+            stage_signal,
+            progress_signal,
+            VdfTaskStage::WaitFinalCatchUp,
+        );
+        debug!(
+            stage = VdfTaskStage::WaitFinalCatchUp.as_str(),
+            vdf.global_step_number = vdf_info.global_step_number,
+            "ensure_vdf_is_valid: waiting for fast-forward to reach block end"
+        );
+        let final_wait_started = Instant::now();
+        // Generation- and branch-aware wait:
+        // - If a heal applied after `send_validated_batch`'s check but before
+        //   `run_vdf` drained the channel, the batch above was dropped as stale;
+        //   the generation watch aborts with `VdfReanchorGenerationChanged` so
+        //   the task requeues.
+        // - If `run_vdf` advanced onto a competing branch before draining our
+        //   queued batch, `store_step_chained` refuses to splice it onto the
+        //   diverged tail without bumping generation; re-checking overlap in
+        //   `wait_for_step_or_reanchor_on_branch` exits cleanly instead of
+        //   stalling into a never-mislabel panic.
+        // - If the VDF writer actually stopped while still on our branch, the
+        //   stall timeout still fires and panics as a node fault.
+        let final_wait_result = vdf_state
+            .wait_for_step_or_reanchor_on_branch(
+                vdf_info.global_step_number,
+                Arc::clone(&cancel),
+                progress_timeout,
+                reanchor_signals,
+                captured_generation,
+                vdf_info.prev_output,
+                first_step_number,
+                &vdf_info.steps.0,
+            )
+            .await;
+        metrics::record_vdf_step_wait_duration_ms(
+            final_wait_started.elapsed().as_secs_f64() * 1000.0,
+        );
+        final_wait_result?;
+    }
+
+    // Enforce final cancellation and re-anchor generation checks on every
+    // exit path (including when `WaitFinalCatchUp` was skipped because a
+    // mid-validation heal or competing branch flipped `matches_local_overlap`
+    // to `false`).
+    if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
+        return Err(WaitForStepError::Cancelled.into());
+    }
+    let current_generation = reanchor_signals.generation();
+    if current_generation != captured_generation {
+        return Err(irys_vdf::VdfReanchorGenerationChanged {
+            captured: captured_generation,
+            current: current_generation,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Handle broadcast channel receive results
@@ -1396,9 +1527,9 @@ fn handle_broadcast_recv<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::{H256, H256List, NodeConfig, U256, VDFLimiterInfo};
+    use irys_types::{H256, H256List, NodeConfig, VDFLimiterInfo};
+    use irys_vdf::VdfStep;
     use irys_vdf::state::{CancelEnum, test_helpers::mocked_vdf_service};
-    use irys_vdf::{VdfStep, step_number_to_salt_number, vdf_sha};
 
     /// `ValidateSeeds` and `ValidateBatch` are watched by the 15s stage clock.
     /// That clock must measure the check, so neither stage may wait on the
@@ -1516,7 +1647,9 @@ mod tests {
 
     fn build_vdf_info(num_steps: usize) -> (Config, VDFLimiterInfo) {
         let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+        // Use difficulty >= num_checkpoints_in_vdf_step so each checkpoint runs
+        // at least one SHA round and `steps[0] != prev_output`.
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 4;
         node_config
             .consensus
             .get_mut()
@@ -1531,15 +1664,13 @@ mod tests {
         let mut last_step_checkpoints =
             vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
         for step_number in 1..=num_steps as u64 {
-            let salt = U256::from(step_number_to_salt_number(&config.vdf, step_number));
-            let mut checkpoints = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
-            vdf_sha(
-                salt,
-                &mut seed,
-                config.vdf.num_checkpoints_in_vdf_step,
-                config.vdf.num_iterations_per_checkpoint(),
-                &mut checkpoints,
+            let (next_seed, checkpoints) = irys_vdf::compute_step_checkpoints(
+                &config.vdf,
+                step_number,
+                seed,
+                H256::from_low_u64_be(7),
             );
+            seed = next_seed;
             steps.push(seed);
             last_step_checkpoints = checkpoints;
         }
@@ -1554,8 +1685,8 @@ mod tests {
                 prev_output,
                 last_step_checkpoints: H256List(last_step_checkpoints),
                 steps: H256List(steps),
-                vdf_difficulty: Some(1),
-                next_vdf_difficulty: Some(1),
+                vdf_difficulty: Some(4),
+                next_vdf_difficulty: Some(4),
             },
         )
     }
@@ -1715,9 +1846,14 @@ mod tests {
             .await
             .expect("validated prefix should emit one fast-forward step")
             .into_parts();
+        assert_ne!(
+            vdf_info.steps[0], vdf_info.prev_output,
+            "fixture must produce distinct step output and predecessor"
+        );
         assert_eq!(ff_step.global_step_number, 1);
         assert_eq!(ff_step.step, vdf_info.steps[0]);
-        assert_eq!(ff_step.prev_step, Some(vdf_info.prev_output));
+        assert_eq!(ff_step.prev_step, vdf_info.prev_output);
+        assert!(ff_step.verified);
         assert!(
             rx.try_recv().is_err(),
             "only the validated prefix should be emitted"
@@ -1805,5 +1941,228 @@ mod tests {
                 .expect("typed sentinel must survive eyre boxing");
             assert_eq!(recovered.parent_hash, parent_hash);
         }
+    }
+
+    #[tokio::test]
+    async fn competing_branch_skips_fast_forward_and_wait_final_catch_up() {
+        let (config, vdf_info) = build_vdf_info(3);
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("thread pool"),
+        );
+
+        // Populate local buffer with a DIFFERENT branch at steps 1..=2 so step 1
+        // overlaps and disagrees with `vdf_info.steps[0]`.
+        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        state.store_step(
+            irys_types::block_production::Seed(H256::repeat_byte(0xAA)),
+            1,
+        );
+        state.store_step(
+            irys_types::block_production::Seed(H256::repeat_byte(0xAB)),
+            2,
+        );
+        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
+
+        let (vdf_ff, mut rx, signals) = irys_vdf::fast_forward_channel();
+        let captured_generation = vdf_ff.current_generation();
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        let stage_signal = Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8));
+        let progress_signal = Arc::new(Mutex::new(Instant::now()));
+
+        // Must validate via recomputation, emit NO fast-forward steps, and skip
+        // WaitFinalCatchUp (even though local_step = 2 < global_step_number = 3).
+        validate_and_fast_forward_vdf_batches(
+            &pool,
+            &vdf_state,
+            &config.vdf,
+            Arc::new(vdf_info),
+            &vdf_ff,
+            &signals,
+            captured_generation,
+            2,
+            Duration::from_millis(200),
+            false,
+            cancel,
+            &stage_signal,
+            &progress_signal,
+        )
+        .await
+        .expect("competing branch must validate without stalling WaitFinalCatchUp");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "competing branch must not enqueue any fast-forward steps"
+        );
+        assert_eq!(vdf_state.current_step(), 2);
+    }
+
+    #[tokio::test]
+    async fn skipped_wait_path_enforces_stale_generation_and_cancellation() {
+        let (config, vdf_info) = build_vdf_info(3);
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("thread pool"),
+        );
+
+        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        state.store_step(
+            irys_types::block_production::Seed(H256::repeat_byte(0xAA)),
+            1,
+        );
+        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
+
+        // 1. Stale generation on the skipped-wait path must abort with VdfReanchorGenerationChanged.
+        let (vdf_ff, _rx, signals) = irys_vdf::fast_forward_channel();
+        let captured_generation = vdf_ff.current_generation();
+        signals.test_record_heal_applied();
+        let err = validate_and_fast_forward_vdf_batches(
+            &pool,
+            &vdf_state,
+            &config.vdf,
+            Arc::new(vdf_info.clone()),
+            &vdf_ff,
+            &signals,
+            captured_generation,
+            2,
+            Duration::from_millis(200),
+            false,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+            &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
+            &Arc::new(Mutex::new(Instant::now())),
+        )
+        .await
+        .expect_err("stale generation on skipped-wait path must fail for requeue");
+        assert!(
+            err.downcast_ref::<irys_vdf::VdfReanchorGenerationChanged>()
+                .is_some(),
+            "expected VdfReanchorGenerationChanged, got: {err:?}"
+        );
+
+        // 2. Active cancellation on the skipped-wait path must return Cancelled.
+        let (vdf_ff, _rx, signals) = irys_vdf::fast_forward_channel();
+        let captured_generation = vdf_ff.current_generation();
+        let err = validate_and_fast_forward_vdf_batches(
+            &pool,
+            &vdf_state,
+            &config.vdf,
+            Arc::new(vdf_info),
+            &vdf_ff,
+            &signals,
+            captured_generation,
+            2,
+            Duration::from_millis(200),
+            true,
+            Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
+            &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
+            &Arc::new(Mutex::new(Instant::now())),
+        )
+        .await
+        .expect_err("cancelled skipped-wait path must return WaitForStepError::Cancelled");
+        assert!(
+            matches!(
+                err.downcast_ref::<WaitForStepError>(),
+                Some(WaitForStepError::Cancelled)
+            ),
+            "expected WaitForStepError::Cancelled, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_a_skips_wait_for_child_of_diverged_competing_branch() {
+        use irys_domain::{
+            BlockState, BlockTree, ChainState, CommitmentSnapshot, EmaSnapshot, EpochSnapshot,
+        };
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{BlockBody, ConsensusConfig, SealedBlock};
+
+        let config = ConsensusConfig::testing();
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.vdf_limiter_info.global_step_number = 1;
+        genesis.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x01)]);
+        genesis.test_sign();
+
+        // Parent B1 on competing branch covers steps 2..=5 (diverges from local buffer at step 2).
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.height = 1;
+        parent.previous_block_hash = genesis.block_hash;
+        parent.vdf_limiter_info.global_step_number = 5;
+        parent.vdf_limiter_info.prev_output = H256::repeat_byte(0x01);
+        parent.vdf_limiter_info.steps = H256List(vec![
+            H256::repeat_byte(0xB2),
+            H256::repeat_byte(0xB3),
+            H256::repeat_byte(0xB4),
+            H256::repeat_byte(0xB5),
+        ]);
+        parent.test_sign();
+
+        // Child B2 covers steps 6..=7 (prev_output_step = 5 > local_step = 2).
+        let mut child = IrysBlockHeader::new_mock_header();
+        child.height = 2;
+        child.previous_block_hash = parent.block_hash;
+        child.vdf_limiter_info.global_step_number = 7;
+        child.vdf_limiter_info.prev_output = H256::repeat_byte(0xB5);
+        child.vdf_limiter_info.steps =
+            H256List(vec![H256::repeat_byte(0xB6), H256::repeat_byte(0xB7)]);
+        child.test_sign();
+
+        let mut tree = BlockTree::new(&genesis, config);
+        for (hdr, state) in [
+            (&parent, ChainState::NotOnchain(BlockState::ValidBlock)),
+            (
+                &child,
+                ChainState::NotOnchain(BlockState::ValidationScheduled),
+            ),
+        ] {
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    Arc::new(hdr.clone()),
+                    BlockBody {
+                        block_hash: hdr.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            tree.add_common(
+                hdr.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                EmaSnapshot::genesis(&genesis),
+                state,
+            )
+            .unwrap();
+        }
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
+
+        // Local VDF buffer sits at step 2 on branch A (A2 != B2) and is not advancing.
+        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        state.store_step(
+            irys_types::block_production::Seed(H256::repeat_byte(0x01)),
+            1,
+        );
+        state.store_step(
+            irys_types::block_production::Seed(H256::repeat_byte(0xA2)),
+            2,
+        );
+        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
+        let (_tx, _rx, signals) = irys_vdf::fast_forward_channel();
+
+        wait_for_parent_last_step(
+            &block_tree_guard,
+            &vdf_state,
+            &child,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+            Duration::from_millis(100),
+            &signals,
+        )
+        .await
+        .expect("child of diverged competing branch must not stall Stage A waiting on local VDF");
     }
 }

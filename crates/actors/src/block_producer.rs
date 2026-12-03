@@ -994,27 +994,51 @@ pub trait BlockProdStrategy {
         let count = geometry.recall_ranges();
         let start =
             irys_efficient_sampling::reset_step_from_origin(solution.vdf_step, count, origin)?;
-        let mut seeds = if start < solution.vdf_step {
-            match self
-                .inner()
-                .vdf_steps_guard
-                .get_steps(ii(start, solution.vdf_step - 1))
-            {
-                Ok(seeds) => seeds,
-                // A gap in the local seed buffer says nothing about the
-                // solution; drop it rather than abort production.
-                Err(err) => {
+        let prev_last = prev_block_header.vdf_limiter_info.global_step_number;
+        let mut seeds = H256List::new();
+        if start < solution.vdf_step {
+            if start <= prev_last {
+                let hist_end = prev_last.min(solution.vdf_step - 1);
+                let Some(hist_window) =
+                    crate::block_validation::build_fork_local_step_window_from_tree_or_db(
+                        prev_block_header,
+                        start,
+                        hist_end,
+                        &self.inner().block_tree_guard,
+                        &self.inner().db,
+                        None,
+                    )
+                else {
                     warn!(
                         solution.vdf_step = solution.vdf_step,
                         window.start = start,
-                        "recall-range window unavailable; dropping solution: {err:?}"
+                        "recall-range ancestry window unavailable; dropping solution"
                     );
                     return Ok(false);
+                };
+                seeds.0.extend(hist_window.0);
+            }
+            let post_start = (prev_last + 1).max(start);
+            if post_start < solution.vdf_step {
+                match self
+                    .inner()
+                    .vdf_steps_guard
+                    .get_steps(ii(post_start, solution.vdf_step - 1))
+                {
+                    Ok(post_seeds) => seeds.0.extend(post_seeds.0),
+                    // A gap in the local seed buffer says nothing about the
+                    // solution; drop it rather than abort production.
+                    Err(err) => {
+                        warn!(
+                            solution.vdf_step = solution.vdf_step,
+                            window.start = post_start,
+                            "recall-range post-parent window unavailable; dropping solution: {err:?}"
+                        );
+                        return Ok(false);
+                    }
                 }
             }
-        } else {
-            H256List::new()
-        };
+        }
         seeds.push(solution.seed.0);
         let expected = irys_efficient_sampling::get_recall_range(
             usize::try_from(count).map_err(|_| eyre!("recall range count exceeds usize"))?,

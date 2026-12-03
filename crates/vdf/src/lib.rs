@@ -460,11 +460,16 @@ pub struct VdfStep {
     pub step: H256,
     pub global_step_number: u64,
     /// Raw (pre-reset) output of `global_step_number - 1` that this step was
-    /// validated to chain from. When `Some(expected_prev)`, `run_vdf` verifies
-    /// that the local buffer's current tail matches `expected_prev` before
-    /// appending, preventing a competing fork's fast-forward batch from
-    /// splicing onto a different branch's buffer tail.
-    pub prev_step: Option<H256>,
+    /// validated to chain from. `run_vdf` verifies that the local buffer's
+    /// current tail matches `prev_step` before appending, preventing a
+    /// competing fork's fast-forward batch from splicing onto a different
+    /// branch's buffer tail.
+    pub prev_step: H256,
+    /// Whether this step's SHA-256 transition from `prev_step` was locally
+    /// verified (`true`) or imported without hashing during trusted sync
+    /// (`false`). Full VDF validation only reuses locally verified buffer
+    /// entries on its fast path.
+    pub verified: bool,
     /// The re-anchor generation this step was validated under (stamped by
     /// [`vdf_utils::VdfFastForwardSender`]). `run_vdf` drops a step whose
     /// generation is older than the buffer's current one: it predates an
