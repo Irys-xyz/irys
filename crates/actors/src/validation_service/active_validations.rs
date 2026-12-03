@@ -1773,11 +1773,11 @@ mod tests {
             .last_progress_at
             .lock()
             .unwrap() = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
-        assert!(
-            scheduler
-                .abort_stalled_current(Duration::from_secs(5), &signals)
-                .is_some()
-        );
+        let (_, stage) = scheduler
+            .abort_stalled_current(Duration::from_secs(5), &signals)
+            .expect("watchdog must abort stalled FastForwardBatch after heal clears");
+        assert_eq!(stage, VdfTaskStage::FastForwardBatch);
+        assert_eq!(cancel.load(Ordering::Relaxed), CancelEnum::Cancelled as u8);
         let _ = (&mut scheduler.current.as_mut().unwrap().handle).await;
     }
 

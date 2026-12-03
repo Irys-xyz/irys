@@ -976,7 +976,7 @@ mod tests {
     async fn free_run_steps_validate_against_the_buffer() {
         let mut node_config = NodeConfig::testing();
         node_config.consensus.get_mut().vdf.reset_frequency = 2;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 25;
         let config = Config::new_with_random_peer_id(node_config);
 
         let seed = H256::random();
@@ -2007,7 +2007,7 @@ mod tests {
     async fn tip_ahead_divergence_marks_buffer_suspect_when_mining_disabled() {
         let mut node_config = NodeConfig::testing();
         node_config.consensus.get_mut().vdf.reset_frequency = 8;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 4;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 25;
         let config = Config::new_with_random_peer_id(node_config);
 
         let vdf_state = mocked_vdf_service(&config);
@@ -2017,21 +2017,40 @@ mod tests {
                 g.store_step(Seed(H256::from_low_u64_be(s)), s);
             }
         }
-        // Canonical tip spans steps 4..=8 (`c_step = 8 > global_step_number = 5`)
-        // with diverged step outputs overlapping steps 4..=5.
-        let provider = ControllableBlockProvider::new();
-        let canonical_steps: Vec<H256> = (4..=8_u64)
+        // Directly verify `canonical_tip_matches` reaches `matches_local_overlap`
+        // when `c_step > global_step` and either mining is enabled or FF is non-empty.
+        let diverged_steps: Vec<H256> = (4..=8_u64)
             .map(|s| H256::from_low_u64_be(100 + s))
             .collect();
-        provider.set_full_info(VDFLimiterInfo {
+        let diverged_info = VDFLimiterInfo {
             global_step_number: 8,
-            output: *canonical_steps.last().unwrap(),
+            output: *diverged_steps.last().unwrap(),
             prev_output: H256::from_low_u64_be(3),
             seed: H256::repeat_byte(0x11),
             next_seed: H256::repeat_byte(0x22),
-            steps: H256List(canonical_steps),
+            steps: H256List(diverged_steps),
             ..VDFLimiterInfo::default()
-        });
+        };
+        let agreeing_steps: Vec<H256> = (4..=8_u64).map(H256::from_low_u64_be).collect();
+        let agreeing_info = VDFLimiterInfo {
+            global_step_number: 8,
+            output: *agreeing_steps.last().unwrap(),
+            prev_output: H256::from_low_u64_be(3),
+            steps: H256List(agreeing_steps),
+            ..diverged_info.clone()
+        };
+        {
+            let g = vdf_state.read().unwrap();
+            assert!(!canonical_tip_matches(&g, &diverged_info, 5, true, true, None).0);
+            assert!(canonical_tip_matches(&g, &agreeing_info, 5, true, true, None).0);
+            assert!(!canonical_tip_matches(&g, &diverged_info, 5, false, false, None).0);
+            assert!(canonical_tip_matches(&g, &agreeing_info, 5, false, false, None).0);
+        }
+        // Also exercise `run_vdf` end-to-end with mining enabled so `canonical_tip_matches`
+        // does not short-circuit on `!mining_enabled && ff_empty`.
+        enable_mining(&vdf_state);
+        let provider = ControllableBlockProvider::new();
+        provider.set_full_info(diverged_info);
 
         let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
         let signals = crate::vdf_utils::ReanchorSignals::new();
@@ -2687,17 +2706,17 @@ mod tests {
             }
         });
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !signals.is_buffer_suspect() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let generation = tokio::time::timeout(
+            Duration::from_secs(3),
+            signals.wait_for_suspect(None),
+        )
+        .await
+        .expect("non-mining node with empty FF channel behind agreeing canonical tip must wake wait_for_suspect");
+        assert_eq!(generation, 0);
         shutdown_token.cancel();
         handle.join().unwrap();
 
-        assert!(
-            signals.is_buffer_suspect(),
-            "non-mining node with empty FF channel behind agreeing canonical tip must mark suspect"
-        );
+        assert!(signals.is_buffer_suspect());
     }
 
     /// If canonical tip advances past reset boundary `B` (say step 6 with `rf = 4`)
@@ -2926,7 +2945,7 @@ mod tests {
                     seeds: req.canonical_seeds,
                     anchor_step: req.c_step,
                     target_step,
-                    fold_target_step: target_step,
+                    fold_target_step: target_step.saturating_add(1),
                     c_step: req.c_step,
                     tip_seed: req.seed,
                     tip_next_seed: req.next_seed,
@@ -2992,7 +3011,7 @@ mod tests {
         fn heals_buffer_and_keeps_counter(#[case] c_step: u64, #[case] live_step: u64) {
             let mut node_config = NodeConfig::testing();
             node_config.consensus.get_mut().vdf.reset_frequency = 5;
-            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 25;
             let config = Config::new_with_random_peer_id(node_config);
             let vdf = &config.vdf;
 
@@ -3084,7 +3103,7 @@ mod tests {
         fn heals_when_tip_sits_on_reset_boundary_folding_tip_seed() {
             let mut node_config = NodeConfig::testing();
             node_config.consensus.get_mut().vdf.reset_frequency = 5;
-            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 25;
             let config = Config::new_with_random_peer_id(node_config);
             let vdf = &config.vdf;
 
@@ -3167,6 +3186,7 @@ mod tests {
         #[rstest::rstest]
         #[case::off_boundary_tip(8, 17)]
         #[case::on_boundary_tip(10, 22)]
+        #[case::on_boundary_tip_at_switch_edge(10, 14)]
         fn heals_when_tail_crosses_several_boundaries(#[case] c_step: u64, #[case] live_step: u64) {
             let mut node_config = NodeConfig::testing();
             node_config.consensus.get_mut().vdf.reset_frequency = 5;
@@ -3247,9 +3267,10 @@ mod tests {
             let rf = vdf.reset_frequency as u64;
             let mut expected = canonical_window;
             let mut running = *expected.last().unwrap();
+            let fold_target = live_step.saturating_add(1);
             if c_step.is_multiple_of(rf) {
                 let fold =
-                    crate::tip_child_reset_seed(c_step, seed, next_seed, c_step, live_step, rf);
+                    crate::tip_child_reset_seed(c_step, seed, next_seed, c_step, fold_target, rf);
                 running = apply_reset_seed(running, fold);
             }
             for step in (c_step + 1)..=live_step {
@@ -3264,7 +3285,7 @@ mod tests {
                 expected.push(running);
                 if step.is_multiple_of(rf) {
                     let fold =
-                        crate::tip_child_reset_seed(c_step, seed, next_seed, step, live_step, rf);
+                        crate::tip_child_reset_seed(c_step, seed, next_seed, step, fold_target, rf);
                     running = apply_reset_seed(running, fold);
                 }
             }

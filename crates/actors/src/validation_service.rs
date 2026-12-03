@@ -162,39 +162,47 @@ fn has_diverged_vdf_ancestor(
     }
     let (parent_prev_check, overlapping) = {
         let tree = block_tree_guard.read();
-        let mut parent_prev_check = None;
-        if let Some((parent, state)) = tree.get_block_and_status(&block.previous_block_hash) {
-            let info = &parent.vdf_limiter_info;
-            let first_step = info.first_step_number();
-            if !matches!(state, irys_domain::ChainState::Onchain) {
-                let already_valid = matches!(
-                    state,
-                    irys_domain::ChainState::NotOnchain(irys_domain::BlockState::ValidBlock)
-                        | irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock)
-                );
-                if (already_valid && info.global_step_number > local_step)
-                    || first_step.saturating_sub(1) > local_step
-                {
-                    return true;
-                }
-                if first_step > local_step {
-                    parent_prev_check = Some(info.prev_output);
-                }
-            }
-        }
+        let tip_hash = tree.tip;
+        let tip_height = tree.get_block(&tip_hash).map_or(0, |b| b.height);
         let mut cursor = block.previous_block_hash;
+        let mut extends_canonical_tip = false;
         let mut found = None;
         while let Some(ancestor) = tree.get_block(&cursor) {
-            let info = &ancestor.vdf_limiter_info;
-            let first = info.first_step_number();
-            if first <= local_step {
-                found = Some((info.prev_output, first, info.steps.0.clone()));
-                break;
+            if ancestor.block_hash == tip_hash {
+                extends_canonical_tip = true;
             }
-            if ancestor.height == 0 {
+            let info = &ancestor.vdf_limiter_info;
+            if found.is_none() && info.first_step_number() <= local_step {
+                found = Some((
+                    info.prev_output,
+                    info.first_step_number(),
+                    info.steps.0.clone(),
+                ));
+            }
+            if (found.is_some() && ancestor.height <= tip_height) || ancestor.height == 0 {
                 break;
             }
             cursor = ancestor.previous_block_hash;
+        }
+        let mut parent_prev_check = None;
+        if !extends_canonical_tip
+            && let Some((parent, state)) = tree.get_block_and_status(&block.previous_block_hash)
+        {
+            let info = &parent.vdf_limiter_info;
+            let first_step = info.first_step_number();
+            let already_valid = matches!(
+                state,
+                irys_domain::ChainState::NotOnchain(irys_domain::BlockState::ValidBlock)
+                    | irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock)
+            );
+            if (already_valid && info.global_step_number > local_step)
+                || first_step.saturating_sub(1) > local_step
+            {
+                return true;
+            }
+            if first_step > local_step {
+                parent_prev_check = Some(info.prev_output);
+            }
         }
         (parent_prev_check, found)
     };
@@ -2163,9 +2171,21 @@ mod tests {
         x2.vdf_limiter_info.output = H256::repeat_byte(0x18);
         x2.test_sign();
 
+        // Competing canonical tip C2 (height 2, sibling of X1) makes X1 a genuine
+        // non-canonical fork branch rather than an extension of `tree.tip`.
+        let mut c2 = IrysBlockHeader::new_mock_header();
+        c2.height = 2;
+        c2.previous_block_hash = c1.block_hash;
+        c2.vdf_limiter_info.global_step_number = 4;
+        c2.vdf_limiter_info.prev_output = H256::repeat_byte(0x03);
+        c2.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x04)]);
+        c2.vdf_limiter_info.output = H256::repeat_byte(0x04);
+        c2.test_sign();
+
         let mut tree = BlockTree::new(&genesis, config);
         for (hdr, state) in [
             (&c1, ChainState::Onchain),
+            (&c2, ChainState::Onchain),
             (&x1, ChainState::NotOnchain(BlockState::ValidBlock)),
             (&x2, ChainState::NotOnchain(BlockState::ValidationScheduled)),
         ] {
@@ -2189,6 +2209,7 @@ mod tests {
             )
             .unwrap();
         }
+        tree.tip = c2.block_hash;
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
 
         // Non-mining local VDF buffer sits at step 3 matching C1 (steps 1..=3).
@@ -2232,6 +2253,7 @@ mod tests {
             H256::repeat_byte(0x04),
             H256::repeat_byte(0x05),
         ]);
+        x1_overlap.vdf_limiter_info.output = H256::repeat_byte(0x05);
         x1_overlap.test_sign();
 
         let mut x2_overlap = IrysBlockHeader::new_mock_header();
@@ -2240,10 +2262,12 @@ mod tests {
         x2_overlap.vdf_limiter_info.global_step_number = 6;
         x2_overlap.vdf_limiter_info.prev_output = H256::repeat_byte(0x05);
         x2_overlap.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x06)]);
+        x2_overlap.vdf_limiter_info.output = H256::repeat_byte(0x06);
         x2_overlap.test_sign();
 
         let mut tree2 = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
         for (hdr, state) in [
+            (&c1, ChainState::Onchain),
             (&x1_overlap, ChainState::NotOnchain(BlockState::ValidBlock)),
             (
                 &x2_overlap,
@@ -2271,6 +2295,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        tree2.tip = c1.block_hash;
         let guard2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree2)));
         wait_for_parent_last_step(
             &guard2,
@@ -2282,5 +2307,56 @@ mod tests {
         )
         .await
         .expect("child of already-validated overlapping non-canonical parent ending ahead of local_step must not stall Stage A");
+
+        // Negative control: a child extending the canonical tip (`c2 -> c3` with
+        // `local_step = 3 < c2.global_step_number = 4`) must NOT skip Stage A.
+        let mut c3 = IrysBlockHeader::new_mock_header();
+        c3.height = 3;
+        c3.previous_block_hash = c2.block_hash;
+        c3.vdf_limiter_info.global_step_number = 5;
+        c3.vdf_limiter_info.prev_output = c2.vdf_limiter_info.output;
+        c3.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x05)]);
+        c3.vdf_limiter_info.output = H256::repeat_byte(0x05);
+        c3.test_sign();
+        {
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    Arc::new(c3.clone()),
+                    BlockBody {
+                        block_hash: c3.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            block_tree_guard
+                .write()
+                .add_common(
+                    c3.block_hash,
+                    &sealed,
+                    Arc::new(CommitmentSnapshot::default()),
+                    Arc::new(EpochSnapshot::default()),
+                    EmaSnapshot::genesis(&genesis),
+                    ChainState::NotOnchain(BlockState::ValidationScheduled),
+                )
+                .unwrap();
+        }
+        let err = wait_for_parent_last_step(
+            &block_tree_guard,
+            &vdf_state,
+            &c3,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+            Duration::from_millis(100),
+            &signals,
+        )
+        .await
+        .expect_err("child extending canonical tip must still wait and stall in Stage A");
+        assert!(
+            matches!(
+                err.downcast_ref::<WaitForStepError>(),
+                Some(WaitForStepError::Stalled { .. })
+            ),
+            "expected WaitForStepError::Stalled, got {err:?}"
+        );
     }
 }

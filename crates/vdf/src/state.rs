@@ -2097,7 +2097,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wait_for_step_or_reanchor_on_branch_exits_cleanly_on_mid_wait_divergence() {
         let mut state = VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
         let shared_16 = H256::repeat_byte(0x16);
@@ -2117,7 +2117,7 @@ mod tests {
         // Simulate run_vdf stepping onto competing branch A while WaitFinalCatchUp
         // is already waiting for branch B's step 18 (without bumping generation).
         let writer_state = Arc::clone(&shared);
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
             writer_state.write().unwrap().store_step_chained(
                 Seed(branch_a_17),
@@ -2140,6 +2140,7 @@ mod tests {
             )
             .await
             .expect("mid-wait branch divergence must exit cleanly instead of stalling into panic");
+        writer.await.unwrap();
         assert_eq!(guard.current_step(), 17);
     }
 
