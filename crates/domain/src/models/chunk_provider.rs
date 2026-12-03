@@ -359,32 +359,42 @@ impl ChunkProvider {
                             last_read_error = Some(error);
                         }
                     }
-                } else if let Some(error) = read_failed {
-                    match self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset) {
+                } else {
+                    let read_error = read_failed.take();
+                    // The batch path omitted a hole. The missing-body path
+                    // already counted its read.
+                    if batch.is_some() && read_error.is_none() {
+                        note_chunk_read(SERVE_SPAN, "storage_module", "miss");
+                    }
+                    // The check above has returned. The cache lookup reads the
+                    // live index. A slot move in this gap must not label the
+                    // new slot's body with this ledger offset.
+                    #[cfg(test)]
+                    module.wait_if_sync_paused(
+                        super::storage_module::SyncPausePoint::AfterSpanPreCacheCheck,
+                    );
+                    // A cache fault is this offset only. Single-offset callers
+                    // still get the error from `get_chunk_from_cache`.
+                    let cached = self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset);
+                    // The lookup resolved the data root through the live
+                    // index. A change since the check above is the new slot.
+                    if !module.placement_unchanged(&token) {
+                        break;
+                    }
+                    match cached {
                         Ok(Some(cached)) => out.push((ledger_offset, cached)),
                         Ok(None) => {
-                            read_failures += 1;
-                            last_read_error = Some(error);
+                            if let Some(error) = read_error {
+                                read_failures += 1;
+                                last_read_error = Some(error);
+                            }
                         }
                         Err(cache_error) => {
                             warn_omitted_cache_read(ledger_offset, cursor, &cache_error);
-                            read_failures += 1;
-                            last_read_error = Some(error);
-                        }
-                    }
-                } else {
-                    // The batch path omitted a hole. The missing-body path
-                    // already counted its read.
-                    if batch.is_some() {
-                        note_chunk_read(SERVE_SPAN, "storage_module", "miss");
-                    }
-                    // A cache fault is this offset only. Single-offset callers
-                    // still get the error from `get_chunk_from_cache`.
-                    match self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset) {
-                        Ok(Some(cached)) => out.push((ledger_offset, cached)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            warn_omitted_cache_read(ledger_offset, cursor, &error);
+                            if let Some(error) = read_error {
+                                read_failures += 1;
+                                last_read_error = Some(error);
+                            }
                         }
                     }
                 }
@@ -1577,6 +1587,80 @@ mod tests {
         eyre::ensure!(
             span.is_empty(),
             "a slot move between translation and the read returned {span:?}"
+        );
+        Ok(())
+    }
+
+    /// The cache lookup reads the live index after the placement check.
+    /// A slot move in that gap must not return the new slot's cached body
+    /// under the old ledger offset.
+    #[test]
+    fn a_slot_move_before_the_span_cache_lookup_returns_nothing() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("span-cache-slot-move", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let (tx_a, bytes_a) = one_chunk(&config, 0xA1);
+        let (tx_b, bytes_b) = one_chunk(&config, 0xB2);
+        index_one(&sm, &tx_a, 0);
+        let sm = Arc::new(sm);
+        let before = sm.partition_assignment().expect("assigned");
+        sm.pause_next_sync_at(
+            crate::models::storage_module::SyncPausePoint::AfterSpanPreCacheCheck,
+        );
+
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_one(&db, &tx_a, &bytes_a);
+        cache_one(&db, &tx_b, &bytes_b);
+        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
+        let reading = Arc::clone(&sm);
+        let span = std::thread::scope(|scope| -> eyre::Result<_> {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let span = provider.get_unpacked_chunks_by_ledger_span(
+                    DataLedger::Publish,
+                    LedgerChunkOffset::from(0),
+                    LedgerChunkOffset::from(0),
+                );
+                let _ = done_tx.send(span);
+            });
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_sync_pause();
+                }
+            }
+            let _release = Release(&reading);
+            eyre::ensure!(
+                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "span did not pause before the cache lookup"
+            );
+            let mut moved = before;
+            moved.slot_index = Some(1);
+            eyre::ensure!(
+                moved.entropy_identity() == before.entropy_identity(),
+                "the slot move changed the entropy identity"
+            );
+            // The index refuses a second data root on the same partition
+            // offset. Wipe A's rows, then register B on slot 1. Partition
+            // offset 0 of that slot is ledger offset 4.
+            reading.reset()?;
+            reading.set_memory_assignment(Some(moved));
+            let (_root, proofs) =
+                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_b.header));
+            reading.index_transaction_data(
+                &tx_b.header,
+                &proofs[0].proof,
+                LedgerChunkRange(ledger_chunk_offset_ii!(4, 4)),
+                0,
+            )?;
+            reading.release_sync_pause();
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("span did not finish"))?
+                .map_err(|error| eyre::eyre!("span failed: {error}"))
+        })?;
+        eyre::ensure!(
+            span.is_empty(),
+            "a slot move before the cache lookup returned a body under slot A's ledger offset: {span:?}"
         );
         Ok(())
     }

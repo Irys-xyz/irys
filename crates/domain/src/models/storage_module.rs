@@ -625,6 +625,10 @@ pub(crate) enum SyncPausePoint {
     /// has not started. A slot move in this gap must not label the new
     /// slot's bytes with the old ledger offsets.
     AfterLedgerTranslation,
+    /// The span accepted this offset's placement. The cache lookup has
+    /// not run. The lookup reads the live index, so a slot move here must
+    /// not label the new slot's cached body with the old ledger offset.
+    AfterSpanPreCacheCheck,
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
     /// recall can pass the barrier without waiting for that syscall.
     AfterChunkFileBarrier,
