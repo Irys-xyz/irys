@@ -2978,7 +2978,7 @@ async fn assigned_populate_queues_and_cleared_assignment_returns() {
     );
     let queued = orch.chunk_requests.len();
 
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     orch.populate_request_queue_at(Instant::now());
     assert_eq!(
         orch.chunk_requests.len(),
@@ -3019,7 +3019,7 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
         packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let peer = add_peer_with_assignment(&mut orch, &config, 42, 9042, stale);
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     let offset = PartitionChunkOffset::from(1);
     insert_pending(&mut orch, offset);
     orch.ready_offsets.clear();
@@ -3062,7 +3062,7 @@ async fn dispatch_does_not_spin_when_ledger_offsets_are_gone() {
         packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let _peer = add_peer_with_assignment(&mut orch, &config, 43, 9043, stale);
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     let offset = PartitionChunkOffset::from(0);
     insert_pending(&mut orch, offset);
 
@@ -3095,20 +3095,24 @@ async fn cleared_assignment_does_not_panic_orchestrator_construction() {
     assert_eq!(orch.ledger_id(), publish);
     drop(orch);
 
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     assert!(
         try_make_orchestrator(Arc::clone(&sm), &config, publish).is_none(),
         "a cleared assignment aborts the build"
     );
 
     let submit = u32::from(DataLedger::Submit);
-    *sm.partition_assignment.write().unwrap() = Some(PartitionAssignment {
-        ledger_id: Some(submit),
-        slot_index: Some(0),
-        miner_address: IrysAddress::from([1_u8; 20]),
-        partition_hash: H256::repeat_byte(3),
-        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
-    });
+    sm.assign_partition(
+        PartitionAssignment {
+            ledger_id: Some(submit),
+            slot_index: Some(0),
+            miner_address: IrysAddress::from([1_u8; 20]),
+            partition_hash: H256::repeat_byte(3),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+        },
+        0,
+    )
+    .expect("assign");
     assert!(
         try_make_orchestrator(sm, &config, publish).is_none(),
         "a live ledger that differs from the fetcher ledger aborts the build"

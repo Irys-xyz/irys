@@ -925,7 +925,7 @@ pub(crate) async fn send_unpledge_all(
         if pledge_count == 0 {
             break;
         }
-        if target.partition_assignment.read().unwrap().is_none() {
+        if target.partition_assignment().is_none() {
             continue;
         };
         let anchor = peer_node.get_anchor().await?;

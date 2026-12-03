@@ -1732,7 +1732,7 @@ impl DataSyncServiceInner {
         // Loop though all the storage modules managed by the local node
         for storage_module in storage_modules {
             // Skip any storage modules not assigned to a data ledger
-            let Some(pa) = *storage_module.partition_assignment.read().unwrap() else {
+            let Some(pa) = storage_module.partition_assignment() else {
                 continue;
             };
 
@@ -4658,11 +4658,10 @@ mod assignment_follow_tests {
     }
 
     fn set_live_assignment(sm: &StorageModule, ledger_id: Option<u32>, slot_index: Option<usize>) {
-        let mut guard = sm.partition_assignment.write().unwrap();
-        let mut assignment = guard.expect("assignment");
+        let mut assignment = sm.partition_assignment().expect("assignment");
         assignment.ledger_id = ledger_id;
         assignment.slot_index = slot_index;
-        *guard = Some(assignment);
+        sm.assign_partition(assignment, 0).expect("assign");
     }
 
     struct Built {

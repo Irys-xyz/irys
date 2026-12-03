@@ -446,10 +446,8 @@ impl ChunkProvider {
         let sms = binding
             .iter()
             .filter(|sm| {
-                sm.partition_assignment
-                    .read()
-                    .unwrap()
-                    .and_then(|sm| sm.ledger_id)
+                sm.partition_assignment()
+                    .and_then(|assignment| assignment.ledger_id)
                     == Some(ledger as u32)
             })
             .collect::<Vec<_>>();
@@ -564,10 +562,8 @@ impl ChunkProvider {
         let sms = binding
             .iter()
             .filter(|sm| {
-                sm.partition_assignment
-                    .read()
-                    .unwrap()
-                    .and_then(|sm| sm.ledger_id)
+                sm.partition_assignment()
+                    .and_then(|assignment| assignment.ledger_id)
                     == Some(ledger as u32)
             })
             .collect::<Vec<_>>();
@@ -1753,13 +1749,9 @@ mod tests {
         let (tx, _data) = one_chunk(&config, 3);
         let skipped = assigned(&config, 0, 0, "hdd0", 4);
         {
-            let mut assignment = skipped
-                .partition_assignment
-                .read()
-                .unwrap()
-                .expect("assigned");
+            let mut assignment = skipped.partition_assignment().expect("assigned");
             assignment.slot_index = None;
-            *skipped.partition_assignment.write().unwrap() = Some(assignment);
+            skipped.set_memory_assignment(Some(assignment));
         }
         let good = assigned(&config, 1, 1, "hdd1", 4);
         index_one(&good, &tx, 4);
