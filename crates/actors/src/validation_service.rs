@@ -2232,7 +2232,7 @@ mod tests {
             H256::repeat_byte(0x04),
             H256::repeat_byte(0x05),
         ]);
-        x1_overlap.block_hash = H256::repeat_byte(0xC1);
+        x1_overlap.test_sign();
 
         let mut x2_overlap = IrysBlockHeader::new_mock_header();
         x2_overlap.height = 2;
@@ -2240,7 +2240,7 @@ mod tests {
         x2_overlap.vdf_limiter_info.global_step_number = 6;
         x2_overlap.vdf_limiter_info.prev_output = H256::repeat_byte(0x05);
         x2_overlap.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x06)]);
-        x2_overlap.block_hash = H256::repeat_byte(0xC2);
+        x2_overlap.test_sign();
 
         let mut tree2 = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
         for (hdr, state) in [
