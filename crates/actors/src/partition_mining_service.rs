@@ -1484,6 +1484,9 @@ mod tests {
     /// The recall bytes are already copied. A reset before the solution is
     /// built must not submit that hash: validation would reject it, and the
     /// hash names a placement the module no longer holds.
+    ///
+    /// The helper reports that the miner reached the pause and that `reset`
+    /// returned `Ok`. A `None` solution alone does not prove the reset ran.
     #[test]
     fn a_reset_between_the_recall_read_and_the_solution_drops_it() -> eyre::Result<()> {
         let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(10);
@@ -1502,20 +1505,30 @@ mod tests {
         let mut inner = recall_inner(&config, Arc::clone(&storage_module), vdf_state);
         inner.solution_pause.arm();
         let pause = Arc::clone(&inner.solution_pause);
-        let solution = std::thread::scope(|scope| {
+        let (solution, arrived, reset_result) = std::thread::scope(|scope| {
             let pause = Arc::clone(&pause);
             let storage_module = Arc::clone(&storage_module);
-            scope.spawn(move || {
+            let helper = scope.spawn(move || {
                 let arrived = pause.wait_arrived(std::time::Duration::from_secs(5));
-                if arrived {
-                    storage_module
-                        .reset()
-                        .expect("reset during the solution pause");
-                }
+                // The recall read may still hold the locks `reset` takes.
+                // Call reset only after the miner is inside the pause.
+                let reset_result = arrived.then(|| storage_module.reset());
+                // A failed reset must not leave the miner blocked on the pause.
                 pause.release();
+                (arrived, reset_result)
             });
-            inner.test_mine_partition_with_seed(H256::repeat_byte(0x11), 1, &H256List::default())
+            let solution = inner.test_mine_partition_with_seed(
+                H256::repeat_byte(0x11),
+                1,
+                &H256List::default(),
+            );
+            let (arrived, reset_result) = helper.join().expect("reset helper thread");
+            (solution, arrived, reset_result)
         });
+        eyre::ensure!(arrived, "the miner returned before the solution pause");
+        reset_result
+            .ok_or_else(|| eyre::eyre!("the reset did not run"))?
+            .wrap_err("reset during the solution pause")?;
         eyre::ensure!(
             solution.is_none(),
             "a reset between the recall read and the solution returned partition {} in {solution:?}",
