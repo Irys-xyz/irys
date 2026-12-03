@@ -3053,9 +3053,11 @@ impl RocksSubmoduleStore {
         false
     }
 
-    /// First write stores the value. A different stored value refuses, unless
-    /// a reset is in progress: that reset is installing a new packing, and
-    /// the old record is the entropy this wipe just discarded.
+    /// First write stores the value. A different stored value refuses.
+    /// A reset in progress replaces a record that differs only in the
+    /// iteration count: that reset is installing a new packing, and the old
+    /// record is the entropy this wipe just discarded. A different address,
+    /// chunk size, chain id, or bytes that do not decode, still refuse.
     ///
     /// `partition` of `None` leaves the partition key absent, so a later
     /// assignment can bind it. `clear` deletes that key and keeps the
@@ -3066,10 +3068,20 @@ impl RocksSubmoduleStore {
         partition: Option<H256>,
         packing: &PackingRecord,
     ) -> eyre::Result<()> {
+        // Only the iteration count changes on a same-hash packing reset.
+        let iterations_only = |existing: &[u8]| {
+            let Ok(recorded) = PackingRecord::decode(existing) else {
+                return false;
+            };
+            recorded.packing_address == packing.packing_address
+                && recorded.chunk_size == packing.chunk_size
+                && recorded.chain_id == packing.chain_id
+                && recorded.iterations != packing.iterations
+        };
         let encoded = packing.encode();
         match self.read_raw_metadata(MetadataKey::PackingRecord)? {
             Some(existing) if existing.as_slice() == encoded.as_slice() => {}
-            Some(_) if self.reset_in_progress()? => {
+            Some(existing) if self.reset_in_progress()? && iterations_only(&existing) => {
                 self.write_raw_metadata(MetadataKey::PackingRecord, &encoded)?;
             }
             Some(existing) => {
@@ -9270,6 +9282,77 @@ mod tests {
             .read_raw_metadata(MetadataKey::PackingRecord)?
             .expect("packing record");
         assert_eq!(stored.as_slice(), other.encode().as_slice());
+        Ok(())
+    }
+
+    /// The marker lets a reset replace the iteration count and nothing else.
+    /// A different address, chunk size, chain id, or bytes that do not decode
+    /// stay refused, and the stored record is left as it was.
+    #[test]
+    fn reset_marker_replaces_only_a_different_iteration_count() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_packing_reset_scope");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let packing = PackingRecord {
+            packing_address: [9_u8; 20],
+            iterations: 7,
+            chunk_size: 32,
+            chain_id: 1,
+        };
+        store.bind_packing_identity(None, &packing)?;
+        store.set_reset_in_progress()?;
+
+        let repacked = PackingRecord {
+            iterations: 9,
+            ..packing
+        };
+        store.bind_packing_identity(None, &repacked)?;
+        let stored = store
+            .read_raw_metadata(MetadataKey::PackingRecord)?
+            .expect("packing record");
+        assert_eq!(stored.as_slice(), repacked.encode().as_slice());
+
+        let cases = [
+            PackingRecord {
+                chain_id: 2,
+                ..repacked
+            },
+            PackingRecord {
+                packing_address: [8_u8; 20],
+                ..repacked
+            },
+            PackingRecord {
+                chunk_size: 64,
+                ..repacked
+            },
+        ];
+        for next in cases {
+            let err = store.bind_packing_identity(None, &next).expect_err(
+                "a reset replaces the iteration count and refuses every other field",
+            );
+            assert!(
+                err.to_string()
+                    .contains("Refusing to open. Reset the storage module before rebinding."),
+                "{err}"
+            );
+            let stored = store
+                .read_raw_metadata(MetadataKey::PackingRecord)?
+                .expect("packing record");
+            assert_eq!(stored.as_slice(), repacked.encode().as_slice());
+        }
+
+        store.write_raw_metadata(MetadataKey::PackingRecord, &[0_u8; 4])?;
+        let err = store
+            .bind_packing_identity(None, &repacked)
+            .expect_err("bytes that do not decode are not a packing this reset may replace");
+        assert!(
+            err.to_string()
+                .contains("Refusing to open. Reset the storage module before rebinding."),
+            "{err}"
+        );
+        let stored = store
+            .read_raw_metadata(MetadataKey::PackingRecord)?
+            .expect("packing record");
+        assert_eq!(stored.as_slice(), &[0_u8; 4]);
         Ok(())
     }
 
