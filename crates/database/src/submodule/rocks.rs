@@ -9326,9 +9326,9 @@ mod tests {
             },
         ];
         for next in cases {
-            let err = store.bind_packing_identity(None, &next).expect_err(
-                "a reset replaces the iteration count and refuses every other field",
-            );
+            let err = store
+                .bind_packing_identity(None, &next)
+                .expect_err("a reset replaces the iteration count and refuses every other field");
             assert!(
                 err.to_string()
                     .contains("Refusing to open. Reset the storage module before rebinding."),
