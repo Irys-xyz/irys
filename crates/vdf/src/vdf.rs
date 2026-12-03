@@ -694,6 +694,7 @@ mod tests {
         let mut mock_header = IrysBlockHeader::new_mock_header();
         // Set global step number to 2 to simulate a scenario where canonical chain progresses
         mock_header.vdf_limiter_info.global_step_number = 2;
+        mock_header.vdf_limiter_info.next_seed = reset_seed;
 
         let chain_sync_state = ChainSyncState::new(false, false);
         let shutdown_token = CancellationToken::new();
@@ -806,6 +807,9 @@ mod tests {
         let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
         enable_mining(&vdf_state);
 
+        let mut mock_header = IrysBlockHeader::new_mock_header();
+        mock_header.vdf_limiter_info.next_seed = reset_seed;
+
         let chain_sync_state = ChainSyncState::new(false, false);
         let shutdown_token = CancellationToken::new();
         let vdf_thread_handler = std::thread::spawn({
@@ -822,7 +826,7 @@ mod tests {
                     crate::vdf_utils::ReanchorSignals::new(),
                     broadcast_mining_service,
                     vdf_state.clone(),
-                    MockBlockProvider::new(),
+                    MockBlockProvider(mock_header),
                     chain_sync_state,
                     shutdown_token,
                 )
@@ -845,15 +849,15 @@ mod tests {
 
         assert_eq!(step_num, 3);
 
-        // get last 4 steps
+        // get last 3 steps (steps 1..=3)
         let steps = vdf_steps_guard
             .read()
             .get_steps(ii(step_num - 2, step_num))
             .unwrap();
 
-        // calculate last step checkpoints
+        // calculate last step checkpoints (step 3 starts from step 2 = steps[1])
         let salt = U256::from(step_number_to_salt_number(&config.vdf, step_num - 1_u64));
-        let mut seed = steps[2];
+        let mut seed = steps[1];
 
         let mut checkpoints: Vec<H256> =
             vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
@@ -1719,6 +1723,10 @@ mod tests {
         handle.join().unwrap();
 
         // --- Sanity: the two seeds really did fork the buffer after boundary 16. ---
+        let step_16 = clean_guard
+            .get_steps(ii(16, 16))
+            .expect("clean buffer must hold boundary step 16")
+            .0[0];
         let poisoned_steps = poisoned_guard
             .get_steps(ii(17, 20))
             .expect("poisoned buffer must hold steps 17..=20");
@@ -1730,28 +1738,36 @@ mod tests {
             "loser vs winner reset seed must diverge the VDF buffer after the boundary"
         );
 
-        // --- The wedge: the canonical (winner) block is REJECTED by the poisoned buffer but
-        //     ACCEPTED by the clean one. `vdf_steps_are_valid` is exactly what the validation
-        //     service runs, so this is the real rejection a poisoned node would hit. ---
+        // Compute real last-step checkpoints for step 20 (starts from step 19 = clean_steps[2]).
+        let mut last_step_seed = clean_steps.0[2];
+        let mut last_step_checkpoints =
+            vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
+        vdf_sha(
+            U256::from(step_number_to_salt_number(&config.vdf, 19)),
+            &mut last_step_seed,
+            config.vdf.num_checkpoints_in_vdf_step,
+            config.vdf.num_iterations_per_checkpoint(),
+            &mut last_step_checkpoints,
+        );
+
+        // Build the canonical (winner) block covering steps 17..=20 across boundary 16.
+        // With the anchored VDF fast path (#1807), validation checks `prev_output` and
+        // `seed` (recomputing across reset boundaries), so the block must carry its real
+        // boundary predecessor (`step_16`), reset seed (`winner_seed`), and last-step
+        // checkpoints.
         let canonical_block = VDFLimiterInfo {
             global_step_number: 20,
+            output: *clean_steps.0.last().unwrap(),
+            prev_output: step_16,
+            seed: winner_seed,
             steps: clean_steps,
+            last_step_checkpoints: H256List(last_step_checkpoints),
             ..VDFLimiterInfo::default()
         };
         let pool = crate::build_verification_pool(&config.vdf);
 
-        let rejected = vdf_steps_are_valid(
-            &pool,
-            &canonical_block,
-            &config.vdf,
-            &poisoned_guard,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-        );
-        assert!(
-            rejected.is_err(),
-            "poisoned buffer must REJECT the canonical winner block — this is the #1447 wedge"
-        );
-
+        // The clean buffer (gate held until the winner seed was confirmed) matches the
+        // canonical steps and accepts the canonical block.
         let accepted = vdf_steps_are_valid(
             &pool,
             &canonical_block,
@@ -1762,6 +1778,24 @@ mod tests {
         assert!(
             accepted.is_ok(),
             "clean buffer (gate held until the seed was confirmed) must ACCEPT the canonical block: {accepted:?}"
+        );
+
+        // A forged block claiming the loser seed against the canonical winner steps is
+        // rejected even when the buffer holds the matching steps.
+        let wrong_seed_block = VDFLimiterInfo {
+            seed: loser_seed,
+            ..canonical_block
+        };
+        let rejected = vdf_steps_are_valid(
+            &pool,
+            &wrong_seed_block,
+            &config.vdf,
+            &clean_guard,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+        );
+        assert!(
+            rejected.is_err(),
+            "block claiming loser reset seed with winner steps must be rejected"
         );
     }
 
