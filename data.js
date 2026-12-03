@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796256156035,
+  "lastUpdate": 1796276090657,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -25746,6 +25746,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000095,
+            "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f1f56f03bd2a15644329d075d51cf229f90d799e",
+          "message": "fix(security): guard pledge overflow, reject compressed HTTP bodies, fix Echo serde (#1886)\n\n* fix(security): guard pledge overflow, reject compressed HTTP bodies, fix Echo serde\n\n- (#1806) Guard `current_pledge_count + 1` with `checked_add(1)` in\n  `Amount::apply_pledge_decay` and reject `pledge_count_before_executing == u64::MAX`\n  in `CommitmentTransaction{V1,V2}::validate_value` before invoking\n  `calculate_pledge_value_at_count` so a peer-supplied pledge cannot panic the\n  node under `overflow-checks = true`.\n- (#1809) Add `reject_compressed_requests` middleware to the public API server,\n  P2P gossip server, and packing worker HTTP server to reject non-`identity`\n  `Content-Encoding` headers with `415 Unsupported Media Type` before Actix's\n  `Json` extractor decompresses request chunks into an unbounded buffer.\n- (#1861) Change `IrysHardforkConfig::echo` from `default = \"Echo::from_genesis\"`\n  to `default` so `echo: None` round-trips cleanly through serde without silently\n  activating Echo at height 0 or changing `ConsensusConfig::keccak256_hash()`.\n\n* docs(config): update Echo default comment in testnet config template",
+          "timestamp": "2026-12-02T21:20:39-08:00",
+          "tree_id": "b2c630842f1d75f0d22801f968aa3edd5987741a",
+          "url": "https://github.com/Irys-xyz/irys/commit/f1f56f03bd2a15644329d075d51cf229f90d799e"
+        },
+        "date": 1796276088875,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010162,
+            "range": "± 0.000647",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.103825,
+            "range": "± 0.00675",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.140466,
+            "range": "± 0.045741",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.951641,
+            "range": "± 0.258691",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.071912,
+            "range": "± 0.00096",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 730.951672,
+            "range": "± 11.195935",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 853.876203,
+            "range": "± 6.771041",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091337,
+            "range": "± 0.002256",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 915.075632,
+            "range": "± 16.174191",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1329.385787,
+            "range": "± 126.777804",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.025392,
+            "range": "± 0.000557",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 143.176549,
+            "range": "± 1.861656",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 187.736604,
+            "range": "± 6.918901",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
             "range": "± 0.000003",
             "unit": "ms/iter"
           }
