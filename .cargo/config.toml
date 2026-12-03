@@ -13,13 +13,14 @@ rustflags = "-C target-cpu=native"
 [alias]
 xtask = "run --package xtask --"
 
+
+[env]
 # A fixed build date for reth-node-core: its build script (vergen) otherwise stamps the current
 # time into the version string on every run, which changes the cache key of reth-node-core and
 # every crate above it, so nothing above it can be reused across worktrees or rebuilds.
 # Cargo does not override a variable already set in the environment, so release builds can pass
 # a real SOURCE_DATE_EPOCH.
 # Side effect: Reth reports 1970-01-01 as its build time. Identify a build by its git SHA.
-[env]
 SOURCE_DATE_EPOCH = "0"
 
 # Read only by jemalloc's configure (tikv-jemalloc-sys), which appends it to the flags in its own
