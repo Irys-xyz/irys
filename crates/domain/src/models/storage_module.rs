@@ -2647,13 +2647,14 @@ impl StorageModule {
     }
 
     /// Every submodule file of a module must record the same partition,
-    /// ledger, slot, genesis and trusted assigned height: open never
-    /// reconciles files that disagree, and a file that records nothing (or
-    /// is missing) beside one that records a partition disagrees too. Files
-    /// that record no partition and missing files are alike: a module whose
-    /// files are all of those is fresh, and the missing ones are written at
-    /// open. The error names each file and what it records. Production
-    /// modules have one submodule; a split store needs the operator.
+    /// ledger, slot, genesis, trusted assigned height and packing
+    /// iterations: open never reconciles files that disagree, and a file
+    /// that records nothing (or is missing) beside one that records a
+    /// partition disagrees too. Files that record no partition and missing
+    /// files are alike: a module whose files are all of those is fresh, and
+    /// the missing ones are written at open. The error names each file and
+    /// what it records. Production modules have one submodule; a split store
+    /// needs the operator.
     fn refuse_disagreeing_files(
         module_id: usize,
         files: &[(PathBuf, Option<PackingParams>)],
@@ -2667,6 +2668,7 @@ impl StorageModule {
                         p.slot,
                         p.genesis_hash,
                         p.trusted_assigned_height(),
+                        p.entropy_packing_iterations,
                     )
                 })
             })
@@ -2681,8 +2683,8 @@ impl StorageModule {
         let listed: Vec<String> = files
             .iter()
             .map(|(path, params)| match record(params) {
-                Some((hash, ledger, slot, genesis, height)) => format!(
-                    "{} records partition {hash:?} ledger {ledger:?} slot {slot:?} genesis {genesis:?} trusted height {height:?}",
+                Some((hash, ledger, slot, genesis, height, iterations)) => format!(
+                    "{} records partition {hash:?} ledger {ledger:?} slot {slot:?} genesis {genesis:?} trusted height {height:?} iterations {iterations:?}",
                     path.display()
                 ),
                 None if params.is_some() => format!("{} records no partition", path.display()),
@@ -3395,8 +3397,12 @@ impl StorageModule {
     ) -> eyre::Result<()> {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AssignmentStore)?;
-        let old_hash = placement.assignment.map(|current| current.partition_hash);
-        let new_hash = next.map(|current| current.partition_hash);
+        // Pads are a function of the entropy identity. A ledger or slot
+        // change keeps them. A new hash, miner or packing must drop them.
+        let old_identity = placement
+            .assignment
+            .map(|assignment| assignment.entropy_identity());
+        let new_identity = next.map(|assignment| assignment.entropy_identity());
         let genesis_hash = *self.genesis_hash.read().unwrap();
         let mut updated = Vec::new();
         for (_, submodule) in self.submodules.iter() {
@@ -3442,7 +3448,7 @@ impl StorageModule {
             placement.recorded = *params;
         }
         placement.set_assignment(next);
-        if old_hash != new_hash {
+        if old_identity != new_identity {
             self.entropy_cache.lock().unwrap().clear();
         }
         Ok(())
@@ -17004,6 +17010,75 @@ mod tests {
         Ok(())
     }
 
+    /// Two submodule files that differ only in the recorded iteration count
+    /// are not opened, and nothing is written. A parked open names that
+    /// disagreement: the count is part of the entropy identity. An assigned
+    /// open stops earlier, on the edited file, because that file is not the
+    /// assignment's packing. Neither path wipes.
+    #[test]
+    fn open_refuses_submodule_files_that_differ_only_in_iterations() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_disagreeing_iterations")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let hash = H256::repeat_byte(0x5F);
+        let slot = submit_slot(&config, hash, 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        seed_two_submodules(&storage, H256::repeat_byte(0x49))?;
+        drop(storage);
+        let path = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        let mut params = PackingParams::from_toml(&path)?;
+        let recorded = params.entropy_packing_iterations.expect("a recorded count");
+        params.entropy_packing_iterations = Some(recorded + 1);
+        params.write_to_disk(&path)?;
+        let files_before = [
+            fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
+            fs::read(&path)?,
+            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
+            fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
+        ];
+        let parked = two_submodules(tmp.path(), &config, None)
+            .expect_err("files that differ only in iterations are refused");
+        let parked = parked.to_string();
+        assert!(
+            parked.contains("submodule packing params files disagree"),
+            "{parked}"
+        );
+        assert!(parked.contains(&path.display().to_string()), "{parked}");
+        assert!(
+            parked.contains(&format!("iterations {:?}", Some(recorded))),
+            "{parked}"
+        );
+        assert!(
+            parked.contains(&format!("iterations {:?}", Some(recorded + 1))),
+            "{parked}"
+        );
+        // The assignment is checked per file before the files are compared
+        // with each other, so this open names the edited file.
+        let assigned = two_submodules(tmp.path(), &config, Some(slot))
+            .expect_err("a file that is not the assignment's packing is refused");
+        let assigned = assigned.to_string();
+        assert!(assigned.contains("does not match"), "{assigned}");
+        assert!(assigned.contains(&path.display().to_string()), "{assigned}");
+        assert!(
+            assigned.contains(&format!("iterations={recorded}")),
+            "{assigned}"
+        );
+        assert!(
+            assigned.contains(&format!("iterations={}", recorded + 1)),
+            "{assigned}"
+        );
+        let files_after = [
+            fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
+            fs::read(&path)?,
+            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
+            fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
+        ];
+        assert_eq!(files_after, files_before, "a refused open changed a file");
+        drop(tmp);
+        Ok(())
+    }
+
     /// A missing file beside one that records no partition is a fresh
     /// submodule, not a disagreement: the parked open writes it.
     #[test]
@@ -18790,6 +18865,33 @@ mod tests {
             changed.partition_hash = H256::repeat_byte(0x5C);
             storage.assign_partition(changed, 8)?;
             assert!(storage.entropy_cache_offsets_for_test().is_empty());
+        }
+        {
+            // Pads are for one entropy identity. A slot change is not one.
+            // A same-hash packing change is: those pads would unpack the
+            // wrong bytes.
+            let (_dir, storage) = readahead_module("readahead_packing", chunk * 4, chunk * 4)?;
+            storage.pack_with_zeros();
+            let unpacked = index_four_chunks(&storage)?;
+            storage.write_data_chunk(&unpacked[0])?;
+            let assignment = storage.partition_assignment().expect("assigned");
+            let mut moved = assignment;
+            moved.slot_index = Some(1);
+            storage.assign_partition(moved, 7)?;
+            assert_eq!(
+                storage.entropy_cache_offsets_for_test(),
+                vec![1, 2, 3],
+                "a slot change keeps pads for the same entropy identity"
+            );
+            let mut repacked = moved;
+            repacked.packing = PartitionPacking::Sha256Matrix {
+                iterations: assignment.packing.iterations() + 1,
+            };
+            storage.assign_partition(repacked, 8)?;
+            assert!(
+                storage.entropy_cache_offsets_for_test().is_empty(),
+                "pads for the previous packing must not stay"
+            );
         }
         {
             let (_dir, storage) = readahead_module("readahead_write", chunk * 4, chunk * 4)?;
