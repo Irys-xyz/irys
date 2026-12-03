@@ -3952,18 +3952,18 @@ impl RecallRangeError {
 /// Validate the block's VDF recall range.
 ///
 /// `geometry` is the parent epoch snapshot's (`EpochSnapshot::geometry`), so the
-/// activation block E itself is still checked under the legacy layout.
+/// Validates that `block`'s PoA recall range matches the VDF step window
+/// reconstructed directly from `block`'s own ancestry (tree/DB).
 ///
-/// Fast path: local seed buffer. On mismatch or `buffer_suspect`, rebuild the
-/// window from the block's ancestry (tree/DB) and re-check; missing ancestors
-/// → soft `StepsUnavailable`.
+/// The activation block E itself is still checked under the legacy layout.
+/// Never trusts the node-local mutable VDF seed buffer, so a block on a side
+/// fork cannot pass recall validation using the canonical buffer's steps;
+/// missing ancestors return soft `StepsUnavailable`.
 pub async fn recall_recall_range_is_valid(
     block: &IrysBlockHeader,
     geometry: PartitionGeometry,
-    steps_guard: &VdfStateReadonly,
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
-    buffer_suspect: bool,
 ) -> Result<(), RecallRangeError> {
     let global_step_number = block.vdf_limiter_info.global_step_number;
     if u64::from(block.poa.partition_chunk_offset) >= geometry.partition_chunks {
@@ -3991,50 +3991,22 @@ pub async fn recall_recall_range_is_valid(
         RecallRangeError::StepsUnavailable(eyre::eyre!("recall range count too large"))
     })?;
 
-    // Ancestry rebuild when the local buffer cannot be trusted.
-    let fork_local_check = |cause: String| -> Result<(), RecallRangeError> {
-        let resolve = |hash: &H256| resolve_header_tree_or_db(block_tree_guard, db, hash);
-        let Some(fork_steps) =
-            build_fork_local_step_window(block, reset_step_number, global_step_number, resolve)
-        else {
-            return Err(RecallRangeError::StepsUnavailable(eyre::eyre!(
-                "fork-local step window unavailable ({cause})"
-            )));
-        };
-        irys_efficient_sampling::recall_range_is_valid(
-            recall_offset,
-            num_ranges,
-            &fork_steps,
-            &block.poa.partition_hash,
-        )
-        .map_err(RecallRangeError::Mismatch)
+    let resolve = |hash: &H256| resolve_header_tree_or_db(block_tree_guard, db, hash);
+    let Some(fork_steps) =
+        build_fork_local_step_window(block, reset_step_number, global_step_number, resolve)
+    else {
+        return Err(RecallRangeError::StepsUnavailable(eyre::eyre!(
+            "fork-local step window unavailable for steps {reset_step_number}..={global_step_number}"
+        )));
     };
 
-    if buffer_suspect {
-        info!(
-            block.hash = %block.block_hash,
-            "Recall-range validation: seed buffer suspect (re-anchor pending); using fork-local window"
-        );
-        return fork_local_check("buffer suspect: re-anchor pending".into());
-    }
-
-    // Fast path: check the recall range against the local seed buffer.
-    let steps = steps_guard
-        .read()
-        .get_steps(ii(reset_step_number, global_step_number))
-        .map_err(RecallRangeError::StepsUnavailable)?;
-
-    let Err(buffer_mismatch) = irys_efficient_sampling::recall_range_is_valid(
+    irys_efficient_sampling::recall_range_is_valid(
         recall_offset,
         num_ranges,
-        &steps,
+        &fork_steps,
         &block.poa.partition_hash,
-    ) else {
-        return Ok(());
-    };
-
-    // Buffer mismatch — re-check from the block's own ancestry.
-    fork_local_check(format!("buffer mismatch: {buffer_mismatch}"))
+    )
+    .map_err(RecallRangeError::Mismatch)
 }
 
 /// Header by hash: block tree first, then DB.
@@ -4215,10 +4187,6 @@ mod recall_range_buffer_authority_tests {
     use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::BlockTree;
     use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-    use irys_types::block_production::Seed;
-    use irys_vdf::state::VdfState;
-    use std::collections::VecDeque;
-    use std::sync::atomic::AtomicBool;
 
     /// Everything `recall_recall_range_is_valid` needs, with a block whose own
     /// steps cover the full recall window (so the fork-local walk never has to
@@ -4227,7 +4195,6 @@ mod recall_range_buffer_authority_tests {
     struct RecallFixture {
         config: ConsensusConfig,
         block: IrysBlockHeader,
-        steps_guard: VdfStateReadonly,
         block_tree_guard: BlockTreeReadGuard,
         db: DatabaseProvider,
         fork_offset: usize,
@@ -4257,16 +4224,16 @@ mod recall_range_buffer_authority_tests {
         // Buffer values with a provably DIFFERENT derived offset (walk the
         // fixture byte until the offsets diverge — deterministic).
         let mut byte = 0xB0_u8;
-        let (buffer_values, buffer_offset) = loop {
+        let buffer_offset = loop {
             let vals: Vec<H256> = (0..3_u8).map(|i| H256::repeat_byte(byte + i)).collect();
             let off = irys_efficient_sampling::get_recall_range(
                 num_ranges,
-                &H256List(vals.clone()),
+                &H256List(vals),
                 &partition_hash,
             )
             .expect("buffer window offset");
             if off != fork_offset {
-                break (vals, off);
+                break off;
             }
             byte += 1;
         };
@@ -4276,11 +4243,6 @@ mod recall_range_buffer_authority_tests {
         block.vdf_limiter_info.global_step_number = 3;
         block.vdf_limiter_info.steps = H256List(fork_values);
         block.poa.partition_hash = partition_hash;
-
-        // Poisoned-shaped buffer: same step numbers, different values.
-        let mut state = VdfState::new(64, 3, Arc::new(AtomicBool::new(false)));
-        state.seeds = buffer_values.into_iter().map(Seed).collect::<VecDeque<_>>();
-        let steps_guard = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
 
         // Real (empty-beyond-genesis) tree + DB: the self-contained block never
         // consults them; the ancestry-miss test relies on them resolving nothing.
@@ -4297,7 +4259,6 @@ mod recall_range_buffer_authority_tests {
         RecallFixture {
             config,
             block,
-            steps_guard,
             block_tree_guard,
             db,
             fork_offset,
@@ -4312,67 +4273,47 @@ mod recall_range_buffer_authority_tests {
             u32::try_from(range_offset as u64 * self.chunks_per_range).expect("small fixture")
         }
 
-        async fn run(&self, buffer_suspect: bool) -> Result<(), RecallRangeError> {
+        async fn run(&self) -> Result<(), RecallRangeError> {
             recall_recall_range_is_valid(
                 &self.block,
                 PartitionGeometry::legacy(&self.config),
-                &self.steps_guard,
                 &self.block_tree_guard,
                 &self.db,
-                buffer_suspect,
             )
             .await
         }
     }
 
-    /// The node-split vector: a block whose recall offset matches the
-    /// POISONED buffer (but not the block's own ancestry) must be REJECTED
-    /// while a re-anchor is pending — the fork-local window is authoritative,
-    /// the buffer is not consulted.
+    /// A block whose recall offset matches a different (e.g. canonical buffer)
+    /// VDF chain rather than its own ancestry must ALWAYS be rejected with
+    /// `RecallRangeError::Mismatch` (fixes #1808).
     #[tokio::test]
-    async fn suspect_buffer_cannot_accept_a_buffer_matched_offset() {
+    async fn recall_range_rejects_offset_from_different_vdf_chain() {
         let mut f = fixture();
         f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.buffer_offset);
 
-        let err = f
-            .run(true)
-            .await
-            .expect_err("a buffer-matched offset must fail against the fork-local window");
+        let err = f.run().await.expect_err(
+            "an offset from a different VDF chain must fail against the block's own ancestry",
+        );
         assert!(
             matches!(err, RecallRangeError::Mismatch(_)),
             "fork-local disagreement is a consensus mismatch, got: {err:?}"
         );
-
-        // Documented residual (accepted): outside the suspect window the
-        // buffer fast path would accept the same block. Pinned here so any
-        // change to that trade-off is a conscious one.
-        f.run(false)
-            .await
-            .expect("outside the suspect window the buffer fast path accepts");
     }
 
-    /// The false-reject heal (pre-existing behaviour, re-pinned): a canonical
-    /// block whose offset matches its OWN ancestry but not the poisoned buffer
-    /// must pass via the fork-local recheck.
+    /// A block whose recall offset matches its own ancestry must pass.
     #[tokio::test]
-    async fn buffer_mismatch_falls_back_to_fork_window_and_accepts() {
+    async fn recall_range_accepts_offset_matching_block_ancestry() {
         let mut f = fixture();
         f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.fork_offset);
 
-        f.run(false)
-            .await
-            .expect("a fork-window-valid block must pass despite the poisoned buffer");
-        // And with the buffer suspect the same block passes directly.
-        f.run(true)
-            .await
-            .expect("a fork-window-valid block must pass in the suspect window too");
+        f.run().await.expect("a fork-window-valid block must pass");
     }
 
-    /// Suspect window + a block that does NOT carry its full window and whose
-    /// ancestry is unavailable → soft `StepsUnavailable` (requeue), never a
-    /// hard reject.
+    /// A block that does NOT carry its full window and whose ancestry is
+    /// unavailable returns soft `StepsUnavailable` (requeue), never a hard reject.
     #[tokio::test]
-    async fn suspect_with_unavailable_ancestry_is_soft() {
+    async fn recall_range_with_unavailable_ancestry_is_soft() {
         let mut f = fixture();
         // Only the last step is embedded: first_step = 3, window starts at 1,
         // and the parent hash resolves nowhere in the empty tree/DB.
@@ -4380,7 +4321,7 @@ mod recall_range_buffer_authority_tests {
         f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.fork_offset);
 
         let err = f
-            .run(true)
+            .run()
             .await
             .expect_err("an unavailable window must not validate");
         assert!(

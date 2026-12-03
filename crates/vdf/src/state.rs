@@ -577,43 +577,55 @@ pub fn vdf_step_batch_is_valid(
 
     let batch_steps = &vdf_info.steps.0[batch_range.clone()];
     let batch_start_step_number = vdf_info.first_step_number() + batch_range.start as u64;
-    let batch_end_step_number = batch_start_step_number + batch_steps.len() as u64 - 1;
-
-    // Fast-path: if the range is already known locally and matches, skip the
-    // parallel VDF recomputation. `get_steps` returns owned data and releases
-    // the underlying read guard before we log or compare below.
-    match vdf_steps_guard.get_steps(ii(batch_start_step_number, batch_end_step_number)) {
-        Ok(steps) => {
-            tracing::debug!(
-                vdf.batch_start = batch_start_step_number,
-                vdf.batch_end = batch_end_step_number,
-                "Validating VDF steps from VdfStepsReadGuard!"
-            );
-            if steps.0.as_slice() == batch_steps {
-                // Checkpoints already proven in prevalidate; do not re-hash here.
-                return Ok(());
-            }
-
-            // Mismatch: recompute from the block (buffer may be post-reorg poison).
-            tracing::debug!(
-                vdf.batch_start = batch_start_step_number,
-                vdf.batch_end = batch_end_step_number,
-                "Local VDF buffer disagrees with the block's claimed steps; recomputing from the block's own seed (buffer may be poisoned by a cross-boundary reorg)"
-            );
-        }
-        Err(err) => tracing::debug!(
-            vdf.batch_start = batch_start_step_number,
-            vdf.batch_end = batch_end_step_number,
-            "Unable to get full steps range from VdfStepsReadGuard: {:?} so calculating vdf batch for validation",
-            err.to_string()
-        ),
+    if batch_start_step_number == 0 {
+        bail!("VDF batch start step number must be greater than 0");
     }
-
+    let batch_end_step_number = batch_start_step_number + batch_steps.len() as u64 - 1;
     let previous_seed = if batch_range.start == 0 {
         vdf_info.prev_output
     } else {
         vdf_info.steps[batch_range.start - 1]
     };
+
+    // Fast-path: if the local buffer holds both the immediate predecessor step
+    // (`previous_seed`) and the entire batch in one contiguous range, AND no VDF
+    // reset boundary falls inside the batch (where `vdf_info.seed` is mixed in),
+    // the buffer already proves every step in `batch_steps` is the deterministic
+    // SHA256 chain from `previous_seed`. Requiring `buffer[start - 1] == previous_seed`
+    // and `!contains_reset` prevents a fork block from copying canonical steps
+    // without chaining from its own `prev_output` / `seed`.
+    let contains_reset = (batch_start_step_number - 1..batch_end_step_number)
+        .any(|prev_step| prev_step > 0 && prev_step.is_multiple_of(config.reset_frequency as u64));
+
+    if batch_start_step_number >= 2 && !contains_reset {
+        match vdf_steps_guard.get_steps(ii(batch_start_step_number - 1, batch_end_step_number)) {
+            Ok(steps) => {
+                tracing::debug!(
+                    vdf.batch_start = batch_start_step_number,
+                    vdf.batch_end = batch_end_step_number,
+                    "Validating VDF steps from VdfStepsReadGuard!"
+                );
+                if steps.0.first() == Some(&previous_seed) && &steps.0[1..] == batch_steps {
+                    // Checkpoints already proven in prevalidate; do not re-hash here.
+                    return Ok(());
+                }
+
+                // Mismatch (predecessor seed or batch steps): recompute from the block
+                // (buffer may belong to another fork or be poisoned by a cross-boundary reorg).
+                tracing::debug!(
+                    vdf.batch_start = batch_start_step_number,
+                    vdf.batch_end = batch_end_step_number,
+                    "Local VDF buffer disagrees with the block's seed or claimed steps; recomputing from the block's own seed"
+                );
+            }
+            Err(err) => tracing::debug!(
+                vdf.batch_start = batch_start_step_number,
+                vdf.batch_end = batch_end_step_number,
+                "Unable to get full steps range from VdfStepsReadGuard: {:?} so calculating vdf batch for validation",
+                err.to_string()
+            ),
+        }
+    }
 
     if cancel.load(Ordering::Relaxed) == CancelEnum::Cancelled as u8 {
         bail!("Cancelled");
@@ -1567,5 +1579,141 @@ mod tests {
         assert_eq!(state.seeds, seeds);
         let (last, _) = state.get_last_step_and_seed();
         assert_eq!(last, 5);
+    }
+
+    fn compute_vdf_chain(
+        config: &VdfConfig,
+        initial_seed: H256,
+        reset_seed: H256,
+        num_steps: u64,
+    ) -> (Vec<H256>, H256List) {
+        let mut seed = initial_seed;
+        let mut steps = Vec::with_capacity(num_steps as usize);
+        let mut last_checkpoints = vec![H256::default(); config.num_checkpoints_in_vdf_step];
+        let num_iterations = config.num_iterations_per_checkpoint();
+        for step_num in 1..=num_steps {
+            let prev_step = step_num - 1;
+            if prev_step > 0 && prev_step.is_multiple_of(config.reset_frequency as u64) {
+                seed = apply_reset_seed(seed, reset_seed);
+            }
+            let salt = U256::from(step_number_to_salt_number(config, prev_step));
+            vdf_sha(
+                salt,
+                &mut seed,
+                config.num_checkpoints_in_vdf_step,
+                num_iterations,
+                &mut last_checkpoints,
+            );
+            steps.push(seed);
+        }
+        (steps, H256List(last_checkpoints))
+    }
+
+    #[test]
+    fn vdf_fast_path_rejects_copied_buffer_steps_with_different_prev_output() {
+        let mut config = NodeConfig::testing().vdf();
+        config.reset_frequency = 100;
+        let reset_seed = H256::repeat_byte(0x11);
+        let (canonical_steps, last_checkpoints) =
+            compute_vdf_chain(&config, H256::repeat_byte(0xAA), reset_seed, 4);
+
+        let mut state = VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        for (idx, step) in canonical_steps.iter().enumerate() {
+            state.store_step(Seed(*step), (idx + 1) as u64);
+        }
+        let guard = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        // Forge a block copying canonical steps 2..=4 (len >= 2) while claiming a
+        // different parent output (`prev_output`).
+        let forged = VDFLimiterInfo {
+            output: canonical_steps[3],
+            global_step_number: 4,
+            seed: reset_seed,
+            next_seed: H256::zero(),
+            prev_output: H256::repeat_byte(0xBB),
+            last_step_checkpoints: last_checkpoints,
+            steps: H256List(canonical_steps[1..4].to_vec()),
+            vdf_difficulty: None,
+            next_vdf_difficulty: None,
+        };
+
+        let err = vdf_step_batch_is_valid(
+            &pool,
+            &forged,
+            &config,
+            &guard,
+            0..forged.steps.len(),
+            false,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+        )
+        .expect_err("fast path must reject copied buffer steps whose prev_output does not chain");
+        assert!(err.to_string().contains("is invalid"), "{err}");
+
+        // With the real `prev_output` (step 1), the same batch passes.
+        let valid = VDFLimiterInfo {
+            prev_output: canonical_steps[0],
+            ..forged
+        };
+        vdf_step_batch_is_valid(
+            &pool,
+            &valid,
+            &config,
+            &guard,
+            0..valid.steps.len(),
+            false,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+        )
+        .expect("matching prev_output and steps without reset boundary should pass");
+    }
+
+    #[test]
+    fn vdf_fast_path_rejects_copied_buffer_steps_across_reset_with_wrong_reset_seed() {
+        let mut config = NodeConfig::testing().vdf();
+        config.reset_frequency = 2;
+        let canonical_reset_seed = H256::repeat_byte(0x22);
+        let fork_reset_seed = H256::repeat_byte(0x33);
+        let (canonical_steps, last_checkpoints) =
+            compute_vdf_chain(&config, H256::repeat_byte(0xCC), canonical_reset_seed, 3);
+
+        let mut state = VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        for (idx, step) in canonical_steps.iter().enumerate() {
+            state.store_step(Seed(*step), (idx + 1) as u64);
+        }
+        let guard = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        // Steps 2..=3 cross the reset boundary at prev_step = 2 (`2 % 2 == 0`).
+        // Even though `prev_output` matches step 1 and steps 2..=3 match the
+        // buffer, the block claims `fork_reset_seed` so step 3 is invalid.
+        let forged = VDFLimiterInfo {
+            output: canonical_steps[2],
+            global_step_number: 3,
+            seed: fork_reset_seed,
+            next_seed: H256::zero(),
+            prev_output: canonical_steps[0],
+            last_step_checkpoints: last_checkpoints,
+            steps: H256List(canonical_steps[1..3].to_vec()),
+            vdf_difficulty: None,
+            next_vdf_difficulty: None,
+        };
+
+        let err = vdf_step_batch_is_valid(
+            &pool,
+            &forged,
+            &config,
+            &guard,
+            0..forged.steps.len(),
+            false,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+        )
+        .expect_err("fast path must recompute across reset boundaries to check vdf_info.seed");
+        assert!(err.to_string().contains("is invalid"), "{err}");
     }
 }
