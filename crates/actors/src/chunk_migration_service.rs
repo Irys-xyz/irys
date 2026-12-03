@@ -162,6 +162,20 @@ impl ChunkMigrationServiceInner {
                         ?error,
                         "chunk migration failed for block; continuing with later blocks"
                     );
+                    // The failed registration does not retry its own rows.
+                    // Those rows can belong to a placement a rollback already
+                    // removed. The heal replays the canonical block against
+                    // the assignments that are current when it runs.
+                    if let Err(send_err) = self
+                        .service_senders
+                        .storage_modules
+                        .send_traced(crate::StorageModuleServiceMessage::IndexHealRequested)
+                    {
+                        tracing::error!(
+                            ?send_err,
+                            "failed to schedule index heal after chunk migration failed"
+                        );
+                    }
                 }
             }
             ChunkMigrationServiceMessage::UpdateStorageModuleIndexes {
@@ -1385,6 +1399,13 @@ mod tests {
 
         fn service_inner(&self) -> ChunkMigrationServiceInner {
             let (service_senders, _receivers) = ServiceSenders::new();
+            self.service_inner_with(service_senders)
+        }
+
+        fn service_inner_with(
+            &self,
+            service_senders: ServiceSenders,
+        ) -> ChunkMigrationServiceInner {
             ChunkMigrationServiceInner::new(
                 self.block_index.clone(),
                 &self.guard,
@@ -1446,6 +1467,162 @@ mod tests {
 
         inner.handle_message(f.migrated_msg(f.block.clone())).await;
         assert_eq!(f.rows()?.len(), 1, "later block still migrates");
+        Ok(())
+    }
+
+    /// A clean heal clears the retry flag. A registration that then loses
+    /// its placement must set the flag again. The next heal, with no
+    /// assignment update, writes the rows the cancelled registration did not.
+    #[tokio::test]
+    async fn cancelled_registration_schedules_index_heal() -> eyre::Result<()> {
+        use crate::storage_module_service::StorageModuleServiceInner;
+        use irys_domain::{
+            BlockIndexReadGuard, BlockTree, BlockTreeReadGuard, RegistrationPausePoint,
+            drive_verdict::ChainIdentity,
+        };
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::SendTraced as _;
+        use std::time::Duration;
+
+        let f = fixture(3, Some(u64::MAX))?;
+        let chunks = f.block.data_ledgers[DataLedger::Submit].total_chunks;
+        let mut empty = IrysBlockHeader::new_mock_header();
+        empty.height = 0;
+        empty.solution_hash = H256::random();
+        empty.test_sign();
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &empty,
+            f.config.consensus.clone(),
+        ))));
+        let (senders, mut receivers) = ServiceSenders::new();
+        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+        let mut storage = StorageModuleServiceInner::new(
+            Arc::new(RwLock::new(vec![f.sm.clone()])),
+            BlockIndexReadGuard::new(f.block_index.clone()),
+            block_tree.clone(),
+            senders.clone(),
+            f.config.clone(),
+            ChainIdentity::new(&f.config, H256::zero()),
+            shutdown_rx,
+        );
+
+        // The handler blocks on the registration pause. It must not run on
+        // this test's runtime: that runtime is current-thread, and a blocked
+        // handler would never observe the release.
+        let mut migration_rx = receivers.chunk_migration;
+        let mut migration = f.service_inner_with(senders.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("migration test runtime");
+            rt.block_on(async move {
+                while let Some(traced) = migration_rx.recv().await {
+                    let (msg, _span) = traced.into_parts();
+                    migration.handle_message(msg).await;
+                    let _ = done_tx.send(());
+                }
+            });
+        });
+
+        eyre::ensure!(
+            storage.index_heal_needs_retry(),
+            "a new service must heal until the first pass is clean"
+        );
+        storage.run_index_heal_for_test().await?;
+        eyre::ensure!(
+            !storage.index_heal_needs_retry(),
+            "clean heal left the retry flag set"
+        );
+        eyre::ensure!(
+            f.sm.partition_offsets_for_data_root_chunk(
+                f.tx.header.data_root,
+                TxChunkOffset::from(0)
+            )?
+            .is_none(),
+            "clean heal indexed a block that was not in the canonical window"
+        );
+
+        let mut counted = IrysBlockHeader::new_mock_header();
+        counted.height = 0;
+        counted.data_ledgers[DataLedger::Submit].total_chunks = chunks;
+        counted.solution_hash = H256::random();
+        counted.test_sign();
+        *block_tree.write() = BlockTree::new(&counted, f.config.consensus.clone());
+        f.persist_block()?;
+
+        let assignment = f.sm.partition_assignment();
+        f.sm.pause_next_registration_at(RegistrationPausePoint::AfterRowsComputed);
+        struct Release<'a>(&'a StorageModule);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release_registration_pause();
+            }
+        }
+        let _release = Release(&f.sm);
+
+        senders
+            .chunk_migration
+            .send_traced(f.migrated_msg(f.block.clone()))
+            .map_err(|err| eyre::eyre!("block migration send failed: {err}"))?;
+        let arrived = f.sm.wait_for_registration_pause(Duration::from_secs(5));
+        eyre::ensure!(
+            arrived,
+            "registration did not pause after computing its rows"
+        );
+        f.sm.set_partition_chunks(10)?;
+        eyre::ensure!(
+            f.sm.partition_assignment() == assignment,
+            "the width change replaced the assignment"
+        );
+        f.sm.release_registration_pause();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| eyre::eyre!("the cancelled migration did not finish"))?;
+        eyre::ensure!(
+            f.sm.partition_offsets_for_data_root_chunk(
+                f.tx.header.data_root,
+                TxChunkOffset::from(0)
+            )?
+            .is_none(),
+            "cancelled registration committed rows"
+        );
+
+        let traced = tokio::time::timeout(Duration::from_secs(2), receivers.storage_modules.recv())
+            .await
+            .map_err(|_| eyre::eyre!("cancelled registration did not schedule index heal"))?
+            .ok_or_else(|| eyre::eyre!("storage-module channel closed"))?;
+        let (msg, _span) = traced.into_parts();
+        eyre::ensure!(
+            matches!(msg, crate::StorageModuleServiceMessage::IndexHealRequested),
+            "scheduled message was not an index heal: {msg:?}"
+        );
+        storage.apply_storage_message_for_test(msg).await?;
+        eyre::ensure!(
+            storage.index_heal_needs_retry(),
+            "index heal flag stayed clear after the cancelled registration"
+        );
+
+        storage.run_index_heal_for_test().await?;
+        eyre::ensure!(
+            f.sm.partition_offsets_for_data_root_chunk(
+                f.tx.header.data_root,
+                TxChunkOffset::from(0)
+            )?
+            .is_some(),
+            "heal did not restore the rows"
+        );
+        eyre::ensure!(
+            !storage.index_heal_needs_retry(),
+            "heal left the retry flag set after restoring the rows"
+        );
+        eyre::ensure!(
+            f.sm.partition_assignment() == assignment,
+            "heal changed the assignment"
+        );
+        drop(worker);
+        drop(shutdown_tx);
         Ok(())
     }
 

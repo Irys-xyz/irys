@@ -71,6 +71,11 @@ pub enum StorageModuleServiceMessage {
         module_id: usize,
         range: PartitionChunkRange,
     },
+    /// A block migration failed while writing index rows. Set the heal retry
+    /// flag. The periodic heal replays the block against the current
+    /// assignments. The failed registration does not retry its own rows:
+    /// those rows can belong to a placement a rollback already removed.
+    IndexHealRequested,
 }
 
 impl StorageModuleServiceMessage {
@@ -316,6 +321,28 @@ impl StorageModuleServiceInner {
         Ok(outcome)
     }
 
+    /// The periodic heal runs only while this is set.
+    #[cfg(test)]
+    pub(crate) fn index_heal_needs_retry(&self) -> bool {
+        self.index_heal_needs_retry
+    }
+
+    /// One heal pass, the same one the periodic arm runs.
+    #[cfg(test)]
+    pub(crate) async fn run_index_heal_for_test(&mut self) -> eyre::Result<()> {
+        self.run_index_heal().await?;
+        Ok(())
+    }
+
+    /// Deliver one service message the way the run loop does.
+    #[cfg(test)]
+    pub(crate) async fn apply_storage_message_for_test(
+        &mut self,
+        msg: StorageModuleServiceMessage,
+    ) -> eyre::Result<()> {
+        self.on_message(msg).await
+    }
+
     /// Assignment updates go through [`Self::apply_assignment`], which stops
     /// the node on a drive fault. A repack only records its span.
     async fn on_message(&mut self, msg: StorageModuleServiceMessage) -> eyre::Result<()> {
@@ -350,6 +377,12 @@ impl StorageModuleServiceInner {
             }
             // `on_message` handles this. `apply_assignment` must not see it.
             StorageModuleServiceMessage::RepackUninitialized { .. } => {}
+            // The periodic arm runs only while this flag is set. A failed
+            // registration leaves a hole and does not update the assignment,
+            // so nothing else starts that arm.
+            StorageModuleServiceMessage::IndexHealRequested => {
+                self.index_heal_needs_retry = true;
+            }
         }
         Ok(())
     }

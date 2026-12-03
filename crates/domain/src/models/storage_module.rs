@@ -633,9 +633,9 @@ pub(crate) enum SyncPausePoint {
 /// Test barrier in a registration, after the rows are computed and before
 /// they are committed. The registration does not hold `sync_in_progress`
 /// or the assignment lock while it waits.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegistrationPausePoint {
+pub enum RegistrationPausePoint {
     AfterRowsComputed,
     /// The assignment read lock is held. The index transaction has not started.
     DuringCommit,
@@ -1097,7 +1097,7 @@ pub struct StorageModule {
     #[cfg(test)]
     interval_image_pause: PauseGate<SyncPausePoint>,
     /// Pauses one registration after its rows are computed and before commit.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     registration_pause: PauseGate<RegistrationPausePoint>,
     /// Registrations dropped because the assignment changed. Tests read this.
     /// The production counter is `irys.storage.registration_dropped_total`.
@@ -3067,7 +3067,7 @@ impl StorageModule {
             crc_check_pause: PauseGate::new(),
             #[cfg(test)]
             interval_image_pause: PauseGate::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             registration_pause: PauseGate::new(),
             #[cfg(test)]
             registration_drops: AtomicU64::new(0),
@@ -4047,24 +4047,24 @@ impl StorageModule {
     }
 
     /// The next registration waits after its rows are computed.
-    #[cfg(test)]
-    fn pause_next_registration_at(&self, point: RegistrationPausePoint) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pause_next_registration_at(&self, point: RegistrationPausePoint) {
         self.registration_pause.arm(point);
     }
 
     /// `true` when the armed registration pause was reached before `timeout`.
-    #[cfg(test)]
-    fn wait_for_registration_pause(&self, timeout: Duration) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn wait_for_registration_pause(&self, timeout: Duration) -> bool {
         self.registration_pause.wait_arrived(timeout)
     }
 
     /// Let a paused registration continue.
-    #[cfg(test)]
-    fn release_registration_pause(&self) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn release_registration_pause(&self) {
         self.registration_pause.release();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn wait_if_registration_paused(&self, point: RegistrationPausePoint) {
         self.registration_pause.wait_if(point);
     }
@@ -9424,7 +9424,7 @@ impl StorageModule {
         // Rows are computed. The commit has not started. A test can reset
         // and change the assignment in this gap. The wait holds neither
         // `sync_in_progress` nor the assignment lock.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_registration_paused(RegistrationPausePoint::AfterRowsComputed);
 
         let placement = self.placement.read().unwrap();
@@ -9438,7 +9438,7 @@ impl StorageModule {
 
         // The read lock is still held. A rollback that needs the write lock
         // waits here, then clears whatever this commit wrote.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_registration_paused(RegistrationPausePoint::DuringCommit);
 
         for (interval, submodule) in self.submodules.overlapping(partition_overlap) {
