@@ -1176,6 +1176,14 @@ mod tests {
         let handle = packing.spawn_tokio_service(runtime_handle);
         let gate = Arc::new(WriteGate::new());
         packing.set_write_gate_for_test(Some(Arc::clone(&gate)));
+        struct Release<'a>(&'a WriteGate);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        // A failed reset returns before the explicit release. Drop unblocks the packer.
+        let _release = Release(&gate);
         handle.send(request)?;
 
         let gate_for_wait = Arc::clone(&gate);
