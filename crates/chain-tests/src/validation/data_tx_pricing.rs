@@ -41,6 +41,7 @@ fn cloned_producer_inner(source: &BlockProducerInner, config: Config) -> BlockPr
         reth_node_adapter: source.reth_node_adapter.clone(),
         chunk_ingress_state: source.chunk_ingress_state.clone(),
         tx_path_fail_streak: std::sync::atomic::AtomicU32::new(0),
+        recall_window_cache: Arc::clone(&source.recall_window_cache),
     }
 }
 

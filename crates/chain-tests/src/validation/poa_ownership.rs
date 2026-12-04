@@ -216,6 +216,12 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
         Option<(Arc<SealedBlock>, Option<AdjustmentStats>, EthBuiltPayload)>,
         BlockProductionError,
     > {
+        let Some(captured_post_parent_steps) = self
+            .capture_post_parent_steps(&prev_block_header, solution)
+            .await?
+        else {
+            return Ok(None);
+        };
         let prev_evm_block = self.get_evm_block(&prev_block_header).await?;
         let timestamp = current_timestamp(&prev_block_header, irys_types::global_clock()).await;
         let mempool_bundle = self.get_mempool_txs(&prev_block_header, timestamp).await?;
@@ -264,6 +270,7 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
                 &prev_block_ema_snapshot,
                 final_treasury,
                 reward_address,
+                captured_post_parent_steps,
             )
             .await?;
         Ok(block_result.map(|(block, stats)| (block, stats, eth_built_payload)))

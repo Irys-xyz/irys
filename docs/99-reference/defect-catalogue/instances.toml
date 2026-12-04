@@ -82,3 +82,27 @@ found_by = "test"
 fix = "#1402"
 released_in = "testnet-3.1.0"
 note = "one tokio sleep was trusted to move the wall clock past the parent block's second; the wait now re-reads the clock in a loop"
+
+[[instance]]
+class = "mutable-vdf-buffer-as-consensus-authority"
+site = "crates/vdf/src/state.rs::vdf_step_batch_is_valid"
+found = "2026-12-03"
+found_by = "review"
+fix = "#1887"
+note = "fast path now verifies predecessor seed, verified provenance watermark, and no reset boundary before accepting buffered steps"
+
+[[instance]]
+class = "mutable-vdf-buffer-as-consensus-authority"
+site = "crates/actors/src/block_validation.rs::recall_recall_range_is_valid"
+found = "2026-12-03"
+found_by = "review"
+fix = "#1887"
+note = "removed local VDF buffer fast path; recall range always validates against block ancestry"
+
+[[instance]]
+class = "mutable-vdf-buffer-as-consensus-authority"
+site = "crates/actors/src/block_producer.rs::check_solution_fits_partition_geometry"
+found = "2026-12-03"
+found_by = "review"
+fix = "#1887"
+note = "historical recall-range steps read from selected parent ancestry via RecallWindowCache rather than local VDF buffer"

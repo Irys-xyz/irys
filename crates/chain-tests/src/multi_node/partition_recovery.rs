@@ -617,7 +617,7 @@ async fn post_tx_with_chunks(
 
 /// End-to-end: a deep reorg that crosses a VDF reset boundary must heal the
 /// minority node's in-place-poisoned seed buffer via the
-/// `maybe_reanchor_vdf_after_reorg` gate → `apply_reanchor` path, so the node
+/// `maybe_reanchor_vdf_after_reorg` gate → `heal_tail` path, so the node
 /// converges to canonical AND keeps mining blocks the network accepts.
 ///
 /// A heavy, full-stack, multi-node spec (two nodes, packing, autonomous mining
@@ -626,28 +626,22 @@ async fn post_tx_with_chunks(
 /// divergence window at real step pacing), and `spiky_` caps how many
 /// CPU-spiking tests run beside it. The re-anchor mechanism is also covered
 /// deterministically by faster unit tests (`handle_reanchored` recall-range
-/// rebuild, `apply_reanchor` incl. the tip-on-boundary skip, the
-/// `first_divergent_boundary` / gate tests, the fast-forward generation-drop
-/// test, and the heal-aware `wait_for_step_or_suspect` stall tests); this spec
-/// proves the pieces compose end-to-end.
+/// rebuild, `heal_tail` incl. multi-boundary tail recomputation, the
+/// `first_divergent_boundary` tests, the loop's reset-seed self-healing tests,
+/// the fast-forward generation-drop test, and the heal-aware
+/// `wait_for_step_or_suspect` stall tests); this spec proves the pieces compose
+/// end-to-end.
 ///
 /// Config note: the fork is driven toward a VDF STEP target, not a fixed block
-/// count. The reset-boundary confirmation gate (#1447) parks the loop at a
-/// boundary until the rotation block confirms; it operates in VDF steps, so a
-/// `reset_frequency` smaller than the harness's steps-per-block wedges mining
-/// before any block is produced (the earlier `reset_frequency = 6` did exactly
-/// that, deadlocking in setup). `reset_frequency` is therefore kept comfortably
-/// above the per-block step count, and each fork is mined only just past the
-/// first divergent boundary — the confirmation lag grows with fork length, so a
-/// short fork keeps it below `reset_frequency` and avoids a permanent park.
+/// count. `reset_frequency` is kept comfortably above the per-block step count,
+/// and each fork is mined only just past the first divergent boundary.
 #[test_log::test(tokio::test)]
 #[ignore = "nightly heavy spec: run via heavy-nightly.yml"]
 async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::Result<()> {
     let seconds_to_wait = 60;
     let block_migration_depth: u32 = 1;
-    // Reset window must comfortably outspan the harness's steps-per-block, else the
-    // confirmation gate parks the loop before a block can confirm (see the fn doc).
-    // A test block spans a few dozen VDF steps, so 240 leaves ample headroom while
+    // Reset window must comfortably outspan the harness's steps-per-block (see the fn
+    // doc). A test block spans a few dozen VDF steps, so 240 leaves ample headroom while
     // still being crossable within a short fork.
     let reset_frequency = 240;
 
@@ -662,11 +656,9 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
         c.entropy_packing_iterations = 1_000;
         // 0.5 packed partitions × 2 chunks/recall-range × 1s block time pins
         // genesis difficulty to zero: every scanned chunk is a solution, so the
-        // fork loops can always mine at a VDF step parked by the confirmation
-        // gate — only the mined block releases the gate, and under non-zero
-        // difficulty re-hashing the same recall chunks there can fail forever.
-        // Fork choice is unaffected: per-block work is uniform, so the strictly
-        // longer fork still wins.
+        // fork loops can always mine at the current VDF step. Fork choice is
+        // unaffected: per-block work is uniform, so the strictly longer fork
+        // still wins.
         c.genesis.initial_packed_partitions = Some(0.5);
     });
     genesis_config.storage.num_writes_before_sync = 1;
@@ -720,11 +712,9 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
     // Freeze the peer's VDF until its own fork phase; must sit AFTER the last
     // peer-side `wait_*` call (every harness wait auto-restarts the VDF "for
     // sync"). Left running it free-runs ahead of the peer's frozen chain, so
-    // the peer's first fork block would span the whole run-ahead — and any
-    // block spanning >= `reset_frequency` steps wedges the confirmation gate
-    // permanently (the fresh step it needs is only granted once a block that
-    // can no longer be mined confirms). Starting the fork phase from the fork
-    // point keeps every span far below that.
+    // the peer's first fork block would span the whole run-ahead, possibly
+    // several reset windows. Starting the fork phase from the fork point keeps
+    // every span far below `reset_frequency`.
     peer.node_ctx.stop_vdf();
 
     let rf = reset_frequency as u64;
@@ -824,12 +814,11 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
         "genesis must converge to the canonical tip after the boundary-crossing reorg"
     );
 
-    // Guard against a trivial pass: the re-anchor generation only bumps when
-    // `apply_reanchor` returns `Healed`, so a non-zero generation is direct
-    // evidence the gate → heal path executed on genesis (a reorg that missed the
-    // boundary would leave the buffer un-poisoned and pass every other assert).
-    // The heal lands asynchronously on the VDF thread's next loop iteration, so
-    // poll rather than assert the instant the height converges.
+    // Guard against a trivial pass: `generation` bumps only when `heal_tail`
+    // commits a heal, confirming that VDF tail healing ran on genesis (a reorg
+    // that missed the boundary would leave the buffer untouched). The heal lands
+    // asynchronously on the VDF thread's next loop iteration, so poll rather than
+    // assert the instant the height converges.
     let reanchor_signals = &genesis.node_ctx.service_senders.vdf_reanchor_signals;
     let mut heal_fired = false;
     for _ in 0..(seconds_to_wait * 20) {
@@ -851,10 +840,8 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
     // Seeds fold into the hash AFTER the boundary step is stored, so divergent
     // values start at `boundary + 1` — the compared block must carry at least
     // one step strictly past the boundary or the comparison is vacuous. The
-    // left bound admits `first == boundary + 1` because the confirmation gate
-    // parks mining AT boundaries, so a fork block ending exactly on the
-    // boundary (with the divergent steps opening the NEXT block) is a common
-    // geometry.
+    // left bound admits `first == boundary + 1`: a fork block can end exactly
+    // on the boundary, with the divergent steps opening the NEXT block.
     let boundary_block = peer_fork_blocks
         .iter()
         .find(|b| {
