@@ -238,7 +238,8 @@ impl StorageModule {
         // The logical width change takes the placement lock and bumps. This
         // function takes `sync_in_progress` next, and that lock is taken after
         // the placement lock, so truncation does not take the placement lock.
-        // It stores these atomics only when they already equal the target.
+        // Truncation never writes the logical widths. The logical change owns
+        // them, under the placement lock, with a bump.
         let logical = self.partition_chunks.load(Ordering::Acquire);
         let canonical = self.canonical_partition_chunks.load(Ordering::Acquire);
         ensure!(
@@ -267,9 +268,6 @@ impl StorageModule {
             let mut pending = self.pending_writes.write().unwrap();
             self.index_write_generation.fetch_add(1, Ordering::SeqCst);
             self.retained_chunks.store(chunks, Ordering::Release);
-            self.partition_chunks.store(chunks, Ordering::Release);
-            self.canonical_partition_chunks
-                .store(chunks, Ordering::Release);
             pending.chunks.retain(|offset, _| *offset < bound);
             pending.occupancy.retain(|offset, _| *offset < bound);
             pending.priorities.retain(|offset, _| *offset < bound);
@@ -558,9 +556,9 @@ mod tests {
         Ok(())
     }
 
-    /// Physical truncation stores the width atomics and cuts files. It must
-    /// refuse while those atomics still name the pre-shrink partition, and
-    /// it must keep today's prefix once they already name the target.
+    /// Physical truncation stores the retained width and cuts files. It must
+    /// refuse while the logical widths still name the pre-shrink partition,
+    /// and it must keep today's prefix once those widths already name the target.
     #[test]
     fn truncation_refuses_until_logical_widths_match() -> Result<()> {
         let dir = TempDirBuilder::new()
@@ -669,7 +667,7 @@ mod tests {
             module.partition_chunks() == 4
                 && module.canonical_partition_chunks.load(Ordering::Acquire) == 4
                 && module.retained_chunks.load(Ordering::Acquire) == 4,
-            "truncation did not store the target widths"
+            "widths after the logical shrink and truncation are not the target"
         );
         eyre::ensure!(
             module.get_intervals(ChunkType::Entropy) == vec![partition_chunk_offset_ii!(0, 3)],
