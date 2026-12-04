@@ -11405,6 +11405,7 @@ impl StorageModule {
     }
 
     /// Test utility function to mark a StorageModule as packed
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn pack_with_zeros(&self) {
         let entropy_bytes = vec![0_u8; self.config.consensus.chunk_size as usize];
         for chunk_offset in 0..self.partition_chunks() as u32 {
