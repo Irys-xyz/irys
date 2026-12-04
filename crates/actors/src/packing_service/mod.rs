@@ -1765,7 +1765,8 @@ mod tests {
             packing: irys_types::PackingConfig {
                 local: irys_types::LocalPackingConfig {
                     cpu_packing_concurrency: 1,
-                    gpu_packing_batch_size: 1.into(),
+                    // 0 keeps the CUDA build on the CPU. A non-zero batch uses the GPU.
+                    gpu_packing_batch_size: 0.into(),
                     cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
                 },
                 remote: Default::default(),
