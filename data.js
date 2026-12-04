@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796310334868,
+  "lastUpdate": 1796355286788,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26071,6 +26071,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000092,
             "range": "± 0.000004",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "samuraidan@gmail.com",
+            "name": "DMac",
+            "username": "DanMacDonald"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fe487bf576ca5bc85f577d9f58e86b82aa0ab689",
+          "message": "fix(consensus): anchor VDF fast path, use fork-local recall window, and unify reset-seed self-healing (#1887)\n\n* fix(consensus): anchor VDF fast path and use fork-local recall range window\n\n- (#1807) In `vdf_step_batch_is_valid`, require an atomic read of\n  `[batch_start - 1 ..= batch_end]` with `buffer[batch_start - 1] == previous_seed`\n  and no VDF reset boundary in the batch before accepting the local-buffer fast\n  path. Otherwise recompute from the block's own `prev_output` and `seed`.\n- (#1808) In `recall_recall_range_is_valid`, remove the unverified local-buffer\n  shortcut and always reconstruct the VDF step window directly from the block's\n  own ancestry (`build_fork_local_step_window`) so a fork block cannot pass PoA\n  recall-range validation using the local canonical buffer's steps.\n\n* test(vdf): populate real reset_seed, prev_output, and checkpoints in VDF test fixtures\n\n* fix(vdf): prevent cross-branch fast-forward splicing onto buffer tail\n\n* fix(vdf): check full overlap before catch-up wait and accept step-1 FF after genesis fold\n\n* fix(vdf,actors): address multireview blocking and hardening findings on PR #1887\n\n- MR-001: skip Stage A local-VDF wait for children of diverged competing\n  branches, require contiguity on initial batch overlap check, and let\n  apply_reanchor heal monotonically when c_step > live_step\n- MR-002: re-check branch overlap inside wait_for_step_or_reanchor_on_branch\n  so mid-wait divergence exits cleanly instead of stalling into a panic\n- MR-003: offload recall-range ancestry resolution to spawn_blocking with a\n  single MDBX read tx, zero BlockTree header clones, and a bounded\n  hash-keyed RecallWindowCache\n- MR-004: enforce final cancellation and captured_generation checks before\n  returning Ok on every ensure_vdf_is_valid exit path (including skipped wait)\n- MR-005..MR-023: track trusted-sync unverified watermark in VdfState, align\n  block_producer solution_fits_partition_geometry with parent ancestry, check\n  matches_local_overlap per batch, make VdfStep.prev_step non-optional and\n  gate unchecked store_step to test-utils, fix empty-deque store_step_chained,\n  clean up stale comments/dead branches/duplication, and add regression tests\n\n* fix(vdf): remove confirmation gate and unify fork-aware reset-seed self-healing\n\nReplace the #1447 reset-seed confirmation gate with unified fork-aware\nself-healing in run_vdf and BlockTreeService so slow chains and shallow\ncross-boundary forks heal automatically without halting VDF progression:\n\n- Remove is_reset_boundary_blocked so free-run never stalls when block\n  confirmation lags behind reset_frequency.\n- Detect canonical tip output divergence in run_vdf (buffer[c_step] !=\n  c_output), mark the buffer suspect, and immediately wake BlockTreeService\n  via ReanchorSignals::wait_for_suspect to trigger apply_reanchor.\n- Trigger VDF re-anchor for both shallow and deep cross-boundary reorgs in\n  maybe_reanchor_vdf_after_reorg, remove the second-boundary skip in\n  apply_reanchor, and use tip_child_reset_seed across multi-boundary tails.\n- Recompute stale free-run boundary folds in place when the canonical tip\n  rotates next_seed after free-run has crossed a boundary >= c_step.\n- Incorporate the standalone #1842 fixes: drop the reanchor watch borrow\n  before apply_reanchor, preserve long free-run tails in reanchor_seeds_to,\n  drain fast_forward_receiver between recomputed steps, and exempt\n  FastForwardBatch from the stall watchdog while suspect or recomputing.\n- Replace design/docs/vdf-reset-seed-confirmation-gate.md with\n  design/docs/vdf-reset-seed-fork-handling.md and add the multi-node\n  shallow-fork integration test.\n\n* fix(vdf,actors): address multireview findings on VDF self-healing and recall validation\n\nResolve all 30 confirmed findings (MR-001 through MR-030) from multireview\nrun 2026-12-03-002 on PR #1887:\n\nVDF self-healing & reset-seed provenance:\n- Extend run_vdf canonical tip check to detect tip-ahead divergence/unbridgeable\n  gaps (c_step > global_step_number) and treat out-of-window anchors as suspect\n  (MR-001, MR-012).\n- Seed startup boundary free_run_folds from canonical_vdf_snapshot(global_step)\n  when starting on a reset boundary (MR-002).\n- Propagate VdfStep::reset_seed across fast-forward batches into free_run_folds\n  so competing-branch boundary folds sharing a raw boundary output are detected\n  and repaired (MR-003).\n- Detect boundary-ending LCA reorgs in maybe_reanchor_vdf_after_reorg when\n  seed != next_seed and crossing_step >= lca_step + reset_frequency (MR-004).\n- Drop unbounded pending_fast_forward queue in run_vdf and simplify stale-step\n  draining (MR-005).\n- Verify verified-step watermark under a single VdfState read lock via\n  get_verified_steps, initialize unverified_until_step = global_step on restart,\n  and raise unverified_until_step on header-backed re-anchors (MR-006, MR-007).\n- Eliminate re-anchor suspect-wake race and spurious watchdog warning/metric\n  by marking recompute_in_progress before consuming watch updates and tracking\n  handled_suspect_generation in BlockTreeServiceInner (MR-008).\n- Evaluate free-run fold staleness at prospective_step = global_step + 1 and\n  handle stale_boundary == global_step in O(1) via in-place re-fold (MR-010, MR-011).\n\nRecall-range ancestry & validation:\n- Offload BlockProducer Fission geometry ancestry walks via spawn_blocking and\n  share RecallWindowCache storing Arc<H256List> (MR-009, MR-016, MR-018).\n- Map blocking task JoinError panics vs cancellations explicitly via\n  RecallRangeError::TaskJoin (MR-013).\n- Extract shared apply_ancestor_header helper, remove test-only step window\n  wrapper, and port fork_local_window_tests onto the production tree+DB path\n  (MR-015, MR-017).\n\nCleanup, tests & docs:\n- Rename shallow-fork integration test with slow_heavy3_ prefix for CI sharding\n  (MR-014).\n- Extract recompute_tail_steps and fold_step_boundary helpers, remove dead\n  confirmed_global_step_number / confirmed_canonical_step / block_migration_depth /\n  wait_for_step_or_reanchor APIs, strengthen assertions, and update stale logs,\n  comments, test names, and ADR wording (MR-019 through MR-030).\n\n* fix(vdf,actors): resolve remaining multireview blocking issues on PR #1887\n\nAddress all 8 blocking findings (plus two closely coupled fixes) from\nmultireview run 2026-12-03-003:\n\n- Mark buffer suspect when c_step > global_step_number with free-run disabled\n  and fast_forward_receiver empty even if retained prefix/predecessor agrees,\n  preventing non-mining nodes from freezing and panicking Stage A.\n- Retain free_run_folds across the bounded seed window instead of pruning at\n  canonical_global_step_number, and scan all positive reset multiples in\n  [scan_floor..=global_step_number] so backward reorgs onto a reset boundary\n  (including after restart) repair in place.\n- Cap retained VdfState::seeds at 2 * capacity, track last_verified_canonical_anchor\n  to avoid infinite out-of-window re-anchors on stalled tips, and memoize\n  stationary-tip Check #2 fold checks to stay O(1) on non-boundary steps.\n- Sample ReanchorSignals::generation() before marking suspect/publishing in\n  BlockTreeService, key vdf_reanchor_watchdog_last_sent by (generation, tip,\n  live_step), and record dedupe state on ordinary suspect tip advances.\n- Skip Stage A wait when a non-canonical parent lies ahead of local_step and\n  already completed validation or fails contiguous overlap with vdf_state.\n- Pin and call Notified::enable() before checking atomics in\n  ReanchorSignals::wait_for_suspect so notify_waiters() wakeups cannot be lost,\n  and test waking a parked waiter.\n- Check RecallWindowCache for block.block_hash itself before allocating or\n  walking ancestry in build_fork_local_step_window_arc, avoiding repeated\n  misses for producer solutions on the same parent.\n- Capture post-parent VDF steps once before create_evm_block in BlockProducer\n  and reuse that immutable suffix across Fission geometry validation and\n  header assembly.\n\n* refactor(vdf,actors): simplify VDF self-healing and recall-window paths (-1006 net prod LOC)\n\n* fix(vdf,actors): address CodeRabbit review findings on depth-0 loop, overlapping valid parent, and evicted boundary tip\n\n* test(actors): sign mock headers in overlapping non-canonical parent Stage A test\n\n* fix(actors,vdf): scope Stage A non-canonical skip to competing forks and harden VDF/validation tests\n\n* fix(vdf,actors): resolve multireview 004 blockers and dead-code cleanups\n\n* fix(vdf,actors): address incremental review 005 blockers and polish\n\n* test: consolidate VDF fast-path and reanchor unit tests into scenario tests\n\n* test: further consolidate VDF, recall window, and fork heal tests\n\n* test: rename anc_* identifiers to satisfy typos check\n\n* fix(vdf,actors): harden boundary-seed capture, Stage A stall retry, and add defect class",
+          "timestamp": "2026-12-03T19:16:28-08:00",
+          "tree_id": "f215fa5ab98ce1cc7001807b779196ae00b36407",
+          "url": "https://github.com/Irys-xyz/irys/commit/fe487bf576ca5bc85f577d9f58e86b82aa0ab689"
+        },
+        "date": 1796355285188,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007853,
+            "range": "± 0.000056",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078681,
+            "range": "± 0.005373",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.867735,
+            "range": "± 0.062975",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.385381,
+            "range": "± 0.45423",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065744,
+            "range": "± 0.001224",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 658.357864,
+            "range": "± 11.13434",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 934.728294,
+            "range": "± 45.769195",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.09054,
+            "range": "± 0.0021",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 906.542712,
+            "range": "± 3.337993",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1177.826965,
+            "range": "± 4.729104",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027329,
+            "range": "± 0.000826",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.943246,
+            "range": "± 0.878452",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.829071,
+            "range": "± 0.770913",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000001",
             "unit": "ms/iter"
           }
         ]
