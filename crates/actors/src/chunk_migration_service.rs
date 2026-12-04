@@ -1584,6 +1584,8 @@ mod tests {
                 .take()
                 .ok_or_else(|| eyre::eyre!("migration worker finish channel is gone"))?;
             if finished.recv_timeout(bound).is_err() {
+                // Drop joins with no bound. Detach so a missed stop fails the test.
+                drop(self.worker.take());
                 eyre::bail!("migration worker did not stop within {bound:?}");
             }
             self.worker
