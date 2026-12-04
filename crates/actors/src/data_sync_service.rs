@@ -2689,8 +2689,9 @@ mod ingress_handoff_tests {
     async fn peer_chunk_with_wrong_packing_is_rejected_before_unpack() {
         let partition_hash = H256::repeat_byte(0x44);
         let miner_a = IrysAddress::repeat_byte(0xA1);
+        // No unpack permit. A missed packing check waits instead of hashing u32::MAX.
         let pipe = pipeline_for(
-            1,
+            0,
             32,
             block_tree_with_assignment(partition_hash, miner_a, 3),
         );
