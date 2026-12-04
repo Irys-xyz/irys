@@ -29,8 +29,6 @@ unpack it.
 
 ## Non-goals
 
-- Storage-module record conflict logic (`packing_params.toml` against the assignment). A storage
-  module PR (#1849, drive verdict) changes this area; that work follows after it merges.
 - A second packing format. Only the existing algorithm exists.
 - Miner-selected configuration, or any commitment-transaction change.
 - Any block header field.
@@ -156,7 +154,10 @@ Remote packing request: the same flat form; `packingFormat` is left out when it 
   count travels in the existing `entropy_packing_iterations` field. A second format will need
   upgraded workers, which reject an unknown format value.
 - Storage module: `PackedChunk` produced by a module carries the assignment's format and
-  iterations. The record check against `packing_params.toml` is out of scope (see non-goals).
+  iterations. Open reads every submodule `packing_params.toml` before it creates a submodule,
+  resizes a chunk file, or opens an index. Files that disagree are refused
+  (`StorageModule::refuse_disagreeing_files`). A missing iteration count does not match an
+  assignment. Open does not rewrite an existing file's packing to match a new assignment.
 - Chunk serving (`chunk_provider::unpack_packed`) unpacks with the assignment's configuration.
 
 ### Chunk exchange
