@@ -58,6 +58,17 @@ test-group = 'spiky'
 threads-required = 1
 priority = 100
 
+# long tests start early. Nextest starts most binaries after irys-chain-tests,
+# so a long test there (about 4s or more) starts near the end of the run and
+# keeps it going while most slots are idle. Started early, it overlaps the
+# chain tests. `long_` changes only the start order: no threads, no timeout.
+# Keep below `slow_` (50), so the long chain tests still start first.
+# Put `long_` after the class prefixes (`heavy_long_foo`), so `nextest-report
+# apply` keeps it when it changes the class.
+[[profile.default.overrides]]
+filter = 'test(/(^|::)((spiky|slow|serial|heavy[34]?)_)*long_[^:]*(::case(_|::).*)?$/)'
+priority = 40
+
 
 # Define the monitoring wrapper script
 [scripts.wrapper.nextest-monitor]
