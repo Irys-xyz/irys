@@ -4084,6 +4084,39 @@ mod poa_assignment_packing_tests {
             "legacy: {legacy:?}; other iterations: {other:?}"
         );
     }
+
+    /// After Echo, a capacity PoA with no assignment is rejected. Ownership
+    /// rejects it first. The packing fallback also refuses that partition.
+    #[test]
+    fn echo_unassigned_capacity_poa_is_rejected() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        config.hardforks.echo = Some(Echo {
+            activation_height: 10,
+        });
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x22);
+        let epoch_snapshot = EpochSnapshot::default();
+        let poa = capacity_poa(
+            partition_hash,
+            entropy_at(
+                &config,
+                miner,
+                partition_hash,
+                config.entropy_packing_iterations,
+            ),
+        );
+
+        let result = validate_capacity(&config, &epoch_snapshot, miner, &poa, 10);
+
+        assert!(
+            matches!(
+                result,
+                Err(PreValidationError::PoAPartitionNotOwned { owner: None, .. })
+            ),
+            "after Echo an unassigned capacity PoA must be rejected: {result:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5306,15 +5339,22 @@ pub fn poa_is_valid(
         }
     } else {
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        // The fallback is reachable only before Echo, where ownership was not
-        // checked; it keeps historical blocks valid.
-        let packing = epoch_snapshot
+        // Historical pre-Echo blocks stay valid with the legacy packing.
+        // After Echo a capacity PoA must name an assigned partition.
+        let packing = match epoch_snapshot
             .partition_assignments
             .get_assignment(poa.partition_hash)
-            .map_or_else(
-                || PartitionPacking::legacy(config),
-                |assignment| assignment.packing,
-            );
+        {
+            Some(assignment) => assignment.packing,
+            None if !config.hardforks.is_echo_active_at_height(block_height) => {
+                PartitionPacking::legacy(config)
+            }
+            None => {
+                return Err(PreValidationError::PartitionAssignmentMissing {
+                    partition_hash: poa.partition_hash,
+                });
+            }
+        };
         tracing::Span::current().record("packing", tracing::field::debug(&packing));
         compute_entropy(
             packing,
