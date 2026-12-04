@@ -1891,7 +1891,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn competing_branch_skips_fast_forward_and_wait_final_catch_up() {
+    async fn stage_cd_competing_branch_and_skipped_wait_scenarios() {
         let (config, vdf_info) = build_vdf_info(3);
         let pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
@@ -1900,76 +1900,53 @@ mod tests {
                 .expect("thread pool"),
         );
 
-        // Populate local buffer with a DIFFERENT branch at steps 1..=2 so step 1
-        // overlaps and disagrees with `vdf_info.steps[0]`.
-        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0xAA)),
-            1,
-        );
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0xAB)),
-            2,
-        );
-        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
+        let make_state = |steps: &[u8]| {
+            let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+            for (idx, &b) in steps.iter().enumerate() {
+                state.store_step(
+                    irys_types::block_production::Seed(H256::repeat_byte(b)),
+                    (idx + 1) as u64,
+                );
+            }
+            VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)))
+        };
 
+        // 1. Competing branch (local buffer disagrees at step 1..=2): must validate via
+        //    recomputation, emit NO fast-forward steps, and skip WaitFinalCatchUp.
+        let vdf_state = make_state(&[0xAA, 0xAB]);
         let (vdf_ff, mut rx, signals) = irys_vdf::fast_forward_channel();
         let captured_generation = vdf_ff.current_generation();
-        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
-        let stage_signal = Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8));
-        let progress_signal = Arc::new(Mutex::new(Instant::now()));
-
-        // Must validate via recomputation, emit NO fast-forward steps, and skip
-        // WaitFinalCatchUp (even though local_step = 2 < global_step_number = 3).
         validate_and_fast_forward_vdf_batches(
             &pool,
             &vdf_state,
             &config.vdf,
-            Arc::new(vdf_info),
+            Arc::new(vdf_info.clone()),
             &vdf_ff,
             &signals,
             captured_generation,
             2,
             Duration::from_millis(200),
             false,
-            cancel,
-            &stage_signal,
-            &progress_signal,
+            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+            &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
+            &Arc::new(Mutex::new(Instant::now())),
         )
         .await
         .expect("competing branch must validate without stalling WaitFinalCatchUp");
-
         assert!(
             rx.try_recv().is_err(),
             "competing branch must not enqueue any fast-forward steps"
         );
         assert_eq!(vdf_state.current_step(), 2);
-    }
 
-    #[tokio::test]
-    async fn skipped_wait_path_enforces_stale_generation_and_cancellation() {
-        let (config, vdf_info) = build_vdf_info(3);
-        let pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .build()
-                .expect("thread pool"),
-        );
-
-        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0xAA)),
-            1,
-        );
-        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
-
-        // 1. Stale generation on the skipped-wait path must abort with VdfReanchorGenerationChanged.
+        // 2. Stale generation on the skipped-wait path must abort with VdfReanchorGenerationChanged.
+        let vdf_state_1 = make_state(&[0xAA]);
         let (vdf_ff, _rx, signals) = irys_vdf::fast_forward_channel();
         let captured_generation = vdf_ff.current_generation();
         signals.test_record_heal_applied();
         let err = validate_and_fast_forward_vdf_batches(
             &pool,
-            &vdf_state,
+            &vdf_state_1,
             &config.vdf,
             Arc::new(vdf_info.clone()),
             &vdf_ff,
@@ -1990,12 +1967,12 @@ mod tests {
             "expected VdfReanchorGenerationChanged, got: {err:?}"
         );
 
-        // 2. Active cancellation on the skipped-wait path must return Cancelled.
+        // 3. Active cancellation on the skipped-wait path must return Cancelled.
         let (vdf_ff, _rx, signals) = irys_vdf::fast_forward_channel();
         let captured_generation = vdf_ff.current_generation();
         let err = validate_and_fast_forward_vdf_batches(
             &pool,
-            &vdf_state,
+            &vdf_state_1,
             &config.vdf,
             Arc::new(vdf_info),
             &vdf_ff,
@@ -2017,6 +1994,27 @@ mod tests {
             ),
             "expected WaitForStepError::Cancelled, got: {err:?}"
         );
+    }
+
+    fn mock_stage_a_header(
+        height: u64,
+        prev_hash: H256,
+        prev_output: H256,
+        global_step_number: u64,
+        steps: &[u8],
+    ) -> IrysBlockHeader {
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+
+        let step_hashes: Vec<H256> = steps.iter().map(|&b| H256::repeat_byte(b)).collect();
+        let mut hdr = IrysBlockHeader::new_mock_header();
+        hdr.height = height;
+        hdr.previous_block_hash = prev_hash;
+        hdr.vdf_limiter_info.global_step_number = global_step_number;
+        hdr.vdf_limiter_info.prev_output = prev_output;
+        hdr.vdf_limiter_info.output = *step_hashes.last().unwrap_or(&H256::zero());
+        hdr.vdf_limiter_info.steps = H256List(step_hashes);
+        hdr.test_sign();
+        hdr
     }
 
     fn insert_stage_a_headers(
@@ -2051,74 +2049,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage_a_skips_wait_for_child_of_diverged_competing_branch() {
+    async fn stage_a_diverged_and_non_canonical_wait_scenarios() {
         use irys_domain::{BlockState, BlockTree, ChainState};
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
         use irys_types::ConsensusConfig;
 
-        let config = ConsensusConfig::testing();
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.vdf_limiter_info.global_step_number = 1;
-        genesis.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x01)]);
-        genesis.test_sign();
+        let make_state = |steps: &[u8]| {
+            let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+            for (idx, &b) in steps.iter().enumerate() {
+                state.store_step(
+                    irys_types::block_production::Seed(H256::repeat_byte(b)),
+                    (idx + 1) as u64,
+                );
+            }
+            VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)))
+        };
+        let (_tx, _rx, signals) = irys_vdf::fast_forward_channel();
+        let genesis = mock_stage_a_header(0, H256::zero(), H256::zero(), 1, &[0x01]);
+        let g_out = genesis.vdf_limiter_info.output;
 
-        // Parent B1 on competing branch covers steps 2..=5 (diverges from local buffer at step 2).
-        let mut parent = IrysBlockHeader::new_mock_header();
-        parent.height = 1;
-        parent.previous_block_hash = genesis.block_hash;
-        parent.vdf_limiter_info.global_step_number = 5;
-        parent.vdf_limiter_info.prev_output = H256::repeat_byte(0x01);
-        parent.vdf_limiter_info.steps = H256List(vec![
-            H256::repeat_byte(0xB2),
-            H256::repeat_byte(0xB3),
-            H256::repeat_byte(0xB4),
-            H256::repeat_byte(0xB5),
-        ]);
-        parent.test_sign();
-
-        // Child B2 covers steps 6..=7 (prev_output_step = 5 > local_step = 2).
-        let mut child = IrysBlockHeader::new_mock_header();
-        child.height = 2;
-        child.previous_block_hash = parent.block_hash;
-        child.vdf_limiter_info.global_step_number = 7;
-        child.vdf_limiter_info.prev_output = H256::repeat_byte(0xB5);
-        child.vdf_limiter_info.steps =
-            H256List(vec![H256::repeat_byte(0xB6), H256::repeat_byte(0xB7)]);
-        child.test_sign();
-
-        let mut tree = BlockTree::new(&genesis, config);
+        // 1. Child of a diverged competing branch (steps 2..=5 -> 6..=7) while local
+        //    buffer sits at step 2 on branch A (0xA2 != 0xB2): pre-cancel, evicted-before-cancel,
+        //    and normal skip.
+        let b1 = mock_stage_a_header(1, genesis.block_hash, g_out, 5, &[0xB2, 0xB3, 0xB4, 0xB5]);
+        let b2 = mock_stage_a_header(
+            2,
+            b1.block_hash,
+            b1.vdf_limiter_info.output,
+            7,
+            &[0xB6, 0xB7],
+        );
+        let mut tree_div = BlockTree::new(&genesis, ConsensusConfig::testing());
         insert_stage_a_headers(
-            &mut tree,
+            &mut tree_div,
             &genesis,
             &[
-                (&parent, ChainState::NotOnchain(BlockState::ValidBlock)),
-                (
-                    &child,
-                    ChainState::NotOnchain(BlockState::ValidationScheduled),
-                ),
+                (&b1, ChainState::NotOnchain(BlockState::ValidBlock)),
+                (&b2, ChainState::NotOnchain(BlockState::ValidationScheduled)),
             ],
         );
-        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
+        let guard_div = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree_div)));
+        let vdf_div = make_state(&[0x01, 0xA2]);
 
-        // Local VDF buffer sits at step 2 on branch A (A2 != B2) and is not advancing.
-        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0x01)),
-            1,
-        );
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0xA2)),
-            2,
-        );
-        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
-        let (_tx, _rx, signals) = irys_vdf::fast_forward_channel();
-
-        // Pre-cancelled tasks must still observe Cancelled even on a diverged branch.
         let cancelled = wait_for_parent_last_step(
-            &block_tree_guard,
-            &vdf_state,
-            &child,
+            &guard_div,
+            &vdf_div,
+            &b2,
             Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
             Duration::from_millis(100),
             &signals,
@@ -2130,14 +2106,12 @@ mod tests {
             Some(WaitForStepError::Cancelled)
         ));
 
-        // Pre-cancelled tasks whose block left the tree must prioritize
-        // `VdfTaskLeftBlockTree` over `Cancelled` (finalize rather than requeue).
-        let mut absent = child.clone();
+        let mut absent = b2.clone();
         absent.height = 99;
         absent.test_sign();
         let evicted = wait_for_parent_last_step(
-            &block_tree_guard,
-            &vdf_state,
+            &guard_div,
+            &vdf_div,
             &absent,
             Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
             Duration::from_millis(100),
@@ -2148,84 +2122,31 @@ mod tests {
         assert!(evicted.downcast_ref::<VdfTaskLeftBlockTree>().is_some());
 
         wait_for_parent_last_step(
-            &block_tree_guard,
-            &vdf_state,
-            &child,
+            &guard_div,
+            &vdf_div,
+            &b2,
             Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
             Duration::from_millis(100),
             &signals,
         )
         .await
         .expect("child of diverged competing branch must not stall Stage A waiting on local VDF");
-    }
 
-    /// When a non-canonical parent starts strictly ahead of `local_step` (e.g.
-    /// `parent` skipped fast-forward while the buffer was on another branch, and
-    /// the buffer then healed to the shared canonical ancestor at `local_step`),
-    /// Stage A must not wait on `parent.last_step` and panic on a non-mining node.
-    #[tokio::test]
-    async fn stage_a_skips_wait_when_non_canonical_parent_starts_ahead_of_local_step() {
-        use irys_domain::{BlockState, BlockTree, BlockTreeReadGuard, ChainState};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_types::{ConsensusConfig, H256, H256List};
+        // 2. Non-canonical parent X1 starts strictly ahead of local_step = 3 (steps 4..=6)
+        //    with sibling canonical tip C2 (step 4): child X2 must skip Stage A.
+        let c1 = mock_stage_a_header(1, genesis.block_hash, g_out, 3, &[0x02, 0x03]);
+        let c1_out = c1.vdf_limiter_info.output;
+        let x1 = mock_stage_a_header(2, c1.block_hash, c1_out, 6, &[0x14, 0x15, 0x16]);
+        let x2 = mock_stage_a_header(
+            3,
+            x1.block_hash,
+            x1.vdf_limiter_info.output,
+            8,
+            &[0x17, 0x18],
+        );
+        let c2 = mock_stage_a_header(2, c1.block_hash, c1_out, 4, &[0x04]);
 
-        let config = ConsensusConfig::testing();
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.vdf_limiter_info.global_step_number = 1;
-        genesis.vdf_limiter_info.output = H256::repeat_byte(0x01);
-        genesis.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x01)]);
-        genesis.test_sign();
-
-        // Canonical block C1 covers steps 2..=3, matching the healed local VDF buffer.
-        let mut c1 = IrysBlockHeader::new_mock_header();
-        c1.height = 1;
-        c1.previous_block_hash = genesis.block_hash;
-        c1.vdf_limiter_info.global_step_number = 3;
-        c1.vdf_limiter_info.prev_output = H256::repeat_byte(0x01);
-        c1.vdf_limiter_info.steps =
-            H256List(vec![H256::repeat_byte(0x02), H256::repeat_byte(0x03)]);
-        c1.vdf_limiter_info.output = H256::repeat_byte(0x03);
-        c1.test_sign();
-
-        // Non-canonical parent X1 starts at step 4 (> local_step = 3), already ValidBlock
-        // after skipping fast-forward earlier.
-        let mut x1 = IrysBlockHeader::new_mock_header();
-        x1.height = 2;
-        x1.previous_block_hash = c1.block_hash;
-        x1.vdf_limiter_info.global_step_number = 6;
-        x1.vdf_limiter_info.prev_output = H256::repeat_byte(0x03);
-        x1.vdf_limiter_info.steps = H256List(vec![
-            H256::repeat_byte(0x14),
-            H256::repeat_byte(0x15),
-            H256::repeat_byte(0x16),
-        ]);
-        x1.vdf_limiter_info.output = H256::repeat_byte(0x16);
-        x1.test_sign();
-
-        // Child X2 extends X1 (steps 7..=8).
-        let mut x2 = IrysBlockHeader::new_mock_header();
-        x2.height = 3;
-        x2.previous_block_hash = x1.block_hash;
-        x2.vdf_limiter_info.global_step_number = 8;
-        x2.vdf_limiter_info.prev_output = H256::repeat_byte(0x16);
-        x2.vdf_limiter_info.steps =
-            H256List(vec![H256::repeat_byte(0x17), H256::repeat_byte(0x18)]);
-        x2.vdf_limiter_info.output = H256::repeat_byte(0x18);
-        x2.test_sign();
-
-        // Competing canonical tip C2 (height 2, sibling of X1) makes X1 a genuine
-        // non-canonical fork branch rather than an extension of `tree.tip`.
-        let mut c2 = IrysBlockHeader::new_mock_header();
-        c2.height = 2;
-        c2.previous_block_hash = c1.block_hash;
-        c2.vdf_limiter_info.global_step_number = 4;
-        c2.vdf_limiter_info.prev_output = H256::repeat_byte(0x03);
-        c2.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x04)]);
-        c2.vdf_limiter_info.output = H256::repeat_byte(0x04);
-        c2.test_sign();
-
-        let mut tree = BlockTree::new(&genesis, config);
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
         insert_stage_a_headers(
             &mut tree,
             &genesis,
@@ -2238,23 +2159,7 @@ mod tests {
         );
         tree.tip = c2.block_hash;
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
-
-        // Non-mining local VDF buffer sits at step 3 matching C1 (steps 1..=3).
-        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0x01)),
-            1,
-        );
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0x02)),
-            2,
-        );
-        state.store_step(
-            irys_types::block_production::Seed(H256::repeat_byte(0x03)),
-            3,
-        );
-        let vdf_state = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
-        let (_tx, _rx, signals) = irys_vdf::fast_forward_channel();
+        let vdf_state = make_state(&[0x01, 0x02, 0x03]);
 
         wait_for_parent_last_step(
             &block_tree_guard,
@@ -2267,32 +2172,17 @@ mod tests {
         .await
         .expect("child of already-validated non-canonical parent ahead of local_step must not stall Stage A");
 
-        // Also cover an already-validated non-canonical parent that OVERLAPS
-        // `local_step = 3` (`steps 2..=5`, matching buffer at 2..=3) while ending ahead of it.
-        let mut x1_overlap = IrysBlockHeader::new_mock_header();
-        x1_overlap.height = 1;
-        x1_overlap.previous_block_hash = genesis.block_hash;
-        x1_overlap.vdf_limiter_info.global_step_number = 5;
-        x1_overlap.vdf_limiter_info.prev_output = H256::repeat_byte(0x01);
-        x1_overlap.vdf_limiter_info.steps = H256List(vec![
-            H256::repeat_byte(0x02),
-            H256::repeat_byte(0x03),
-            H256::repeat_byte(0x04),
-            H256::repeat_byte(0x05),
-        ]);
-        x1_overlap.vdf_limiter_info.output = H256::repeat_byte(0x05);
-        x1_overlap.test_sign();
-
-        let mut x2_overlap = IrysBlockHeader::new_mock_header();
-        x2_overlap.height = 2;
-        x2_overlap.previous_block_hash = x1_overlap.block_hash;
-        x2_overlap.vdf_limiter_info.global_step_number = 6;
-        x2_overlap.vdf_limiter_info.prev_output = H256::repeat_byte(0x05);
-        x2_overlap.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x06)]);
-        x2_overlap.vdf_limiter_info.output = H256::repeat_byte(0x06);
-        x2_overlap.test_sign();
-
-        let mut tree2 = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
+        // 3. Pipelined child whose ValidationScheduled non-canonical parent overlaps local_step = 3.
+        let x1_overlap =
+            mock_stage_a_header(1, genesis.block_hash, g_out, 5, &[0x02, 0x03, 0x04, 0x05]);
+        let x2_overlap = mock_stage_a_header(
+            2,
+            x1_overlap.block_hash,
+            x1_overlap.vdf_limiter_info.output,
+            6,
+            &[0x06],
+        );
+        let mut tree2 = BlockTree::new(&genesis, ConsensusConfig::testing());
         insert_stage_a_headers(
             &mut tree2,
             &genesis,
@@ -2310,9 +2200,6 @@ mod tests {
         );
         tree2.tip = c1.block_hash;
         let guard2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree2)));
-
-        // Pipelined child whose competing parent is still `ValidationScheduled`
-        // (or in async handoff to BlockTreeService) must skip Stage A without stalling.
         wait_for_parent_last_step(
             &guard2,
             &vdf_state,
@@ -2324,16 +2211,8 @@ mod tests {
         .await
         .expect("pipelined child of non-canonical overlapping parent must not stall Stage A");
 
-        // Negative control: a child extending the canonical tip (`c2 -> c3` with
-        // `local_step = 3 < c2.global_step_number = 4`) must NOT skip Stage A.
-        let mut c3 = IrysBlockHeader::new_mock_header();
-        c3.height = 3;
-        c3.previous_block_hash = c2.block_hash;
-        c3.vdf_limiter_info.global_step_number = 5;
-        c3.vdf_limiter_info.prev_output = c2.vdf_limiter_info.output;
-        c3.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(0x05)]);
-        c3.vdf_limiter_info.output = H256::repeat_byte(0x05);
-        c3.test_sign();
+        // 4. Negative control: child C3 extending canonical tip C2 (local_step = 3 < 4) must stall.
+        let c3 = mock_stage_a_header(3, c2.block_hash, c2.vdf_limiter_info.output, 5, &[0x05]);
         insert_stage_a_headers(
             &mut block_tree_guard.write(),
             &genesis,
@@ -2357,12 +2236,9 @@ mod tests {
             "expected WaitForStepError::Stalled, got {err:?}"
         );
 
-        // Mid-wait reorg: `c3` enters Stage A while extending canonical tip `c2`,
-        // then `tree.tip` switches away to `x1`. Stage A must re-evaluate divergence
-        // on timeout and return `Ok(())` instead of `Stalled`.
+        // 5. Mid-wait reorg: C3 starts extending canonical tip C2, then tree.tip switches to X1.
         let guard_reorg = block_tree_guard.clone();
-        let new_tip = x1.block_hash;
-        let old_tip = c2.block_hash;
+        let (new_tip, old_tip) = (x1.block_hash, c2.block_hash);
         let flipper = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
             let mut tree = guard_reorg.write();
