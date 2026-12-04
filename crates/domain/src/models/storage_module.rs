@@ -642,12 +642,15 @@ pub(crate) enum SyncPausePoint {
     AfterChunkFileBarrier,
 }
 
-/// Test barrier in a registration, after the rows are computed and before
-/// they are committed. The registration does not hold `sync_in_progress`
-/// or the assignment lock while it waits.
+/// Test barrier in a registration. The wait holds neither `sync_in_progress`
+/// nor the assignment lock, except `DuringCommit`, which holds the assignment
+/// read lock.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistrationPausePoint {
+    /// Before the placement token is read. The caller already selected this
+    /// module for a ledger. A reassignment here is what the capture sees.
+    BeforePlacementCapture,
     AfterRowsComputed,
     /// The assignment read lock is held. The index transaction has not started.
     DuringCommit,
@@ -9437,9 +9440,11 @@ impl StorageModule {
     /// The rows are computed for the assignment and placement generation
     /// captured at the start. The commit holds the placement read lock and
     /// writes only when both are still current. A mismatch, including
-    /// `None`, drops the rows and returns an error. `Ok` would tell the
-    /// caller the index is complete. This path does not take
-    /// `sync_in_progress`.
+    /// `None`, drops the rows and returns an error. A named ledger that is
+    /// not the captured ledger is the same drop: the caller selected this
+    /// module, then released the module list, so the assignment can move
+    /// before the capture. `Ok` would tell the caller the index is complete.
+    /// This path does not take `sync_in_progress`.
     pub fn index_transaction_data_in(
         &self,
         data_tx: &DataTransactionHeader,
@@ -9449,10 +9454,26 @@ impl StorageModule {
         ledger: Option<DataLedger>,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
+        // The caller selected this module, then released the module list.
+        // A reassignment can land before this capture. The token then
+        // describes the new ledger.
+        #[cfg(any(test, feature = "test-utils"))]
+        self.wait_if_registration_paused(RegistrationPausePoint::BeforePlacementCapture);
         let token = self.placement_token();
         let Some(captured) = token.assignment else {
             return Err(eyre::eyre!("Partition not assigned!"));
         };
+        // The token is the assignment now, not the ledger the caller
+        // selected. Rows for the old ledger must not commit here.
+        if let Some(ledger) = ledger
+            && captured.ledger_id != Some(ledger as u32)
+        {
+            let current = self.placement.read().unwrap().assignment;
+            self.note_registration_dropped(captured, current);
+            return Err(eyre::eyre!(
+                "registration ledger does not match the storage module ledger"
+            ));
+        }
         // Use the captured slot and widths. A later read could see a
         // different slot and back, and the equality check would then commit
         // the wrong rows.
@@ -15140,6 +15161,55 @@ mod tests {
             }
         }
         eyre::ensure!(errors.is_empty(), "{}", errors.join(" | "));
+        Ok(())
+    }
+
+    /// Selection drops the module-list lock before this call. The module can
+    /// move to another ledger before the token is captured. Rows for the old
+    /// ledger must not commit on the new one.
+    #[test]
+    fn registration_refuses_a_ledger_it_was_not_selected_for() -> eyre::Result<()> {
+        let (tmp, storage, original) = open_publish_module("registration_ledger_mismatch")?;
+        let _tmp = tmp;
+        let mut moved = original;
+        moved.ledger_id = Some(DataLedger::Submit.into());
+        storage.pause_next_registration_at(RegistrationPausePoint::BeforePlacementCapture);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let indexed = std::thread::scope(|scope| -> eyre::Result<_> {
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_registration_pause();
+                }
+            }
+            let _release = Release(&storage);
+            scope.spawn(|| {
+                let _ = result_tx.send(index_one(&storage, 1));
+            });
+            eyre::ensure!(
+                storage.wait_for_registration_pause(std::time::Duration::from_secs(5)),
+                "registration did not pause before the placement capture"
+            );
+            storage.set_memory_assignment(Some(moved));
+            storage.release_registration_pause();
+            result_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("registration did not finish after release"))
+        })?;
+        let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
+        eyre::ensure!(
+            message.contains("registration ledger does not match the storage module ledger"),
+            "ledger move committed: {message:?}"
+        );
+        eyre::ensure!(
+            registration_rows(&storage)?.is_empty(),
+            "ledger move left index rows"
+        );
+        eyre::ensure!(
+            storage.registration_drops.load(Ordering::SeqCst) == 1,
+            "drops={}",
+            storage.registration_drops.load(Ordering::SeqCst)
+        );
         Ok(())
     }
 
