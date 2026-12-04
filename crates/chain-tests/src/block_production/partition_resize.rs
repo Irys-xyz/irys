@@ -6,7 +6,7 @@ use actix_web::http::StatusCode;
 use actix_web::test::{TestRequest, call_service, read_body_json};
 use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
 use irys_types::partition_packing::PartitionPacking;
-use irys_types::{H256, NodeConfig, UnixTimestamp, hardfork_config::Fission};
+use irys_types::{H256, NodeConfig, PartitionChunkOffset, UnixTimestamp, hardfork_config::Fission};
 use std::time::Duration;
 
 #[test_log::test(tokio::test)]
@@ -252,9 +252,9 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
 }
 
 /// Assignments created before Fission activation keep the legacy iteration count.
-/// A pledge after activation packs and mines at the Fission count, and the
-/// genesis node accepts that block. The peer's capacity PoA chunk is the
-/// entropy at that count, and it is not the entropy at the legacy count.
+/// One partition assigned before activation still holds entropy at that count,
+/// not at the Fission count. A pledge after activation packs and mines at the
+/// Fission count, and the genesis node accepts that block.
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
@@ -325,6 +325,11 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
         "activation must carry the Fission iteration count"
     );
     assert_assignments_keep(&activated, &pre_e, legacy);
+    // Offset 0 is fixed. A mined PoA offset depends on the recall draw.
+    // The stored bytes show which count packed this pre-activation partition.
+    assert_pre_activation_capacity_entropy(
+        &genesis, &activated, &pre_e, legacy, fission, chunk_size, chain_id,
+    );
     let partition_chunks = activated.partition_chunks();
 
     let peer_address = peer_signer.address();
@@ -388,9 +393,8 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     assert_eq!(mined.miner_address, peer_address);
     assert_eq!(mined.poa.partition_hash, peer_hash);
     assert!(u64::from(mined.poa.partition_chunk_offset) < partition_chunks);
-    // Assignment metadata and block acceptance do not store the iteration
-    // count. A capacity PoA chunk is the entropy, so the bytes must match
-    // the Fission count and must not match the legacy count.
+    // `PartitionAssignment.packing` stores the iteration count. A capacity
+    // PoA chunk is the entropy, so the bytes show which count produced them.
     assert!(
         !mined.poa.is_data_poa(),
         "peer block is a data PoA, so poa.chunk is not entropy"
@@ -708,6 +712,101 @@ fn assigned_packings(snapshot: &EpochSnapshot) -> Vec<(H256, PartitionPacking)> 
         .chain(snapshot.partition_assignments.capacity_partitions.values())
         .map(|assignment| (assignment.partition_hash, assignment.packing))
         .collect()
+}
+
+/// Entropy at offset 0 of one partition assigned before activation.
+///
+/// Slot fill in this config takes every genesis partition into a data ledger,
+/// so a partition with no ledger may not remain. A capacity partition is
+/// preferred. Otherwise the lowest pre-activation hash is used. No data has
+/// been posted, so offset 0 is still entropy. The hash order keeps the choice
+/// stable.
+fn assert_pre_activation_capacity_entropy(
+    node: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+    snapshot: &EpochSnapshot,
+    pre_activation: &[(H256, PartitionPacking)],
+    legacy: PartitionPacking,
+    fission: PartitionPacking,
+    chunk_size: usize,
+    chain_id: u64,
+) {
+    let modules = node.node_ctx.storage_modules_guard.read();
+    let mut held: Vec<_> = modules
+        .iter()
+        .filter_map(|module| {
+            let assignment = module.partition_assignment()?;
+            if assignment.packing != legacy {
+                return None;
+            }
+            if !pre_activation
+                .iter()
+                .any(|(hash, packing)| *hash == assignment.partition_hash && *packing == legacy)
+            {
+                return None;
+            }
+            Some((assignment, module))
+        })
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "genesis stores no pre-activation partition"
+    );
+    // Capacity (no ledger) first, then the lowest hash.
+    held.sort_by_key(|(assignment, _)| (assignment.ledger_id.is_some(), assignment.partition_hash));
+    let (assignment, module) = &held[0];
+    let hash = assignment.partition_hash;
+    let stored = snapshot
+        .partition_assignments
+        .capacity_partitions
+        .get(&hash)
+        .or_else(|| snapshot.partition_assignments.data_partitions.get(&hash))
+        .unwrap_or_else(|| panic!("pre-activation partition {hash} left the snapshot"));
+    assert_eq!(
+        stored.packing, legacy,
+        "pre-activation partition {hash} no longer has the legacy stamp"
+    );
+
+    let offset = PartitionChunkOffset::from(0_u32);
+    let read = module
+        .read_chunks(irys_types::partition_chunk_offset_ie!(0, 1))
+        .unwrap_or_else(|err| panic!("read pre-activation capacity chunk {hash}: {err}"));
+    let (bytes, chunk_type) = read
+        .get(&offset)
+        .unwrap_or_else(|| panic!("pre-activation partition {hash} has no chunk at offset 0"));
+    assert_eq!(
+        *chunk_type,
+        ChunkType::Entropy,
+        "pre-activation capacity chunk is not entropy"
+    );
+
+    let mut legacy_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        legacy,
+        assignment.miner_address,
+        0,
+        hash,
+        chunk_size,
+        &mut legacy_entropy,
+        chain_id,
+    );
+    assert_eq!(
+        bytes, &legacy_entropy,
+        "pre-activation partition {hash} is not entropy at the legacy count"
+    );
+    let mut fission_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        fission,
+        assignment.miner_address,
+        0,
+        hash,
+        chunk_size,
+        &mut fission_entropy,
+        chain_id,
+    );
+    assert_ne!(
+        bytes, &fission_entropy,
+        "pre-activation partition {hash} matches entropy at the Fission count"
+    );
 }
 
 fn assert_assignments_keep(

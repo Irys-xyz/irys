@@ -3840,9 +3840,10 @@ mod poa_assignment_packing_tests {
     use irys_testing_utils::new_mock_signed_header;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::Base64;
-    use irys_types::hardfork_config::Echo;
+    use irys_types::hardfork_config::{Echo, Fission};
     use irys_types::partition::PartitionAssignment;
     use irys_types::partition_packing::PartitionPacking;
+    use irys_types::partition_resize::PartitionResizeState;
     use std::sync::{Arc, RwLock};
 
     fn guards(
@@ -3919,14 +3920,43 @@ mod poa_assignment_packing_tests {
     }
 
     /// A capacity PoA is valid only for the packing stamped on its assignment.
-    /// The consensus constant is a different value and must not validate.
+    /// The active Fission count and the global legacy count are different
+    /// values. A chunk packed at either of them must not validate.
     #[test]
     fn capacity_poa_uses_assignment_packing() {
+        // Three counts in one snapshot. The stamp is the only one that validates.
+        const STAMP: u32 = 3;
+        const ACTIVE: u32 = 5;
+        const GLOBAL: u32 = 2;
+
         let mut config = ConsensusConfig::testing();
-        config.entropy_packing_iterations = 2;
+        config.entropy_packing_iterations = GLOBAL;
         let miner = IrysAddress::random();
         let partition_hash = H256::repeat_byte(0x11);
         let mut epoch_snapshot = EpochSnapshot::default();
+        let peer_id = epoch_snapshot.config.peer_id();
+        let mut node_config = epoch_snapshot.config.node_config.clone();
+        node_config.consensus.get_mut().entropy_packing_iterations = GLOBAL;
+        epoch_snapshot.config = Config::new(node_config, peer_id);
+        let partition_chunks = epoch_snapshot.partition_chunks();
+        // `partition_resize` is set, so `active_partition_packing` returns ACTIVE,
+        // not the global legacy count.
+        epoch_snapshot.partition_resize = Some(PartitionResizeState {
+            params: Fission {
+                activation_timestamp: UnixTimestamp::from_secs(0),
+                partition_chunks,
+                recall_chunks: 2,
+                target_ingress_bytes_per_second: 32,
+                minimum_partition_ids: 0,
+                entropy_packing_iterations: ACTIVE,
+            },
+            activation_height: 4,
+            activation_hash: H256::repeat_byte(0xA1),
+            sampling_origin: 0,
+            preserved_id_floor: 0,
+            reference_partition_chunks: partition_chunks,
+        });
+        let stamp = PartitionPacking::Sha256Matrix { iterations: STAMP };
         epoch_snapshot
             .partition_assignments
             .capacity_partitions
@@ -3937,38 +3967,72 @@ mod poa_assignment_packing_tests {
                     miner_address: miner,
                     ledger_id: None,
                     slot_index: None,
-                    packing: PartitionPacking::Sha256Matrix { iterations: 3 },
+                    packing: stamp,
                 },
             );
 
-        let with_assignment = validate_capacity(
+        let active = epoch_snapshot.active_partition_packing();
+        let global = PartitionPacking::legacy(&config);
+        assert_eq!(
+            active,
+            PartitionPacking::Sha256Matrix { iterations: ACTIVE }
+        );
+        assert_eq!(
+            PartitionPacking::legacy(&epoch_snapshot.config.consensus),
+            global
+        );
+        assert_ne!(stamp, active);
+        assert_ne!(stamp, global);
+        assert_ne!(active, global);
+
+        let with_stamp = validate_capacity(
             &config,
             &epoch_snapshot,
             miner,
             &capacity_poa(
                 partition_hash,
-                entropy_at(&config, miner, partition_hash, 3),
+                entropy_at(&config, miner, partition_hash, STAMP),
             ),
             0,
         );
-        let with_constant = validate_capacity(
+        let with_active = validate_capacity(
             &config,
             &epoch_snapshot,
             miner,
             &capacity_poa(
                 partition_hash,
-                entropy_at(&config, miner, partition_hash, 2),
+                entropy_at(&config, miner, partition_hash, ACTIVE),
+            ),
+            0,
+        );
+        let with_global = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, GLOBAL),
             ),
             0,
         );
 
         assert!(
-            with_assignment.is_ok()
-                && matches!(
-                    with_constant,
-                    Err(PreValidationError::PoACapacityChunkMismatch { .. })
-                ),
-            "assignment packing: {with_assignment:?}; consensus constant: {with_constant:?}"
+            with_stamp.is_ok(),
+            "assignment stamp must validate: stamp {with_stamp:?}; active {with_active:?}; global {with_global:?}"
+        );
+        assert!(
+            matches!(
+                with_active,
+                Err(PreValidationError::PoACapacityChunkMismatch { .. })
+            ),
+            "active Fission packing must not validate: {with_active:?}"
+        );
+        assert!(
+            matches!(
+                with_global,
+                Err(PreValidationError::PoACapacityChunkMismatch { .. })
+            ),
+            "global legacy packing must not validate: {with_global:?}"
         );
     }
 
@@ -10209,54 +10273,119 @@ mod tests {
         )
     }
 
+    /// Repack `template` at `iterations`. Paths and offset stay. The caller's
+    /// consensus iteration count is restored, so validation still sees it.
+    fn poa_packed_at(
+        context: &mut TestContext,
+        template: &IndexedChunkPoa,
+        raw: &[u8],
+        iterations: u32,
+    ) -> IndexedChunkPoa {
+        let saved = context.consensus_config.entropy_packing_iterations;
+        context.consensus_config.entropy_packing_iterations = iterations;
+        let tx_path = template.poa.tx_path.as_ref().expect("tx path").0.clone();
+        let data_path = template
+            .poa
+            .data_path
+            .as_ref()
+            .expect("data path")
+            .0
+            .clone();
+        let built = pack_chunk_poa(context, raw, &tx_path, &data_path, template.block_offset);
+        context.consensus_config.entropy_packing_iterations = saved;
+        built
+    }
+
     /// A data PoA is valid only for the packing stamped on its assignment.
-    /// The consensus constant is a different value and must not validate.
+    /// The active Fission count and the global legacy count are different
+    /// values. A chunk packed at either of them must not validate.
     #[tokio::test]
     async fn data_poa_uses_assignment_packing() {
+        use irys_types::hardfork_config::Fission;
         use irys_types::partition_packing::PartitionPacking;
+        use irys_types::partition_resize::PartitionResizeState;
+
+        // Three counts in one snapshot. The stamp is the only one that validates.
+        const STAMP: u32 = 3;
+        const ACTIVE: u32 = 5;
+        const GLOBAL: u32 = 2;
 
         let (_tmp, _cache_tmp, mut context) = init().await;
         let partition_hash = context.partition_hash;
+        let stamp = PartitionPacking::Sha256Matrix { iterations: STAMP };
         let assignment = context
             .epoch_snapshot
             .partition_assignments
             .data_partitions
             .get_mut(&partition_hash)
             .expect("submit partition is a data assignment");
-        assignment.packing = PartitionPacking::Sha256Matrix { iterations: 3 };
-        context.partition_assignment.packing = assignment.packing;
+        assignment.packing = stamp;
+        context.partition_assignment.packing = stamp;
+
+        let peer_id = context.epoch_snapshot.config.peer_id();
+        let mut node_config = context.epoch_snapshot.config.node_config.clone();
+        node_config.consensus.get_mut().entropy_packing_iterations = GLOBAL;
+        context.epoch_snapshot.config = Config::new(node_config, peer_id);
+        let partition_chunks = context.epoch_snapshot.partition_chunks();
+        // `partition_resize` is set, so `active_partition_packing` returns ACTIVE,
+        // not the global legacy count.
+        context.epoch_snapshot.partition_resize = Some(PartitionResizeState {
+            params: Fission {
+                activation_timestamp: UnixTimestamp::from_secs(0),
+                partition_chunks,
+                recall_chunks: 2,
+                target_ingress_bytes_per_second: 32,
+                minimum_partition_ids: 0,
+                entropy_packing_iterations: ACTIVE,
+            },
+            activation_height: 4,
+            activation_hash: H256::repeat_byte(0xA1),
+            sampling_origin: 0,
+            preserved_id_floor: 0,
+            reference_partition_chunks: partition_chunks,
+        });
+        let active = context.epoch_snapshot.active_partition_packing();
+        assert_eq!(
+            active,
+            PartitionPacking::Sha256Matrix { iterations: ACTIVE }
+        );
+        assert_ne!(stamp, active);
 
         let raw = vec![0x11_u8; context.consensus_config.chunk_size as usize];
-        context.consensus_config.entropy_packing_iterations = 3;
+        context.consensus_config.entropy_packing_iterations = STAMP;
         let built = index_submit_poas(&mut context, std::slice::from_ref(&raw));
-        context.consensus_config.entropy_packing_iterations = 2;
-
-        let with_assignment = validate_indexed_poa(&context, &built, &built.poas[0]);
-
-        let chunk_size = context.consensus_config.chunk_size as usize;
-        let mut packed = raw;
-        let mut entropy = Vec::with_capacity(chunk_size);
-        compute_entropy_chunk(
-            context.miner_address,
-            0,
-            partition_hash.into(),
-            2,
-            chunk_size,
-            &mut entropy,
-            context.consensus_config.chain_id,
+        context.consensus_config.entropy_packing_iterations = GLOBAL;
+        let global = PartitionPacking::legacy(&context.consensus_config);
+        assert_eq!(
+            PartitionPacking::legacy(&context.epoch_snapshot.config.consensus),
+            global
         );
-        xor_vec_u8_arrays_in_place(&mut packed, &entropy);
-        let mut with_constant_poa = built.poas[0].clone();
-        with_constant_poa.poa.chunk = Some(Base64(packed));
-        let with_constant = validate_indexed_poa(&context, &built, &with_constant_poa);
+        assert_ne!(stamp, global);
+        assert_ne!(active, global);
+
+        let packed_active = poa_packed_at(&mut context, &built.poas[0], &raw, ACTIVE);
+        let packed_global = poa_packed_at(&mut context, &built.poas[0], &raw, GLOBAL);
+        let with_stamp = validate_indexed_poa(&context, &built, &built.poas[0]);
+        let with_active = validate_indexed_poa(&context, &built, &packed_active);
+        let with_global = validate_indexed_poa(&context, &built, &packed_global);
 
         assert!(
-            with_assignment.is_ok()
-                && matches!(
-                    with_constant,
-                    Err(PreValidationError::PoAChunkHashMismatch { .. })
-                ),
-            "assignment packing: {with_assignment:?}; consensus constant: {with_constant:?}"
+            with_stamp.is_ok(),
+            "assignment stamp must validate: stamp {with_stamp:?}; active {with_active:?}; global {with_global:?}"
+        );
+        assert!(
+            matches!(
+                with_active,
+                Err(PreValidationError::PoAChunkHashMismatch { .. })
+            ),
+            "active Fission packing must not validate: {with_active:?}"
+        );
+        assert!(
+            matches!(
+                with_global,
+                Err(PreValidationError::PoAChunkHashMismatch { .. })
+            ),
+            "global legacy packing must not validate: {with_global:?}"
         );
     }
 
