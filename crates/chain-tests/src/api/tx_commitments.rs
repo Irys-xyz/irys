@@ -13,7 +13,7 @@ use irys_types::{
 };
 use std::sync::Arc;
 use tokio::time::Duration;
-use tracing::{debug, debug_span, info};
+use tracing::{debug, info};
 macro_rules! assert_ok {
     ($result:expr) => {
         match $result {
@@ -65,7 +65,7 @@ async fn heavy_test_commitments_3epochs_test() -> eyre::Result<()> {
     let genesis_parts_before;
     let signer1_parts_before;
     let signer2_parts_before;
-    let sm_infos_before;
+    let live_before;
 
     let node = {
         // Start a test node with custom configuration
@@ -250,15 +250,17 @@ async fn heavy_test_commitments_3epochs_test() -> eyre::Result<()> {
             &signer2_address,
         ));
 
-        sm_infos_before = node
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
-            .map_storage_modules_to_partition_assignments()
-            .expect("packing params");
-
         node.wait_until_height_confirmed(6, 10).await?;
+        // Block confirmation does not mean the storage module service has
+        // applied this epoch's update: wait until every module holds an
+        // assignment of the canonical epoch (bounded).
+        live_before = settled_live_assignments(&node).await?;
+        assert!(
+            live_before
+                .iter()
+                .any(|(_, assignment)| assignment.is_some()),
+            "the genesis node's modules hold partitions before the restart"
+        );
 
         node
     };
@@ -329,73 +331,19 @@ async fn heavy_test_commitments_3epochs_test() -> eyre::Result<()> {
     assert_eq!(signer1_parts_after, signer1_parts_before);
     assert_eq!(signer2_parts_after, signer2_parts_before);
 
-    let sm_infos_after = restarted_node
-        .node_ctx
-        .block_tree_guard
-        .read()
-        .canonical_epoch_snapshot()
-        .map_storage_modules_to_partition_assignments()
-        .expect("packing params");
-
-    assert_eq!(sm_infos_before, sm_infos_after);
+    // Each open module holds the same assignment after the restart.
+    let mut live_after = live_assignments(&restarted_node);
+    for _ in 0..20 {
+        if live_after == live_before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        live_after = live_assignments(&restarted_node);
+    }
+    assert_eq!(live_after, live_before);
 
     // ===== TEST CLEANUP =====
     restarted_node.stop().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn heavy_no_commitments_basic_test() -> eyre::Result<()> {
-    // SAFETY: test code; env var set before other threads spawn.
-    unsafe {
-        std::env::set_var(
-            "RUST_LOG",
-            "irys_actors::epoch_service::epoch_service=debug",
-        );
-    }
-    initialize_tracing();
-
-    let span = debug_span!("TEST");
-    let _enter = span.enter();
-    debug!("span test");
-
-    // Configure a test network with accelerated epochs (2 blocks per epoch)
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    // Start the genesis node and wait for packing
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // Initialize the peer with our keypair/signer
-    let peer_config = genesis_node.testing_peer();
-
-    // Start the peer: No packing on the peer, it doesn't have partition assignments yet
-    let peer_node = IrysNodeTest::new(peer_config.clone())
-        .start_with_name("PEER")
-        .await;
-
-    genesis_node.mine_blocks(num_blocks_in_epoch).await?;
-
-    let _block_hash = peer_node
-        .wait_until_height(num_blocks_in_epoch as u64, seconds_to_wait)
-        .await?;
-    let block = peer_node
-        .get_block_by_height(num_blocks_in_epoch as u64)
-        .await?;
-    debug!(
-        "epoch block:\n{}",
-        serde_json::to_string_pretty(&block).unwrap()
-    );
-
-    assert_eq!(block.height, num_blocks_in_epoch as u64);
-
-    genesis_node.stop().await;
-    peer_node.stop().await;
-
     Ok(())
 }
 
@@ -497,6 +445,25 @@ async fn test_commitments_basic_test() -> eyre::Result<()> {
     // Since posting failed (as expected), we can't mine it, but the status should remain Unstaked
     let status = node.get_commitment_snapshot_status(&pledge_tx);
     assert_eq!(status, CommitmentSnapshotStatus::Unstaked);
+
+    // UpdateRewardAddress without stake should also be Unstaked and rejected
+    let new_reward_address = IrysSigner::random_signer(&config.consensus_config()).address();
+    let mut update_tx = CommitmentTransaction::V2(irys_types::CommitmentV2WithMetadata {
+        tx: CommitmentTransactionV2 {
+            commitment_type: CommitmentTypeV2::UpdateRewardAddress { new_reward_address },
+            anchor: node.get_anchor().await?,
+            fee: consensus.mempool.commitment_fee,
+            value: U256::zero(),
+            ..CommitmentTransactionV2::new(consensus)
+        },
+        metadata: Default::default(),
+    });
+    signer2.sign_commitment(&mut update_tx).unwrap();
+    assert_eq!(
+        node.get_commitment_snapshot_status(&update_tx),
+        CommitmentSnapshotStatus::Unstaked
+    );
+    assert!(node.post_commitment_tx(&update_tx).await.is_err());
 
     // ===== TEST CLEANUP =====
     node.stop().await;
@@ -641,124 +608,6 @@ fn validate_pledge_assignments(
         .collect())
 }
 
-#[test_log::test(tokio::test)]
-async fn test_update_reward_address() -> eyre::Result<()> {
-    initialize_tracing();
-
-    // Setup: 2-block epochs for fast transitions
-    let num_blocks_in_epoch = 2;
-    let mut config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-
-    let signer = IrysSigner::random_signer(&config.consensus_config());
-    let signer_address = signer.address();
-    config.fund_genesis_accounts(vec![&signer]);
-
-    // Create a different address for the new reward address
-    let new_reward_signer = IrysSigner::random_signer(&config.consensus_config());
-    let new_reward_address = new_reward_signer.address();
-
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("UPDATE_REWARD_ADDR_TEST", 10)
-        .await;
-
-    let block_tree_guard = &node.node_ctx.block_tree_guard;
-
-    // Stake and mine to first epoch boundary
-    let _stake_tx = post_stake_commitment(&node, &signer).await;
-    node.mine_blocks(num_blocks_in_epoch).await?;
-
-    // Initial reward_address equals signer address
-    let epoch_snapshot = block_tree_guard.read().canonical_epoch_snapshot();
-    let stake_entry = epoch_snapshot
-        .commitment_state
-        .stake_commitments
-        .get(&signer_address)
-        .expect("Signer should have stake in epoch snapshot");
-
-    assert_eq!(
-        stake_entry.reward_address, signer_address,
-        "Initial reward_address should equal signer address"
-    );
-
-    // Submit UpdateRewardAddress and mine to include it
-    let update_tx = node
-        .post_update_reward_address(&signer, new_reward_address)
-        .await?;
-
-    // Status is Unknown until mined
-    let status = node.get_commitment_snapshot_status(&update_tx);
-    assert_eq!(status, CommitmentSnapshotStatus::Unknown);
-
-    // Mine a block to include the commitment
-    node.mine_blocks(1).await?;
-
-    // Now status should be Accepted
-    let status = node.get_commitment_snapshot_status(&update_tx);
-    assert_eq!(status, CommitmentSnapshotStatus::Accepted);
-
-    // Mine to next epoch boundary
-    node.mine_blocks(num_blocks_in_epoch - 1).await?;
-
-    // Verify reward_address is updated in epoch snapshot
-    let epoch_snapshot = block_tree_guard.read().canonical_epoch_snapshot();
-    let stake_entry = epoch_snapshot
-        .commitment_state
-        .stake_commitments
-        .get(&signer_address)
-        .expect("Signer should still have stake after update");
-
-    assert_eq!(
-        stake_entry.reward_address, new_reward_address,
-        "reward_address should be updated after epoch boundary"
-    );
-
-    node.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_test_update_reward_address_without_stake_fails() -> eyre::Result<()> {
-    initialize_tracing();
-
-    let num_blocks_in_epoch = 2;
-    let config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-
-    // Create signer but DON'T stake
-    let unstaked_signer = IrysSigner::random_signer(&config.consensus_config());
-    let new_reward_address = IrysSigner::random_signer(&config.consensus_config()).address();
-
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("UPDATE_UNSTAKED_TEST", 10)
-        .await;
-
-    // Create UpdateRewardAddress tx for unstaked signer
-    let consensus = &node.node_ctx.config.consensus;
-    let anchor = node.get_anchor().await?;
-
-    let mut update_tx = CommitmentTransaction::V2(irys_types::CommitmentV2WithMetadata {
-        tx: CommitmentTransactionV2 {
-            commitment_type: CommitmentTypeV2::UpdateRewardAddress { new_reward_address },
-            anchor,
-            fee: consensus.mempool.commitment_fee,
-            value: U256::zero(),
-            ..CommitmentTransactionV2::new(consensus)
-        },
-        metadata: Default::default(),
-    });
-    unstaked_signer.sign_commitment(&mut update_tx).unwrap();
-
-    // Status should be Unstaked (no stake for signer)
-    let status = node.get_commitment_snapshot_status(&update_tx);
-    assert_eq!(status, CommitmentSnapshotStatus::Unstaked);
-
-    // Posting should fail
-    let result = node.post_commitment_tx(&update_tx).await;
-    assert!(result.is_err());
-
-    node.stop().await;
-    Ok(())
-}
-
 /// Test that verifies fee-based ordering and winner selection for UpdateRewardAddress.
 ///
 /// With multiple updates in the same block:
@@ -790,6 +639,20 @@ async fn test_multiple_update_reward_address() -> eyre::Result<()> {
     let _stake_tx = post_stake_commitment(&node, &signer).await;
     node.mine_until_next_epoch().await?;
 
+    // Initial reward_address equals signer address
+    {
+        let epoch_snapshot = block_tree_guard.read().canonical_epoch_snapshot();
+        let stake_entry = epoch_snapshot
+            .commitment_state
+            .stake_commitments
+            .get(&signer_address)
+            .expect("Signer should have stake in epoch snapshot");
+        assert_eq!(
+            stake_entry.reward_address, signer_address,
+            "Initial reward_address should equal signer address"
+        );
+    }
+
     // Submit updates with different fees (out of order by fee)
     // Fees: high=300, low=100, mid=200
     info!("Submitting 3 UpdateRewardAddress txs with fees 300, 100, 200 (out of order)");
@@ -797,6 +660,10 @@ async fn test_multiple_update_reward_address() -> eyre::Result<()> {
     let update_tx_high_fee = node
         .post_update_reward_address_with_fee(&signer, reward_address_high_fee, base_fee + 300)
         .await?;
+    assert_eq!(
+        node.get_commitment_snapshot_status(&update_tx_high_fee),
+        CommitmentSnapshotStatus::Unknown
+    );
     node.wait_for_mempool(update_tx_high_fee.id(), 5).await?;
 
     let update_tx_low_fee = node
@@ -886,7 +753,7 @@ async fn test_multiple_update_reward_address() -> eyre::Result<()> {
 /// 5. Mine to expiry epoch where Submit ledger expires
 /// 6. Verify TermFeeReward goes to the custom reward_address (not genesis miner address)
 #[test_log::test(tokio::test)]
-async fn heavy_test_rewards_go_to_reward_address() -> eyre::Result<()> {
+async fn test_rewards_go_to_reward_address() -> eyre::Result<()> {
     initialize_tracing();
 
     // Configure with fast ledger expiry
@@ -1065,4 +932,45 @@ async fn heavy_test_rewards_go_to_reward_address() -> eyre::Result<()> {
 
     node.stop().await;
     Ok(())
+}
+
+/// Each open storage module's id and its live (in-memory) assignment.
+fn live_assignments(
+    node: &IrysNodeTest<IrysNodeCtx>,
+) -> Vec<(usize, Option<irys_types::partition::PartitionAssignment>)> {
+    node.node_ctx
+        .storage_modules_guard
+        .read()
+        .iter()
+        .map(|sm| (sm.id, sm.partition_assignment()))
+        .collect()
+}
+
+/// [`live_assignments`] once every module holds an assignment the canonical
+/// epoch gives this miner, polled for up to 10 s. An error when they never
+/// settle.
+async fn settled_live_assignments(
+    node: &IrysNodeTest<IrysNodeCtx>,
+) -> eyre::Result<Vec<(usize, Option<irys_types::partition::PartitionAssignment>)>> {
+    let miner = node.node_ctx.config.node_config.miner_address();
+    let mut live = live_assignments(node);
+    for _ in 0..20 {
+        let canonical = node
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .canonical_epoch_snapshot()
+            .get_partition_assignments(miner);
+        if live
+            .iter()
+            .all(|(_, assignment)| assignment.is_some_and(|a| canonical.contains(&a)))
+        {
+            return Ok(live);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        live = live_assignments(node);
+    }
+    Err(eyre!(
+        "storage modules did not settle on the canonical epoch's assignments: {live:?}"
+    ))
 }

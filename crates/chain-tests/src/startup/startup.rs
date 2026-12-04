@@ -2,107 +2,199 @@ use crate::utils::IrysNodeTest;
 use irys_chain::IrysNode;
 use irys_domain::get_canonical_chain;
 use irys_testing_utils::utils::TempDirBuilder;
-use irys_types::NodeConfig;
+use irys_types::{NodeConfig, irys::IrysSigner};
+use reth::rpc::{eth::EthApiServer as _, types::BlockNumberOrTag};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
+/// Consolidated cold-restart test (no context transferred via `self`):
+/// 1. Boots genesis with `TempDirBuilder` base directory, verifies `/v1/info` HTTP 200
+///    and posts a Publish tx via `/v1/tx`.
+/// 2. Mines 10 blocks (`block_migration_depth = 2, block_tree_depth = 3`) so Reth `Latest` (10),
+///    `Safe` (8), and `Finalized` (7) are all distinct and indexed.
+/// 3. Stops & drops the node, cold-restarts a brand-new `IrysNodeTest::new_genesis` on the same
+///    `base_directory` with zero in-memory context transferred.
+/// 4. Verifies `get_canonical_chain` (`len == 1`, tip at `safe_height == 8`), and Reth `Latest`
+///    resets to `safe_block` while `Safe` and `Finalized` stay intact.
+/// 5. Mines 1 post-restart block `new_head`: verifies `get_canonical_chain` (`len == 2`),
+///    Reth `Latest` advances (`parent_hash == safe_block.evm_block_hash`), and `Safe`/`Finalized`
+///    stay pinned.
 #[test_log::test(tokio::test)]
-async fn heavy_test_can_resume_from_genesis_startup_with_ctx() -> eyre::Result<()> {
-    // setup
-    let config = NodeConfig::testing();
-    let node = IrysNodeTest::new_genesis(config.clone());
+async fn slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index() -> eyre::Result<()>
+{
+    const WAIT_SECS: u64 = 30;
+    const MINED_BLOCKS: usize = 10;
 
-    // retrieve block_migration_depth for use later
-    let mut consensus = node.cfg.consensus.clone();
-    let block_migration_depth = consensus.get_mut().block_migration_depth;
-
-    // action:
-    // 1. start the genesis node;
-    // 2. mine 2 new blocks
-    // 3. This rolls over the epoch (meaning the genesis + second block get finalized and written to disk)
-    let ctx = node.start().await;
-    ctx.mine_block().await?;
-    let header_1 = ctx.get_block_by_height(1).await?;
-    ctx.mine_blocks(block_migration_depth.try_into()?).await?;
-    ctx.wait_until_block_index_height(1, 15).await?;
-
-    // restart the node
-    let ctx = ctx.stop().await.start().await;
-
-    // assert -- expect that the non genesis node can continue with the genesis data
-    let (chain, ..) = get_canonical_chain(ctx.node_ctx.block_tree_guard.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        header_1.height,
-        chain.last().unwrap().height(),
-        "expect only the first manually mined block to be saved"
-    );
-    assert_eq!(
-        chain.len(),
-        2,
-        "we expect the genesis block + 1 new block (the second block does not get saved)"
-    );
-    ctx.mine_block().await?;
-    let (chain, ..) = get_canonical_chain(ctx.node_ctx.block_tree_guard.clone())
-        .await
-        .unwrap();
-    assert_eq!(chain.len(), 3, "we expect the genesis block + 2 new blocks");
-
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_test_can_resume_from_genesis_startup_no_ctx() -> eyre::Result<()> {
-    // setup consistent test directory for this test
     let temp_dir = TempDirBuilder::new().build();
     let test_dir = temp_dir.path().to_path_buf();
 
-    let config = NodeConfig::testing();
+    let mut config = NodeConfig::testing().with_consensus(|cons| {
+        cons.block_migration_depth = 2;
+        cons.block_tree_depth = 3;
+        cons.epoch.num_blocks_in_epoch = 5;
+        cons.chunk_size = 32;
+    });
+    let account1 = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&account1]);
+
     let mut node = IrysNodeTest::new_genesis(config.clone());
     node.cfg.base_directory = test_dir.clone();
 
-    // retrieve block_migration_depth for use later
-    let mut consensus = node.cfg.consensus.clone();
-    let block_migration_depth = consensus.get_mut().block_migration_depth;
+    let migration_depth = config.consensus_config().block_migration_depth as u64;
+    let prune_depth = config.consensus_config().block_tree_depth;
 
-    // action:
-    // 1. start the genesis node;
-    // 2. mine 2 new blocks
-    // 3. This rolls over the epoch (meaning the genesis + second block get finalized and written to disk)
     let ctx = node.start().await;
-    ctx.mine_block().await?;
-    let header_1 = ctx.get_block_by_height(1).await?;
-    ctx.mine_blocks(block_migration_depth.try_into()?).await?;
-    ctx.wait_until_block_index_height(1, 15).await?;
-    // stop the node
+    ctx.node_ctx
+        .packing_waiter
+        .wait_for_idle(Some(Duration::from_secs(10)))
+        .await?;
+
+    // Verify HTTP `/v1/info` is up and post a Publish tx via `/v1/tx`
+    let http_url = format!(
+        "http://127.0.0.1:{}",
+        ctx.node_ctx.config.node_config.http.bind_port
+    );
+    let client = reqwest::Client::new();
+    let info_resp = client.get(format!("{http_url}/v1/info")).send().await?;
+    assert_eq!(info_resp.status(), reqwest::StatusCode::OK);
+
+    let data_bytes = b"Hirys, world!".to_vec();
+    let price_info = ctx
+        .get_data_price(irys_types::DataLedger::Publish, data_bytes.len() as u64)
+        .await?;
+    let tx = account1.create_publish_transaction(
+        data_bytes,
+        ctx.get_anchor().await?,
+        price_info.perm_fee.into(),
+        price_info.term_fee.into(),
+    )?;
+    let tx = account1.sign_transaction(tx)?;
+    let post_resp = client
+        .post(format!("{http_url}/v1/tx"))
+        .json(&tx.header)
+        .send()
+        .await?;
+    assert_eq!(post_resp.status(), reqwest::StatusCode::OK);
+    ctx.wait_for_mempool(tx.header.id, WAIT_SECS as usize)
+        .await?;
+
+    // Mine 10 blocks so head (10), safe (8), and finalized (7) are distinct
+    ctx.mine_blocks(MINED_BLOCKS).await?;
+    let final_height = ctx.get_canonical_chain_height().await;
+    assert_eq!(final_height, MINED_BLOCKS as u64);
+
+    let genesis_head = ctx.get_block_by_height(final_height).await?;
+    let safe_height = final_height.saturating_sub(migration_depth);
+    let genesis_safe_block = ctx
+        .wait_for_block_in_index(safe_height, false, WAIT_SECS as usize)
+        .await?;
+    let finalized_height = final_height.saturating_sub(prune_depth);
+    let genesis_finalized_block = ctx
+        .wait_for_block_in_index(finalized_height, false, WAIT_SECS as usize)
+        .await?;
+
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Latest,
+        genesis_head.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Safe,
+        genesis_safe_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Finalized,
+        genesis_finalized_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+
+    assert_ne!(
+        genesis_head.evm_block_hash,
+        genesis_safe_block.evm_block_hash
+    );
+    assert_ne!(
+        genesis_finalized_block.evm_block_hash,
+        genesis_safe_block.evm_block_hash
+    );
+
+    // Stop and drop node completely; cold-restart brand-new instance on same base_directory
     ctx.stop().await;
 
-    // start a new instance to take over from the old one that has been completely stopped
-    // i.e. it's important this test runs stop() run start() on a new instance with no context transferred via self.
-    let mut node = IrysNodeTest::new_genesis(config.clone());
-    node.cfg.base_directory = test_dir;
-    let ctx = node.start().await;
+    let mut restarted_node = IrysNodeTest::new_genesis(config);
+    restarted_node.cfg.base_directory = test_dir;
+    let ctx = restarted_node.start().await;
 
-    // assert -- expect that the non genesis node can continue with the genesis data
     let (chain, ..) = get_canonical_chain(ctx.node_ctx.block_tree_guard.clone())
         .await
         .unwrap();
     assert_eq!(
-        header_1.height,
         chain.last().unwrap().height(),
-        "expect only the first manually mined block to be saved"
+        safe_height,
+        "canonical chain tip after cold restart should match safe_height (8)"
     );
     assert_eq!(
         chain.len(),
-        2,
-        "we expect the genesis block + 1 new block (the second block does not get saved)"
+        1,
+        "canonical chain after cold restart restores finalized+1..=safe (8..=8)"
     );
-    ctx.mine_block().await?;
+
+    // Reth Latest resets to safe_block on restart, while Safe and Finalized stay intact
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Latest,
+        genesis_safe_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Safe,
+        genesis_safe_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Finalized,
+        genesis_finalized_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+
+    // Mine 1 block post-restart: chain extends to len 2, Reth Latest advances, Safe/Finalized stay pinned
+    let new_head = ctx.mine_block().await?;
     let (chain, ..) = get_canonical_chain(ctx.node_ctx.block_tree_guard.clone())
         .await
         .unwrap();
-    assert_eq!(chain.len(), 3, "we expect the genesis block + 2 new blocks");
+    assert_eq!(chain.len(), 2, "canonical chain should extend to 2 blocks");
+
+    ctx.wait_for_reth_marker(BlockNumberOrTag::Latest, new_head.evm_block_hash, WAIT_SECS)
+        .await?;
+    let next_reth_block = ctx
+        .node_ctx
+        .reth_node_adapter
+        .eth_api()
+        .block_by_number(BlockNumberOrTag::Latest, false)
+        .await?
+        .expect("latest reth block should exist");
+    assert_eq!(
+        next_reth_block.header.parent_hash,
+        genesis_safe_block.evm_block_hash
+    );
+
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Safe,
+        genesis_safe_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
+    ctx.wait_for_reth_marker(
+        BlockNumberOrTag::Finalized,
+        genesis_finalized_block.evm_block_hash,
+        WAIT_SECS,
+    )
+    .await?;
 
     ctx.stop().await;
     Ok(())
@@ -157,5 +249,121 @@ async fn slow_heavy_failed_initial_sync_stops_the_peer() -> eyre::Result<()> {
     // Dropping a runtime inside an async context panics.
     std::thread::spawn(move || drop(runtime));
     genesis.stop().await;
+    Ok(())
+}
+
+/// Reth makes a block canonical in memory when it applies a fork-choice update, and writes it to
+/// disk later, on its own persistence task. A crash while Reth's disk is behind the block index
+/// tip leaves Reth without blocks the block index names, and payload repair cannot fill that gap
+/// at startup: it runs after the startup fork-choice update.
+///
+/// This test builds that disk state without a crash: it stops the node cleanly, then unwinds
+/// Reth's database to the block below the index tip.
+///
+/// Invariant: startup stops with an error that names the block index tip, Reth's disk tip and
+/// the `irys-cli rollback-blocks` command that fixes it.
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn heavy_restart_names_rollback_when_reth_is_behind_the_block_index_tip() -> eyre::Result<()>
+{
+    const SECONDS_TO_WAIT: usize = 20;
+    // Reth's disk tip after the simulated crash, in blocks below the Irys index tip.
+    const RETH_BLOCKS_BEHIND_INDEX_TIP: u64 = 1;
+
+    let config = NodeConfig::testing();
+    let migration_depth = u64::from(config.consensus_config().block_migration_depth);
+    let node = IrysNodeTest::new_genesis(config).start().await;
+
+    let target_index_height = RETH_BLOCKS_BEHIND_INDEX_TIP + 1;
+    node.mine_blocks((target_index_height + migration_depth).try_into()?)
+        .await?;
+    node.wait_until_block_index_height(target_index_height, SECONDS_TO_WAIT)
+        .await?;
+    let index_tip_height = node.node_ctx.block_index_guard.read().latest_height();
+    let reth_disk_tip = node
+        .get_block_by_height(index_tip_height - RETH_BLOCKS_BEHIND_INDEX_TIP)
+        .await?;
+    let chainspec = node.node_ctx.reth_handle.chain_spec();
+
+    let stopped = node.stop().await;
+
+    let unwind_runtime =
+        reth::tasks::RuntimeBuilder::new(reth::tasks::RuntimeConfig::default().with_tokio(
+            reth::tasks::TokioConfig::existing_handle(tokio::runtime::Handle::current()),
+        ))
+        .build()?;
+    irys_reth_node_bridge::unwind::unwind_to(
+        &stopped.cfg,
+        chainspec,
+        reth_disk_tip.evm_block_hash,
+        unwind_runtime,
+    )
+    .await?;
+
+    let restart = stopped.try_start().await;
+    let Err((err, _)) = restart else {
+        panic!("startup must stop when Reth's disk tip is below the block index tip");
+    };
+    let startup_error = format!("{err:#}");
+    let expected_parts = [
+        format!(
+            "Reth's database does not hold the Irys block index tip (height {index_tip_height}"
+        ),
+        format!("Reth's highest block on disk is {}", reth_disk_tip.height),
+        format!("irys-cli rollback-blocks to-block {}", reth_disk_tip.height),
+    ];
+    for expected in &expected_parts {
+        assert!(
+            startup_error.contains(expected.as_str()),
+            "the startup error must name the block index tip, Reth's disk tip and the rollback \
+             command; missing {expected:?} in: {startup_error}"
+        );
+    }
+    Ok(())
+}
+
+/// Invariant: the block index tip is always a block Reth has on disk, so an unclean stop never
+/// leaves the block index ahead of Reth. The block tree migrates a block only after RethService
+/// acks the fork-choice update, and RethService acks only when the confirmed block is on disk.
+#[test_log::test(tokio::test)]
+async fn heavy_block_index_tip_is_always_on_reth_disk() -> eyre::Result<()> {
+    use reth::providers::{BlockNumReader as _, DatabaseProviderFactory as _};
+
+    const SECONDS_TO_WAIT: usize = 20;
+    // Enough blocks for the block index to advance several times past genesis.
+    const BLOCKS_TO_MINE: u64 = 10;
+
+    let mut config = NodeConfig::testing();
+    // Migrate blocks 1 behind the tip so each migrated block was just made
+    // canonical on the prior step (exercising the post-FCU disk persistence wait).
+    config.consensus.get_mut().block_migration_depth = 1;
+    let node = IrysNodeTest::new_genesis(config).start().await;
+    for mined in 1..=BLOCKS_TO_MINE {
+        node.mine_block().await?;
+        let expected_index_height = mined.saturating_sub(1);
+        node.wait_until_block_index_height(expected_index_height, SECONDS_TO_WAIT)
+            .await?;
+        let index_tip_height = node.node_ctx.block_index_guard.read().latest_height();
+        let index_tip_header = node.get_block_by_height_from_index(index_tip_height, false)?;
+        let on_disk = node
+            .node_ctx
+            .reth_node_adapter
+            .reth_node
+            .provider
+            .database_provider_ro()?
+            .block_number(index_tip_header.evm_block_hash)?
+            .is_some();
+        assert!(
+            on_disk,
+            "the block index tip (height {}) must be on Reth's disk",
+            index_tip_header.height
+        );
+    }
+
+    assert!(
+        node.node_ctx.block_index_guard.read().latest_height() >= BLOCKS_TO_MINE - 1,
+        "block index must have advanced past genesis during the test"
+    );
+
+    node.stop().await;
     Ok(())
 }

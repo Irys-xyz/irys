@@ -127,6 +127,12 @@ async fn test_treasury_tracking() -> eyre::Result<()> {
         block0.treasury, expected_genesis_treasury,
         "Genesis treasury should equal sum of initial commitments"
     );
+    // In test setup, we expect 4 commitments (1 stake + 3 pledges)
+    assert_eq!(
+        block0.commitment_tx_ids().len(),
+        4,
+        "Genesis should have 1 stake and 3 pledge commitments"
+    );
 
     // Block 1: Genesis treasury + stake commitment
     let stake1_value = consensus_config.stake_value.amount;
@@ -182,75 +188,5 @@ async fn test_treasury_tracking() -> eyre::Result<()> {
     info!("Treasury tracking test completed: all assertions passed");
 
     node.stop().await;
-    Ok(())
-}
-
-/// Test that verifies treasury is correctly initialized from genesis commitments
-#[tokio::test]
-async fn heavy_test_genesis_treasury_calculation() -> eyre::Result<()> {
-    initialize_tracing();
-
-    // Configure test network
-    let config = NodeConfig::testing();
-
-    // Start the node
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("GENESIS", 10)
-        .await;
-
-    // Get the genesis block
-    let genesis_block = node.get_block_by_height(0).await?;
-
-    // Calculate expected treasury from genesis commitments
-    // In test environment with 3 storage submodules:
-    // - 1 stake commitment
-    // - 3 pledge commitments with decay
-
-    let consensus_config = config.consensus_config();
-
-    // Stake value is constant from config
-    let stake_value = consensus_config.stake_value.amount;
-
-    // Calculate pledge values using the same function as production code
-    // Pledge indices are 0, 1, 2 for the 3 pledges
-    let pledge_0_value =
-        CommitmentTransaction::calculate_pledge_value_at_count(&consensus_config, 0);
-    let pledge_1_value =
-        CommitmentTransaction::calculate_pledge_value_at_count(&consensus_config, 1);
-    let pledge_2_value =
-        CommitmentTransaction::calculate_pledge_value_at_count(&consensus_config, 2);
-
-    let expected_treasury = stake_value + pledge_0_value + pledge_1_value + pledge_2_value;
-
-    info!("Genesis block treasury: {}", genesis_block.treasury);
-    info!("Expected treasury: {}", expected_treasury);
-    info!("Stake value: {}", stake_value);
-    info!("Pledge 0 value: {}", pledge_0_value);
-    info!("Pledge 1 value: {}", pledge_1_value);
-    info!("Pledge 2 value: {}", pledge_2_value);
-
-    // Verify treasury exactly matches expected value
-    assert_eq!(
-        genesis_block.treasury, expected_treasury,
-        "Genesis treasury should exactly match the sum of all commitment values"
-    );
-
-    // Get commitment ledger to verify the treasury matches commitment values
-    let commitment_tx_ids = genesis_block.commitment_tx_ids();
-    info!(
-        "Genesis has {} commitment transactions",
-        commitment_tx_ids.len()
-    );
-
-    // In test setup, we expect 4 commitments (1 stake + 3 pledges)
-    assert_eq!(
-        commitment_tx_ids.len(),
-        4,
-        "Genesis should have 1 stake and 3 pledge commitments"
-    );
-
-    // Clean up
-    node.stop().await;
-
     Ok(())
 }

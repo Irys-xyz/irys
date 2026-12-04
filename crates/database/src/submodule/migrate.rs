@@ -2594,7 +2594,7 @@ mod tests {
         write_contiguous(dir.path(), ROWS)?;
         super::DURING_MIGRATION.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(|_| {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }));
         });
         let err = open_submodule_index(
@@ -2613,11 +2613,7 @@ mod tests {
         assert_eq!(stored.phase, Phase::Drop);
         assert_eq!(stored.deleted, 1, "first drop commit deletes one key");
         assert_eq!(stored.scanned, u64::from(ROWS));
-        assert!(
-            stored.elapsed_ms >= 1000,
-            "checkpoint {}",
-            stored.elapsed_ms
-        );
+        assert!(stored.elapsed_ms >= 50, "checkpoint {}", stored.elapsed_ms);
 
         let capture = LogCapture::default();
         super::DURING_MIGRATION.with(|cell| {

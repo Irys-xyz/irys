@@ -63,6 +63,51 @@ struct GossipRequestV2Ref<'a, T> {
     data: &'a T,
 }
 
+/// Lazily pre-serializes a `GossipDataV2` payload at most once across all peer
+/// tasks in a broadcast. Used by `ChunkBroadcastMode::Announce` so the ~350 KiB
+/// JSON chunk body is only allocated if a peer actually lacks the announce route
+/// (404) or is already remembered as lacking it.
+#[derive(Clone, Debug)]
+pub(crate) struct LazyPreserialized {
+    data: Arc<GossipDataV2>,
+    cached: Arc<std::sync::OnceLock<Option<(GossipRoutes, bytes::Bytes)>>>,
+}
+
+impl LazyPreserialized {
+    pub(crate) fn new(data: Arc<GossipDataV2>) -> Self {
+        Self {
+            data,
+            cached: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub(crate) fn get_or_serialize(
+        &self,
+        client: &GossipClient,
+    ) -> Option<(GossipRoutes, bytes::Bytes)> {
+        self.cached
+            .get_or_init(|| client.pre_serialize_for_broadcast(&self.data))
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_preserialized(route: GossipRoutes, body: bytes::Bytes) -> Self {
+        let cached = std::sync::OnceLock::new();
+        let _ = cached.set(Some((route, body)));
+        Self {
+            data: Arc::new(GossipDataV2::Chunk(Arc::new(
+                irys_types::UnpackedChunk::default(),
+            ))),
+            cached: Arc::new(cached),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_serialized(&self) -> bool {
+        self.cached.get().is_some()
+    }
+}
+
 /// Builds the base gossip URL for a given peer address and protocol version,
 /// e.g. `http://<addr>/gossip` for V1 or `http://<addr>/gossip/v2` for V2.
 fn gossip_base_url(addr: &SocketAddr, version: ProtocolVersion) -> String {
@@ -251,6 +296,8 @@ pub struct GossipClient {
     hydrate_pass: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
     /// Peers whose `chunk_announce` route 404'd, until [`ANNOUNCE_UNSUPPORTED_TTL`].
     announce_unsupported: Arc<DashMap<IrysPeerId, std::time::Instant>>,
+    /// Base backoff for rate-limited push/announce retries.
+    push_backpressure_backoff: Duration,
 }
 
 /// What a `/gossip/health` probe learned about a peer.
@@ -387,7 +434,15 @@ impl GossipClient {
             hydrate_cursor: Arc::new(AtomicUsize::new(0)),
             hydrate_pass: Arc::new(tokio::sync::Mutex::new(None)),
             announce_unsupported: Arc::default(),
+            push_backpressure_backoff: PUSH_BACKPRESSURE_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_push_backpressure_backoff(mut self, backoff: Duration) -> Self {
+        self.push_backpressure_backoff = backoff;
+        self
     }
 
     pub fn internal_client(&self) -> &Client {
@@ -1436,7 +1491,7 @@ impl GossipClient {
                 return result;
             }
             let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(PUSH_BACKPRESSURE_BACKOFF.saturating_mul(shift)).await;
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -1927,7 +1982,7 @@ impl GossipClient {
                 return result;
             }
             let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(PUSH_BACKPRESSURE_BACKOFF.saturating_mul(shift)).await;
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -2001,13 +2056,13 @@ impl GossipClient {
         false
     }
 
-    /// Offer an announcement. On 404, remember the peer, then push the body
-    /// only when `push_fallback` carries one.
+    /// Offer an announcement. On 404, remember the peer, then lazily serialize
+    /// and push the body only when `push_fallback` is provided.
     pub(crate) fn send_chunk_announcement_detached(
         &self,
         peer: (&IrysPeerId, &PeerListItem),
         announcement: crate::wire_types::ChunkAnnouncement,
-        push_fallback: Option<(GossipRoutes, bytes::Bytes)>,
+        push_fallback: Option<LazyPreserialized>,
         peer_list: &PeerList,
         cache: Arc<GossipCache>,
         gossip_cache_key: GossipCacheKey,
@@ -2031,10 +2086,19 @@ impl GossipClient {
                                 // The 404 answered the admission above. Settle
                                 // that trial, then push without taking another.
                                 client.circuit_breaker.record_success(&peer_id);
-                                let Some((push_route, push_body)) = push_fallback else {
+                                let Some(lazy_fallback) = push_fallback else {
                                     debug!(
                                         ?peer_id,
                                         "peer lacks the chunk announce route; no body fallback"
+                                    );
+                                    return;
+                                };
+                                let Some((push_route, push_body)) =
+                                    lazy_fallback.get_or_serialize(&client)
+                                else {
+                                    warn!(
+                                        ?peer_id,
+                                        "failed to serialize fallback chunk body after 404"
                                     );
                                     return;
                                 };
@@ -2086,7 +2150,7 @@ impl GossipClient {
                 return outcome;
             }
             let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(PUSH_BACKPRESSURE_BACKOFF.saturating_mul(shift)).await;
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -4649,11 +4713,11 @@ mod tests {
 
         /// Longer than the rate-limit backoff, so a push that takes the last
         /// half-open trial cannot refill that window before the test checks.
-        const PUSH_TRIAL_COOLDOWN: Duration = Duration::from_secs(3);
+        const PUSH_TRIAL_COOLDOWN: Duration = Duration::from_millis(100);
 
         /// Ordinary admission waits out the open cooldown. `begin_probe` does not.
         async fn wait_out_open_cooldown() {
-            tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(500)).await;
+            tokio::time::sleep(PUSH_TRIAL_COOLDOWN + Duration::from_millis(20)).await;
         }
 
         /// Two recovery trials. `begin_probe` spends the first after the open
@@ -4674,6 +4738,7 @@ mod tests {
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
             )
+            .with_push_backpressure_backoff(Duration::from_millis(5))
         }
 
         /// Answers every push with `RateLimited` and counts the requests.
@@ -4944,10 +5009,13 @@ mod tests {
                 tx_offset: irys_types::TxChunkOffset::from(0),
             };
 
+            let lazy = LazyPreserialized::new(Arc::new(GossipDataV2::Chunk(Arc::new(
+                irys_types::UnpackedChunk::default(),
+            ))));
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
                 announcement,
-                Some((GossipRoutes::Chunk, bytes::Bytes::from_static(b"{}"))),
+                Some(lazy.clone()),
                 &peer_list,
                 Arc::clone(&cache),
                 key,
@@ -4956,6 +5024,11 @@ mod tests {
                 Arc::strong_count(&cache) == 1
             })
             .await?;
+
+            assert!(
+                !lazy.is_serialized(),
+                "accepted announcement must not serialize the fallback chunk body"
+            );
 
             let scored = peer_list
                 .get_peer(&peer_id)
@@ -5013,7 +5086,10 @@ mod tests {
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
                 announcement,
-                Some((GossipRoutes::Chunk, bytes::Bytes::from_static(b"{}"))),
+                Some(LazyPreserialized::from_preserialized(
+                    GossipRoutes::Chunk,
+                    bytes::Bytes::from_static(b"{}"),
+                )),
                 &peer_list,
                 Arc::clone(&cache),
                 key,
@@ -5074,7 +5150,10 @@ mod tests {
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
                 announcement,
-                Some((GossipRoutes::Chunk, bytes::Bytes::from_static(b"{}"))),
+                Some(LazyPreserialized::from_preserialized(
+                    GossipRoutes::Chunk,
+                    bytes::Bytes::from_static(b"{}"),
+                )),
                 &peer_list,
                 Arc::clone(&cache),
                 key,
@@ -5254,8 +5333,8 @@ mod tests {
         #[tokio::test]
         async fn test_mock_server_with_delay_functionality() {
             // Test that new_with_delay creates servers with appropriate delays
-            let fast_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 100);
-            let slow_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 2000);
+            let fast_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 20);
+            let slow_server = MockHttpServer::new_with_delay(200, "test", "text/plain", 200);
 
             let client = reqwest::Client::new();
 
@@ -5267,11 +5346,11 @@ mod tests {
 
             assert!(fast_response.is_ok(), "Fast server should respond");
             assert!(
-                fast_duration >= Duration::from_millis(100),
-                "Fast server should have at least 100ms delay"
+                fast_duration >= Duration::from_millis(20),
+                "Fast server should have at least 20ms delay"
             );
             assert!(
-                fast_duration < Duration::from_millis(500),
+                fast_duration < Duration::from_millis(200),
                 "Fast server should respond quickly"
             );
 
@@ -5283,8 +5362,8 @@ mod tests {
 
             assert!(slow_response.is_ok(), "Slow server should respond");
             assert!(
-                slow_duration >= Duration::from_secs(2),
-                "Slow server should have at least 2s delay"
+                slow_duration >= Duration::from_millis(200),
+                "Slow server should have at least 200ms delay"
             );
         }
     }

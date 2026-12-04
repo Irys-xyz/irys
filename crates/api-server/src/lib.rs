@@ -5,8 +5,11 @@ pub mod routes;
 use actix_cors::Cors;
 use actix_web::{
     App, HttpResponse, HttpServer,
-    dev::{HttpServiceFactory, Server},
+    body::{EitherBody, MessageBody},
+    dev::{HttpServiceFactory, Server, ServiceRequest, ServiceResponse},
     error::InternalError,
+    http::header::CONTENT_ENCODING,
+    middleware::{Next, from_fn},
     web::{self, JsonConfig, Redirect},
 };
 use irys_actors::{
@@ -295,7 +298,8 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
         } else {
             app
         };
-        app.wrap(TracingLogger::default())
+        app.wrap(from_fn(reject_compressed_requests))
+            .wrap(TracingLogger::default())
             .wrap(metrics::RequestMetrics)
     })
     .disable_signals()
@@ -438,6 +442,30 @@ pub fn create_listener(addr: SocketAddr) -> eyre::Result<TcpListener> {
 //     }
 // }
 
+/// Rejects HTTP requests that declare any non-`identity` `Content-Encoding`.
+///
+/// Actix's `Json` extractor passes the payload through `Decompress::from_headers`
+/// before enforcing `JsonConfig::limit`, inflating compressed chunks into an
+/// unbounded buffer (allowing a tiny brotli/gzip payload to allocate gigabytes).
+/// Rejecting compressed request bodies here stops decompression before any
+/// extractor polls the body.
+pub async fn reject_compressed_requests(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<EitherBody<impl MessageBody>>, actix_web::Error> {
+    let has_unsupported_encoding = req.headers().get_all(CONTENT_ENCODING).any(|val| {
+        val.to_str()
+            .map(|s| !s.trim().eq_ignore_ascii_case("identity"))
+            .unwrap_or(true)
+    });
+    if has_unsupported_encoding {
+        let resp = HttpResponse::UnsupportedMediaType()
+            .body("Compressed request bodies (Content-Encoding) are not supported");
+        return Ok(req.into_response(resp).map_into_right_body());
+    }
+    Ok(next.call(req).await?.map_into_left_body())
+}
+
 #[cfg(test)]
 mod cors_tests {
     use super::*;
@@ -476,5 +504,51 @@ mod cors_tests {
     #[actix_web::test]
     async fn internal_routes_do_not_allow_cross_origin() {
         assert_eq!(origin_header_for("/internal/blocks").await, None);
+    }
+
+    #[actix_web::test]
+    async fn compressed_request_bodies_are_rejected_before_json_extraction() {
+        use actix_web::http::StatusCode;
+
+        let app = test::init_service(
+            App::new()
+                .app_data(JsonConfig::default().limit(1024))
+                .wrap(from_fn(reject_compressed_requests))
+                .route(
+                    "/echo",
+                    web::post().to(|body: web::Json<serde_json::Value>| async move {
+                        HttpResponse::Ok().json(body.into_inner())
+                    }),
+                ),
+        )
+        .await;
+
+        for encoding in ["br", "BR", "gzip", "deflate", "zstd", "identity, br"] {
+            let req = test::TestRequest::post()
+                .uri("/echo")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .insert_header((header::CONTENT_ENCODING, encoding))
+                .set_payload(vec![0_u8; 32])
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "encoding {encoding:?} must be rejected with 415 before decompression"
+            );
+        }
+
+        // Plain and explicit `identity` requests pass through normally.
+        for maybe_encoding in [None, Some("identity"), Some(" IDENTITY ")] {
+            let mut builder = test::TestRequest::post()
+                .uri("/echo")
+                .insert_header((header::CONTENT_TYPE, "application/json"));
+            if let Some(enc) = maybe_encoding {
+                builder = builder.insert_header((header::CONTENT_ENCODING, enc));
+            }
+            let req = builder.set_payload(r#"{"ok":true}"#).to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
     }
 }

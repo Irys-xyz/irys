@@ -12,15 +12,14 @@ use tracing::debug;
 // Old DataTransactionHeaderV1 structure used in migration modules
 // This is kept for historical migration purposes only
 mod old_structures {
-    use irys_types::{Arbitrary, H256, IrysAddress, IrysSignature, transaction::BoundedFee};
+    use irys_types::{H256, IrysAddress, IrysSignature, transaction::BoundedFee};
     use reth_codecs::Compact;
     use serde::{Deserialize, Serialize};
 
     /// Old DataTransactionHeaderV1 WITH promoted_height field
     /// Used for v1_to_v2 migration - mirrors the structure before promoted_height was removed
-    #[derive(
-        Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Arbitrary, Compact,
-    )]
+    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Compact)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) struct DataTransactionHeaderV1WithPromotedHeight {
         pub id: H256,
         pub anchor: H256,
@@ -44,7 +43,8 @@ mod old_structures {
     }
 
     /// Old DataTransactionHeader enum (with discriminant)
-    #[derive(Clone, Debug, PartialEq, Eq, Arbitrary)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) enum DataTransactionHeaderOld {
         V1(DataTransactionHeaderV1WithPromotedHeight),
     }
@@ -147,13 +147,12 @@ mod old_structures {
 // At V2 the inline header still carries `bundle_format: Option<u64>`; the
 // rename to `metadata_format: u8` is what V2 → V3 performs.
 mod v2_structures {
-    use irys_types::{Arbitrary, H256, IrysAddress, IrysSignature, transaction::BoundedFee};
+    use irys_types::{H256, IrysAddress, IrysSignature, transaction::BoundedFee};
     use reth_codecs::Compact;
     use serde::{Deserialize, Serialize};
 
-    #[derive(
-        Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Arbitrary, Compact,
-    )]
+    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Compact)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) struct DataTransactionHeaderV1WithBundleFormat {
         pub id: H256,
         pub anchor: H256,
@@ -175,7 +174,8 @@ mod v2_structures {
     }
 
     /// V2-on-disk DataTransactionHeader enum wrapper (discriminant + inner).
-    #[derive(Clone, Debug, PartialEq, Eq, Arbitrary)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) enum DataTransactionHeaderV2 {
         V1(DataTransactionHeaderV1WithBundleFormat),
     }
@@ -600,16 +600,45 @@ mod v2_to_v3 {
     }
 }
 
+/// Returns `true` when every table in `ConsensusTables::ALL` and `CacheTables::ALL`
+/// inside `consensus` has zero entries (or does not exist in the environment).
+fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+    use crate::tables::{CacheTables, ConsensusTables};
+    use reth_db::Database as _;
+    use reth_db::mdbx::Error as MdbxError;
+
+    consensus.view(|tx| -> eyre::Result<bool> {
+        for name in ConsensusTables::ALL
+            .iter()
+            .map(ConsensusTables::name)
+            .chain(CacheTables::ALL.iter().map(CacheTables::name))
+        {
+            let table_db = match tx.inner().open_db(Some(name)) {
+                Ok(db) => db,
+                Err(MdbxError::NotFound) => continue,
+                Err(e) => return Err(eyre::eyre!("open table {name}: {e}")),
+            };
+            let stats = tx
+                .inner()
+                .db_stat(table_db.dbi())
+                .map_err(|e| eyre::eyre!("stat table {name}: {e}"))?;
+            if stats.entries() > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?
+}
+
 /// Checks the database schema version on startup and either:
 /// - Migrates forward from V0/V1/V2/V3/V4 through to CURRENT
 /// - Returns an error if either DB version is newer than the binary (rollback not supported)
 /// - No-ops if both versions match
 ///
-/// A consensus database without a version stamp is treated as V0 (the versioning system
-/// didn't exist yet). The V0→V1 transition is purely "add the stamp" — no data
-/// format change — so we unconditionally stamp V1 and then run V1→V2, V2→V3, V3→V4,
-/// V4→V5.
-/// On a truly fresh (empty) database the per-step migrations are no-ops.
+/// An unstamped consensus database with no rows in any consensus or legacy cache table
+/// is treated as brand new and stamped `DatabaseVersion::CURRENT` directly. A non-empty
+/// unstamped consensus database is treated as V0 (the versioning system didn't exist yet):
+/// V0→V1 adds the stamp with no data format change, and then all migrations through V5 run.
 ///
 /// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
 /// The V4→V5 migration clears the data cache tables in the cache env, because from V5 they
@@ -638,17 +667,29 @@ pub fn ensure_db_version_compatible(
     // -- consensus side: drive forward through V1/V2/V3/V4/V5 --
     let raw_consensus = consensus.view(crate::database_schema_version)??;
 
-    // No version stamp → V0 database (or brand-new). Stamp V1 so the
-    // migration chain below handles it uniformly.
+    // No version stamp → brand-new empty DB can be stamped CURRENT directly;
+    // non-empty unstamped DB is V0, so stamp V1 and run the migration chain.
     let raw = match raw_consensus {
         Some(v) => v,
         None => {
-            debug!("No consensus DB version stamp found — treating as V0, stamping V1.");
-            consensus.update_eyre(|tx| {
-                crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
-                Ok(())
-            })?;
-            DatabaseVersion::V1 as u32
+            if is_consensus_db_empty(consensus)? {
+                debug!(
+                    "Empty unstamped consensus DB — stamping CURRENT (V{}).",
+                    DatabaseVersion::CURRENT as u32
+                );
+                consensus.update_eyre(|tx| {
+                    crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                    Ok(())
+                })?;
+                DatabaseVersion::CURRENT as u32
+            } else {
+                debug!("No consensus DB version stamp found — treating as V0, stamping V1.");
+                consensus.update_eyre(|tx| {
+                    crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
+                    Ok(())
+                })?;
+                DatabaseVersion::V1 as u32
+            }
         }
     };
 
@@ -919,24 +960,22 @@ mod v3_to_v4 {
                             bytes = bytes.saturating_add(row_bytes);
                             out.push(row);
                         }
-                        Some(Err(e)) => return Err(e.into()),
+                        Some(Err(error)) => return Err(error.into()),
                         None => break,
                     }
                 }
                 Ok(out)
             });
             let batch = match batch_result {
-                Ok(b) => b,
-                Err(e) => {
+                Ok(batch) => batch,
+                Err(error) if is_table_open_error(&error) => {
                     // If the table doesn't exist in this DB (e.g. a fresh consensus DB
                     // opened with ConsensusTables::ALL that never had cache tables),
                     // treat it as empty and stop.
-                    if is_table_open_error(&e) {
-                        debug!(table = T::NAME, "table not found in consensus DB, skipping");
-                        break;
-                    }
-                    return Err(e);
+                    debug!(table = T::NAME, "table not found in consensus DB, skipping");
+                    break;
                 }
+                Err(error) => return Err(error),
             };
             if batch.is_empty() {
                 break;
@@ -987,14 +1026,12 @@ mod v3_to_v4 {
                 .collect::<eyre::Result<Vec<_>>>()
         });
         let all_rows = match all_rows_result {
-            Ok(r) => r,
-            Err(e) => {
-                if is_table_open_error(&e) {
-                    debug!(table = T::NAME, "table not found in consensus DB, skipping");
-                    return Ok(0);
-                }
-                return Err(e);
+            Ok(rows) => rows,
+            Err(error) if is_table_open_error(&error) => {
+                debug!(table = T::NAME, "table not found in consensus DB, skipping");
+                return Ok(0);
             }
+            Err(error) => return Err(error),
         };
         let total = all_rows.len();
         if total == 0 {
@@ -1020,7 +1057,7 @@ mod v3_to_v4 {
             tx.clear::<T>()?;
             Ok(())
         }) {
-            Err(e) if is_table_open_error(&e) => Ok(()),
+            Err(error) if is_table_open_error(&error) => Ok(()),
             other => other,
         }
     }
@@ -1028,10 +1065,10 @@ mod v3_to_v4 {
     /// True when MDBX reports the named table was never created in this env.
     /// Other `DatabaseError::Open` causes (corruption, map full, …) must fail
     /// the migration, not skip the table and stamp V4.
-    pub(super) fn is_table_open_error(e: &eyre::Error) -> bool {
-        e.chain().any(|cause| {
-            cause.downcast_ref::<DatabaseError>().is_some_and(|db_err| {
-                matches!(db_err, DatabaseError::Open(info) if *info == MdbxError::NotFound.into())
+    pub(super) fn is_table_open_error(error: &eyre::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.downcast_ref::<DatabaseError>().is_some_and(|database_error| {
+                matches!(database_error, DatabaseError::Open(info) if *info == MdbxError::NotFound.into())
             })
         })
     }
@@ -1760,6 +1797,44 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_unstamped_db_stamps_current_directly() {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::migration::ensure_db_version_compatible;
+
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().unwrap(),
+        )
+        .unwrap();
+        let (cache, _cache_dir) = open_test_cache_db();
+        cache
+            .update_eyre(|tx| {
+                crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let consensus_txid_before = db.view(|tx| tx.inner().id()).unwrap().unwrap();
+        let cache_txid_before = cache.view(|tx| tx.inner().id()).unwrap().unwrap();
+
+        ensure_db_version_compatible(&db, &cache).unwrap();
+
+        let consensus_txid_after = db.view(|tx| tx.inner().id()).unwrap().unwrap();
+        let cache_txid_after = cache.view(|tx| tx.inner().id()).unwrap().unwrap();
+
+        let version = db
+            .view(|tx| crate::database_schema_version(tx).unwrap())
+            .unwrap();
+        assert_eq!(version, Some(DatabaseVersion::CURRENT as u32));
+        // Direct stamp performs exactly one write txn on consensus (V4) rather
+        // than running V1 -> V2 -> V3 -> V4 (multiple write txns + cache rewrite).
+        assert_eq!(consensus_txid_after, consensus_txid_before + 1);
+        assert_eq!(cache_txid_after, cache_txid_before);
+    }
+
+    #[test]
     fn test_unstamped_db_with_data_migrates_to_current() {
         use crate::db::IrysDatabaseExt as _;
         use crate::migration::ensure_db_version_compatible;
@@ -2295,7 +2370,7 @@ mod tests {
         }
 
         #[test]
-        fn is_table_open_error_matches_mdbx_not_found_only() {
+        fn table_open_error_matches_not_found_only() {
             use reth_db::mdbx::Error as MdbxError;
 
             let not_found = eyre::Error::from(DatabaseError::Open(MdbxError::NotFound.into()));
@@ -2306,6 +2381,59 @@ mod tests {
 
             let decode = eyre::Error::from(DatabaseError::Decode);
             assert!(!super::super::v3_to_v4::is_table_open_error(&decode));
+        }
+
+        #[test]
+        fn unstamped_consensus_with_legacy_cache_rows_migrates_before_v5_clear() {
+            use crate::db_cache::{CachedIngressLeaf, CachedIngressLeafKey};
+            use crate::tables::CachedIngressLeaves;
+
+            let (consensus, cache, _c, _k) = open_v3_pair();
+            let key = CachedIngressLeafKey {
+                data_commitment: irys_types::DataCommitment(irys_types::H256::from([9_u8; 32])),
+                address: irys_types::IrysAddress::from([8_u8; 20]),
+            };
+            let leaf = CachedIngressLeaf {
+                tx_offset: 0.into(),
+                ingress_data_hash: irys_types::H256::from([7_u8; 32]),
+            };
+            // Leave consensus unstamped with empty consensus tables, but seed one
+            // legacy cache row in the consensus env.
+            consensus
+                .update_eyre(|tx| {
+                    tx.put::<CachedIngressLeaves>(key, leaf)?;
+                    Ok(())
+                })
+                .unwrap();
+
+            assert!(
+                !super::super::is_consensus_db_empty(&consensus).unwrap(),
+                "legacy cache rows in consensus env must prevent skipping V0→V4 migration"
+            );
+
+            ensure_db_version_compatible(&consensus, &cache).unwrap();
+
+            let cache_count = cache
+                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cache_count, 0,
+                "V5 must clear the legacy row after V3 to V4 migrates it into the cache DB"
+            );
+            let remaining = consensus
+                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .unwrap()
+                .unwrap();
+            assert_eq!(remaining, 0, "consensus env cache table must be cleared");
+            let consensus_version = consensus
+                .view(|tx| crate::database_schema_version(tx).unwrap())
+                .unwrap();
+            let cache_version = cache
+                .view(|tx| crate::cache_database_schema_version(tx).unwrap())
+                .unwrap();
+            assert_eq!(consensus_version, Some(DatabaseVersion::CURRENT as u32));
+            assert_eq!(cache_version, Some(DatabaseVersion::CURRENT as u32));
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::{Arbitrary, IrysAddress};
+use crate::IrysAddress;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
 use reth_db::DatabaseError;
@@ -11,18 +11,9 @@ use reth_db_api::table::{Decode, Encode};
 /// It can be created from an address, but it is strictly forbidden to convert it back or access
 ///  the inner address to avoid the temptation to use those types interchangeably.
 #[derive(
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    serde::Serialize,
-    serde::Deserialize,
-    Arbitrary,
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[serde(transparent)]
 #[repr(transparent)]
 pub struct IrysPeerId(IrysAddress);

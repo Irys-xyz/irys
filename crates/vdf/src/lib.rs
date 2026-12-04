@@ -4,12 +4,11 @@
 use eyre::Context as _;
 use irys_types::block_production::Seed;
 use irys_types::{H256, H256List, U256, VDFLimiterInfo, VdfConfig};
-use openssl::sha;
 use rayon::prelude::*;
 use sha2::compress256;
 use sha2::digest::generic_array::GenericArray;
 use sha2::digest::typenum::U64;
-use std::time::Duration;
+use sha2::{Digest as _, Sha256};
 
 pub mod metrics;
 #[cfg(target_arch = "x86_64")]
@@ -23,6 +22,7 @@ pub use vdf_utils::{
     ReanchorReceiver, ReanchorRequest, ReanchorSignals, VdfFastForwardSender,
     VdfFastForwardStopped, VdfReanchorGenerationChanged, VdfReanchorSender, fast_forward_channel,
     first_divergent_boundary, reanchor_channel, reorg_crossed_divergent_boundary,
+    tip_child_reset_seed,
 };
 
 const SHA256_IV: [u32; 8] = [
@@ -231,10 +231,10 @@ pub fn vdf_sha_verification(
         local_salt.to_little_endian(salt_bytes.as_mut());
 
         for _ in 0..num_iterations_per_checkpoint {
-            let mut hasher = sha::Sha256::new();
+            let mut hasher = Sha256::new();
             hasher.update(salt_bytes.as_bytes());
             hasher.update(local_seed.as_bytes());
-            local_seed = H256::from(hasher.finish());
+            local_seed = H256(hasher.finalize().into());
         }
 
         checkpoints[checkpoint_idx] = local_seed;
@@ -276,10 +276,10 @@ pub fn warn_mismatches(a: &H256List, b: &H256List) {
 /// calculating checkpoints after the reset.
 pub fn apply_reset_seed(seed: H256, reset_seed: H256) -> H256 {
     // Merge the current seed with the SHA256 has of the block hash.
-    let mut hasher = sha::Sha256::new();
+    let mut hasher = Sha256::new();
     hasher.update(seed.as_bytes());
     hasher.update(reset_seed.as_bytes());
-    H256::from(hasher.finish())
+    H256(hasher.finalize().into())
 }
 
 /// Build a rayon thread pool for VDF and prevalidation parallel work, sized
@@ -418,6 +418,32 @@ pub fn last_step_checkpoints_is_valid(
     }
 }
 
+/// Computes one VDF step into a caller-provided `checkpoints` slice, applying
+/// reset-seed entropy when `step - 1` is a positive reset boundary.
+pub fn compute_step_into(
+    config: &VdfConfig,
+    step: u64,
+    input_seed: H256,
+    reset_seed: H256,
+    checkpoints: &mut [H256],
+) -> H256 {
+    let prev_step = step.saturating_sub(1);
+    let salt = U256::from(step_number_to_salt_number(config, prev_step));
+    let mut seed = input_seed;
+    let rf = config.reset_frequency as u64;
+    if rf > 0 && prev_step > 0 && prev_step.is_multiple_of(rf) {
+        seed = apply_reset_seed(seed, reset_seed);
+    }
+    vdf_sha(
+        salt,
+        &mut seed,
+        config.num_checkpoints_in_vdf_step,
+        config.num_iterations_per_checkpoint(),
+        checkpoints,
+    );
+    seed
+}
+
 /// Computes VDF checkpoints for a given step, applying reset-seed entropy when at a reset boundary.
 ///
 /// Returns `(final_seed, checkpoints)`.
@@ -427,19 +453,8 @@ pub fn compute_step_checkpoints(
     input_seed: H256,
     reset_seed: H256,
 ) -> (H256, Vec<H256>) {
-    let salt = U256::from(step_number_to_salt_number(config, step.saturating_sub(1)));
-    let mut seed = input_seed;
-    if step > 1 && (step - 1).is_multiple_of(config.reset_frequency as u64) {
-        seed = apply_reset_seed(seed, reset_seed);
-    }
     let mut checkpoints = vec![H256::default(); config.num_checkpoints_in_vdf_step];
-    vdf_sha(
-        salt,
-        &mut seed,
-        config.num_checkpoints_in_vdf_step,
-        config.num_iterations_per_checkpoint(),
-        &mut checkpoints,
-    );
+    let seed = compute_step_into(config, step, input_seed, reset_seed, &mut checkpoints);
     (seed, checkpoints)
 }
 
@@ -460,6 +475,12 @@ pub const fn step_number_to_salt_number(config: &VdfConfig, step_number: u64) ->
 pub struct VdfStep {
     pub step: H256,
     pub global_step_number: u64,
+    /// Raw (pre-reset) output of `global_step_number - 1`; checked against the local buffer tail.
+    pub prev_step: H256,
+    /// Reset seed folded at `global_step_number - 1` when it is a positive reset boundary.
+    pub reset_seed: Option<H256>,
+    /// `true` if locally SHA-verified; `false` for trusted-sync imports (excluded from fast path).
+    pub verified: bool,
     /// The re-anchor generation this step was validated under (stamped by
     /// [`vdf_utils::VdfFastForwardSender`]). `run_vdf` drops a step whose
     /// generation is older than the buffer's current one: it predates an
@@ -471,12 +492,12 @@ pub struct VdfStep {
 pub trait MiningBroadcaster {
     fn broadcast(&self, seed: Seed, checkpoints: H256List, global_step: u64);
 
-    /// Signal that the VDF seed buffer was re-anchored in place after a deep
-    /// reorg (values rewritten, step counter unchanged — see
-    /// [`state::VdfState::reanchor_seeds`]). Miners must discard any recall-range
-    /// rotation derived from the pre-heal (poisoned) seeds and rebuild it from
-    /// the healed buffer; a value-only rewrite leaves the step *numbers*
-    /// consecutive, so the gap-driven reconstruction never triggers on its own.
+    /// Signal that the VDF seed buffer was re-anchored or repaired in place
+    /// (after a shallow/deep reorg or free-run tail recompute — see
+    /// [`state::VdfState::reanchor_seeds_to`]). Miners must discard any
+    /// recall-range rotation derived from the pre-heal seeds and rebuild it
+    /// from the healed buffer: seeds may change in place without a step gap,
+    /// and when `c_step > live_step` the step counter may advance monotonically.
     fn broadcast_reanchored(&self);
 }
 
@@ -485,10 +506,11 @@ pub trait MiningBroadcaster {
 /// This function may not accurately provide an iteration count for tests, or when many VDF threads are run at the same time
 /// to calibrate that, run multiple instances of this function at the same time and take the lowest value
 /// (this is particularly notable on Heterogenous CPUs, with some higher and some lower performance cores)
+#[cfg(any(test, feature = "test-utils"))]
 pub fn calibrate_vdf(runs: u64) -> u64 {
     // let precision_perc = 0.05;
     let mut config = irys_types::NodeConfig::testing().vdf();
-    let target_secs = Duration::from_secs(1).as_secs_f64();
+    let target_secs = std::time::Duration::from_secs(1).as_secs_f64();
 
     let mut seed: H256 = H256::zero();
     let mut checkpoints: Vec<H256> = vec![H256::default(); config.num_checkpoints_in_vdf_step];

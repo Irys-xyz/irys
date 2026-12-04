@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 const RESIZE_JOURNAL: &str = "partition_resize.json";
 
+fn resize_journal_path(config: &Config, path: &Path) -> PathBuf {
+    submodule_dir(config, path).join(RESIZE_JOURNAL)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResizeJournal {
@@ -18,7 +22,7 @@ pub(super) struct ResizeJournal {
 }
 
 impl ResizeJournal {
-    fn new(state: &PartitionResizeState, chain_id: u64) -> Self {
+    pub(super) fn new(state: &PartitionResizeState, chain_id: u64) -> Self {
         Self {
             version: 1,
             chain_id,
@@ -29,7 +33,7 @@ impl ResizeJournal {
         }
     }
 
-    fn validate(&self, config: &Config) -> Result<()> {
+    pub(super) fn validate(&self, config: &Config) -> Result<()> {
         ensure!(
             self.version == 1,
             "unsupported partition resize journal version"
@@ -156,12 +160,7 @@ impl StorageModule {
             .submodules
             .first_key_value()
             .ok_or_eyre("module has no submodules")?;
-        Ok(self
-            .config
-            .node_config
-            .base_directory
-            .join(&submodule.path)
-            .join(RESIZE_JOURNAL))
+        Ok(resize_journal_path(&self.config, &submodule.path))
     }
 
     pub(super) fn read_resize_journal(
@@ -173,11 +172,7 @@ impl StorageModule {
             .iter()
             .min_by_key(|(range, _)| *range.start())
             .ok_or_eyre("module has no submodules")?;
-        let path = config
-            .node_config
-            .base_directory
-            .join(path)
-            .join(RESIZE_JOURNAL);
+        let path = resize_journal_path(config, path);
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -309,7 +304,8 @@ impl StorageModule {
             let keep = chunks
                 .saturating_sub(u64::from(range.start().0))
                 .min(u64::from(range.end().0) - u64::from(range.start().0) + 1);
-            let file = submodule.file.lock().unwrap();
+            let _exclusive = submodule.file.lock().unwrap();
+            let file = submodule.file.file();
             let length = keep
                 .checked_mul(chunk_size)
                 .ok_or_eyre("partition byte length overflow")?;
@@ -471,6 +467,63 @@ mod tests {
                 ledger_chunk_offset_ie!(4, 8)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_module_opened_after_finalized_resize_allocates_only_resized_prefix() -> Result<()> {
+        let dir = TempDirBuilder::new()
+            .prefix("partition_resize_fresh")
+            .build();
+        let mut node = NodeConfig::testing();
+        node.base_directory = dir.path().to_path_buf();
+        let c = node.consensus.get_mut();
+        c.chunk_size = 32;
+        c.num_chunks_in_partition = 10;
+        c.hardforks.fission = Some(Fission {
+            activation_timestamp: UnixTimestamp::from_secs(0),
+            partition_chunks: 4,
+            recall_chunks: 1,
+            target_ingress_bytes_per_second: 1,
+            minimum_partition_ids: 0,
+        });
+        let config = Config::new_with_random_peer_id(node);
+        let state = PartitionResizeState {
+            params: config.consensus.hardforks.fission.unwrap(),
+            activation_height: config.consensus.epoch.num_blocks_in_epoch,
+            activation_hash: H256::repeat_byte(7),
+            sampling_origin: 2,
+            preserved_id_floor: 3,
+            reference_partition_chunks: 10,
+        };
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 2), "a".into()),
+                (partition_chunk_offset_ii!(3, 6), "b".into()),
+                (partition_chunk_offset_ii!(7, 9), "c".into()),
+            ],
+        };
+        let module = StorageModule::new_with_finalized_resize(&info, &config, Some(state))?;
+        assert_eq!(module.partition_chunks(), 4);
+        assert_eq!(
+            module.get_intervals(ChunkType::Uninitialized),
+            vec![partition_chunk_offset_ii!(0, 3)]
+        );
+        assert!(dir.path().join("a").join(RESIZE_JOURNAL).exists());
+        for (path, length) in [("a", 96), ("b", 32), ("c", 0)] {
+            assert_eq!(
+                fs::metadata(dir.path().join(path).join("chunks.dat"))?.len(),
+                length
+            );
+        }
+        // Finalizing again is a no-op; a conflicting activation is rejected.
+        assert!(!module.finalize_partition_resize(&state)?);
+        drop(module);
+        let mut other = state;
+        other.activation_hash = H256::repeat_byte(8);
+        assert!(StorageModule::new_with_finalized_resize(&info, &config, Some(other)).is_err());
         Ok(())
     }
 }

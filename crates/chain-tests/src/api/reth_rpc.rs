@@ -19,7 +19,7 @@ async fn reth_rpc_call(url: &str, method: &str, params: Value) -> eyre::Result<V
 /// With the `debug` namespace on, the Reth HTTP RPC serves the read and trace
 /// methods and does not serve the methods that change node state.
 #[test_log::test(tokio::test)]
-async fn heavy_reth_rpc_debug_namespace_serves_only_allowed_methods() -> eyre::Result<()> {
+async fn reth_rpc_debug_namespace_serves_only_allowed_methods() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
     config.reth.rpc_args = vec!["--http.api=eth,debug".to_string()];
     let node = IrysNodeTest::new_genesis(config).start().await;

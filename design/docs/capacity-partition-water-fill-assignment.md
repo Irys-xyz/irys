@@ -313,7 +313,7 @@ semantics (`commitment_v2.rs:166`), and Sybil identities defeat it regardless.
 ## Testing
 
 Alongside `unique_addresses_per_slot_test` and `partitions_assignment_determinism_test` in
-`crates/actors/tests/epoch_snapshot_tests.rs`:
+`crates/actors/tests/integration/epoch_snapshot_tests.rs`:
 
 The uncontended identity is the property most worth spending test effort on, since the deployment
 argument rests on it.
@@ -399,7 +399,7 @@ Resolve before implementation:
 4. **Interaction with the one-epoch assignment lag.** Backfill runs before minting and assignment, so
    a pledge assigned at epoch N cannot enter a data slot until N+1. Confirm water-filling does not
    extend that lag for newcomers in a way that delays replica-set growth beyond the current behavior.
-5. **Existing test fixtures.** Identify which tests in `crates/actors/tests/epoch_snapshot_tests.rs`
+5. **Existing test fixtures.** Identify which tests in `crates/actors/tests/integration/epoch_snapshot_tests.rs`
    and `crates/chain-tests` run a contended epoch and assert on the resulting distribution. Uncontended
    fixtures need no change.
 6. **Over-pledged collateral.** A deep holder's pledges stay active with `partition_hash: None`,

@@ -2111,9 +2111,11 @@ impl DataSyncServiceInner {
 }
 
 fn storage_module_has_entropy(storage_module: &StorageModule) -> bool {
+    let limit = storage_module.partition_chunks();
     storage_module
         .label_runs()
         .iter()
+        .take_while(|(interval, _)| u64::from(*interval.start()) < limit)
         .any(|(_, chunk_type)| *chunk_type == ChunkType::Entropy)
 }
 
@@ -2121,9 +2123,11 @@ fn storage_module_has_entropy_at_or_below(
     storage_module: &StorageModule,
     max_offset: PartitionChunkOffset,
 ) -> bool {
+    let limit = storage_module.partition_chunks();
     storage_module
         .label_runs()
         .iter()
+        .take_while(|(interval, _)| u64::from(*interval.start()) < limit)
         .any(|(interval, chunk_type)| {
             *chunk_type == ChunkType::Entropy && *interval.start() <= *max_offset
         })
@@ -2147,6 +2151,13 @@ fn push_residual_root(
 /// come first. A span wider than the remaining budget contributes only its
 /// prefix, never one step per chunk.
 fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>, Vec<u32>) {
+    let Some(last_valid) = storage_module
+        .partition_chunks()
+        .checked_sub(1)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+    else {
+        return (Vec::new(), Vec::new());
+    };
     let intervals = storage_module.label_runs();
     let mut low = Vec::new();
     let mut high = Vec::new();
@@ -2156,11 +2167,14 @@ fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>,
         if sampled >= MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN {
             break;
         }
+        let start = *interval.start();
+        if start > last_valid {
+            break;
+        }
         if *chunk_type != ChunkType::Entropy {
             continue;
         }
-        let start = *interval.start();
-        let end = *interval.end();
+        let end = (*interval.end()).min(last_valid);
         if start < threshold {
             let low_end = end.min(threshold - 1);
             sampled = take_offset_prefix(start, low_end, sampled, &mut low);
@@ -2682,7 +2696,7 @@ mod storage_module_lookup_tests {
     #[test]
     fn storage_module_by_id_ignores_vec_index() {
         let tmp = TempDirBuilder::new().with_tracing().build();
-        // Mimic map_storage_modules_to_partition_assignments order:
+        // Mimic the drive verdict placement order (ledger priority):
         // Publish(id=0), Submit(id=1), OneYear(id=7), ThirtyDay(id=6).
         let modules = vec![
             test_sm(0, Some(DataLedger::Publish.into()), tmp.path()),
@@ -5614,5 +5628,56 @@ mod assignment_follow_tests {
             "an untracked body sends no result"
         );
         assert!(matches!(t.state(offset).0, ChunkRequestState::Pending));
+    }
+
+    #[test]
+    fn entropy_helpers_ignore_tail_past_logical_partition_chunks() -> eyre::Result<()> {
+        use super::{
+            sample_residual_entropy_offsets, storage_module_has_entropy,
+            storage_module_has_entropy_at_or_below,
+        };
+        use irys_domain::ChunkType;
+        use irys_types::NodeConfig;
+
+        let dir = TempDirBuilder::new().prefix("sync_fission_clamp").build();
+        let mut node = NodeConfig::testing();
+        node.base_directory = dir.path().to_path_buf();
+        node.consensus.get_mut().chunk_size = 32;
+        node.consensus.get_mut().num_chunks_in_partition = 8;
+        let config = Config::new_with_random_peer_id(node);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![(partition_chunk_offset_ie!(0, 8), "hdd0".into())],
+        };
+        let sm = StorageModule::new(&info, &config)?;
+        // Only offsets 4..8 hold Entropy; offsets 0..4 hold Data.
+        for offset in 0..4_u32 {
+            assert!(sm.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![1; 32],
+                ChunkType::Data,
+            ));
+        }
+        for offset in 4..8_u32 {
+            assert!(sm.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![2; 32],
+                ChunkType::Entropy,
+            ));
+        }
+        sm.force_sync_pending_chunks()?;
+        assert!(storage_module_has_entropy(&sm));
+        assert_eq!(sample_residual_entropy_offsets(&sm).0, vec![4, 5, 6, 7]);
+
+        // After logical Fission shrink to 4 chunks, the tail 4..8 is hidden.
+        sm.set_partition_chunks(4)?;
+        assert!(!storage_module_has_entropy(&sm));
+        assert!(!storage_module_has_entropy_at_or_below(
+            &sm,
+            PartitionChunkOffset::from(7)
+        ));
+        assert_eq!(sample_residual_entropy_offsets(&sm), (vec![], vec![]));
+        Ok(())
     }
 }

@@ -172,8 +172,8 @@ pub mod v1 {
 
 pub mod v2 {
     use crate::{
-        BlockBody, BlockHash, ChunkKey, CommitmentTransaction, DataTransactionHeader,
-        GossipCacheKey, H256, IngressProof, IrysBlockHeader, UnpackedChunk,
+        BlockBody, BlockHash, ChunkKey, CommitmentTransaction, DataTransactionHeader, DataTreeRoot,
+        GossipCacheKey, H256, IngressProof, IrysBlockHeader, TxChunkOffset, UnpackedChunk,
     };
     use alloy_primitives::B256;
     use reth_ethereum_primitives::Block;
@@ -181,6 +181,50 @@ pub mod v2 {
     use serde::{Deserialize, Serialize};
     use std::fmt::Debug;
     use std::sync::Arc;
+
+    /// Lightweight metadata for announcing a cached chunk without loading its
+    /// body into memory.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChunkAnnouncement {
+        pub data_tree_root: DataTreeRoot,
+        pub data_size: u64,
+        pub tx_offset: TxChunkOffset,
+    }
+
+    impl From<&UnpackedChunk> for ChunkAnnouncement {
+        fn from(chunk: &UnpackedChunk) -> Self {
+            Self {
+                data_tree_root: chunk.data_tree_root,
+                data_size: chunk.data_size,
+                tx_offset: chunk.tx_offset,
+            }
+        }
+    }
+
+    /// Internal payload carried across the gossip broadcast channel.
+    ///
+    /// Wire responses and pushes still use [`GossipDataV2`]; `ChunkAnnouncement`
+    /// exists only so callers like cache re-announcement can advertise a held
+    /// chunk from index metadata without reading the 256 KiB chunk body.
+    #[derive(Clone, Debug)]
+    pub enum GossipBroadcastDataV2 {
+        Data(GossipDataV2),
+        ChunkAnnouncement(ChunkAnnouncement),
+    }
+
+    impl GossipBroadcastDataV2 {
+        pub fn data_type_and_id(&self) -> String {
+            match self {
+                Self::Data(data) => data.data_type_and_id(),
+                Self::ChunkAnnouncement(ann) => {
+                    format!(
+                        "chunk announcement {} offset {} ({})",
+                        ann.data_tree_root, ann.tx_offset, ann.data_size
+                    )
+                }
+            }
+        }
+    }
 
     /// How a chunk re-broadcast reaches peers. Only chunk data reads it.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,7 +244,7 @@ pub mod v2 {
     #[derive(Clone, Debug)]
     pub struct GossipBroadcastMessageV2 {
         pub key: GossipCacheKey,
-        pub data: GossipDataV2,
+        pub data: GossipBroadcastDataV2,
         pub chunk_mode: ChunkBroadcastMode,
     }
 
@@ -208,8 +252,27 @@ pub mod v2 {
         pub fn new(key: GossipCacheKey, data: GossipDataV2) -> Self {
             Self {
                 key,
-                data,
+                data: GossipBroadcastDataV2::Data(data),
                 chunk_mode: ChunkBroadcastMode::Push,
+            }
+        }
+
+        pub fn chunk_announcement(
+            announcement: ChunkAnnouncement,
+            geometry: &irys_data_tree::Geometry,
+        ) -> Self {
+            let data_commitment = crate::data_tree::data_commitment(
+                geometry,
+                announcement.data_tree_root,
+                announcement.data_size,
+            );
+            Self {
+                key: GossipCacheKey::Chunk(crate::data_tree::chunk_key(
+                    data_commitment,
+                    announcement.tx_offset,
+                )),
+                data: GossipBroadcastDataV2::ChunkAnnouncement(announcement),
+                chunk_mode: ChunkBroadcastMode::AnnounceOnly,
             }
         }
 

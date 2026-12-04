@@ -8,15 +8,15 @@ use irys_types::{
 };
 use tracing::info;
 
-/// Tests that publish ledger slots expire when publish_ledger_epoch_length is configured.
-/// Verifies:
-/// - Perm data is posted and promoted before expiry
-/// - After epoch_length epochs, perm slots are marked expired
-/// - No fee distribution shadow transactions are generated for perm expiry
-/// - Expired perm partitions are reassigned to non-expired slots via backfill
-/// - User balance is unchanged by perm expiry (no fees or refunds)
+/// Tests the full Publish ledger expiry & recycling lifecycle:
+/// - Data (`tx1`) is posted and promoted to Publish before expiry
+/// - One epoch before the boundary (`pre_expiry_epoch`), slot 0 is NOT expired (off-by-one guard)
+/// - At the exact `expiry_epoch`, perm slots are marked expired
+/// - No `TermFeeReward` shadow txs are generated for perm expiry, and user balance is unchanged
+/// - Expired perm partitions are removed from original slots and reassigned to non-expired slots
+/// - New data (`tx2`) posted after expiry is promoted into a recycled Publish partition
 #[test_log::test(tokio::test)]
-async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
+async fn perm_partition_recycle_and_reuse() -> eyre::Result<()> {
     const CHUNK_SIZE: u64 = 32;
     const DATA_SIZE: usize = 64; // 2 chunks — enough to trigger slot allocation at epoch boundary
     const BLOCKS_PER_EPOCH: u64 = 3;
@@ -30,9 +30,15 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;
     config.consensus.get_mut().num_chunks_in_partition = 4;
     config.consensus.get_mut().num_chunks_in_recall_range = 1;
+    // 1 partition per slot makes recycling deterministic: each expired slot yields exactly
+    // 1 capacity partition, and each new Publish slot needs exactly 1. Publish is processed
+    // first in backfill, so the expired partition must land back in Publish.
+    config.consensus.get_mut().num_partitions_per_slot = irys_types::ReplicaCount::new(1);
     config.consensus.get_mut().epoch.num_blocks_in_epoch = BLOCKS_PER_EPOCH;
     config.consensus.get_mut().epoch.publish_ledger_epoch_length =
         Some(PUBLISH_LEDGER_EPOCH_LENGTH);
+    // Set Submit epoch length very high so Submit expiry doesn't interfere
+    config.consensus.get_mut().epoch.submit_ledger_epoch_length = 100;
 
     let signer = IrysSigner::random_signer(&config.consensus_config());
     config.consensus.extend_genesis_accounts(vec![(
@@ -44,29 +50,29 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
     )]);
 
     let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("perm_expiry_test", 30)
+        .start_and_wait_for_packing("perm_recycle_test", 30)
         .await;
 
+    // ========== Phase 1: Post initial data and promote to Publish ==========
     let anchor = node.get_block_by_height(0).await?.block_hash;
 
-    // Post a transaction to the Submit ledger
-    let tx = node
+    let tx1 = node
         .post_data_tx(anchor, vec![1_u8; DATA_SIZE], &signer)
         .await;
-    node.wait_for_mempool(tx.header.id, 10).await?;
+    node.wait_for_mempool(tx1.header.id, 10).await?;
+    node.upload_chunks(&tx1).await?;
 
-    // Upload chunks to trigger promotion to Publish
-    node.upload_chunks(&tx).await?;
-
-    // Mine a block to confirm tx in submit ledger, triggering ingress proof generation
+    // Mine a block to confirm tx1 in submit ledger, triggering ingress proof generation
     node.mine_block().await?;
-    node.wait_for_ingress_proofs_no_mining(vec![tx.header.id], 20)
+    node.wait_for_ingress_proofs_no_mining(vec![tx1.header.id], 20)
         .await?;
 
-    // Mine another block to promote from submit to publish
+    // Mine another block to promote tx1 to Publish.
     node.mine_block().await?;
+    node.wait_for_promotion(&tx1.header.id, 20).await?;
+    info!("tx1 promoted to Publish");
 
-    // Capture balance before expiry mining
+    // Capture user balance before expiry mining
     let pre_expiry_height = node.get_canonical_chain_height().await;
     let pre_expiry_block = node.get_block_by_height(pre_expiry_height).await?;
     let pre_expiry_balance = node
@@ -74,11 +80,10 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
         .await;
     info!("User balance before expiry mining: {}", pre_expiry_balance);
 
-    // Mine to first epoch boundary to trigger additional slot allocation
+    // Mine to first epoch boundary -> triggers slot allocation (need 2+ Publish slots)
     let (_, epoch_height) = node.mine_until_next_epoch().await?;
     info!("Reached first epoch boundary at height {}", epoch_height);
 
-    // Verify we have 2+ perm slots (last-slot protection prevents single-slot expiry)
     let snapshot = node.get_canonical_epoch_snapshot();
     let perm_slots = snapshot.ledgers.get_slots(DataLedger::Publish);
     assert!(
@@ -86,41 +91,57 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
         "Expected 2+ perm slots after epoch boundary, got {}",
         perm_slots.len()
     );
-
-    // Derive expiry target from observed state
     let slot0_last_height = perm_slots[0].last_height;
     let min_blocks = PUBLISH_LEDGER_EPOCH_LENGTH * BLOCKS_PER_EPOCH;
     let earliest_expiry = min_blocks + slot0_last_height;
-    // Round up to epoch boundary
     let target_height = earliest_expiry.div_ceil(BLOCKS_PER_EPOCH) * BLOCKS_PER_EPOCH;
+    let pre_expiry_epoch = target_height - BLOCKS_PER_EPOCH;
     info!(
-        "Slot 0 last_height={}, min_blocks={}, target expiry height={}",
-        slot0_last_height, min_blocks, target_height
+        "earliest_expiry={}, target_height={}, pre_expiry_epoch={}",
+        earliest_expiry, target_height, pre_expiry_epoch
     );
 
-    // Mine to expiry target
+    // ========== Phase 1b: Exact-boundary check (pre_expiry_epoch must NOT be expired) ==========
+    let current_height = node.get_canonical_chain_height().await;
+    for _ in current_height..pre_expiry_epoch {
+        node.mine_block().await?;
+    }
+    let pre_snapshot = node.get_canonical_epoch_snapshot();
+    let pre_perm_slots = pre_snapshot.ledgers.get_slots(DataLedger::Publish);
+    assert!(
+        !pre_perm_slots[0].is_expired,
+        "Slot 0 should NOT be expired at pre-expiry epoch height {}",
+        pre_expiry_epoch
+    );
+    info!(
+        "Confirmed slot 0 is NOT expired at height {}",
+        node.get_canonical_chain_height().await
+    );
+
+    // ========== Phase 2: Mine to exact expiry_epoch and verify expiry + invariants ==========
     let current_height = node.get_canonical_chain_height().await;
     for _ in current_height..target_height {
         node.mine_block().await?;
     }
-
-    // Verify we reached the target height
     let final_height = node.get_canonical_chain_height().await;
-    info!(
-        "Reached height {}, target was {}",
-        final_height, target_height
-    );
     assert!(
         final_height >= target_height,
         "Should have reached target height"
     );
 
-    // --- Assertion 1: Publish ledger slots are marked expired ---
-    let epoch_snapshot = node.get_canonical_epoch_snapshot();
-    let perm_slots = epoch_snapshot.ledgers.get_slots(DataLedger::Publish);
+    let expiry_snapshot = node.get_canonical_epoch_snapshot();
+    let perm_slots = expiry_snapshot.ledgers.get_slots(DataLedger::Publish);
     let num_slots = perm_slots.len();
-
-    // At least one non-last slot should be expired (last slot is protected)
+    assert!(
+        num_slots >= 2,
+        "Expected 2+ publish slots at expiry epoch, got {}",
+        num_slots
+    );
+    assert!(
+        perm_slots[0].is_expired,
+        "Slot 0 should be expired exactly at expiry epoch height {}",
+        target_height
+    );
     let expired_count = perm_slots
         .iter()
         .enumerate()
@@ -128,12 +149,11 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
         .count();
     assert!(
         expired_count > 0,
-        "Expected at least one non-last perm slot to be expired after height {}",
-        final_height
+        "Expected at least one non-last perm slot to be expired at height {}",
+        target_height
     );
-    info!("{} of {} perm slots are expired", expired_count, num_slots);
 
-    // --- Assertion 2: No TermFeeReward shadow txs for Publish expiry ---
+    // No TermFeeReward shadow txs for Publish expiry
     let epoch_block = node.get_block_by_height(target_height).await?;
     let evm_block = node
         .wait_for_evm_block(epoch_block.evm_block_hash, 30)
@@ -143,7 +163,6 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
         if let Ok(shadow) = ShadowTransaction::decode(&mut input)
             && let Some(packet) = shadow.as_v1()
         {
-            // TermFeeReward should never appear for Publish ledger expiry
             assert!(
                 !matches!(packet, TransactionPacket::TermFeeReward(_)),
                 "Unexpected TermFeeReward shadow tx in perm expiry epoch block"
@@ -155,26 +174,35 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
         target_height
     );
 
-    // --- Assertion 3: Expired partitions are reassigned to non-expired slots ---
-    // With num_partitions_per_slot=1 and unfilled slots from epoch 1's allocation,
-    // backfill deterministically reassigns every expired partition at this epoch.
-    let expired_infos = epoch_snapshot
+    // User balance unchanged after perm expiry
+    let post_expiry_block = node.get_block_by_height(final_height).await?;
+    let post_expiry_balance = node
+        .get_balance(signer.address(), post_expiry_block.evm_block_hash)
+        .await;
+    assert_eq!(
+        pre_expiry_balance, post_expiry_balance,
+        "User balance should not change due to perm expiry (no fees or refunds)"
+    );
+
+    // Coherence + immediate reassignment checks at expiry time
+    let expired_infos = expiry_snapshot
         .expired_partition_infos
         .as_ref()
         .expect("expired_partition_infos should be set after expiry");
-    let perm_expired_partitions: Vec<_> = expired_infos
+    let expired_perm_infos: Vec<_> = expired_infos
         .iter()
         .filter(|info| info.ledger_id == DataLedger::Publish)
+        .copied()
         .collect();
     assert!(
-        !perm_expired_partitions.is_empty(),
+        !expired_perm_infos.is_empty(),
         "Expected at least one expired Publish partition in expired_partition_infos"
     );
-    for info in &perm_expired_partitions {
+    for info in &expired_perm_infos {
         let orig_slot = &perm_slots[info.slot_index];
         assert!(
             orig_slot.is_expired,
-            "Slot {} should be expired",
+            "Original slot {} should be expired",
             info.slot_index
         );
         assert!(
@@ -183,12 +211,12 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
             info.partition_hash,
             info.slot_index
         );
-        let assignment = epoch_snapshot
+        let assignment = expiry_snapshot
             .partition_assignments
             .get_assignment(info.partition_hash)
             .unwrap_or_else(|| {
                 panic!(
-                    "Expired partition {:?} vanished from assignments",
+                    "Expired partition {:?} vanished from assignments at expiry",
                     info.partition_hash
                 )
             });
@@ -201,7 +229,7 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
             );
         };
         let new_ledger = DataLedger::try_from(new_ledger_id).unwrap();
-        let new_slot = &epoch_snapshot.ledgers.get_slots(new_ledger)[new_slot_index];
+        let new_slot = &expiry_snapshot.ledgers.get_slots(new_ledger)[new_slot_index];
         assert!(
             !new_slot.is_expired,
             "Partition {:?} reassigned to expired {:?} slot {}",
@@ -221,21 +249,94 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
         );
     }
     info!(
-        "Verified {} Publish partitions expired and reassigned",
-        perm_expired_partitions.len()
+        "{} perm slots expired, {} partition hashes returned and reassigned",
+        expired_count,
+        expired_perm_infos.len()
     );
 
-    // --- Assertion 4: User balance unchanged after perm expiry ---
-    let post_expiry_block = node.get_block_by_height(final_height).await?;
-    let post_expiry_balance = node
-        .get_balance(signer.address(), post_expiry_block.evm_block_hash)
+    // ========== Phase 3: Post new data after expiry ==========
+    let post_expiry_height = node.get_canonical_chain_height().await;
+    let anchor2 = node
+        .get_block_by_height(post_expiry_height)
+        .await?
+        .block_hash;
+
+    let tx2 = node
+        .post_data_tx(anchor2, vec![2_u8; DATA_SIZE], &signer)
         .await;
-    assert_eq!(
-        pre_expiry_balance, post_expiry_balance,
-        "User balance should not change due to perm expiry (no fees or refunds)"
+    node.wait_for_mempool(tx2.header.id, 10).await?;
+    node.upload_chunks(&tx2).await?;
+
+    node.wait_for_ingress_proofs(vec![tx2.header.id], 20)
+        .await?;
+    node.mine_block().await?;
+
+    let (_, epoch_height2) = node.mine_until_next_epoch().await?;
+    info!("Reached second epoch boundary at height {}", epoch_height2);
+
+    // ========== Phase 4: Verify recycling worked ==========
+    node.wait_for_promotion(&tx2.header.id, 20).await?;
+    info!("tx2 promoted to Publish after recycling");
+
+    let final_snapshot = node.get_canonical_epoch_snapshot();
+    let final_perm_slots = final_snapshot.ledgers.get_slots(DataLedger::Publish);
+
+    for info in &expired_perm_infos {
+        let assignment = final_snapshot
+            .partition_assignments
+            .get_assignment(info.partition_hash)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expired partition {:?} vanished from assignments",
+                    info.partition_hash
+                )
+            });
+        let (Some(new_ledger_id), Some(new_slot_index)) =
+            (assignment.ledger_id, assignment.slot_index)
+        else {
+            panic!(
+                "Expired partition {:?} still in capacity pool — expected recycled into Publish",
+                info.partition_hash
+            );
+        };
+        let new_ledger = DataLedger::try_from(new_ledger_id).unwrap();
+        assert_eq!(
+            new_ledger,
+            DataLedger::Publish,
+            "Expired partition {:?} recycled into {:?} instead of Publish",
+            info.partition_hash,
+            new_ledger
+        );
+        let new_slot = &final_perm_slots[new_slot_index];
+        assert!(
+            !new_slot.is_expired,
+            "Partition {:?} recycled into expired Publish slot {}",
+            info.partition_hash, new_slot_index
+        );
+        assert!(
+            new_slot.partitions.contains(&info.partition_hash),
+            "Partition {:?} assigned to Publish slot {} but not in slot's partition list",
+            info.partition_hash,
+            new_slot_index
+        );
+        assert!(
+            new_ledger != info.ledger_id || new_slot_index != info.slot_index,
+            "Partition {:?} still in its original expired slot ({:?} slot {})",
+            info.partition_hash,
+            info.ledger_id,
+            info.slot_index
+        );
+        info!(
+            "Partition {:?} recycled: {:?} slot {} -> Publish slot {}",
+            info.partition_hash, info.ledger_id, info.slot_index, new_slot_index
+        );
+    }
+    info!(
+        "All {} expired partitions recycled into non-expired Publish slots",
+        expired_perm_infos.len()
     );
 
-    info!("Publish ledger expiry test passed!");
+    info!("Perm partition recycle and reuse test passed!");
     node.stop().await;
     Ok(())
 }
@@ -247,7 +348,7 @@ async fn heavy_perm_ledger_expiry_basic() -> eyre::Result<()> {
 /// - Publish expiry does not block Submit fee distribution
 /// - All expired partitions from both ledgers are reassigned to non-expired slots
 #[test_log::test(tokio::test)]
-async fn heavy_perm_and_term_expiry_same_epoch() -> eyre::Result<()> {
+async fn perm_and_term_expiry_same_epoch() -> eyre::Result<()> {
     const CHUNK_SIZE: u64 = 32;
     const DATA_SIZE: usize = 64; // 2 chunks — enough to trigger slot allocation at epoch boundary
     const BLOCKS_PER_EPOCH: u64 = 3;
@@ -505,142 +606,13 @@ async fn heavy_perm_and_term_expiry_same_epoch() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Tests that a perm slot is NOT expired one epoch before its boundary, but IS expired
-/// at the exact boundary. Best defense against off-by-one bugs in expiry logic.
-/// Requires 2+ slots to exercise the boundary case (not last-slot protection).
-/// Validates:
-/// - At pre_expiry_epoch: slot 0 is NOT expired
-/// - At expiry_epoch: slot 0 IS expired
-#[test_log::test(tokio::test)]
-async fn slow_heavy_perm_exact_boundary_expiry() -> eyre::Result<()> {
-    const CHUNK_SIZE: u64 = 32;
-    const DATA_SIZE: usize = 64; // 2 chunks — enough to trigger slot allocation at epoch boundary
-    const BLOCKS_PER_EPOCH: u64 = 3;
-    const PUBLISH_LEDGER_EPOCH_LENGTH: u64 = 2;
-    const INITIAL_BALANCE: u128 = 10_000_000_000_000_000_000;
-
-    let mut config = NodeConfig::testing();
-    // Pre-Cascade expiry: the fixture never fills slot 0.
-    config.consensus.get_mut().hardforks.cascade = None;
-    config.consensus.get_mut().block_migration_depth = 1;
-    config.consensus.get_mut().chunk_size = CHUNK_SIZE;
-    config.consensus.get_mut().num_chunks_in_partition = 4;
-    config.consensus.get_mut().num_chunks_in_recall_range = 1;
-    config.consensus.get_mut().epoch.num_blocks_in_epoch = BLOCKS_PER_EPOCH;
-    config.consensus.get_mut().epoch.publish_ledger_epoch_length =
-        Some(PUBLISH_LEDGER_EPOCH_LENGTH);
-
-    let signer = IrysSigner::random_signer(&config.consensus_config());
-    config.consensus.extend_genesis_accounts(vec![(
-        signer.address(),
-        GenesisAccount {
-            balance: U256::from(INITIAL_BALANCE).into(),
-            ..Default::default()
-        },
-    )]);
-
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("perm_exact_boundary_test", 30)
-        .await;
-
-    let anchor = node.get_block_by_height(0).await?.block_hash;
-
-    // Post and promote a tx
-    let tx = node
-        .post_data_tx(anchor, vec![1_u8; DATA_SIZE], &signer)
-        .await;
-    node.wait_for_mempool(tx.header.id, 10).await?;
-    node.upload_chunks(&tx).await?;
-
-    // Mine a block to confirm tx in submit ledger, triggering ingress proof generation
-    node.mine_block().await?;
-    node.wait_for_ingress_proofs_no_mining(vec![tx.header.id], 20)
-        .await?;
-
-    // Mine another block to promote from submit to publish
-    node.mine_block().await?;
-
-    // Mine to first epoch boundary to trigger slot allocation (need 2+ slots)
-    let (_, epoch_height) = node.mine_until_next_epoch().await?;
-    info!("Reached first epoch boundary at height {}", epoch_height);
-
-    // Read slot state and compute exact boundaries
-    let snapshot = node.get_canonical_epoch_snapshot();
-    let perm_slots = snapshot.ledgers.get_slots(DataLedger::Publish);
-    assert!(
-        perm_slots.len() >= 2,
-        "Expected 2+ publish slots so this test exercises exact-boundary expiry instead of last-slot protection, got {}",
-        perm_slots.len()
-    );
-    let slot0_last_height = perm_slots[0].last_height;
-    info!(
-        "Perm slots: {}, slot0 last_height: {}",
-        perm_slots.len(),
-        slot0_last_height
-    );
-
-    let min_blocks = PUBLISH_LEDGER_EPOCH_LENGTH * BLOCKS_PER_EPOCH;
-    let earliest_expiry = min_blocks + slot0_last_height;
-    // Round up to epoch boundary
-    let expiry_epoch = earliest_expiry.div_ceil(BLOCKS_PER_EPOCH) * BLOCKS_PER_EPOCH;
-    let pre_expiry_epoch = expiry_epoch - BLOCKS_PER_EPOCH;
-    info!(
-        "earliest_expiry={}, expiry_epoch={}, pre_expiry_epoch={}",
-        earliest_expiry, expiry_epoch, pre_expiry_epoch
-    );
-
-    // Mine to pre_expiry_epoch (may already be there if pre_expiry == current height)
-    let current_height = node.get_canonical_chain_height().await;
-    for _ in current_height..pre_expiry_epoch {
-        node.mine_block().await?;
-    }
-
-    // --- Assertion 1: At pre_expiry_epoch, slot 0 is NOT expired ---
-    let pre_snapshot = node.get_canonical_epoch_snapshot();
-    let pre_perm_slots = pre_snapshot.ledgers.get_slots(DataLedger::Publish);
-    assert!(
-        !pre_perm_slots[0].is_expired,
-        "Slot 0 should NOT be expired at pre-expiry epoch height {}",
-        pre_expiry_epoch
-    );
-    info!(
-        "Confirmed slot 0 is NOT expired at height {}",
-        node.get_canonical_chain_height().await
-    );
-
-    // Mine to expiry_epoch
-    let current_height = node.get_canonical_chain_height().await;
-    for _ in current_height..expiry_epoch {
-        node.mine_block().await?;
-    }
-
-    // --- Assertion 2: At expiry_epoch, slot 0 should be expired (multi-slot guaranteed above) ---
-    let post_snapshot = node.get_canonical_epoch_snapshot();
-    let post_perm_slots = post_snapshot.ledgers.get_slots(DataLedger::Publish);
-    assert!(
-        post_perm_slots.len() >= 2,
-        "Expected 2+ publish slots at expiry epoch, got {}",
-        post_perm_slots.len()
-    );
-    assert!(
-        post_perm_slots[0].is_expired,
-        "Slot 0 should be expired exactly at expiry epoch height {}",
-        expiry_epoch
-    );
-    info!("Confirmed slot 0 IS expired at expiry epoch");
-
-    info!("Exact boundary expiry test passed!");
-    node.stop().await;
-    Ok(())
-}
-
 /// Tests that the last remaining Publish slot never expires, even far past its expiry boundary.
 /// Verifies:
 /// - The last slot remains active after 5x the expiry window
 /// - All last-slot partitions keep their ledger assignment (not returned to capacity pool)
 /// - No TermFeeReward shadow txs are generated in any epoch block past min_blocks
 #[test_log::test(tokio::test)]
-async fn heavy_perm_last_slot_never_expires() -> eyre::Result<()> {
+async fn perm_last_slot_never_expires() -> eyre::Result<()> {
     const CHUNK_SIZE: u64 = 32;
     const DATA_SIZE: usize = 32;
     const BLOCKS_PER_EPOCH: u64 = 3;
@@ -777,270 +749,6 @@ async fn heavy_perm_last_slot_never_expires() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Tests the full Publish ledger recycling cycle: data posted → promoted → partition expires →
-/// partition returns to capacity pool → partition reassigned to new slot → new data posted and
-/// promoted into the recycled partition.
-///
-/// This is the only test that proves the **complete** recycling path. Other expiry tests stop at
-/// verifying coherent assignment state; this one goes further by posting new data after expiry and
-/// confirming the recycled partition is actually reused for live storage.
-///
-/// Verifies:
-/// - tx1 is promoted to Publish before expiry
-/// - Slot 0 expires and its partitions are returned to capacity
-/// - tx2 (posted after expiry) is promoted to Publish
-/// - At least one previously-expired partition hash is reassigned to a new non-expired Publish slot
-/// - The recycled partition's assignment is coherent (ledger_id, slot_index, slot membership)
-#[test_log::test(tokio::test)]
-async fn slow_heavy_perm_partition_recycle_and_reuse() -> eyre::Result<()> {
-    const CHUNK_SIZE: u64 = 32;
-    const DATA_SIZE: usize = 64; // 2 chunks — enough to trigger slot allocation at epoch boundary
-    const BLOCKS_PER_EPOCH: u64 = 3;
-    const PUBLISH_LEDGER_EPOCH_LENGTH: u64 = 2;
-    const INITIAL_BALANCE: u128 = 10_000_000_000_000_000_000;
-
-    let mut config = NodeConfig::testing();
-    // Pre-Cascade expiry: the fixture never fills slot 0.
-    config.consensus.get_mut().hardforks.cascade = None;
-    config.consensus.get_mut().block_migration_depth = 1;
-    config.consensus.get_mut().chunk_size = CHUNK_SIZE;
-    config.consensus.get_mut().num_chunks_in_partition = 4;
-    config.consensus.get_mut().num_chunks_in_recall_range = 1;
-    // 1 partition per slot makes recycling deterministic: each expired slot yields exactly
-    // 1 capacity partition, and each new Publish slot needs exactly 1. Publish is processed
-    // first in backfill, so the expired partition must land back in Publish.
-    config.consensus.get_mut().num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-    config.consensus.get_mut().epoch.num_blocks_in_epoch = BLOCKS_PER_EPOCH;
-    config.consensus.get_mut().epoch.publish_ledger_epoch_length =
-        Some(PUBLISH_LEDGER_EPOCH_LENGTH);
-    // Set Submit epoch length very high so Submit expiry doesn't interfere
-    config.consensus.get_mut().epoch.submit_ledger_epoch_length = 100;
-
-    let signer = IrysSigner::random_signer(&config.consensus_config());
-    config.consensus.extend_genesis_accounts(vec![(
-        signer.address(),
-        GenesisAccount {
-            balance: U256::from(INITIAL_BALANCE).into(),
-            ..Default::default()
-        },
-    )]);
-
-    let node = IrysNodeTest::new_genesis(config.clone())
-        .start_and_wait_for_packing("perm_recycle_test", 30)
-        .await;
-
-    // ========== Phase 1: Post initial data and promote to Publish ==========
-    let anchor = node.get_block_by_height(0).await?.block_hash;
-
-    let tx1 = node
-        .post_data_tx(anchor, vec![1_u8; DATA_SIZE], &signer)
-        .await;
-    node.wait_for_mempool(tx1.header.id, 10).await?;
-    node.upload_chunks(&tx1).await?;
-
-    // Mine a block to confirm tx1 in submit ledger, triggering ingress proof generation
-    node.mine_block().await?;
-    node.wait_for_ingress_proofs_no_mining(vec![tx1.header.id], 20)
-        .await?;
-
-    // Mine another block to promote tx1 to Publish. The mempool reflects the promotion when it
-    // processes the block's `BlockConfirmed`, which runs behind block production — so wait, don't
-    // assert instantly.
-    node.mine_block().await?;
-    node.wait_for_promotion(&tx1.header.id, 20).await?;
-    info!("tx1 promoted to Publish");
-
-    // Mine to first epoch boundary → triggers slot allocation (need 2+ Publish slots)
-    let (_, epoch_height) = node.mine_until_next_epoch().await?;
-    info!("Reached first epoch boundary at height {}", epoch_height);
-
-    // Record pre-expiry state
-    let snapshot = node.get_canonical_epoch_snapshot();
-    let perm_slots = snapshot.ledgers.get_slots(DataLedger::Publish);
-    assert!(
-        perm_slots.len() >= 2,
-        "Expected 2+ perm slots after epoch boundary, got {}",
-        perm_slots.len()
-    );
-    let slot0_last_height = perm_slots[0].last_height;
-    info!(
-        "Pre-expiry: {} perm slots, slot0 last_height={}",
-        perm_slots.len(),
-        slot0_last_height
-    );
-
-    // ========== Phase 2: Expire Publish slots ==========
-    let min_blocks = PUBLISH_LEDGER_EPOCH_LENGTH * BLOCKS_PER_EPOCH;
-    let earliest_expiry = min_blocks + slot0_last_height;
-    let target_height = earliest_expiry.div_ceil(BLOCKS_PER_EPOCH) * BLOCKS_PER_EPOCH;
-    info!(
-        "Expiry target height={} (earliest_expiry={})",
-        target_height, earliest_expiry
-    );
-
-    let current_height = node.get_canonical_chain_height().await;
-    for _ in current_height..target_height {
-        node.mine_block().await?;
-    }
-
-    // Verify expiry occurred
-    let expiry_snapshot = node.get_canonical_epoch_snapshot();
-    let perm_slots = expiry_snapshot.ledgers.get_slots(DataLedger::Publish);
-    let num_slots = perm_slots.len();
-    let expired_count = perm_slots
-        .iter()
-        .enumerate()
-        .filter(|(i, slot)| *i < num_slots - 1 && slot.is_expired)
-        .count();
-    assert!(
-        expired_count > 0,
-        "Expected at least one non-last perm slot to be expired at height {}",
-        target_height
-    );
-
-    // Record expired partition info (retaining origin slot_index for stronger assertions)
-    let expired_infos = expiry_snapshot
-        .expired_partition_infos
-        .as_ref()
-        .expect("expired_partition_infos should be set after expiry");
-    let expired_perm_infos: Vec<_> = expired_infos
-        .iter()
-        .filter(|info| info.ledger_id == DataLedger::Publish)
-        .copied()
-        .collect();
-    assert!(
-        !expired_perm_infos.is_empty(),
-        "Expected at least one expired Publish partition in expired_partition_infos"
-    );
-
-    // Coherence checks at expiry time (pattern from heavy_perm_ledger_expiry_basic):
-    // For each expired partition, verify original slot is expired, partition was removed,
-    // and the assignment still exists.
-    for info in &expired_perm_infos {
-        let orig_slot = &perm_slots[info.slot_index];
-        assert!(
-            orig_slot.is_expired,
-            "Original slot {} should be expired",
-            info.slot_index
-        );
-        assert!(
-            !orig_slot.partitions.contains(&info.partition_hash),
-            "Expired partition {:?} should have been removed from slot {}",
-            info.partition_hash,
-            info.slot_index
-        );
-        expiry_snapshot
-            .partition_assignments
-            .get_assignment(info.partition_hash)
-            .unwrap_or_else(|| {
-                panic!(
-                    "Expired partition {:?} vanished from assignments at expiry",
-                    info.partition_hash
-                )
-            });
-    }
-    info!(
-        "{} perm slots expired, {} partition hashes returned to capacity",
-        expired_count,
-        expired_perm_infos.len()
-    );
-
-    // ========== Phase 3: Post new data after expiry ==========
-    let post_expiry_height = node.get_canonical_chain_height().await;
-    let anchor2 = node
-        .get_block_by_height(post_expiry_height)
-        .await?
-        .block_hash;
-
-    let tx2 = node
-        .post_data_tx(anchor2, vec![2_u8; DATA_SIZE], &signer)
-        .await;
-    node.wait_for_mempool(tx2.header.id, 10).await?;
-    node.upload_chunks(&tx2).await?;
-
-    // Mine blocks until ingress proofs are generated (submit confirmation + proof trigger)
-    node.wait_for_ingress_proofs(vec![tx2.header.id], 20)
-        .await?;
-
-    // Mine another block to promote tx2 to Publish
-    node.mine_block().await?;
-
-    // Mine to next epoch boundary → triggers slot allocation for new data + backfill with
-    // recycled partitions
-    let (_, epoch_height2) = node.mine_until_next_epoch().await?;
-    info!("Reached second epoch boundary at height {}", epoch_height2);
-
-    // ========== Phase 4: Verify recycling worked ==========
-    // Verify tx2 is promoted (same confirm-lag as tx1: wait, don't assert instantly).
-    node.wait_for_promotion(&tx2.header.id, 20).await?;
-    info!("tx2 promoted to Publish after recycling");
-
-    // Get final snapshot and verify every expired Publish partition was recycled.
-    // With num_partitions_per_slot=1 and Publish processed first in backfill, every
-    // expired partition deterministically ends up in a non-expired Publish slot.
-    let final_snapshot = node.get_canonical_epoch_snapshot();
-    let final_perm_slots = final_snapshot.ledgers.get_slots(DataLedger::Publish);
-
-    for info in &expired_perm_infos {
-        let assignment = final_snapshot
-            .partition_assignments
-            .get_assignment(info.partition_hash)
-            .unwrap_or_else(|| {
-                panic!(
-                    "Expired partition {:?} vanished from assignments",
-                    info.partition_hash
-                )
-            });
-        let (Some(new_ledger_id), Some(new_slot_index)) =
-            (assignment.ledger_id, assignment.slot_index)
-        else {
-            panic!(
-                "Expired partition {:?} still in capacity pool — expected recycled into Publish",
-                info.partition_hash
-            );
-        };
-        let new_ledger = DataLedger::try_from(new_ledger_id).unwrap();
-        assert_eq!(
-            new_ledger,
-            DataLedger::Publish,
-            "Expired partition {:?} recycled into {:?} instead of Publish",
-            info.partition_hash,
-            new_ledger
-        );
-        let new_slot = &final_perm_slots[new_slot_index];
-        assert!(
-            !new_slot.is_expired,
-            "Partition {:?} recycled into expired Publish slot {}",
-            info.partition_hash, new_slot_index
-        );
-        assert!(
-            new_slot.partitions.contains(&info.partition_hash),
-            "Partition {:?} assigned to Publish slot {} but not in slot's partition list",
-            info.partition_hash,
-            new_slot_index
-        );
-        assert!(
-            new_ledger != info.ledger_id || new_slot_index != info.slot_index,
-            "Partition {:?} still in its original expired slot ({:?} slot {})",
-            info.partition_hash,
-            info.ledger_id,
-            info.slot_index
-        );
-        info!(
-            "Partition {:?} recycled: {:?} slot {} → Publish slot {}",
-            info.partition_hash, info.ledger_id, info.slot_index, new_slot_index
-        );
-    }
-    info!(
-        "All {} expired partitions recycled into non-expired Publish slots",
-        expired_perm_infos.len()
-    );
-
-    info!("Perm partition recycle and reuse test passed!");
-    node.stop().await;
-    Ok(())
-}
-
 /// Tests that perm slots never expire when publish_ledger_epoch_length is None (mainnet config).
 /// Uses multi-slot setup to distinguish the None config gate from last-slot protection.
 /// Verifies:
@@ -1048,7 +756,7 @@ async fn slow_heavy_perm_partition_recycle_and_reuse() -> eyre::Result<()> {
 /// - Zero perm slots are expired after mining far past where expiry would trigger
 /// - All Publish partition assignments remain active (not returned to capacity pool)
 #[test_log::test(tokio::test)]
-async fn heavy_perm_expiry_disabled_nothing_expires() -> eyre::Result<()> {
+async fn perm_expiry_disabled_nothing_expires() -> eyre::Result<()> {
     const CHUNK_SIZE: u64 = 32;
     const DATA_SIZE: usize = 64; // 2 chunks — enough to trigger slot allocation at epoch boundary
     const BLOCKS_PER_EPOCH: u64 = 3;
@@ -1204,7 +912,7 @@ async fn heavy_perm_expiry_disabled_nothing_expires() -> eyre::Result<()> {
 /// recycle never emits these tx types, so this does not test the Publish gate
 /// itself — that's covered by the is_expired/partitions assertions above).
 #[test_log::test(tokio::test)]
-async fn slow_heavy_perm_partial_frontier_survives_cascade() -> eyre::Result<()> {
+async fn perm_partial_frontier_survives_cascade() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2_u64;
     let activation_height = num_blocks_in_epoch;
     let publish_ledger_epoch_length = 2_u64; // k

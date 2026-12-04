@@ -5,8 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Arbitrary;
-
 // ---------------------------------------------------------------------------
 // DatabaseVersion
 // ---------------------------------------------------------------------------
@@ -126,9 +124,8 @@ impl std::fmt::Display for DatabaseVersion {
 /// A node advertises its protocol version so that peers can decide whether
 /// they are compatible.  Bump this whenever the handshake or gossip message
 /// format changes in a backward-incompatible way.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash, Arbitrary,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u32)]
 pub enum ProtocolVersion {
     /// Original gossip handshake.

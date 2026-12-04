@@ -20,7 +20,7 @@ use reth::rpc::types::TransactionTrait as _;
 use tracing::info;
 
 #[test_log::test(tokio::test)]
-async fn heavy_unpledged_minerless_slot_still_refunds_at_expiry() -> eyre::Result<()> {
+async fn unpledged_minerless_slot_still_refunds_at_expiry() -> eyre::Result<()> {
     const CHUNK_SIZE: u64 = 32;
     const NUM_CHUNKS_IN_PARTITION: u64 = 4;
     const DATA_SIZE: usize = (NUM_CHUNKS_IN_PARTITION * CHUNK_SIZE) as usize; // fills slot 0 exactly

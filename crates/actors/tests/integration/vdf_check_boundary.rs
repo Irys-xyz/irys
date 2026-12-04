@@ -4,10 +4,10 @@
 
 #[test]
 fn vdf_check_functions_are_centralised_in_irys_vdf() {
-    const BLOCK_VALIDATION: &str = include_str!("../src/block_validation.rs");
-    const VALIDATION_SERVICE: &str = include_str!("../src/validation_service.rs");
+    const BLOCK_VALIDATION: &str = include_str!("../../src/block_validation.rs");
+    const VALIDATION_SERVICE: &str = include_str!("../../src/validation_service.rs");
     const BLOCK_VALIDATION_TASK: &str =
-        include_str!("../src/validation_service/block_validation_task.rs");
+        include_str!("../../src/validation_service/block_validation_task.rs");
 
     // Neither check may be re-defined in the actor validation modules.
     for (name, src) in [
@@ -67,7 +67,7 @@ fn vdf_check_functions_are_centralised_in_irys_vdf() {
 /// seed maths unchecked — pin the call here.
 #[test]
 fn prevalidate_block_calls_vdf_step_count_is_consistent() {
-    const BLOCK_VALIDATION: &str = include_str!("../src/block_validation.rs");
+    const BLOCK_VALIDATION: &str = include_str!("../../src/block_validation.rs");
     let start = BLOCK_VALIDATION
         .find("pub async fn prevalidate_block")
         .expect("prevalidate_block must exist in block_validation.rs");
@@ -91,7 +91,7 @@ fn prevalidate_block_calls_vdf_step_count_is_consistent() {
 /// the deletion would silently drop VDF lineage continuity — so pin it here.
 #[test]
 fn prevalidate_block_calls_prev_output_is_valid() {
-    const BLOCK_VALIDATION: &str = include_str!("../src/block_validation.rs");
+    const BLOCK_VALIDATION: &str = include_str!("../../src/block_validation.rs");
     let start = BLOCK_VALIDATION
         .find("pub async fn prevalidate_block")
         .expect("prevalidate_block must exist in block_validation.rs");

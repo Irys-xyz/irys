@@ -87,10 +87,8 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     irys_actors::block_validation::recall_recall_range_is_valid(
         &activation,
         parent.geometry(),
-        &node.node_ctx.vdf_steps_guard,
         &node.node_ctx.block_tree_guard,
         &node.node_ctx.db,
-        false,
     )
     .await?;
     let child = node.mine_block().await?;
@@ -118,9 +116,11 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     assert_eq!(at_ten.diff, expected);
     assert_eq!(at_ten.last_diff_timestamp, at_ten.timestamp);
     // Wait on actual disk truncation, not the earlier logical interval view.
-    let module_infos = epoch
-        .map_storage_modules_to_partition_assignments()
-        .expect("map storage modules");
+    let module_infos = irys_domain::drive_verdict::startup_storage_module_infos(
+        &epoch,
+        &node.submodule_paths(),
+        node.node_ctx.genesis_hash,
+    );
     assert!(
         module_infos.iter().any(|m| !m.submodules.is_empty()),
         "no storage submodule to check truncation on"
@@ -393,7 +393,7 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
 /// producer leaves them out (validators reject a block carrying them), so E
 /// always has empty ledgers and its first child includes the backlog.
 #[test_log::test(tokio::test)]
-async fn heavy_partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()> {
+async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
     c.num_chunks_in_partition = 20;

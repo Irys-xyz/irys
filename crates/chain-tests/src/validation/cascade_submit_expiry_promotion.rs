@@ -1,8 +1,8 @@
 // NC-0042 §4b/§4c end-to-end coverage with the Cascade hardfork ACTIVE.
 //
-// The shared §4b/§4c tests (`publish_after_submit_expiry_filtered.rs` and
-// `promote_after_submit_expiry.rs`) both run with Cascade OFF (pinned in
-// `submit_expiry_two_node_setup`). Post-Cascade the Submit-ledger expiry
+// The pre-Cascade §4b/§4c test (`promote_after_submit_expiry.rs`) runs with
+// Cascade OFF (pinned in `submit_expiry_two_node_setup`). Post-Cascade the
+// Submit-ledger expiry
 // semantics change — written-slot tracking and last-write anchoring (see
 // `cascade_term_expiry.rs`) — and the §4b filter set becomes a strict SUPERSET
 // of the refund set (a slot rescued by a late write at its expiry epoch is
@@ -305,7 +305,7 @@ async fn heavy_cascade_block_promoting_already_expired_submit_tx_gets_rejected()
     // block's own Cascade gate + this block's Submit total — the write-window
     // exclusion correctly drops any slot rescued by a last-write touch this epoch).
     // This is the Cascade analog of the pre-Cascade `refunded == expired` equality
-    // (`publish_after_submit_expiry_filtered.rs`), made rescue/promotion-aware.
+    // (`promote_after_submit_expiry.rs`), made rescue/promotion-aware.
     let pipeline_b_refunds =
         irys_actors::block_producer::ledger_expiry::calculate_expired_ledger_fees(
             &expiry_parent_snapshot,

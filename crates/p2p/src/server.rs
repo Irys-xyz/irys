@@ -11,11 +11,12 @@ use crate::{
     gossip_data_handler::GossipDataHandler,
     types::{GossipError, GossipResult, InternalGossipError, InvalidDataError},
 };
-use actix_web::dev::HttpServiceFactory;
 use actix_web::{
     App, HttpResponse, HttpServer,
-    dev::Server,
-    http::header::ContentType,
+    body::{EitherBody, MessageBody},
+    dev::{HttpServiceFactory, Server, ServiceRequest, ServiceResponse},
+    http::header::{CONTENT_ENCODING, ContentType},
+    middleware::{Next, from_fn},
     web::{self, Data},
 };
 use irys_actors::{block_discovery::BlockDiscoveryFacade, mempool_service::MempoolFacade};
@@ -1926,10 +1927,6 @@ where
         }
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
     async fn handle_chunk_announce_v2(
         server: Data<Self>,
         request: web::Json<wire_types::GossipRequestV2<wire_types::ChunkAnnouncement>>,
@@ -1950,27 +1947,46 @@ where
             return error_response;
         }
         server.peer_list.set_is_online(&request.miner_address, true);
-        match server
-            .data_handler
-            .handle_chunk_announcement(request.peer_id, request.data)
-        {
-            Ok(()) => HttpResponse::Ok().json(GossipResponse::Accepted(())),
-            Err(GossipError::RateLimited) => HttpResponse::Ok()
+        // Acquire an announce permit on the async worker before queueing onto
+        // Actix's shared blocking threadpool so announcement bursts reject
+        // immediately instead of queuing behind blocking DB work.
+        let Ok(permit) =
+            Arc::clone(&server.data_handler.chunk_announce.announce_permits).try_acquire_owned()
+        else {
+            crate::metrics::record_chunk_announcement_capacity("concurrency");
+            crate::metrics::record_chunk_announcement_received("over_capacity");
+            return HttpResponse::Ok()
+                .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited));
+        };
+        // Offload synchronous MDBX cache lookup (`announcement_is_held`) off the Actix worker thread.
+        let data_handler = Arc::clone(&server.data_handler);
+        let peer_id = request.peer_id;
+        let announcement = request.data;
+        let span = tracing::Span::current();
+        let outcome = web::block(move || {
+            let _entered = span.enter();
+            data_handler.handle_chunk_announcement_with_permit(peer_id, announcement, permit)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => HttpResponse::Ok().json(GossipResponse::Accepted(())),
+            Ok(Err(GossipError::RateLimited)) => HttpResponse::Ok()
                 .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited)),
-            Err(error) => {
+            Ok(Err(error)) => {
                 // Only `record_seen` fails here. The chunk is held, or its
                 // claim already has a fetch task, so the announcement is
                 // still accepted.
                 warn!(%error, "chunk announcement bookkeeping failed");
                 HttpResponse::Ok().json(GossipResponse::Accepted(()))
             }
+            Err(error) => {
+                warn!(%error, "chunk announcement blocking task cancelled");
+                HttpResponse::Ok()
+                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited))
+            }
         }
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
     async fn handle_chunk_fetch_v2(
         server: Data<Self>,
         request: web::Json<wire_types::GossipRequestV2<wire_types::ChunkAnnouncement>>,
@@ -1985,9 +2001,31 @@ where
         ) {
             return error_response;
         }
-        HttpResponse::Ok().json(chunk_fetch_response(
-            server.data_handler.handle_chunk_fetch(&request.data),
-        ))
+        // Acquire the serve permit on the async worker before queueing onto
+        // Actix's shared blocking threadpool so fetch bursts reject immediately
+        // without saturating blocking workers.
+        let Ok(permit) =
+            Arc::clone(&server.data_handler.chunk_announce.serve_permits).try_acquire_owned()
+        else {
+            return HttpResponse::Ok().json(chunk_fetch_response(Err(GossipError::RateLimited)));
+        };
+        // Offload synchronous 256 KiB MDBX read + SHA-256/merkle validation off the Actix worker thread.
+        let data_handler = Arc::clone(&server.data_handler);
+        let announcement = request.data;
+        let span = tracing::Span::current();
+        let outcome = web::block(move || {
+            let _entered = span.enter();
+            data_handler.handle_chunk_fetch_with_permit(&announcement, permit)
+        })
+        .await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                warn!(%error, "chunk fetch blocking task cancelled");
+                Err(GossipError::RateLimited)
+            }
+        };
+        HttpResponse::Ok().json(chunk_fetch_response(result))
     }
 
     pub fn routes() -> impl HttpServiceFactory {
@@ -2150,6 +2188,7 @@ where
             App::new()
                 .app_data(Data::new(server.clone()))
                 .app_data(web::JsonConfig::default().limit(100 * 1024 * 1024))
+                .wrap(from_fn(reject_compressed_requests))
                 .wrap(TracingLogger::default())
                 .service(Self::routes())
         })
@@ -2171,6 +2210,26 @@ where
 
         Ok(server_handle.run())
     }
+}
+
+/// Rejects gossip HTTP requests that declare any non-`identity` `Content-Encoding`
+/// so Actix's `Json` extractor never inflates compressed bodies before enforcing
+/// `JsonConfig::limit`.
+async fn reject_compressed_requests(
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<EitherBody<impl MessageBody>>, actix_web::Error> {
+    let has_unsupported_encoding = req.headers().get_all(CONTENT_ENCODING).any(|val| {
+        val.to_str()
+            .map(|s| !s.trim().eq_ignore_ascii_case("identity"))
+            .unwrap_or(true)
+    });
+    if has_unsupported_encoding {
+        let resp = HttpResponse::UnsupportedMediaType()
+            .body("Compressed request bodies (Content-Encoding) are not supported");
+        return Ok(req.into_response(resp).map_into_right_body());
+    }
+    Ok(next.call(req).await?.map_into_left_body())
 }
 
 #[cfg(test)]
@@ -2523,5 +2582,49 @@ mod tests {
         );
         let peer = peer_list.peer_by_mining_address(&miner).unwrap();
         assert_eq!(peer.reputation_score.get(), expected_score);
+    }
+
+    #[actix_web::test]
+    async fn gossip_server_rejects_compressed_request_bodies() {
+        use actix_web::{
+            http::{StatusCode, header},
+            test,
+        };
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::JsonConfig::default().limit(1024))
+                .wrap(from_fn(reject_compressed_requests))
+                .route(
+                    "/gossip/test",
+                    web::post().to(|body: web::Json<serde_json::Value>| async move {
+                        HttpResponse::Ok().json(body.into_inner())
+                    }),
+                ),
+        )
+        .await;
+
+        for encoding in ["br", "gzip", "deflate", "zstd"] {
+            let req = test::TestRequest::post()
+                .uri("/gossip/test")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .insert_header((header::CONTENT_ENCODING, encoding))
+                .set_payload(vec![0_u8; 32])
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "gossip server must reject {encoding:?} with 415 before decompression"
+            );
+        }
+
+        let req = test::TestRequest::post()
+            .uri("/gossip/test")
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .set_payload(r#"{"ok":true}"#)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

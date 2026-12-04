@@ -429,7 +429,8 @@ impl BlockDiscoveryServiceInner {
                             PreValidationError::IngressProofsMissing,
                         )
                     })?;
-                // Validate the signatures and data commitments
+                // Validate the signatures and data commitments. The commitment comes from the
+                // signed header; block validity must not depend on node-local cache state.
                 let data_commitment = tx_header.data_commitment(&config.data_tree_geometry());
                 for proof in tx_proofs.iter() {
                     proof.pre_validate(&data_commitment).map_err(|e| {
@@ -1273,6 +1274,172 @@ mod data_tx_lookup_tests {
             vec![stored.id]
         );
         assert_eq!(result.missing, vec![absent]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn promotion_discovery_ignores_node_local_cached_data() -> eyre::Result<()> {
+        use crate::mempool_service::{AtomicMempoolState, create_state};
+        use crate::services::ServiceSenders;
+        use irys_database::{
+            db::DatabaseProviderCacheExt as _, db_cache::CachedDataRoot, tables::CachedDataRoots,
+        };
+        use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
+        use irys_reward_curve::HalvingCurve;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{
+            BoundedFee, DataTransactionLedger, H256List, IngressProofsList, NodeConfig, U256,
+            UnixTimestamp, ingress::generate_ingress_proof, irys::IrysSigner,
+        };
+        use irys_vdf::state::VdfState;
+        use std::sync::{RwLock, atomic::AtomicBool};
+
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.previous_block_hash = H256::zero();
+        genesis.cumulative_diff = U256::from(0);
+        genesis.test_sign();
+
+        // Build a promotion block carrying a signed Publish tx with a valid ingress proof,
+        // and set height = 2 so both validators pass the publish-proof loop and reach
+        // the exact same downstream InvalidBlockHeight verdict.
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let unsigned_tx = signer.create_publish_transaction(
+            vec![7_u8; 256],
+            genesis.block_hash,
+            BoundedFee::new(U256::from(1000)),
+            BoundedFee::new(U256::from(1000)),
+        )?;
+        let publish_tx = signer.sign_transaction(unsigned_tx)?.header;
+        let data_commitment = publish_tx.data_commitment(&config.data_tree_geometry());
+
+        let chunk_bytes = [7_u8; 32];
+        let proof = generate_ingress_proof(
+            &signer,
+            data_commitment,
+            std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
+            config.consensus.chain_id,
+            genesis.block_hash,
+        )?;
+
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = 2;
+        header.previous_block_hash = genesis.block_hash;
+        header.data_ledgers = vec![
+            DataTransactionLedger {
+                ledger_id: DataLedger::Publish as u32,
+                total_chunks: 1,
+                tx_root: H256::zero(),
+                tx_ids: H256List(vec![publish_tx.id]),
+                proofs: Some(IngressProofsList::from(vec![proof])),
+                expires: None,
+                required_proof_count: Some(1),
+            },
+            DataTransactionLedger {
+                ledger_id: DataLedger::Submit as u32,
+                total_chunks: 0,
+                tx_root: H256::zero(),
+                tx_ids: H256List(vec![]),
+                proofs: None,
+                expires: None,
+                required_proof_count: None,
+            },
+        ];
+        header.test_sign();
+
+        let body = BlockBody {
+            block_hash: header.block_hash,
+            data_transactions: vec![publish_tx.clone()],
+            commitment_transactions: vec![],
+        };
+        let block = Arc::new(SealedBlock::new(header, body)?);
+
+        let tmp_with_cdr = TempDirBuilder::new().prefix("disc_with_cdr").build();
+        let tmp_without_cdr = TempDirBuilder::new().prefix("disc_no_cdr").build();
+
+        let build_validator = |tmp_path: &std::path::Path,
+                               with_local_cached_data: bool|
+         -> eyre::Result<BlockDiscoveryServiceInner> {
+            let db = DatabaseProvider::for_testing(tmp_path, &tmp_path.join("cache"))?;
+
+            if with_local_cached_data {
+                let cached_data_root = CachedDataRoot {
+                    data_size: publish_tx.data_size,
+                    data_tree_root: publish_tx.data_tree_root,
+                    txid_set: vec![publish_tx.id],
+                    block_set: vec![genesis.block_hash],
+                    expiry_height: Some(100),
+                    cached_at: UnixTimestamp::from_secs(0),
+                };
+                db.update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(data_commitment, cached_data_root)?;
+                    Ok(())
+                })?;
+            }
+
+            let block_index = BlockIndex::new_for_testing(db.clone());
+            let block_index_guard = BlockIndexReadGuard::new(block_index);
+            let tree = BlockTree::new(&genesis, config.consensus.clone());
+            let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+            let mempool_state = AtomicMempoolState::new(create_state(&config.mempool, &[]));
+            let mempool_guard = MempoolReadGuard::new(mempool_state);
+            let (service_senders, _receivers) = ServiceSenders::new();
+            let vdf_steps_guard = VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
+                10,
+                0,
+                Arc::new(AtomicBool::new(false)),
+            ))));
+            let reward_curve = Arc::new(HalvingCurve {
+                inflation_cap: config.consensus.block_reward_config.inflation_cap,
+                half_life_secs: config.consensus.block_reward_config.half_life_secs as u128,
+            });
+            let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?);
+
+            Ok(BlockDiscoveryServiceInner {
+                block_index_guard,
+                block_tree_guard,
+                mempool_guard,
+                config: config.clone(),
+                pool,
+                reward_curve,
+                db,
+                vdf_steps_guard,
+                service_senders,
+            })
+        };
+
+        let validator_with_cdr = build_validator(tmp_with_cdr.path(), true)?;
+        let validator_without_cdr = build_validator(tmp_without_cdr.path(), false)?;
+
+        let verdict_with_cdr = validator_with_cdr
+            .block_discovered(Arc::clone(&block), true)
+            .await;
+        let verdict_without_cdr = validator_without_cdr
+            .block_discovered(Arc::clone(&block), true)
+            .await;
+
+        assert!(
+            matches!(
+                verdict_with_cdr,
+                Err(BlockDiscoveryError::InvalidBlockHeight {
+                    expected: 1,
+                    got: 2
+                })
+            ),
+            "validator with local CachedDataRoot must not reject on local cache state; got {verdict_with_cdr:?}"
+        );
+        assert!(
+            matches!(
+                verdict_without_cdr,
+                Err(BlockDiscoveryError::InvalidBlockHeight {
+                    expected: 1,
+                    got: 2
+                })
+            ),
+            "validator without CachedDataRoot must reach the same verdict; got {verdict_without_cdr:?}"
+        );
         Ok(())
     }
 }

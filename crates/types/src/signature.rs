@@ -1,5 +1,5 @@
 use crate::ToBase58 as _;
-use crate::{Arbitrary, IrysAddress, Signature};
+use crate::{IrysAddress, Signature};
 use alloy_primitives::{U256 as RethU256, bytes};
 use bytes::Buf as _;
 use reth_codecs::Compact;
@@ -8,7 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 //==============================================================================
 // IrysSignature
 //------------------------------------------------------------------------------
-#[derive(Clone, Copy, PartialEq, Eq, Arbitrary, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// Wrapper newtype around [`Signature`], with enforced boolean parity
 pub struct IrysSignature(Signature);
 

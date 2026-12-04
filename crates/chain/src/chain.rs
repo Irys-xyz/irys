@@ -3,10 +3,10 @@ use crate::metrics;
 use crate::peer_utilities::{fetch_genesis_block, fetch_genesis_commitments};
 use crate::vdf_seed_source::DbVdfSeedSource;
 use actix_web::dev::Server;
-use eyre::Context as _;
+use eyre::{Context as _, OptionExt as _};
 use futures::FutureExt as _;
 use irys_actors::{
-    BlockValidationTracker, DataSyncService, StorageModuleService,
+    BlockValidationTracker, DataSyncService, StorageModuleService, StorageModuleServiceMessage,
     block_discovery::{
         BlockDiscoveryFacadeImpl, BlockDiscoveryMessage, BlockDiscoveryService,
         BlockDiscoveryServiceInner,
@@ -25,7 +25,6 @@ use irys_actors::{
     mempool_guard::MempoolReadGuard,
     mempool_service::{MempoolService, MempoolServiceFacadeImpl},
     mining_bus::{MiningBus, MiningBusBroadcaster},
-    packing_service::PackingRequest,
     partition_mining_service::{
         PartitionMiningController, PartitionMiningService, PartitionMiningServiceInner,
     },
@@ -42,9 +41,9 @@ use irys_database::db::{IrysDatabaseExt as _, RethDbWrapper};
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::forkchoice_markers::ForkChoiceMarkers;
 use irys_domain::{
-    BlockIndex, BlockIndexReadGuard, BlockTree, BlockTreeReadGuard, ChunkProvider, ChunkType,
-    EpochReplayData, ExecutionPayloadCache, IrysRethProvider, IrysRethProviderInner, PeerList,
-    StorageModule, StorageModuleInfo, StorageModulesReadGuard, SupplyState, SupplyStateReadGuard,
+    BlockIndex, BlockIndexReadGuard, BlockTree, BlockTreeReadGuard, ChunkProvider, EpochReplayData,
+    ExecutionPayloadCache, IrysRethProvider, IrysRethProviderInner, PeerList, StorageModule,
+    StorageModuleInfo, StorageModulesReadGuard, SupplyState, SupplyStateReadGuard, drive_verdict,
     reth_provider,
 };
 use irys_p2p::{
@@ -66,9 +65,9 @@ use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
 use irys_types::{
     BlockBody, CommitmentTransaction, Config, ConsensusOptions, CorePinning, H256, IrysBlockHeader,
-    IrysPeerId, NodeConfig, NodeMode, OracleConfig, PartitionChunkRange, PeerNetworkSender,
-    PeerNetworkServiceMessage, RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet,
-    SystemLedger, TokioServiceHandle, Traced, U256, VdfFreeRun,
+    IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender, PeerNetworkServiceMessage,
+    RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet, SystemLedger, TokioServiceHandle,
+    Traced, U256, VdfFreeRun,
 };
 use irys_types::{NetworkConfigWithDefaults as _, ShutdownReason};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
@@ -421,6 +420,7 @@ async fn start_reth_node(
     chainspec: Arc<ChainSpec>,
     config: Config,
     latest_evm_block_hash: irys_types::EvmBlockHash,
+    index_tip_height: u64,
 ) -> eyre::Result<(RethNodeHandle, RethNode)> {
     let random_ports = config.node_config.reth.network.use_random_ports;
     let (node_handle, _reth_node_adapter) = irys_reth_node_bridge::node::run_node(
@@ -428,6 +428,7 @@ async fn start_reth_node(
         task_executor.clone(),
         config.node_config.clone(),
         latest_evm_block_hash,
+        index_tip_height,
         random_ports,
     )
     .in_current_span()
@@ -1123,29 +1124,6 @@ impl IrysNode {
             &node_config.reth.network.bind_port,
         );
 
-        // A node converted from a mining mode keeps whatever its existing
-        // submodules config describes, including partition assignments. It will
-        // not mine them, and the network cannot reassign a slot that is still
-        // pledged, so the capacity is stranded. Say so once at startup rather
-        // than leaving the operator to infer it from packing activity on a node
-        // they expected to go quiet.
-        if !node_mode.mines() {
-            let assigned = ctx
-                .storage_modules_guard
-                .read()
-                .iter()
-                .filter(|sm| sm.partition_assignment().is_some())
-                .count();
-            if assigned > 0 {
-                warn!(
-                    "node_mode {node_mode:?} does not mine, but {assigned} storage module(s) \
-                     still hold partition assignments. This node keeps packing them and keeps \
-                     their slots pledged without ever mining them. Submit unpledge commitments \
-                     for those partitions if you meant to release the capacity."
-                );
-            }
-        }
-
         // Subscribe before initial_sync so the receiver captures all block
         // events produced during (and after) sync — prevents a race where
         // events fire before we start listening.
@@ -1467,6 +1445,7 @@ impl IrysNode {
             reth_chainspec,
             config.clone(),
             latest_block.evm_block_hash,
+            latest_block_height,
         )
         .in_current_span()
         .await
@@ -1508,6 +1487,10 @@ impl IrysNode {
                     let err = e.wrap_err("init_services failed");
                     let reason = format!("{err:?}");
                     error!(error = ?err, "Failed to initialize services");
+                    // Tasks init_services already spawned (the supply state
+                    // backfill) hold child tokens of this one. Stop them, as
+                    // the normal shutdown does, before reporting the error.
+                    shutdown_token.cancel();
                     let _ = irys_node_ctx_tx.send(Err(err));
                     return ShutdownReason::FatalError(reason);
                 }
@@ -1823,7 +1806,6 @@ impl IrysNode {
             block_index_guard.clone(),
             replay_data,
             irys_db.clone(),
-            &storage_submodules_config,
             config.clone(),
         )?));
 
@@ -1986,7 +1968,13 @@ impl IrysNode {
                 ledger.total_chunks
             );
         }
-        let storage_module_infos = epoch_snapshot.map_storage_modules_to_partition_assignments()?;
+        let (storage_module_infos, chain_identity) = Self::drives_at_startup(
+            &config,
+            &storage_submodules_config.submodule_paths,
+            &block_index_guard,
+        )?;
+        let finalized_resize =
+            epoch_snapshot.finalized_partition_resize(block_index_guard.read())?;
         let logical_chunks = epoch_snapshot.partition_chunks();
 
         let storage_modules = Self::init_storage_modules(
@@ -1994,9 +1982,11 @@ impl IrysNode {
             storage_module_infos,
             Arc::clone(irys_db.consensus()),
             logical_chunks,
+            finalized_resize,
         )
         .await?;
         for module in storage_modules.read().unwrap().iter() {
+            module.set_chain_identity(chain_identity.genesis_hash);
             module.set_partition_chunks(logical_chunks)?;
             // Drives already carry a finalized resize the chain view has not
             // reached (DB restored or wiped): mine and pack the retained prefix
@@ -2168,12 +2158,43 @@ impl IrysNode {
         let block_discovery_facade =
             BlockDiscoveryFacadeImpl::new(service_senders.block_discovery.clone());
 
-        let block_status_provider = BlockStatusProvider::new(
+        let block_status_provider =
+            BlockStatusProvider::new(block_index_guard.clone(), block_tree_guard.clone());
+
+        // The storage module service applies every assignment change. Every
+        // module opened parked, so it applies the startup verdict now.
+        // Startup waits until every decision is applied. A waiting or deferred
+        // drive is only parked; the acknowledgement does not mean every drive
+        // holds its epoch assignment. Nothing that can move the tip, migrate
+        // chunks or prune the cache (gossip, p2p, sync, the API, mining) starts
+        // before this point. Here `in_sync` is false, which only disables
+        // `decide`'s stamp flag for a v1 or incomplete file. A store still
+        // records the height when the file records no partition or is already
+        // trusted v2 for this chain.
+        debug!("Starting StorageModuleService");
+        let storage_module_handle = StorageModuleService::spawn_service(
+            receivers.storage_modules,
+            storage_modules.clone(),
             block_index_guard.clone(),
             block_tree_guard.clone(),
-            config.consensus.block_tree_depth,
-            u64::from(config.consensus.block_migration_depth),
+            service_senders.clone(),
+            &config,
+            chain_identity,
+            runtime_handle.clone(),
         );
+        let (startup_assignments, startup_applied) =
+            StorageModuleServiceMessage::assignments_updated(
+                &block_tree_guard.read().canonical_epoch_snapshot(),
+                config.node_config.miner_address(),
+                false,
+            )
+            .with_applied_ack();
+        service_senders
+            .storage_modules
+            .send_traced(startup_assignments)?;
+        startup_applied.await.map_err(|_| {
+            eyre::eyre!("storage module service stopped before applying the startup assignments")
+        })?;
 
         // In case if you're wondering why this channel is not in the service senders:
         // It's because ChainSyncService depends on the BlockPool, and moving it to actors will
@@ -2283,7 +2304,6 @@ impl IrysNode {
             Arc::clone(&block_pool),
             Arc::clone(&gossip_data_handler),
             (chain_sync_tx, chain_sync_rx),
-            service_senders.reth_service.clone(),
             vdf_controller.clone(),
         );
 
@@ -2297,6 +2317,10 @@ impl IrysNode {
                 config.consensus.block_tree_depth as usize,
             )?
         };
+        // Persist the startup finalized block before sending the initial FCU; when no
+        // record exists yet (first start after an upgrade, or after an operator rollback
+        // deleted it), this establishes the durable `FinalizedBlock` floor.
+        fcu_markers.store_finalized_block(&irys_db)?;
 
         let (fcu_tx, fcu_rx) = oneshot::channel();
         service_senders
@@ -2372,23 +2396,6 @@ impl IrysNode {
             block_tree_lifecycle: block_tree_lifecycle.clone(),
             backfill_complete,
         };
-
-        // Spawn the StorageModuleService to manage the life-cycle of storage modules
-        // This service:
-        // - Monitors partition assignments from the network
-        // - Initializes storage modules when they receive partition assignments
-        // - Handles the dynamic addition/removal of storage modules
-        // - Coordinates with the epoch service for runtime updates
-        debug!("Starting StorageModuleService");
-        let storage_module_handle = StorageModuleService::spawn_service(
-            receivers.storage_modules,
-            storage_modules.clone(),
-            block_index_guard.clone(),
-            block_tree_guard.clone(),
-            service_senders.clone(),
-            &config,
-            runtime_handle.clone(),
-        );
 
         // Production chunk fetcher is the HTTP chunk fetcher
         let max_peer_response_bytes = config.node_config.max_peer_response_bytes;
@@ -2664,50 +2671,8 @@ impl IrysNode {
             handles.push(handle);
         }
 
-        // request packing for uninitialized ranges of assigned storage modules
-        for sm in storage_modules_guard
-            .read()
-            .iter()
-            .filter(|sm| sm.partition_assignment().is_some())
-        {
-            let uninitialized = sm.get_intervals(ChunkType::Uninitialized);
-            let sender = service_senders.packing_sender();
-            let sm = sm.clone();
-
-            debug!(
-                "SM {} has {} Uninitialized intervals",
-                &sm.id,
-                &uninitialized.len()
-            );
-            // spawn a thread per SM (as packing queues are per-partition)
-            // this is to prevent packing requests getting dropped
-            // note: once we support submodules, this will probably need to change
-            runtime_handle.spawn(async move {
-                for interval in uninitialized {
-                    let req = match PackingRequest::new(sm.clone(), PartitionChunkRange(interval)) {
-                        Ok(req) => req,
-                        Err(e) => {
-                            tracing::warn!(
-                                storage_module.id = %sm.id,
-                                packing.interval = ?interval,
-                                "Skipping repacking request: {e:?}"
-                            );
-                            continue;
-                        }
-                    };
-                    if let Err(e) = sender.send(req).await {
-                        tracing::event!(
-                            target: "irys::packing",
-                            tracing::Level::ERROR,
-                            storage_module.id = %sm.id,
-                            packing.interval = ?interval,
-                            "Packing channel closed - {e}; failed to enqueue repacking request"
-                        );
-                        return; // assume this is unrecoverable
-                    }
-                }
-            });
-        }
+        // Modules open parked. The storage module service packs each
+        // module's Uninitialized spans when it applies the startup verdict.
         (controllers, handles)
     }
 
@@ -2749,6 +2714,7 @@ impl IrysNode {
             reth_node_adapter,
             chunk_ingress_state,
             tx_path_fail_streak: std::sync::atomic::AtomicU32::new(0),
+            recall_window_cache: Arc::new(irys_actors::block_validation::RecallWindowCache::new()),
         });
 
         // Spawn the service and get the handle
@@ -2863,17 +2829,36 @@ impl IrysNode {
         )
     }
 
+    /// [`drive_verdict::read_startup_drives`] with the genesis hash from the
+    /// block index: one parked module per drive, and this node's chain
+    /// identity, whose genesis hash later writes stamp.
+    fn drives_at_startup(
+        config: &Config,
+        paths: &[std::path::PathBuf],
+        block_index_guard: &BlockIndexReadGuard,
+    ) -> eyre::Result<(Vec<StorageModuleInfo>, drive_verdict::ChainIdentity)> {
+        let genesis_hash = block_index_guard
+            .read()
+            .get_item(0)
+            .ok_or_eyre("block index has no genesis item")?
+            .block_hash;
+        let startup = drive_verdict::read_startup_drives(config, paths, genesis_hash)?;
+        Ok((startup.parked, startup.identity))
+    }
+
     async fn init_storage_modules(
         config: &Config,
         storage_module_infos: Vec<StorageModuleInfo>,
         consensus: Arc<irys_database::reth_db::DatabaseEnv>,
         partition_chunks: u64,
+        finalized_resize: Option<irys_types::partition_resize::PartitionResizeState>,
     ) -> eyre::Result<Arc<RwLock<Vec<Arc<StorageModule>>>>> {
         let storage_modules = crate::storage_module_init::open_storage_modules(
             config,
             storage_module_infos,
             consensus,
             partition_chunks,
+            finalized_resize,
             #[cfg(test)]
             Duration::ZERO,
         )
@@ -2895,7 +2880,6 @@ impl IrysNode {
             UnboundedSender<SyncChainServiceMessage>,
             UnboundedReceiver<SyncChainServiceMessage>,
         ),
-        reth_service: UnboundedSender<Traced<RethServiceMessage>>,
         vdf_controller: VdfController,
     ) -> (SyncChainServiceFacade, TokioServiceHandle) {
         let facade = SyncChainServiceFacade::new(tx);
@@ -2907,7 +2891,6 @@ impl IrysNode {
             block_index_guard,
             block_pool,
             gossip_data_handler,
-            Some(reth_service),
             vdf_controller,
             runtime_handle,
         );

@@ -2,7 +2,7 @@ use crate::utils::IrysNodeTest;
 use irys_types::{CommitmentTransaction, DataLedger, H256, NodeConfig, irys::IrysSigner};
 
 #[test_log::test(tokio::test)]
-async fn heavy_test_rejection_of_duplicate_tx() -> eyre::Result<()> {
+async fn test_rejection_of_duplicate_tx() -> eyre::Result<()> {
     // ===== TEST ENVIRONMENT SETUP =====
     // Default test node config
     let seconds_to_wait = 10;
@@ -184,5 +184,6 @@ async fn heavy_test_rejection_of_duplicate_tx() -> eyre::Result<()> {
             .collect::<Vec<&H256>>()
     );
 
+    node.stop().await;
     Ok(())
 }

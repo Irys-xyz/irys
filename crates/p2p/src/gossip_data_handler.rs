@@ -50,8 +50,7 @@ const FAILED_HEADER_FETCH_CAPACITY: u64 = 10_000;
 /// Header fetches for pushed bodies above this number wait for a permit.
 const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 
-/// The chunk an announcement names: its commitment (data tree root and
-/// `data_size` under `geometry`) and its index.
+/// The chunk an announcement names: its commitment and chunk index.
 fn announced_chunk_key(
     claim: &crate::wire_types::ChunkAnnouncement,
     geometry: &irys_types::data_tree::Geometry,
@@ -62,10 +61,24 @@ fn announced_chunk_key(
     )
 }
 
-/// A fetched body answers a claim when it names the same chunk: the same
-/// data tree root, `data_size` and index. `data_size` is part of the
-/// commitment, so a body of another size is another chunk. The body must
-/// still prove itself, and `chunk_is_held` decides success.
+/// Spreads concurrent receivers' initial fetch delay across `[0.5x, 1.5x]` of
+/// `base` so peers that receive the same announcement simultaneously do not
+/// stampede the announcer's serve permits. A zero delay stays zero so fast
+/// deterministic tests remain immediate.
+fn jittered_fetch_delay(base: Duration) -> Duration {
+    use rand::Rng as _;
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let half_ms = base_ms / 2;
+    let max_ms = base_ms.saturating_add(half_ms);
+    Duration::from_millis(rand::thread_rng().gen_range(half_ms..=max_ms))
+}
+
+/// A fetched body answers a claim when it names the same chunk.
+/// The tree root, data size and chunk index all participate in identity:
+/// accepting a different size would change the data commitment and chunk key.
 fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnnouncement) -> bool {
     body.data_tree_root == claim.data_tree_root
         && body.data_size == claim.data_size
@@ -77,6 +90,10 @@ enum SourceOutcome {
     Held,
     /// The source had no usable body; a backlog announcer may take its slot.
     Failed,
+    /// The source answered `RateLimited`: rotate it to the back of the backlog
+    /// so a waiting announcer gets a turn this round while keeping the busy
+    /// source eligible for later rounds.
+    RateLimited,
     /// The body was valid but no row exists yet (parked, still committing);
     /// the source is not at fault. Try the next source.
     NextSource,
@@ -278,6 +295,7 @@ where
     /// row only after validating path, length, byte range and leaf hash,
     /// and commits it before replying. A DB error counts as not held, so
     /// the caller fetches rather than drops the chunk.
+    #[cfg(test)]
     pub(crate) fn chunk_is_held(&self, chunk_key: &ChunkKey) -> bool {
         match self
             .block_pool
@@ -292,6 +310,51 @@ where
         }
     }
 
+    /// Metadata-first possession check for `(data_commitment, tx_offset, chunk_key)`.
+    /// Avoids decoding the 256 KiB chunk body when the small index row matches,
+    /// falling back to `CachedChunks` only on an index miss.
+    fn chunk_coords_are_held(
+        &self,
+        data_commitment: irys_types::DataCommitment,
+        tx_offset: irys_types::TxChunkOffset,
+        chunk_key: &ChunkKey,
+    ) -> bool {
+        match self.block_pool.db.view_cache_eyre(|tx| {
+            irys_database::cached_chunk_is_held(tx, data_commitment, tx_offset, chunk_key)
+        }) {
+            Ok(held) => held,
+            Err(error) => {
+                warn!(%error, chunk.key = %chunk_key, "chunk cache lookup failed");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn announcement_is_held(
+        &self,
+        announcement: &crate::wire_types::ChunkAnnouncement,
+    ) -> bool {
+        let geometry = self.config.data_tree_geometry();
+        let data_commitment = irys_types::data_tree::data_commitment(
+            &geometry,
+            announcement.data_tree_root,
+            announcement.data_size,
+        );
+        let chunk_key = irys_types::data_tree::chunk_key(data_commitment, announcement.tx_offset);
+        self.chunk_coords_are_held(data_commitment, announcement.tx_offset, &chunk_key)
+    }
+
+    /// "I have this chunk" from an authenticated peer, holding an announce
+    /// concurrency permit for the lifetime of the blocking job.
+    pub(crate) fn handle_chunk_announcement_with_permit(
+        self: &Arc<Self>,
+        announcer: IrysPeerId,
+        announcement: crate::wire_types::ChunkAnnouncement,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> GossipResult<()> {
+        self.handle_chunk_announcement(announcer, announcement)
+    }
+
     /// "I have this chunk" from an authenticated peer (design, receiving an
     /// announcement, steps 2-5).
     pub(crate) fn handle_chunk_announcement(
@@ -303,7 +366,7 @@ where
         self.chunk_announce.record_announcement();
         let chunk_key = announced_chunk_key(&announcement, &self.config.data_tree_geometry());
         let key = GossipCacheKey::Chunk(chunk_key);
-        if self.chunk_is_held(&chunk_key) {
+        if self.announcement_is_held(&announcement) {
             crate::metrics::record_chunk_announcement_received("held");
             return self.cache.record_seen(announcer, key);
         }
@@ -342,8 +405,11 @@ where
         let claim = *guard.announcement();
         let chunk_key = announced_chunk_key(&claim, &self.config.data_tree_geometry());
         let limits = self.chunk_announce.limits();
+        let initial_delay = jittered_fetch_delay(Duration::from_millis(
+            self.config.node_config.p2p_gossip.chunk_fetch_delay_ms,
+        ));
         let delays = [
-            Duration::from_millis(self.config.node_config.p2p_gossip.chunk_fetch_delay_ms),
+            initial_delay,
             limits.later_round_delays[0],
             limits.later_round_delays[1],
         ];
@@ -377,7 +443,7 @@ where
             while self.chunk_announce.is_arriving(&chunk_key) {
                 tokio::time::sleep(poll).await;
             }
-            if self.chunk_is_held(&chunk_key) {
+            if self.announcement_is_held(claim) {
                 return true;
             }
             // Local pressure preserves the source; the fixed claim lifetime bounds recovery.
@@ -386,6 +452,9 @@ where
                 match self.fetch_from_source(claim, source).await {
                     SourceOutcome::Held => return true,
                     SourceOutcome::Failed => self.chunk_announce.source_failed(claim, source),
+                    SourceOutcome::RateLimited => {
+                        self.chunk_announce.source_rate_limited(claim, source);
+                    }
                     SourceOutcome::NextSource => {}
                     SourceOutcome::RetryLocal => {
                         let _phase = crate::metrics::ChunkFetchPhase::start("cooldown");
@@ -397,7 +466,7 @@ where
                 tried.push(source);
             }
         }
-        self.chunk_is_held(&chunk_key)
+        self.announcement_is_held(claim)
     }
 
     async fn fetch_from_source(
@@ -407,7 +476,7 @@ where
     ) -> SourceOutcome {
         let geometry = self.config.data_tree_geometry();
         let chunk_key = announced_chunk_key(claim, &geometry);
-        if self.chunk_is_held(&chunk_key) {
+        if self.announcement_is_held(claim) {
             return SourceOutcome::Held;
         }
         let Some(peer) = self.peer_list.peer_by_id(&source) else {
@@ -424,7 +493,7 @@ where
             return SourceOutcome::Stopped;
         };
         // A push or another source may have committed the row during the wait.
-        if self.chunk_is_held(&chunk_key) {
+        if self.announcement_is_held(claim) {
             return SourceOutcome::Held;
         }
         let fetched = {
@@ -441,6 +510,17 @@ where
         };
         let body = match fetched {
             Ok(Some(body)) => body,
+            // Transient serve-permit saturation on the remote peer: rotate to
+            // the back of the backlog so waiting announcers get tried in this
+            // round while keeping this source eligible for later rounds.
+            Err(GossipError::RateLimited) => {
+                debug!(
+                    peer = ?source,
+                    chunk.key = %chunk_key,
+                    "chunk fetch source rate limited; rotating to backlog for next round"
+                );
+                return SourceOutcome::RateLimited;
+            }
             Ok(None) | Err(_) => return SourceOutcome::Failed,
         };
         if !body_matches_claim(&body, claim)
@@ -457,7 +537,7 @@ where
             self.ingest_fetched_chunk(body).await
         };
         // Possession, not the ingest reply, decides success.
-        if self.chunk_is_held(&chunk_key) {
+        if self.announcement_is_held(claim) {
             self.chunk_announce.record_fetch_body();
             crate::metrics::record_chunk_body_received("fetch");
             if let Err(error) = self
@@ -484,9 +564,11 @@ where
         use irys_actors::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
         let limits = self.chunk_announce.limits();
         let attempts = limits.overload_backoff.len() + 1;
-        let chunk_key = chunk.chunk_key(&self.config.data_tree_geometry());
+        let geometry = self.config.data_tree_geometry();
+        let data_commitment = chunk.data_commitment(&geometry);
+        let chunk_key = chunk.chunk_key(&geometry);
         for attempt in 0..attempts {
-            if self.chunk_is_held(&chunk_key) {
+            if self.chunk_coords_are_held(data_commitment, chunk.tx_offset, &chunk_key) {
                 return FetchedIngest::Settled;
             }
             let reply = tokio::time::timeout(
@@ -518,15 +600,13 @@ where
         FetchedIngest::RetryLocal
     }
 
-    /// Serve an announced chunk from the local chunk cache, under the
-    /// commitment the announcement names. A reclaimed body is `None`.
-    pub(crate) fn handle_chunk_fetch(
+    /// Serve an announced chunk from the local chunk cache under the commitment
+    /// named by the announcement. A reclaimed body is `None`.
+    pub(crate) fn handle_chunk_fetch_with_permit(
         &self,
         request: &crate::wire_types::ChunkAnnouncement,
+        _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> GossipResult<Option<UnpackedChunk>> {
-        let Ok(_permit) = Arc::clone(&self.chunk_announce.serve_permits).try_acquire_owned() else {
-            return Err(GossipError::RateLimited);
-        };
         let geometry = self.config.data_tree_geometry();
         let data_commitment = irys_types::data_tree::data_commitment(
             &geometry,
@@ -2335,6 +2415,75 @@ mod body_fetch_recovery_tests {
         assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
     }
 
+    /// RLP encodes `ledger_id: None` and `Some(0)` the same when `tx_path`
+    /// follows, so a relayer can send a twin of an honest data-PoA header with
+    /// the same signature and block hash. The twin is rejected before the hash
+    /// enters the seen cache, so it cannot make the node skip the honest copy.
+    #[tokio::test]
+    async fn non_canonical_twin_does_not_block_the_honest_header() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut honest = irys_testing_utils::new_mock_signed_header();
+        honest.height = 1;
+        honest.previous_block_hash = H256::random();
+        honest.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        honest.poa.tx_path = Some(irys_types::Base64(vec![1, 2, 3]));
+        honest.poa.data_path = Some(irys_types::Base64(vec![4, 5, 6]));
+        honest.test_sign();
+        let mut twin = honest.clone();
+        twin.poa.ledger_id = None;
+        assert!(
+            twin.is_signature_valid(),
+            "the twin keeps a valid signature"
+        );
+        let block_hash = honest.block_hash;
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x62, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let rejected = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x62),
+                Arc::new(twin),
+                addr,
+            )
+            .await;
+        assert!(
+            matches!(rejected, Err(GossipError::InvalidData(_))),
+            "expected invalid data, got {rejected:?}"
+        );
+        assert!(
+            !handler
+                .cache
+                .seen_block_from_any_peer(&block_hash)
+                .expect("cache read"),
+            "a rejected twin must not mark the hash as seen"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull for the twin");
+
+        let _ = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x62),
+                Arc::new(honest),
+                addr,
+            )
+            .await;
+        assert!(
+            pulls.load(Ordering::SeqCst) > 0,
+            "the honest copy must reach the body pull"
+        );
+    }
+
     /// A failed body pull records the hash in the seen cache. That cache is the
     /// broadcast-exclusion set, so the hash stays, but a later arrival must
     /// still be able to fetch the body. Once the block is in the pool, a
@@ -2675,7 +2824,7 @@ mod body_fetch_recovery_tests {
     /// push within the TTL does not fetch again. A push after the TTL does.
     #[tokio::test]
     async fn failed_header_fetch_is_not_repeated_within_the_ttl() {
-        let ttl = Duration::from_secs(1);
+        let ttl = Duration::from_millis(80);
         let (_dir, peer_list, mut handler) = test_handler();
         with_failed_header_fetch_ttl(&mut handler, ttl);
         let header = orphan_header();
@@ -2701,7 +2850,7 @@ mod body_fetch_recovery_tests {
             "a push within the TTL does not fetch the header"
         );
 
-        tokio::time::sleep(ttl + Duration::from_millis(200)).await;
+        tokio::time::sleep(ttl + Duration::from_millis(30)).await;
         let third = handler
             .handle_block_body(pushed_body(block_hash, 0xC1), addr)
             .await;
@@ -2716,7 +2865,7 @@ mod body_fetch_recovery_tests {
     /// block is processed once the TTL expires.
     #[tokio::test]
     async fn block_is_processed_when_its_header_becomes_available_after_the_ttl() {
-        let ttl = Duration::from_secs(1);
+        let ttl = Duration::from_millis(80);
         let (_dir, peer_list, mut handler) = test_handler();
         with_failed_header_fetch_ttl(&mut handler, ttl);
         let header = orphan_header();
@@ -2740,7 +2889,7 @@ mod body_fetch_recovery_tests {
         assert_eq!(pulls.load(Ordering::SeqCst), pulls_before);
         assert!(!handler.block_pool.contains_block(&block_hash).await);
 
-        tokio::time::sleep(ttl + Duration::from_millis(200)).await;
+        tokio::time::sleep(ttl + Duration::from_millis(30)).await;
         let after_ttl = handler
             .handle_block_body(pushed_body(block_hash, 0xC2), addr)
             .await;
@@ -3677,5 +3826,22 @@ mod tests {
         let mut c = claim;
         c.data_tree_root = DataTreeRoot(H256::random());
         assert!(!body_matches_claim(&chunk, &c));
+    }
+
+    #[test]
+    fn jittered_fetch_delay_preserves_zero_and_bounds_nonzero() {
+        use super::jittered_fetch_delay;
+        use std::time::Duration;
+
+        assert_eq!(jittered_fetch_delay(Duration::ZERO), Duration::ZERO);
+
+        let base = Duration::from_millis(500);
+        for _ in 0..100 {
+            let delay = jittered_fetch_delay(base);
+            assert!(
+                delay >= Duration::from_millis(250) && delay <= Duration::from_millis(750),
+                "unexpected jittered delay: {delay:?}"
+            );
+        }
     }
 }

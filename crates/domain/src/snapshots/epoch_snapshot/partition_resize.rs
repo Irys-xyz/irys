@@ -25,6 +25,38 @@ impl EpochSnapshot {
         self.geometry().partition_chunks
     }
 
+    /// Returns this snapshot's partition-resize activation once `block_index` has
+    /// finalized its activation block; `Ok(None)` before activation or before finality.
+    pub fn finalized_partition_resize(
+        &self,
+        block_index: &crate::BlockIndex,
+    ) -> eyre::Result<Option<PartitionResizeState>> {
+        let Some(resize) = self.partition_resize else {
+            return Ok(None);
+        };
+        let Some(latest_height) = block_index.try_latest_height()? else {
+            return Ok(None);
+        };
+        let finalized = crate::forkchoice_markers::finalized_height(
+            latest_height,
+            self.config.consensus.block_tree_depth,
+            u64::from(self.config.consensus.block_migration_depth),
+        )
+        .max(crate::forkchoice_markers::stored_finalized_height(
+            block_index.db(),
+        )?);
+        if finalized < resize.activation_height {
+            return Ok(None);
+        }
+        eyre::ensure!(
+            block_index
+                .get_item(resize.activation_height)
+                .is_some_and(|b| b.block_hash == resize.activation_hash),
+            "finalized partition resize activation differs from canonical branch"
+        );
+        Ok(Some(resize))
+    }
+
     pub(super) fn activate_partition_resize(
         &mut self,
         block: &IrysBlockHeader,
@@ -352,6 +384,65 @@ mod tests {
             let new_reserve = snapshot.resize_capacity_reserve(old_data * 5 / 2)? * 40;
             assert!(new_reserve >= budget && new_reserve - budget < 40);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn finalized_partition_resize_honors_stored_finalized_height() -> Result<()> {
+        use irys_database::{
+            DatabaseProvider, DatabaseProviderTestExt as _, FinalizedBlock,
+            advance_finalized_block, db::IrysDatabaseExt as _,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut snapshot = parent();
+        let mut node = snapshot.config.node_config.clone();
+        node.base_directory = dir.path().to_path_buf();
+        node.consensus.get_mut().block_migration_depth = 1;
+        node.consensus.get_mut().block_tree_depth = 5;
+        snapshot.config = Config::new_with_random_peer_id(node);
+
+        let activation_block = activation();
+        snapshot.activate_partition_resize(&activation_block)?;
+
+        let db = DatabaseProvider::for_testing(
+            &snapshot.config.node_config.base_directory,
+            &snapshot.config.node_config.irys_cache_data_dir(),
+        )?;
+        let block_index = crate::BlockIndex::new_for_testing(db.clone());
+        for height in 0..=activation_block.height {
+            let block_hash = if height == activation_block.height {
+                activation_block.block_hash
+            } else {
+                H256::from_low_u64_be(height + 1)
+            };
+            block_index.push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash,
+                    num_ledgers: 0,
+                    ledgers: vec![],
+                },
+                height,
+            )?;
+        }
+
+        // Index tip is 12, so derived finalized_height is 12 - (5 - 1) = 8 < 12.
+        assert!(snapshot.finalized_partition_resize(&block_index)?.is_none());
+
+        // Persisting the durable FinalizedBlock record at the activation height
+        // (e.g. after a stop between FCU and migration) must expose finality.
+        db.update_eyre_at("advance_finalized_block", |tx| {
+            advance_finalized_block(
+                tx,
+                &FinalizedBlock {
+                    height: activation_block.height,
+                    block_hash: activation_block.block_hash,
+                },
+            )
+        })?;
+        let finalized = snapshot.finalized_partition_resize(&block_index)?;
+        assert_eq!(finalized, snapshot.partition_resize);
         Ok(())
     }
 }

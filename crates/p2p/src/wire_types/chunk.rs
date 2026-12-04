@@ -44,3 +44,13 @@ impl From<&irys_types::UnpackedChunk> for ChunkAnnouncement {
         }
     }
 }
+
+impl From<irys_types::v2::ChunkAnnouncement> for ChunkAnnouncement {
+    fn from(announcement: irys_types::v2::ChunkAnnouncement) -> Self {
+        Self {
+            data_tree_root: announcement.data_tree_root,
+            data_size: announcement.data_size,
+            tx_offset: announcement.tx_offset,
+        }
+    }
+}

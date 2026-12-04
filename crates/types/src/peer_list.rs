@@ -4,7 +4,6 @@ use crate::{
 
 use crate::v2::GossipDataRequestV2;
 use alloy_primitives::{B256, B512};
-use arbitrary::Arbitrary;
 use bytes::Buf as _;
 #[cfg(feature = "db")]
 use reth_db::DatabaseError;
@@ -17,7 +16,8 @@ use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::debug;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, Arbitrary, PartialEq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PeerScore(u16);
 
 pub const DATA_REQUEST_RETRIES: u8 = 5;
@@ -96,7 +96,8 @@ impl PeerScore {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Arbitrary, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PeerListItemInner {
     pub reputation_score: PeerScore,
     pub response_time: u16,
@@ -284,9 +285,8 @@ impl PeerListItem {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, Arbitrary, PartialOrd, Ord, Hash, Eq, PartialEq,
-)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, Hash, Eq, PartialEq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[serde(deny_unknown_fields)]
 pub struct RethPeerInfo {
     // Reth's PUBLICLY ACCESSIBLE peering port: https://reth.rs/run/ports.html#peering-ports

@@ -1,4 +1,3 @@
-use irys_config::StorageSubmodulesConfig;
 use irys_database::{
     DatabaseProvider, block_header_by_hash, commitment_tx_by_txid, tx_header_by_txid,
 };
@@ -20,7 +19,7 @@ use crate::{
     EpochSnapshot, create_ema_snapshot_from_chain_history,
 };
 
-use super::forkchoice_markers::restore_cache_floor;
+use super::forkchoice_markers::{restore_cache_floor, stored_finalized_height};
 
 /// Why a block is being evicted from the block-tree cache.
 ///
@@ -292,7 +291,6 @@ impl BlockTree {
     /// * `epoch_replay_data` - Genesis state and historical epoch blocks for state reconstruction
     /// * `reth_service_actor` - Actor handle for sending fork choice updates to Reth
     /// * `db` - Database provider for querying block and transaction data
-    /// * `storage_submodules_config` - Storage configuration for epoch snapshot creation (only ever used with `map_storage_modules_to_partition_assignments()`, could probably be refactored out)
     /// * `config` - Full node configuration including consensus and epoch settings
     ///
     /// ## Returns
@@ -304,7 +302,6 @@ impl BlockTree {
         block_index_guard: BlockIndexReadGuard,
         epoch_replay_data: EpochReplayData,
         db: DatabaseProvider,
-        storage_submodules_config: &StorageSubmodulesConfig,
         config: Config,
     ) -> eyre::Result<Self> {
         let consensus_config = &config.consensus;
@@ -317,6 +314,7 @@ impl BlockTree {
                 block_index.latest_height(),
                 consensus_config.block_tree_depth,
                 u64::from(consensus_config.block_migration_depth),
+                stored_finalized_height(&db)?,
             );
             let end = block_index.num_blocks();
             let start_block_hash = block_index
@@ -329,7 +327,6 @@ impl BlockTree {
         // Initialize epoch snapshot from genesis state to establish the baseline
         // for replaying historical epoch transitions up to our target block
         let mut epoch_snapshot = EpochSnapshot::new(
-            storage_submodules_config,
             epoch_replay_data.genesis_block_header,
             epoch_replay_data.genesis_commitments,
             &config,
@@ -855,35 +852,14 @@ impl BlockTree {
         chain.get(idx.checked_sub(1)?).cloned()
     }
 
-    /// Global step number of the most recent canonical block confirmed past reorg risk —
-    /// the deepest block that is both `Onchain` and at least `depth` blocks below the tip.
-    /// Used by the VDF reset-boundary gate so the loop never applies a seed pinned by a
-    /// still-forkable block. Reads the cache in place — no chain clone.
-    ///
-    /// The chain cache (`.0`) is the tip's ancestry; `.1` counts the entries that are not
-    /// `Onchain` (normally zero). We skip `max(not_onchain_count, depth)` from the tip so
-    /// the result is at least `depth` blocks below the tip.
-    #[must_use]
-    pub fn confirmed_canonical_step(&self, depth: u64) -> u64 {
-        let (chain, not_onchain_count) = &self.longest_chain_cache;
-        let skip = (*not_onchain_count).max(usize::try_from(depth).unwrap_or(usize::MAX));
-        let idx = chain.len().saturating_sub(skip.saturating_add(1));
-        chain
-            .get(idx)
-            .map(|entry| entry.header().vdf_limiter_info.global_step_number)
-            .unwrap_or(0)
-    }
-
     /// Find the lowest common ancestor of two tips by walking both lineages
     /// through `previous_block_hash` links in `self.blocks`, then return both
     /// divergent suffixes. Independent of `ChainState` flags — operates only on
     /// parent pointers, the same source `update_longest_chain_cache` walks.
     ///
     /// Both `old_divergent` and `new_divergent` are oldest-first and exclude
-    /// the LCA itself, matching the existing `old_fork_blocks`/`new_fork_blocks`
-    /// contract observed by the mempool's `get_confirmed_range` (which slices
-    /// `fork[0..migration_depth]`, so the oldest-first ordering is load-bearing)
-    /// and other reorg consumers.
+    /// the LCA itself, matching the `old_fork`/`new_fork` ordering expected by
+    /// reorg consumers.
     ///
     /// Returns `Err` if either tip is missing from the cache, or if the walks
     /// exhaust without intersecting (cache miss before reaching a shared
@@ -1101,9 +1077,9 @@ impl BlockTree {
                     self.update_longest_chain_cache();
                     Ok(())
                 }
-                // When we add blocks to the block tree that we produced locally, they are added
-                // as ChainState::Validated but we can still schedule them for full validation
-                // with their BlockState.
+                // Only tests add a block as `ChainState::Validated(BlockState::Unknown)`
+                // (through `add_common`). Such a block can still be scheduled for full
+                // validation with its BlockState.
                 ChainState::Validated(BlockState::ValidationScheduled) => {
                     entry.chain_state = ChainState::Validated(BlockState::ValidBlock);
                     self.update_longest_chain_cache();
@@ -1202,6 +1178,12 @@ impl BlockTree {
     /// Returns the current possible set of candidate hashes for a given height.
     pub fn get_hashes_for_height(&self, height: u64) -> Option<&HashSet<BlockHash>> {
         self.height_index.get(&height)
+    }
+
+    /// The lowest block height in the tree, or `None` for an empty tree. A new block
+    /// can attach only above it, because its parent must be in the tree.
+    pub fn lowest_height(&self) -> Option<u64> {
+        self.height_index.keys().next().copied()
     }
 
     /// Get the block with maximum cumulative difficulty
@@ -1955,62 +1937,6 @@ mod tests {
             ..Default::default()
         });
         EmaSnapshot::genesis(&genesis_header)
-    }
-
-    /// A corrupt packing file must come back from restore as an error.
-    /// Genesis still builds. The packing read is the failure.
-    #[test]
-    fn corrupt_packing_file_is_a_restore_error() -> eyre::Result<()> {
-        use crate::{BlockIndex, BlockIndexReadGuard, EpochReplayData, PACKING_PARAMS_FILE_NAME};
-        use irys_database::DatabaseProviderTestExt as _;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{BlockIndexItem, NodeConfig};
-        use std::path::PathBuf;
-
-        let tmp = TempDirBuilder::new()
-            .prefix("corrupt-packing-restore")
-            .build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = tmp.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let sub = PathBuf::from("sub");
-        let sub_dir = tmp.path().join(&sub);
-        std::fs::create_dir_all(&sub_dir)?;
-        std::fs::write(sub_dir.join(PACKING_PARAMS_FILE_NAME), b"not = toml [[[")?;
-        let submodules = StorageSubmodulesConfig {
-            is_using_hardcoded_paths: true,
-            submodule_paths: vec![sub],
-        };
-
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        let db =
-            DatabaseProvider::for_testing(&tmp.path().join("index"), &tmp.path().join("cache"))?;
-        let index = BlockIndex::new_for_testing(db.clone());
-        index.push_item(
-            &BlockIndexItem {
-                block_hash: genesis.block_hash,
-                num_ledgers: 0,
-                ledgers: Vec::new(),
-            },
-            0,
-        )?;
-
-        let err = BlockTree::restore_from_db(
-            BlockIndexReadGuard::new(index),
-            EpochReplayData {
-                genesis_block_header: genesis,
-                genesis_commitments: Vec::new(),
-                epoch_blocks: Vec::new(),
-            },
-            db,
-            &submodules,
-            config,
-        )
-        .expect_err("a corrupt packing file must not abort restore");
-        let text = format!("{err:#}");
-        assert!(text.contains("packing params"), "{text}");
-        Ok(())
     }
 
     #[tokio::test]
@@ -2995,75 +2921,6 @@ mod tests {
             check_longest_chain(&[&b11, &b12, &b13b, &b14b], 0, &cache),
             Ok(())
         );
-    }
-
-    /// A validated block that is not the tip is not canonical, so `confirmed_canonical_step`
-    /// never reports its step: the VDF reset-boundary gate must not treat a still-forkable
-    /// block's seed as confirmed during a sync/reorg window.
-    #[test]
-    fn confirmed_canonical_step_ignores_validated_block_above_tip() {
-        let comm_cache = Arc::new(CommitmentSnapshot::default());
-
-        let mut b1 = random_block(U256::from(1));
-        b1.vdf_limiter_info.global_step_number = 10;
-        b1.test_sign();
-        let mut cache = BlockTree::new(&b1, ConsensusConfig::testing()); // b1 is Onchain
-
-        let mut b2 = random_block(U256::from(2));
-        b2.vdf_limiter_info.global_step_number = 20;
-        let mut b2 = extend_chain(b2, &b1);
-        cache
-            .add_block(
-                &seal_block(&mut b2),
-                comm_cache.clone(),
-                dummy_epoch_snapshot(),
-                dummy_ema_snapshot(),
-            )
-            .unwrap();
-        cache
-            .add_common(
-                b2.block_hash,
-                &seal_block(&mut b2),
-                comm_cache.clone(),
-                dummy_epoch_snapshot(),
-                dummy_ema_snapshot(),
-                ChainState::Validated(BlockState::ValidBlock),
-            )
-            .unwrap();
-        cache.mark_tip(&b2.block_hash).unwrap(); // b2 becomes Onchain
-
-        // b3 is the heaviest block but only Validated, not the tip, so still forkable.
-        let mut b3 = random_block(U256::from(3));
-        b3.vdf_limiter_info.global_step_number = 30;
-        let mut b3 = extend_chain(b3, &b2);
-        cache
-            .add_block(
-                &seal_block(&mut b3),
-                comm_cache.clone(),
-                dummy_epoch_snapshot(),
-                dummy_ema_snapshot(),
-            )
-            .unwrap();
-        cache
-            .add_common(
-                b3.block_hash,
-                &seal_block(&mut b3),
-                comm_cache,
-                dummy_epoch_snapshot(),
-                dummy_ema_snapshot(),
-                ChainState::Validated(BlockState::ValidBlock),
-            )
-            .unwrap();
-
-        // Cache = [b1, b2]: the canonical chain follows the tip, not the heaviest block.
-        check_longest_chain(&[&b1, &b2], 0, &cache).unwrap();
-
-        // The gate reports the tip (b2, step 20) at depth 0 and never the forkable b3
-        // (step 30).
-        assert_eq!(cache.confirmed_canonical_step(0), 20);
-        assert_eq!(cache.confirmed_canonical_step(1), 10);
-        // `depth` past the oldest cached block saturates to it.
-        assert_eq!(cache.confirmed_canonical_step(2), 10);
     }
 
     /// Regression for the per-boundary VDF seed lookup: the provider must resolve the canonical

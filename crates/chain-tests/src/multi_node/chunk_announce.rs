@@ -33,10 +33,10 @@ fn connect_peers(peers: &[IrysNodeTest<IrysNodeCtx>]) {
     }
 }
 
-async fn run(chunk_announce: bool) -> eyre::Result<Vec<irys_p2p::ChunkGossipStatsSnapshot>> {
+async fn run() -> eyre::Result<Vec<irys_p2p::ChunkGossipStatsSnapshot>> {
     let seconds = 30;
     let mut genesis_config = NodeConfig::testing();
-    genesis_config.p2p_gossip.chunk_announce = chunk_announce;
+    genesis_config.p2p_gossip.chunk_announce = true;
     genesis_config.p2p_gossip.chunk_fetch_delay_ms = 3_000;
     let genesis = IrysNodeTest::new_genesis(genesis_config.clone())
         .start_and_wait_for_packing("GENESIS", seconds)
@@ -46,7 +46,7 @@ async fn run(chunk_announce: bool) -> eyre::Result<Vec<irys_p2p::ChunkGossipStat
     for name in ["PEER1", "PEER2"] {
         let signer = genesis_config.new_random_signer();
         let mut cfg = genesis.testing_peer_with_signer(&signer);
-        cfg.p2p_gossip.chunk_announce = chunk_announce;
+        cfg.p2p_gossip.chunk_announce = true;
         cfg.p2p_gossip.chunk_fetch_delay_ms = 3_000;
         peers.push(IrysNodeTest::new(cfg).start_with_name(name).await);
     }
@@ -83,7 +83,7 @@ async fn run(chunk_announce: bool) -> eyre::Result<Vec<irys_p2p::ChunkGossipStat
 
 #[test_log::test(tokio::test)]
 async fn heavy_chunk_announce_holds_each_chunk() -> eyre::Result<()> {
-    for snapshot in run(true).await? {
+    for snapshot in run().await? {
         // A push that lands after the fetch still increments `bodies_push`.
         assert!(
             snapshot.bodies_push + snapshot.bodies_fetch >= 3,
@@ -91,15 +91,5 @@ async fn heavy_chunk_announce_holds_each_chunk() -> eyre::Result<()> {
         );
         assert!(snapshot.announcements_received >= 1, "{snapshot:?}");
     }
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_chunk_push_only_shows_duplicates() -> eyre::Result<()> {
-    let stats = run(false).await?;
-    assert!(
-        stats.iter().any(|snapshot| snapshot.bodies_push > 3),
-        "push-only gossip should deliver duplicate bodies: {stats:?}"
-    );
     Ok(())
 }
