@@ -1748,34 +1748,27 @@ mod tests {
         });
         task.stage_signal
             .store(VdfTaskStage::FastForwardBatch as u8, Ordering::Relaxed);
-        *task.last_progress_at.lock().unwrap() =
-            Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        let stale = || Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        *task.last_progress_at.lock().unwrap() = stale();
         scheduler.current = Some(task);
 
         let signals = irys_vdf::fast_forward_channel().2;
+        let timeout = Duration::from_secs(5);
         signals.mark_buffer_suspect();
-        assert!(
-            scheduler
-                .abort_stalled_current(Duration::from_secs(5), &signals)
-                .is_none()
-        );
+        assert!(scheduler.abort_stalled_current(timeout, &signals).is_none());
         assert_eq!(cancel.load(Ordering::Relaxed), CancelEnum::Continue as u8);
 
         signals.test_record_heal_applied();
-        assert!(
-            scheduler
-                .abort_stalled_current(Duration::from_secs(5), &signals)
-                .is_none()
-        );
+        assert!(scheduler.abort_stalled_current(timeout, &signals).is_none());
         *scheduler
             .current
             .as_ref()
             .unwrap()
             .last_progress_at
             .lock()
-            .unwrap() = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+            .unwrap() = stale();
         let (_, stage) = scheduler
-            .abort_stalled_current(Duration::from_secs(5), &signals)
+            .abort_stalled_current(timeout, &signals)
             .expect("watchdog must abort stalled FastForwardBatch after heal clears");
         assert_eq!(stage, VdfTaskStage::FastForwardBatch);
         assert_eq!(cancel.load(Ordering::Relaxed), CancelEnum::Cancelled as u8);

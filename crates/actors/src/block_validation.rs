@@ -4167,49 +4167,48 @@ pub(crate) fn build_fork_local_step_window_arc(
 }
 
 #[cfg(test)]
-mod fork_local_window_tests {
+mod fork_local_recall_window_tests {
     use super::*;
     use irys_database::{DatabaseProviderTestExt as _, tables::IrysBlockHeaders};
-    use irys_domain::{BlockTree, ChainState, CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
+    use irys_domain::{
+        BlockState, BlockTree, ChainState, CommitmentSnapshot, EmaSnapshot, EpochSnapshot,
+    };
     use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
     use irys_types::{BlockBody, SealedBlock};
     use reth_db::transaction::DbTxMut as _;
 
-    /// Build a signed header whose VDF info covers `[first_step, first_step + values.len() - 1]`
-    /// with the given step values, chained to `prev`.
-    fn vdf_header(height: u64, prev: H256, first_step: u64, values: &[u64]) -> IrysBlockHeader {
+    fn vdf_header(height: u64, prev: H256, first_step: u64, values: &[H256]) -> IrysBlockHeader {
         let mut h = IrysBlockHeader::new_mock_header();
         h.height = height;
         h.previous_block_hash = prev;
         h.vdf_limiter_info.global_step_number = first_step + values.len() as u64 - 1;
-        h.vdf_limiter_info.steps =
-            H256List(values.iter().map(|v| H256::from_low_u64_be(*v)).collect());
+        h.vdf_limiter_info.steps = H256List(values.to_vec());
         h.test_sign();
         h
     }
 
-    fn genesis_header() -> IrysBlockHeader {
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.test_sign();
-        genesis
+    fn steps_u64(vals: &[u64]) -> Vec<H256> {
+        vals.iter().map(|v| H256::from_low_u64_be(*v)).collect()
     }
 
-    fn expected(range: std::ops::RangeInclusive<u64>) -> Vec<H256> {
-        range.map(H256::from_low_u64_be).collect()
+    fn genesis_header() -> IrysBlockHeader {
+        let mut g = IrysBlockHeader::new_mock_header();
+        g.height = 0;
+        g.test_sign();
+        g
     }
 
     fn make_tree_and_db(
+        config: &ConsensusConfig,
         tree_root: &IrysBlockHeader,
-        tree_children: &[IrysBlockHeader],
+        tree_children: &[(&IrysBlockHeader, ChainState)],
         db_blocks: &[IrysBlockHeader],
     ) -> (BlockTreeReadGuard, DatabaseProvider, impl Drop + use<>) {
         let tmp = TempDirBuilder::new().prefix("fork-local-window-").build();
         let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
             .expect("open test db");
-        let config = ConsensusConfig::testing();
-        let mut tree = BlockTree::new(tree_root, config);
-        for hdr in tree_children {
+        let mut tree = BlockTree::new(tree_root, config.clone());
+        for &(hdr, state) in tree_children {
             let sealed = Arc::new(
                 SealedBlock::new(
                     hdr.clone(),
@@ -4226,7 +4225,7 @@ mod fork_local_window_tests {
                 Arc::new(CommitmentSnapshot::default()),
                 Arc::new(EpochSnapshot::default()),
                 EmaSnapshot::genesis(tree_root),
-                ChainState::Onchain,
+                state,
             )
             .unwrap();
         }
@@ -4247,411 +4246,220 @@ mod fork_local_window_tests {
     }
 
     #[test]
-    fn window_within_single_block_needs_no_ancestor_walk() {
+    fn fork_local_step_window_scenarios() {
+        let cfg = ConsensusConfig::testing();
         let genesis = genesis_header();
-        let b1 = vdf_header(1, genesis.block_hash, 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, b1.block_hash, 5, &[5, 6, 7, 8]);
-        let b3 = vdf_header(3, b2.block_hash, 9, &[9, 10, 11, 12]);
-        let (tree, db, _tmp) = make_tree_and_db(&genesis, &[], &[]);
+        let b1 = vdf_header(1, genesis.block_hash, 1, &steps_u64(&[1, 2, 3, 4]));
+        let b2 = vdf_header(2, b1.block_hash, 5, &steps_u64(&[5, 6, 7, 8]));
+        let b3 = vdf_header(3, b2.block_hash, 9, &steps_u64(&[9, 10, 11, 12]));
+        let (empty_tree, empty_db, _tmp0) = make_tree_and_db(&cfg, &genesis, &[], &[]);
 
-        // [9,12] lies entirely inside b3; neither tree nor DB is consulted.
-        let out =
-            build_fork_local_step_window_arc(&b3, 9, &tree, &db, None).expect("window buildable");
-        assert_eq!(out.0, expected(9..=12));
-    }
-
-    #[test]
-    fn window_reconstructs_across_tree_and_db_ancestors() {
-        // b1 lives only in MDBX (pruned from BlockTree); b2 is the BlockTree root; b3 is under validation.
-        let genesis = genesis_header();
-        let b1 = vdf_header(1, genesis.block_hash, 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, b1.block_hash, 5, &[5, 6, 7, 8]);
-        let b3 = vdf_header(3, b2.block_hash, 9, &[9, 10, 11, 12]);
-        let (tree, db, _tmp) = make_tree_and_db(&b2, &[], &[b1]);
-
-        let out = build_fork_local_step_window_arc(&b3, 3, &tree, &db, None)
-            .expect("window must straddle BlockTree and MDBX cleanly");
-        assert_eq!(out.0, expected(3..=12));
-    }
-
-    #[test]
-    fn missing_ancestor_yields_none() {
-        let genesis = genesis_header();
-        let b1 = vdf_header(1, genesis.block_hash, 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, b1.block_hash, 5, &[5, 6, 7, 8]);
-        let b3 = vdf_header(3, b2.block_hash, 9, &[9, 10, 11, 12]);
-        let (tree, db, _tmp) = make_tree_and_db(&genesis, &[], &[]);
-
-        let out = build_fork_local_step_window_arc(&b3, 3, &tree, &db, None);
-        assert!(
-            out.is_none(),
-            "an unavailable ancestor must yield None (soft StepsUnavailable), never a partial window"
-        );
-    }
-
-    /// Non-contiguous ancestry in either BlockTree or MDBX must yield `None`.
-    #[test]
-    fn gapped_ancestry_in_tree_or_db_yields_none() {
-        // b1 covers [1..=4]; b2 claims [7..=8] (steps 5,6 missing); b3 covers [9..=12].
-        let genesis = genesis_header();
-        let b1 = vdf_header(1, genesis.block_hash, 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, b1.block_hash, 7, &[7, 8]);
-        let b3 = vdf_header(3, b2.block_hash, 9, &[9, 10, 11, 12]);
-
-        // Case 1: gap detected inside BlockTree walk.
-        let (tree_both, db_empty, _tmp1) =
-            make_tree_and_db(&genesis, &[b1.clone(), b2.clone()], &[]);
-        assert!(
-            build_fork_local_step_window_arc(&b3, 3, &tree_both, &db_empty, None).is_none(),
-            "non-contiguous ancestry in BlockTree must yield None"
+        // 1. Window within single block needs no tree/DB walk.
+        assert_eq!(
+            build_fork_local_step_window_arc(&b3, 9, &empty_tree, &empty_db, None)
+                .unwrap()
+                .0,
+            steps_u64(&[9, 10, 11, 12])
         );
 
-        // Case 2: gap detected inside MDBX walk (b2 is tree root, gapped b1 in DB).
-        let (tree_b2, db_b1, _tmp2) = make_tree_and_db(&b2, &[], &[b1]);
-        assert!(
-            build_fork_local_step_window_arc(&b3, 3, &tree_b2, &db_b1, None).is_none(),
-            "non-contiguous ancestry in DB must yield None"
-        );
-    }
+        // 2. Missing ancestor yields None (soft StepsUnavailable), never a partial window.
+        assert!(build_fork_local_step_window_arc(&b3, 3, &empty_tree, &empty_db, None).is_none());
 
-    /// Repeated requests for the same block (e.g. multiple producer solutions
-    /// evaluated against one parent) must hit `RecallWindowCache` directly by
-    /// `block.block_hash` without touching `BlockTree` or MDBX.
-    #[test]
-    fn repeated_request_for_same_block_hits_cache_directly() {
-        let genesis = genesis_header();
-        let b1 = vdf_header(1, genesis.block_hash, 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, b1.block_hash, 5, &[5, 6, 7, 8]);
-        let (tree, db, _tmp1) = make_tree_and_db(&genesis, &[b1, b2.clone()], &[]);
+        // 3. Reconstructs cleanly across BlockTree root (b2) and MDBX (b1).
+        let (tree_db, db_b1, _tmp1) = make_tree_and_db(&cfg, &b2, &[], std::slice::from_ref(&b1));
+        assert_eq!(
+            build_fork_local_step_window_arc(&b3, 3, &tree_db, &db_b1, None)
+                .unwrap()
+                .0,
+            (3..=12).map(H256::from_low_u64_be).collect::<Vec<_>>()
+        );
+
+        // 4. Non-contiguous (gapped) ancestry yields None in both BlockTree and MDBX.
+        let b2_gap = vdf_header(2, b1.block_hash, 7, &steps_u64(&[7, 8]));
+        let b3_gap = vdf_header(3, b2_gap.block_hash, 9, &steps_u64(&[9, 10, 11, 12]));
+        let (tree_gap, db_empty, _tmp2) = make_tree_and_db(
+            &cfg,
+            &genesis,
+            &[(&b1, ChainState::Onchain), (&b2_gap, ChainState::Onchain)],
+            &[],
+        );
+        assert!(build_fork_local_step_window_arc(&b3_gap, 3, &tree_gap, &db_empty, None).is_none());
+        let (tree_b2_gap, db_b1_gap, _tmp3) =
+            make_tree_and_db(&cfg, &b2_gap, &[], std::slice::from_ref(&b1));
+        assert!(
+            build_fork_local_step_window_arc(&b3_gap, 3, &tree_b2_gap, &db_b1_gap, None).is_none()
+        );
+
+        // 5. Repeated request for the same block hits RecallWindowCache directly (same Arc).
+        let (tree_full, db_full, _tmp4) = make_tree_and_db(
+            &cfg,
+            &genesis,
+            &[(&b1, ChainState::Onchain), (&b2, ChainState::Onchain)],
+            &[],
+        );
         let cache = RecallWindowCache::new();
-
-        // Cold call walks ancestry and caches under `b2.block_hash`.
-        let first = build_fork_local_step_window_arc(&b2, 3, &tree, &db, Some(&cache))
+        let first = build_fork_local_step_window_arc(&b2, 3, &tree_full, &db_full, Some(&cache))
             .expect("cold build must succeed");
-        assert_eq!(first.0, expected(3..=8));
-
-        // Second call with empty BlockTree + empty DB must still succeed via direct cache hit.
-        let (empty_tree, empty_db, _tmp2) = make_tree_and_db(&genesis, &[], &[]);
+        assert_eq!(
+            first.0,
+            (3..=8).map(H256::from_low_u64_be).collect::<Vec<_>>()
+        );
         let second = build_fork_local_step_window_arc(&b2, 3, &empty_tree, &empty_db, Some(&cache))
-            .expect("second lookup for the identical block must hit RecallWindowCache directly");
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "direct cache hit must return the same Arc without re-allocating"
-        );
-    }
-}
-
-#[cfg(test)]
-mod recall_range_ancestry_authority_tests {
-    use super::*;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{
-        BlockState, BlockTree, ChainState, CommitmentSnapshot, EmaSnapshot, EpochSnapshot,
-    };
-    use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-    use irys_types::{BlockBody, SealedBlock};
-
-    /// Everything `recall_recall_range_is_valid` needs, with a block whose own
-    /// steps cover the full recall window plus a distinct `other_chain_offset`
-    /// representing an offset from a different VDF chain.
-    struct RecallFixture {
-        config: ConsensusConfig,
-        block: IrysBlockHeader,
-        block_tree_guard: BlockTreeReadGuard,
-        db: DatabaseProvider,
-        fork_offset: usize,
-        other_chain_offset: usize,
-        chunks_per_range: u64,
-        _tempdir: irys_testing_utils::tempfile::TempDir,
+            .expect("second lookup must hit RecallWindowCache directly");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
-    fn fixture() -> RecallFixture {
-        // Small recall grid: 10 chunks / 2 per range = 5 ranges, so the window
-        // for a step-3 block is [reset_step(3)=1, 3].
-        let mut config = ConsensusConfig::testing();
-        config.num_chunks_in_partition = 10;
-        config.num_chunks_in_recall_range = 2;
-        let chunks_per_range = config.num_chunks_in_recall_range;
-        let num_ranges = irys_efficient_sampling::num_recall_ranges_in_partition(&config) as usize;
+    #[tokio::test]
+    async fn recall_range_ancestry_authority_scenarios() {
+        let mut cfg = ConsensusConfig::testing();
+        cfg.num_chunks_in_partition = 10;
+        cfg.num_chunks_in_recall_range = 2;
+        let cpr = cfg.num_chunks_in_recall_range;
+        let num_ranges = irys_efficient_sampling::num_recall_ranges_in_partition(&cfg) as usize;
+        let to_chunks = |off: usize| u32::try_from(off as u64 * cpr).unwrap();
+        let geom = PartitionGeometry::legacy(&cfg);
 
-        let partition_hash = H256::repeat_byte(0x77);
-        let fork_values: Vec<H256> = (1..=3).map(H256::from_low_u64_be).collect();
-        let fork_offset = irys_efficient_sampling::get_recall_range(
+        // 1. Self-contained block at step 3: rejects wrong-chain offset (Mismatch),
+        //    accepts own-ancestry offset, and returns soft StepsUnavailable when ancestry missing.
+        let part = H256::repeat_byte(0x77);
+        let fork_vals = steps_u64(&[1, 2, 3]);
+        let fork_off = irys_efficient_sampling::get_recall_range(
             num_ranges,
-            &H256List(fork_values.clone()),
-            &partition_hash,
+            &H256List(fork_vals.clone()),
+            &part,
         )
-        .expect("fork window offset");
+        .unwrap();
+        let mut blk = IrysBlockHeader::new_mock_header();
+        blk.vdf_limiter_info.global_step_number = 3;
+        blk.vdf_limiter_info.steps = H256List(fork_vals);
+        blk.poa.partition_hash = part;
+        let genesis = genesis_header();
+        let (empty_tree, empty_db, _tmp0) = make_tree_and_db(&cfg, &genesis, &[], &[]);
 
-        // Any other recall range index != fork_offset represents an offset from
-        // a different VDF chain.
-        let other_chain_offset = (fork_offset + 1) % num_ranges;
+        blk.poa.partition_chunk_offset = to_chunks((fork_off + 1) % num_ranges);
+        assert!(matches!(
+            recall_recall_range_is_valid(&blk, geom, &empty_tree, &empty_db).await,
+            Err(RecallRangeError::Mismatch(_))
+        ));
 
-        // Block at step 3 carrying its own full window [1, 3].
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.vdf_limiter_info.global_step_number = 3;
-        block.vdf_limiter_info.steps = H256List(fork_values);
-        block.poa.partition_hash = partition_hash;
-
-        // Real (empty-beyond-genesis) tree + DB: the self-contained block never
-        // consults them; the ancestry-miss test relies on them resolving nothing.
-        let tmp = TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
-            .expect("open temp MDBX env");
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.test_sign();
-        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(
-            BlockTree::new(&genesis, config.clone()),
-        )));
-
-        RecallFixture {
-            config,
-            block,
-            block_tree_guard,
-            db,
-            fork_offset,
-            other_chain_offset,
-            chunks_per_range,
-            _tempdir: tmp,
-        }
-    }
-
-    impl RecallFixture {
-        fn offset_in_chunks(&self, range_offset: usize) -> u32 {
-            u32::try_from(range_offset as u64 * self.chunks_per_range).expect("small fixture")
-        }
-
-        async fn run(&self) -> Result<(), RecallRangeError> {
-            recall_recall_range_is_valid(
-                &self.block,
-                PartitionGeometry::legacy(&self.config),
-                &self.block_tree_guard,
-                &self.db,
-            )
+        blk.poa.partition_chunk_offset = to_chunks(fork_off);
+        recall_recall_range_is_valid(&blk, geom, &empty_tree, &empty_db)
             .await
-        }
-    }
+            .expect("fork-window-valid block must pass");
 
-    /// A block whose recall offset matches a different (e.g. canonical)
-    /// VDF chain rather than its own ancestry must ALWAYS be rejected with
-    /// `RecallRangeError::Mismatch` (fixes #1808).
-    #[tokio::test]
-    async fn recall_range_rejects_offset_from_different_vdf_chain() {
-        let mut f = fixture();
-        f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.other_chain_offset);
+        blk.vdf_limiter_info.steps = H256List(vec![blk.vdf_limiter_info.steps.0[2]]);
+        assert!(matches!(
+            recall_recall_range_is_valid(&blk, geom, &empty_tree, &empty_db).await,
+            Err(RecallRangeError::StepsUnavailable(_))
+        ));
 
-        let err = f.run().await.expect_err(
-            "an offset from a different VDF chain must fail against the block's own ancestry",
+        // 2. Two resolvable same-height parent branches with cache priming & isolation:
+        //    side-fork child must validate against its own parent's window even when
+        //    `canon_parent` is cached at step 2; `canon_child` hits cache on empty tree/DB.
+        let part2 = H256::repeat_byte(0x42);
+        let (step_1, step_3, canon_step_2) = (
+            H256::repeat_byte(0x01),
+            H256::repeat_byte(0x33),
+            H256::repeat_byte(0xC2),
         );
-        assert!(
-            matches!(err, RecallRangeError::Mismatch(_)),
-            "fork-local disagreement is a consensus mismatch, got: {err:?}"
-        );
-    }
+        let mut g2 = genesis_header();
+        g2.vdf_limiter_info.global_step_number = 1;
+        g2.vdf_limiter_info.steps = H256List(vec![step_1]);
+        g2.test_sign();
 
-    /// A block whose recall offset matches its own ancestry must pass.
-    #[tokio::test]
-    async fn recall_range_accepts_offset_matching_block_ancestry() {
-        let mut f = fixture();
-        f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.fork_offset);
-
-        f.run().await.expect("a fork-window-valid block must pass");
-    }
-
-    /// A block that does NOT carry its full window and whose ancestry is
-    /// unavailable returns soft `StepsUnavailable` (requeue), never a hard reject.
-    #[tokio::test]
-    async fn recall_range_with_unavailable_ancestry_is_soft() {
-        let mut f = fixture();
-        // Only the last step is embedded: first_step = 3, window starts at 1,
-        // and the parent hash resolves nowhere in the empty tree/DB.
-        f.block.vdf_limiter_info.steps = H256List(vec![f.block.vdf_limiter_info.steps.0[2]]);
-        f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.fork_offset);
-
-        let err = f
-            .run()
-            .await
-            .expect_err("an unavailable window must not validate");
-        assert!(
-            matches!(err, RecallRangeError::StepsUnavailable(_)),
-            "unavailable ancestry is a soft local gap, got: {err:?}"
-        );
-    }
-
-    /// Two resolvable same-height parent branches with distinct VDF steps: a
-    /// child carrying only its own last step and pointing at the side-fork
-    /// parent must validate strictly against the side-fork parent's window
-    /// (both cold and with `RecallWindowCache` populated by the canonical parent).
-    #[tokio::test]
-    async fn recall_range_distinguishes_two_resolvable_same_height_parent_branches() {
-        let mut config = ConsensusConfig::testing();
-        config.num_chunks_in_partition = 10;
-        config.num_chunks_in_recall_range = 2;
-        let chunks_per_range = config.num_chunks_in_recall_range;
-        let num_ranges = irys_efficient_sampling::num_recall_ranges_in_partition(&config) as usize;
-        let partition_hash = H256::repeat_byte(0x42);
-
-        let tmp = TempDirBuilder::new().build();
-        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
-            .expect("open temp MDBX env");
-
-        let step_1 = H256::repeat_byte(0x01);
-        let step_3 = H256::repeat_byte(0x33);
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.vdf_limiter_info.global_step_number = 1;
-        genesis.vdf_limiter_info.steps = H256List(vec![step_1]);
-        genesis.test_sign();
-
-        let canon_step_2 = H256::repeat_byte(0xC2);
-        let canon_offset = irys_efficient_sampling::get_recall_range(
+        let canon_off = irys_efficient_sampling::get_recall_range(
             num_ranges,
             &H256List(vec![step_1, canon_step_2, step_3]),
-            &partition_hash,
+            &part2,
         )
-        .expect("canonical offset");
+        .unwrap();
+        let (fork_step_2, fork_off) = (0x10_u8..=0xFF)
+            .find_map(|b| {
+                let cand = H256::repeat_byte(b);
+                let off = irys_efficient_sampling::get_recall_range(
+                    num_ranges,
+                    &H256List(vec![step_1, cand, step_3]),
+                    &part2,
+                )
+                .unwrap();
+                (off != canon_off).then_some((cand, off))
+            })
+            .expect("distinct fork offset");
 
-        let mut byte = 0x10_u8;
-        let (fork_step_2, fork_offset) = loop {
-            let cand = H256::repeat_byte(byte);
-            let off = irys_efficient_sampling::get_recall_range(
-                num_ranges,
-                &H256List(vec![step_1, cand, step_3]),
-                &partition_hash,
-            )
-            .expect("fork offset");
-            if off != canon_offset {
-                break (cand, off);
-            }
-            byte += 1;
-        };
-
-        let mut canon_parent = IrysBlockHeader::new_mock_header();
-        canon_parent.height = 1;
-        canon_parent.previous_block_hash = genesis.block_hash;
+        let mut canon_parent = vdf_header(1, g2.block_hash, 2, &[canon_step_2]);
         canon_parent.cumulative_diff = 2.into();
-        canon_parent.vdf_limiter_info.global_step_number = 2;
-        canon_parent.vdf_limiter_info.steps = H256List(vec![canon_step_2]);
         canon_parent.test_sign();
-
-        let mut fork_parent = IrysBlockHeader::new_mock_header();
-        fork_parent.height = 1;
-        fork_parent.previous_block_hash = genesis.block_hash;
+        let mut fork_parent = vdf_header(1, g2.block_hash, 2, &[fork_step_2]);
         fork_parent.cumulative_diff = 1.into();
-        fork_parent.vdf_limiter_info.global_step_number = 2;
-        fork_parent.vdf_limiter_info.steps = H256List(vec![fork_step_2]);
         fork_parent.test_sign();
 
-        let mut tree = BlockTree::new(&genesis, config.clone());
-        for (hdr, state) in [
-            (&canon_parent, ChainState::Onchain),
-            (&fork_parent, ChainState::NotOnchain(BlockState::ValidBlock)),
-        ] {
-            let sealed = Arc::new(
-                SealedBlock::new(
-                    Arc::new(hdr.clone()),
-                    BlockBody {
-                        block_hash: hdr.block_hash,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
-            tree.add_common(
-                hdr.block_hash,
-                &sealed,
-                Arc::new(CommitmentSnapshot::default()),
-                Arc::new(EpochSnapshot::default()),
-                EmaSnapshot::genesis(&genesis),
-                state,
-            )
-            .unwrap();
-        }
-        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
+        let (tree, db, _tmp1) = make_tree_and_db(
+            &cfg,
+            &g2,
+            &[
+                (&canon_parent, ChainState::Onchain),
+                (&fork_parent, ChainState::NotOnchain(BlockState::ValidBlock)),
+            ],
+            &[],
+        );
         let cache = Arc::new(RecallWindowCache::new());
+        assert_eq!(
+            build_fork_local_step_window_arc(&canon_parent, 1, &tree, &db, Some(&cache))
+                .unwrap()
+                .0,
+            vec![step_1, canon_step_2]
+        );
 
-        // Prime cache with `canon_parent` itself (`want_start = 1`, `tip_step = 2`)
-        // so both `canon_child` and `fork_child` actually query a live step-2 cache
-        // entry — proving hash-keyed isolation prevents `fork_child` from reusing
-        // `canon_parent`'s cached window while `canon_child` hits it cleanly.
-        let canon_parent_window = build_fork_local_step_window_arc(
-            &canon_parent,
-            1,
-            &block_tree_guard,
-            &db,
-            Some(&cache),
-        )
-        .expect("canon_parent window must build and populate cache at step 2");
-        assert_eq!(canon_parent_window.0, vec![step_1, canon_step_2]);
-
-        let mut canon_child = IrysBlockHeader::new_mock_header();
-        canon_child.height = 2;
-        canon_child.previous_block_hash = canon_parent.block_hash;
-        canon_child.vdf_limiter_info.global_step_number = 3;
-        canon_child.vdf_limiter_info.steps = H256List(vec![step_3]);
-        canon_child.poa.partition_hash = partition_hash;
-        canon_child.poa.partition_chunk_offset =
-            u32::try_from(canon_offset as u64 * chunks_per_range).unwrap();
-        canon_child.test_sign();
+        let make_child = |parent: H256, off: usize| {
+            let mut c = vdf_header(2, parent, 3, &[step_3]);
+            c.poa.partition_hash = part2;
+            c.poa.partition_chunk_offset = to_chunks(off);
+            c.test_sign();
+            c
+        };
+        let canon_child = make_child(canon_parent.block_hash, canon_off);
         recall_recall_range_is_valid_with_cache(
             &canon_child,
-            PartitionGeometry::legacy(&config),
-            &block_tree_guard,
+            geom,
+            &tree,
             &db,
-            Some(Arc::clone(&cache)),
+            Some(cache.clone()),
         )
         .await
         .expect("canonical child must pass against cached canonical parent");
 
-        let mut fork_child = IrysBlockHeader::new_mock_header();
-        fork_child.height = 2;
-        fork_child.previous_block_hash = fork_parent.block_hash;
-        fork_child.vdf_limiter_info.global_step_number = 3;
-        fork_child.vdf_limiter_info.steps = H256List(vec![step_3]);
-        fork_child.poa.partition_hash = partition_hash;
-        fork_child.poa.partition_chunk_offset =
-            u32::try_from(canon_offset as u64 * chunks_per_range).unwrap();
-        fork_child.test_sign();
+        let mut fork_child = make_child(fork_parent.block_hash, canon_off);
+        assert!(matches!(
+            recall_recall_range_is_valid_with_cache(
+                &fork_child,
+                geom,
+                &tree,
+                &db,
+                Some(cache.clone()),
+            )
+            .await,
+            Err(RecallRangeError::Mismatch(_))
+        ));
 
-        let err = recall_recall_range_is_valid_with_cache(
-            &fork_child,
-            PartitionGeometry::legacy(&config),
-            &block_tree_guard,
-            &db,
-            Some(Arc::clone(&cache)),
-        )
-        .await
-        .expect_err("side-fork child using canonical parent's recall offset must fail even with canon_parent cached at step 2");
-        assert!(matches!(err, RecallRangeError::Mismatch(_)));
-
-        // Positive cache-hit check: validate `canon_child` against an EMPTY tree/DB
-        // with `cache` still holding `canon_parent` — proves the cache hit itself works.
-        let empty_tree = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(BlockTree::new(
-            &genesis,
-            config.clone(),
+        // Positive cache hit against empty tree/DB proves cache serves canon_child directly.
+        let empty_g2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(BlockTree::new(
+            &g2,
+            cfg.clone(),
         ))));
         recall_recall_range_is_valid_with_cache(
             &canon_child,
-            PartitionGeometry::legacy(&config),
-            &empty_tree,
+            geom,
+            &empty_g2,
             &db,
-            Some(Arc::clone(&cache)),
+            Some(cache.clone()),
         )
         .await
         .expect("cached canon_parent must serve canon_child without hitting tree or DB");
 
-        fork_child.poa.partition_chunk_offset =
-            u32::try_from(fork_offset as u64 * chunks_per_range).unwrap();
-        recall_recall_range_is_valid_with_cache(
-            &fork_child,
-            PartitionGeometry::legacy(&config),
-            &block_tree_guard,
-            &db,
-            Some(cache),
-        )
-        .await
-        .expect("side-fork child using its own parent's recall offset must pass");
+        fork_child.poa.partition_chunk_offset = to_chunks(fork_off);
+        recall_recall_range_is_valid_with_cache(&fork_child, geom, &tree, &db, Some(cache))
+            .await
+            .expect("side-fork child using its own parent's recall offset must pass");
     }
 }
 

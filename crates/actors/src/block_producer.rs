@@ -3441,12 +3441,16 @@ mod retry_tests {
         assert_eq!(strategy.attempts.load(Ordering::Relaxed), 5);
     }
 
-    /// Under Fission geometry, historical steps `[start..=prev_last]`
-    /// must come from the selected parent's ancestry (cached via `RecallWindowCache`
-    /// on a blocking worker), NOT from a poisoned local VDF buffer.
+    /// Producer VDF ancestry & post-parent capture scenarios:
+    /// 1. Under Fission geometry, historical steps `[start..=prev_last]` come from
+    ///    parent ancestry (cached via `RecallWindowCache`), not a poisoned buffer,
+    ///    and multi-step post-parent suffixes use the captured immutable slice.
+    /// 2. `capture_post_parent_steps_from_state` drops stale pre-rewrite solutions,
+    ///    reconstructs evicted stalled-tip prefixes across reset boundaries, rejects
+    ///    seam mismatches, and rejects retained-window parent-output mismatches.
     #[tokio::test]
-    async fn solution_fits_partition_geometry_uses_parent_ancestry_over_poisoned_vdf_buffer() {
-        use super::check_solution_fits_partition_geometry;
+    async fn producer_vdf_ancestry_and_post_parent_capture_scenarios() {
+        use super::{capture_post_parent_steps_from_state, check_solution_fits_partition_geometry};
         use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
         use irys_domain::{
             BlockTree, BlockTreeReadGuard, ChainState, CommitmentSnapshot, EpochSnapshot,
@@ -3456,18 +3460,16 @@ mod retry_tests {
             BlockBody, Config, ConsensusConfig, ConsensusOptions, H256, H256List, NodeConfig,
             SealedBlock, UnixTimestamp, block_production::Seed, hardfork_config::Fission,
         };
+        use nodit::interval::ii;
+        use std::sync::{Arc, RwLock, atomic::AtomicBool};
 
-        let tmp = TempDirBuilder::new()
-            .prefix("producer-geometry-ancestry-")
-            .build();
-        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
-            .expect("open test db");
-
+        // 1. Fission partition-geometry ancestry + captured post-parent suffix.
+        let tmp = TempDirBuilder::new().prefix("producer-geom-").build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache")).unwrap();
         let mut consensus = ConsensusConfig::testing();
         consensus.num_chunks_in_partition = 40;
         consensus.num_chunks_in_recall_range = 4;
         consensus.hardforks.fission = Some(Fission::proposed(UnixTimestamp::from_secs(10)));
-
         let mut node_config = NodeConfig::testing();
         node_config.consensus = ConsensusOptions::Custom(consensus.clone());
         let config = Config::new_with_random_peer_id(node_config);
@@ -3477,22 +3479,24 @@ mod retry_tests {
         genesis.vdf_limiter_info.global_step_number = 0;
         genesis.test_sign();
 
-        let ancestry_step_1 = H256::repeat_byte(0x11);
-        let ancestry_step_2 = H256::repeat_byte(0x22);
-        let poisoned_step_1 = H256::repeat_byte(0xAA);
-        let step_3 = H256::repeat_byte(0x33);
-        let partition_hash = H256::repeat_byte(0x55);
-
+        let (anc_1, anc_2, poison_1, step_3, step_4, part) = (
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            H256::repeat_byte(0xAA),
+            H256::repeat_byte(0x33),
+            H256::repeat_byte(0x44),
+            H256::repeat_byte(0x55),
+        );
         let mut parent = IrysBlockHeader::new_mock_header();
         parent.height = 1;
         parent.previous_block_hash = genesis.block_hash;
         parent.vdf_limiter_info.global_step_number = 2;
-        parent.vdf_limiter_info.steps = H256List(vec![ancestry_step_1, ancestry_step_2]);
+        parent.vdf_limiter_info.steps = H256List(vec![anc_1, anc_2]);
         parent.test_sign();
 
-        let epoch_snapshot = Arc::new(EpochSnapshot::new(genesis.clone(), vec![], &config));
-        let mut tree = BlockTree::new(&genesis, consensus.clone());
-        let sealed_parent = Arc::new(
+        let epoch_snap = Arc::new(EpochSnapshot::new(genesis.clone(), vec![], &config));
+        let mut tree = BlockTree::new(&genesis, consensus);
+        let sealed = Arc::new(
             SealedBlock::new(
                 parent.clone(),
                 BlockBody {
@@ -3504,226 +3508,136 @@ mod retry_tests {
         );
         tree.add_common(
             parent.block_hash,
-            &sealed_parent,
+            &sealed,
             Arc::new(CommitmentSnapshot::default()),
-            Arc::clone(&epoch_snapshot),
+            Arc::clone(&epoch_snap),
             EmaSnapshot::genesis(&genesis),
             ChainState::Onchain,
         )
         .unwrap();
-        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
-
-        let geometry = epoch_snapshot.consensus_context().geometry();
-        let count = usize::try_from(geometry.recall_ranges()).unwrap();
-        let ancestry_range = irys_efficient_sampling::get_recall_range(
-            count,
-            &H256List(vec![ancestry_step_1, ancestry_step_2, step_3]),
-            &partition_hash,
-        )
-        .unwrap();
-        let (_poisoned_step_2, poisoned_range) = (0x10_u8..=0xFF)
-            .find_map(|b| {
-                let candidate = H256::repeat_byte(b);
-                let range = irys_efficient_sampling::get_recall_range(
-                    count,
-                    &H256List(vec![poisoned_step_1, candidate, step_3]),
-                    &partition_hash,
-                )
-                .unwrap();
-                (range != ancestry_range).then_some((candidate, range))
-            })
-            .expect("must find poisoned step yielding distinct recall range");
-
-        let cache = Arc::new(crate::block_validation::RecallWindowCache::new());
-        let empty_post_parent = H256List::new();
-        let make_solution = |range_idx: usize| SolutionContext {
-            vdf_step: 3,
-            seed: Seed(step_3),
-            partition_hash,
-            chunk_offset: u32::try_from(range_idx as u64 * geometry.recall_chunks).unwrap(),
-            ..SolutionContext::default()
-        };
-
-        let parent_epoch_snapshot = block_tree_guard
+        let tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let parent_epoch = tree_guard
             .read()
             .get_epoch_snapshot(&parent.block_hash)
-            .expect("parent epoch snapshot");
-        assert!(
-            check_solution_fits_partition_geometry(
-                &make_solution(ancestry_range),
-                &parent,
-                &parent_epoch_snapshot,
-                &block_tree_guard,
-                &db,
-                &empty_post_parent,
-                &cache,
-            )
-            .await
-            .unwrap(),
-            "solution matching parent ancestry must be accepted despite poisoned local VDF buffer"
-        );
-        assert!(
-            !check_solution_fits_partition_geometry(
-                &make_solution(poisoned_range),
-                &parent,
-                &parent_epoch_snapshot,
-                &block_tree_guard,
-                &db,
-                &empty_post_parent,
-                &cache,
-            )
-            .await
-            .unwrap(),
-            "solution derived from poisoned local VDF buffer must be rejected"
-        );
-
-        // Multi-step post-parent suffix (`vdf_step = 4`, captured step 3) must use
-        // the captured immutable suffix rather than re-reading the VDF buffer.
-        let step_4 = H256::repeat_byte(0x44);
-        let step_4_range = irys_efficient_sampling::get_recall_range(
-            count,
-            &H256List(vec![ancestry_step_1, ancestry_step_2, step_3, step_4]),
-            &partition_hash,
-        )
-        .unwrap();
-        let captured_suffix = H256List(vec![step_3]);
-        assert!(
-            check_solution_fits_partition_geometry(
-                &SolutionContext {
-                    vdf_step: 4,
-                    seed: Seed(step_4),
-                    partition_hash,
-                    chunk_offset: u32::try_from(step_4_range as u64 * geometry.recall_chunks)
-                        .unwrap(),
-                    ..SolutionContext::default()
-                },
-                &parent,
-                &parent_epoch_snapshot,
-                &block_tree_guard,
-                &db,
-                &captured_suffix,
-                &cache,
-            )
-            .await
-            .unwrap(),
-            "solution with captured post-parent suffix must validate against ancestry + captured suffix"
-        );
-    }
-
-    #[tokio::test]
-    async fn capture_post_parent_steps_drops_stale_solution_and_reconstructs_evicted_prefix() {
-        use super::capture_post_parent_steps_from_state;
-        use irys_types::{
-            Config, H256, IrysBlockHeader, NodeConfig, U256,
-            block_production::{Seed, SolutionContext},
+            .unwrap();
+        let geom = epoch_snap.consensus_context().geometry();
+        let count = usize::try_from(geom.recall_ranges()).unwrap();
+        let recall_of = |steps: Vec<H256>| {
+            irys_efficient_sampling::get_recall_range(count, &H256List(steps), &part).unwrap()
         };
-        use nodit::interval::ii;
-        use std::sync::{Arc, RwLock, atomic::AtomicBool};
+        let anc_range = recall_of(vec![anc_1, anc_2, step_3]);
+        let poisoned_range = (0x10_u8..=0xFF)
+            .find_map(|b| {
+                let r = recall_of(vec![poison_1, H256::repeat_byte(b), step_3]);
+                (r != anc_range).then_some(r)
+            })
+            .expect("distinct poisoned range");
+        let cache = Arc::new(crate::block_validation::RecallWindowCache::new());
+        let make_sol = |vdf_step: u64, seed: H256, range_idx: usize| SolutionContext {
+            vdf_step,
+            seed: Seed(seed),
+            partition_hash: part,
+            chunk_offset: u32::try_from(range_idx as u64 * geom.recall_chunks).unwrap(),
+            ..SolutionContext::default()
+        };
+        let empty = H256List::new();
+        let fits = |sol: SolutionContext, suffix: H256List| {
+            let (parent, parent_epoch, tree_guard, db, cache) = (
+                parent.clone(),
+                Arc::clone(&parent_epoch),
+                tree_guard.clone(),
+                db.clone(),
+                Arc::clone(&cache),
+            );
+            async move {
+                check_solution_fits_partition_geometry(
+                    &sol,
+                    &parent,
+                    &parent_epoch,
+                    &tree_guard,
+                    &db,
+                    &suffix,
+                    &cache,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(fits(make_sol(3, step_3, anc_range), empty.clone()).await);
+        assert!(!fits(make_sol(3, step_3, poisoned_range), empty).await);
+        let step4_range = recall_of(vec![anc_1, anc_2, step_3, step_4]);
+        assert!(fits(make_sol(4, step_4, step4_range), H256List(vec![step_3])).await);
 
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.reset_frequency = 4;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 4;
-        node_config
-            .consensus
-            .get_mut()
-            .vdf
-            .num_checkpoints_in_vdf_step = 4;
-        let config = Config::new_with_random_peer_id(node_config);
+        // 2. Post-parent step capture: stale drop, evicted-prefix reconstruction,
+        //    seam mismatch, and retained-window parent-output mismatch.
+        let mut nc = NodeConfig::testing();
+        let vdf = &mut nc.consensus.get_mut().vdf;
+        vdf.reset_frequency = 4;
+        vdf.sha_1s_difficulty = 4;
+        vdf.num_checkpoints_in_vdf_step = 4;
+        let vdf_cfg = Config::new_with_random_peer_id(nc).vdf.clone();
 
-        let tip_seed = H256::repeat_byte(0x11);
-        let tip_next_seed = H256::repeat_byte(0x22);
-        let tip_output = H256::repeat_byte(0x01);
+        let (tip_seed, tip_next_seed, tip_output) = (
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            H256::repeat_byte(0x01),
+        );
+        let mut cap_parent = IrysBlockHeader::new_mock_header();
+        cap_parent.height = 1;
+        cap_parent.vdf_limiter_info.global_step_number = 1;
+        cap_parent.vdf_limiter_info.output = tip_output;
+        cap_parent.vdf_limiter_info.seed = tip_seed;
+        cap_parent.vdf_limiter_info.next_seed = tip_next_seed;
 
-        let mut parent = IrysBlockHeader::new_mock_header();
-        parent.height = 1;
-        parent.vdf_limiter_info.global_step_number = 1;
-        parent.vdf_limiter_info.output = tip_output;
-        parent.vdf_limiter_info.seed = tip_seed;
-        parent.vdf_limiter_info.next_seed = tip_next_seed;
-
-        // Compute real steps 2..=12 across boundaries 4 and 8, storing them in a
-        // tiny capacity=3 buffer (`2 * capacity = 6`) so steps 2..=6 are evicted.
+        // capacity=3 (`2 * capacity = 6`) evicts steps 2..=6 by step 12.
         let mut state = irys_vdf::state::VdfState::new(3, 1, Arc::new(AtomicBool::new(false)));
         state.store_step(Seed(tip_output), 1);
         let mut running = tip_output;
-        let mut cps = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
+        let mut cps = vec![H256::default(); vdf_cfg.num_checkpoints_in_vdf_step];
         let mut expected_steps = Vec::new();
         for step in 2..=12_u64 {
-            let prev_step = step - 1;
-            if prev_step > 0 && prev_step.is_multiple_of(4) {
-                running = irys_vdf::apply_reset_seed(running, tip_next_seed);
-            }
-            let salt = U256::from(irys_vdf::step_number_to_salt_number(&config.vdf, prev_step));
-            irys_vdf::vdf_sha(
-                salt,
-                &mut running,
-                config.vdf.num_checkpoints_in_vdf_step,
-                config.vdf.num_iterations_per_checkpoint(),
-                &mut cps,
-            );
+            running = irys_vdf::compute_step_into(&vdf_cfg, step, running, tip_next_seed, &mut cps);
             expected_steps.push(running);
             state.store_step(Seed(running), step);
         }
         let guard = irys_vdf::state::VdfStateReadonly::new(Arc::new(RwLock::new(state)));
-        assert!(
-            guard.get_steps(ii(2, 11)).is_err(),
-            "precondition: step 2 must be evicted past 2 * capacity"
-        );
+        assert!(guard.get_steps(ii(2, 11)).is_err());
 
-        // Stale pre-rewrite solution whose seed disagrees with buffer[12] must drop (`Ok(None)`).
+        let capture = |hdr: &IrysBlockHeader, sol: &SolutionContext| {
+            let (guard, vdf_cfg, hdr, sol) =
+                (guard.clone(), vdf_cfg.clone(), hdr.clone(), sol.clone());
+            async move {
+                capture_post_parent_steps_from_state(&guard, &vdf_cfg, &hdr, &sol)
+                    .await
+                    .unwrap()
+            }
+        };
         let stale_sol = SolutionContext {
             vdf_step: 12,
             seed: Seed(H256::repeat_byte(0xFF)),
             ..SolutionContext::default()
         };
-        assert!(
-            capture_post_parent_steps_from_state(&guard, &config.vdf, &parent, &stale_sol)
-                .await
-                .unwrap()
-                .is_none(),
-            "solution whose seed no longer matches buffer[vdf_step] must be dropped"
-        );
+        assert!(capture(&cap_parent, &stale_sol).await.is_none());
 
-        // Matching solution at step 12 must reconstruct evicted steps 2..=6 and
-        // splice them with buffered 7..=11 to match the full expected suffix.
         let valid_sol = SolutionContext {
             vdf_step: 12,
             seed: Seed(*expected_steps.last().unwrap()),
             ..SolutionContext::default()
         };
-        let captured =
-            capture_post_parent_steps_from_state(&guard, &config.vdf, &parent, &valid_sol)
-                .await
-                .unwrap()
-                .expect("stalled-tip eviction must reconstruct full post-parent suffix");
-        assert_eq!(captured.0, expected_steps[..expected_steps.len() - 1]);
-
-        // Seam-mismatch: matching solution endpoint (`valid_sol`) against a parent
-        // with a different output must be rejected at the seam check (`Ok(None)`).
-        let mut wrong_parent = parent.clone();
-        wrong_parent.vdf_limiter_info.output = H256::repeat_byte(0x99);
-        assert!(
-            capture_post_parent_steps_from_state(&guard, &config.vdf, &wrong_parent, &valid_sol)
-                .await
-                .unwrap()
-                .is_none(),
-            "evicted reconstruction with mismatched parent output must drop at seam"
+        assert_eq!(
+            capture(&cap_parent, &valid_sol).await.unwrap().0,
+            expected_steps[..expected_steps.len() - 1]
         );
 
-        // Retained-window parent-output mismatch (adjacent + multi-step): when the
-        // selected parent's step IS in the buffer (`prev_last = 10` or `11`) with a
-        // different output than `buffer[prev_last]`, fast-path capture must reject.
+        let mut wrong_parent = cap_parent.clone();
+        wrong_parent.vdf_limiter_info.output = H256::repeat_byte(0x99);
+        assert!(capture(&wrong_parent, &valid_sol).await.is_none());
+
         for prev_step in [10_u64, 11] {
-            let mut fork_parent = parent.clone();
+            let mut fork_parent = cap_parent.clone();
             fork_parent.vdf_limiter_info.global_step_number = prev_step;
             fork_parent.vdf_limiter_info.output = H256::repeat_byte(0xAA);
-            assert!(
-                capture_post_parent_steps_from_state(&guard, &config.vdf, &fork_parent, &valid_sol)
-                    .await
-                    .unwrap()
-                    .is_none(),
-                "retained-window capture must drop when buffer[prev_last={prev_step}] != parent.output"
-            );
+            assert!(capture(&fork_parent, &valid_sol).await.is_none());
         }
     }
 }

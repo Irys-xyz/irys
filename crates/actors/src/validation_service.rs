@@ -1890,6 +1890,17 @@ mod tests {
         }
     }
 
+    fn make_vdf_state(steps: &[u8]) -> VdfStateReadonly {
+        let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
+        for (idx, &b) in steps.iter().enumerate() {
+            state.store_step(
+                irys_types::block_production::Seed(H256::repeat_byte(b)),
+                (idx + 1) as u64,
+            );
+        }
+        VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)))
+    }
+
     #[tokio::test]
     async fn stage_cd_competing_branch_and_skipped_wait_scenarios() {
         let (config, vdf_info) = build_vdf_info(3);
@@ -1897,103 +1908,94 @@ mod tests {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(2)
                 .build()
-                .expect("thread pool"),
+                .unwrap(),
         );
-
-        let make_state = |steps: &[u8]| {
-            let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
-            for (idx, &b) in steps.iter().enumerate() {
-                state.store_step(
-                    irys_types::block_production::Seed(H256::repeat_byte(b)),
-                    (idx + 1) as u64,
-                );
+        let run = |vdf_state: &VdfStateReadonly,
+                   vdf_ff: &irys_vdf::VdfFastForwardSender,
+                   signals: &irys_vdf::ReanchorSignals,
+                   gen_val: u64,
+                   skip_wait: bool,
+                   cancel: CancelEnum| {
+            let pool = Arc::clone(&pool);
+            let vdf_cfg = config.vdf.clone();
+            let info = Arc::new(vdf_info.clone());
+            let vdf_state = vdf_state.clone();
+            let vdf_ff = vdf_ff.clone();
+            let signals = signals.clone();
+            async move {
+                validate_and_fast_forward_vdf_batches(
+                    &pool,
+                    &vdf_state,
+                    &vdf_cfg,
+                    info,
+                    &vdf_ff,
+                    &signals,
+                    gen_val,
+                    2,
+                    Duration::from_millis(200),
+                    skip_wait,
+                    Arc::new(AtomicU8::new(cancel as u8)),
+                    &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
+                    &Arc::new(Mutex::new(Instant::now())),
+                )
+                .await
             }
-            VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)))
         };
 
-        // 1. Competing branch (local buffer disagrees at step 1..=2): must validate via
-        //    recomputation, emit NO fast-forward steps, and skip WaitFinalCatchUp.
-        let vdf_state = make_state(&[0xAA, 0xAB]);
+        // 1. Competing branch: validates via recomputation, emits NO FF steps, skips WaitFinalCatchUp.
+        let vdf_state = make_vdf_state(&[0xAA, 0xAB]);
         let (vdf_ff, mut rx, signals) = irys_vdf::fast_forward_channel();
-        let captured_generation = vdf_ff.current_generation();
-        validate_and_fast_forward_vdf_batches(
-            &pool,
+        let g = vdf_ff.current_generation();
+        run(
             &vdf_state,
-            &config.vdf,
-            Arc::new(vdf_info.clone()),
             &vdf_ff,
             &signals,
-            captured_generation,
-            2,
-            Duration::from_millis(200),
+            g,
             false,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
-            &Arc::new(Mutex::new(Instant::now())),
+            CancelEnum::Continue,
         )
         .await
         .expect("competing branch must validate without stalling WaitFinalCatchUp");
-        assert!(
-            rx.try_recv().is_err(),
-            "competing branch must not enqueue any fast-forward steps"
-        );
+        assert!(rx.try_recv().is_err());
         assert_eq!(vdf_state.current_step(), 2);
 
-        // 2. Stale generation on the skipped-wait path must abort with VdfReanchorGenerationChanged.
-        let vdf_state_1 = make_state(&[0xAA]);
+        // 2. Stale generation on skipped-wait path aborts with VdfReanchorGenerationChanged.
+        let vdf_state_1 = make_vdf_state(&[0xAA]);
         let (vdf_ff, _rx, signals) = irys_vdf::fast_forward_channel();
-        let captured_generation = vdf_ff.current_generation();
+        let g = vdf_ff.current_generation();
         signals.test_record_heal_applied();
-        let err = validate_and_fast_forward_vdf_batches(
-            &pool,
+        let err = run(
             &vdf_state_1,
-            &config.vdf,
-            Arc::new(vdf_info.clone()),
             &vdf_ff,
             &signals,
-            captured_generation,
-            2,
-            Duration::from_millis(200),
+            g,
             false,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
-            &Arc::new(Mutex::new(Instant::now())),
+            CancelEnum::Continue,
         )
         .await
         .expect_err("stale generation on skipped-wait path must fail for requeue");
         assert!(
             err.downcast_ref::<irys_vdf::VdfReanchorGenerationChanged>()
-                .is_some(),
-            "expected VdfReanchorGenerationChanged, got: {err:?}"
+                .is_some()
         );
 
-        // 3. Active cancellation on the skipped-wait path must return Cancelled.
+        // 3. Active cancellation on skipped-wait path returns WaitForStepError::Cancelled.
         let (vdf_ff, _rx, signals) = irys_vdf::fast_forward_channel();
-        let captured_generation = vdf_ff.current_generation();
-        let err = validate_and_fast_forward_vdf_batches(
-            &pool,
+        let g = vdf_ff.current_generation();
+        let err = run(
             &vdf_state_1,
-            &config.vdf,
-            Arc::new(vdf_info),
             &vdf_ff,
             &signals,
-            captured_generation,
-            2,
-            Duration::from_millis(200),
+            g,
             true,
-            Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
-            &Arc::new(AtomicU8::new(VdfTaskStage::Starting as u8)),
-            &Arc::new(Mutex::new(Instant::now())),
+            CancelEnum::Cancelled,
         )
         .await
         .expect_err("cancelled skipped-wait path must return WaitForStepError::Cancelled");
-        assert!(
-            matches!(
-                err.downcast_ref::<WaitForStepError>(),
-                Some(WaitForStepError::Cancelled)
-            ),
-            "expected WaitForStepError::Cancelled, got: {err:?}"
-        );
+        assert!(matches!(
+            err.downcast_ref::<WaitForStepError>(),
+            Some(WaitForStepError::Cancelled)
+        ));
     }
 
     fn mock_stage_a_header(
@@ -2054,23 +2056,31 @@ mod tests {
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
         use irys_types::ConsensusConfig;
 
-        let make_state = |steps: &[u8]| {
-            let mut state = irys_vdf::state::VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
-            for (idx, &b) in steps.iter().enumerate() {
-                state.store_step(
-                    irys_types::block_production::Seed(H256::repeat_byte(b)),
-                    (idx + 1) as u64,
-                );
-            }
-            VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)))
-        };
         let (_tx, _rx, signals) = irys_vdf::fast_forward_channel();
+        let wait = |guard: &BlockTreeReadGuard,
+                    vdf: &VdfStateReadonly,
+                    hdr: &IrysBlockHeader,
+                    cancel: CancelEnum| {
+            let (guard, vdf, hdr, signals) =
+                (guard.clone(), vdf.clone(), hdr.clone(), signals.clone());
+            async move {
+                wait_for_parent_last_step(
+                    &guard,
+                    &vdf,
+                    &hdr,
+                    Arc::new(AtomicU8::new(cancel as u8)),
+                    Duration::from_millis(100),
+                    &signals,
+                )
+                .await
+            }
+        };
         let genesis = mock_stage_a_header(0, H256::zero(), H256::zero(), 1, &[0x01]);
         let g_out = genesis.vdf_limiter_info.output;
 
-        // 1. Child of a diverged competing branch (steps 2..=5 -> 6..=7) while local
-        //    buffer sits at step 2 on branch A (0xA2 != 0xB2): pre-cancel, evicted-before-cancel,
-        //    and normal skip.
+        // 1. Diverged competing branch (steps 2..=5 -> 6..=7) with local buffer [0x01, 0xA2]:
+        //    pre-cancelled returns Cancelled, evicted-before-cancel returns VdfTaskLeftBlockTree,
+        //    and normal run skips Stage A without stalling.
         let b1 = mock_stage_a_header(1, genesis.block_hash, g_out, 5, &[0xB2, 0xB3, 0xB4, 0xB5]);
         let b2 = mock_stage_a_header(
             2,
@@ -2089,51 +2099,30 @@ mod tests {
             ],
         );
         let guard_div = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree_div)));
-        let vdf_div = make_state(&[0x01, 0xA2]);
+        let vdf_div = make_vdf_state(&[0x01, 0xA2]);
 
-        let cancelled = wait_for_parent_last_step(
-            &guard_div,
-            &vdf_div,
-            &b2,
-            Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect_err("pre-cancelled Stage A task must return Cancelled");
+        let err = wait(&guard_div, &vdf_div, &b2, CancelEnum::Cancelled)
+            .await
+            .unwrap_err();
         assert!(matches!(
-            cancelled.downcast_ref::<WaitForStepError>(),
+            err.downcast_ref::<WaitForStepError>(),
             Some(WaitForStepError::Cancelled)
         ));
 
         let mut absent = b2.clone();
         absent.height = 99;
         absent.test_sign();
-        let evicted = wait_for_parent_last_step(
-            &guard_div,
-            &vdf_div,
-            &absent,
-            Arc::new(AtomicU8::new(CancelEnum::Cancelled as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect_err("pre-cancelled evicted block must return VdfTaskLeftBlockTree");
-        assert!(evicted.downcast_ref::<VdfTaskLeftBlockTree>().is_some());
+        let err = wait(&guard_div, &vdf_div, &absent, CancelEnum::Cancelled)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<VdfTaskLeftBlockTree>().is_some());
 
-        wait_for_parent_last_step(
-            &guard_div,
-            &vdf_div,
-            &b2,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect("child of diverged competing branch must not stall Stage A waiting on local VDF");
+        wait(&guard_div, &vdf_div, &b2, CancelEnum::Continue)
+            .await
+            .expect("child of diverged competing branch must skip Stage A");
 
-        // 2. Non-canonical parent X1 starts strictly ahead of local_step = 3 (steps 4..=6)
-        //    with sibling canonical tip C2 (step 4): child X2 must skip Stage A.
+        // 2. Non-canonical parent X1 starts ahead of local_step = 3 (steps 4..=6) with
+        //    sibling canonical tip C2 (step 4): child X2 skips Stage A.
         let c1 = mock_stage_a_header(1, genesis.block_hash, g_out, 3, &[0x02, 0x03]);
         let c1_out = c1.vdf_limiter_info.output;
         let x1 = mock_stage_a_header(2, c1.block_hash, c1_out, 6, &[0x14, 0x15, 0x16]);
@@ -2159,26 +2148,17 @@ mod tests {
         );
         tree.tip = c2.block_hash;
         let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree)));
-        let vdf_state = make_state(&[0x01, 0x02, 0x03]);
-
-        wait_for_parent_last_step(
-            &block_tree_guard,
-            &vdf_state,
-            &x2,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect("child of already-validated non-canonical parent ahead of local_step must not stall Stage A");
+        let vdf_state = make_vdf_state(&[0x01, 0x02, 0x03]);
+        wait(&block_tree_guard, &vdf_state, &x2, CancelEnum::Continue)
+            .await
+            .expect("child of non-canonical parent ahead of local_step must skip Stage A");
 
         // 3. Pipelined child whose ValidationScheduled non-canonical parent overlaps local_step = 3.
-        let x1_overlap =
-            mock_stage_a_header(1, genesis.block_hash, g_out, 5, &[0x02, 0x03, 0x04, 0x05]);
-        let x2_overlap = mock_stage_a_header(
+        let x1_ov = mock_stage_a_header(1, genesis.block_hash, g_out, 5, &[0x02, 0x03, 0x04, 0x05]);
+        let x2_ov = mock_stage_a_header(
             2,
-            x1_overlap.block_hash,
-            x1_overlap.vdf_limiter_info.output,
+            x1_ov.block_hash,
+            x1_ov.vdf_limiter_info.output,
             6,
             &[0x06],
         );
@@ -2189,27 +2169,20 @@ mod tests {
             &[
                 (&c1, ChainState::Onchain),
                 (
-                    &x1_overlap,
+                    &x1_ov,
                     ChainState::NotOnchain(BlockState::ValidationScheduled),
                 ),
                 (
-                    &x2_overlap,
+                    &x2_ov,
                     ChainState::NotOnchain(BlockState::ValidationScheduled),
                 ),
             ],
         );
         tree2.tip = c1.block_hash;
         let guard2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree2)));
-        wait_for_parent_last_step(
-            &guard2,
-            &vdf_state,
-            &x2_overlap,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect("pipelined child of non-canonical overlapping parent must not stall Stage A");
+        wait(&guard2, &vdf_state, &x2_ov, CancelEnum::Continue)
+            .await
+            .expect("pipelined child of non-canonical overlapping parent must skip Stage A");
 
         // 4. Negative control: child C3 extending canonical tip C2 (local_step = 3 < 4) must stall.
         let c3 = mock_stage_a_header(3, c2.block_hash, c2.vdf_limiter_info.output, 5, &[0x05]);
@@ -2218,25 +2191,15 @@ mod tests {
             &genesis,
             &[(&c3, ChainState::NotOnchain(BlockState::ValidationScheduled))],
         );
-        let err = wait_for_parent_last_step(
-            &block_tree_guard,
-            &vdf_state,
-            &c3,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect_err("child extending canonical tip must still wait and stall in Stage A");
-        assert!(
-            matches!(
-                err.downcast_ref::<WaitForStepError>(),
-                Some(WaitForStepError::Stalled { .. })
-            ),
-            "expected WaitForStepError::Stalled, got {err:?}"
-        );
+        let err = wait(&block_tree_guard, &vdf_state, &c3, CancelEnum::Continue)
+            .await
+            .expect_err("child extending canonical tip must wait and stall in Stage A");
+        assert!(matches!(
+            err.downcast_ref::<WaitForStepError>(),
+            Some(WaitForStepError::Stalled { .. })
+        ));
 
-        // 5. Mid-wait reorg: C3 starts extending canonical tip C2, then tree.tip switches to X1.
+        // 5. Mid-wait reorg demoting C2 off canonical tip lets C3 skip instead of stalling.
         let guard_reorg = block_tree_guard.clone();
         let (new_tip, old_tip) = (x1.block_hash, c2.block_hash);
         let flipper = tokio::spawn(async move {
@@ -2247,16 +2210,9 @@ mod tests {
                 entry.chain_state = ChainState::NotOnchain(BlockState::ValidBlock);
             }
         });
-        wait_for_parent_last_step(
-            &block_tree_guard,
-            &vdf_state,
-            &c3,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-            Duration::from_millis(100),
-            &signals,
-        )
-        .await
-        .expect("mid-wait reorg demoting parent off canonical tip must skip instead of stalling");
+        wait(&block_tree_guard, &vdf_state, &c3, CancelEnum::Continue)
+            .await
+            .expect("mid-wait reorg demoting parent off canonical tip must skip");
         flipper.await.unwrap();
     }
 }

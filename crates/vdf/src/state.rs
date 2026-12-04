@@ -1771,6 +1771,17 @@ mod tests {
             );
         };
 
+        let make_info =
+            |global_step_number, prev_output, seed, steps: Vec<H256>, ckpts| VDFLimiterInfo {
+                output: *steps.last().unwrap(),
+                global_step_number,
+                seed,
+                prev_output,
+                last_step_checkpoints: ckpts,
+                steps: H256List(steps),
+                ..VDFLimiterInfo::default()
+            };
+
         // 1. Copied buffer steps with wrong prev_output rejected; real prev_output accepted.
         let mut config = NodeConfig::testing().vdf();
         config.reset_frequency = 100;
@@ -1779,27 +1790,27 @@ mod tests {
             compute_vdf_chain(&config, H256::repeat_byte(0xAA), reset_seed, 4);
         let guard = make_guard(&canonical_steps);
 
-        let forged = VDFLimiterInfo {
-            output: canonical_steps[3],
-            global_step_number: 4,
-            seed: reset_seed,
-            next_seed: H256::zero(),
-            prev_output: H256::repeat_byte(0xBB),
-            last_step_checkpoints: last_checkpoints.clone(),
-            steps: H256List(canonical_steps[1..4].to_vec()),
-            vdf_difficulty: None,
-            next_vdf_difficulty: None,
-        };
+        let forged = make_info(
+            4,
+            H256::repeat_byte(0xBB),
+            reset_seed,
+            canonical_steps[1..4].to_vec(),
+            last_checkpoints.clone(),
+        );
         assert_invalid(
             validate(&forged, &config, &guard, false),
             "fast path must reject copied buffer steps whose prev_output does not chain",
         );
-        let valid = VDFLimiterInfo {
-            prev_output: canonical_steps[0],
-            ..forged
-        };
-        validate(&valid, &config, &guard, false)
-            .expect("matching prev_output and steps without reset boundary should pass");
+        validate(
+            &VDFLimiterInfo {
+                prev_output: canonical_steps[0],
+                ..forged
+            },
+            &config,
+            &guard,
+            false,
+        )
+        .expect("matching prev_output and steps without reset boundary should pass");
 
         // 2. Copied buffer steps across a reset boundary with wrong reset_seed rejected.
         let mut reset_cfg = NodeConfig::testing().vdf();
@@ -1811,17 +1822,13 @@ mod tests {
             3,
         );
         let reset_guard = make_guard(&reset_steps);
-        let forged_reset = VDFLimiterInfo {
-            output: reset_steps[2],
-            global_step_number: 3,
-            seed: H256::repeat_byte(0x33),
-            next_seed: H256::zero(),
-            prev_output: reset_steps[0],
-            last_step_checkpoints: reset_ckpts,
-            steps: H256List(reset_steps[1..3].to_vec()),
-            vdf_difficulty: None,
-            next_vdf_difficulty: None,
-        };
+        let forged_reset = make_info(
+            3,
+            reset_steps[0],
+            H256::repeat_byte(0x33),
+            reset_steps[1..3].to_vec(),
+            reset_ckpts,
+        );
         assert_invalid(
             validate(&forged_reset, &reset_cfg, &reset_guard, false),
             "fast path must recompute across reset boundaries to check vdf_info.seed",
@@ -1830,17 +1837,13 @@ mod tests {
         // 3. Valid non-reset fork batch passes via recomputation even when buffer disagrees.
         let (fork_steps, fork_checkpoints) =
             compute_vdf_chain(&config, H256::repeat_byte(0xBB), reset_seed, 4);
-        let valid_fork = VDFLimiterInfo {
-            output: fork_steps[3],
-            global_step_number: 4,
-            seed: reset_seed,
-            next_seed: H256::zero(),
-            prev_output: fork_steps[0],
-            last_step_checkpoints: fork_checkpoints,
-            steps: H256List(fork_steps[1..4].to_vec()),
-            vdf_difficulty: None,
-            next_vdf_difficulty: None,
-        };
+        let valid_fork = make_info(
+            4,
+            fork_steps[0],
+            reset_seed,
+            fork_steps[1..4].to_vec(),
+            fork_checkpoints,
+        );
         validate(&valid_fork, &config, &guard, true).expect(
             "non-reset buffer mismatch must fall through to recompute and accept a valid chain",
         );
@@ -1854,17 +1857,13 @@ mod tests {
         let unverified_guard = VdfStateReadonly::new(Arc::new(RwLock::new(unverified)));
         assert_eq!(unverified_guard.read().unverified_until_step, 3);
 
-        let forged_unverified = VDFLimiterInfo {
-            output: canonical_steps[2],
-            global_step_number: 3,
-            seed: reset_seed,
-            next_seed: H256::zero(),
-            prev_output: canonical_steps[0],
-            last_step_checkpoints: last_checkpoints,
-            steps: H256List(vec![bogus_step_2, canonical_steps[2]]),
-            vdf_difficulty: None,
-            next_vdf_difficulty: None,
-        };
+        let forged_unverified = make_info(
+            3,
+            canonical_steps[0],
+            reset_seed,
+            vec![bogus_step_2, canonical_steps[2]],
+            last_checkpoints,
+        );
         assert_invalid(
             validate(&forged_unverified, &config, &unverified_guard, false),
             "full validation must not trust unverified trusted-sync buffer entries",
@@ -1872,8 +1871,8 @@ mod tests {
     }
 
     #[test]
-    fn restart_reanchor_and_store_step_chained_edge_cases() {
-        // 1. Restart and canonical re-anchor raise unverified watermark; in-place repair preserves it.
+    fn restart_reanchor_overlap_and_store_step_chained_scenarios() {
+        // 1. Restart & canonical re-anchor raise unverified watermark; in-place repair preserves it.
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let seed_source = FakeSeedSource(VdfBootstrap {
             global_step: 4,
@@ -1881,10 +1880,7 @@ mod tests {
             ordered_seeds: (1..=4).map(|i| Seed(H256::repeat_byte(i))).collect(),
         });
         let state = create_state(&seed_source, Arc::new(AtomicBool::new(false)), &config);
-        assert_eq!(
-            state.unverified_until_step, 4,
-            "create_state must treat disk-restored header steps as unverified"
-        );
+        assert_eq!(state.unverified_until_step, 4);
 
         let mut reanchored = VdfState::new(64, 4, Arc::new(AtomicBool::new(false)));
         reanchored.seeds = (1..=4).map(|i| Seed(H256::repeat_byte(i))).collect();
@@ -1894,10 +1890,7 @@ mod tests {
             6,
             true,
         );
-        assert_eq!(
-            reanchored.unverified_until_step, 6,
-            "canonical re-anchor must raise watermark to canonical_step while leaving hashed tail eligible"
-        );
+        assert_eq!(reanchored.unverified_until_step, 6);
         reanchored.reanchor_seeds_to(
             (1..=8).map(|i| Seed(H256::repeat_byte(i + 10))).collect(),
             8,
@@ -1906,22 +1899,19 @@ mod tests {
         );
         assert_eq!(reanchored.unverified_until_step, 6);
 
-        // 2. Missing tail at current > 0 fails the expected_prev check.
-        let mut empty_positive = VdfState::new(64, 5, Arc::new(AtomicBool::new(false)));
-        assert!(empty_positive.seeds.is_empty());
+        // 2. store_step_chained edge cases: missing tail at current > 0 fails; vdf_depth == 0 succeeds.
+        let mut empty_pos = VdfState::new(64, 5, Arc::new(AtomicBool::new(false)));
         assert_eq!(
-            empty_positive.store_step_chained(
+            empty_pos.store_step_chained(
                 Seed(H256::repeat_byte(0x66)),
                 Some(H256::repeat_byte(0x55)),
                 true,
-                6,
+                6
             ),
-            5,
-            "missing tail at current > 0 must fail the expected_prev check"
+            5
         );
-        assert!(empty_positive.seeds.is_empty());
+        assert!(empty_pos.seeds.is_empty());
 
-        // 3. Canonical step > global_step + capacity drives vdf_depth to 0 without hanging.
         let mut zero_depth = VdfState::new(4, 0, Arc::new(AtomicBool::new(false)));
         zero_depth.store_step(Seed(H256::repeat_byte(0x01)), 1);
         zero_depth.set_canonical_step(20);
@@ -1930,18 +1920,14 @@ mod tests {
                 Seed(H256::repeat_byte(0x02)),
                 Some(H256::repeat_byte(0x01)),
                 true,
-                2,
+                2
             ),
             2
         );
         assert_eq!(zero_depth.seeds.len(), 1);
         assert_eq!(zero_depth.seeds.back().unwrap().0, H256::repeat_byte(0x02));
-    }
 
-    #[test]
-    fn matches_local_overlap_scenarios() {
-        // 1. Populated buffer: post-boundary divergence, matching overlap, prev_output mismatch,
-        //    and require_contiguous vs in-flight batch ahead of stored_last.
+        // 3. matches_local_overlap: populated buffer, empty buffer, and trimmed buffer.
         let mut state = VdfState::new(64, 0, Arc::new(AtomicBool::new(false)));
         let (shared_16, loser_17, winner_17, winner_18) = (
             H256::repeat_byte(0x16),
@@ -1956,28 +1942,12 @@ mod tests {
         state.store_step(Seed(loser_17), 17);
         let guard = VdfStateReadonly::new(Arc::new(RwLock::new(state)));
 
-        assert!(
-            !guard.matches_local_overlap(shared_16, 17, &[winner_17, winner_18], false),
-            "disagreement in overlapping step 17 must be detected as a competing branch"
-        );
-        assert!(
-            guard.matches_local_overlap(shared_16, 17, &[loser_17, winner_18], false),
-            "matching prev_output and overlapping step must allow fast-forward"
-        );
-        assert!(
-            !guard.matches_local_overlap(H256::repeat_byte(0x99), 17, &[loser_17], false),
-            "mismatched prev_output must be detected as a competing branch"
-        );
-        assert!(
-            !guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)], true),
-            "non-contiguous block ahead of stored_last must not attempt initial fast-forward"
-        );
-        assert!(
-            guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)], false),
-            "subsequent in-flight batch ahead of stored_last has no disagreeing overlap"
-        );
+        assert!(!guard.matches_local_overlap(shared_16, 17, &[winner_17, winner_18], false));
+        assert!(guard.matches_local_overlap(shared_16, 17, &[loser_17, winner_18], false));
+        assert!(!guard.matches_local_overlap(H256::repeat_byte(0x99), 17, &[loser_17], false));
+        assert!(!guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)], true));
+        assert!(guard.matches_local_overlap(winner_18, 19, &[H256::repeat_byte(0xDD)], false));
 
-        // 2. Empty buffer allows initial fast-forward.
         let empty = VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
             4,
             0,
@@ -1985,45 +1955,28 @@ mod tests {
         ))));
         assert!(empty.matches_local_overlap(H256::zero(), 1, &[H256::repeat_byte(0x01)], false));
 
-        // 3. Trimmed buffer (capacity 4, steps 5..=8): overlap at stored_first and stored_last.
         let mut trimmed = VdfState::new(4, 0, Arc::new(AtomicBool::new(false)));
         for s in 1..=8_u64 {
             trimmed.set_canonical_step(s);
             trimmed.store_step(Seed(H256::from_low_u64_be(s)), s);
         }
         assert_eq!(trimmed.seeds.len(), 4);
-        let trimmed_guard = VdfStateReadonly::new(Arc::new(RwLock::new(trimmed)));
-
-        assert!(
-            trimmed_guard.matches_local_overlap(
-                H256::repeat_byte(0xFF),
-                5,
-                &[H256::from_low_u64_be(5), H256::from_low_u64_be(6)],
-                false,
-            ),
-            "matching trimmed-buffer overlap at stored_first must return true"
-        );
-        assert!(
-            !trimmed_guard.matches_local_overlap(
-                H256::repeat_byte(0xFF),
-                5,
-                &[H256::repeat_byte(0xEE), H256::from_low_u64_be(6)],
-                false,
-            ),
-            "mismatch at stored_first must be detected even when prev_output is trimmed"
-        );
-        assert!(trimmed_guard.matches_local_overlap(
+        let tg = VdfStateReadonly::new(Arc::new(RwLock::new(trimmed)));
+        let (s5, s6, s8, s9) = (
+            H256::from_low_u64_be(5),
+            H256::from_low_u64_be(6),
             H256::from_low_u64_be(8),
-            9,
-            &[H256::from_low_u64_be(9)],
-            false,
+            H256::from_low_u64_be(9),
+        );
+        assert!(tg.matches_local_overlap(H256::repeat_byte(0xFF), 5, &[s5, s6], false));
+        assert!(!tg.matches_local_overlap(
+            H256::repeat_byte(0xFF),
+            5,
+            &[H256::repeat_byte(0xEE), s6],
+            false
         ));
-        assert!(!trimmed_guard.matches_local_overlap(
-            H256::repeat_byte(0xEE),
-            9,
-            &[H256::from_low_u64_be(9)],
-            false,
-        ));
+        assert!(tg.matches_local_overlap(s8, 9, &[s9], false));
+        assert!(!tg.matches_local_overlap(H256::repeat_byte(0xEE), 9, &[s9], false));
     }
 
     #[tokio::test(start_paused = true)]

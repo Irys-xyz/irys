@@ -1582,108 +1582,46 @@ mod tests {
     /// fast-path check for a forged block claiming `prev_output = A1, steps = [B2]`.
     #[tokio::test]
     async fn rejected_cross_branch_ff_does_not_splice_onto_buffer_tail() {
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.reset_frequency = 1_000;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-        let config = Config::new_with_random_peer_id(node_config);
+        let config = vdf_test_config(1_000, 1);
+        let (raw_genesis, genesis_reset_seed) = (H256::repeat_byte(0x10), H256::repeat_byte(0x20));
+        let folded_genesis = reset_applied_anchor_hash(1_000, 0, raw_genesis, genesis_reset_seed);
+        assert_ne!(folded_genesis, raw_genesis);
 
-        let raw_genesis = H256::repeat_byte(0x10);
-        let genesis_reset_seed = H256::repeat_byte(0x20);
-        let folded_genesis = reset_applied_anchor_hash(
-            config.vdf.reset_frequency as u64,
+        let (a1, b1, b2, a2) = (
+            H256::repeat_byte(0xA1),
+            H256::repeat_byte(0xB1),
+            H256::repeat_byte(0xB2),
+            H256::repeat_byte(0xA2),
+        );
+        let (run, ff_tx) = VdfLoopHandle::spawn_default(
+            &config,
             0,
-            raw_genesis,
+            folded_genesis,
             genesis_reset_seed,
+            mocked_vdf_service(&config),
+            MockBlockProvider::new(),
         );
-        assert_ne!(
-            folded_genesis, raw_genesis,
-            "step 0 anchor fold must differ from raw genesis hash"
-        );
-
-        let branch_a_step_1 = H256::repeat_byte(0xA1);
-        let branch_b_step_1 = H256::repeat_byte(0xB1);
-        let branch_b_step_2 = H256::repeat_byte(0xB2);
-        let branch_a_step_2 = H256::repeat_byte(0xA2);
-
-        let vdf_state = mocked_vdf_service(&config);
-        let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
-
-        let (ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-        // Step 1 establishes branch A at the tail (raw genesis prev_step on step-0 harness).
-        ff_tx
-            .send(Traced::new(VdfStep {
-                step: branch_a_step_1,
-                global_step_number: 1,
-                prev_step: raw_genesis,
-                reset_seed: None,
-                verified: true,
-                generation: 0,
-            }))
-            .await
-            .unwrap();
-        // Competing fork B attempts to fast-forward step 2 chaining from B1 != A1.
-        ff_tx
-            .send(Traced::new(VdfStep {
-                step: branch_b_step_2,
-                global_step_number: 2,
-                prev_step: branch_b_step_1,
-                reset_seed: None,
-                verified: true,
-                generation: 0,
-            }))
-            .await
-            .unwrap();
-        // Branch A's genuine step 2 chaining from A1 must still be accepted afterwards.
-        ff_tx
-            .send(Traced::new(VdfStep {
-                step: branch_a_step_2,
-                global_step_number: 2,
-                prev_step: branch_a_step_1,
-                reset_seed: None,
-                verified: true,
-                generation: 0,
-            }))
-            .await
-            .unwrap();
-
-        let chain_sync_state = ChainSyncState::new(true, false);
-        let shutdown_token = CancellationToken::new();
-        let vdf_thread = std::thread::spawn({
-            let config = config.clone();
-            let shutdown_token = shutdown_token.clone();
-            let vdf_state = vdf_state.clone();
-            move || {
-                run_vdf(
-                    &config.vdf,
-                    0,
-                    folded_genesis,
-                    genesis_reset_seed,
-                    ff_rx,
-                    crate::reanchor_channel().1,
-                    crate::vdf_utils::ReanchorSignals::new(),
-                    MockMining,
-                    vdf_state,
-                    MockBlockProvider::new(),
-                    chain_sync_state,
-                    shutdown_token,
-                )
-            }
-        });
-
+        for (step, num, prev) in [(a1, 1, raw_genesis), (b2, 2, b1), (a2, 2, a1)] {
+            ff_tx
+                .send(Traced::new(VdfStep {
+                    step,
+                    global_step_number: num,
+                    prev_step: prev,
+                    reset_seed: None,
+                    verified: true,
+                    generation: 0,
+                }))
+                .await
+                .unwrap();
+        }
         let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
-        vdf_steps_guard
+        run.guard
             .wait_for_step(2, cancel, Duration::from_secs(5))
             .await
-            .expect("branch A step 2 should be applied after refusing branch B splice");
-        shutdown_token.cancel();
-        vdf_thread.join().unwrap();
-
-        let stored = vdf_steps_guard.get_steps(ii(1, 2)).unwrap();
-        assert_eq!(stored.0[0], branch_a_step_1);
-        assert_eq!(
-            stored.0[1], branch_a_step_2,
-            "cross-branch step B2 must be rejected so A2 (not B2) occupies step 2"
-        );
+            .expect("branch A step 2 should apply after refusing branch B splice");
+        let stored = run.guard.get_steps(ii(1, 2)).unwrap().0;
+        run.stop();
+        assert_eq!(stored, vec![a1, a2]);
     }
 
     #[derive(Clone)]
@@ -1811,6 +1749,30 @@ mod tests {
             }
         }
 
+        fn spawn_default<P: BlockProvider + Send + 'static>(
+            config: &Config,
+            start_step: u64,
+            start_hash: H256,
+            start_reset_seed: H256,
+            vdf_state: AtomicVdfState,
+            provider: P,
+        ) -> (Self, mpsc::Sender<Traced<VdfStep>>) {
+            let (ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+            let handle = Self::spawn(
+                config,
+                start_step,
+                start_hash,
+                start_reset_seed,
+                ff_rx,
+                crate::reanchor_channel().1,
+                crate::vdf_utils::ReanchorSignals::new(),
+                MockMining,
+                vdf_state,
+                provider,
+            );
+            (handle, ff_tx)
+        }
+
         fn stop(self) {
             self.shutdown.cancel();
             self.handle.join().unwrap();
@@ -1856,18 +1818,12 @@ mod tests {
 
         // Case 1: tip stalled at 0 crosses boundaries 4, 8, and 12.
         let initial_seed = H256::repeat_byte(0xAA);
-        let vdf_state = seeded_vdf_state(&config, &[], true);
-        let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-        let loop1 = VdfLoopHandle::spawn(
+        let (loop1, _ff1) = VdfLoopHandle::spawn_default(
             &config,
             0,
             initial_seed,
             initial_seed,
-            ff_rx,
-            crate::reanchor_channel().1,
-            crate::vdf_utils::ReanchorSignals::new(),
-            MockMining,
-            vdf_state,
+            seeded_vdf_state(&config, &[], true),
             ControllableBlockProvider::new(),
         );
         loop1
@@ -1889,16 +1845,11 @@ mod tests {
         let vdf_state: AtomicVdfState = Arc::new(std::sync::RwLock::new(state));
         let provider = ControllableBlockProvider::new();
         provider.set_snapshot(H256::repeat_byte(0xAA), H256::repeat_byte(0xBB), 1, step_1);
-        let (_tx2, ff_rx2) = mpsc::channel::<Traced<VdfStep>>(16);
-        let loop2 = VdfLoopHandle::spawn(
+        let (loop2, _ff2) = VdfLoopHandle::spawn_default(
             &config,
             1,
             step_1,
             H256::repeat_byte(0xBB),
-            ff_rx2,
-            crate::reanchor_channel().1,
-            crate::vdf_utils::ReanchorSignals::new(),
-            MockMining,
             Arc::clone(&vdf_state),
             provider,
         );
@@ -1933,160 +1884,126 @@ mod tests {
         let config = vdf_test_config(8, 4);
         let steps_1_to_5: Vec<(u64, H256)> =
             (1..=5).map(|s| (s, H256::from_low_u64_be(s))).collect();
-
-        // Case 1: output mismatch at c_step == live_step == 5.
-        {
-            let provider = ControllableBlockProvider::new();
-            provider.set_snapshot(
-                H256::repeat_byte(0x11),
-                H256::repeat_byte(0x22),
-                5,
-                H256::repeat_byte(0xFF),
-            );
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
-                &config,
-                5,
-                H256::from_low_u64_be(5),
-                H256::repeat_byte(0x11),
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
-                seeded_vdf_state(&config, &steps_1_to_5, false),
-                provider,
-            );
-            let generation =
-                tokio::time::timeout(Duration::from_secs(3), run.signals.wait_for_suspect(None))
-                    .await
-                    .expect("canonical tip mismatch must wake wait_for_suspect immediately");
-            assert_eq!(generation, 0);
-            assert!(run.signals.is_buffer_suspect());
-            run.stop();
-        }
-
-        // Case 2: tip ahead on diverged overlap (unit matrix + live loop with mining enabled).
-        {
-            let vdf_state = seeded_vdf_state(&config, &steps_1_to_5, true);
-            let diverged_steps: Vec<H256> = (4..=8_u64)
-                .map(|s| H256::from_low_u64_be(100 + s))
-                .collect();
-            let diverged_info = VDFLimiterInfo {
-                global_step_number: 8,
-                output: *diverged_steps.last().unwrap(),
-                prev_output: H256::from_low_u64_be(3),
-                seed: H256::repeat_byte(0x11),
-                next_seed: H256::repeat_byte(0x22),
-                steps: H256List(diverged_steps),
-                ..VDFLimiterInfo::default()
-            };
-            let agreeing_steps: Vec<H256> = (4..=8_u64).map(H256::from_low_u64_be).collect();
-            let agreeing_info = VDFLimiterInfo {
-                output: *agreeing_steps.last().unwrap(),
-                steps: H256List(agreeing_steps),
-                ..diverged_info.clone()
-            };
-            {
-                let g = vdf_state.read().unwrap();
-                assert!(!canonical_tip_matches(&g, &diverged_info, 5, true, true, None).0);
-                assert!(canonical_tip_matches(&g, &agreeing_info, 5, true, true, None).0);
-                assert!(!canonical_tip_matches(&g, &diverged_info, 5, false, false, None).0);
-                assert!(canonical_tip_matches(&g, &agreeing_info, 5, false, false, None).0);
-            }
-            let provider = ControllableBlockProvider::new();
-            provider.set_full_info(diverged_info);
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
-                &config,
-                5,
-                H256::from_low_u64_be(5),
-                H256::repeat_byte(0x11),
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
-                vdf_state,
-                provider,
-            );
-            let generation =
-                tokio::time::timeout(Duration::from_secs(3), run.signals.wait_for_suspect(None))
-                    .await
-                    .expect("tip-ahead overlap mismatch must wake wait_for_suspect");
-            assert_eq!(generation, 0);
-            assert!(run.signals.is_buffer_suspect());
-            run.stop();
-        }
-
-        // Case 3: non-mining node with empty FF channel behind agreeing tip (`c_first == live + 1`).
-        {
-            let provider = ControllableBlockProvider::new();
-            let mut tip_info = IrysBlockHeader::new_mock_header().vdf_limiter_info.clone();
-            tip_info.global_step_number = 8;
-            tip_info.prev_output = H256::from_low_u64_be(5);
-            tip_info.steps = H256List((6..=8_u64).map(H256::from_low_u64_be).collect());
-            tip_info.output = H256::from_low_u64_be(8);
-            provider.set_full_info(tip_info);
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
-                &config,
-                5,
-                H256::from_low_u64_be(5),
-                H256::repeat_byte(0xAA),
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
-                seeded_vdf_state(&config, &steps_1_to_5, false),
-                provider,
-            );
-            let generation = tokio::time::timeout(
-                Duration::from_secs(3),
-                run.signals.wait_for_suspect(None),
-            )
-            .await
-            .expect("non-mining node behind agreeing tip with empty FF must wake wait_for_suspect");
-            assert_eq!(generation, 0);
-            assert!(run.signals.is_buffer_suspect());
-            run.stop();
-        }
-
-        // Case 4: out-of-window canonical anchor (`c_step = 5 < stored_first = 7`).
-        {
-            let mut state = crate::state::VdfState::new(
-                4,
-                10,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            );
-            state.seeds = (7..=10_u64)
-                .map(|s| Seed(H256::from_low_u64_be(s)))
-                .collect();
-            let vdf_state: AtomicVdfState = Arc::new(std::sync::RwLock::new(state));
-            let provider = ControllableBlockProvider::new();
-            provider.set_snapshot(
-                H256::repeat_byte(0x11),
-                H256::repeat_byte(0x22),
-                5,
-                H256::from_low_u64_be(5),
-            );
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
-                &config,
-                10,
-                H256::from_low_u64_be(10),
-                H256::repeat_byte(0x22),
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
-                vdf_state,
-                provider,
-            );
-            tokio::time::timeout(Duration::from_secs(3), run.signals.wait_for_suspect(None))
+        let assert_suspect = |step: u64,
+                              reset_seed: H256,
+                              vdf_state: AtomicVdfState,
+                              provider: ControllableBlockProvider,
+                              msg: &'static str| {
+            let config = config.clone();
+            async move {
+                let (run, _ff) = VdfLoopHandle::spawn_default(
+                    &config,
+                    step,
+                    H256::from_low_u64_be(step),
+                    reset_seed,
+                    vdf_state,
+                    provider,
+                );
+                let generation = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    run.signals.wait_for_suspect(None),
+                )
                 .await
-                .expect("out-of-window canonical anchor must mark buffer suspect");
-            assert!(run.signals.is_buffer_suspect());
-            run.stop();
+                .expect(msg);
+                assert_eq!(generation, 0);
+                assert!(run.signals.is_buffer_suspect());
+                run.stop();
+            }
+        };
+
+        // 1. Output mismatch at c_step == live_step == 5.
+        let p1 = ControllableBlockProvider::new();
+        p1.set_snapshot(
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            5,
+            H256::repeat_byte(0xFF),
+        );
+        assert_suspect(
+            5,
+            H256::repeat_byte(0x11),
+            seeded_vdf_state(&config, &steps_1_to_5, false),
+            p1,
+            "canonical tip mismatch must wake wait_for_suspect immediately",
+        )
+        .await;
+
+        // 2. Tip ahead on diverged overlap (unit matrix + live loop with mining enabled).
+        let vdf_state = seeded_vdf_state(&config, &steps_1_to_5, true);
+        let div_steps: Vec<H256> = (4..=8_u64)
+            .map(|s| H256::from_low_u64_be(100 + s))
+            .collect();
+        let div_info = VDFLimiterInfo {
+            global_step_number: 8,
+            output: *div_steps.last().unwrap(),
+            prev_output: H256::from_low_u64_be(3),
+            seed: H256::repeat_byte(0x11),
+            next_seed: H256::repeat_byte(0x22),
+            steps: H256List(div_steps),
+            ..VDFLimiterInfo::default()
+        };
+        let ok_steps: Vec<H256> = (4..=8_u64).map(H256::from_low_u64_be).collect();
+        let ok_info = VDFLimiterInfo {
+            output: *ok_steps.last().unwrap(),
+            steps: H256List(ok_steps),
+            ..div_info.clone()
+        };
+        {
+            let g = vdf_state.read().unwrap();
+            assert!(!canonical_tip_matches(&g, &div_info, 5, true, true, None).0);
+            assert!(canonical_tip_matches(&g, &ok_info, 5, true, true, None).0);
+            assert!(!canonical_tip_matches(&g, &div_info, 5, false, false, None).0);
+            assert!(canonical_tip_matches(&g, &ok_info, 5, false, false, None).0);
         }
+        let p2 = ControllableBlockProvider::new();
+        p2.set_full_info(div_info);
+        assert_suspect(
+            5,
+            H256::repeat_byte(0x11),
+            vdf_state,
+            p2,
+            "tip-ahead overlap mismatch must wake wait_for_suspect",
+        )
+        .await;
+
+        // 3. Non-mining node with empty FF channel behind agreeing tip (`c_first == live + 1`).
+        let p3 = ControllableBlockProvider::new();
+        let mut tip_info = IrysBlockHeader::new_mock_header().vdf_limiter_info.clone();
+        tip_info.global_step_number = 8;
+        tip_info.prev_output = H256::from_low_u64_be(5);
+        tip_info.steps = H256List((6..=8_u64).map(H256::from_low_u64_be).collect());
+        tip_info.output = H256::from_low_u64_be(8);
+        p3.set_full_info(tip_info);
+        assert_suspect(
+            5,
+            H256::repeat_byte(0xAA),
+            seeded_vdf_state(&config, &steps_1_to_5, false),
+            p3,
+            "non-mining node behind agreeing tip with empty FF must wake wait_for_suspect",
+        )
+        .await;
+
+        // 4. Out-of-window canonical anchor (`c_step = 5 < stored_first = 7`).
+        let mut state =
+            crate::state::VdfState::new(4, 10, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        state.seeds = (7..=10_u64)
+            .map(|s| Seed(H256::from_low_u64_be(s)))
+            .collect();
+        let p4 = ControllableBlockProvider::new();
+        p4.set_snapshot(
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            5,
+            H256::from_low_u64_be(5),
+        );
+        assert_suspect(
+            10,
+            H256::repeat_byte(0x22),
+            Arc::new(std::sync::RwLock::new(state)),
+            p4,
+            "out-of-window canonical anchor must mark buffer suspect",
+        )
+        .await;
     }
 
     /// Free-run boundary fold tracking & in-place repair scenarios:
@@ -2121,16 +2038,11 @@ mod tests {
 
             let provider = ControllableBlockProvider::new();
             provider.set_snapshot(initial_seed, loser_seed, 6, winner_steps[5]);
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
+            let (run, _ff) = VdfLoopHandle::spawn_default(
                 &config,
                 0,
                 start_hash,
                 initial_seed,
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
                 seeded_vdf_state(&config, &[], true),
                 provider.clone(),
             );
@@ -2269,16 +2181,11 @@ mod tests {
                 2,
                 H256::from_low_u64_be(2),
             );
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
+            let (run, _ff) = VdfLoopHandle::spawn_default(
                 &config,
                 4,
                 reset_applied_anchor_hash(4, 4, raw_step_4, tip_seed),
                 tip_seed,
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
                 seeded_vdf_state(&config, &prefix_1_to_4, true),
                 provider,
             );
@@ -2300,7 +2207,14 @@ mod tests {
                 2,
                 H256::from_low_u64_be(2),
             );
-            let (ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+            let (run, ff_tx) = VdfLoopHandle::spawn_default(
+                &config,
+                4,
+                reset_applied_anchor_hash(4, 4, raw_step_4, tip_next_seed),
+                tip_next_seed,
+                seeded_vdf_state(&config, &prefix_1_to_4, true),
+                provider,
+            );
             ff_tx
                 .send(Traced::new(VdfStep {
                     step: under_seed[0],
@@ -2312,18 +2226,6 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let run = VdfLoopHandle::spawn(
-                &config,
-                4,
-                reset_applied_anchor_hash(4, 4, raw_step_4, tip_next_seed),
-                tip_next_seed,
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
-                seeded_vdf_state(&config, &prefix_1_to_4, true),
-                provider,
-            );
             wait_for_generation(&run.signals, 1).await;
             assert_eq!(run.guard.get_steps(ii(5, 5)).unwrap().0[0], under_next[0]);
             run.stop();
@@ -2336,16 +2238,11 @@ mod tests {
             steps.push((6, under_seed[1]));
             let provider = ControllableBlockProvider::new();
             provider.set_snapshot(tip_seed, tip_next_seed, 4, raw_step_4);
-            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-            let run = VdfLoopHandle::spawn(
+            let (run, _ff) = VdfLoopHandle::spawn_default(
                 &config,
                 6,
                 under_seed[1],
                 tip_seed,
-                ff_rx,
-                crate::reanchor_channel().1,
-                crate::vdf_utils::ReanchorSignals::new(),
-                MockMining,
                 seeded_vdf_state(&config, &steps, true),
                 provider,
             );
@@ -2683,66 +2580,37 @@ mod tests {
         }
     }
 
-    /// Regression for finding #5: a VDF anchor hash read back from the (raw) step buffer must have
-    /// its OWN reset boundary folded in before it seeds the loop. The buffer stores raw step values
-    /// (the reset fold is applied to the carried hash only AFTER a step is stored), so an anchor
-    /// hash from `get_last_step_and_seed` is unfolded. When the anchor step is a reset boundary,
-    /// `reset_applied_anchor_hash` folds boundary K's seed (the anchoring block's own `seed`); the
-    /// first forward step (K+1) then matches the canonical lineage. Skipping the fold (the #5 bug)
-    /// mis-steps the first range.
+    /// Anchoring on a reset boundary must fold its seed before seeding the loop (finding #5).
     #[test]
     fn anchor_hash_folds_its_own_reset_boundary_before_seeding_the_loop() {
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.reset_frequency = 4;
-        let config = Config::new_with_random_peer_id(node_config);
-        let reset_frequency = config.vdf.reset_frequency as u64;
-
-        let raw_anchor = H256::repeat_byte(0xA1); // buffer's raw step-8 value
-        let boundary_seed = H256::repeat_byte(0xB2); // boundary 8's seed (the anchoring block's `seed`)
-
-        // Anchor exactly on boundary 8: the raw hash must be folded with the boundary seed.
-        let folded = reset_applied_anchor_hash(reset_frequency, 8, raw_anchor, boundary_seed);
+        let config = vdf_test_config(4, 25);
+        let (raw_anchor, boundary_seed) = (H256::repeat_byte(0xA1), H256::repeat_byte(0xB2));
+        let folded = reset_applied_anchor_hash(4, 8, raw_anchor, boundary_seed);
+        assert_eq!(folded, apply_reset_seed(raw_anchor, boundary_seed));
+        assert_ne!(folded, raw_anchor);
         assert_eq!(
-            folded,
-            apply_reset_seed(raw_anchor, boundary_seed),
-            "anchoring on a reset boundary must fold the boundary seed into the hash"
-        );
-        assert_ne!(
-            folded, raw_anchor,
-            "the fold must change the hash on a boundary"
+            reset_applied_anchor_hash(4, 9, raw_anchor, boundary_seed),
+            raw_anchor
         );
 
-        // Anchor off a boundary (step 9): the hash is used as-is.
-        assert_eq!(
-            reset_applied_anchor_hash(reset_frequency, 9, raw_anchor, boundary_seed),
-            raw_anchor,
-            "anchoring off a boundary must leave the hash untouched"
-        );
-
-        // The fold is load-bearing: the next VDF step computed from the folded vs raw anchor differs,
-        // so skipping it diverges step K+1 from the canonical lineage.
         let salt = U256::from(step_number_to_salt_number(&config.vdf, 8));
-        let mut checkpoints = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
-        let mut next_from_folded = folded;
+        let mut cps = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
+        let (mut from_folded, mut from_raw) = (folded, raw_anchor);
         vdf_sha(
             salt,
-            &mut next_from_folded,
-            config.vdf.num_checkpoints_in_vdf_step,
+            &mut from_folded,
+            cps.len(),
             config.vdf.num_iterations_per_checkpoint(),
-            &mut checkpoints,
+            &mut cps,
         );
-        let mut next_from_raw = raw_anchor;
         vdf_sha(
             salt,
-            &mut next_from_raw,
-            config.vdf.num_checkpoints_in_vdf_step,
+            &mut from_raw,
+            cps.len(),
             config.vdf.num_iterations_per_checkpoint(),
-            &mut checkpoints,
+            &mut cps,
         );
-        assert_ne!(
-            next_from_folded, next_from_raw,
-            "folding boundary K's seed changes step K+1 — skipping it (finding #5) mis-steps the loop"
-        );
+        assert_ne!(from_folded, from_raw);
     }
 
     mod process_reset_props {

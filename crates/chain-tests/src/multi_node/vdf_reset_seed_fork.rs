@@ -11,14 +11,15 @@ async fn slow_heavy3_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs(
 {
     let block_migration_depth: u32 = 6;
     let reset_frequency = 120_usize;
+    let rf_u64 = reset_frequency as u64;
 
     let mut genesis_config = NodeConfig::testing_with_epochs(3);
     let consensus = genesis_config.consensus.get_mut();
     consensus.chunk_size = 32;
     consensus.block_tree_depth = 12;
     consensus.block_migration_depth = block_migration_depth;
-    // Leave room for a block between rotations; step targets below make each fork
-    // cross two boundaries without exhausting the shallow-fork block budget.
+    // Leave room for a block between rotations so each fork crosses two boundaries
+    // within the shallow-fork block budget.
     consensus.vdf.reset_frequency = reset_frequency;
 
     let peer_signer = genesis_config.new_random_signer();
@@ -48,143 +49,98 @@ async fn slow_heavy3_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs(
     genesis.gossip_disable();
     peer.gossip_disable();
 
-    let mut genesis_fork = Vec::new();
-    let mut peer_fork = Vec::new();
-    let max_balanced_fork_blocks = block_migration_depth as usize - 2;
-    let reset_frequency_u64 = reset_frequency as u64;
-
-    let diverged_boundary = loop {
-        if let Some(diverged) = find_diverged_reset_boundary(
+    let (mut genesis_fork, mut peer_fork) = (Vec::new(), Vec::new());
+    let max_balanced = block_migration_depth as usize - 2;
+    let (diverged_boundary, genesis_seed, peer_seed) = loop {
+        if let Some(found) = find_diverged_reset_boundary(
             fork_parent.vdf_limiter_info.global_step_number,
             &genesis_fork,
             &peer_fork,
-            reset_frequency_u64,
+            rf_u64,
         ) {
-            break diverged;
+            break found;
         }
-
         eyre::ensure!(
-            genesis_fork.len() < max_balanced_fork_blocks,
-            "private forks did not produce a shared reset boundary with different seeds after {} blocks per side; genesis [{}], peer [{}]",
-            genesis_fork.len(),
-            fork_seed_summary(&genesis_fork),
-            fork_seed_summary(&peer_fork),
+            genesis_fork.len() < max_balanced,
+            "private forks did not diverge reset seeds within {max_balanced} blocks/side"
         );
-
-        // After the first private block, cross the next shared boundary on both
-        // sides. Repeating this rotates each fork's own block hash into its seed.
+        // After the first private block, cross the next shared boundary on both sides
+        // so each fork rotates its own block hash into its seed.
         let target_step = genesis_fork
             .last()
             .zip(peer_fork.last())
-            .map(|(left, right)| {
-                let last_step = left
+            .map(|(l, r)| {
+                let last = l
                     .vdf_limiter_info
                     .global_step_number
-                    .max(right.vdf_limiter_info.global_step_number);
-                (last_step / reset_frequency_u64 + 1) * reset_frequency_u64 + 1
+                    .max(r.vdf_limiter_info.global_step_number);
+                (last / rf_u64 + 1) * rf_u64 + 1
             })
             .unwrap_or(0);
         let next_height = fork_parent_height + genesis_fork.len() as u64 + 1;
-        let (genesis_block, peer_block) = tokio::try_join!(
+        let (gb, pb) = tokio::try_join!(
             mine_private_block_toward_step(&genesis, next_height, target_step),
             mine_private_block_toward_step(&peer, next_height, target_step),
         )?;
-        genesis_fork.push(genesis_block);
-        peer_fork.push(peer_block);
+        genesis_fork.push(gb);
+        peer_fork.push(pb);
     };
 
     tracing::info!(
-        boundary = diverged_boundary.0,
-        genesis_seed = %diverged_boundary.1,
-        peer_seed = %diverged_boundary.2,
+        boundary = diverged_boundary,
+        %genesis_seed,
+        %peer_seed,
         blocks_per_side = genesis_fork.len(),
         "private forks carry different seeds at the same reset boundary"
     );
 
-    // Genesis mined across the boundary on its own fork, so its buffer holds the
-    // post-boundary VDF output produced with genesis's fork seed, which differs from
-    // the peer fork's output at the same step. The reorg below makes genesis's output
-    // non-canonical; the heal must replace it.
-    let diverged_step = diverged_boundary.0 + 1;
-    let genesis_diverged_output = step_output_in_fork(&genesis_fork, diverged_step)
-        .expect("genesis fork must contain step immediately after diverged boundary");
-    let peer_diverged_output = step_output_in_fork(&peer_fork, diverged_step)
-        .expect("peer fork must contain step immediately after diverged boundary");
-    assert_ne!(
-        genesis_diverged_output, peer_diverged_output,
-        "diverged reset seeds must produce distinct VDF outputs at step {diverged_step}"
-    );
-    let genesis_buffered_pre_reorg = genesis
+    // Pre-reorg invariant: genesis's buffer holds its own fork's post-boundary output,
+    // which differs from peer's output at the same step and must be replaced by the heal.
+    let diverged_step = diverged_boundary + 1;
+    let genesis_div_out = step_output_in_fork(&genesis_fork, diverged_step)
+        .expect("genesis fork must contain diverged step");
+    let peer_div_out = step_output_in_fork(&peer_fork, diverged_step)
+        .expect("peer fork must contain diverged step");
+    assert_ne!(genesis_div_out, peer_div_out);
+    let pre_reorg = genesis
         .node_ctx
         .vdf_steps_guard
         .read()
         .get_steps(ii(diverged_step, diverged_step))
-        .expect("genesis buffer must hold the diverged step before reorg");
-    assert_eq!(
-        genesis_buffered_pre_reorg.0[0], genesis_diverged_output,
-        "before the reorg, genesis's buffer must hold its own fork's output at step {diverged_step}"
-    );
+        .expect("genesis buffer must hold diverged step before reorg");
+    assert_eq!(pre_reorg.0[0], genesis_div_out);
 
-    let canonical_cumulative_diff = genesis_fork
-        .last()
-        .expect("the seed precondition requires a non-empty fork")
-        .cumulative_diff;
-    while peer_fork
-        .last()
-        .expect("the seed precondition requires a non-empty fork")
-        .cumulative_diff
-        <= canonical_cumulative_diff
-    {
+    let canonical_diff = genesis_fork.last().unwrap().cumulative_diff;
+    while peer_fork.last().unwrap().cumulative_diff <= canonical_diff {
         eyre::ensure!(
             peer_fork.len() + 1 < block_migration_depth as usize,
-            "peer fork could not become strictly heavier while remaining shallower than migration depth {} (genesis diff {}, peer diff {})",
-            block_migration_depth,
-            canonical_cumulative_diff,
-            peer_fork
-                .last()
-                .expect("non-empty peer fork")
-                .cumulative_diff,
+            "peer fork could not outweigh genesis while remaining shallower than migration depth"
         );
-        let next_height = fork_parent_height + peer_fork.len() as u64 + 1;
-        peer_fork.push(mine_private_block(&peer, next_height).await?);
+        let h = fork_parent_height + peer_fork.len() as u64 + 1;
+        peer.mine_blocks_without_gossip(1).await?;
+        peer_fork.push(peer.get_block_by_height(h).await?);
     }
-
     eyre::ensure!(
         genesis_fork.len() < block_migration_depth as usize
             && peer_fork.len() < block_migration_depth as usize,
-        "both fork suffixes must stay shallower than migration depth {} (genesis {}, peer {})",
-        block_migration_depth,
-        genesis_fork.len(),
-        peer_fork.len(),
+        "both fork suffixes must stay shallower than migration depth {block_migration_depth}"
     );
 
-    let peer_tip = peer_fork.last().expect("non-empty peer fork").clone();
+    let peer_tip = peer_fork.last().unwrap().clone();
     let reorg_future = genesis.wait_for_reorg(SECONDS_TO_WAIT);
     genesis.gossip_enable();
     peer.gossip_enable();
     for block in &peer_fork {
-        let block = std::sync::Arc::new(block.clone());
-        peer.gossip_block_to_peers(&block)?;
+        peer.gossip_block_to_peers(&std::sync::Arc::new(block.clone()))?;
         genesis
             .wait_for_block(&block.block_hash, SECONDS_TO_WAIT)
             .await?;
     }
 
     let reorg = reorg_future.await?;
-    assert_eq!(
-        reorg.fork_parent.block_hash, fork_parent.block_hash,
-        "the reorg must replace the private suffix from the intended fork point"
-    );
-    assert!(
-        reorg.old_fork.len() < block_migration_depth as usize,
-        "the genesis reorg depth {} must stay below migration depth {}",
-        reorg.old_fork.len(),
-        block_migration_depth
-    );
-    assert_eq!(
-        reorg.new_tip, peer_tip.block_hash,
-        "genesis must adopt the strictly heavier peer fork"
-    );
+    assert_eq!(reorg.fork_parent.block_hash, fork_parent.block_hash);
+    assert!(reorg.old_fork.len() < block_migration_depth as usize);
+    assert_eq!(reorg.new_tip, peer_tip.block_hash);
 
     genesis
         .wait_until_height(peer_tip.height, SECONDS_TO_WAIT)
@@ -196,46 +152,42 @@ async fn slow_heavy3_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs(
         &genesis,
         &canonical_suffix,
         diverged_step,
-        peer_diverged_output,
+        peer_div_out,
         Duration::from_secs(SECONDS_TO_WAIT as u64),
     )
     .await?;
 
-    let genesis_extension = genesis.mine_block().await?;
-    peer.wait_until_height(genesis_extension.height, SECONDS_TO_WAIT)
+    // Both nodes must accept blocks mined by the other after healing.
+    let gen_ext = genesis.mine_block().await?;
+    peer.wait_until_height(gen_ext.height, SECONDS_TO_WAIT)
         .await?;
     assert_eq!(
-        peer.get_block_by_height(genesis_extension.height)
-            .await?
-            .block_hash,
-        genesis_extension.block_hash,
-        "peer must accept the block genesis mines after healing"
+        peer.get_block_by_height(gen_ext.height).await?.block_hash,
+        gen_ext.block_hash
     );
 
-    let peer_extension = peer.mine_block().await?;
+    let peer_ext = peer.mine_block().await?;
     genesis
-        .wait_until_height(peer_extension.height, SECONDS_TO_WAIT)
+        .wait_until_height(peer_ext.height, SECONDS_TO_WAIT)
         .await?;
     assert_eq!(
         genesis
-            .get_block_by_height(peer_extension.height)
+            .get_block_by_height(peer_ext.height)
             .await?
             .block_hash,
-        peer_extension.block_hash,
-        "genesis must accept the block peer mines after healing"
+        peer_ext.block_hash
     );
 
-    // Full sync serves migrated history. Confirm the divergent block and both
-    // healed extensions before starting the fresh peer.
+    // Full sync serves migrated history; confirm the divergent block and healed extensions.
     genesis
         .mine_blocks(block_migration_depth as usize + 1)
         .await?;
-    let tip_height = genesis.get_canonical_chain_height().await;
-    let sync_height = tip_height - block_migration_depth as u64;
-    assert!(sync_height > peer_extension.height);
+    let sync_height = genesis.get_canonical_chain_height().await - block_migration_depth as u64;
+    assert!(sync_height > peer_ext.height);
     genesis
         .wait_until_block_index_height(sync_height, SECONDS_TO_WAIT)
         .await?;
+
     let mut sync_config = genesis.testing_peer();
     sync_config.node_mode = NodeMode::Miner;
     sync_config.consensus.get_mut().expected_genesis_hash = Some(genesis.node_ctx.genesis_hash);
@@ -247,8 +199,6 @@ async fn slow_heavy3_shallow_fork_with_diverged_reset_seeds_heals_vdf_and_syncs(
     fresh_peer
         .wait_until_height(sync_height, SECONDS_TO_WAIT * 3)
         .await?;
-    // Older blocks have left the tree after mining the confirmation suffix.
-    // Compare indexed history as well as the fresh peer's unconfirmed tree tail.
     for height in 0..=sync_height {
         let expected = genesis.get_block_by_height_from_index(height, false)?;
         let actual = match fresh_peer.get_block_by_height(height).await {
@@ -275,22 +225,19 @@ async fn mine_private_block_toward_step(
     node.node_ctx.start_vdf();
     let deadline = Instant::now() + Duration::from_secs(SECONDS_TO_WAIT as u64);
     while node.node_ctx.vdf_steps_guard.current_step() < target_step {
-        eyre::ensure!(
-            Instant::now() < deadline,
-            "VDF did not reach target {target_step}"
-        );
+        eyre::ensure!(Instant::now() < deadline, "VDF did not reach {target_step}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     node.node_ctx.stop_vdf();
-    mine_private_block(node, height).await
-}
-
-async fn mine_private_block(
-    node: &IrysNodeTest<IrysNodeCtx>,
-    height: u64,
-) -> eyre::Result<IrysBlockHeader> {
     node.mine_blocks_without_gossip(1).await?;
     node.get_block_by_height(height).await
+}
+
+fn block_at(blocks: &[IrysBlockHeader], step: u64) -> Option<&IrysBlockHeader> {
+    blocks.iter().find(|b| {
+        b.vdf_limiter_info.first_step_number() <= step
+            && step <= b.vdf_limiter_info.global_step_number
+    })
 }
 
 fn find_diverged_reset_boundary(
@@ -299,56 +246,27 @@ fn find_diverged_reset_boundary(
     peer_fork: &[IrysBlockHeader],
     reset_frequency: u64,
 ) -> Option<(u64, H256, H256)> {
-    let last_shared_step = genesis_fork
+    let last_shared = genesis_fork
         .last()?
         .vdf_limiter_info
         .global_step_number
         .min(peer_fork.last()?.vdf_limiter_info.global_step_number);
-    let first_boundary = fork_parent_step
+    let first = fork_parent_step
         .div_ceil(reset_frequency)
         .saturating_mul(reset_frequency);
-    let last_boundary = last_shared_step.saturating_sub(1);
-
-    (first_boundary..=last_boundary)
+    (first..=last_shared.saturating_sub(1))
         .step_by(usize::try_from(reset_frequency).ok()?)
-        .find_map(|boundary| {
-            let next_step = boundary + 1;
-            let genesis_block = block_holding_step(genesis_fork, next_step)?;
-            let peer_block = block_holding_step(peer_fork, next_step)?;
-            let genesis_seed = genesis_block.vdf_limiter_info.seed;
-            let peer_seed = peer_block.vdf_limiter_info.seed;
-            (genesis_seed != peer_seed).then_some((boundary, genesis_seed, peer_seed))
+        .find_map(|b| {
+            let gs = block_at(genesis_fork, b + 1)?.vdf_limiter_info.seed;
+            let ps = block_at(peer_fork, b + 1)?.vdf_limiter_info.seed;
+            (gs != ps).then_some((b, gs, ps))
         })
-}
-
-fn block_holding_step(blocks: &[IrysBlockHeader], step: u64) -> Option<&IrysBlockHeader> {
-    blocks.iter().find(|block| {
-        block.vdf_limiter_info.first_step_number() <= step
-            && step <= block.vdf_limiter_info.global_step_number
-    })
 }
 
 fn step_output_in_fork(blocks: &[IrysBlockHeader], step: u64) -> Option<H256> {
-    let block = block_holding_step(blocks, step)?;
-    let offset =
-        usize::try_from(step.checked_sub(block.vdf_limiter_info.first_step_number())?).ok()?;
-    block.vdf_limiter_info.steps.0.get(offset).copied()
-}
-
-fn fork_seed_summary(blocks: &[IrysBlockHeader]) -> String {
-    blocks
-        .iter()
-        .map(|block| {
-            format!(
-                "h{}:{}..={} seed={}",
-                block.height,
-                block.vdf_limiter_info.first_step_number(),
-                block.vdf_limiter_info.global_step_number,
-                block.vdf_limiter_info.seed
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    let b = block_at(blocks, step)?;
+    let idx = usize::try_from(step.checked_sub(b.vdf_limiter_info.first_step_number())?).ok()?;
+    b.vdf_limiter_info.steps.0.get(idx).copied()
 }
 
 async fn wait_for_canonical_vdf_buffer(
@@ -359,82 +277,55 @@ async fn wait_for_canonical_vdf_buffer(
     timeout: Duration,
 ) -> eyre::Result<()> {
     let deadline = Instant::now() + timeout;
-    let reanchor_signals = &node.node_ctx.service_senders.vdf_reanchor_signals;
-
+    let signals = &node.node_ctx.service_senders.vdf_reanchor_signals;
     loop {
-        let (all_hold, status) = {
+        let status: Result<(), String> = {
             let state = node.node_ctx.vdf_steps_guard.read();
-            let current_step = state.current_step();
-            let first_buffered_step = current_step
+            let cur = state.current_step();
+            let first_buf = cur
                 .saturating_sub(state.seeds.len() as u64)
                 .saturating_add(1);
-            let mut checked_blocks = 0_usize;
-            let mut mismatch = None;
-
-            for block in canonical_blocks {
-                let info = &block.vdf_limiter_info;
-                let first = info.first_step_number();
-                let last = info.global_step_number;
-                if first < first_buffered_step || last > current_step {
-                    continue;
-                }
-
-                checked_blocks += 1;
-                match state.get_steps(ii(first, last)) {
-                    Ok(buffered) if buffered.0 == info.steps.0 => {}
-                    Ok(_) => {
-                        mismatch = Some(format!(
-                            "canonical block {} at height {} does not match buffered steps {first}..={last}",
-                            block.block_hash, block.height
-                        ));
-                        break;
+            let mut checked = 0_usize;
+            let mut check = || -> Result<(), String> {
+                for b in canonical_blocks {
+                    let (first, last) = (
+                        b.vdf_limiter_info.first_step_number(),
+                        b.vdf_limiter_info.global_step_number,
+                    );
+                    if first < first_buf || last > cur {
+                        continue;
                     }
-                    Err(err) => {
-                        mismatch = Some(format!(
-                            "canonical block {} at height {} steps {first}..={last} unavailable: {err:#}",
-                            block.block_hash, block.height
-                        ));
-                        break;
+                    checked += 1;
+                    let buf = state
+                        .get_steps(ii(first, last))
+                        .map_err(|e| format!("h{} {first}..={last}: {e:#}", b.height))?;
+                    if buf.0 != b.vdf_limiter_info.steps.0 {
+                        return Err(format!("h{} {first}..={last} mismatch", b.height));
                     }
                 }
-            }
-
-            if mismatch.is_none() {
-                match state.get_steps(ii(diverged_step, diverged_step)) {
-                    Ok(step) if step.0.first() == Some(&expected_diverged_output) => {}
-                    Ok(step) => {
-                        mismatch = Some(format!(
-                            "diverged step {diverged_step} holds {:?}, expected {expected_diverged_output}",
-                            step.0.first()
-                        ));
-                    }
-                    Err(err) => {
-                        mismatch = Some(format!(
-                            "diverged step {diverged_step} unavailable: {err:#}"
-                        ));
-                    }
+                let got = state
+                    .get_steps(ii(diverged_step, diverged_step))
+                    .map_err(|e| format!("diverged step {diverged_step}: {e:#}"))?;
+                if got.0.first() != Some(&expected_diverged_output) {
+                    return Err(format!("diverged step {diverged_step} mismatch"));
                 }
-            }
-
-            if mismatch.is_none() && reanchor_signals.is_buffer_suspect() {
-                mismatch = Some("buffer still marked suspect".to_string());
-            }
-
-            let all_hold = checked_blocks > 0 && mismatch.is_none();
-            let status = mismatch.unwrap_or_else(|| {
-                format!(
-                    "checked {checked_blocks} blocks in buffer {first_buffered_step}..={current_step}"
-                )
-            });
-            (all_hold, status)
+                if signals.is_buffer_suspect() {
+                    return Err("buffer still marked suspect".into());
+                }
+                if checked == 0 {
+                    return Err(format!("no canonical blocks in {first_buf}..={cur}"));
+                }
+                Ok(())
+            };
+            check()
         };
-
-        if all_hold {
+        if status.is_ok() {
             return Ok(());
         }
         if Instant::now() >= deadline {
             eyre::bail!(
-                "VDF buffer did not converge to the canonical fork within {timeout:?}: {status}"
+                "VDF buffer did not converge within {timeout:?}: {}",
+                status.unwrap_err()
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
