@@ -560,6 +560,84 @@ fn tx_offset_at(tx_start: TxChunkOffset, step: usize) -> Result<TxChunkOffset, M
     Ok(TxChunkOffset::from(raw))
 }
 
+/// Test gate between the Submit index lookup and the durable body read.
+/// A placement change in that gap is an unread replica, not a miss.
+#[cfg(test)]
+struct SubmitIndexBodyPause {
+    state: std::sync::Mutex<SubmitIndexBodyPauseState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+struct SubmitIndexBodyPauseState {
+    arrived: bool,
+    release: bool,
+}
+
+#[cfg(test)]
+impl SubmitIndexBodyPause {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SubmitIndexBodyPauseState {
+                arrived: false,
+                release: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().expect("submit index pause");
+        state.arrived = true;
+        self.cv.notify_all();
+        while !state.release {
+            state = self.cv.wait(state).expect("submit index pause");
+        }
+    }
+
+    fn wait_arrived(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().expect("submit index pause");
+        while !state.arrived {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, wait) = self
+                .cv
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .expect("submit index pause");
+            state = guard;
+            if wait.timed_out() && !state.arrived {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("submit index pause");
+        state.release = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SUBMIT_INDEX_BODY_PAUSE: std::cell::RefCell<Option<std::sync::Arc<SubmitIndexBodyPause>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Blocks only the test thread that installed [`SubmitIndexBodyPause`].
+#[cfg(test)]
+fn wait_after_submit_index_lookup() {
+    SUBMIT_INDEX_BODY_PAUSE.with(|slot| {
+        if let Some(gate) = slot.borrow().clone() {
+            gate.wait();
+        }
+    });
+}
+
 /// Each still-empty index is resolved on every Submit replica. A tx offset
 /// this replica does not hold is a miss for the next replica. Adding later
 /// indexes to the first placement reads past the partition and fails the
@@ -597,6 +675,9 @@ fn fill_submit_misses(
                 continue;
             }
             let tx_offset = tx_offset_at(tx_start, step)?;
+            // The body read must use this token. A later capture would accept
+            // a reset that landed after this lookup and return an empty body.
+            let token = module.placement_token();
             let placements = match irys_domain::trace_index_read(irys_domain::MIGRATION, || {
                 module.partition_offsets_for_data_root_chunk(data_root, tx_offset)
             }) {
@@ -622,9 +703,13 @@ fn fill_submit_misses(
                 still.push(step);
                 continue;
             }
+            // The lookup used the live placement. The body read must use that
+            // same placement. A reset in this gap is an unread replica.
+            #[cfg(test)]
+            wait_after_submit_index_lookup();
             let mut filled = false;
             for place in placements {
-                let read = match module.read_durable_bodies(place, place) {
+                let read = match module.read_durable_bodies_for_placement(place, place, &token) {
                     Ok(read) => read,
                     Err(error) => {
                         tracing::warn!(
@@ -3123,6 +3208,58 @@ mod tests {
         assert_eq!(
             bodies[1].as_ref().map(|chunk| chunk.tx_offset),
             Some(TxChunkOffset::from(1))
+        );
+        Ok(())
+    }
+
+    /// The index lookup finds the chunk. A reset before the body read must
+    /// not look like a replica that never held it.
+    #[test]
+    fn submit_fallback_reports_unread_when_placement_changes_after_index_lookup() -> eyre::Result<()>
+    {
+        let f = fixture(1, Some(u64::MAX))?;
+        write_real_entropy(&f.sm, &f.config)?;
+        f.index()?;
+        f.sm.write_data_chunk(&unpacked_at(&f, 0))
+            .map_err(|err| eyre::eyre!("write chunk 0: {err:?}"))?;
+        f.sm.force_sync_pending_chunks()?;
+
+        let gate = Arc::new(SubmitIndexBodyPause::new());
+        let gate_worker = Arc::clone(&gate);
+        let guard = f.guard.clone();
+        let data_root = f.tx.header.data_root;
+        let data_size = f.tx.header.data_size;
+        let chunk_size = usize::try_from(f.config.consensus.chunk_size)?;
+        let worker = std::thread::spawn(move || {
+            SUBMIT_INDEX_BODY_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate_worker));
+            let mut bodies = vec![None];
+            let unread = fill_submit_misses(
+                &guard,
+                data_root,
+                data_size,
+                TxChunkOffset::from(0),
+                &[0],
+                &mut bodies,
+                chunk_size,
+            );
+            (unread, bodies)
+        });
+
+        assert!(
+            gate.wait_arrived(Duration::from_secs(10)),
+            "index lookup did not reach the body read"
+        );
+        f.sm.reset()?;
+        gate.release();
+        let (unread, bodies) = worker.join().expect("fill thread");
+        assert!(
+            bodies[0].is_none(),
+            "a reset replica must not supply the chunk"
+        );
+        let unread = unread?;
+        assert!(
+            unread,
+            "a placement change after the index lookup is unread, not a miss"
         );
         Ok(())
     }

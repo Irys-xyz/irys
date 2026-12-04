@@ -10001,6 +10001,24 @@ impl StorageModule {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> Result<Vec<Option<UnpackedChunk>>> {
+        // Captured before the disk read. A caller that already looked up
+        // offsets under a token must pass that token: a reset between the
+        // lookup and a fresh capture returns `Ok([None])`, and the caller
+        // treats that as "this replica does not hold it".
+        let token = self.placement_token();
+        self.read_durable_bodies_for_placement(start, end, &token)
+    }
+
+    /// [`Self::read_durable_bodies`] for a caller that already captured `token`.
+    ///
+    /// The disk read and the unpack check that same token. A placement change
+    /// is the same error as a change during the read.
+    pub fn read_durable_bodies_for_placement(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+        token: &PlacementToken,
+    ) -> Result<Vec<Option<UnpackedChunk>>> {
         ensure!(end >= start, "durable body range ends before it starts");
         let count = u64::from(end.0 - start.0) + 1;
         let limit = self.sweep_chunk_limit();
@@ -10008,14 +10026,10 @@ impl StorageModule {
             count <= limit,
             "durable body range of {count} chunks exceeds one sweep of {limit}"
         );
-        // Captured before the disk read. A placement change after the copy
-        // must not unpack those bytes: the caller would treat `None` as
-        // "this replica does not hold it" and skip a real unread.
-        let token = self.placement_token();
         let loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesRead);
-        if !self.placement_unchanged(&token) {
+        if !self.placement_unchanged(token) {
             return Err(eyre::eyre!(
                 "placement changed before the durable body unpack"
             ));
@@ -10054,7 +10068,7 @@ impl StorageModule {
         // The index read and the unpack used live state. A missing row is
         // `None`, which the caller reads as "this replica does not hold it".
         // A placement change in that gap is the same error as the check above.
-        if !self.placement_unchanged(&token) {
+        if !self.placement_unchanged(token) {
             return Err(eyre::eyre!(
                 "placement changed before the durable body unpack"
             ));
