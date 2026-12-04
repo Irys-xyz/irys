@@ -26,8 +26,12 @@ test-group = 'serial'
 
 # slow tests. Priority is capped at 100; keep this below that so individual
 # slow tests can still be pulled to the front of the run.
+# `slow_` counts only in the class prefix at the start of the function name
+# (e.g. `spiky_slow_heavy4_foo`), not as a word such as `via_slow_path` or in a
+# module name such as `slow_path_submit_expiry::`. The optional tail keeps rstest
+# cases (`::case_1`, `::case::name`). `nextest-report apply` parses prefixes the same way.
 [[profile.default.overrides]]
-filter = 'test(/.*slow_.*/)'
+filter = 'test(/(^|::)((spiky|serial|heavy[34]?)_)*slow_[^:]*(::case(_|::).*)?$/)'
 slow-timeout = { period = "90s", terminate-after = 2 }
 priority = 50
 

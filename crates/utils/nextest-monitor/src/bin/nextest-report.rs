@@ -70,6 +70,7 @@ struct Override {
     filter: Option<String>,
     slow_timeout: Option<SlowTimeout>,
     threads_required: Option<u32>,
+    test_group: Option<String>,
     #[serde(default)]
     priority: i32,
 }
@@ -100,9 +101,12 @@ impl ClassificationConfig {
     pub fn from_nextest_toml(path: &PathBuf) -> Result<Self, String> {
         let content = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        Self::from_toml_str(&content).map_err(|e| format!("{}: {}", path.display(), e))
+    }
 
-        let config: NextestConfig = toml::from_str(&content)
-            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
+    fn from_toml_str(content: &str) -> Result<Self, String> {
+        let config: NextestConfig =
+            toml::from_str(content).map_err(|e| format!("Failed to parse: {}", e))?;
 
         let default_profile = config
             .profile
@@ -119,6 +123,14 @@ impl ClassificationConfig {
         let mut rules = Vec::new();
         if let Some(overrides) = default_profile.overrides {
             for ov in overrides.iter() {
+                // A class is a resource or group setting that a test name prefix selects.
+                // An override that sets only scheduling order (priority) is not a class.
+                if ov.threads_required.is_none()
+                    && ov.slow_timeout.is_none()
+                    && ov.test_group.is_none()
+                {
+                    continue;
+                }
                 if let Some(ref filter) = ov.filter {
                     // Extract regex pattern(s) from filter like 'test(/.*slow_.*/)'
                     // or compound filters like 'test(/.*heavy_.*/) - test(/.*spiky_.*/)'
@@ -305,16 +317,15 @@ impl ClassificationConfig {
             .copied()
             .unwrap_or_else(|| *timeout_options.last().unwrap_or(&self.default_timeout_ms));
 
+        // Name only the classes that raise a value above the default. A class whose value
+        // equals the default (e.g. `spiky`, 1 thread) is a group, and the suggestion does
+        // not select a group.
         let mut suggested_rules = Vec::new();
         for rule in &self.rules {
-            let matches_threads = rule
-                .threads_required
-                .map(|t| t == suggested_threads)
-                .unwrap_or(false);
-            let matches_timeout = rule
-                .timeout_ms
-                .map(|t| t == suggested_timeout)
-                .unwrap_or(false);
+            let matches_threads = suggested_threads > self.default_threads
+                && rule.threads_required == Some(suggested_threads);
+            let matches_timeout = suggested_timeout > self.default_timeout_ms
+                && rule.timeout_ms == Some(suggested_timeout);
             if (matches_threads || matches_timeout) && !suggested_rules.contains(&rule.name) {
                 suggested_rules.push(rule.name.clone());
             }
@@ -3371,5 +3382,93 @@ mod tests {
             cfg.rules.iter().any(|r| r.name == "serial"),
             "serial rule must be parsed from .config/nextest.toml"
         );
+    }
+    fn repo_config() -> ClassificationConfig {
+        let manifest_dir = PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set by cargo at test runtime"),
+        );
+        ClassificationConfig::from_nextest_toml(&manifest_dir.join("../../../.config/nextest.toml"))
+            .expect("repo .config/nextest.toml must parse cleanly")
+    }
+
+    #[test]
+    fn repo_slow_rule_matches_only_the_leading_prefix() {
+        let cfg = repo_config();
+        let is_slow = |name: &str| {
+            cfg.classify(name)
+                .rule_names()
+                .contains(&"slow".to_string())
+        };
+        for name in [
+            "a::slow_foo",
+            "a::slow_heavy_foo",
+            "a::heavy4_slow_foo",
+            "a::spiky_slow_heavy4_foo",
+            "a::slow_foo::case_1_bar",
+            "a::slow_foo::case::bar",
+        ] {
+            assert!(is_slow(name), "{name} must be slow");
+        }
+        for name in [
+            "a::heavy_resolves_inclusion_via_slow_path",
+            "a::resolve_inclusion_slow_path",
+            "a::a_slow_delivery_settles",
+            "a::parse_diag_slow_attr",
+            "a::slow_path_mod::heavy_foo",
+        ] {
+            assert!(!is_slow(name), "{name} must not be slow");
+        }
+    }
+
+    #[test]
+    fn suggestion_at_default_values_names_no_class() {
+        let cfg = repo_config();
+        let fits_one_thread = cfg.suggest_classification(
+            Some(0.1),
+            1_000,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            DEFAULT_EXCEEDANCE_PCT,
+            DEFAULT_TIMEOUT_HEADROOM,
+        );
+        assert_eq!(fits_one_thread.threads_required, cfg.default_threads);
+        assert!(
+            fits_one_thread.rule_names.is_empty(),
+            "a default-sized test needs no class, got {:?}",
+            fits_one_thread.rule_names
+        );
+
+        let long_one_thread = cfg.suggest_classification(
+            Some(0.1),
+            80_000,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            DEFAULT_EXCEEDANCE_PCT,
+            DEFAULT_TIMEOUT_HEADROOM,
+        );
+        assert_eq!(long_one_thread.rule_names, vec!["slow".to_string()]);
+    }
+
+    #[test]
+    fn priority_only_override_is_not_a_class() {
+        let cfg = ClassificationConfig::from_toml_str(
+            "
+            [[profile.default.overrides]]
+            filter = 'test(=a::long_unit_test)'
+            priority = 40
+
+            [[profile.default.overrides]]
+            filter = 'test(/(^|::)serial_/)'
+            test-group = 'serial'
+            ",
+        )
+        .expect("config parses");
+        let names: Vec<&str> = cfg.rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["serial"]);
     }
 }
