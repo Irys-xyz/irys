@@ -1597,6 +1597,14 @@ mod tests {
                 );
                 let _ = tx.send(span);
             });
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_sync_pause();
+                }
+            }
+            // The assert panics on timeout. Drop releases a reader that pauses during the join.
+            let _release = Release(&reading);
             assert!(
                 reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
                 "span did not pause after the ledger translation"
