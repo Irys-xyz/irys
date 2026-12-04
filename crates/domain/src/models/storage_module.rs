@@ -2802,22 +2802,16 @@ impl StorageModule {
                 }
             }
         }
-        let mut initial_recorded = None;
-
-        // Initialize the submodules from the StorageModuleInfo
-        for ((submodule_interval, dir), (params_path, existing_params)) in storage_module_info
-            .submodules
-            .clone()
-            .into_iter()
-            .zip(files)
-        {
-            let sub_base_path = submodule_dir(config, &dir);
-            // Open never changes what a drive holds: the storage module
-            // service applies every transition. An assignment must be the one
-            // the file records.
-            if let (Some(params), Some(pa)) =
-                (&existing_params, storage_module_info.partition_assignment)
-            {
+        // Open never changes what a drive holds: the storage module
+        // service applies every transition. An assignment must be the one
+        // the file records. Judge every file before any submodule directory
+        // is created, indexed, or opened. A missing iteration count does not
+        // match an assignment.
+        if let Some(pa) = storage_module_info.partition_assignment {
+            for (params_path, existing_params) in &files {
+                let Some(params) = existing_params else {
+                    continue;
+                };
                 ensure!(
                     params.records(&pa),
                     "storage module {}: packing params at {} record partition {:?} ledger {:?} slot {:?} iterations {:?}, not the assignment to open with ({} ledger {:?} slot {:?} iterations {}); open does not change what a drive holds",
@@ -2833,6 +2827,17 @@ impl StorageModule {
                     pa.packing.iterations()
                 );
             }
+        }
+        let mut initial_recorded = None;
+
+        // Initialize the submodules from the StorageModuleInfo
+        for ((submodule_interval, dir), (params_path, existing_params)) in storage_module_info
+            .submodules
+            .clone()
+            .into_iter()
+            .zip(files)
+        {
+            let sub_base_path = submodule_dir(config, &dir);
 
             tracing::info!(custom.sub_base_path = ?sub_base_path);
             fs::create_dir_all(&sub_base_path)?; // Ensure the directory exists (for component tests)
@@ -17223,6 +17228,72 @@ mod tests {
         }
         drop(tmp);
         Ok(())
+    }
+
+    /// The two files name one packing: one stores the consensus count and the
+    /// other omits it. An assigned open must refuse the omitted count before
+    /// it opens the first submodule. A missing count still does not match an
+    /// assignment.
+    #[test]
+    fn open_refuses_a_missing_iteration_count_before_opening_the_other_submodule()
+    -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_assigned_missing_iterations")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let slot = submit_slot(&config, H256::repeat_byte(0x5F), 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        seed_two_submodules(&storage, H256::repeat_byte(0x49))?;
+        drop(storage);
+
+        let path1 = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        let mut omitted = PackingParams::from_toml(&path1)?;
+        omitted.entropy_packing_iterations = None;
+        omitted.write_to_disk(&path1)?;
+        // Open deletes chunks.crc when it starts a submodule. The file stays
+        // only when the refusal happens before that start.
+        let crc = tmp.path().join("hdd0").join("chunks.crc");
+        fs::write(&crc, b"leftover")?;
+        let before = submodule_dir_snapshot(&tmp.path().join("hdd0"))?;
+
+        let err = two_submodules(tmp.path(), &config, Some(slot))
+            .expect_err("a file with no iteration count is not the assignment");
+        let err = err.to_string();
+        assert!(err.contains("not the assignment to open with"), "{err}");
+        assert!(err.contains(&path1.display().to_string()), "{err}");
+        assert_eq!(
+            submodule_dir_snapshot(&tmp.path().join("hdd0"))?,
+            before,
+            "the assigned open changed the first submodule before refusing the second"
+        );
+        drop(tmp);
+        Ok(())
+    }
+
+    fn submodule_dir_snapshot(dir: &Path) -> eyre::Result<Vec<(String, Vec<u8>)>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> eyre::Result<()> {
+            let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in entries {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let rel = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, &rel, out)?;
+                } else {
+                    out.push((rel, fs::read(&path)?));
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out)?;
+        Ok(out)
     }
 
     /// A missing file beside one that records no partition is a fresh
