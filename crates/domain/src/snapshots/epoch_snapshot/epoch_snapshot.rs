@@ -1278,7 +1278,7 @@ impl EpochSnapshot {
             // Assign the partition hash to this pledge
             entry.partition_hash = Some(partition_hash);
 
-            // Update partition assignments state to reference the assigned address.
+            // Update partition assignments state to reference the assigned address
             self.partition_assignments.capacity_partitions.insert(
                 partition_hash,
                 PartitionAssignment {

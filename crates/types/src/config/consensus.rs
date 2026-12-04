@@ -100,7 +100,13 @@ pub struct ConsensusConfig {
     /// Number of replica partitions in each storage slot (all data ledgers)
     pub num_partitions_per_slot: ReplicaCount,
 
-    /// Number of iterations for entropy packing algorithm
+    /// Packing iteration count for partitions assigned before Fission.
+    ///
+    /// Epoch replay stamps those partitions with this count. A storage-module
+    /// file with no recorded count is backfilled from it. Do not change this
+    /// value on a live chain. The packed bytes and the historical PoA of every
+    /// pre-Fission partition depend on it. A later fork stores its own count,
+    /// for example `Fission.entropy_packing_iterations`.
     pub entropy_packing_iterations: u32,
 
     /// Cache management configuration

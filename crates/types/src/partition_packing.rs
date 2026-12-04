@@ -21,6 +21,11 @@ pub enum PartitionPacking {
 
 impl PartitionPacking {
     /// Packing for assignments created before Fission activation.
+    ///
+    /// The count is `ConsensusConfig.entropy_packing_iterations`. Epoch replay
+    /// stamps pre-Fission partitions with it, and a storage-module file with
+    /// no recorded count is backfilled from it. Do not change that field on a
+    /// live chain: packed bytes and historical PoA depend on it.
     pub fn legacy(config: &ConsensusConfig) -> Self {
         Self::Sha256Matrix {
             iterations: config.entropy_packing_iterations,

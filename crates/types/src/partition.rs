@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(test, feature = "test-utils"))]
+use crate::DataLedger;
 use crate::partition_packing::PartitionPacking;
-use crate::{DataLedger, H256, IrysAddress};
+use crate::{H256, IrysAddress};
 
 /// A H256 hash that uniquely identifies a partition
 pub type PartitionHash = H256;
 
-/// Temporary struct tracking partition assignments to miners - will be moved to database
+/// One miner's assignment to one partition: the hash, the miner address, the
+/// optional ledger slot, and the packing those bytes were created with.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone, Copy, Hash)]
 pub struct PartitionAssignment {
     /// Hash of the partition
@@ -43,6 +46,7 @@ impl PartitionAssignment {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for PartitionAssignment {
     fn default() -> Self {
         Self {

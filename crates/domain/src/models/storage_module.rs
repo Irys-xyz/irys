@@ -2765,8 +2765,9 @@ impl StorageModule {
         });
         let mut submodule_map = NoditMap::new();
         let mut global_intervals = StorageIntervals::new();
-        // Bind after a pending reset clears the old partition hash. Binding
-        // first refuses a new partition, or the reset clear drops the new one.
+        // The packing record is bound before a pending reset clears, while
+        // the marker is set. The partition hash is bound after that clear,
+        // or the clear drops the new hash.
         let mut pack_binds = Vec::new();
         let index_write_generation = Arc::new(AtomicU64::new(0));
         let index_commit_fail_next = Arc::new(AtomicBool::new(false));
@@ -2901,7 +2902,7 @@ impl StorageModule {
                     let iterations = storage_module_info
                         .partition_assignment
                         .map(|assignment| assignment.packing.iterations())
-                        .unwrap_or(config.consensus.entropy_packing_iterations);
+                        .unwrap_or(PartitionPacking::legacy(&config.consensus).iterations());
                     let mut params = PackingParams {
                         packing_address: config.node_config.miner_address(),
                         entropy_packing_iterations: Some(iterations),
@@ -2981,8 +2982,7 @@ impl StorageModule {
         }
         // A crash during reset leaves the marker set. Finish the clear and
         // rewrite that submodule's intervals before the file is loaded.
-        // The packing bind runs after that clear, so a new partition hash is
-        // the one that stays.
+        // The partition hash is bound after that clear, so the new hash stays.
         Self::finish_pending_resets(&submodule_map)?;
         for (index, partition, packing) in pack_binds {
             index.bind_packing_identity(partition, &packing)?;
@@ -10016,8 +10016,9 @@ impl StorageModule {
 
     /// [`Self::read_durable_bodies`] for a caller that already captured `token`.
     ///
-    /// The disk read and the unpack check that same token. A placement change
-    /// is the same error as a change during the read.
+    /// The disk read and the unpack check that same token. A change before
+    /// the unpack and a change during the body read are both errors. The
+    /// second error names the body read.
     pub fn read_durable_bodies_for_placement(
         &self,
         start: PartitionChunkOffset,
@@ -10072,10 +10073,11 @@ impl StorageModule {
         }
         // The index read and the unpack used live state. A missing row is
         // `None`, which the caller reads as "this replica does not hold it".
-        // A placement change in that gap is the same error as the check above.
+        // A placement change in that gap is an error, as the check above is.
+        // This one names the body read: the unpack already ran.
         if !self.placement_unchanged(token) {
             return Err(eyre::eyre!(
-                "placement changed before the durable body unpack"
+                "placement changed during the durable body read"
             ));
         }
         Ok(bodies)
@@ -19804,7 +19806,7 @@ mod tests {
                 storage.reset().expect("reset");
             })?;
         eyre::ensure!(
-            durable_placement_error(&error),
+            error.contains("placement changed during the durable body read"),
             "reset after the durable check was not an error: {error}"
         );
         Ok(())
