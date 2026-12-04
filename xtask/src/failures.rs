@@ -269,6 +269,8 @@ mod tests {
             time_above_3t_ms: None,
             time_above_4t_ms: None,
             cpu_samples: None,
+            host_avg_cpu: None,
+            host_saturated_ms: None,
             peak_rss_bytes: None,
             avg_rss_bytes: None,
             p50_rss_bytes: None,

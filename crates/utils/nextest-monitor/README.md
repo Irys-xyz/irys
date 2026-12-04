@@ -177,7 +177,7 @@ run-wrapper = 'nextest-monitor'
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NEXTEST_MONITOR_OUTPUT` | `<workspace>/target/nextest-monitor/stats` | Base path for stats output (writes to `<path>.d/`) |
-| `NEXTEST_MONITOR_CPU` | `0` | `1` to enable CPU sampling |
+| `NEXTEST_MONITOR_CPU` | `0` | `1` to enable CPU sampling (the test's own CPU, and on Linux the whole host's) |
 | `NEXTEST_MONITOR_MEMORY` | `0` | `1` to enable RSS memory sampling |
 | `NEXTEST_MONITOR_INTERVAL_MS` | `50` | Sampling interval in milliseconds |
 | `NEXTEST_MONITOR_DETAILED` | `0` | `1` to record every individual sample (needed for charts in `detail`) |
@@ -260,12 +260,24 @@ Global options: `--input <FILE>` (stats JSON), `--config <FILE>` (nextest.toml p
 
 The tool suggests reclassification based on **sustained CPU exceedance** (default threshold: 20% of runtime):
 
+**Host saturation** (Linux): the wrapper also samples the whole host's CPU (`/proc/stat`) and records,
+per test, `host_avg_cpu` (average busy fraction of all host cores) and `host_saturated_ms` (time the
+host had at least 90% of its cores busy). A test that uses more CPU than its allocation slows other
+tests only when the host has no idle cores left. So when host data exists, the rules below use it.
+The host counts as saturated for a test when `host_saturated_ms` is at least 20% of its runtime.
+Because the rules are relative to the host, they give the same answer on hosts with different core counts.
+In a container with a CPU limit, `/proc/stat` still shows the whole machine, so saturation of the
+limit is not seen.
+
 **Upgrades** (stability):
-- If a test exceeds its thread allocation for >20% of runtime → suggest upgrading (e.g. add `heavy_` prefix)
+- If a test exceeds its thread allocation for >20% of runtime **and** the host was saturated → suggest upgrading (e.g. add `heavy_` prefix).
+  On a host that was not saturated, the extra CPU came from idle cores: no change.
+  Without host data (macOS, older stats), the host condition is skipped.
 - If duration exceeds timeout → suggest adding `slow_` prefix
 
 **Downgrades** (performance): over-allocated tests are categorized by risk:
-- **Spike-justified**: peak CPU reaches the allocation during bursts — keep current tier
+- **Spike-justified**: peak CPU reaches the allocation during bursts — keep current tier (manual review).
+  When the host was not saturated during the test, the spikes ran on idle cores: the downgrade is suggested and `apply` steps it down one tier
 - **Short I/O** (<5s, low CPU): finishes fast, low slot cost — safe to step down
 - **Long I/O** (>15s, low CPU): biggest performance opportunity, but verify contention sensitivity
 - **Mid I/O** (5-15s, low CPU): moderate risk — verify before downgrading
@@ -279,6 +291,6 @@ Memory data is shown for **observability** (including a memory contention analys
 
 | Platform | CPU | Memory |
 |----------|-----|--------|
-| Linux | `/proc/[pid]/stat` (ticks → threads) | `/proc/[pid]/statm` (resident pages × page size) |
+| Linux | `/proc/[pid]/stat` (ticks → threads); host: `/proc/stat` | `/proc/[pid]/statm` (resident pages × page size) |
 | macOS | `ps -o %cpu=` | `ps -o rss=` (KB → bytes) |
 | Other | stub (returns 0) | stub (returns 0) |

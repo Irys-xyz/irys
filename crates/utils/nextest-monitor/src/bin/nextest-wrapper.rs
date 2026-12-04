@@ -13,9 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use nextest_monitor::cpu_monitor::CpuMonitor;
+use nextest_monitor::cpu_monitor::{CpuMonitor, HostCpuMonitor};
 use nextest_monitor::memory_monitor::MemoryMonitor;
-use nextest_monitor::types::{CpuSample, MemorySample, TestStats, append_stats};
+use nextest_monitor::types::{
+    CpuSample, HOST_SATURATED_BUSY, MemorySample, TestStats, append_stats,
+};
 
 /// Flags known to take a following value argument.
 const VALUE_TAKING_FLAGS: &[&str] = &[
@@ -282,6 +284,8 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
     let start_instant = Instant::now();
 
     let mut cpu_samples = Vec::new();
+    // (elapsed_ms, busy fraction of all host cores)
+    let mut host_samples: Vec<(u64, f64)> = Vec::new();
     let mut memory_samples = Vec::new();
 
     // Skip RSS monitoring when heap profiling to avoid measuring heaptrack's overhead
@@ -293,6 +297,7 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
     let monitoring_enabled = effective_monitor_cpu || effective_monitor_memory;
 
     let mut cpu_monitor = effective_monitor_cpu.then(|| CpuMonitor::new(pid));
+    let mut host_cpu_monitor = effective_monitor_cpu.then(HostCpuMonitor::new);
     let memory_monitor = effective_monitor_memory.then(|| MemoryMonitor::new(pid));
 
     // Writes a minimal stats entry the moment SIGTERM is detected, so the test
@@ -321,6 +326,8 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
                 time_above_3t_ms: None,
                 time_above_4t_ms: None,
                 cpu_samples: None,
+                host_avg_cpu: None,
+                host_saturated_ms: None,
                 peak_rss_bytes: None,
                 avg_rss_bytes: None,
                 p50_rss_bytes: None,
@@ -399,6 +406,12 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
                             });
                         }
 
+                        if let Some(busy) =
+                            host_cpu_monitor.as_mut().and_then(HostCpuMonitor::sample)
+                        {
+                            host_samples.push((elapsed_ms, busy));
+                        }
+
                         if let Some(ref mem_mon) = memory_monitor {
                             let rss_bytes = mem_mon.sample();
                             memory_samples.push(MemorySample {
@@ -445,6 +458,7 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
     let passed = !timed_out && exit_code == Some(0);
 
     let cpu_stats = effective_monitor_cpu.then(|| calculate_cpu_stats(&cpu_samples, duration_ms));
+    let host_stats = calculate_host_stats(&host_samples, duration_ms);
     let mem_stats =
         effective_monitor_memory.then(|| calculate_memory_stats(&memory_samples, duration_ms));
 
@@ -467,6 +481,8 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
         time_above_3t_ms: cpu_stats.as_ref().map(|s| s.time_above_3t_ms),
         time_above_4t_ms: cpu_stats.as_ref().map(|s| s.time_above_4t_ms),
         cpu_samples: (record_samples && effective_monitor_cpu).then_some(cpu_samples),
+        host_avg_cpu: host_stats.as_ref().map(|s| s.avg_cpu),
+        host_saturated_ms: host_stats.as_ref().map(|s| s.saturated_ms),
         peak_rss_bytes: mem_stats.as_ref().map(|s| s.peak_rss_bytes),
         avg_rss_bytes: mem_stats.as_ref().map(|s| s.avg_rss_bytes),
         p50_rss_bytes: mem_stats.as_ref().map(|s| s.p50_rss_bytes),
@@ -666,6 +682,37 @@ fn calculate_cpu_stats(samples: &[CpuSample], duration_ms: u64) -> CalculatedCpu
         time_above_3t_ms,
         time_above_4t_ms,
     }
+}
+
+struct CalculatedHostStats {
+    avg_cpu: f64,
+    saturated_ms: u64,
+}
+
+/// Each sample is the host's busy fraction over the span that ends at its
+/// `elapsed_ms`; the last sample also covers the span until the test exits.
+/// `None` when the host was not sampled.
+fn calculate_host_stats(samples: &[(u64, f64)], duration_ms: u64) -> Option<CalculatedHostStats> {
+    let last = samples.last()?;
+    let elapsed_values: Vec<u64> = samples.iter().map(|&(ms, _)| ms).collect();
+    let deltas = sample_deltas(&elapsed_values);
+    let saturated = |busy: f64| busy >= HOST_SATURATED_BUSY;
+
+    let mut saturated_ms: u64 = samples
+        .iter()
+        .zip(&deltas)
+        .filter(|((_, busy), _)| saturated(*busy))
+        .map(|(_, &d)| d)
+        .sum();
+    let final_delta = duration_ms.saturating_sub(deltas.iter().sum());
+    if saturated(last.1) {
+        saturated_ms += final_delta;
+    }
+
+    Some(CalculatedHostStats {
+        avg_cpu: samples.iter().map(|&(_, busy)| busy).sum::<f64>() / samples.len() as f64,
+        saturated_ms,
+    })
 }
 
 const MB_100: u64 = 100 * 1024 * 1024;
@@ -920,6 +967,21 @@ mod tests {
         assert_eq!(stats.time_above_100mb_ms, 180);
         // above 500MB: second sample only, delta: 120ms
         assert_eq!(stats.time_above_500mb_ms, 120);
+    }
+
+    #[test]
+    fn host_stats_none_without_samples() {
+        assert!(calculate_host_stats(&[], 1000).is_none());
+    }
+
+    #[test]
+    fn host_stats_weight_saturation_by_sample_span() {
+        // (elapsed_ms, busy fraction): 0-100 busy, 100-150 saturated, 150-300 saturated,
+        // and the last value covers 300-400 until exit.
+        let samples = [(100, 0.5), (150, 0.95), (300, 0.90)];
+        let stats = calculate_host_stats(&samples, 400).expect("host stats");
+        assert_eq!(stats.saturated_ms, 50 + 150 + 100);
+        assert!((stats.avg_cpu - (0.5 + 0.95 + 0.90) / 3.0).abs() < 1e-9);
     }
 
     #[test]
