@@ -3479,7 +3479,7 @@ mod retry_tests {
         genesis.vdf_limiter_info.global_step_number = 0;
         genesis.test_sign();
 
-        let (anc_1, anc_2, poison_1, step_3, step_4, part) = (
+        let (ancestry_1, ancestry_2, poison_1, step_3, step_4, part) = (
             H256::repeat_byte(0x11),
             H256::repeat_byte(0x22),
             H256::repeat_byte(0xAA),
@@ -3491,7 +3491,7 @@ mod retry_tests {
         parent.height = 1;
         parent.previous_block_hash = genesis.block_hash;
         parent.vdf_limiter_info.global_step_number = 2;
-        parent.vdf_limiter_info.steps = H256List(vec![anc_1, anc_2]);
+        parent.vdf_limiter_info.steps = H256List(vec![ancestry_1, ancestry_2]);
         parent.test_sign();
 
         let epoch_snap = Arc::new(EpochSnapshot::new(genesis.clone(), vec![], &config));
@@ -3525,11 +3525,11 @@ mod retry_tests {
         let recall_of = |steps: Vec<H256>| {
             irys_efficient_sampling::get_recall_range(count, &H256List(steps), &part).unwrap()
         };
-        let anc_range = recall_of(vec![anc_1, anc_2, step_3]);
+        let ancestry_range = recall_of(vec![ancestry_1, ancestry_2, step_3]);
         let poisoned_range = (0x10_u8..=0xFF)
             .find_map(|b| {
                 let r = recall_of(vec![poison_1, H256::repeat_byte(b), step_3]);
-                (r != anc_range).then_some(r)
+                (r != ancestry_range).then_some(r)
             })
             .expect("distinct poisoned range");
         let cache = Arc::new(crate::block_validation::RecallWindowCache::new());
@@ -3563,9 +3563,9 @@ mod retry_tests {
                 .unwrap()
             }
         };
-        assert!(fits(make_sol(3, step_3, anc_range), empty.clone()).await);
+        assert!(fits(make_sol(3, step_3, ancestry_range), empty.clone()).await);
         assert!(!fits(make_sol(3, step_3, poisoned_range), empty).await);
-        let step4_range = recall_of(vec![anc_1, anc_2, step_3, step_4]);
+        let step4_range = recall_of(vec![ancestry_1, ancestry_2, step_3, step_4]);
         assert!(fits(make_sol(4, step_4, step4_range), H256List(vec![step_3])).await);
 
         // 2. Post-parent step capture: stale drop, evicted-prefix reconstruction,
