@@ -313,6 +313,18 @@ pub fn run_vdf<B: BlockProvider>(
                 && vdf_reset_frequency > 0
             {
                 let prospective_step = global_step_number.saturating_add(1);
+                // Preserve a fast-forwarded canonical child's `next_seed` fold
+                // at `c_step` while its remaining batches validate, and suppress
+                // mining broadcasts until `c_step + rf` (even if `c_step` ages
+                // below `stored_first`) so miners cannot build an invalid short child.
+                if is_reset_boundary(c_step, vdf_reset_frequency)
+                    && vdf_info.seed != vdf_info.next_seed
+                    && prospective_step < c_step.saturating_add(vdf_reset_frequency)
+                    && ff_next_seed_fold == Some((c_step, vdf_info.next_seed))
+                    && free_run_folds.get(&c_step) == Some(&vdf_info.next_seed)
+                {
+                    suppress_mining_broadcast = true;
+                }
                 // Keep checking a stalled boundary tip even after it ages below
                 // `stored_first` (e.g. `2 * capacity <= reset_frequency`) so
                 // free-run pauses and re-anchors instead of hashing the switch
@@ -333,6 +345,9 @@ pub fn run_vdf<B: BlockProvider>(
                 let first_stale = (first_boundary..=global_step_number)
                     .step_by(config.reset_frequency)
                     .find_map(|b| {
+                        if b == c_step && suppress_mining_broadcast {
+                            return None;
+                        }
                         let expected = tip_child_reset_seed(
                             c_step,
                             vdf_info.seed,
@@ -341,18 +356,6 @@ pub fn run_vdf<B: BlockProvider>(
                             prospective_step,
                             vdf_reset_frequency,
                         );
-                        // Preserve a fast-forwarded canonical child's `next_seed`
-                        // fold at `c_step` while its remaining batches validate,
-                        // and suppress mining broadcasts until `c_step + rf` so
-                        // miners cannot build an invalid shorter child on `tip.next_seed`.
-                        if b == c_step
-                            && expected == vdf_info.seed
-                            && ff_next_seed_fold == Some((c_step, vdf_info.next_seed))
-                            && free_run_folds.get(&b) == Some(&vdf_info.next_seed)
-                        {
-                            suppress_mining_broadcast = true;
-                            return None;
-                        }
                         (free_run_folds.get(&b) != Some(&expected)).then_some((b, expected))
                     });
 

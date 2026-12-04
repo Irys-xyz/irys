@@ -2641,7 +2641,16 @@ async fn capture_post_parent_steps_from_state(
         ))
     };
 
-    let evicted_splice = {
+    enum CapturePlan {
+        Fast(H256List),
+        Slow {
+            stored_first: u64,
+            buffered: H256List,
+            seam_expected: H256,
+        },
+    }
+
+    let plan = {
         let guard = vdf_steps_guard.read();
         let Some((stored_first, _)) = guard.stored_window_bounds() else {
             return Err(unavailable(eyre!("VDF step buffer is empty")));
@@ -2674,33 +2683,86 @@ async fn capture_post_parent_steps_from_state(
                     return Ok(None);
                 }
             }
-            if prev_last + 1 > vdf_step.saturating_sub(1) {
-                return Ok(Some(H256List::new()));
-            }
-            return Ok(Some(
+            let steps = if prev_last + 1 > vdf_step.saturating_sub(1) {
+                H256List::new()
+            } else {
                 guard
                     .get_steps(ii(prev_last + 1, vdf_step - 1))
-                    .map_err(unavailable)?,
-            ));
-        }
-
-        // Slow path: `prev_last < stored_first <= vdf_step` (either `prev_last`
-        // just aged out or a stalled tip aged past `2 * capacity`). Reconstruct
-        // `(prev_last + 1)..=stored_first` from `prev_output` and verify the seam.
-        let (buffered, seam_expected) = if stored_first < vdf_step {
-            let buffered = guard
-                .get_steps(ii(stored_first, vdf_step - 1))
-                .map_err(unavailable)?;
-            let seam = buffered.0[0];
-            (buffered, seam)
+                    .map_err(unavailable)?
+            };
+            CapturePlan::Fast(steps)
         } else {
-            (H256List::new(), solution.seed.0)
-        };
-        (stored_first, buffered, seam_expected)
+            // Slow path: `prev_last < stored_first <= vdf_step` (either `prev_last`
+            // just aged out or a stalled tip aged past `2 * capacity`). Reconstruct
+            // `(prev_last + 1)..=stored_first` from `prev_output` and verify the seam.
+            let (buffered, seam_expected) = if stored_first < vdf_step {
+                let buffered = guard
+                    .get_steps(ii(stored_first, vdf_step - 1))
+                    .map_err(unavailable)?;
+                let seam = buffered.0[0];
+                (buffered, seam)
+            } else {
+                (H256List::new(), solution.seed.0)
+            };
+            CapturePlan::Slow {
+                stored_first,
+                buffered,
+                seam_expected,
+            }
+        }
     };
 
-    let (stored_first, buffered, seam_expected) = evicted_splice;
+    let (stored_first, buffered, seam_expected) = match plan {
+        CapturePlan::Fast(steps) => {
+            let rf = vdf_config.reset_frequency as u64;
+            let first_boundary = if rf > 0 {
+                prev_last.max(1).div_ceil(rf).saturating_mul(rf)
+            } else {
+                u64::MAX
+            };
+            if first_boundary >= vdf_step {
+                return Ok(Some(steps));
+            }
+            // Verify each positive reset boundary in `[prev_last .. vdf_step)` folded
+            // the seed required by the selected parent and solution step.
+            let vdf_config = vdf_config.clone();
+            let solution_seed = solution.seed.0;
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+            let valid = tokio::task::spawn_blocking(move || {
+                verify_captured_boundary_seeds(
+                    &vdf_config,
+                    prev_last,
+                    prev_output,
+                    prev_seed,
+                    prev_next_seed,
+                    vdf_step,
+                    solution_seed,
+                    &steps.0,
+                    first_boundary,
+                    &cancel_flag,
+                )
+                .then_some(steps)
+            })
+            .await
+            .map_err(|e| unavailable(eyre!("VDF boundary verification task failed: {e}")))?;
+            if valid.is_none() {
+                warn!(
+                    prev_last,
+                    vdf_step,
+                    "Skipping stale solution: buffered reset boundary used wrong reset seed for selected parent"
+                );
+            }
+            return Ok(valid);
+        }
+        CapturePlan::Slow {
+            stored_first,
+            buffered,
+            seam_expected,
+        } => (stored_first, buffered, seam_expected),
+    };
     let vdf_config = vdf_config.clone();
+    let solution_seed = solution.seed.0;
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
     let reconstructed = tokio::task::spawn_blocking(move || -> eyre::Result<Option<H256List>> {
@@ -2741,6 +2803,25 @@ async fn capture_post_parent_steps_from_state(
             return Ok(None);
         }
         steps.extend_from_slice(&buffered.0);
+        if rf > 0 {
+            let first_buffered_boundary = stored_first.div_ceil(rf).saturating_mul(rf);
+            if first_buffered_boundary < vdf_step
+                && !verify_captured_boundary_seeds(
+                    &vdf_config,
+                    prev_last,
+                    prev_output,
+                    prev_seed,
+                    prev_next_seed,
+                    vdf_step,
+                    solution_seed,
+                    &steps,
+                    first_buffered_boundary,
+                    &cancel_flag,
+                )
+            {
+                return Ok(None);
+            }
+        }
         Ok(Some(H256List(steps)))
     })
     .await
@@ -2756,6 +2837,72 @@ async fn capture_post_parent_steps_from_state(
         );
     }
     Ok(reconstructed)
+}
+
+#[expect(clippy::too_many_arguments, reason = "boundary-seed check inputs")]
+fn verify_captured_boundary_seeds(
+    vdf_config: &irys_types::VdfConfig,
+    prev_last: u64,
+    prev_output: H256,
+    prev_seed: H256,
+    prev_next_seed: H256,
+    vdf_step: u64,
+    solution_seed: H256,
+    steps: &[H256],
+    first_boundary: u64,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let rf = vdf_config.reset_frequency as u64;
+    if rf == 0 {
+        return true;
+    }
+    let mut checkpoints = vec![H256::default(); vdf_config.num_checkpoints_in_vdf_step];
+    for boundary in (first_boundary..vdf_step).step_by(vdf_config.reset_frequency) {
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let raw_b = if boundary == prev_last {
+            prev_output
+        } else {
+            let Ok(idx) = usize::try_from(boundary - prev_last - 1) else {
+                return false;
+            };
+            let Some(&h) = steps.get(idx) else {
+                return false;
+            };
+            h
+        };
+        let post_b = if boundary + 1 == vdf_step {
+            solution_seed
+        } else {
+            let Ok(idx) = usize::try_from(boundary - prev_last) else {
+                return false;
+            };
+            let Some(&h) = steps.get(idx) else {
+                return false;
+            };
+            h
+        };
+        let expected_seed = irys_vdf::vdf_utils::tip_child_reset_seed(
+            prev_last,
+            prev_seed,
+            prev_next_seed,
+            boundary,
+            vdf_step,
+            rf,
+        );
+        if irys_vdf::compute_step_into(
+            vdf_config,
+            boundary + 1,
+            raw_b,
+            expected_seed,
+            &mut checkpoints,
+        ) != post_b
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Offloaded, hash-cached Fission partition-geometry recall check using the
@@ -3639,5 +3786,21 @@ mod retry_tests {
             fork_parent.vdf_limiter_info.output = H256::repeat_byte(0xAA);
             assert!(capture(&fork_parent, &valid_sol).await.is_none());
         }
+
+        // Fast-path boundary-seed mismatch: parent at retained boundary 8 matches
+        // `buffer[8]` and `valid_sol` matches `buffer[12]`, but `next_seed = 0xCC`
+        // disagrees with `tip_next_seed` folded into `buffer[9]` -> must drop.
+        let mut boundary_parent = cap_parent.clone();
+        boundary_parent.vdf_limiter_info.global_step_number = 8;
+        boundary_parent.vdf_limiter_info.output = expected_steps[6];
+        boundary_parent.vdf_limiter_info.seed = tip_next_seed;
+        boundary_parent.vdf_limiter_info.next_seed = H256::repeat_byte(0xCC);
+        assert!(capture(&boundary_parent, &valid_sol).await.is_none());
+        // With the matching `next_seed`, the same retained-window capture succeeds.
+        boundary_parent.vdf_limiter_info.next_seed = tip_next_seed;
+        assert_eq!(
+            capture(&boundary_parent, &valid_sol).await.unwrap().0,
+            expected_steps[7..expected_steps.len() - 1]
+        );
     }
 }

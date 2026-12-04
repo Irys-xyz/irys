@@ -224,27 +224,39 @@ pub(crate) async fn wait_for_parent_last_step(
         debug!(block.hash = %block.block_hash, prev_step, "Stage A: skipping local VDF wait on diverged branch");
         return Ok(());
     }
-    let wait_result = vdf_state
-        .wait_for_step_or_suspect(prev_step, cancel, progress_timeout, reanchor_signals)
-        .await;
-    if let Err(ref err) = wait_result {
+    loop {
+        let wait_result = vdf_state
+            .wait_for_step_or_suspect(
+                prev_step,
+                Arc::clone(&cancel),
+                progress_timeout,
+                reanchor_signals,
+            )
+            .await;
+        let Err(err) = wait_result else {
+            return Ok(());
+        };
         if let Some(reason) = block_tree_absence_reason(block_tree_guard, block) {
             return Err(VdfTaskLeftBlockTree { reason }.into());
         }
-        // Re-evaluate step arrival and divergence before surfacing a fatal stall:
-        // local VDF may have caught up right after the inner sample, or a mid-wait
-        // reorg may have moved the parent onto a competing branch.
-        if matches!(
-            err.downcast_ref::<WaitForStepError>(),
-            Some(WaitForStepError::Stalled { .. })
-        ) && (vdf_state.current_step() >= prev_step
-            || has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block))
+        // Re-evaluate step arrival, resumed progress, and divergence before
+        // surfacing a fatal stall: local VDF may have advanced right after the
+        // inner sample, or a mid-wait reorg may have moved the parent off-chain.
+        if let Some(WaitForStepError::Stalled { current, .. }) =
+            err.downcast_ref::<WaitForStepError>()
         {
-            debug!(block.hash = %block.block_hash, prev_step, "Stage A: recovered after Stalled (step arrived or branch diverged)");
-            return Ok(());
+            let fresh = vdf_state.current_step();
+            if fresh >= prev_step || has_diverged_vdf_ancestor(block_tree_guard, vdf_state, block) {
+                debug!(block.hash = %block.block_hash, prev_step, "Stage A: recovered after Stalled (step arrived or branch diverged)");
+                return Ok(());
+            }
+            if fresh > *current {
+                debug!(block.hash = %block.block_hash, prev_step, stalled_at = current, fresh, "Stage A: VDF resumed after Stalled sample; continuing wait");
+                continue;
+            }
         }
+        return Err(err);
     }
-    wait_result
 }
 
 #[repr(u8)]
