@@ -267,11 +267,51 @@ pub(crate) fn select_coverage(
     max_proofs_per_commitment: usize,
     max_proofs_per_signer: usize,
 ) -> Option<(Vec<IngressProof>, Vec<usize>)> {
-    if chunk_size == 0
-        || max_proofs_per_commitment == 0
-        || max_proofs_per_signer == 0
-        || candidates.is_empty()
-    {
+    if max_proofs_per_commitment == 0 {
+        return None;
+    }
+
+    let selection =
+        select_coverage_without_group_cap(candidates, txs, chunk_size, max_proofs_per_signer)?;
+    if selection.0.len() <= max_proofs_per_commitment {
+        return Some(selection);
+    }
+
+    let mut greedy_tx_indices = Vec::new();
+    let mut greedy_proofs = None;
+    for tx_index in 0..txs.len() {
+        let mut proposed_indices = greedy_tx_indices.clone();
+        proposed_indices.push(tx_index);
+        let proposed_txs = proposed_indices
+            .iter()
+            .map(|&index| txs[index].clone())
+            .collect::<Vec<_>>();
+        let Some((proposed_proofs, local_tx_indices)) = select_coverage_without_group_cap(
+            candidates,
+            &proposed_txs,
+            chunk_size,
+            max_proofs_per_signer,
+        ) else {
+            continue;
+        };
+        if !local_tx_indices.iter().copied().eq(0..proposed_txs.len())
+            || proposed_proofs.len() > max_proofs_per_commitment
+        {
+            continue;
+        }
+        greedy_tx_indices = proposed_indices;
+        greedy_proofs = Some(proposed_proofs);
+    }
+    greedy_proofs.map(|proofs| (proofs, greedy_tx_indices))
+}
+
+fn select_coverage_without_group_cap(
+    candidates: &[(IngressProof, IrysAddress)],
+    txs: &[CoverageTx],
+    chunk_size: u64,
+    max_proofs_per_signer: usize,
+) -> Option<(Vec<IngressProof>, Vec<usize>)> {
+    if chunk_size == 0 || max_proofs_per_signer == 0 || candidates.is_empty() {
         return None;
     }
 
@@ -496,10 +536,6 @@ pub(crate) fn select_coverage(
                 })
                 .collect::<Vec<_>>();
             if idle_group_indices.is_empty() {
-                if proofs.len() > max_proofs_per_commitment {
-                    active_tx_indices.pop();
-                    break;
-                }
                 check_no_idle_proofs(0, &credited_bytes_per_tx).ok()?;
                 return Some((proofs, active_tx_indices));
             }
@@ -741,7 +777,41 @@ mod tests {
     }
 
     #[test]
-    fn group_respects_the_cap() {
+    fn skips_an_oversized_first_tx_and_selects_a_later_tx() {
+        let candidates = vec![
+            candidate(1, 0, 10, 1),
+            candidate(2, 0, 10, 2),
+            candidate(3, 0, 10, 3),
+        ];
+        let txs = vec![
+            coverage_tx(1, 0, 3, vec![0], vec![BTreeSet::new()]),
+            coverage_tx(2, 0, 1, vec![0], vec![BTreeSet::new()]),
+        ];
+
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 2, 8).unwrap();
+
+        assert_eq!(selected, vec![proof(0, 10, 3)]);
+        assert_eq!(tx_indices, vec![1]);
+        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
+    }
+
+    #[test]
+    fn keeps_the_existing_result_when_all_txs_fit_the_group_cap() {
+        let candidates = vec![candidate(1, 0, 10, 1), candidate(2, 0, 10, 2)];
+        let txs = vec![
+            coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
+            coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
+        ];
+
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 2, 8).unwrap();
+
+        assert_eq!(selected, vec![proof(0, 10, 1), proof(0, 10, 2)]);
+        assert_eq!(tx_indices, vec![0, 1]);
+        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
+    }
+
+    #[test]
+    fn keeps_the_first_tx_when_the_next_tx_exceeds_the_group_cap() {
         let candidates = vec![candidate(1, 0, 10, 1), candidate(2, 0, 10, 2)];
         let txs = vec![
             coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
