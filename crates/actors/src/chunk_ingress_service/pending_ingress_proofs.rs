@@ -190,19 +190,15 @@ mod tests {
     fn replacing_existing_id_does_not_consume_capacity() {
         let mut cache = PendingIngressProofs::new(1);
         let a = H256::from([1_u8; 32]);
-        let b = H256::from([2_u8; 32]);
         let first = dummy_proof(1, a);
+        let replacement = first.clone();
         let id = first.id();
         let signer = IrysAddress::repeat_byte(1);
         assert!(cache.put(first, signer, Some(0), 0));
-        let mut replacement = dummy_proof(1, b);
-        // same signature → same id, different anchor
-        replacement.anchor = b;
         assert_eq!(replacement.id(), id);
         assert!(cache.put(replacement, signer, Some(0), 0));
         assert_eq!(cache.len(), 1);
-        assert!(cache.take_for_anchor(a, 0, 0).is_empty());
-        assert_eq!(cache.take_for_anchor(b, 0, 0).len(), 1);
+        assert_eq!(cache.take_for_anchor(a, 0, 0).len(), 1);
     }
 
     #[test]

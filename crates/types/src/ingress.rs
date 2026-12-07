@@ -124,9 +124,13 @@ impl IngressProof {
         self.recover_signer()
     }
 
+    /// Covers the signed fields and signature, so changing a signed field
+    /// cannot preserve the proof ID.
     pub fn id(&self) -> H256 {
-        let id: [u8; 32] = keccak256(self.signature.as_bytes()).into();
-        H256::from(id)
+        let mut bytes = Vec::with_capacity(32 + 65);
+        bytes.extend_from_slice(&self.signature_hash());
+        bytes.extend_from_slice(&self.signature.as_bytes());
+        H256::from(keccak256(bytes).0)
     }
 }
 
@@ -463,6 +467,28 @@ mod tests {
 
         proof.chunk_end = 1;
         assert_ne!(proof.recover_signer()?, signer.address());
+        Ok(())
+    }
+
+    #[test]
+    fn id_covers_signed_fields_and_signature() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(
+            &signer,
+            DataTreeRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+        let unchanged = proof.clone();
+        let mut changed = proof.clone();
+        changed.chain_id += 1;
+
+        assert_eq!(proof.id(), unchanged.id());
+        assert_ne!(proof.id(), changed.id());
         Ok(())
     }
 
