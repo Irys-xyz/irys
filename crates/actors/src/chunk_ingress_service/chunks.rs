@@ -9,7 +9,8 @@ use super::metrics::{
 
 use irys_database::DatabaseProvider;
 use irys_database::{
-    complete_ingress_leaves, confirm_data_size_for_data_root, db::DatabaseProviderCacheExt as _,
+    CacheChunkOutcome, complete_ingress_leaves, confirm_data_size_for_data_root,
+    db::DatabaseProviderCacheExt as _,
 };
 use irys_domain::{BatchEnqueueItem, StorageModule, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
@@ -1106,15 +1107,42 @@ impl ChunkIngressServiceInner {
         let commit_start = Instant::now();
         let commit_result = queued_write.committed().await;
         record_cache_commit_duration(commit_start.elapsed_ms());
-        if let Err(error) = commit_result {
-            error!(
-                %error,
-                data_root = %chunk.data_root,
-                tx_offset = %chunk.tx_offset,
-                "Chunk cache batch failed"
-            );
-            record_flush_failure();
-            return Err(CriticalChunkIngressError::DatabaseError.into());
+        match commit_result {
+            Err(error) => {
+                error!(
+                    %error,
+                    data_root = %chunk.data_root,
+                    tx_offset = %chunk.tx_offset,
+                    "Chunk cache batch failed"
+                );
+                record_flush_failure();
+                return Err(CriticalChunkIngressError::DatabaseError.into());
+            }
+            Ok(CacheChunkOutcome::DataRootGone) => {
+                // The cache transaction observed the same state as a chunk
+                // whose header has not arrived yet. Retain the already-validated
+                // body so a later header can drain it through the normal path.
+                self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+                let preheader_chunks_per_item = std::cmp::min(
+                    max_chunks_per_item,
+                    self.config.mempool.max_preheader_chunks_per_item,
+                );
+                let data_root = chunk.data_root;
+                let tx_offset = chunk.tx_offset;
+                let during_drain = self
+                    .park_pending_chunk(chunk, preheader_chunks_per_item, role, "pruned-data-root")
+                    .await?;
+                info!(
+                    chunk.data_root = %data_root,
+                    chunk.tx_offset = %tx_offset,
+                    "Parked chunk: CachedDataRoot was pruned before the cache write"
+                );
+                if !during_drain {
+                    self.maybe_rescue_after_park(data_root, None);
+                }
+                return Ok(());
+            }
+            Ok(CacheChunkOutcome::Written | CacheChunkOutcome::Duplicate) => {}
         }
 
         record_chunk_ingested(validated.chunk_length);
@@ -2707,6 +2735,75 @@ mod tests {
                 .and_then(|chunks| chunks.peek(&tx_offset))
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn chunk_whose_cache_root_is_pruned_before_write_parks_without_side_effects() {
+        use irys_database::tables::CachedDataRoots;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-pruned-before-write")
+            .build();
+        let (mut inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![6_u8; 32]);
+        let data_root = chunk.data_root;
+        let tx_offset = chunk.tx_offset;
+        insert_unconfirmed_cdr(&inner.irys_db, data_root, chunk.data_size);
+
+        let db = inner.irys_db.clone();
+        inner.chunk_data_writer =
+            super::super::chunk_data_writer::ChunkDataWriter::spawn_with_before_write_for_test(
+                inner.irys_db.clone(),
+                inner.config.irys_signer().address(),
+                8,
+                &tokio::runtime::Handle::current(),
+                Arc::new(move || {
+                    db.update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(data_root, None)?;
+                        Ok(())
+                    })
+                    .expect("prune cached data root before writer transaction");
+                }),
+            );
+
+        inner
+            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
+            .await
+            .expect("a sent chunk whose root disappeared should park");
+
+        let pending = inner.pending_chunks.read().await;
+        assert!(
+            pending
+                .get(&data_root)
+                .and_then(|chunks| chunks.peek(&tx_offset))
+                .is_some(),
+            "the body remains recoverable when its header arrives again"
+        );
+        drop(pending);
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "an uncommitted body must not be gossiped"
+        );
+        inner
+            .irys_db
+            .view_cache_eyre(|tx| {
+                assert!(
+                    irys_database::cached_chunk_by_chunk_offset(tx, data_root, tx_offset)?
+                        .is_none()
+                );
+                assert!(
+                    irys_database::cached_ingress_leaf(
+                        tx.inner(),
+                        data_root,
+                        inner.config.irys_signer().address(),
+                        tx_offset,
+                    )?
+                    .is_none(),
+                    "the writer must not persist a leaf for a pruned root"
+                );
+                Ok(())
+            })
+            .expect("read cache");
     }
 
     #[tokio::test]
