@@ -2345,12 +2345,16 @@ fn store_ingress_proof_for_address_checked(
             continue;
         }
 
+        // Equal ranges were handled above, so a containing proof here is
+        // strictly wider. Its anchor may be the same height: a node signs a
+        // wider run as more chunks of a tx arrive within one block. Ranges only
+        // grow, so replacements per height stay bounded by the chunk count.
         let new_contains_old = ingress_proof.chunk_start <= old.chunk_start
             && ingress_proof.chunk_end >= old.chunk_end;
-        let new_range_is_newer = new_anchor_height
+        let new_anchor_not_older = new_anchor_height
             .zip(stored_anchor_height)
-            .is_some_and(|(new_height, old_height)| new_height > old_height);
-        if new_contains_old && new_range_is_newer {
+            .is_some_and(|(new_height, old_height)| new_height >= old_height);
+        if new_contains_old && new_anchor_not_older {
             replace[index] = true;
         } else {
             return Ok(StoreOutcome::DroppedAsDuplicate);
@@ -3824,7 +3828,7 @@ mod tests {
         }
 
         #[test]
-        fn equal_anchor_widening_is_dropped() -> eyre::Result<()> {
+        fn equal_anchor_widening_replaces_the_contained_proof() -> eyre::Result<()> {
             let (_path, db, data_commitment) = open_cache_with_data_root()?;
             let address = IrysAddress::random();
             let contained = proof(5, 10, 1);
@@ -3837,6 +3841,30 @@ mod tests {
                     &containing,
                     address,
                     Some(100),
+                    &[(contained.anchor, 100)],
+                )?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, containing);
+            Ok(())
+        }
+
+        #[test]
+        fn older_anchor_widening_is_dropped() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let contained = proof(5, 10, 1);
+            let containing = proof(0, 10, 2);
+            store(&db, &contained, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(
+                    &db,
+                    &containing,
+                    address,
+                    Some(99),
                     &[(contained.anchor, 100)],
                 )?,
                 StoreOutcome::DroppedAsDuplicate
