@@ -4947,6 +4947,17 @@ pub fn poa_is_valid(
     if let (Some(data_path), Some(tx_path), Some(ledger_id)) =
         (poa.data_path.clone(), poa.tx_path.clone(), poa.ledger_id)
     {
+        // The solution hash covers every packed byte, so a short data chunk is
+        // invalid for every target. Reject it before the owning-header lookup,
+        // or a missing local header would turn a peer fault into a node fault.
+        let chunk_len = config.chunk_size as usize;
+        if poa_chunk.len() < chunk_len {
+            return Err(PreValidationError::PoAChunkTooShort {
+                expected: chunk_len,
+                got: poa_chunk.len(),
+            });
+        }
+
         // partition data -> ledger data
         let partition_assignment = epoch_snapshot
             .get_data_partition_assignment(poa.partition_hash)
@@ -5093,13 +5104,6 @@ pub fn poa_is_valid(
         // fixed: the chunk is exactly `chunk_size`, and the unpacked bytes after
         // a short last chunk's data are the zeros honest packing leaves.
         reject_poa_chunk_longer_than(&poa_chunk, config.chunk_size, entropy_chunk.len())?;
-        let chunk_len = config.chunk_size as usize;
-        if poa_chunk.len() < chunk_len {
-            return Err(PreValidationError::PoAChunkTooShort {
-                expected: chunk_len,
-                got: poa_chunk.len(),
-            });
-        }
         xor_vec_u8_arrays_in_place(&mut poa_chunk, &entropy_chunk);
 
         let span = usize::try_from(chunk_end - chunk_start).map_err(out_of_chunk)?;
@@ -9392,6 +9396,35 @@ mod tests {
             Err(PreValidationError::PoAChunkTooShort { expected, got }) => {
                 assert_eq!(expected, 32);
                 assert_eq!(got, 8);
+            }
+            other => panic!("expected PoAChunkTooShort, got {other:?}"),
+        }
+    }
+
+    /// A short data chunk is invalid for every target. It is rejected before
+    /// the owning header is read, so a missing header cannot make it a node
+    /// fault.
+    #[tokio::test]
+    async fn poa_rejects_a_short_chunk_before_the_header_fetch() {
+        use irys_database::tables::IrysBlockHeaders;
+        use reth_db::transaction::DbTxMut as _;
+
+        let (_tmp, _cache_tmp, context, built, mut tail) = tail_chunk_poa().await;
+        context
+            .block_index
+            .db()
+            .update_eyre(|tx| {
+                tx.delete::<IrysBlockHeaders>(H256::zero(), None)?;
+                Ok(())
+            })
+            .expect("delete the owning header");
+        let chunk = tail.poa.chunk.as_mut().expect("packed chunk");
+        chunk.0.truncate(8);
+
+        match validate_indexed_poa(&context, &built, &tail) {
+            Err(err @ PreValidationError::PoAChunkTooShort { expected, got }) => {
+                assert_eq!((expected, got), (32, 8));
+                assert!(!err.is_node_fault());
             }
             other => panic!("expected PoAChunkTooShort, got {other:?}"),
         }
