@@ -1841,13 +1841,6 @@ pub async fn prevalidate_block(
     let publish_txs = transactions.get_ledger_txs(DataLedger::Publish);
     // Reject a proof signed for another chain before signer recovery, PoA and VDF work.
     ingress_proof_chain_ids_are_valid(publish_ledger, publish_txs, config.consensus.chain_id)?;
-    let (decoded_ingress_proofs, _decoded_ingress_signers) =
-        decode_and_validate_ingress_proof_signers(
-            publish_ledger,
-            publish_txs,
-            &parent_epoch_snapshot,
-            max_ingress_proofs_per_commitment,
-        )?;
 
     debug!(
         block.hash = ?block.block_hash,
@@ -2007,6 +2000,20 @@ pub async fn prevalidate_block(
         "previous_solution_hash_is_valid",
     );
 
+    // Signer recovery is costly, so it follows checks that require real PoA work.
+    let (decoded_ingress_proofs, _decoded_ingress_signers) =
+        decode_and_validate_ingress_proof_signers(
+            publish_ledger,
+            publish_txs,
+            &parent_epoch_snapshot,
+            max_ingress_proofs_per_commitment,
+        )?;
+    debug!(
+        block.hash = ?block.block_hash,
+        block.height = ?block.height,
+        "ingress_proof_signers_valid",
+    );
+
     // Validate VDF seeds/next_seed against parent before any VDF-related processing
     let vdf_reset_frequency: u64 = config.vdf.reset_frequency as u64;
     if irys_vdf::verify::is_seed_data_valid(block, previous_block, vdf_reset_frequency).is_err() {
@@ -2110,12 +2117,6 @@ pub async fn prevalidate_block(
             miner: block.miner_address,
         });
     }
-
-    debug!(
-        block.hash = ?block.block_hash,
-        block.height = ?block.height,
-        "ingress_proof_signers_valid",
-    );
 
     // After pre-validating a bunch of quick checks we validate the signature
     if !block.is_signature_valid() {
@@ -9043,6 +9044,49 @@ mod tests {
             PreValidationError::InvalidIngressProof { .. }
         ));
         assert!(!error.is_node_fault());
+    }
+
+    #[tokio::test]
+    async fn prevalidation_checks_poa_before_ingress_proof_signers() {
+        let (mut block, mut snapshot, tx) = foreign_chain_ingress_proof_block(false);
+        let unstaked_signer = IrysSigner::random_signer(&snapshot.config.consensus);
+        let proof = &mut block.data_ledgers[DataLedger::Publish]
+            .proofs
+            .as_mut()
+            .unwrap()
+            .0[0];
+        proof.chain_id = snapshot.config.consensus.chain_id;
+        unstaked_signer.sign_ingress_proof(proof).unwrap();
+        snapshot.commitment_state.stake_commitments.clear();
+        block.poa.chunk = None;
+        let transactions = BlockTransactions {
+            data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
+            ..Default::default()
+        };
+        let sealed_block = SealedBlock::new_unchecked(Arc::new(block), transactions);
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let config = snapshot.config.clone();
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let result = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await;
+
+        let error = result.expect_err("bad PoA must be rejected");
+        assert!(
+            matches!(error, PreValidationError::PoAChunkMissing),
+            "unexpected error: {error:?}"
+        );
     }
 
     fn submit_offset_test_header(
