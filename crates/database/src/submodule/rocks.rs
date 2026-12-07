@@ -2715,10 +2715,10 @@ impl RocksSubmoduleStore {
     ///
     /// An interval that is not awaiting info has a data-root row with the
     /// same end, tx start, and data size, and that row names the interval.
-    /// A pending value names the data root of the interval that covers its
-    /// key. A data-path key lies inside an interval. The retired content-hash
-    /// family is empty. An interval that still awaits its info is a finding:
-    /// a finished write fills it.
+    /// A pending value names the commitment, tree root, and size of the
+    /// interval that covers its key. A data-path key lies inside an interval.
+    /// The retired content-hash family is empty. An interval that still awaits
+    /// its info is a finding: a finished write fills it.
     pub fn audit_index(&self) -> eyre::Result<Vec<String>> {
         let snap = self.db.snapshot();
         let mut intervals = std::collections::BTreeMap::<u32, records::PlacementRecord>::new();
@@ -2824,6 +2824,12 @@ impl RocksSubmoduleStore {
                     findings.push(format!(
                         "pending job {offset} data commitment {} does not match interval {start}",
                         job.data_commitment
+                    ));
+                }
+                if job.data_tree_root != DataTreeRoot(H256(record.data_root)) {
+                    findings.push(format!(
+                        "pending job {offset} data tree root {} does not match interval {start}",
+                        job.data_tree_root
                     ));
                 }
                 if record.data_size != 0 && job.data_size != record.data_size {
@@ -4883,7 +4889,9 @@ impl<'a> Batch<'a> {
         let existing = self.rows().data_root_rows(&data_commitment)?;
         for (start, point) in &existing {
             let kept = infos.0.iter().any(|info| {
-                info.start_offset.0 == point.tx_start && info.data_size == point.data_size
+                info.start_offset.0 == point.tx_start
+                    && info.data_size == point.data_size
+                    && info.data_tree_root.0.0 == point.data_tree_root
             });
             if kept {
                 continue;
@@ -4906,7 +4914,9 @@ impl<'a> Batch<'a> {
         }
         for info in &infos.0 {
             let present = existing.iter().any(|(_, point)| {
-                point.tx_start == info.start_offset.0 && point.data_size == info.data_size
+                point.tx_start == info.start_offset.0
+                    && point.data_size == info.data_size
+                    && point.data_tree_root == info.data_tree_root.0.0
             });
             if !present {
                 eyre::bail!("RocksDB v1 will not add a data-root row with no interval");
@@ -7986,6 +7996,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn audit_reports_a_pending_job_with_a_different_tree_root() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_pending_tree_root");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let root = H256::repeat_byte(4);
+        let offset = PartitionChunkOffset::from(1);
+        place_span(&store, 0, 7, root, 0, 1, 0, &[], Some(offset.0))?;
+        store.update(|tx| {
+            tx.add_pending_body_migration(
+                offset,
+                &PendingBodyMigration {
+                    data_commitment: DataCommitment(root),
+                    data_tree_root: DataTreeRoot(H256::repeat_byte(5)),
+                    data_size: 256,
+                    start_offset: RelativeChunkOffset(0),
+                    block_height: 1,
+                    attempts: 0,
+                },
+            )
+        })?;
+
+        let findings = store.audit_index()?;
+        assert!(
+            findings.iter().any(|line| line.contains("data tree root")),
+            "{findings:?}"
+        );
+        Ok(())
+    }
+
     /// A clear drops the proof and checksum rows in its span. A neighbor
     /// outside the span stays. A failed synced write leaves every row.
     #[test]
@@ -8853,6 +8892,30 @@ mod tests {
             assert!(tx.del_pending_body_migration(PartitionChunkOffset::from(0))?);
             Ok(())
         })?;
+        assert_no_orphans(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_infos_does_not_match_a_different_tree_root() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_replace_tree_root");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let root = H256::repeat_byte(4);
+        place_span(&store, 0, 1, root, 0, 1, 0, &[], None)?;
+
+        let err = store
+            .update(|tx| {
+                tx.set_data_root_infos_for_data_root(
+                    DataCommitment(root),
+                    DataRootInfos(vec![DataRootInfo {
+                        start_offset: RelativeChunkOffset(0),
+                        data_size: 64,
+                        data_tree_root: DataTreeRoot(H256::repeat_byte(5)),
+                    }]),
+                )
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("keeps the data-root row"), "{err}");
         assert_no_orphans(&store)?;
         Ok(())
     }

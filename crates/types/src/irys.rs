@@ -323,7 +323,9 @@ mod tests {
     }
 
     fn read_vectors(file_name: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest");
+        let path = std::path::Path::new(&manifest_dir)
             .join("../data-tree/vectors")
             .join(file_name);
         serde_json::from_slice(&std::fs::read(path).expect("vector file")).expect("vector JSON")

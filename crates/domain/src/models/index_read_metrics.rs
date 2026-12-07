@@ -75,7 +75,7 @@ static READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
     global::meter("irys-domain")
         .u64_counter("irys.storage.index_reads_total")
         .with_description(
-            "Submodule index lookups by caller and kind. data_path, tx_path, tx_leaf, and data_root are individual gets. offset_walk is one cursor, not one row.",
+            "Submodule index lookups by caller and kind. data_path, tx_path, tx_leaf, and data_commitment are individual gets. offset_walk is one cursor, not one row.",
         )
         .build()
 });

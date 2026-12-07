@@ -176,7 +176,7 @@ fn metas_in_tx(
         index_read_metrics::note("tx_path");
         index_read_metrics::note("tx_leaf");
         if noted_roots.insert(placement.data_commitment, ()).is_none() {
-            index_read_metrics::note("data_root");
+            index_read_metrics::note("data_commitment");
         }
     }
     let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataTreeRoot, DataCommitment)>> =
@@ -279,7 +279,7 @@ fn data_root_info_for_offset(
     cache: &mut HashMap<DataCommitment, DataRootInfos>,
 ) -> eyre::Result<DataRootInfo> {
     if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(data_commitment) {
-        index_read_metrics::note("data_root");
+        index_read_metrics::note("data_commitment");
         let mut loaded = tx
             .get_data_root_infos_for_commitment(data_commitment)?
             .unwrap_or_default();
