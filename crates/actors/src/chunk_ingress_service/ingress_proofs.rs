@@ -185,17 +185,6 @@ impl IngressProofGenerationError {
     }
 }
 
-fn pre_validate_ingress_proof_for_chain(
-    ingress_proof_chain_id: u64,
-    expected_chain_id: u64,
-    pre_validate: impl FnOnce() -> Result<irys_types::IrysAddress, IngressProofError>,
-) -> Result<irys_types::IrysAddress, IngressProofError> {
-    if ingress_proof_chain_id != expected_chain_id {
-        return Err(IngressProofError::InvalidSignature);
-    }
-    pre_validate()
-}
-
 impl ChunkIngressServiceInner {
     #[tracing::instrument(level = "trace", skip_all, fields(data_tree_root = %ingress_proof.data_tree_root, data_size = ingress_proof.data_size))]
     pub(crate) fn handle_ingest_ingress_proof(
@@ -210,6 +199,11 @@ impl ChunkIngressServiceInner {
         ingress_proof: IngressProof,
         before_park: impl FnOnce(),
     ) -> Result<bool, IngressProofError> {
+        // A foreign signed payload is invalid independently of whether its
+        // signature recovers, so no cache read or signer recovery happens first.
+        if ingress_proof.chain_id != self.config.consensus.chain_id {
+            return Err(IngressProofError::InvalidSignature);
+        }
         let geometry = self.config.data_tree_geometry();
         let data_commitment = ingress_proof
             .data_commitment(&geometry)
@@ -226,15 +220,9 @@ impl ChunkIngressServiceInner {
             )));
         }
 
-        let address = pre_validate_ingress_proof_for_chain(
-            ingress_proof.chain_id,
-            self.config.consensus.chain_id,
-            || {
-                ingress_proof
-                    .pre_validate(&data_commitment, &geometry)
-                    .map_err(|_| IngressProofError::InvalidSignature)
-            },
-        )?;
+        let address = ingress_proof
+            .pre_validate(&data_commitment, &geometry)
+            .map_err(|_| IngressProofError::InvalidSignature)?;
 
         // Reject proofs from addresses not staked or pending stake (spam protection)
         let block_tree = self.block_tree_read_guard.read();
@@ -1950,8 +1938,6 @@ mod ingest_tests {
 
     #[test]
     fn ingest_rejects_a_foreign_chain_id() {
-        use std::cell::Cell;
-
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-proof-chain-id")
             .build();
@@ -1968,23 +1954,14 @@ mod ingest_tests {
             tip.block_hash,
         );
         proof.signature = Default::default();
-        let data_commitment = cache_data_root(&inner, &proof);
-
-        let signer_recovery_attempted = Cell::new(false);
+        // The root is not known here yet: the chain check must come before the
+        // cache read (which would report a local database error) and before
+        // signer recovery.
         assert_eq!(
-            pre_validate_ingress_proof_for_chain(
-                proof.chain_id,
-                inner.config.consensus.chain_id,
-                || {
-                    signer_recovery_attempted.set(true);
-                    proof
-                        .pre_validate(&data_commitment, &inner.config.data_tree_geometry())
-                        .map_err(|_| IngressProofError::InvalidSignature)
-                },
-            ),
+            inner.handle_ingest_ingress_proof(proof.clone()),
             Err(IngressProofError::InvalidSignature)
         );
-        assert!(!signer_recovery_attempted.get());
+        let data_commitment = cache_data_root(&inner, &proof);
 
         assert_eq!(
             inner.handle_ingest_ingress_proof(proof),
