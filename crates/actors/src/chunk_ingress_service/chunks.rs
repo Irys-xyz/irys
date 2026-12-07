@@ -19,7 +19,6 @@ use irys_types::{
 use irys_utils::ElapsedMs as _;
 use lru::LruCache;
 use reth::revm::primitives::alloy_primitives::ChainId;
-use reth_db::Database as _;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::Arc;
@@ -1147,55 +1146,20 @@ impl ChunkIngressServiceInner {
                 block_tree.canonical_epoch_snapshot(),
             )
         };
-        let tx_headers = {
-            let consensus_tx = self
-                .irys_db
-                .tx()
-                .map_err(|error| ChunkIngressError::other_display(error, true))?;
-            let mut tx_headers = Vec::with_capacity(cdr.txid_set.len());
-            for txid in &cdr.txid_set {
-                if let Some(tx_header) = irys_database::tx_header_by_txid(&consensus_tx, txid)
-                    .map_err(|error| ChunkIngressError::other_display(error, true))?
-                {
-                    tx_headers.push(tx_header);
-                }
-            }
-            tx_headers
-        };
-        let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
-            &cdr.txid_set,
-            latest_hash,
-            latest_height.saturating_add(1),
-            &self.config,
-            &self.block_tree_read_guard,
-            &self.irys_db,
-        )
-        .map_err(|error| ChunkIngressError::other_display(error, true))?;
-        if !cdr.txid_set.is_empty() && cdr.txid_set.iter().all(|txid| promoted.contains_key(txid)) {
-            return Ok(());
-        }
-        let mut canonical_placements = Vec::new();
-        for tx_header in tx_headers {
-            if promoted.contains_key(&tx_header.id) {
-                continue;
-            }
-            let ledger_range = crate::tx_inclusion::find_canonical_ledger_range(
-                &tx_header.id,
+        let canonical_placements =
+            crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+                &cdr.txid_set,
+                data_size,
+                latest_hash,
                 latest_height,
-                self.config.consensus.block_migration_depth,
-                chunk_size,
+                &self.config,
                 &self.block_tree_read_guard,
                 &self.irys_db,
+                &epoch_snapshot,
             )
             .map_err(|error| ChunkIngressError::other_display(error, true))?;
-            let chunk_count = self
-                .config
-                .data_tree_geometry()
-                .chunk_count(tx_header.data_size)
-                .map_err(|error| ChunkIngressError::other_display(error, true))?;
-            if let Some(ledger_range) = ledger_range {
-                canonical_placements.push((u64::from(ledger_range.start()), chunk_count));
-            }
+        if canonical_placements.is_empty() {
+            return Ok(());
         }
         let assigned_ranges = crate::ingress_proof_coverage::assigned_slot_ranges_to_prove(
             &self.config,
@@ -1255,22 +1219,10 @@ impl ChunkIngressServiceInner {
         let live_submit_modules = if assigned_units.is_empty() {
             Vec::new()
         } else {
-            self.storage_modules_guard
-                .read()
-                .iter()
-                .filter(|module| {
-                    module.partition_assignment().is_some_and(|assignment| {
-                        assignment.ledger_id == Some(u32::from(irys_types::DataLedger::Submit))
-                            && assignment.slot_index.is_some_and(|slot_index| {
-                                epoch_snapshot.ledgers[irys_types::DataLedger::Submit]
-                                    .get_slots()
-                                    .get(slot_index)
-                                    .is_some_and(|slot| !slot.is_expired)
-                            })
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>()
+            crate::ingress_proof_coverage::live_submit_modules(
+                &self.storage_modules_guard,
+                &epoch_snapshot,
+            )
         };
 
         let mut complete_units = Vec::new();
@@ -1284,8 +1236,7 @@ impl ChunkIngressServiceInner {
                 local_address,
                 &canonical_placements,
                 chunk_size,
-                Some(&selected_range),
-                || {},
+                &selected_range,
             )
             .map_err(|error| ChunkIngressError::other_display(error, true))?;
             if let Some(leaves) = (chunk_start..chunk_end)
@@ -1333,7 +1284,7 @@ impl ChunkIngressServiceInner {
             // so the releasing generator cannot consume the final wake-up.
             let Some(generation_lease) = self
                 .ingress_proof_generation_state
-                .try_acquire_or_record_pending_check(data_commitment, chunk_start)
+                .try_acquire_or_record_pending_check(data_commitment, chunk_start, chunk_end)
             else {
                 continue;
             };
@@ -5092,7 +5043,7 @@ mod tests {
         );
         let lease = inner
             .ingress_proof_generation_state
-            .try_acquire(data_commitment, 0)
+            .try_acquire(data_commitment, 0, 3)
             .expect("hold the whole-transaction generation lease");
 
         inner
@@ -5275,11 +5226,7 @@ mod tests {
         use irys_domain::{BlockTree, ChainState, EpochSnapshot};
         use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
         use irys_types::partition::PartitionAssignment;
-        use irys_types::{
-            CommitmentStatus, Config, DataLedger, DataTransactionHeader, DataTransactionHeaderV1,
-            DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256List, NodeConfig,
-            SealedBlock,
-        };
+        use irys_types::{CommitmentStatus, Config, DataLedger, H256List, NodeConfig, SealedBlock};
 
         let (mut inner, receivers) = test_ingress_inner(tmp, 8, 8);
         let mut node_config = NodeConfig::testing();
@@ -5331,46 +5278,31 @@ mod tests {
         }
         tip.test_sign();
 
-        inner.irys_db.update(|consensus_tx| -> eyre::Result<()> {
-            inner.irys_db.update_cache_eyre(|cache_tx| {
-                cache_tx.put::<CachedDataRoots>(
-                    data_commitment,
-                    CachedDataRoot {
-                        data_size,
-                        txid_set: vec![txid],
-                        block_set: vec![genesis.block_hash],
-                        expiry_height: None,
-                        cached_at: UnixTimestamp::now()?,
-                        data_tree_root,
-                    },
-                )?;
-                for &chunk_index in held_offsets {
-                    irys_database::store_ingress_data_hash(
-                        cache_tx,
-                        data_commitment,
-                        local_address,
-                        TxChunkOffset::from(chunk_index),
-                        H256::random(),
-                    )?;
-                }
-                Ok(())
-            })?;
-            let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
-                tx: DataTransactionHeaderV1 {
-                    id: txid,
-                    data_tree_root,
+        // The confirmed tx exists only in the live block tree. Proof work must
+        // not wait for migration to write its transaction header.
+        inner.irys_db.update_cache_eyre(|cache_tx| {
+            cache_tx.put::<CachedDataRoots>(
+                data_commitment,
+                CachedDataRoot {
                     data_size,
-                    ..Default::default()
+                    txid_set: vec![txid],
+                    block_set: vec![genesis.block_hash],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_tree_root,
                 },
-                metadata: DataTransactionMetadata::new(),
-            });
-            irys_database::insert_tx_header(consensus_tx, &tx_header)?;
-            irys_database::set_data_tx_included_height(consensus_tx, &txid, tip.height)
-                .map_err(|error| eyre::eyre!("set included height: {error:?}"))?;
-            irys_database::set_data_tx_promoted_height(consensus_tx, &txid, tip.height)
-                .map_err(|error| eyre::eyre!("set promoted height: {error:?}"))?;
+            )?;
+            for &chunk_index in held_offsets {
+                irys_database::store_ingress_data_hash(
+                    cache_tx,
+                    data_commitment,
+                    local_address,
+                    TxChunkOffset::from(chunk_index),
+                    H256::random(),
+                )?;
+            }
             Ok(())
-        })??;
+        })?;
 
         let mut snapshot = EpochSnapshot::default();
         snapshot.commitment_state.stake_commitments.insert(

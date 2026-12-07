@@ -5,12 +5,13 @@ use irys_database::{
     DatabaseProvider, db::DatabaseProviderCacheExt as _, db_cache::CachedIngressLeafKey,
     tables::CachedIngressLeaves,
 };
-use irys_domain::{EpochSnapshot, StorageModule};
+use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard};
 use irys_types::{
     Config, DataCommitment, DataLedger, DataTreeRoot, H256, IngressMerkleLeaf, IngressProof,
     IrysAddress, PartitionChunkOffset, TxChunkOffset, U256, UnixTimestamp,
     expected_chunk_byte_range, generate_ingress_data_hash, generate_ingress_leaf_from_data_hash,
 };
+use nodit::interval::ii;
 use reth_db::cursor::DbDupCursorRO as _;
 use reth_db::transaction::DbTx as _;
 use thiserror::Error;
@@ -126,80 +127,192 @@ pub(crate) fn assigned_slot_ranges_to_prove(
     selected
 }
 
-/// Calls `sign` once for each widest-first held run that still needs this
-/// signer's proof. Runs containing an assigned range come first. The callback
-/// result says whether the attempt consumes the generation limit.
-pub(super) fn sign_held_ingress_proof_runs(
-    held_leaves: BTreeMap<u32, IngressMerkleLeaf>,
-    assigned_ranges: Option<&[SlotRange]>,
-    usable_own_proofs: &[IngressProof],
-    generation_limit: usize,
-    mut sign: impl FnMut(u32, u32, Vec<IngressMerkleLeaf>, bool) -> bool,
-) -> usize {
-    if generation_limit == 0 {
-        return 0;
-    }
-
-    let mut runs = Vec::<(u32, u32, Vec<IngressMerkleLeaf>, bool)>::new();
-    let mut run_start = None;
-    let mut previous = None;
-    let mut run_leaves = Vec::new();
-    for (offset, leaf) in held_leaves {
-        if previous.is_some_and(|previous| offset != previous + 1)
-            && let Some(start) = run_start.take()
-        {
-            runs.push((
-                start,
-                previous.expect("a run has an end") + 1,
-                std::mem::take(&mut run_leaves),
-                false,
-            ));
+pub(crate) fn resolve_live_canonical_submit_placements(
+    txids: &[H256],
+    data_size: u64,
+    latest_hash: H256,
+    latest_height: u64,
+    config: &Config,
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    epoch_snapshot: &EpochSnapshot,
+) -> eyre::Result<Vec<(u64, u32)>> {
+    let chunk_count = config.data_tree_geometry().chunk_count(data_size)?;
+    let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
+        txids,
+        latest_hash,
+        latest_height.saturating_add(1),
+        config,
+        block_tree,
+        db,
+    )?;
+    let mut placements = BTreeSet::new();
+    for txid in txids {
+        if promoted.contains_key(txid) {
+            continue;
         }
-        run_start.get_or_insert(offset);
-        previous = Some(offset);
-        run_leaves.push(leaf);
-    }
-    if let (Some(start), Some(previous)) = (run_start, previous) {
-        let end = previous.saturating_add(1);
-        if start < end {
-            runs.push((start, end, run_leaves, false));
+        let Some(range) = crate::tx_inclusion::find_canonical_ledger_range(
+            txid,
+            latest_height,
+            config.consensus.block_migration_depth,
+            config.consensus.chunk_size,
+            block_tree,
+            db,
+        )?
+        else {
+            continue;
+        };
+        let submit_start = u64::from(range.start());
+        let all_slots_live =
+            touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks())
+                .into_iter()
+                .all(|slot_range| {
+                    usize::try_from(slot_range.slot_index)
+                        .ok()
+                        .and_then(|index| {
+                            epoch_snapshot.ledgers[DataLedger::Submit]
+                                .get_slots()
+                                .get(index)
+                        })
+                        .is_none_or(|slot| !slot.is_expired)
+                });
+        if all_slots_live {
+            placements.insert((submit_start, chunk_count));
         }
     }
-    for (start, end, _, contains_assigned_range) in &mut runs {
-        *contains_assigned_range = assigned_ranges.is_some_and(|ranges| {
-            ranges
-                .iter()
-                .any(|range| *start <= range.chunk_start && *end >= range.chunk_end)
-        });
-    }
-    runs.sort_by_key(|(start, end, _, contains_assigned_range)| {
-        (
-            std::cmp::Reverse(*contains_assigned_range),
-            std::cmp::Reverse(end - start),
-            *start,
-        )
-    });
-    runs.truncate(usize::from(
-        irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
-    ));
-    runs.retain(|(start, end, _, _)| {
-        !usable_own_proofs
-            .iter()
-            .any(|proof| proof.chunk_start <= *start && proof.chunk_end >= *end)
-    });
+    Ok(placements.into_iter().collect())
+}
 
-    let mut attempted = 0;
-    for (chunk_start, chunk_end, leaves, contains_assigned_range) in runs {
-        if sign(chunk_start, chunk_end, leaves, contains_assigned_range) {
-            attempted += 1;
-            if attempted >= generation_limit {
-                break;
+pub(crate) fn live_submit_modules(
+    modules: &StorageModulesReadGuard,
+    snapshot: &EpochSnapshot,
+) -> Vec<Arc<StorageModule>> {
+    modules
+        .read()
+        .iter()
+        .filter(|module| {
+            module.partition_assignment().is_some_and(|assignment| {
+                assignment.ledger_id == Some(u32::from(DataLedger::Submit))
+                    && assignment.slot_index.is_some_and(|slot| {
+                        snapshot.ledgers[DataLedger::Submit]
+                            .get_slots()
+                            .get(slot)
+                            .is_none_or(|slot| !slot.is_expired)
+                    })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn live_submit_module_intervals(
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    live_placements: &[(u64, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+    shutdown: Option<&std::sync::atomic::AtomicBool>,
+) -> eyre::Result<Vec<(u32, u32)>> {
+    let mut intervals = Vec::new();
+    for module in modules {
+        if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        let Some(assignment) = module.partition_assignment() else {
+            continue;
+        };
+        if assignment.ledger_id != Some(u32::from(DataLedger::Submit)) {
+            continue;
+        }
+        let Some(slot_index) = assignment
+            .slot_index
+            .and_then(|slot| u64::try_from(slot).ok())
+        else {
+            continue;
+        };
+        let partition_chunks = module.partition_chunks();
+        let slot_start = slot_index
+            .checked_mul(partition_chunks)
+            .ok_or_else(|| eyre::eyre!("Submit slot offset overflow"))?;
+        let slot_end = slot_start
+            .checked_add(partition_chunks)
+            .ok_or_else(|| eyre::eyre!("Submit slot end overflow"))?;
+        for &(submit_start, placement_chunks) in live_placements {
+            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                eyre::bail!("ingress-proof scan interrupted by shutdown");
+            }
+            if chunk_end > placement_chunks {
+                continue;
+            }
+            let request_start = submit_start
+                .checked_add(u64::from(chunk_start))
+                .ok_or_else(|| eyre::eyre!("Submit placement start overflow"))?;
+            let request_end = submit_start
+                .checked_add(u64::from(chunk_end))
+                .ok_or_else(|| eyre::eyre!("Submit placement end overflow"))?;
+            let overlap_start = request_start.max(slot_start);
+            let overlap_end = request_end.min(slot_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let partition_start = u32::try_from(overlap_start - slot_start)?;
+            let partition_end = u32::try_from(overlap_end - slot_start - 1)?;
+            for persisted in module.persisted_owned_ranges(
+                data_commitment,
+                irys_types::partition_chunk_offset_ii!(partition_start, partition_end),
+            )? {
+                let global_start = slot_start + u64::from(persisted.start().0);
+                let global_end = slot_start + u64::from(persisted.end().0) + 1;
+                intervals.push((
+                    u32::try_from(global_start - submit_start)?,
+                    u32::try_from(global_end - submit_start)?,
+                ));
             }
         }
     }
-    attempted
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Ok(merged)
 }
 
+pub(crate) fn live_submit_modules_hold_proof_range(
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    data_size: u64,
+    live_placements: &[(u64, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+) -> eyre::Result<bool> {
+    if chunk_start >= chunk_end || data_size == 0 {
+        return Ok(false);
+    }
+    let Some(module) = modules.first() else {
+        return Ok(false);
+    };
+    if chunk_end > module.config.data_tree_geometry().chunk_count(data_size)? {
+        return Ok(false);
+    }
+    let intervals = live_submit_module_intervals(
+        modules,
+        data_commitment,
+        live_placements,
+        chunk_start,
+        chunk_end,
+        None,
+    )?;
+    Ok(intervals
+        .iter()
+        .any(|&(start, end)| start <= chunk_start && end >= chunk_end))
+}
 pub(super) fn held_ingress_leaves(
     db: &DatabaseProvider,
     modules: &[Arc<StorageModule>],
@@ -208,8 +321,7 @@ pub(super) fn held_ingress_leaves(
     local_address: IrysAddress,
     canonical_placements: &[(u64, u32)],
     chunk_size: u64,
-    load_ranges: Option<&[(u32, u32)]>,
-    mut before_body_read: impl FnMut(),
+    load_ranges: &[(u32, u32)],
 ) -> eyre::Result<BTreeMap<u32, IngressMerkleLeaf>> {
     eyre::ensure!(
         data_size > 0 && chunk_size > 0,
@@ -223,41 +335,23 @@ pub(super) fn held_ingress_leaves(
         };
         let mut cursor = tx.inner().cursor_dup_read::<CachedIngressLeaves>()?;
         let mut leaves = BTreeMap::new();
-        if let Some(ranges) = load_ranges {
-            for &(start, end) in ranges {
-                eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
-                let mut walker = cursor.walk_dup(Some(key), Some(start))?;
-                while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
-                    let offset = u32::from(cached_leaf.tx_offset);
-                    if walked_key != key || offset >= end {
-                        break;
-                    }
-                    let (_, max_byte_range) =
-                        expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
-                    leaves.insert(
-                        offset,
-                        generate_ingress_leaf_from_data_hash(
-                            cached_leaf.ingress_data_hash,
-                            max_byte_range,
-                        )?,
-                    );
-                }
-            }
-        } else {
-            let mut walker = cursor.walk_dup(Some(key), None)?;
+        for &(start, end) in load_ranges {
+            eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
+            let mut walker = cursor.walk_dup(Some(key), Some(start))?;
             while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
-                if walked_key != key {
-                    break;
-                }
                 let offset = u32::from(cached_leaf.tx_offset);
-                if offset >= chunk_count {
+                if walked_key != key || offset >= end {
                     break;
                 }
-                let leaf = IngressMerkleLeaf {
-                    id: H256::zero(),
-                    max_byte_range: 0,
-                };
-                leaves.insert(offset, leaf);
+                let (_, max_byte_range) =
+                    expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
+                leaves.insert(
+                    offset,
+                    generate_ingress_leaf_from_data_hash(
+                        cached_leaf.ingress_data_hash,
+                        max_byte_range,
+                    )?,
+                );
             }
         }
         Ok(leaves)
@@ -295,21 +389,16 @@ pub(super) fn held_ingress_leaves(
             if overlap_start >= overlap_end {
                 continue;
             }
-            let ledger_ranges = load_ranges.map_or_else(
-                || vec![(overlap_start, overlap_end)],
-                |ranges| {
-                    ranges
-                        .iter()
-                        .filter_map(|&(range_start, range_end)| {
-                            let range_start = submit_start.checked_add(u64::from(range_start))?;
-                            let range_end = submit_start.checked_add(u64::from(range_end))?;
-                            let start = overlap_start.max(range_start);
-                            let end = overlap_end.min(range_end);
-                            (start < end).then_some((start, end))
-                        })
-                        .collect()
-                },
-            );
+            let ledger_ranges = load_ranges
+                .iter()
+                .filter_map(|&(range_start, range_end)| {
+                    let range_start = submit_start.checked_add(u64::from(range_start))?;
+                    let range_end = submit_start.checked_add(u64::from(range_end))?;
+                    let start = overlap_start.max(range_start);
+                    let end = overlap_end.min(range_end);
+                    (start < end).then_some((start, end))
+                })
+                .collect::<Vec<_>>();
             for ledger_offset in ledger_ranges
                 .into_iter()
                 .flat_map(|(start, end)| start..end)
@@ -341,17 +430,6 @@ pub(super) fn held_ingress_leaves(
                 {
                     continue;
                 }
-                if load_ranges.is_none() {
-                    leaves.insert(
-                        raw_tx_offset,
-                        IngressMerkleLeaf {
-                            id: H256::zero(),
-                            max_byte_range: 0,
-                        },
-                    );
-                    continue;
-                }
-                before_body_read();
                 let loaded = match module.read_durable_bodies(expected_offset, expected_offset) {
                     Ok(loaded) => loaded,
                     Err(error) => {
@@ -843,16 +921,22 @@ pub fn coverage_rewards(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::{Arc, RwLock};
 
+    use irys_domain::{EpochSnapshot, StorageModule, StorageModuleInfo, StorageModulesReadGuard};
+    use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        DataTreeRoot, H256, IngressProof, IrysAddress, U256, ingress::IngressProofV2,
+        Config, DataLedger, DataTreeRoot, H256, IngressProof, IrysAddress, NodeConfig,
+        PartitionChunkOffset, U256, ingress::IngressProofV2, partition::PartitionAssignment,
+        partition_chunk_offset_ie,
     };
     use proptest::prelude::*;
 
     use super::{
         CoverageRequirement, CoverageRuleError, IngressProofGroup, SlotRange, check_group_order,
         check_no_idle_proofs, coverage_rewards, coverage_segments, credit_tx,
-        ingress_proof_credit_order_key, required_coverage, split_into_groups, touched_slot_ranges,
+        ingress_proof_credit_order_key, live_submit_modules, required_coverage, split_into_groups,
+        touched_slot_ranges,
     };
 
     fn data_tree_root(value: u8) -> DataTreeRoot {
@@ -892,6 +976,51 @@ mod tests {
             proofs,
             tx_indices: vec![0],
         }
+    }
+
+    #[test]
+    fn live_submit_modules_treat_unknown_future_slots_as_live() -> eyre::Result<()> {
+        let temp = TempDirBuilder::new().prefix("future-submit-slot").build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp.path().to_path_buf();
+        node_config.consensus.get_mut().num_chunks_in_partition = 10;
+        let config = Config::new_with_random_peer_id(node_config);
+        let mut built = Vec::new();
+        for (id, slot_index) in [(0, 0), (1, 3)] {
+            built.push(Arc::new(StorageModule::new(
+                &StorageModuleInfo {
+                    id,
+                    partition_assignment: Some(PartitionAssignment {
+                        partition_hash: H256::random(),
+                        miner_address: config.node_config.miner_address(),
+                        ledger_id: Some(DataLedger::Submit.into()),
+                        slot_index: Some(slot_index),
+                    }),
+                    submodules: vec![(
+                        partition_chunk_offset_ie!(0, 10),
+                        format!("chunks_{id}").into(),
+                    )],
+                },
+                &config,
+            )?));
+        }
+        let modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(built)));
+        assert_eq!(
+            live_submit_modules(&modules, &EpochSnapshot::default()).len(),
+            2
+        );
+        let mut snapshot = EpochSnapshot::default();
+        snapshot.ledgers[DataLedger::Submit].allocate_slots(2, 0);
+        snapshot.ledgers.expire_partitions(
+            1_000_000,
+            irys_types::hardfork_config::ForBlock::inactive(),
+            |_| 0,
+            config.consensus.num_chunks_in_partition,
+        );
+        let live = live_submit_modules(&modules, &snapshot);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].partition_assignment().unwrap().slot_index, Some(3));
+        Ok(())
     }
 
     fn two_slot_ranges() -> Vec<SlotRange> {

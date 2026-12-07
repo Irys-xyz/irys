@@ -121,7 +121,6 @@ fn timing_task(
         block_tree_guard: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
         config,
         gossip_broadcast: tokio::sync::mpsc::unbounded_channel().0,
-        ingress_proof_generation_state: IngressProofGenerationState::default(),
         cache_sender: tokio::sync::mpsc::unbounded_channel().0,
         storage_modules_guard: StorageModulesReadGuard::new(Arc::new(RwLock::new(storage_modules))),
         replica_custody: ReplicaCustody::all_replicated(),

@@ -913,6 +913,40 @@ mod tests {
         // [5, 11] inclusive.
         assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
         assert_eq!(range.end(), LedgerChunkOffset::from(11_u64));
+
+        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
+        let latest = guard.read().get_latest_canonical_entry().clone();
+        let snapshot = guard.read().canonical_epoch_snapshot();
+        let placements = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+            &[tx_id],
+            7 * config.consensus.chunk_size,
+            latest.block_hash(),
+            latest.height(),
+            &config,
+            &guard,
+            &db,
+            &snapshot,
+        )?;
+        assert_eq!(placements, vec![(5, 7)]);
+        let mut expired_snapshot = snapshot.as_ref().clone();
+        expired_snapshot.ledgers[DataLedger::Submit].allocate_slots(2, 0);
+        expired_snapshot.ledgers.expire_partitions(
+            1_000_000,
+            irys_types::hardfork_config::ForBlock::inactive(),
+            |_| 0,
+            config.consensus.num_chunks_in_partition,
+        );
+        let expired = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+            &[tx_id],
+            7 * config.consensus.chunk_size,
+            latest.block_hash(),
+            latest.height(),
+            &config,
+            &guard,
+            &db,
+            &expired_snapshot,
+        )?;
+        assert!(expired.is_empty());
         Ok(())
     }
 
