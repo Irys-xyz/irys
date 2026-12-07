@@ -2547,7 +2547,7 @@ impl RocksSubmoduleStore {
         let mut sparse_keys = vec![Vec::<Vec<u8>>::new(); spans.len()];
         // One iterator for every span. A fresh iterator per span rebuilds the
         // range-tombstone map, which dominates when the family is fragmented.
-        scan_offset_spans(&self.db, &snap, Cf::OffsetMeta, &spans, |key, _value| {
+        scan_offset_span_keys(&self.db, &snap, Cf::OffsetMeta, &spans, |key| {
             let offset = PartitionChunkOffset::decode(key)?;
             let Some(index) = span_of(&spans, offset.0) else {
                 return Ok(false);
@@ -4514,6 +4514,50 @@ fn scan_offset_spans(
         iter.next();
     }
     iter.status().wrap_err("scan offset spans")?;
+    Ok(())
+}
+
+/// Visit keys that fall in `spans` without reading their values.
+fn scan_offset_span_keys(
+    db: &DB,
+    snap: &rocksdb::Snapshot<'_>,
+    cf: Cf,
+    spans: &[(u32, u32)],
+    mut visit: impl FnMut(&[u8]) -> eyre::Result<bool>,
+) -> eyre::Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let handle = cf_handle(db, cf)?;
+    let mut opts = full_scan_options();
+    opts.set_iterate_upper_bound(exclusive_end_key(PartitionChunkOffset(
+        spans[spans.len() - 1].1,
+    )));
+    let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
+    let mut span_index = 0_usize;
+    iter.seek(encode_key(PartitionChunkOffset(spans[0].0)));
+    while let Some(key) = iter.key() {
+        let key_owned = key.to_vec();
+        let Ok(offset) = PartitionChunkOffset::decode(&key_owned) else {
+            iter.next();
+            continue;
+        };
+        while span_index < spans.len() && offset.0 > spans[span_index].1 {
+            span_index += 1;
+        }
+        if span_index >= spans.len() {
+            break;
+        }
+        if offset.0 < spans[span_index].0 {
+            iter.seek(encode_key(PartitionChunkOffset(spans[span_index].0)));
+            continue;
+        }
+        if visit(&key_owned)? {
+            break;
+        }
+        iter.next();
+    }
+    iter.status().wrap_err("scan offset span keys")?;
     Ok(())
 }
 
