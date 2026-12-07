@@ -9844,12 +9844,11 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn prevalidation_rejects_too_many_proofs_from_one_signer() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let signer = IrysSigner::random_signer(&config.consensus);
-        let mut snapshot = snapshot_with_active_signers(&[&signer]);
-        snapshot.config = config.clone();
+    #[test]
+    fn signer_validation_rejects_too_many_proofs_from_one_signer() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let snapshot = snapshot_with_active_signers(&[&signer]);
         let tx_id = H256::repeat_byte(5);
         let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
         let tx = publish_tx_header(tx_id, data_tree_root, 9);
@@ -9867,30 +9866,14 @@ mod tests {
             proofs: Some(irys_types::IngressProofsList(proofs)),
             required_proof_count: Some(1),
         };
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.data_ledgers[DataLedger::Publish] = publish_ledger;
-        block.poa.chunk = None;
-        let transactions = BlockTransactions {
-            data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
-            ..Default::default()
-        };
-        let sealed_block = SealedBlock::new_unchecked(Arc::new(block), transactions);
-        let previous_block = IrysBlockHeader::new_mock_header();
-        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
-        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
-        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
-            &config.consensus,
-        ));
-        let result = prevalidate_block(
-            &sealed_block,
-            &previous_block,
-            Arc::new(snapshot),
-            config,
-            pool,
-            reward_curve,
-            &parent_ema_snapshot,
-        )
-        .await;
+
+        let result = decode_and_validate_ingress_proof_signers(
+            &publish_ledger,
+            std::slice::from_ref(&tx),
+            &snapshot,
+            80,
+            8,
+        );
 
         assert!(matches!(
             result,
