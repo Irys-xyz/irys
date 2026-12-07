@@ -1968,6 +1968,15 @@ where
             Ok(Ok(())) => HttpResponse::Ok().json(GossipResponse::Accepted(())),
             Ok(Err(GossipError::RateLimited)) => HttpResponse::Ok()
                 .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited)),
+            Ok(Err(error @ GossipError::InvalidData(_))) => Self::rejection_response_for_error(
+                &error,
+                &request.miner_address,
+                &server.peer_list,
+                server.data_handler.sync_state.is_syncing(),
+                "handle chunk announcement",
+                &server.shutdown_token,
+                &server.data_handler.config.consensus,
+            ),
             Ok(Err(error)) => {
                 // Only `record_seen` fails here. The chunk is held, or its
                 // claim already has a fetch task, so the announcement is

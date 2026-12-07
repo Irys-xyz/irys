@@ -347,6 +347,19 @@ where
     ) -> GossipResult<()> {
         use crate::chunk_announce::AnnounceDecision;
         self.chunk_announce.record_announcement();
+        let chunk_size = self.config.consensus.chunk_size;
+        if !crate::chunk_announce::announcement_is_possible(&announcement, chunk_size) {
+            crate::metrics::record_chunk_announcement_received("invalid");
+            let error = if announcement.data_size == 0 {
+                InvalidDataError::ChunkInvalidDataSize
+            } else {
+                InvalidDataError::ChunkInvalidOffset(format!(
+                    "tx_offset {} exceeds the chunk count for data_size {}",
+                    announcement.tx_offset, announcement.data_size
+                ))
+            };
+            return Err(GossipError::InvalidData(error));
+        }
         let key = GossipCacheKey::Chunk(announcement.chunk_path_hash);
         if self.announcement_is_held(&announcement) {
             crate::metrics::record_chunk_announcement_received("held");
@@ -581,6 +594,9 @@ where
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> GossipResult<Option<UnpackedChunk>> {
         let chunk_size = self.config.consensus.chunk_size;
+        if !crate::chunk_announce::announcement_is_possible(request, chunk_size) {
+            return Ok(None);
+        }
         let cached = self
             .block_pool
             .db

@@ -292,6 +292,64 @@ async fn chunk_fetch_serves_cached_body_with_local_size() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn impossible_chunk_fetches_return_none() -> eyre::Result<()> {
+    let mut server = GossipServiceTestFixture::new();
+    let requester = GossipServiceTestFixture::new();
+    server.add_peer(&requester);
+    let chunk = valid_chunk(chunk_size(&server), 45);
+    cache_body(&server, &chunk);
+    let (handle, _) = server.run_service();
+    wait_until_listening(server.gossip_addr()).await;
+    let from = requester.create_default_peer_entry();
+
+    let mut impossible = ChunkAnnouncement::from(&chunk);
+    impossible.data_size = 0;
+    assert!(matches!(
+        post_fetch(server.gossip_addr(), &from, impossible).await,
+        GossipResponse::Accepted(None)
+    ));
+
+    impossible.data_size = chunk.data_size;
+    impossible.tx_offset = TxChunkOffset::from(1);
+    assert!(matches!(
+        post_fetch(server.gossip_addr(), &from, impossible).await,
+        GossipResponse::Accepted(None)
+    ));
+    handle.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn impossible_chunk_announcements_are_rejected_before_admission() -> eyre::Result<()> {
+    let mut receiver = GossipServiceTestFixture::new();
+    let announcer = GossipServiceTestFixture::new();
+    receiver.add_peer(&announcer);
+    let chunk = valid_chunk(chunk_size(&receiver), 46);
+    let (handle, _) = receiver.run_service();
+    wait_until_listening(receiver.gossip_addr()).await;
+    let handler = receiver.data_handler().expect("handler");
+    let from = announcer.create_default_peer_entry();
+
+    let mut impossible = ChunkAnnouncement::from(&chunk);
+    impossible.data_size = 0;
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &from, impossible).await,
+        GossipResponse::Rejected(RejectionReason::InvalidData)
+    ));
+
+    impossible.data_size = chunk.data_size;
+    impossible.tx_offset = TxChunkOffset::from(1);
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &from, impossible).await,
+        GossipResponse::Rejected(RejectionReason::InvalidData)
+    ));
+    assert_eq!(handler.chunk_announce.claim_count(), 0);
+    assert_eq!(handler.chunk_announce.fetch_task_count(), 0);
+    handle.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn chunk_fetch_omits_a_body_that_does_not_prove_the_cached_size() -> eyre::Result<()> {
     let mut server = GossipServiceTestFixture::new();
     let requester = GossipServiceTestFixture::new();
