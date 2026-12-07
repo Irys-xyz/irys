@@ -317,24 +317,33 @@ impl ClassificationConfig {
             .copied()
             .unwrap_or_else(|| *timeout_options.last().unwrap_or(&self.default_timeout_ms));
 
+        self.suggested_with_threads(suggested_threads, suggested_timeout)
+    }
+
+    /// The suggestion for the given threads and timeout, with the classes that give them.
+    pub fn suggested_with_threads(
+        &self,
+        threads_required: u32,
+        timeout_ms: u64,
+    ) -> SuggestedClassification {
         // Name only the classes that raise a value above the default. A class whose value
         // equals the default (e.g. `spiky`, 1 thread) is a group, and the suggestion does
         // not select a group.
-        let mut suggested_rules = Vec::new();
+        let mut rule_names = Vec::new();
         for rule in &self.rules {
-            let matches_threads = suggested_threads > self.default_threads
-                && rule.threads_required == Some(suggested_threads);
-            let matches_timeout = suggested_timeout > self.default_timeout_ms
-                && rule.timeout_ms == Some(suggested_timeout);
-            if (matches_threads || matches_timeout) && !suggested_rules.contains(&rule.name) {
-                suggested_rules.push(rule.name.clone());
+            let matches_threads = threads_required > self.default_threads
+                && rule.threads_required == Some(threads_required);
+            let matches_timeout =
+                timeout_ms > self.default_timeout_ms && rule.timeout_ms == Some(timeout_ms);
+            if (matches_threads || matches_timeout) && !rule_names.contains(&rule.name) {
+                rule_names.push(rule.name.clone());
             }
         }
 
         SuggestedClassification {
-            threads_required: suggested_threads,
-            timeout_ms: suggested_timeout,
-            rule_names: suggested_rules,
+            threads_required,
+            timeout_ms,
+            rule_names,
         }
     }
 }
@@ -526,6 +535,8 @@ pub struct TestAggregation {
     pub max_duration_ms: u64,
     pub avg_host_avg_cpu: Option<f64>,
     pub avg_host_saturated_ms: Option<u64>,
+    /// Saturated share of the runtime, over the runs with host data only.
+    pub host_saturated_fraction: Option<f64>,
     // Memory aggregation fields
     pub avg_peak_rss_bytes: Option<u64>,
     pub avg_avg_rss_bytes: Option<u64>,
@@ -606,6 +617,12 @@ fn aggregate_by_test(stats: &AggregatedStats) -> Vec<TestAggregation> {
             let max_duration_ms = runs.iter().map(|r| r.duration_ms).max().unwrap_or(0);
             let avg_host_avg_cpu = avg_opt_f64(runs.iter().copied(), |r| r.host_avg_cpu);
             let avg_host_saturated_ms = avg_opt_u64(runs.iter().copied(), |r| r.host_saturated_ms);
+            let (host_saturated_ms, host_duration_ms) = runs
+                .iter()
+                .filter_map(|r| r.host_saturated_ms.map(|ms| (ms, r.duration_ms)))
+                .fold((0, 0), |(sat, dur), (ms, d)| (sat + ms, dur + d));
+            let host_saturated_fraction = avg_host_saturated_ms
+                .map(|_| host_saturated_ms as f64 / host_duration_ms.max(1) as f64);
 
             // Memory fields
             let avg_peak_rss_bytes = avg_opt_u64(runs.iter().copied(), |r| r.peak_rss_bytes);
@@ -631,6 +648,7 @@ fn aggregate_by_test(stats: &AggregatedStats) -> Vec<TestAggregation> {
                 max_duration_ms,
                 avg_host_avg_cpu,
                 avg_host_saturated_ms,
+                host_saturated_fraction,
                 avg_peak_rss_bytes,
                 avg_avg_rss_bytes,
                 avg_p90_rss_bytes,
@@ -677,7 +695,7 @@ fn analyze_reclassifications(
 
     for test in aggregated {
         let current = config.classify(&test.test_name);
-        let suggested = config.suggest_classification(
+        let mut suggested = config.suggest_classification(
             test.avg_avg_cpu,
             test.avg_duration_ms,
             test.avg_time_above_1t_ms,
@@ -696,8 +714,8 @@ fn analyze_reclassifications(
         // on a saturated host; on a host with idle cores it uses those cores. `None`
         // when the host was not sampled: the rules below then judge the test alone.
         let host_saturated = test
-            .avg_host_saturated_ms
-            .map(|ms| ms as f64 / test.avg_duration_ms.max(1) as f64 >= DEFAULT_EXCEEDANCE_PCT);
+            .host_saturated_fraction
+            .map(|fraction| fraction >= DEFAULT_EXCEEDANCE_PCT);
 
         // Determine time above current allocation
         let (time_above_allocation_ms, allocation_threshold) = match current.effective_threads {
@@ -741,6 +759,11 @@ fn analyze_reclassifications(
                     allocation_threshold as u32,
                     time_above_ms as f64 / 1000.0,
                 ));
+                } else if suggested.threads_required > current.effective_threads {
+                    // Keep the tier, so that another issue (e.g. the timeout) does not
+                    // make `apply` upgrade the threads.
+                    suggested = config
+                        .suggested_with_threads(current.effective_threads, suggested.timeout_ms);
                 }
             } else if suggested.threads_required < current.effective_threads
                 && current.effective_threads > config.default_threads
@@ -3560,6 +3583,28 @@ mod tests {
         assert_eq!(
             result[0].needs_change(),
             expect_upgrade,
+            "{:?}",
+            result[0].issues
+        );
+        let expect_threads = if expect_upgrade { 2 } else { 1 };
+        assert_eq!(result[0].suggested.threads_required, expect_threads);
+    }
+
+    #[test]
+    fn host_saturation_uses_only_runs_with_host_data() {
+        // A 10s run saturated for 5s, and a 90s run with no host data: 50%, not 5/50.
+        let mut stats = one_run("a::foo", above_one_thread(), Some(5_000));
+        let mut unmeasured = one_run("a::foo", above_one_thread(), None).tests;
+        unmeasured[0].duration_ms = 90_000;
+        unmeasured[0].time_above_1t_ms = Some(72_000);
+        unmeasured[0].time_above_2t_ms = Some(9_000);
+        stats.tests.extend(unmeasured);
+        let result = analyze_reclassifications(&stats, &heavy_config());
+        assert!(
+            result[0]
+                .issues
+                .iter()
+                .any(|i| i.starts_with("CPU regularly exceeds")),
             "{:?}",
             result[0].issues
         );
