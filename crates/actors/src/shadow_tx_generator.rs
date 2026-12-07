@@ -466,10 +466,6 @@ impl<'a> ShadowTxGenerator<'a> {
             block_timestamp_secs,
             epoch_snapshot,
         );
-        // Fission is active for children of an epoch snapshot that has
-        // activated it. Producer and validator both pass the parent epoch
-        // snapshot, so both resolve the same state.
-        let fission = epoch_snapshot.consensus_context().fission();
         let mut rewards_map: BTreeMap<IrysAddress, (RewardAmount, RollingHash)> = BTreeMap::new();
 
         // The producer and validators must interpret the flat proof list in
@@ -556,15 +552,11 @@ impl<'a> ShadowTxGenerator<'a> {
                         .entry(reward_addr)
                         .or_insert((RewardAmount::zero(), RollingHash::zero()));
                     entry.0.checked_add_assign(charge.amount)?;
-                    // XOR the rolling hash with the transaction ID. Before Fission
-                    // every charge does this, so an even number of charges to one
-                    // reward address for one tx cancels the tx id. From Fission
-                    // the tx id goes in once per (reward address, tx).
-                    let add_tx_id_to_hash = match fission {
-                        Activation::Active(_) => reward_addresses_hashed_for_tx.insert(reward_addr),
-                        Activation::Inactive => true,
-                    };
-                    if add_tx_id_to_hash {
+                    // XOR the tx id into the rolling hash once per (reward
+                    // address, tx). One signer can hold several credited range
+                    // proofs for one tx, and several signers can share a reward
+                    // address; a per-charge XOR would cancel the tx id.
+                    if reward_addresses_hashed_for_tx.insert(reward_addr) {
                         entry.1.xor_assign(U256::from_be_bytes(tx.id.0));
                     }
                 }
@@ -2782,13 +2774,12 @@ mod tests {
         assert!(first.0.into_inner() > second.0.into_inner());
     }
 
-    /// From Fission a signer paid by two proofs for one tx puts the tx id
-    /// into its rolling hash once. Before Fission each charge XORs the tx id,
-    /// so the two charges cancel it.
+    /// A signer paid by two proofs for one tx puts the tx id into its rolling
+    /// hash once, with or without Fission.
     #[rstest::rstest]
     #[case::before_fission(false)]
     #[case::fission_active(true)]
-    fn two_proofs_of_one_signer_hash_the_tx_once_from_fission(#[case] fission_active: bool) {
+    fn two_proofs_of_one_signer_hash_the_tx_once(#[case] fission_active: bool) {
         let mut config = ConsensusConfig::testing();
         config.chunk_size = 16;
         config.hardforks.frontier.number_of_ingress_proofs_total = 1;
@@ -2846,12 +2837,7 @@ mod tests {
             .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
             .expect("reward pool");
         assert_eq!(reward.into_inner(), pool);
-        let expected_hash = if fission_active {
-            U256::from_be_bytes(publish_tx.id.0)
-        } else {
-            U256::zero()
-        };
-        assert_eq!(rolling_hash.0, expected_hash);
+        assert_eq!(rolling_hash.0, U256::from_be_bytes(publish_tx.id.0));
     }
 
     #[test]
@@ -3536,12 +3522,12 @@ mod tests {
     }
 
     /// Before Fission (unscheduled, or scheduled but not activated on the
-    /// branch of the parent epoch), each charge XORs the tx id, so two charges
-    /// to one reward address cancel it.
+    /// branch of the parent epoch), two charges to one reward address for one
+    /// tx put the tx id into its rolling hash once.
     #[rstest::rstest]
     #[case::fission_unscheduled(false)]
     #[case::fission_pending(true)]
-    fn before_fission_shared_reward_address_hash_cancels_the_tx(#[case] fission_scheduled: bool) {
+    fn before_fission_shared_reward_address_hashes_the_tx_once(#[case] fission_scheduled: bool) {
         let mut config = ConsensusConfig::testing();
         if fission_scheduled {
             config.hardforks.fission =
@@ -3567,7 +3553,7 @@ mod tests {
             Activation::Inactive
         ));
 
-        let (_, reward_pool, increments) = ingress_proof_reward_increments(
+        let (publish_tx, reward_pool, increments) = ingress_proof_reward_increments(
             config,
             &[&first_signer, &second_signer],
             &epoch_snapshot,
@@ -3576,7 +3562,8 @@ mod tests {
         assert_eq!(increments.len(), 1);
         let amount: reth::revm::primitives::U256 = reward_pool.into();
         assert_eq!(increments[0].amount, amount);
-        assert_eq!(increments[0].irys_ref, reth::revm::primitives::B256::ZERO);
+        let tx_id_ref: reth::revm::primitives::B256 = publish_tx.id.into();
+        assert_eq!(increments[0].irys_ref, tx_id_ref);
     }
 
     /// One signer paid once for one tx: Fission does not change the packet.
