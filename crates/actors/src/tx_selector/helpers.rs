@@ -445,7 +445,7 @@ pub(crate) fn select_coverage(
                 return None;
             }
             let group = group_for(&proofs, &active_tx_indices);
-            if check_group_order(&group, &signers).is_err() {
+            if check_group_order(0, &group, &signers).is_err() {
                 return None;
             }
             let mut credited_bytes_per_tx = Vec::with_capacity(active_tx_indices.len());
@@ -597,7 +597,7 @@ mod tests {
         let [group] = groups.as_slice() else {
             panic!("selection must emit exactly one proof group");
         };
-        check_group_order(group, &signers).unwrap();
+        check_group_order(0, group, &signers).unwrap();
         let credits = selected_tx_indices
             .iter()
             .map(|&tx_index| {

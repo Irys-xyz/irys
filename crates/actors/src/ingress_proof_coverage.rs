@@ -500,6 +500,7 @@ pub fn split_into_groups<'a>(
 }
 
 pub fn check_group_order(
+    group_index: usize,
     group: &IngressProofGroup<'_>,
     signers: &[IrysAddress],
 ) -> Result<(), CoverageRuleError> {
@@ -510,7 +511,6 @@ pub fn check_group_order(
         });
     }
 
-    let group_index = group.tx_indices.first().copied().unwrap_or(0);
     for proof_index in 1..group.proofs.len() {
         let previous = (&group.proofs[proof_index - 1], signers[proof_index - 1]);
         let current = (&group.proofs[proof_index], signers[proof_index]);
@@ -1431,9 +1431,9 @@ mod tests {
             proof(data_tree_root(1), 10, 0, 5),
         ];
         assert_eq!(
-            check_group_order(&group(&proofs), &[address(1), address(2)]),
+            check_group_order(7, &group(&proofs), &[address(1), address(2)]),
             Err(CoverageRuleError::ProofsNotSorted {
-                group_index: 0,
+                group_index: 7,
                 proof_index: 1,
             })
         );
@@ -1445,7 +1445,7 @@ mod tests {
             proof(data_tree_root(1), 10, 0, 5),
             proof(data_tree_root(1), 10, 0, 10),
         ];
-        check_group_order(&group(&proofs), &[address(1), address(2)]).unwrap();
+        check_group_order(0, &group(&proofs), &[address(1), address(2)]).unwrap();
     }
 
     #[test]
@@ -1456,7 +1456,7 @@ mod tests {
             proof(data_tree_root(1), 10, 5, 10),
         ];
         assert_eq!(
-            check_group_order(&group(&proofs), &[signer, signer]),
+            check_group_order(0, &group(&proofs), &[signer, signer]),
             Err(CoverageRuleError::OverlappingProofsForSigner {
                 first_proof_index: 0,
                 second_proof_index: 1,

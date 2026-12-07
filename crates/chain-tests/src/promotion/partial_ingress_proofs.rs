@@ -470,7 +470,7 @@ fn assert_promoted_tx_proofs(
         .iter()
         .map(irys_types::IngressProof::recover_signer)
         .collect::<eyre::Result<Vec<_>>>()?;
-    check_group_order(group, &signers)?;
+    check_group_order(0, group, &signers)?;
 
     let chunk_count = network
         .config

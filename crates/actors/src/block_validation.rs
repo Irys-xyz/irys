@@ -7974,18 +7974,8 @@ fn validate_ingress_proof_signers(
             }
             signers.push(signer);
         }
-        check_group_order(group, &signers).map_err(|rule| {
-            let rule = match rule {
-                CoverageRuleError::ProofsNotSorted { proof_index, .. } => {
-                    CoverageRuleError::ProofsNotSorted {
-                        group_index,
-                        proof_index,
-                    }
-                }
-                rule => rule,
-            };
-            PreValidationError::IngressProofCoverageRule { tx_id, rule }
-        })?;
+        check_group_order(group_index, group, &signers)
+            .map_err(|rule| PreValidationError::IngressProofCoverageRule { tx_id, rule })?;
         decoded_signers.push(signers);
     }
     Ok(decoded_signers)
@@ -9720,7 +9710,7 @@ mod tests {
     }
 
     #[test]
-    fn signer_validation_rejects_unsorted_proofs_after_group_decode() {
+    fn signer_validation_reports_the_unsorted_group_index() {
         let consensus = ConsensusConfig::testing();
         let first = IrysSigner::random_signer(&consensus);
         let second = IrysSigner::random_signer(&consensus);
@@ -9733,7 +9723,7 @@ mod tests {
         let root_b = DataTreeRoot(H256::repeat_byte(45));
         let tx_a = publish_tx_header(H256::repeat_byte(47), root_a, 10);
         let tx_b = publish_tx_header(H256::repeat_byte(48), root_b, 10);
-        let txs = vec![tx_a.clone(), tx_b];
+        let txs = vec![tx_a, tx_b.clone()];
         let ledger = |proofs| DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -9744,11 +9734,11 @@ mod tests {
             required_proof_count: Some(1),
         };
 
-        let proof_b = signed_range_proof(lower, root_b, 10, 0, 10);
+        let proof_a = signed_range_proof(lower, root_a, 10, 0, 10);
         let unsorted = ledger(vec![
-            signed_range_proof(higher, root_a, 10, 0, 5),
-            signed_range_proof(lower, root_a, 10, 0, 10),
-            proof_b,
+            proof_a,
+            signed_range_proof(higher, root_b, 10, 0, 5),
+            signed_range_proof(lower, root_b, 10, 0, 10),
         ]);
         let groups = decode_publish_ingress_proof_groups(&unsorted, &txs, 80).unwrap();
         let snapshot = snapshot_with_active_signers(&[lower, higher]);
@@ -9757,10 +9747,10 @@ mod tests {
             Err(PreValidationError::IngressProofCoverageRule {
                 tx_id,
                 rule: CoverageRuleError::ProofsNotSorted {
-                    group_index: 0,
+                    group_index: 1,
                     proof_index: 1,
                 },
-            }) if tx_id == tx_a.id
+            }) if tx_id == tx_b.id
         ));
     }
 
