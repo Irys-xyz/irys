@@ -546,12 +546,15 @@ mod tests {
     fn pending_bytes_round_trip() {
         let job = PendingBodyMigration {
             data_commitment: DataCommitment(H256::repeat_byte(3)),
-            data_tree_root: DataTreeRoot(H256::repeat_byte(3)),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(4)),
             data_size: 64,
             start_offset: RelativeChunkOffset(-2),
             block_height: 8,
             attempts: 1,
         };
-        assert_eq!(decode_pending(&encode_pending(&job)).unwrap(), job);
+        let decoded = decode_pending(&encode_pending(&job)).unwrap();
+        assert_eq!(decoded.data_commitment, job.data_commitment);
+        assert_eq!(decoded.data_tree_root, job.data_tree_root);
+        assert_eq!(decoded, job);
     }
 }
