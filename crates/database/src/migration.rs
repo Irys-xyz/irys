@@ -804,10 +804,11 @@ pub fn ensure_db_version_compatible(
     match raw_cache {
         None => {
             debug!(
-                "Stamping fresh cache DB as V{}",
+                "Clearing unstamped cache DB data tables and stamping V{}",
                 u32::from(DatabaseVersion::CURRENT)
             );
             cache.update_eyre(|tx| {
+                v4_to_v5::clear_data_cache_tables(tx)?;
                 crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                 Ok(())
             })?;
@@ -1865,6 +1866,48 @@ mod tests {
         assert_eq!(
             crate::cache_database_schema_version(&mut cache.tx()?)?,
             Some(DatabaseVersion::V5 as u32)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_five_consensus_clears_unstamped_data_cache() -> eyre::Result<()> {
+        use crate::db_cache::CachedDataRoot;
+        use crate::tables::CachedDataRoots;
+        use irys_types::DataCommitment;
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let cache_key = DataCommitment(H256::from([5_u8; 32]));
+
+        {
+            let write_tx = consensus.tx_mut()?;
+            crate::set_database_schema_version(&write_tx, DatabaseVersion::V5)?;
+            write_tx.commit()?;
+        }
+        {
+            let write_tx = cache.tx_mut()?;
+            write_tx.put::<CachedDataRoots>(cache_key, CachedDataRoot::default())?;
+            write_tx.commit()?;
+        }
+
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            None
+        );
+        assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 1);
+
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+
+        assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 0);
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::CURRENT as u32)
         );
         Ok(())
     }
