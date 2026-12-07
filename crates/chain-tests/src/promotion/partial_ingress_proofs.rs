@@ -315,10 +315,8 @@ async fn submit_target_across_slot_boundary(
         &assigned_epoch_snapshot,
     )
     .await?;
-    // The index migration wakes both the body worker and the cache restore
-    // sweep. The sweep may run first, so advance once after durable storage
-    // is observable to give the next migrated block a chance to restore the
-    // assigned ranges.
+    // Advance after durable storage so the next block can use proofs produced
+    // by the background sweep.
     let restore_block = network.genesis_node.mine_block().await?;
     network.wait_for_peers_at(restore_block.height).await?;
     let promotion_block = restore_block.data_ledgers[DataLedger::Publish]
@@ -1387,8 +1385,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             break;
         }
         // A stale proof from the losing branch can arrive after the first
-        // canonical restore. Let gossip settle before the next migrated block
-        // triggers another bounded restore sweep.
+        // canonical sweep. Let gossip settle before the next attempt.
         sleep(Duration::from_millis(500)).await;
     }
     let promotion_block = if let Some(promotion_block) = promotion_block {

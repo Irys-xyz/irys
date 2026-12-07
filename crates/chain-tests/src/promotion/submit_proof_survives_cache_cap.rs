@@ -4,9 +4,16 @@ use alloy_genesis::GenesisAccount;
 use irys_chain::IrysNodeCtx;
 use irys_database::DatabaseProvider;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDupCursorExt as _};
-use irys_database::tables::{CachedChunksIndex, CompactCachedIngressProof};
+use irys_database::db_cache::CachedIngressLeafKey;
+use irys_database::metadata::MetadataKey;
+use irys_database::tables::{
+    CacheMetadata, CachedChunksIndex, CachedIngressLeaves, CompactCachedIngressProof,
+};
 use irys_testing_utils::initialize_tracing;
-use irys_types::{DataCommitment, DataLedger, H256, IrysAddress, NodeConfig, irys::IrysSigner};
+use irys_types::{
+    DataCommitment, DataLedger, H256, IrysAddress, NodeConfig, ingress::generate_ingress_proof,
+    irys::IrysSigner,
+};
 use reth_db::transaction::DbTx as _;
 use std::time::Duration;
 
@@ -39,6 +46,16 @@ fn local_anchor(
     Ok(local_proof(db, data_commitment, address)?.map(|compact| compact.0.proof.anchor))
 }
 
+fn sweep_cursor(db: &DatabaseProvider) -> eyre::Result<Option<DataCommitment>> {
+    db.view_cache_eyre(|tx| {
+        let Some(bytes) = tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)? else {
+            return Ok(None);
+        };
+        let bytes = <[u8; 32]>::try_from(bytes.as_slice())?;
+        Ok(Some(DataCommitment(H256(bytes))))
+    })
+}
+
 /// Mine one block at a time, up to `max_blocks`, until `done` holds. The cache
 /// prune runs on its own task after each migration, so each block polls for a
 /// few seconds before mining the next.
@@ -59,8 +76,8 @@ async fn mine_until(
     done()
 }
 
-/// Regression: an assigned Submit miner keeps re-signing its ingress proof
-/// after its chunk bodies have left the capped chunk cache.
+/// An assigned Submit miner rebuilds its ingress proof from persisted module
+/// bodies after its cached bodies and compact leaves are gone.
 ///
 /// HTTP admission rejects when `cached_bytes >= max_cache_size_bytes`. A max
 /// of 0 503s the three POSTs (empty cache is `0 >= 0`). The cap is the
@@ -69,12 +86,11 @@ async fn mine_until(
 /// two proofs, so this single node's tx stays unpromoted.
 ///
 /// Once the bodies are persisted to the Submit module and reclaimed, the
-/// proof anchor expires. A live Submit copy must keep that proof (reanchor,
-/// not delete). Then the row is deleted by hand, as a node that already lost
-/// it would be. The restore sweep regenerates it from the persisted compact
-/// leaves.
+/// proof anchor expires. A live Submit copy keeps that proof until the sweep
+/// reanchors it. Deleting the row and compact leaves then forces the sweep to
+/// stream the module bodies while mining is stopped.
 #[test_log::test(tokio::test)]
-async fn slow_heavy_test_submit_ingress_proof_survives_cache_cap() -> eyre::Result<()> {
+async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -> eyre::Result<()> {
     initialize_tracing();
 
     let anchor_expiry_depth = 5_u16;
@@ -90,7 +106,7 @@ async fn slow_heavy_test_submit_ingress_proof_survives_cache_cap() -> eyre::Resu
         c.mempool.ingress_proof_anchor_expiry_depth = anchor_expiry_depth;
         // One node signs one proof; the tx never promotes.
         c.hardforks.frontier.number_of_ingress_proofs_total = 2;
-        c.hardforks.frontier.number_of_ingress_proofs_from_assignees = 0;
+        c.hardforks.frontier.number_of_ingress_proofs_from_assignees = 1;
     }
     config.storage.num_writes_before_sync = 2;
     // HTTP watermark is `cached_bytes >= max`. Zero makes an empty cache
@@ -163,7 +179,7 @@ async fn slow_heavy_test_submit_ingress_proof_survives_cache_cap() -> eyre::Resu
         node.post_chunk_32b(&tx, offset, &data_chunks).await;
     }
     // The first incremental proof at this tip wins the anchor-monotone
-    // different-range race. Advance the tip so restore can replace it with
+    // different-range race. Advance the tip so the sweep can replace it with
     // the complete range at a strictly newer anchor.
     node.mine_blocks(2).await?;
     node.wait_for_ingress_proofs_no_mining(vec![tx.header.id], 20)
@@ -205,22 +221,117 @@ async fn slow_heavy_test_submit_ingress_proof_survives_cache_cap() -> eyre::Resu
     );
     assert_eq!(cached_chunk_count(&db, data_commitment)?, 0);
 
-    // A node that already lost the row gets it back from the restore sweep.
+    // The module-backed sweep must not depend on either cache representation.
     let current = local_proof(&db, data_commitment, local_address)?.expect("reanchored proof");
-    let deleted = db.update_cache_eyre(|tx| {
-        irys_database::delete_ingress_proof_if_unchanged(tx, data_commitment, current)
+    node.stop_mining();
+    let stopped = node.stop().await;
+    let deleted = db.update_cache_eyre(|cache_tx| {
+        let deleted =
+            irys_database::delete_ingress_proof_if_unchanged(cache_tx, data_commitment, current)?;
+        cache_tx.delete::<CachedIngressLeaves>(
+            CachedIngressLeafKey {
+                data_commitment,
+                address: local_address,
+            },
+            None,
+        )?;
+        cache_tx.put::<CacheMetadata>(
+            MetadataKey::IngressProofSweepCursor,
+            H256::repeat_byte(0xff).0.to_vec(),
+        )?;
+        Ok(deleted)
     })?;
     assert!(deleted);
     assert!(local_proof(&db, data_commitment, local_address)?.is_none());
-    let restored = mine_until(&node, 5, || {
-        Ok(local_proof(&db, data_commitment, local_address)?.is_some())
-    })
-    .await?;
+    let sentinel_cursor = DataCommitment(H256::repeat_byte(0xff));
+    assert_eq!(sweep_cursor(&db)?, Some(sentinel_cursor));
+    drop(db);
+    let node = stopped.start().await;
+    let db = node.node_ctx.db.clone();
+    node.stop_mining();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // The proof is committed before the tick persists its cursor, so wait for both.
+    let restored = loop {
+        if local_proof(&db, data_commitment, local_address)?.is_some()
+            && sweep_cursor(&db)?.is_some_and(|cursor| cursor != sentinel_cursor)
+        {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(
         restored,
-        "the restore sweep did not regenerate the missing local proof"
+        "the background sweep did not regenerate the missing local proof"
+    );
+    let wrapped_cursor = sweep_cursor(&db)?.expect("sweep persists its wrapped cursor");
+    assert_ne!(
+        wrapped_cursor, sentinel_cursor,
+        "the restarted sweep must consume the persisted cursor and wrap"
+    );
+    let restored_proof = local_proof(&db, data_commitment, local_address)?
+        .expect("restored local proof")
+        .proof
+        .clone();
+    assert_eq!(
+        (restored_proof.chunk_start, restored_proof.chunk_end),
+        (0, 3),
+        "the assigned node restores its exact held range"
+    );
+    let (latest_height, anchor_height) = {
+        let tree = node.node_ctx.block_tree_guard.read();
+        let chain = tree.get_canonical_chain().0;
+        let latest_height = chain.last().expect("canonical tip").height();
+        let anchor_height = chain
+            .iter()
+            .find(|entry| entry.block_hash() == restored_proof.anchor)
+            .map(irys_domain::BlockTreeEntry::height);
+        (latest_height, anchor_height)
+    };
+    let anchor_height = anchor_height.expect("restored proof anchor is canonical");
+    assert!(
+        anchor_height
+            >= latest_height.saturating_sub(u64::from(
+                node.node_ctx
+                    .config
+                    .consensus
+                    .mempool
+                    .ingress_proof_anchor_expiry_depth,
+            )),
+        "restored proof anchor is inside the usable window"
     );
     assert!(!node.get_is_promoted(&tx.header.id).await?);
+
+    let remote_proof = generate_ingress_proof(
+        &bystander,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        3,
+        data_chunks.iter().map(Ok::<_, eyre::Report>),
+        node.node_ctx.config.consensus.chain_id,
+        node.get_anchor().await?,
+    )?;
+    node.ingest_ingress_proof(remote_proof).await?;
+    node.wait_for_multiple_ingress_proofs_no_mining(vec![tx.header.id], 2, 20)
+        .await?;
+    let mut promoted = false;
+    for _ in 0..4 {
+        node.mine_block().await?;
+        for _ in 0..10 {
+            if node.get_is_promoted(&tx.header.id).await? {
+                promoted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if promoted {
+            break;
+        }
+    }
+    assert!(promoted, "the restored proof must support promotion");
 
     node.stop().await;
     Ok(())
