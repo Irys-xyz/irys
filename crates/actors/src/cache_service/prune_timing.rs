@@ -393,13 +393,15 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                     );
                     let tx_offset = TxChunkOffset::from(0);
                     let chunk_key = irys_types::data_tree::chunk_key(data_commitment, tx_offset);
+                    let data_path = root.as_bytes().to_vec();
+                    let chunk_path_hash = irys_types::UnpackedChunk::hash_data_path(&data_path);
                     tx.put::<CachedChunks>(
                         chunk_key,
                         CachedChunk {
                             data_commitment,
                             tx_offset,
                             chunk: Some(Base64(body.clone())),
-                            data_path: Base64(root.as_bytes().to_vec()),
+                            data_path: Base64(data_path),
                         },
                     )?;
                     tx.put::<CachedChunksIndex>(
@@ -408,6 +410,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                             index: tx_offset,
                             meta: CachedChunkIndexMetadata {
                                 chunk_key,
+                                chunk_path_hash,
                                 updated_at: UnixTimestamp::from_secs(0),
                             },
                         },

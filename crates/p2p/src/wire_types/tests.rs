@@ -485,9 +485,11 @@ fn chunk_announcement_round_trips_and_matches_chunk() {
     assert_eq!(a.data_tree_root, chunk.data_tree_root);
     assert_eq!(a.data_size, chunk.data_size);
     assert_eq!(a.tx_offset, chunk.tx_offset);
+    assert_eq!(a.chunk_path_hash, chunk.chunk_path_hash());
     let json = serde_json::to_string(&a).expect("ser");
     assert!(json.contains("\"dataRoot\":"), "{json}");
     assert!(json.contains("\"dataSize\":\"64\""), "{json}");
+    assert!(json.contains("\"chunkPathHash\":"), "{json}");
     let back: wire::ChunkAnnouncement = serde_json::from_str(&json).expect("de");
     assert_eq!(back, a);
 }

@@ -33,6 +33,7 @@ pub(crate) struct ChunkAnnouncement {
     #[serde(with = "irys_types::string_u64")]
     pub data_size: u64,
     pub tx_offset: TxChunkOffset,
+    pub chunk_path_hash: irys_types::ChunkPathHash,
 }
 
 impl From<&irys_types::UnpackedChunk> for ChunkAnnouncement {
@@ -41,6 +42,7 @@ impl From<&irys_types::UnpackedChunk> for ChunkAnnouncement {
             data_tree_root: chunk.data_tree_root,
             data_size: chunk.data_size,
             tx_offset: chunk.tx_offset,
+            chunk_path_hash: chunk.chunk_path_hash(),
         }
     }
 }
@@ -51,6 +53,7 @@ impl From<irys_types::v2::ChunkAnnouncement> for ChunkAnnouncement {
             data_tree_root: announcement.data_tree_root,
             data_size: announcement.data_size,
             tx_offset: announcement.tx_offset,
+            chunk_path_hash: announcement.chunk_path_hash,
         }
     }
 }

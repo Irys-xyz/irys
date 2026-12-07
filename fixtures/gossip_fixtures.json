@@ -34,6 +34,12 @@
     "height": 100,
     "limit": 50
   },
+  "chunk_announcement": {
+    "chunkPathHash": "7RgXzCWVbNAuxWpjpKi6fLbSvmC1Dm1Bres6AqqqsFPG",
+    "dataRoot": "CVDFLCAjXhVWiPXH9nTCTpCgVzmDVoiPzNJYuccr1dqB",
+    "dataSize": "262144",
+    "txOffset": 0
+  },
   "execution_payload": {
     "body": {
       "ommers": [],

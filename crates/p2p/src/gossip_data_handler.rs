@@ -83,6 +83,7 @@ fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnno
     body.data_tree_root == claim.data_tree_root
         && body.data_size == claim.data_size
         && body.tx_offset == claim.tx_offset
+        && body.chunk_path_hash() == claim.chunk_path_hash
 }
 
 enum SourceOutcome {
@@ -628,6 +629,9 @@ where
                 GossipError::Internal(InternalGossipError::Database(error.to_string()))
             })?;
         Ok(cached.filter(|chunk| {
+            if chunk.chunk_path_hash() != request.chunk_path_hash {
+                return false;
+            }
             // A stored body that does not open its commitment must not be
             // served: the fetcher would score it BogusData.
             match irys_types::validate_unpacked_chunk(chunk, &geometry) {
@@ -1922,7 +1926,26 @@ async fn get_block_body<M: MempoolFacade, B: BlockDiscoveryFacade>(
 #[cfg(test)]
 mod fetch_body_retries_tests {
     use super::*;
-    use irys_types::PeerNetworkError;
+    use irys_types::{Base64, DataTreeRoot, H256, PeerNetworkError, TxChunkOffset};
+
+    #[test]
+    fn fetched_body_must_match_the_claim_path_hash() {
+        let body = UnpackedChunk {
+            data_tree_root: DataTreeRoot(H256::random()),
+            data_size: 32,
+            data_path: Base64(vec![1, 2, 3]),
+            bytes: Base64(vec![4; 32]),
+            tx_offset: TxChunkOffset::from(0),
+        };
+        let claim = crate::wire_types::ChunkAnnouncement::from(&body);
+
+        assert!(body_matches_claim(&body, &claim));
+        let different_path_claim = crate::wire_types::ChunkAnnouncement {
+            chunk_path_hash: H256::repeat_byte(0xFF),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_path_claim));
+    }
 
     #[test]
     fn no_peers_available_should_short_circuit_outer_retry() {

@@ -70,6 +70,10 @@ pub struct UnpackedChunk {
 }
 
 impl UnpackedChunk {
+    pub fn chunk_path_hash(&self) -> ChunkPathHash {
+        Self::hash_data_path(&self.data_path.0)
+    }
+
     /// The commitment this chunk claims: its `data_tree_root` and `data_size`
     /// under `geometry`. Data caches and parking key the chunk by it.
     pub fn data_commitment(&self, geometry: &irys_data_tree::Geometry) -> DataCommitment {

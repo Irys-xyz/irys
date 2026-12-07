@@ -2,8 +2,8 @@ use crate::tables::{CompactRowCheck, require_min_compact_row_len};
 use alloy_primitives::aliases::U232;
 use bytes::Buf as _;
 use irys_types::{
-    Base64, ChunkKey, Compact, DataCommitment, DataTreeRoot, H256, IrysAddress, TxChunkOffset,
-    UnixTimestamp, partition::PartitionHash,
+    Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataTreeRoot, H256, IrysAddress,
+    TxChunkOffset, UnixTimestamp, partition::PartitionHash,
 };
 use reth_db::DatabaseError;
 use reth_db::table::{Decode, Encode};
@@ -208,6 +208,8 @@ pub struct CachedChunkIndexEntry {
 pub struct CachedChunkIndexMetadata {
     /// Key of the body in `CachedChunks`: `chunk_key(data_commitment, chunk index)`.
     pub chunk_key: ChunkKey,
+    /// Hash of the proof bytes, retained so chunk announcements stay metadata-only.
+    pub chunk_path_hash: ChunkPathHash,
     /// Last time this index entry was updated
     pub updated_at: UnixTimestamp,
 }

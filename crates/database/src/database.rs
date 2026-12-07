@@ -1309,6 +1309,7 @@ pub fn cache_chunk_verified(
         index: chunk.tx_offset,
         meta: CachedChunkIndexMetadata {
             chunk_key,
+            chunk_path_hash: chunk.chunk_path_hash(),
             updated_at: UnixTimestamp::now()
                 .map_err(|e| eyre::eyre!("Failed to get current timestamp: {}", e))?,
         },
@@ -1421,13 +1422,14 @@ pub fn cached_chunk_announcement(
         );
         return Ok(None);
     }
-    if cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)?.is_none() {
+    let Some(meta) = cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)? else {
         return Ok(None);
-    }
+    };
     Ok(Some(irys_types::gossip::v2::ChunkAnnouncement {
         data_tree_root: cached_data_root.data_tree_root,
         data_size: cached_data_root.data_size,
         tx_offset,
+        chunk_path_hash: meta.chunk_path_hash,
     }))
 }
 
@@ -4082,6 +4084,7 @@ mod tests {
                         index: offset(index),
                         meta: CachedChunkIndexMetadata {
                             chunk_key: chunk_key(index),
+                            chunk_path_hash: chunk_key(index).0,
                             updated_at: UnixTimestamp::from_secs(updated_at),
                         },
                     },
@@ -4349,6 +4352,7 @@ mod tests {
             assert_eq!(ann.data_tree_root, data_tree_root);
             assert_eq!(ann.data_size, data_size);
             assert_eq!(ann.tx_offset, TxChunkOffset::from(0_u32));
+            assert_eq!(ann.chunk_path_hash, chunk0.chunk_path_hash());
 
             // Miss 1: no CachedDataRoots row.
             assert!(
@@ -4438,6 +4442,7 @@ mod tests {
                     index: TxChunkOffset::from(0_u32),
                     meta: CachedChunkIndexMetadata {
                         chunk_key: index_only_key,
+                        chunk_path_hash: H256::random(),
                         updated_at: UnixTimestamp::from_secs(1),
                     },
                 },
