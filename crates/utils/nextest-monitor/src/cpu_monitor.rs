@@ -117,7 +117,9 @@ mod platform {
             let (last_busy, last_total) = std::mem::replace(&mut self.last_ticks, current)?;
             let (busy, total) = current?;
             let total_delta = total.saturating_sub(last_total);
-            (total_delta > 0).then(|| busy.saturating_sub(last_busy) as f64 / total_delta as f64)
+            // Aggregate idle can move backward (e.g. CPU hotplug): keep the fraction in range.
+            (total_delta > 0)
+                .then(|| (busy.saturating_sub(last_busy) as f64 / total_delta as f64).min(1.0))
         }
     }
 

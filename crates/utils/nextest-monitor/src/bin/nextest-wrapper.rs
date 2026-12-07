@@ -284,8 +284,10 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
     let start_instant = Instant::now();
 
     let mut cpu_samples = Vec::new();
-    // (elapsed_ms, busy fraction of all host cores)
-    let mut host_samples: Vec<(u64, f64)> = Vec::new();
+    // (start_ms, end_ms, busy fraction of all host cores over that span)
+    let mut host_samples: Vec<(u64, u64, f64)> = Vec::new();
+    // Each host read starts the span of the next sample, also when it fails.
+    let mut host_last_read_ms: u64 = 0;
     let mut memory_samples = Vec::new();
 
     // Skip RSS monitoring when heap profiling to avoid measuring heaptrack's overhead
@@ -406,10 +408,11 @@ fn run_with_monitoring(config: MonitorConfig<'_>) -> std::io::Result<i32> {
                             });
                         }
 
-                        if let Some(busy) =
-                            host_cpu_monitor.as_mut().and_then(HostCpuMonitor::sample)
-                        {
-                            host_samples.push((elapsed_ms, busy));
+                        if let Some(host_mon) = host_cpu_monitor.as_mut() {
+                            if let Some(busy) = host_mon.sample() {
+                                host_samples.push((host_last_read_ms, elapsed_ms, busy));
+                            }
+                            host_last_read_ms = elapsed_ms;
                         }
 
                         if let Some(ref mem_mon) = memory_monitor {
@@ -689,28 +692,27 @@ struct CalculatedHostStats {
     saturated_ms: u64,
 }
 
-/// Each sample is the host's busy fraction over the span that ends at its
-/// `elapsed_ms`; the last sample also covers the span until the test exits.
-/// `None` when the host was not sampled.
-fn calculate_host_stats(samples: &[(u64, f64)], duration_ms: u64) -> Option<CalculatedHostStats> {
-    let last = samples.last()?;
-    let elapsed_values: Vec<u64> = samples.iter().map(|&(ms, _)| ms).collect();
-    let deltas = sample_deltas(&elapsed_values);
+/// Each sample is the host's busy fraction over its `(start_ms, end_ms)` span. A span
+/// with no sample (a failed read) counts as not saturated. The last sample also covers
+/// the span until the test exits. `None` when the host was not sampled.
+fn calculate_host_stats(
+    samples: &[(u64, u64, f64)],
+    duration_ms: u64,
+) -> Option<CalculatedHostStats> {
+    let &(_, last_end_ms, last_busy) = samples.last()?;
     let saturated = |busy: f64| busy >= HOST_SATURATED_BUSY;
 
     let mut saturated_ms: u64 = samples
         .iter()
-        .zip(&deltas)
-        .filter(|((_, busy), _)| saturated(*busy))
-        .map(|(_, &d)| d)
+        .filter(|&&(_, _, busy)| saturated(busy))
+        .map(|&(start_ms, end_ms, _)| end_ms.saturating_sub(start_ms))
         .sum();
-    let final_delta = duration_ms.saturating_sub(deltas.iter().sum());
-    if saturated(last.1) {
-        saturated_ms += final_delta;
+    if saturated(last_busy) {
+        saturated_ms += duration_ms.saturating_sub(last_end_ms);
     }
 
     Some(CalculatedHostStats {
-        avg_cpu: samples.iter().map(|&(_, busy)| busy).sum::<f64>() / samples.len() as f64,
+        avg_cpu: samples.iter().map(|&(_, _, busy)| busy).sum::<f64>() / samples.len() as f64,
         saturated_ms,
     })
 }
@@ -976,12 +978,20 @@ mod tests {
 
     #[test]
     fn host_stats_weight_saturation_by_sample_span() {
-        // (elapsed_ms, busy fraction): 0-100 busy, 100-150 saturated, 150-300 saturated,
-        // and the last value covers 300-400 until exit.
-        let samples = [(100, 0.5), (150, 0.95), (300, 0.90)];
+        // (start_ms, end_ms, busy fraction): 0-100 busy, 100-150 saturated, 150-300
+        // saturated, and the last value covers 300-400 until exit.
+        let samples = [(0, 100, 0.5), (100, 150, 0.95), (150, 300, 0.90)];
         let stats = calculate_host_stats(&samples, 400).expect("host stats");
         assert_eq!(stats.saturated_ms, 50 + 150 + 100);
         assert!((stats.avg_cpu - (0.5 + 0.95 + 0.90) / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn host_stats_do_not_count_an_unmeasured_gap() {
+        // The reads at 60 and 110 ms gave no sample, so 10-110 ms is not measured.
+        let samples = [(0, 10, 0.1), (110, 160, 0.95), (160, 300, 0.1)];
+        let stats = calculate_host_stats(&samples, 300).expect("host stats");
+        assert_eq!(stats.saturated_ms, 50);
     }
 
     #[test]
