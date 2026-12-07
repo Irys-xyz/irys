@@ -1,4 +1,4 @@
-use super::ChunkIngressServiceInner;
+use super::{ChunkIngressMessage, ChunkIngressServiceInner};
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
@@ -27,13 +27,22 @@ pub struct IngressProofGenerationState {
 #[derive(Debug, Default)]
 struct IngressProofGenerationStateInner {
     active: HashSet<(DataCommitment, u32)>,
+    pending_checks: HashSet<(DataCommitment, u32)>,
+    chunk_ingress_sender: Option<tokio::sync::mpsc::UnboundedSender<Traced<ChunkIngressMessage>>>,
     retry_attempts: HashMap<DataCommitment, u8>,
     retry_scheduled: HashSet<DataCommitment>,
 }
 
 impl IngressProofGenerationState {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(
+        chunk_ingress_sender: tokio::sync::mpsc::UnboundedSender<Traced<ChunkIngressMessage>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(IngressProofGenerationStateInner {
+                chunk_ingress_sender: Some(chunk_ingress_sender),
+                ..Default::default()
+            })),
+        }
     }
 
     pub fn try_acquire(
@@ -48,6 +57,30 @@ impl IngressProofGenerationState {
             .active
             .insert((data_commitment, chunk_start));
         inserted.then(|| IngressProofGenerationLease {
+            state: self.clone(),
+            data_commitment,
+            chunk_start,
+        })
+    }
+
+    /// Acquires an upload-path lease or atomically records a recheck for the
+    /// lease holder. The record and active lease share one lock, so release
+    /// cannot pass between the failed acquisition and the recheck record.
+    pub(crate) fn try_acquire_or_record_pending_check(
+        &self,
+        data_commitment: DataCommitment,
+        chunk_start: u32,
+    ) -> Option<IngressProofGenerationLease> {
+        let mut inner = self
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        let key = (data_commitment, chunk_start);
+        if !inner.active.insert(key) {
+            inner.pending_checks.insert(key);
+            return None;
+        }
+        Some(IngressProofGenerationLease {
             state: self.clone(),
             data_commitment,
             chunk_start,
@@ -110,12 +143,36 @@ pub struct IngressProofGenerationLease {
 
 impl Drop for IngressProofGenerationLease {
     fn drop(&mut self) {
-        self.state
-            .inner
-            .write()
-            .expect("proof generation state lock poisoned")
-            .active
-            .remove(&(self.data_commitment, self.chunk_start));
+        let (pending_check, sender) = {
+            let mut inner = self
+                .state
+                .inner
+                .write()
+                .expect("proof generation state lock poisoned");
+            let key = (self.data_commitment, self.chunk_start);
+            inner.active.remove(&key);
+            let pending_check = inner.pending_checks.remove(&key);
+            (pending_check, inner.chunk_ingress_sender.clone())
+        };
+        if !pending_check {
+            return;
+        }
+        let Some(sender) = sender else {
+            warn!(
+                proof.data_commitment = ?self.data_commitment,
+                "Cannot schedule ingress-proof check without a chunk-ingress sender"
+            );
+            return;
+        };
+        if let Err(error) = sender.send_traced(
+            ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(vec![self.data_commitment]),
+        ) {
+            warn!(
+                proof.data_commitment = ?self.data_commitment,
+                ?error,
+                "Failed to schedule ingress-proof check after generation contention"
+            );
+        }
     }
 }
 
@@ -923,7 +980,7 @@ mod generation_state_tests {
 
     #[test]
     fn generation_lease_is_atomic_and_released_on_drop() {
-        let state = IngressProofGenerationState::new();
+        let state = IngressProofGenerationState::default();
         let data_commitment = H256::random();
 
         let lease = state
@@ -950,8 +1007,55 @@ mod generation_state_tests {
     }
 
     #[test]
+    fn contended_upload_check_is_sent_when_the_lease_is_released() {
+        let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
+        let data_commitment = DataCommitment(H256::random());
+
+        let lease = state
+            .try_acquire(data_commitment, 0)
+            .expect("first acquisition");
+        assert!(
+            state
+                .try_acquire_or_record_pending_check(data_commitment, 0)
+                .is_none()
+        );
+        drop(lease);
+
+        let (message, _) = receivers
+            .chunk_ingress
+            .try_recv()
+            .expect("lease release sends the pending check")
+            .into_parts();
+        assert!(matches!(
+            message,
+            ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(commitments)
+                if commitments == vec![data_commitment]
+        ));
+        assert!(
+            receivers.chunk_ingress.try_recv().is_err(),
+            "one release sends one check"
+        );
+    }
+
+    #[test]
+    fn uncontended_lease_release_does_not_send_a_check() {
+        let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
+        let data_commitment = DataCommitment(H256::random());
+
+        drop(
+            state
+                .try_acquire_or_record_pending_check(data_commitment, 0)
+                .expect("uncontended acquisition"),
+        );
+
+        assert!(receivers.chunk_ingress.try_recv().is_err());
+    }
+
+    #[test]
     fn generation_retries_are_bounded_and_coalesced() {
-        let state = IngressProofGenerationState::new();
+        let state = IngressProofGenerationState::default();
         let data_commitment = H256::random();
 
         assert_eq!(
@@ -1148,7 +1252,7 @@ mod unknown_anchor_tests {
                 ),
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
-            ingress_proof_generation_state: IngressProofGenerationState::new(),
+            ingress_proof_generation_state: IngressProofGenerationState::default(),
             http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
             ingress_address: config.irys_signer().address(),
         };
@@ -1358,7 +1462,7 @@ mod ingest_tests {
                 ),
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
-            ingress_proof_generation_state: IngressProofGenerationState::new(),
+            ingress_proof_generation_state: IngressProofGenerationState::default(),
             http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
             ingress_address,
         };

@@ -222,34 +222,43 @@ pub(super) fn held_ingress_leaves(
             address: local_address,
         };
         let mut cursor = tx.inner().cursor_dup_read::<CachedIngressLeaves>()?;
-        let mut walker = cursor.walk_dup(Some(key), None)?;
         let mut leaves = BTreeMap::new();
-        while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
-            if walked_key != key {
-                break;
+        if let Some(ranges) = load_ranges {
+            for &(start, end) in ranges {
+                eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
+                let mut walker = cursor.walk_dup(Some(key), Some(start))?;
+                while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
+                    let offset = u32::from(cached_leaf.tx_offset);
+                    if walked_key != key || offset >= end {
+                        break;
+                    }
+                    let (_, max_byte_range) =
+                        expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
+                    leaves.insert(
+                        offset,
+                        generate_ingress_leaf_from_data_hash(
+                            cached_leaf.ingress_data_hash,
+                            max_byte_range,
+                        )?,
+                    );
+                }
             }
-            let offset = u32::from(cached_leaf.tx_offset);
-            if offset >= chunk_count {
-                break;
-            }
-            if load_ranges.is_some_and(|ranges| {
-                !ranges
-                    .iter()
-                    .any(|&(start, end)| start <= offset && offset < end)
-            }) {
-                continue;
-            }
-            let leaf = if load_ranges.is_some() {
-                let (_, max_byte_range) =
-                    expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
-                generate_ingress_leaf_from_data_hash(cached_leaf.ingress_data_hash, max_byte_range)?
-            } else {
-                IngressMerkleLeaf {
+        } else {
+            let mut walker = cursor.walk_dup(Some(key), None)?;
+            while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
+                if walked_key != key {
+                    break;
+                }
+                let offset = u32::from(cached_leaf.tx_offset);
+                if offset >= chunk_count {
+                    break;
+                }
+                let leaf = IngressMerkleLeaf {
                     id: H256::zero(),
                     max_byte_range: 0,
-                }
-            };
-            leaves.insert(offset, leaf);
+                };
+                leaves.insert(offset, leaf);
+            }
         }
         Ok(leaves)
     })?;
@@ -286,15 +295,26 @@ pub(super) fn held_ingress_leaves(
             if overlap_start >= overlap_end {
                 continue;
             }
-            for ledger_offset in overlap_start..overlap_end {
-                let raw_tx_offset = u32::try_from(ledger_offset - submit_start)?;
-                if load_ranges.is_some_and(|ranges| {
-                    !ranges
+            let ledger_ranges = load_ranges.map_or_else(
+                || vec![(overlap_start, overlap_end)],
+                |ranges| {
+                    ranges
                         .iter()
-                        .any(|&(start, end)| start <= raw_tx_offset && raw_tx_offset < end)
-                }) {
-                    continue;
-                }
+                        .filter_map(|&(range_start, range_end)| {
+                            let range_start = submit_start.checked_add(u64::from(range_start))?;
+                            let range_end = submit_start.checked_add(u64::from(range_end))?;
+                            let start = overlap_start.max(range_start);
+                            let end = overlap_end.min(range_end);
+                            (start < end).then_some((start, end))
+                        })
+                        .collect()
+                },
+            );
+            for ledger_offset in ledger_ranges
+                .into_iter()
+                .flat_map(|(start, end)| start..end)
+            {
+                let raw_tx_offset = u32::try_from(ledger_offset - submit_start)?;
                 if leaves.contains_key(&raw_tx_offset) {
                     continue;
                 }

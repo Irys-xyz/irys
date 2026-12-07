@@ -312,7 +312,7 @@ impl ChunkIngressServiceInner {
                 let chunk_size = self.config.consensus.chunk_size;
                 for data_commitment in data_commitments {
                     if let Err(e) =
-                        self.try_generate_ingress_proof_for_root(data_commitment, chunk_size)
+                        self.try_generate_ingress_proof_for_root(data_commitment, chunk_size, None)
                     {
                         warn!(
                             ?data_commitment,
@@ -520,9 +520,11 @@ impl ChunkIngressService {
                     .spawn_blocking(move || {
                         let chunk_size = retry_inner.config.consensus.chunk_size;
                         for data_commitment in retry_roots {
-                            if let Err(error) = retry_inner
-                                .try_generate_ingress_proof_for_root(data_commitment, chunk_size)
-                            {
+                            if let Err(error) = retry_inner.try_generate_ingress_proof_for_root(
+                                data_commitment,
+                                chunk_size,
+                                None,
+                            ) {
                                 warn!(
                                     %data_commitment,
                                     ?error,

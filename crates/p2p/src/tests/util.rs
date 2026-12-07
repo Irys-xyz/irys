@@ -416,7 +416,7 @@ impl GossipServiceTestFixture {
                     chunk_ingress_rx,
                     &config,
                     &service_senders,
-                    irys_actors::chunk_ingress_service::IngressProofGenerationState::new(),
+                    irys_actors::chunk_ingress_service::IngressProofGenerationState::default(),
                     tokio::runtime::Handle::current(),
                     task_executor.clone(),
                 );

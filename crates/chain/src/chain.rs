@@ -2002,7 +2002,9 @@ impl IrysNode {
         }
         let storage_modules_guard = StorageModulesReadGuard::new(storage_modules.clone());
         let ingress_proof_generation_state =
-            irys_actors::chunk_ingress_service::IngressProofGenerationState::default();
+            irys_actors::chunk_ingress_service::IngressProofGenerationState::new(
+                service_senders.chunk_ingress.clone(),
+            );
 
         // Provide storage modules guard to block migration service for partition recovery
         service_senders
