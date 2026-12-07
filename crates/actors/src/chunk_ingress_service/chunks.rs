@@ -25,6 +25,13 @@ use std::time::Instant;
 use tokio::sync::RwLock;
 use tracing::{Instrument as _, debug, error, info, info_span, instrument, warn};
 
+#[cfg(test)]
+thread_local! {
+    /// Optional barrier reached before each storage-module write attempt.
+    static MODULE_WRITE_BARRIER: std::cell::RefCell<Option<Arc<tokio::sync::Barrier>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// CDR-only ingress-proof eligibility gate, factored out so the contract is
 /// unit-testable without standing up the full service.  Returns `true` iff
 /// the caller should short-circuit `try_generate_ingress_proof_for_root`.
@@ -128,6 +135,10 @@ async fn write_chunk_to_assigned_modules(
                 observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         });
+        #[cfg(test)]
+        if let Some(barrier) = MODULE_WRITE_BARRIER.with(|barrier| barrier.borrow().clone()) {
+            barrier.wait().await;
+        }
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
             Ok(offsets) => offsets,
             Err(error) => {
@@ -336,13 +347,14 @@ async fn remember_after_module_writes(
 ) -> Result<(), ChunkIngressError> {
     match write_result {
         Err(error) => {
-            // The ingress leaf is already written, so a key left over from an
-            // earlier upload of the same data would make a retry skip this chunk.
+            // A concurrent copy can insert the key after this ingest's
+            // duplicate check. Do not let it hide this failed module write
+            // from a retry.
             recent_valid_chunks.write().await.pop(&recent_chunk);
             return Err(error);
         }
-        // A key left over from an earlier upload of the same data would also
-        // stop the occupying sender's retry, so it is removed here too.
+        // A concurrently inserted key would also stop the occupying sender's
+        // retry, so it is removed here too.
         Ok(ModuleWriteOutcome::InFlight) => {
             recent_valid_chunks.write().await.pop(&recent_chunk);
         }
@@ -742,12 +754,19 @@ impl ChunkIngressServiceInner {
 
         drop(_fetch_size_span);
 
-        // Early exit if we've already processed this chunk under the current
-        // cache row: a recent key, the row and this node's leaf. A stale key
-        // (its row was pruned) does not skip: a later upload of the same data
-        // needs its body cached and its leaf written, whether its header
-        // comes before its chunks or after.
-        if processed_under_current_row {
+        // A stale key must stop being visible before verification and the
+        // cache write. Otherwise a concurrent copy can pair the stale key
+        // with the leaf written below and return before the module write.
+        if recent_key_hit && !processed_under_current_row {
+            self.recent_valid_chunks.write().await.pop(&chunk_key);
+        }
+
+        // Recheck the key because another task may have sampled it just
+        // before the stale-key removal above, then observed the new leaf.
+        // The early return is valid only while the key still records a
+        // completed full path under this row.
+        if processed_under_current_row && self.recent_valid_chunks.read().await.contains(&chunk_key)
+        {
             debug!(
                 "Chunk {} already processed recently, skipping re-gossip",
                 &chunk_key
@@ -1619,6 +1638,19 @@ mod tests {
     use irys_types::DataTreeRoot;
     use irys_types::TxChunkOffset;
     use irys_types::UnixTimestamp;
+
+    async fn wait_for_module_write_attempts(
+        observer: &std::sync::atomic::AtomicUsize,
+        expected: usize,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while observer.load(std::sync::atomic::Ordering::Relaxed) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("module write attempts did not reach the test barrier");
+    }
 
     /// Build a `CachedDataRoot` with explicit gate-relevant fields.
     fn cdr_gate_fixture(
@@ -2937,6 +2969,98 @@ mod tests {
             );
             Ok(())
         })?;
+        Ok(())
+    }
+
+    /// A key can outlive the cache row and leaf from an earlier upload. Once
+    /// a new row exists, the first copy clears that key before processing, so
+    /// a concurrent copy cannot use the first copy's new leaf as a duplicate
+    /// shortcut while both module writes are held.
+    #[tokio::test]
+    async fn stale_recent_key_does_not_ack_a_concurrent_copy_before_module_writes()
+    -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-stale-key-concurrent")
+            .build();
+        let (mut inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
+        inner.chunk_data_writer = super::super::chunk_data_writer::ChunkDataWriter::spawn(
+            inner.irys_db.clone(),
+            inner.config.irys_signer().address(),
+            inner.config.data_tree_geometry(),
+            8,
+            &tokio::runtime::Handle::current(),
+        );
+        let (_storage_module, data, data_root, proofs) =
+            place_upload_without_cache_row(&mut inner)?;
+        let chunk = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        insert_cached_data_root(&inner.irys_db, data_root, 64);
+        inner.recent_valid_chunks.write().await.put(chunk_key, ());
+
+        let module_write_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let module_write_barrier = Arc::new(tokio::sync::Barrier::new(3));
+        MODULE_WRITE_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = Some(Arc::clone(&module_write_attempts));
+        });
+        MODULE_WRITE_BARRIER.with(|barrier| {
+            *barrier.borrow_mut() = Some(Arc::clone(&module_write_barrier));
+        });
+
+        let inner = Arc::new(inner);
+        let first_inner = Arc::clone(&inner);
+        let first_chunk = chunk.clone();
+        let first = tokio::spawn(async move {
+            first_inner
+                .handle_chunk_ingress_message(
+                    first_chunk,
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    ModuleWritePolicy::Await,
+                )
+                .await
+        });
+        wait_for_module_write_attempts(&module_write_attempts, 1).await;
+        assert!(
+            !inner.recent_valid_chunks.read().await.contains(&chunk_key),
+            "the stale key is removed before the first module write"
+        );
+
+        let second_inner = Arc::clone(&inner);
+        let second = tokio::spawn(async move {
+            second_inner
+                .handle_chunk_ingress_message(
+                    chunk,
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    ModuleWritePolicy::Await,
+                )
+                .await
+        });
+        wait_for_module_write_attempts(&module_write_attempts, 2).await;
+        assert!(
+            !second.is_finished(),
+            "the concurrent copy must not return through the recent-key shortcut"
+        );
+
+        module_write_barrier.wait().await;
+        MODULE_WRITE_BARRIER.with(|barrier| *barrier.borrow_mut() = None);
+        MODULE_WRITE_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+        first.await.expect("first ingress task")?;
+        second.await.expect("second ingress task")?;
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_ok(),
+            "the first copy completes the post-write path"
+        );
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_ok(),
+            "the concurrent copy also completes the post-write path"
+        );
         Ok(())
     }
 
