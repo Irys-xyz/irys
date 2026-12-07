@@ -170,6 +170,95 @@ enum ModuleWrites {
     InFlight,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ValidatedChunk {
+    chunk_length: u64,
+    expected_maximum_byte_range: u64,
+    is_rightmost_chunk: bool,
+}
+
+fn validate_chunk_proof(
+    chunk: &UnpackedChunk,
+    layout_data_size: u64,
+    chunk_size: u64,
+    data_size_confirmed: bool,
+) -> Result<ValidatedChunk, ChunkIngressError> {
+    if layout_data_size == 0 {
+        error!(
+            "Error: {:?}. Invalid data_size for data_root: {:?}. got 0 bytes",
+            CriticalChunkIngressError::InvalidDataSize,
+            chunk.data_root,
+        );
+        return Err(CriticalChunkIngressError::InvalidDataSize.into());
+    }
+
+    let (expected_min_byte_range, expected_max_byte_range) =
+        expected_chunk_byte_range(chunk.tx_offset, layout_data_size, chunk_size)
+            .map_err(|error| CriticalChunkIngressError::InvalidOffset(error.to_string()))?;
+    let target_offset = u128::from(expected_max_byte_range - 1);
+
+    info!(
+        "chunk_offset:{} data_size:{} offset:{}",
+        chunk.tx_offset, chunk.data_size, target_offset
+    );
+
+    let path_result = validate_path(chunk.data_root.0, &chunk.data_path, target_offset)
+        .map_err(|_| CriticalChunkIngressError::InvalidProof)
+        .inspect_err(|error| error!("error validating path: {:?}", error))?;
+
+    let chunk_len = u64::try_from(chunk.bytes.len())
+        .map_err(|_| CriticalChunkIngressError::InvalidChunkSize)?;
+
+    let expected_chunk_len = expected_max_byte_range - expected_min_byte_range;
+    if chunk_len != expected_chunk_len {
+        error!(
+            "Chunk has wrong size: tx_offset {} chunk_len {} expected {}",
+            chunk.tx_offset, chunk_len, expected_chunk_len
+        );
+        // Without a confirmed size the expected length comes from the chunk's own
+        // claim, so the sender is not provably at fault.
+        return Err(if data_size_confirmed {
+            CriticalChunkIngressError::InvalidChunkSize.into()
+        } else {
+            AdvisoryChunkIngressError::UnconfirmedChunkSizeMismatch.into()
+        });
+    }
+
+    let is_last_chunk = expected_max_byte_range == layout_data_size;
+    validate_path_byte_range(
+        &path_result,
+        (expected_min_byte_range, expected_max_byte_range),
+    )
+    .map_err(|error| CriticalChunkIngressError::InvalidOffset(error.to_string()))?;
+
+    // Once the layout is confirmed, Merkle rightmost status must agree
+    // with the transaction position. Before confirmation, a full prefix
+    // chunk may validly belong to a larger root than an incorrect header
+    // claims; accepting it preserves overlapping-data-root recovery while
+    // the genuinely rightmost path remains the only size authority.
+    if data_size_confirmed && path_result.is_rightmost_chunk != is_last_chunk {
+        return Err(CriticalChunkIngressError::InvalidOffset(
+            "data path rightmost status does not match the confirmed chunk position".to_string(),
+        )
+        .into());
+    }
+
+    let hash_256 = hash_sha256(&chunk.bytes.0);
+    if path_result.leaf_hash != hash_256 {
+        warn!(
+            "{:?}: leaf_hash does not match hashed chunk_bytes",
+            CriticalChunkIngressError::InvalidDataHash,
+        );
+        return Err(CriticalChunkIngressError::InvalidDataHash.into());
+    }
+
+    Ok(ValidatedChunk {
+        chunk_length: chunk_len,
+        expected_maximum_byte_range: expected_max_byte_range,
+        is_rightmost_chunk: path_result.is_rightmost_chunk,
+    })
+}
+
 async fn write_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
@@ -813,6 +902,10 @@ impl ChunkIngressServiceInner {
                 // We don't have a data_root for this chunk but possibly the transaction containing this
                 // chunks data_root will arrive soon. Park it in the pending chunks LRU cache until it does.
                 self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+                // A drained chunk was validated before its original park.
+                if role == PendingDrainRole::External {
+                    validate_chunk_proof(chunk.as_ref(), chunk.data_size, chunk_size, false)?;
+                }
 
                 let preheader_chunks_per_item = std::cmp::min(
                     max_chunks_per_item,
@@ -867,9 +960,12 @@ impl ChunkIngressServiceInner {
                 // Park the chunk for the time being — same TOCTOU as the
                 // pre-header path if ProcessPendingChunks runs before this put.
                 // Same cap as that path: `put` would LRU-evict an accepted sibling.
-                // Same body, proof, and offset bounds: this branch returns
-                // before those fields are checked.
+                // Validate against the claimed layout before retaining it.
                 self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+                // A drained chunk was validated before its original park.
+                if role == PendingDrainRole::External {
+                    validate_chunk_proof(chunk.as_ref(), chunk.data_size, chunk_size, false)?;
+                }
                 let data_root = chunk.data_root;
                 let claimed_size = chunk.data_size;
                 let tx_offset = chunk.tx_offset;
@@ -916,40 +1012,13 @@ impl ChunkIngressServiceInner {
         } else {
             chunk.data_size
         };
-        if layout_data_size == 0 {
-            error!(
-                "Error: {:?}. Invalid data_size for data_root: {:?}. got 0 bytes",
-                CriticalChunkIngressError::InvalidDataSize,
-                chunk.data_root,
-            );
-            return Err(CriticalChunkIngressError::InvalidDataSize.into());
-        }
-
-        let (expected_min_byte_range, expected_max_byte_range) =
-            expected_chunk_byte_range(chunk.tx_offset, layout_data_size, chunk_size)
-                .map_err(|error| CriticalChunkIngressError::InvalidOffset(error.to_string()))?;
-        let target_offset = u128::from(expected_max_byte_range - 1);
-        let root_hash = chunk.data_root.0;
-        let path_buff = &chunk.data_path;
-
-        info!(
-            "chunk_offset:{} data_size:{} offset:{}",
-            chunk.tx_offset, chunk.data_size, target_offset
-        );
-
         let validation_start = Instant::now();
-        let path_result = match validate_path(root_hash, path_buff, target_offset)
-            .map_err(|_| CriticalChunkIngressError::InvalidProof)
-        {
-            Err(e) => {
-                error!("error validating path: {:?}", e);
-                return Err(e.into());
-            }
-            Ok(v) => v,
-        };
-
-        let chunk_len = u64::try_from(chunk.bytes.len())
-            .map_err(|_| CriticalChunkIngressError::InvalidChunkSize)?;
+        let validated = validate_chunk_proof(
+            chunk.as_ref(),
+            layout_data_size,
+            chunk_size,
+            data_size_confirmed,
+        )?;
 
         // TODO: Mark the data_root as invalid if the chunk is an incorrect size
         // Someone may have created a data_root that seemed valid, but if the
@@ -957,60 +1026,15 @@ impl ChunkIngressServiceInner {
         // consensus size, then the data_root is actually invalid and no future
         // chunks from that data_root should be ingressed.
 
-        let expected_chunk_len = expected_max_byte_range - expected_min_byte_range;
-        if chunk_len != expected_chunk_len {
-            error!(
-                "Chunk has wrong size: tx_offset {} chunk_len {} expected {}",
-                chunk.tx_offset, chunk_len, expected_chunk_len
-            );
-            // Without a confirmed size the expected length comes from the chunk's own
-            // claim, so the sender is not provably at fault.
-            return Err(if data_size_confirmed {
-                CriticalChunkIngressError::InvalidChunkSize.into()
-            } else {
-                AdvisoryChunkIngressError::UnconfirmedChunkSizeMismatch.into()
-            });
-        }
-
-        let is_last_chunk = expected_max_byte_range == layout_data_size;
-        validate_path_byte_range(
-            &path_result,
-            (expected_min_byte_range, expected_max_byte_range),
-        )
-        .map_err(|error| CriticalChunkIngressError::InvalidOffset(error.to_string()))?;
-
-        // Once the layout is confirmed, Merkle rightmost status must agree
-        // with the transaction position. Before confirmation, a full prefix
-        // chunk may validly belong to a larger root than an incorrect header
-        // claims; accepting it preserves overlapping-data-root recovery while
-        // the genuinely rightmost path remains the only size authority.
-        if data_size_confirmed && path_result.is_rightmost_chunk != is_last_chunk {
-            return Err(CriticalChunkIngressError::InvalidOffset(
-                "data path rightmost status does not match the confirmed chunk position"
-                    .to_string(),
-            )
-            .into());
-        }
-
-        // Check that the leaf hash on the data_path matches the chunk_hash
-        let hash_256 = hash_sha256(&chunk.bytes.0);
-        if path_result.leaf_hash != hash_256 {
-            warn!(
-                "{:?}: leaf_hash does not match hashed chunk_bytes",
-                CriticalChunkIngressError::InvalidDataHash,
-            );
-            return Err(CriticalChunkIngressError::InvalidDataHash.into());
-        }
-
         // A rightmost path attests the declared data size only after its exact
         // range and body have both been validated.
-        if path_result.is_rightmost_chunk {
+        if validated.is_rightmost_chunk {
             self.irys_db
                 .update_cache_eyre(|db_tx| {
                     confirm_data_size_for_data_root(
                         db_tx,
                         &chunk.data_root,
-                        expected_max_byte_range,
+                        validated.expected_maximum_byte_range,
                     )
                 })
                 .map_err(|error| {
@@ -1069,7 +1093,7 @@ impl ChunkIngressServiceInner {
             return Err(CriticalChunkIngressError::DatabaseError.into());
         }
 
-        record_chunk_ingested(chunk_len);
+        record_chunk_ingested(validated.chunk_length);
 
         // Write chunk to storage modules that have writeable offsets for this chunk.
         // Note: get_writeable_offsets() only returns offsets within the data_size
@@ -1100,8 +1124,8 @@ impl ChunkIngressServiceInner {
         // A rightmost path just confirmed `expected_max_byte_range`. Every
         // other path leaves the cached root size unchanged. That is the size
         // a later fetch will serve, not the field on the ingress claim.
-        let served_data_size = if path_result.is_rightmost_chunk {
-            expected_max_byte_range
+        let served_data_size = if validated.is_rightmost_chunk {
+            validated.expected_maximum_byte_range
         } else {
             data_size
         };
@@ -2339,11 +2363,12 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x44; 32]);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32], vec![2_u8; 32]]);
+        let data_root = chunks[0].data_root;
         insert_unconfirmed_cdr(&inner.irys_db, data_root, 32);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        inner.pending_chunks.write().await.put(chunks[0].clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
-        let incoming = chunk_with(data_root, 1, 0xAB, CLAIMED_DATA_SIZE);
+        let incoming = chunks[1].clone();
 
         inner
             .handle_chunk_ingress_message(
@@ -2375,7 +2400,7 @@ mod tests {
                     .expect("popped offset 0")
                     .bytes
                     .0,
-                vec![0]
+                vec![0_u8; 32]
             );
             assert_eq!(
                 parked
@@ -2383,7 +2408,7 @@ mod tests {
                     .expect("arrived claim")
                     .bytes
                     .0,
-                vec![0xAB]
+                vec![1_u8; 32]
             );
         }
         expect_delayed_redrain(&mut receivers, data_root).await;
@@ -2409,10 +2434,15 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x55; 32]);
-        park_offsets(&inner, data_root, 0..cap as u32).await;
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32], vec![2_u8; 32]]);
+        let data_root = chunks[0].data_root;
+        {
+            let mut pending = inner.pending_chunks.write().await;
+            pending.put(chunks[0].clone());
+            pending.put(chunks[1].clone());
+        }
         let (popped, _ticket) = pop_for_drain(&inner, data_root).await;
-        let incoming = chunk_with(data_root, cap as u32, 0xAB, CLAIMED_DATA_SIZE);
+        let incoming = chunks[2].clone();
 
         let err = inner
             .handle_chunk_ingress_message(
@@ -2446,7 +2476,7 @@ mod tests {
                     .expect("popped offset 0")
                     .bytes
                     .0,
-                vec![0]
+                vec![0_u8; 32]
             );
             assert!(parked.peek(&TxChunkOffset::from(1)).is_some());
             assert!(
@@ -2486,15 +2516,12 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x5A; 32]);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        let chunk = valid_single_chunk(vec![0_u8; 32]);
+        let data_root = chunk.data_root;
+        inner.pending_chunks.write().await.put(chunk.clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
         inner
-            .handle_chunk_ingress_message(
-                chunk_with(data_root, 0, 0xAB, CLAIMED_DATA_SIZE),
-                ChunkBroadcastMode::Push,
-                ModuleWritePolicy::Await,
-            )
+            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
             .await
             .expect("the same offset parks while the root is draining");
 
@@ -2511,7 +2538,7 @@ mod tests {
                     .expect("popped bytes replace the arrival")
                     .bytes
                     .0,
-                vec![0]
+                vec![0_u8; 32]
             );
         }
         expect_delayed_redrain(&mut receivers, data_root).await;
@@ -2528,12 +2555,13 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xC1; 32]);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32]]);
+        let data_root = chunks[0].data_root;
+        inner.pending_chunks.write().await.put(chunks[0].clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
         inner
             .handle_chunk_ingress_message(
-                chunk_with(data_root, 1, 1, CLAIMED_DATA_SIZE),
+                chunks[1].clone(),
                 ChunkBroadcastMode::Push,
                 ModuleWritePolicy::Await,
             )
@@ -2609,6 +2637,110 @@ mod tests {
             .await
             .expect("canonical chunk is accepted");
         assert!(inner.pending_chunks.read().await.get(&data_root).is_some());
+    }
+
+    #[tokio::test]
+    async fn preheader_chunk_with_invalid_proof_is_rejected_and_not_parked() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-preheader-invalid-proof")
+            .build();
+        let (inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let mut chunk = valid_single_chunk(vec![5_u8; 32]);
+        chunk.data_root = H256([0xA5; 32]);
+        let data_root = chunk.data_root;
+
+        let error = inner
+            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
+            .await
+            .expect_err("a proof for another root must be rejected");
+
+        assert!(matches!(
+            error,
+            ChunkIngressError::Critical(CriticalChunkIngressError::InvalidProof)
+        ));
+        assert!(inner.pending_chunks.read().await.get(&data_root).is_none());
+    }
+
+    #[tokio::test]
+    async fn valid_preheader_chunk_parks() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-preheader-valid")
+            .build();
+        let (inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![6_u8; 32]);
+        let data_root = chunk.data_root;
+        let tx_offset = chunk.tx_offset;
+
+        inner
+            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
+            .await
+            .expect("a valid chunk should park while its header is missing");
+
+        let pending = inner.pending_chunks.read().await;
+        assert!(
+            pending
+                .get(&data_root)
+                .and_then(|chunks| chunks.peek(&tx_offset))
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn junk_cannot_replace_honest_preheader_chunk() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-preheader-replacement")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        inner.chunk_data_writer = super::super::chunk_data_writer::ChunkDataWriter::spawn(
+            inner.irys_db.clone(),
+            inner.config.irys_signer().address(),
+            8,
+            &tokio::runtime::Handle::current(),
+        );
+        let honest = valid_single_chunk(vec![7_u8; 32]);
+        let data_root = honest.data_root;
+        let tx_offset = honest.tx_offset;
+
+        inner
+            .handle_chunk_ingress_message(
+                honest.clone(),
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("the honest chunk should park");
+
+        let mut junk = honest.clone();
+        junk.bytes.0[0] ^= 0xFF;
+        let error = inner
+            .handle_chunk_ingress_message(junk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
+            .await
+            .expect_err("bytes that do not match the proof must be rejected");
+        assert!(matches!(
+            error,
+            ChunkIngressError::Critical(CriticalChunkIngressError::InvalidDataHash)
+        ));
+        {
+            let pending = inner.pending_chunks.read().await;
+            let parked = pending
+                .get(&data_root)
+                .and_then(|chunks| chunks.peek(&tx_offset))
+                .expect("the honest chunk remains parked");
+            assert_eq!(parked.bytes, honest.bytes);
+        }
+
+        insert_unconfirmed_cdr(&inner.irys_db, data_root, honest.data_size);
+        inner.process_pending_chunks_for_root(data_root).await;
+
+        assert!(inner.pending_chunks.read().await.get(&data_root).is_none());
+        let stored = inner
+            .irys_db
+            .view_cache_eyre(|transaction| {
+                irys_database::cached_unpacked_chunk(transaction, data_root, tx_offset, 32)
+            })
+            .expect("read cached chunk")
+            .expect("the honest chunk should be stored after the header arrives");
+        assert_eq!(stored.bytes, honest.bytes);
     }
 
     /// The header can commit while the storage-module scan runs. The second
@@ -2768,14 +2900,20 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xA7; 32]);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        let chunks = valid_chunks(vec![
+            vec![0_u8; 32],
+            vec![1_u8; 32],
+            vec![2_u8; 32],
+            vec![3_u8; 32],
+        ]);
+        let data_root = chunks[0].data_root;
+        inner.pending_chunks.write().await.put(chunks[0].clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
 
         for offset in [1_u32, 2] {
             inner
                 .handle_chunk_ingress_message(
-                    chunk_with(data_root, offset, offset as u8, CLAIMED_DATA_SIZE),
+                    chunks[offset as usize].clone(),
                     ChunkBroadcastMode::Push,
                     ModuleWritePolicy::Await,
                 )
@@ -2813,7 +2951,7 @@ mod tests {
                     .expect("popped offset")
                     .bytes
                     .0,
-                vec![0]
+                vec![0_u8; 32]
             );
             assert!(parked.peek(&TxChunkOffset::from(1)).is_some());
             assert!(parked.peek(&TxChunkOffset::from(2)).is_some());
@@ -2832,7 +2970,7 @@ mod tests {
 
         inner
             .handle_chunk_ingress_message(
-                chunk_with(data_root, 3, 3, 128),
+                chunks[3].clone(),
                 ChunkBroadcastMode::Push,
                 ModuleWritePolicy::Await,
             )
@@ -2858,10 +2996,15 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x66; 32]);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32]]);
+        let data_root = chunks[0].data_root;
         insert_unconfirmed_cdr(&inner.irys_db, data_root, 32);
-        park_offsets(&inner, data_root, 0..=1).await;
-        let popped = chunk_with(data_root, 0, 0xAB, CLAIMED_DATA_SIZE);
+        {
+            let mut pending = inner.pending_chunks.write().await;
+            pending.put(chunks[0].clone());
+            pending.put(chunks[1].clone());
+        }
+        let popped = chunks[0].clone();
 
         inner.finish_pending_drain(data_root, vec![popped]).await;
 
@@ -2878,7 +3021,7 @@ mod tests {
                 .expect("offset 0 replaced")
                 .bytes
                 .0,
-            vec![0xAB],
+            vec![0_u8; 32],
             "the popped chunk replaces the re-parked copy of the same offset"
         );
         assert_eq!(
@@ -2887,7 +3030,7 @@ mod tests {
                 .expect("sibling stays")
                 .bytes
                 .0,
-            vec![1]
+            vec![1_u8; 32]
         );
         drop(pending);
         // Replacing an offset that is already parked makes no progress.
@@ -2904,23 +3047,24 @@ mod tests {
             .prefix("ingress-cap-ceiling")
             .build();
         let cap = 2_usize;
-        // chunk_size in the test config is 32. 224 bytes covers offsets 0..=6.
-        let data_size = 224_u64;
+        // chunk_size in the test config is 32. Seven chunks cover offsets 0..=6.
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x77; 32]);
+        let chunks = valid_chunks(
+            (0_u8..=6)
+                .map(|offset| vec![offset; 32])
+                .collect::<Vec<_>>(),
+        );
+        let data_root = chunks[0].data_root;
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 0..cap as u32 {
-                pending.put(chunk_with(data_root, offset, offset as u8, data_size));
+                pending.put(chunks[offset as usize].clone());
             }
         }
 
         for offset in cap as u32..=6 {
             inner
-                .finish_pending_drain(
-                    data_root,
-                    vec![chunk_with(data_root, offset, offset as u8, data_size)],
-                )
+                .finish_pending_drain(data_root, vec![chunks[offset as usize].clone()])
                 .await;
         }
 
@@ -2937,7 +3081,7 @@ mod tests {
                 .expect("accepted offset 0 stays")
                 .bytes
                 .0,
-            vec![0]
+            vec![0_u8; 32]
         );
         assert_eq!(
             parked
@@ -2945,7 +3089,7 @@ mod tests {
                 .expect("accepted offset 1 stays")
                 .bytes
                 .0,
-            vec![1]
+            vec![1_u8; 32]
         );
         for offset in cap as u32..=6 {
             assert!(
@@ -2968,21 +3112,22 @@ mod tests {
         let cap = 2_usize;
         let extra = 3_usize;
         let total = cap + extra;
-        let data_size = 224_u64;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x79; 32]);
+        let chunks = valid_chunks(
+            (0..total)
+                .map(|offset| vec![offset as u8; 32])
+                .collect::<Vec<_>>(),
+        );
+        let data_root = chunks[0].data_root;
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 0..cap as u32 {
-                pending.put(chunk_with(data_root, offset, offset as u8, data_size));
+                pending.put(chunks[offset as usize].clone());
             }
             let cache = pending.get_mut(&data_root).expect("root parked");
             cache.resize(std::num::NonZeroUsize::new(total).expect("over-cap size"));
             for offset in cap as u32..total as u32 {
-                cache.put(
-                    TxChunkOffset::from(offset),
-                    chunk_with(data_root, offset, offset as u8, data_size),
-                );
+                cache.put(TxChunkOffset::from(offset), chunks[offset as usize].clone());
             }
         }
 
@@ -2999,7 +3144,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("offset {offset} dropped"))
                         .bytes
                         .0,
-                    vec![offset as u8]
+                    vec![offset as u8; 32]
                 );
             }
         }
@@ -3024,20 +3169,20 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x88; 32]);
+        let chunks = valid_chunks(
+            (0_u8..=3)
+                .map(|offset| vec![offset; 32])
+                .collect::<Vec<_>>(),
+        );
+        let data_root = chunks[0].data_root;
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 0..cap as u32 {
-                pending.put(chunk_with(
-                    data_root,
-                    offset,
-                    offset as u8,
-                    CLAIMED_DATA_SIZE,
-                ));
+                pending.put(chunks[offset as usize].clone());
             }
             let cache = pending.get_mut(&data_root).expect("root parked");
             cache.resize(std::num::NonZeroUsize::new(cap + 1).expect("room for the reject"));
-            let mut oversized = chunk_with(data_root, 3, 0x03, CLAIMED_DATA_SIZE);
+            let mut oversized = chunks[3].clone();
             oversized.bytes = vec![1_u8; 33].into();
             cache.put(TxChunkOffset::from(3), oversized);
         }
@@ -3057,7 +3202,7 @@ mod tests {
                 .expect("offset 0 restored")
                 .bytes
                 .0,
-            vec![0]
+            vec![0_u8; 32]
         );
         assert_eq!(
             parked
@@ -3065,7 +3210,7 @@ mod tests {
                 .expect("offset 1 restored")
                 .bytes
                 .0,
-            vec![1]
+            vec![1_u8; 32]
         );
         drop(pending);
         expect_no_redrain(&mut receivers).await;
@@ -3081,12 +3226,10 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x46; 32]);
-        // `chunk_path_hash` is the data_path hash. The two chunks need different
-        // paths or both hit `recent_valid_chunks`.
-        let mut seen = chunk_with(data_root, 0, 0, CLAIMED_DATA_SIZE);
-        seen.data_path = vec![9_u8, 9, 9].into();
-        let other = chunk_with(data_root, 1, 1, CLAIMED_DATA_SIZE);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32]]);
+        let data_root = chunks[0].data_root;
+        let seen = chunks[0].clone();
+        let other = chunks[1].clone();
         {
             let mut pending = inner.pending_chunks.write().await;
             pending.put(seen.clone());
@@ -3113,7 +3256,7 @@ mod tests {
                     .expect("cap sibling stays")
                     .bytes
                     .0,
-                vec![1]
+                vec![1_u8; 32]
             );
             assert_eq!(parked.len(), 1);
         }
@@ -3140,8 +3283,13 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x99; 32]);
-        park_offsets(&inner, data_root, 0..cap as u32).await;
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32]]);
+        let data_root = chunks[0].data_root;
+        {
+            let mut pending = inner.pending_chunks.write().await;
+            pending.put(chunks[0].clone());
+            pending.put(chunks[1].clone());
+        }
 
         inner.process_pending_chunks_for_root(data_root).await;
 
@@ -3154,7 +3302,7 @@ mod tests {
                 .expect("offset 0")
                 .bytes
                 .0,
-            vec![0]
+            vec![0_u8; 32]
         );
         assert_eq!(
             parked
@@ -3162,7 +3310,7 @@ mod tests {
                 .expect("offset 1")
                 .bytes
                 .0,
-            vec![1]
+            vec![1_u8; 32]
         );
         drop(pending);
         expect_no_redrain(&mut receivers).await;
@@ -3176,9 +3324,10 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xAA; 32]);
-        park_offsets(&inner, data_root, [1_u32]).await;
-        let popped = chunk_with(data_root, 0, 0xAB, CLAIMED_DATA_SIZE);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32]]);
+        let data_root = chunks[0].data_root;
+        inner.pending_chunks.write().await.put(chunks[1].clone());
+        let popped = chunks[0].clone();
 
         inner.finish_pending_drain(data_root, vec![popped]).await;
 
@@ -3191,7 +3340,7 @@ mod tests {
                 .expect("popped chunk parks")
                 .bytes
                 .0,
-            vec![0xAB]
+            vec![0_u8; 32]
         );
         assert_eq!(
             parked
@@ -3199,7 +3348,7 @@ mod tests {
                 .expect("sibling")
                 .bytes
                 .0,
-            vec![1]
+            vec![1_u8; 32]
         );
         drop(pending);
         expect_no_redrain(&mut receivers).await;
@@ -3213,9 +3362,14 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xBB; 32]);
-        park_offsets(&inner, data_root, 0..cap as u32).await;
-        let incoming = chunk_with(data_root, 2, 0xAB, CLAIMED_DATA_SIZE);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32], vec![2_u8; 32]]);
+        let data_root = chunks[0].data_root;
+        {
+            let mut pending = inner.pending_chunks.write().await;
+            pending.put(chunks[0].clone());
+            pending.put(chunks[1].clone());
+        }
+        let incoming = chunks[2].clone();
 
         let err = inner
             .handle_chunk_ingress_message(
@@ -3242,7 +3396,7 @@ mod tests {
                 .expect("offset 0")
                 .bytes
                 .0,
-            vec![0]
+            vec![0_u8; 32]
         );
         assert_eq!(
             parked
@@ -3250,14 +3404,11 @@ mod tests {
                 .expect("offset 1")
                 .bytes
                 .0,
-            vec![1]
+            vec![1_u8; 32]
         );
         drop(pending);
         expect_no_redrain(&mut receivers).await;
     }
-
-    /// One chunk of the test config (`chunk_size` 32) is not enough for offsets 0..=2.
-    const CLAIMED_DATA_SIZE: u64 = 96;
 
     fn chunk_with(data_root: H256, offset: u32, byte: u8, data_size: u64) -> UnpackedChunk {
         UnpackedChunk {
@@ -3266,22 +3417,6 @@ mod tests {
             data_path: Default::default(),
             bytes: vec![byte].into(),
             tx_offset: TxChunkOffset::from(offset),
-        }
-    }
-
-    async fn park_offsets(
-        inner: &ChunkIngressServiceInner,
-        data_root: H256,
-        offsets: impl IntoIterator<Item = u32>,
-    ) {
-        let mut pending = inner.pending_chunks.write().await;
-        for offset in offsets {
-            pending.put(chunk_with(
-                data_root,
-                offset,
-                offset as u8,
-                CLAIMED_DATA_SIZE,
-            ));
         }
     }
 
@@ -3375,29 +3510,17 @@ mod tests {
             .prefix("ingress-claim-cap")
             .build();
         let (inner, _receivers) = test_ingress_inner(&tmp, 2, 2);
-        let data_root = H256([0x22; 32]);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32], vec![9_u8; 32]]);
+        let data_root = chunks[0].data_root;
         insert_unconfirmed_cdr(&inner.irys_db, data_root, 10);
         {
             let mut pending = inner.pending_chunks.write().await;
-            for offset in 0..2_u32 {
-                pending.put(UnpackedChunk {
-                    data_root,
-                    data_size: 20,
-                    data_path: Default::default(),
-                    bytes: vec![offset as u8].into(),
-                    tx_offset: TxChunkOffset::from(offset),
-                });
-            }
+            pending.put(chunks[0].clone());
+            pending.put(chunks[1].clone());
         }
-        // `CLAIMED_DATA_SIZE` covers offset 2 at the test `chunk_size` of 32.
+        // The 96-byte root covers offset 2 at the test `chunk_size` of 32.
         // A smaller claim is an invalid offset and never reaches the cap.
-        let incoming = UnpackedChunk {
-            data_root,
-            data_size: CLAIMED_DATA_SIZE,
-            data_path: Default::default(),
-            bytes: vec![9_u8].into(),
-            tx_offset: TxChunkOffset::from(2),
-        };
+        let incoming = chunks[2].clone();
         let err = inner
             .handle_chunk_ingress_message(
                 incoming,
@@ -3428,23 +3551,12 @@ mod tests {
             .prefix("ingress-claim-under-cap")
             .build();
         let (inner, _receivers) = test_ingress_inner(&tmp, 2, 2);
-        let data_root = H256([0x33; 32]);
+        let chunks = valid_chunks(vec![vec![1_u8; 32], vec![2_u8; 32], vec![3_u8; 32]]);
+        let data_root = chunks[0].data_root;
         insert_unconfirmed_cdr(&inner.irys_db, data_root, 10);
-        inner.pending_chunks.write().await.put(UnpackedChunk {
-            data_root,
-            data_size: 20,
-            data_path: Default::default(),
-            bytes: vec![1_u8].into(),
-            tx_offset: TxChunkOffset::from(0),
-        });
-        // `CLAIMED_DATA_SIZE` covers offset 1 at the test `chunk_size` of 32.
-        let incoming = UnpackedChunk {
-            data_root,
-            data_size: CLAIMED_DATA_SIZE,
-            data_path: Default::default(),
-            bytes: vec![2_u8].into(),
-            tx_offset: TxChunkOffset::from(1),
-        };
+        inner.pending_chunks.write().await.put(chunks[0].clone());
+        // The 96-byte root covers offset 1 at the test `chunk_size` of 32.
+        let incoming = chunks[1].clone();
         inner
             .handle_chunk_ingress_message(
                 incoming,
@@ -3566,20 +3678,17 @@ mod tests {
     }
 
     /// A claim inside the body, proof, and offset bounds is still parked.
-    /// Bytes equal `chunk_size` and the proof equals the configured max.
     #[tokio::test]
     async fn oversized_claim_parks_when_body_path_and_offset_fit() {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-claim-bounded")
             .build();
         let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
-        let data_root = H256([0xC5; 32]);
+        let chunks = valid_chunks(vec![vec![0_u8; 32], vec![1_u8; 32]]);
+        let data_root = chunks[0].data_root;
         insert_unconfirmed_cdr(&inner.irys_db, data_root, 32);
         // 64 bytes is two chunks of 32, so offset 1 is the last valid offset.
-        let mut incoming = chunk_with(data_root, 1, 0xAB, 64);
-        incoming.bytes = vec![1_u8; 32].into();
-        let max_path = inner.config.mempool.max_preheader_data_path_bytes;
-        incoming.data_path = vec![0_u8; max_path].into();
+        let incoming = chunks[1].clone();
 
         inner
             .handle_chunk_ingress_message(
@@ -3844,6 +3953,29 @@ mod tests {
             bytes: bytes.into(),
             tx_offset: TxChunkOffset::from(0),
         }
+    }
+
+    fn valid_chunks(bytes: Vec<Vec<u8>>) -> Vec<UnpackedChunk> {
+        let data_size = u64::try_from(bytes.iter().map(Vec::len).sum::<usize>())
+            .expect("test data size fits in u64");
+        let leaves =
+            irys_types::generate_leaves(bytes.iter().cloned().map(Ok), 32).expect("leaves");
+        let root = irys_types::generate_data_root(leaves).expect("root");
+        let data_root = H256(root.id);
+        let proofs = irys_types::resolve_proofs(root, None).expect("proofs");
+
+        bytes
+            .into_iter()
+            .zip(proofs)
+            .enumerate()
+            .map(|(offset, (bytes, proof))| UnpackedChunk {
+                data_root,
+                data_size,
+                data_path: proof.proof.into(),
+                bytes: bytes.into(),
+                tx_offset: TxChunkOffset::from(offset as u32),
+            })
+            .collect()
     }
 
     /// One Submit-ledger module over partition offsets 0..=4 on `config`,
