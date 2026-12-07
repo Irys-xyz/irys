@@ -1,11 +1,11 @@
-use crate::utils::{IrysNodeTest, wait_supply_height};
+use crate::utils::{IrysNodeTest, expected_block_emission, wait_supply_height};
 use irys_chain::IrysNodeCtx;
 use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::ChunkType;
 use irys_storage::ii;
 use irys_types::{
     BoundedFee, DataLedger, DataTransaction, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
-    U256, UnixTimestamp, hardfork_config::Cascade, hardfork_config::Delta, irys::IrysSigner,
+    UnixTimestamp, hardfork_config::Cascade, hardfork_config::Delta, irys::IrysSigner,
 };
 use irys_vdf::first_divergent_boundary;
 use tracing::info;
@@ -48,6 +48,14 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
             one_year_epoch_length: 365,
             thirty_day_epoch_length: 30,
             annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
+        });
+        c.hardforks.delta = Some(Delta {
+            activation_timestamp: UnixTimestamp::from_secs(1),
+            initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
+            capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
+            ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
+            token_price_safe_range: Delta::default_token_price_safe_range(),
+            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
         });
     });
     genesis_config.storage.num_writes_before_sync = 1;
@@ -331,11 +339,29 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
 
     // Verify supply state
     let supply_after = wait_supply_height(&genesis, index_height).await?;
+    // Emission is each block's full reward-curve amount. After Delta a
+    // capacity PoA block's `reward_amount` is only the miner's share, so the
+    // headers' rewards undercount it. Track fork blocks separately so shared-base
+    // blocks 1..=fork_height cannot satisfy the Delta check vacuously.
     let mut expected_emitted = irys_types::U256::zero();
+    let mut fork_expected_emitted = irys_types::U256::zero();
+    let mut fork_reward_sum = irys_types::U256::zero();
     for h in 1..=supply_after.height {
-        let block = genesis.get_block_by_height_from_index(h, false)?;
-        expected_emitted = expected_emitted.saturating_add(block.reward_amount);
+        // The canonical chain must be readable from the index up to this height.
+        let header = genesis.get_block_by_height_from_index(h, false)?;
+        let block_emission = expected_block_emission(&genesis, h)?;
+        expected_emitted = expected_emitted.saturating_add(block_emission);
+        if h > fork_height {
+            fork_reward_sum += header.reward_amount;
+            fork_expected_emitted = fork_expected_emitted.saturating_add(block_emission);
+        }
     }
+    // Capacity PoA blocks on the winning fork emit less in header.reward_amount than full
+    // curve emission once Delta is active, proving Delta is in effect across rollback/re-apply.
+    assert!(
+        fork_reward_sum < fork_expected_emitted,
+        "winning-fork header rewards {fork_reward_sum} should be below full emission {fork_expected_emitted}; Delta is not in effect on the fork"
+    );
     assert_eq!(
         supply_after.cumulative_emitted, expected_emitted,
         "Supply state should match new canonical chain's rewards"
@@ -469,8 +495,9 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
     let final_supply = wait_supply_height(&genesis, final_index_height).await?;
     let mut final_expected = irys_types::U256::zero();
     for h in 1..=final_supply.height {
-        let block = genesis.get_block_by_height_from_index(h, false)?;
-        final_expected = final_expected.saturating_add(block.reward_amount);
+        // Full reward-curve emission per block; see the supply check above.
+        genesis.get_block_by_height_from_index(h, false)?;
+        final_expected = final_expected.saturating_add(expected_block_emission(&genesis, h)?);
     }
     assert_eq!(
         final_supply.cumulative_emitted, final_expected,
@@ -589,7 +616,7 @@ async fn post_tx_with_chunks(
 
 /// End-to-end: a deep reorg that crosses a VDF reset boundary must heal the
 /// minority node's in-place-poisoned seed buffer via the
-/// `maybe_reanchor_vdf_after_reorg` gate → `apply_reanchor` path, so the node
+/// `maybe_reanchor_vdf_after_reorg` gate → `heal_tail` path, so the node
 /// converges to canonical AND keeps mining blocks the network accepts.
 ///
 /// A heavy, full-stack, multi-node spec (two nodes, packing, autonomous mining
@@ -598,27 +625,22 @@ async fn post_tx_with_chunks(
 /// divergence window at real step pacing), and `spiky_` caps how many
 /// CPU-spiking tests run beside it. The re-anchor mechanism is also covered
 /// deterministically by faster unit tests (`handle_reanchored` recall-range
-/// rebuild, `apply_reanchor` incl. the tip-on-boundary skip, the
-/// `first_divergent_boundary` / gate tests, the fast-forward generation-drop
-/// test, and the heal-aware `wait_for_step_or_suspect` stall tests); this spec
-/// proves the pieces compose end-to-end.
+/// rebuild, `heal_tail` incl. multi-boundary tail recomputation, the
+/// `first_divergent_boundary` tests, the loop's reset-seed self-healing tests,
+/// the fast-forward generation-drop test, and the heal-aware
+/// `wait_for_step_or_suspect` stall tests); this spec proves the pieces compose
+/// end-to-end.
 ///
 /// Config note: the fork is driven toward a VDF STEP target, not a fixed block
-/// count. The reset-boundary confirmation gate (#1447) parks the loop at a
-/// boundary until the rotation block confirms; it operates in VDF steps, so a
-/// `reset_frequency` smaller than the harness's steps-per-block wedges mining
-/// before any block is produced (the earlier `reset_frequency = 6` did exactly
-/// that, deadlocking in setup). `reset_frequency` is therefore kept comfortably
-/// above the per-block step count, and each fork is mined only just past the
-/// first divergent boundary — the confirmation lag grows with fork length, so a
-/// short fork keeps it below `reset_frequency` and avoids a permanent park.
+/// count. `reset_frequency` is kept comfortably above the per-block step count,
+/// and each fork is mined only just past the first divergent boundary.
 #[test_log::test(tokio::test)]
+#[ignore = "nightly heavy spec: run via heavy-nightly.yml"]
 async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::Result<()> {
     let seconds_to_wait = 60;
     let block_migration_depth: u32 = 1;
-    // Reset window must comfortably outspan the harness's steps-per-block, else the
-    // confirmation gate parks the loop before a block can confirm (see the fn doc).
-    // A test block spans a few dozen VDF steps, so 240 leaves ample headroom while
+    // Reset window must comfortably outspan the harness's steps-per-block (see the fn
+    // doc). A test block spans a few dozen VDF steps, so 240 leaves ample headroom while
     // still being crossable within a short fork.
     let reset_frequency = 240;
 
@@ -633,11 +655,9 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
         c.entropy_packing_iterations = 1_000;
         // 0.5 packed partitions × 2 chunks/recall-range × 1s block time pins
         // genesis difficulty to zero: every scanned chunk is a solution, so the
-        // fork loops can always mine at a VDF step parked by the confirmation
-        // gate — only the mined block releases the gate, and under non-zero
-        // difficulty re-hashing the same recall chunks there can fail forever.
-        // Fork choice is unaffected: per-block work is uniform, so the strictly
-        // longer fork still wins.
+        // fork loops can always mine at the current VDF step. Fork choice is
+        // unaffected: per-block work is uniform, so the strictly longer fork
+        // still wins.
         c.genesis.initial_packed_partitions = Some(0.5);
     });
     genesis_config.storage.num_writes_before_sync = 1;
@@ -691,11 +711,9 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
     // Freeze the peer's VDF until its own fork phase; must sit AFTER the last
     // peer-side `wait_*` call (every harness wait auto-restarts the VDF "for
     // sync"). Left running it free-runs ahead of the peer's frozen chain, so
-    // the peer's first fork block would span the whole run-ahead — and any
-    // block spanning >= `reset_frequency` steps wedges the confirmation gate
-    // permanently (the fresh step it needs is only granted once a block that
-    // can no longer be mined confirms). Starting the fork phase from the fork
-    // point keeps every span far below that.
+    // the peer's first fork block would span the whole run-ahead, possibly
+    // several reset windows. Starting the fork phase from the fork point keeps
+    // every span far below `reset_frequency`.
     peer.node_ctx.stop_vdf();
 
     let rf = reset_frequency as u64;
@@ -795,12 +813,11 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
         "genesis must converge to the canonical tip after the boundary-crossing reorg"
     );
 
-    // Guard against a trivial pass: the re-anchor generation only bumps when
-    // `apply_reanchor` returns `Healed`, so a non-zero generation is direct
-    // evidence the gate → heal path executed on genesis (a reorg that missed the
-    // boundary would leave the buffer un-poisoned and pass every other assert).
-    // The heal lands asynchronously on the VDF thread's next loop iteration, so
-    // poll rather than assert the instant the height converges.
+    // Guard against a trivial pass: `generation` bumps only when `heal_tail`
+    // commits a heal, confirming that VDF tail healing ran on genesis (a reorg
+    // that missed the boundary would leave the buffer untouched). The heal lands
+    // asynchronously on the VDF thread's next loop iteration, so poll rather than
+    // assert the instant the height converges.
     let reanchor_signals = &genesis.node_ctx.service_senders.vdf_reanchor_signals;
     let mut heal_fired = false;
     for _ in 0..(seconds_to_wait * 20) {
@@ -822,10 +839,8 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
     // Seeds fold into the hash AFTER the boundary step is stored, so divergent
     // values start at `boundary + 1` — the compared block must carry at least
     // one step strictly past the boundary or the comparison is vacuous. The
-    // left bound admits `first == boundary + 1` because the confirmation gate
-    // parks mining AT boundaries, so a fork block ending exactly on the
-    // boundary (with the divergent steps opening the NEXT block) is a common
-    // geometry.
+    // left bound admits `first == boundary + 1`: a fork block can end exactly
+    // on the boundary, with the divergent steps opening the NEXT block.
     let boundary_block = peer_fork_blocks
         .iter()
         .find(|b| {
@@ -884,222 +899,6 @@ async fn spiky_slow_heavy_vdf_reanchor_after_boundary_crossing_reorg() -> eyre::
         "the peer must adopt the healed miner's block as canonical, not merely hold its header"
     );
     info!("genesis mined a canonical block after re-anchor; peer adopted it as canonical");
-
-    genesis.stop().await;
-    peer.stop().await;
-
-    Ok(())
-}
-
-/// Network partition recovery on a Delta-active chain: the rollback of
-/// orphaned migrated blocks and the re-apply of adopted blocks must count the
-/// full reward-curve emission, not the reduced capacity PoA miner reward.
-///
-/// Timeline:
-///   Base (gossip ON)  — genesis mines, peer follows, peer owns a partition
-///   Fork (gossip OFF) — genesis mines 2, peer mines 3
-///   Reorg             — peer gossips the longer fork, genesis recovers
-///
-/// On an empty chain every block is a capacity PoA, so header rewards are a
-/// fraction of the emission. The post-recovery supply state must equal the
-/// sum of the full emissions, which only holds if rollback and re-apply use
-/// the curve, not the header rewards.
-#[test_log::test(tokio::test)]
-async fn heavy4_delta_partition_recovery_supply_uses_full_emission() -> eyre::Result<()> {
-    let seconds_to_wait = 30;
-    // migration_depth=1 so that 2+ orphaned fork blocks trigger recovery
-    let block_migration_depth: u32 = 1;
-
-    let mut genesis_config = NodeConfig::testing().with_consensus(|c| {
-        c.chunk_size = 32;
-        c.num_chunks_in_partition = 10;
-        c.num_chunks_in_recall_range = 2;
-        c.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
-        c.epoch.num_blocks_in_epoch = 2;
-        c.block_migration_depth = block_migration_depth;
-        c.entropy_packing_iterations = 1_000;
-        // Raise initial difficulty so cumulative_diff grows meaningfully per
-        // block, allowing fork choice to distinguish longer chains.
-        c.genesis.initial_packed_partitions = Some(5.0);
-        c.hardforks.delta = Some(Delta {
-            activation_timestamp: UnixTimestamp::from_secs(1),
-            initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
-            capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
-            ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
-        });
-    });
-    genesis_config.storage.num_writes_before_sync = 1;
-
-    let genesis_signer = genesis_config.new_random_signer();
-    let peer_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&genesis_signer, &peer_signer]);
-
-    let genesis_test = IrysNodeTest::new_genesis(genesis_config.clone());
-    StorageSubmodulesConfig::load_for_test(genesis_test.cfg.base_directory.clone(), 10)?;
-    let genesis = genesis_test
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    let peer_config = genesis.testing_peer_with_signer(&peer_signer);
-    let peer_test = IrysNodeTest::new(peer_config);
-    StorageSubmodulesConfig::load_for_test(peer_test.cfg.base_directory.clone(), 10)?;
-    let peer = peer_test
-        .start_and_wait_for_packing("PEER", seconds_to_wait)
-        .await;
-
-    IrysNodeTest::announce_between(&genesis, &peer).await?;
-
-    // Peer only follows the shared base — stop it from producing competing
-    // blocks.
-    peer.stop_mining();
-
-    // Stake + pledge so the peer owns a partition it can mine at the fork.
-    let fork_height = genesis
-        .stake_and_pledge_peers(&[&peer], seconds_to_wait)
-        .await?;
-    peer.wait_for_packing(seconds_to_wait).await;
-    info!("Shared base complete at height {fork_height}");
-
-    // ─── Stage 2: Fork — each node mines independently (gossip OFF) ───
-    genesis.gossip_disable();
-    peer.gossip_disable();
-    info!("Gossip disabled, fork point at height {fork_height}");
-
-    // Re-enable the peer's VDF for its fork phase.
-    peer.node_ctx.start_vdf();
-    peer.wait_for_packing(seconds_to_wait).await;
-
-    // Genesis mines 2 blocks (minority fork). With migration_depth=1, the
-    // block index advances to genesis_height - 1. When the reorg happens,
-    // old_fork_blocks(2) > migration_depth(1) triggers recovery.
-    for i in 0..2 {
-        let (block, _payload, _txs) = genesis.mine_block_without_gossip().await?;
-        info!(height = block.height, "Genesis fork block {}", i + 1);
-    }
-    let genesis_height = fork_height + 2;
-    genesis
-        .wait_until_height(genesis_height, seconds_to_wait)
-        .await?;
-    let genesis_index_height = genesis_height - block_migration_depth as u64;
-    genesis
-        .wait_until_block_index_height(genesis_index_height, seconds_to_wait)
-        .await?;
-    info!(
-        genesis_index_height,
-        actual = genesis.get_block_index_height(),
-        "Genesis fork migrated"
-    );
-
-    // Peer mines 3 blocks (majority fork). The peer's last block is taller
-    // than genesis's tip, so the reorg triggers deterministically.
-    let mut peer_fork_blocks = Vec::new();
-    for i in 0..3 {
-        let (block, _payload, _txs) = peer.mine_block_without_gossip().await?;
-        info!(height = block.height, "Peer fork block {}", i + 1);
-        peer_fork_blocks.push(block);
-    }
-    let peer_height = fork_height + 3;
-
-    // ─── Stage 3: Reorg — gossip peer's longer chain to genesis ───
-    genesis.gossip_enable();
-    peer.gossip_enable();
-    IrysNodeTest::announce_between(&genesis, &peer).await?;
-
-    for block in &peer_fork_blocks {
-        peer.gossip_block_to_peers(block)?;
-        genesis
-            .wait_for_block(&block.block_hash, seconds_to_wait)
-            .await?;
-    }
-
-    genesis
-        .wait_until_height(peer_height, seconds_to_wait)
-        .await?;
-    let new_expected_index = peer_height - block_migration_depth as u64;
-    genesis
-        .wait_until_block_index_height(new_expected_index, seconds_to_wait)
-        .await?;
-    info!("Genesis adopted the peer's chain and re-migrated");
-
-    // ─── Stage 4: Verify the block index holds the winning fork ───
-    let index_height = genesis.get_block_index_height();
-    assert!(
-        index_height >= new_expected_index,
-        "Expected block index height >= {new_expected_index}, got {index_height}"
-    );
-    for h in (fork_height + 1)..=index_height {
-        let indexed_block = genesis.get_block_by_height_from_index(h, false)?;
-        let canonical_block = genesis.get_block_by_height(h).await?;
-        assert_eq!(
-            indexed_block.block_hash, canonical_block.block_hash,
-            "Block index at height {h} should contain the winning fork's block"
-        );
-    }
-    info!("Block index verified: all entries from winning fork");
-
-    // ─── Stage 5: Supply state counts the full curve emission ───
-    let block_time = genesis
-        .node_ctx
-        .config
-        .consensus
-        .difficulty_adjustment
-        .block_time;
-    let full_emission_at = |h: u64| -> eyre::Result<U256> {
-        let from = u128::from(h.saturating_sub(1) * block_time);
-        Ok(genesis
-            .node_ctx
-            .reward_curve
-            .reward_between(from, from + u128::from(block_time))?
-            .amount)
-    };
-    let supply_after = wait_supply_height(&genesis, index_height).await?;
-    let mut expected_emitted = U256::zero();
-    let mut reward_sum = U256::zero();
-    for h in 1..=supply_after.height {
-        expected_emitted += full_emission_at(h)?;
-        reward_sum += genesis
-            .get_block_by_height_from_index(h, false)?
-            .reward_amount;
-    }
-    // Every block on this empty chain is a capacity PoA, so the header rewards
-    // must be strictly below the full emission: if Delta were not in effect
-    // the two sums would be equal and this test would pass vacuously.
-    assert!(
-        reward_sum < expected_emitted,
-        "header rewards {reward_sum} should be below the full emission {expected_emitted}; Delta is not in effect"
-    );
-    assert_eq!(
-        supply_after.cumulative_emitted, expected_emitted,
-        "Supply state should count the full curve emission of the new canonical chain"
-    );
-    info!("Supply state verified: full emission, not the reduced miner reward");
-
-    // ─── Stage 6: Continued operation after recovery ───
-    genesis.mine_block().await?;
-    peer.wait_until_height(peer_height + 1, seconds_to_wait)
-        .await?;
-    // The index trails the new tip (peer_height + 1) by block_migration_depth,
-    // so this target is one above the post-recovery index height.
-    let advanced_index_height = peer_height + 1 - block_migration_depth as u64;
-    genesis
-        .wait_until_block_index_height(advanced_index_height, seconds_to_wait)
-        .await?;
-
-    let final_index_height = genesis.get_block_index_height();
-    assert!(
-        final_index_height >= advanced_index_height,
-        "Block index should continue advancing after recovery, got {final_index_height}"
-    );
-    let final_supply = wait_supply_height(&genesis, final_index_height).await?;
-    let mut final_expected = U256::zero();
-    for h in 1..=final_supply.height {
-        final_expected += full_emission_at(h)?;
-    }
-    assert_eq!(
-        final_supply.cumulative_emitted, final_expected,
-        "Supply state should remain consistent after continued mining"
-    );
-    info!("Continued operation verified — supply state tracks the full emission");
 
     genesis.stop().await;
     peer.stop().await;

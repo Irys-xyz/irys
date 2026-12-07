@@ -8,9 +8,8 @@ rust-version.workspace = true
 test-utils = ["irys-types/test-utils"]
 # Load-test hook. Production builds leave this off. `cargo check --workspace`
 # turns it on by feature unification with `irys-sm-bench`; the split is `None`
-# unless the bench calls `StorageModule::open_split`. `StorageModule::new`
-# still selects the index engine from config.
-bench = ["irys-database/rocksdb"]
+# unless the bench calls `StorageModule::open_split`.
+bench = []
 
 [dependencies]
 alloy-core.workspace = true
@@ -20,13 +19,11 @@ eyre.workspace = true
 libc = "0.2"
 metrics.workspace = true
 irys-types.workspace = true
-irys-config.workspace = true
-irys-database = { workspace = true, features = ["rocksdb"] }
+irys-database.workspace = true
 irys-packing.workspace = true
 irys-storage.workspace = true
 irys-reth-node-bridge.workspace = true
 nodit.workspace = true
-openssl.workspace = true
 opentelemetry.workspace = true
 serde.workspace = true
 tracing.workspace = true
@@ -49,9 +46,15 @@ semver.workspace = true
 crc32c = "0.6.8"
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["bench", "test-utils"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-config = { workspace = true, features = ["test-utils"] }
 test-log.workspace = true
 assert_matches = "1.5.0"
 rstest.workspace = true
+sha2.workspace = true
 proptest.workspace = true
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true

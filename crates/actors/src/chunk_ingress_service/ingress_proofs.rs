@@ -988,8 +988,11 @@ mod unknown_anchor_tests {
     use irys_domain::BlockTree;
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        ConsensusConfig, IrysBlockHeader, IrysSignature, NodeConfig, ingress::IngressProofV2,
+        CommitmentStatus, ConsensusConfig, DataTransactionHeader, DataTreeRoot, IrysBlockHeader,
+        IrysSignature, NodeConfig, U256, ingress::IngressProofV2, irys::IrysSigner,
     };
+    use reth::tasks::TaskExecutor;
+    use std::num::NonZeroUsize;
     use std::sync::RwLock as StdRwLock;
 
     fn signed_genesis() -> IrysBlockHeader {
@@ -1042,6 +1045,144 @@ mod unknown_anchor_tests {
         )
         .expect("genesis anchor is known and within expiry");
     }
+
+    fn signed_proof(
+        signer: &IrysSigner,
+        data_tree_root: DataTreeRoot,
+        data_size: u64,
+        anchor: H256,
+        chain_id: u64,
+    ) -> IngressProof {
+        let mut proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::default(),
+            data_tree_root,
+            data_size,
+            chunk_start: 0,
+            chunk_end: 1,
+            proof: H256::random(),
+            chain_id,
+            anchor,
+        });
+        signer.sign_ingress_proof(&mut proof).unwrap();
+        proof
+    }
+
+    #[test]
+    fn ingest_rejects_foreign_chain_ingress_proof_without_storage_or_gossip() {
+        use irys_database::{cache_data_root, ingress_proofs_by_commitment};
+        use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let genesis = signed_genesis();
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        let genesis_entry = tree.blocks.get_mut(&genesis.block_hash()).unwrap();
+        let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
+        epoch_snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+        let block_tree_read_guard = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
+        let db =
+            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))
+                .unwrap();
+        let geometry = config.data_tree_geometry();
+        let foreign_root = H256::repeat_byte(1);
+        let same_chain_root = H256::repeat_byte(2);
+        // The cache row and the proof share the commitment of (tree root, size).
+        // A raw tree-root hash is not that key.
+        let mut commitments = Vec::new();
+        db.update_cache_eyre(|tx| {
+            for data_root in [foreign_root, same_chain_root] {
+                let mut header = DataTransactionHeader::new(&config.consensus);
+                header.data_tree_root = DataTreeRoot(data_root);
+                header.data_size = 1;
+                commitments.push(header.data_commitment(&geometry));
+                cache_data_root(tx, &header, None, &geometry)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let [foreign_commitment, same_chain_commitment] = commitments[..] else {
+            panic!("two cached commitments");
+        };
+
+        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let inner = ChunkIngressServiceInner {
+            block_tree_read_guard,
+            config: config.clone(),
+            exec: TaskExecutor::test(),
+            irys_db: db.clone(),
+            message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            max_concurrent_tasks: 1,
+            max_control_plane_tasks: 1,
+            service_senders,
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(vec![]))),
+            recent_valid_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            )),
+            recent_placed_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            )),
+            pending_chunks: Arc::new(tokio::sync::RwLock::new(
+                super::super::PriorityPendingChunks::new(8, 8),
+            )),
+            pending_ingress_proofs: std::sync::Mutex::new(
+                super::super::pending_ingress_proofs::PendingIngressProofs::new(8),
+            ),
+            chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
+            ingress_proof_generation_state: IngressProofGenerationState::new(),
+            http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
+            ingress_address: config.irys_signer().address(),
+        };
+
+        let foreign = signed_proof(
+            &signer,
+            DataTreeRoot(foreign_root),
+            1,
+            genesis.block_hash(),
+            config.consensus.chain_id + 1,
+        );
+        assert_eq!(
+            inner.handle_ingest_ingress_proof(foreign),
+            Err(IngressProofError::InvalidSignature)
+        );
+        let stored_foreign = db
+            .view_cache_eyre(|tx| ingress_proofs_by_commitment(tx, foreign_commitment))
+            .unwrap();
+        assert!(stored_foreign.is_empty());
+        assert!(receivers.gossip_broadcast.try_recv().is_err());
+
+        let same_chain = signed_proof(
+            &signer,
+            DataTreeRoot(same_chain_root),
+            1,
+            genesis.block_hash(),
+            config.consensus.chain_id,
+        );
+        inner
+            .handle_ingest_ingress_proof(same_chain.clone())
+            .expect("same-chain proof keeps the existing ingest behavior");
+        let stored_same_chain = db
+            .view_cache_eyre(|tx| ingress_proofs_by_commitment(tx, same_chain_commitment))
+            .unwrap();
+        assert_eq!(stored_same_chain.len(), 1);
+        assert_eq!(stored_same_chain[0].1.proof, same_chain);
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("same-chain proof is gossiped");
+    }
 }
 
 #[cfg(test)]
@@ -1057,7 +1198,8 @@ mod ingest_tests {
     use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
     use irys_types::{
         BlockBody, CommitmentStatus, IrysBlockHeader, NodeConfig, SealedBlock, U256,
-        gossip::v2::GossipDataV2, ingress::generate_ingress_proof_from_root,
+        gossip::v2::{GossipBroadcastDataV2, GossipDataV2},
+        ingress::generate_ingress_proof_from_root,
     };
     use lru::LruCache;
     use reth::tasks::TaskExecutor;
@@ -1619,7 +1761,7 @@ mod ingest_tests {
             .into_parts();
         assert!(matches!(
             broadcast.data,
-            GossipDataV2::IngressProof(gossiped) if gossiped == reanchored
+            GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(gossiped)) if gossiped == reanchored
         ));
     }
 
@@ -1740,7 +1882,9 @@ mod ingest_tests {
             .expect("the replacing canonical proof is gossiped")
             .into_parts();
         match broadcast.data {
-            GossipDataV2::IngressProof(gossiped) => assert_eq!(gossiped, canonical_proof),
+            GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(gossiped)) => {
+                assert_eq!(gossiped, canonical_proof)
+            }
             other => panic!("expected ingress proof broadcast, got {other:?}"),
         }
         assert_eq!(
@@ -1796,7 +1940,9 @@ mod ingest_tests {
             .expect("wider proof is gossiped")
             .into_parts();
         match broadcast.data {
-            GossipDataV2::IngressProof(gossiped) => assert_eq!(gossiped, wider),
+            GossipBroadcastDataV2::Data(GossipDataV2::IngressProof(gossiped)) => {
+                assert_eq!(gossiped, wider)
+            }
             other => panic!("expected ingress proof broadcast, got {other:?}"),
         }
         assert_eq!(stored_proofs(&inner, data_commitment, &signer), vec![wider]);

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
+
 [dependencies]
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -13,6 +18,10 @@ tracing-error.workspace = true
 rand.workspace = true
 irys-utils = { path = "../utils" }
 irys-types = { path = "../../types" }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
 
 [features]
 default = []

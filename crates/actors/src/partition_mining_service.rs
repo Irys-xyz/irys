@@ -1,10 +1,7 @@
 use crate::{
     block_producer::BlockProducerCommand,
     metrics,
-    mining_bus::{
-        BroadcastDifficultyUpdate, BroadcastMiningSeed, BroadcastPartitionsExpiration,
-        MiningBroadcastEvent,
-    },
+    mining_bus::{BroadcastDifficultyUpdate, BroadcastMiningSeed, MiningBroadcastEvent},
     services::ServiceSenders,
 };
 use eyre::WrapErr as _;
@@ -15,16 +12,15 @@ use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_
 use irys_storage::ii;
 use irys_types::partition_resize::PartitionGeometry;
 use irys_types::{
-    BlockHash, ChunkDataPath, Config, DataLedger, H256List, PartitionChunkOffset,
-    PartitionChunkRange, SendTraced as _, TokioServiceHandle, U256,
+    BlockHash, ChunkDataPath, Config, DataLedger, H256List, PartitionChunkOffset, SendTraced as _,
+    TokioServiceHandle, U256,
     block_production::{Seed, SolutionContext, TxPathJob, TxPathSource},
     data_tree::verify_data_chunk,
     partition_chunk_offset_ie, u256_from_le_bytes,
 };
 use irys_vdf::state::VdfStateReadonly;
-use nodit::Interval;
 use reth::tasks::shutdown::Shutdown;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{Instrument as _, debug, error, info, warn};
 
@@ -63,23 +59,14 @@ pub struct PartitionMiningServiceInner {
     should_mine: bool,
     difficulty: U256,
     ranges: Ranges,
+    /// The partition `ranges` was built for. A different partition (a reset
+    /// or a new assignment) starts a fresh rotation.
+    ranges_partition: Option<irys_types::H256>,
     steps_guard: VdfStateReadonly,
     /// Consensus database for a tx path the index does not store.
     tx_path_db: Option<DatabaseProvider>,
     /// Header prefetch pool. `None` in tests that never derive.
     tx_path_pool: Option<TxPathPool>,
-    /// Expiry `reset` did not finish. Retried until it does. Packing waits.
-    expiry_reset_pending: bool,
-    /// Epoch height of the expiry that is still pending. The retry stores
-    /// the capacity assignment at this height.
-    expiry_update_height: u64,
-    /// Hash the expiry notice named. A retry resets only while this hash is
-    /// still the one stored.
-    expiry_partition_hash: Option<irys_types::H256>,
-    /// Capacity spans whose reset is stored and whose packing send did not
-    /// land. Retried until the channel accepts them. Offsets that are no
-    /// longer uninitialized are not sent.
-    deferred_expiry_packs: Vec<PartitionChunkRange>,
     /// Path lookups this miner issued. Proves a non-winning recall does not
     /// open the index.
     #[cfg(test)]
@@ -216,13 +203,10 @@ impl PartitionMiningServiceInner {
             should_mine: start_mining,
             difficulty: initial_difficulty,
             ranges: fresh_ranges(geometry),
+            ranges_partition: None,
             steps_guard,
             tx_path_db,
             tx_path_pool: tx_path_pool.map(TxPathPool),
-            expiry_reset_pending: false,
-            expiry_update_height: 0,
-            expiry_partition_hash: None,
-            deferred_expiry_packs: Vec::new(),
             #[cfg(test)]
             data_path_lookups: std::sync::atomic::AtomicU64::new(0),
         }
@@ -296,186 +280,9 @@ impl PartitionMiningServiceInner {
         self.last_tip = None;
     }
 
-    #[tracing::instrument(level = "trace", skip_all)]
-    fn handle_partitions_expiration(&mut self, expired: &H256List, update_height: u64) {
-        let Some(partition_hash) = self.storage_module.partition_hash() else {
-            // Unassigned. An armed expiry must not fire later and stamp its
-            // height onto whatever gets stored next.
-            self.drop_armed_expiry();
-            return;
-        };
-        if !expired.0.contains(&partition_hash) {
-            // This notice does not name the hash. A failed expiry of an older
-            // hash stays armed otherwise, and the retry stores capacity at
-            // that older height.
-            self.drop_armed_expiry();
-            return;
-        }
-        // The assignment update is the last writer for a ledger slot. This
-        // notice also names a hash that the same epoch backfilled onto a new
-        // slot. The storage task can install that slot before this task reads
-        // the notice. Resetting then would store capacity over it.
-        if self.ledger_slot_stored_since(update_height) {
-            self.expiry_reset_pending = false;
-            debug!(
-                storage_module.partition_hash = ?partition_hash,
-                "Partition expiry notice left the ledger assignment in place"
-            );
-            return;
-        }
-        self.expiry_update_height = update_height;
-        self.expiry_partition_hash = Some(partition_hash);
-        // This call is the attempt. Do not also run the retry here: a
-        // successful retry and this handler would pack twice.
-        // The read above can be stale. `expire_to_capacity` reads the hash
-        // and the height again under the assignment write lock.
-        self.finish_or_arm_expiry(
-            partition_hash,
-            "Expiring partition hash",
-            "Expiring partition hash, could not reset its storage module",
-        );
-    }
-
-    /// Drop an armed expiry without resetting. The named hash is cleared so
-    /// a later retry cannot store capacity for it.
-    fn drop_armed_expiry(&mut self) {
-        self.expiry_reset_pending = false;
-        self.expiry_partition_hash = None;
-    }
-
-    /// Finish an expiry reset that returned an error, then send any span a
-    /// full channel kept. The send runs when no reset is pending. A reset
-    /// that stores a new capacity assignment replaces those spans first, so
-    /// a span from the previous assignment is not packed.
-    fn finish_expiry_reset(&mut self) {
-        if self.expiry_reset_pending {
-            // A ledger installed while the reset was pending owns the module.
-            // Retrying the capacity reset would remove that slot. A read error
-            // here is not that ledger: the locked call below leaves the index
-            // in place and keeps the expiry armed.
-            if self.ledger_slot_stored_since(self.expiry_update_height) {
-                self.expiry_reset_pending = false;
-            } else if let Some(partition_hash) = self.expiry_partition_hash {
-                self.finish_or_arm_expiry(
-                    partition_hash,
-                    "Finished a pending partition expiry reset",
-                    "Partition expiry reset still failing",
-                );
-            } else {
-                self.expiry_reset_pending = false;
-            }
-        }
-        self.retry_deferred_expiry_packs();
-    }
-
-    /// Send spans a full or closed channel kept. Clip each span to offsets
-    /// that are still uninitialized, so data written since the reset is not
-    /// packed over.
-    fn retry_deferred_expiry_packs(&mut self) {
-        let waiting = std::mem::take(&mut self.deferred_expiry_packs);
-        for range in waiting {
-            for span in self
-                .storage_module
-                .uninitialized_spans_overlapping(range.0)
-                .into_iter()
-                .map(PartitionChunkRange)
-            {
-                self.send_or_defer_expiry_pack(span);
-            }
-        }
-    }
-
-    /// Store capacity and pack, or leave the module alone.
-    ///
-    /// `Ok(None)` is a slot this notice must not replace. `Err` leaves the
-    /// expiry armed. Packing runs only after the capacity assignment is stored.
-    fn finish_or_arm_expiry(
-        &mut self,
-        partition_hash: irys_types::H256,
-        done_message: &'static str,
-        error_message: &'static str,
-    ) {
-        match self.expire_to_capacity() {
-            Ok(Some(interval)) => {
-                self.expiry_reset_pending = false;
-                debug!(
-                    storage_module.partition_hash = ?partition_hash,
-                    storage_module.packing_interval = ?interval,
-                    "{done_message}"
-                );
-                self.enqueue_expiry_packing(PartitionChunkRange(interval));
-            }
-            Ok(None) => {
-                self.expiry_reset_pending = false;
-                debug!(
-                    storage_module.partition_hash = ?partition_hash,
-                    "Partition expiry left the current assignment in place"
-                );
-            }
-            Err(err) => {
-                self.expiry_reset_pending = true;
-                error!(
-                    storage_module.partition_hash = ?partition_hash,
-                    "{error_message}: {err}"
-                );
-            }
-        }
-    }
-
-    /// The module is on a ledger slot stored at or after the expiry height.
-    /// That is the epoch's new slot: the assignment update clears its index
-    /// and this service must not replace it with capacity. A slot stored
-    /// earlier is the one expiring, and is reset.
-    fn ledger_slot_stored_since(&self, update_height: u64) -> bool {
-        match self.storage_module.partition_assignment_with_height() {
-            Ok((Some(assignment), Some(height))) => {
-                assignment.ledger_id.is_some() && height >= update_height
-            }
-            Ok(_) => false,
-            // Not a decision to reset. The locked call reads the file again
-            // and leaves the index in place when the read still fails.
-            Err(err) => {
-                debug!("expiry check could not read packing params: {err}");
-                false
-            }
-        }
-    }
-
-    /// Reset to capacity under the assignment write lock when the hash this
-    /// notice named is still stored from before the notice. `Ok(None)` when
-    /// that hash was replaced or the slot was stored at or after the notice.
-    /// A failed reset leaves the previous assignment in place.
-    fn expire_to_capacity(&self) -> eyre::Result<Option<Interval<PartitionChunkOffset>>> {
-        let Some(expired_hash) = self.expiry_partition_hash else {
-            eyre::bail!("expiry reset has no partition hash");
-        };
-        self.storage_module
-            .reset_expired_to_capacity(expired_hash, self.expiry_update_height)
-    }
-
-    /// Pack `range`. A full or closed channel keeps the span. A new expiry
-    /// replaces spans the channel has not accepted: the reset cleared them.
-    fn enqueue_expiry_packing(&mut self, range: PartitionChunkRange) {
-        self.deferred_expiry_packs.clear();
-        self.send_or_defer_expiry_pack(range);
-    }
-
-    fn send_or_defer_expiry_pack(&mut self, range: PartitionChunkRange) {
-        if matches!(
-            crate::storage_module_service::send_packing_request(
-                &self.service_senders.packing_sender,
-                &self.storage_module,
-                range,
-            ),
-            crate::storage_module_service::PackSend::Deferred
-        ) {
-            self.deferred_expiry_packs.push(range);
-        }
-    }
-
     /// React to an in-place VDF re-anchor after a deep reorg. The seed buffer's
     /// VALUES were rewritten to canonical while the step numbers stayed the same
-    /// (see `VdfState::reanchor_seeds`), so the recall-range rotation cached in
+    /// (see `VdfState::reanchor_seeds_to`), so the recall-range rotation cached in
     /// `self.ranges` is now derived from poisoned seeds. Because the step numbers
     /// remain consecutive, `get_recall_range`'s gap-driven reconstruction never
     /// fires on its own — so reset the rotation to a fresh state here, forcing the
@@ -492,6 +299,15 @@ impl PartitionMiningServiceInner {
         seed: &irys_types::H256,
         partition_hash: &irys_types::H256,
     ) -> eyre::Result<u64> {
+        // The rotation and its cache belong to one partition. After a change
+        // they would answer for the old one, so start over; the next step
+        // rebuilds from its reset step.
+        if self.ranges_partition != Some(*partition_hash) {
+            if self.ranges_partition.is_some() {
+                self.ranges = fresh_ranges(self.geometry);
+            }
+            self.ranges_partition = Some(*partition_hash);
+        }
         let next_ranges_step = self.ranges.last_step_num + 1; // next consecutive step expected to be calculated by ranges
         // Fast path only for the exact next step. A gap, or a step behind the
         // iterator, rebuilds the rotation. Advancing a rewound iterator mines a
@@ -832,7 +648,7 @@ impl PartitionMiningServiceInner {
         })
     }
 
-    /// Derive one stored data offset before the mining loop.
+    /// Derive one stored data offset once the module is first assigned.
     ///
     /// A failure is logged and counted. The service still mines. An empty
     /// partition, or a capacity assignment with no ledger, is skipped.
@@ -990,6 +806,12 @@ impl PartitionMiningServiceInner {
             return;
         };
 
+        // Refresh geometry and difficulty before resolving recall ranges so a
+        // transition across Fission activation E (or a reorg) never resolves
+        // `recall_range_index` under the old rotation and reads it under the new one.
+        self.refresh_mining_context();
+        let batch_geometry = self.geometry;
+
         // `seeds` arrives in step order. Keep only the newest
         // `MAX_PENDING_RECALLS`, evicting the oldest, so a slow recall read
         // drops the ranges least worth mining.
@@ -1016,6 +838,12 @@ impl PartitionMiningServiceInner {
         // resolving a step behind it rebuilds it from the reset step.
         let mut resolved = Vec::with_capacity(pending.len());
         for msg in &pending {
+            if self
+                .resize
+                .is_some_and(|r| msg.global_step < r.sampling_origin)
+            {
+                continue;
+            }
             match self.get_recall_range(msg.global_step, &msg.seed.0, &partition_hash) {
                 Ok(recall_range_index) => resolved.push((*msg, recall_range_index)),
                 Err(err) => error!(
@@ -1027,7 +855,7 @@ impl PartitionMiningServiceInner {
 
         // Read newest first. Newer ranges are worth more; each costs a full
         // recall read.
-        for (msg, recall_range_index) in resolved.into_iter().rev() {
+        for (msg, mut recall_range_index) in resolved.into_iter().rev() {
             // A recall read can lag the VDF by several steps. Each range's
             // lag is measured at its own mining time, not at the batch head.
             let current_step = self.steps_guard.current_step();
@@ -1038,6 +866,28 @@ impl PartitionMiningServiceInner {
                     self.storage_module.id, lag, msg.global_step
                 );
                 continue;
+            }
+
+            // The tip may have crossed activation E (or reorged) during an
+            // earlier recall read in this batch; re-resolve under the live geometry.
+            self.refresh_mining_context();
+            if self
+                .resize
+                .is_some_and(|r| msg.global_step < r.sampling_origin)
+            {
+                continue;
+            }
+            if self.geometry != batch_geometry {
+                match self.get_recall_range(msg.global_step, &msg.seed.0, &partition_hash) {
+                    Ok(updated) => recall_range_index = updated,
+                    Err(err) => {
+                        error!(
+                            "Error re-resolving recall range for storage_module {} partition_hash {} step {}: {:?}",
+                            self.storage_module.id, partition_hash, msg.global_step, err
+                        );
+                        continue;
+                    }
+                }
             }
 
             debug!(
@@ -1207,18 +1057,9 @@ impl PartitionMiningService {
     fn apply_broadcast(&mut self, evt: &MiningBroadcastEvent) {
         match evt {
             MiningBroadcastEvent::Difficulty(BroadcastDifficultyUpdate(h)) => {
-                self.state.finish_expiry_reset();
                 self.state.update_difficulty(h.diff);
             }
-            MiningBroadcastEvent::PartitionsExpiration(BroadcastPartitionsExpiration {
-                partition_hashes,
-                update_height,
-            }) => {
-                self.state
-                    .handle_partitions_expiration(partition_hashes, *update_height);
-            }
             MiningBroadcastEvent::Reanchored => {
-                self.state.finish_expiry_reset();
                 self.state.handle_reanchored();
             }
             MiningBroadcastEvent::Seed(_) => {
@@ -1233,10 +1074,7 @@ impl PartitionMiningService {
         let mut batch = vec![first];
         while let Ok(queued) = self.broadcast_rx.try_recv() {
             match queued.as_ref() {
-                MiningBroadcastEvent::Seed(_) => {
-                    self.state.finish_expiry_reset();
-                    batch.push(queued);
-                }
+                MiningBroadcastEvent::Seed(_) => batch.push(queued),
                 // A reanchor rewrites the seed values the queued seeds carry.
                 // Only seeds broadcast after the reanchor match the healed
                 // buffer, so the collected batch is stale.
@@ -1252,14 +1090,14 @@ impl PartitionMiningService {
 
     async fn start(mut self) {
         info!("Starting partition mining service");
-        // The startup derive maps partition offsets to ledger offsets, so it
-        // needs the tip's geometry, not the legacy default.
+        let assigned_at_start = self.state.storage_module.partition_assignment().is_some();
         self.state.refresh_mining_context();
-        self.state.check_startup_derive().await;
-        // Monotonic. A stalled runtime retries once, then waits again.
-        let mut expiry_retry = tokio::time::interval(Duration::from_secs(5));
-        expiry_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        expiry_retry.tick().await;
+        // Assigned drives check now. A parked drive checks on its first seed
+        // after assignment.
+        let mut startup_derive_pending = !assigned_at_start;
+        if assigned_at_start {
+            self.state.check_startup_derive().await;
+        }
         loop {
             tokio::select! {
                 // Shutdown
@@ -1281,7 +1119,7 @@ impl PartitionMiningService {
                     }
                 }
 
-                // Broadcast messages (seed/diff/expiration)
+                // Broadcast messages (seed/diff)
                 evt = self.broadcast_rx.recv() => {
                     match evt {
                         Some(arc_evt) => match arc_evt.as_ref() {
@@ -1289,7 +1127,15 @@ impl PartitionMiningService {
                             // them: the drain keeps only the newest ranges
                             // and mines them first.
                             MiningBroadcastEvent::Seed(_) => {
-                                self.state.finish_expiry_reset();
+                                if startup_derive_pending
+                                    && self.state.storage_module.partition_assignment().is_some()
+                                {
+                                    startup_derive_pending = false;
+                                    // It maps partition offsets to ledger
+                                    // offsets, so it needs the tip's geometry.
+                                    self.state.refresh_mining_context();
+                                    self.state.check_startup_derive().await;
+                                }
                                 self.drain_and_mine(Arc::clone(&arc_evt));
                             }
                             other => self.apply_broadcast(other),
@@ -1300,11 +1146,6 @@ impl PartitionMiningService {
                         }
                     }
                 }
-
-                _ = expiry_retry.tick(), if self.state.expiry_reset_pending
-                    || !self.state.deferred_expiry_packs.is_empty() => {
-                    self.state.finish_expiry_reset();
-                }
             }
         }
         info!("Partition mining service stopped");
@@ -1314,764 +1155,18 @@ impl PartitionMiningService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packing_service::PackingRequest;
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{PACKING_PARAMS_FILE_NAME, PackingParams, StorageModuleInfo};
+    use irys_domain::StorageModuleInfo;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
         ConsensusConfig, ConsensusOptions, DataLedger, DataTransactionLedger, H256, H256List,
-        LedgerChunkOffset, LedgerChunkRange, NodeConfig, StorageSyncConfig, SubmoduleIndexEngine,
-        irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
+        LedgerChunkOffset, LedgerChunkRange, NodeConfig, StorageSyncConfig, irys::IrysSigner,
+        ledger_chunk_offset_ii, partition::PartitionAssignment,
     };
     use irys_vdf::state::VdfState;
     use nodit::interval::ii;
     use std::sync::RwLock;
     use std::sync::atomic::AtomicBool;
-
-    /// One capacity or ledger module (10 chunks, recall range 2) and the
-    /// absolute submodule path an expiry reset writes `packing_params.toml` into.
-    fn open_expiry_module(
-        hash_byte: u8,
-        ledger: Option<(DataLedger, usize)>,
-    ) -> (
-        irys_testing_utils::utils::tempfile::TempDir,
-        Config,
-        Arc<StorageModule>,
-        H256,
-    ) {
-        let tmp_dir = TempDirBuilder::new().build();
-        let node_config = NodeConfig {
-            consensus: ConsensusOptions::Custom(ConsensusConfig {
-                chunk_size: 32,
-                num_chunks_in_partition: 10,
-                num_chunks_in_recall_range: 2,
-                ..ConsensusConfig::testing()
-            }),
-            base_directory: tmp_dir.path().to_path_buf(),
-            ..NodeConfig::testing()
-        };
-        let config = Config::new_with_random_peer_id(node_config);
-        let partition_hash = H256::repeat_byte(hash_byte);
-        let (ledger_id, slot_index) = match ledger {
-            Some((ledger, slot)) => (Some(ledger.into()), Some(slot)),
-            None => (None, None),
-        };
-        let info = StorageModuleInfo {
-            id: 0,
-            partition_assignment: Some(PartitionAssignment {
-                partition_hash,
-                miner_address: config.node_config.miner_address(),
-                ledger_id,
-                slot_index,
-            }),
-            submodules: vec![(
-                partition_chunk_offset_ie!(0, 10),
-                tmp_dir.path().join("hdd0"),
-            )],
-        };
-        let storage_module =
-            Arc::new(StorageModule::new(&info, &config).expect("test storage module"));
-        (tmp_dir, config, storage_module, partition_hash)
-    }
-
-    fn expiry_service(
-        config: &Config,
-        storage_module: Arc<StorageModule>,
-    ) -> (
-        PartitionMiningServiceInner,
-        crate::services::ServiceReceivers,
-    ) {
-        let vdf_state = Arc::new(RwLock::new(VdfState::new(
-            8,
-            0,
-            Arc::new(AtomicBool::new(false)),
-        )));
-        let (service_senders, receivers) = ServiceSenders::new();
-        let inner = PartitionMiningServiceInner::new(
-            config,
-            service_senders,
-            storage_module,
-            false,
-            VdfStateReadonly::new(vdf_state),
-            U256::zero(),
-            None,
-            None,
-        );
-        (inner, receivers)
-    }
-
-    fn write_synced_data(storage: &StorageModule, byte: u8) {
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![byte; 32],
-            ChunkType::Data,
-        ));
-        storage.force_sync_pending_chunks().expect("sync data");
-    }
-
-    /// A failed expiry reset must not enqueue packing. The retry does.
-    #[test]
-    fn failed_expiry_reset_does_not_pack_until_retry() {
-        let (_tmp, config, storage_module, partition_hash) = open_expiry_module(0x77, None);
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.handle_partitions_expiration(&H256List(vec![H256::repeat_byte(0x01)]), 11);
-        assert!(!inner.expiry_reset_pending);
-
-        storage_module.fail_next_reset_for_test();
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 11);
-        assert!(inner.expiry_reset_pending);
-        assert!(storage_module.reset_incomplete());
-        assert!(receivers.packing.try_recv().is_err());
-
-        inner.finish_expiry_reset();
-        assert!(!inner.expiry_reset_pending);
-        assert!(!storage_module.reset_incomplete());
-        assert!(receivers.packing.try_recv().is_ok());
-        inner.finish_expiry_reset();
-        assert!(receivers.packing.try_recv().is_err());
-    }
-
-    /// The storage task can install the epoch's new ledger before this task
-    /// reads the expiry notice. The notice must not replace that ledger with
-    /// capacity, and it must not clear the index the assignment update owns.
-    #[test]
-    fn expiry_notice_keeps_a_ledger_installed_before_it() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x77, Some((DataLedger::Submit, 0)));
-        let miner = config.node_config.miner_address();
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x11);
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-        storage_module
-            .assign_partition(
-                PartitionAssignment {
-                    partition_hash,
-                    miner_address: miner,
-                    ledger_id: Some(DataLedger::Publish.into()),
-                    slot_index: Some(1),
-                },
-                20,
-            )
-            .expect("install the reassignment");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, partition_hash);
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Publish.into()));
-        assert_eq!(assignment.slot_index, Some(1));
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data),
-            "the expiry notice must not clear the index of the new ledger"
-        );
-        assert!(!inner.expiry_reset_pending);
-        assert!(receivers.packing.try_recv().is_err());
-    }
-
-    /// A ledger slot stored before the notice is the slot that expired. The
-    /// notice resets it to capacity and queues packing.
-    #[test]
-    fn expiry_notice_resets_a_ledger_stored_before_it() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x78, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, partition_hash);
-        assert_eq!(assignment.ledger_id, None);
-        assert_eq!(assignment.slot_index, None);
-        assert!(!inner.expiry_reset_pending);
-        assert!(receivers.packing.try_recv().is_ok());
-    }
-
-    fn fill_expiry_packing_channel(inner: &PartitionMiningServiceInner) {
-        use tokio::sync::mpsc::error::TrySendError;
-        let sender = inner.service_senders.packing_sender();
-        let range = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0));
-        loop {
-            let request =
-                PackingRequest::new(Arc::clone(&inner.storage_module), range).expect("assigned");
-            match sender.try_send(request) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => break,
-                Err(TrySendError::Closed(_)) => panic!("packing channel closed while filling"),
-            }
-        }
-    }
-
-    fn count_full_expiry_spans(receivers: &mut crate::services::ServiceReceivers) -> usize {
-        let mut full = 0_usize;
-        while let Ok(request) = receivers.packing.try_recv() {
-            if *request.chunk_range().0.start() == 0 && *request.chunk_range().0.end() == 9 {
-                full += 1;
-            }
-        }
-        full
-    }
-
-    /// The channel has room. Expiry stores capacity and sends the span once.
-    /// A later retry does not send it again.
-    #[test]
-    fn open_channel_expiry_sends_the_span_once() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x81, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-
-        assert_eq!(
-            storage_module.partition_assignment().unwrap().ledger_id,
-            None
-        );
-        assert!(!inner.expiry_reset_pending);
-        assert_eq!(count_full_expiry_spans(&mut receivers), 1);
-        inner.finish_expiry_reset();
-        assert_eq!(count_full_expiry_spans(&mut receivers), 0);
-    }
-
-    /// The channel is full when expiry stores capacity. The span stays queued
-    /// and is sent once the channel can take it.
-    #[test]
-    #[tracing_test::traced_test]
-    fn full_channel_expiry_sends_the_kept_span_after_room() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x82, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-        fill_expiry_packing_channel(&inner);
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-
-        assert_eq!(
-            storage_module.partition_assignment().unwrap().ledger_id,
-            None,
-            "the capacity assignment is stored before the send"
-        );
-        assert!(!inner.expiry_reset_pending, "the reset finished");
-        assert_eq!(
-            count_full_expiry_spans(&mut receivers),
-            0,
-            "a saturated channel does not accept the expiry span"
-        );
-        assert!(
-            logs_contain("Deferring packing request until the channel accepts it"),
-            "a saturated channel keeps the span"
-        );
-        assert!(
-            !logs_contain("Dropping packing request"),
-            "a kept span is not logged as dropped"
-        );
-
-        inner.finish_expiry_reset();
-        assert_eq!(
-            count_full_expiry_spans(&mut receivers),
-            1,
-            "the kept span is sent once the channel is empty"
-        );
-        inner.finish_expiry_reset();
-        assert_eq!(count_full_expiry_spans(&mut receivers), 0);
-    }
-
-    /// Data written after the reset, before the deferred send, is not packed.
-    #[test]
-    fn full_channel_expiry_does_not_pack_a_span_that_became_data() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x83, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-        fill_expiry_packing_channel(&inner);
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-        assert_eq!(count_full_expiry_spans(&mut receivers), 0);
-
-        for offset in 0..10_u32 {
-            assert!(storage_module.write_chunk(
-                PartitionChunkOffset::from(offset),
-                vec![0xD4_u8; 32],
-                ChunkType::Data,
-            ));
-        }
-        storage_module
-            .force_sync_pending_chunks()
-            .expect("sync data");
-
-        inner.finish_expiry_reset();
-        assert!(
-            receivers.packing.try_recv().is_err(),
-            "data that landed before the deferred send is not packed"
-        );
-    }
-
-    /// Only the offsets that are still uninitialized are packed on the retry.
-    #[test]
-    fn full_channel_expiry_packs_only_the_offsets_still_uninitialized() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x84, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-        fill_expiry_packing_channel(&inner);
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-        assert_eq!(count_full_expiry_spans(&mut receivers), 0);
-
-        assert!(storage_module.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![0xD4_u8; 32],
-            ChunkType::Data,
-        ));
-        storage_module
-            .force_sync_pending_chunks()
-            .expect("sync data");
-
-        inner.finish_expiry_reset();
-        let request = receivers
-            .packing
-            .try_recv()
-            .expect("the uninitialized tail is packed");
-        assert_eq!(*request.chunk_range().0.start(), 1);
-        assert_eq!(*request.chunk_range().0.end(), 9);
-        assert!(receivers.packing.try_recv().is_err());
-    }
-
-    /// A closed packing channel keeps the span. A later retry still holds it.
-    #[test]
-    fn closed_channel_expiry_keeps_the_span() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x85, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, receivers) = expiry_service(&config, Arc::clone(&storage_module));
-        drop(receivers);
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-
-        assert_eq!(
-            storage_module.partition_assignment().unwrap().ledger_id,
-            None
-        );
-        assert!(!inner.expiry_reset_pending);
-        assert_eq!(inner.deferred_expiry_packs.len(), 1);
-        inner.finish_expiry_reset();
-        assert_eq!(inner.deferred_expiry_packs.len(), 1);
-    }
-
-    /// A later reset replaces a span the channel has not accepted. The retry
-    /// sends that new span, not the one from the previous reset.
-    #[test]
-    fn later_expiry_replaces_a_deferred_span() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x86, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the notice");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-        fill_expiry_packing_channel(&inner);
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-        assert_eq!(inner.deferred_expiry_packs.len(), 1);
-
-        storage_module.fail_next_reset_for_test();
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 30);
-        assert!(inner.expiry_reset_pending);
-        assert_eq!(
-            inner.deferred_expiry_packs.len(),
-            1,
-            "a failed reset leaves the span the channel did not take"
-        );
-        assert_eq!(count_full_expiry_spans(&mut receivers), 0);
-
-        inner.finish_expiry_reset();
-        assert!(!inner.expiry_reset_pending);
-        assert!(inner.deferred_expiry_packs.is_empty());
-        assert_eq!(
-            count_full_expiry_spans(&mut receivers),
-            1,
-            "the retry sends the span from the reset that stored capacity"
-        );
-        inner.finish_expiry_reset();
-        assert_eq!(count_full_expiry_spans(&mut receivers), 0);
-    }
-
-    /// The height check can see the expiring slot and then drop its lock.
-    /// The storage task can store this epoch's ledger before the capacity
-    /// reset runs. That reset must see the new slot and leave it in place.
-    #[test]
-    fn expire_to_capacity_keeps_a_ledger_stored_after_the_height_check() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x79, Some((DataLedger::Submit, 0)));
-        let miner = config.node_config.miner_address();
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the expiring slot");
-        let (mut inner, _receivers) = expiry_service(&config, Arc::clone(&storage_module));
-        // The notice sampled this slot. The sample says "reset".
-        assert!(!inner.ledger_slot_stored_since(20));
-
-        storage_module
-            .assign_partition(
-                PartitionAssignment {
-                    partition_hash,
-                    miner_address: miner,
-                    ledger_id: Some(DataLedger::Publish.into()),
-                    slot_index: Some(1),
-                },
-                20,
-            )
-            .expect("install the epoch ledger");
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x21);
-
-        inner.expiry_update_height = 20;
-        inner.expiry_partition_hash = Some(partition_hash);
-        assert!(
-            inner
-                .expire_to_capacity()
-                .expect("the expiry read succeeds")
-                .is_none(),
-            "the capacity reset must not run"
-        );
-
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, partition_hash);
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Publish.into()));
-        assert_eq!(assignment.slot_index, Some(1));
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data),
-            "a ledger stored after the height check must keep its index"
-        );
-        let (_assignment, height) = storage_module
-            .partition_assignment_with_height()
-            .expect("packing params");
-        assert_eq!(height, Some(20));
-    }
-
-    /// Expiry named hash H. The storage task then assigned a different hash,
-    /// still stored below the notice. The reset must not replace that
-    /// assignment or stamp the expiry height onto it.
-    #[test]
-    fn expire_to_capacity_leaves_a_hash_the_notice_did_not_name() {
-        let (_tmp, config, storage_module, expired_hash) =
-            open_expiry_module(0x7a, Some((DataLedger::Submit, 0)));
-        let miner = config.node_config.miner_address();
-        let other_hash = H256::repeat_byte(0x7b);
-        storage_module
-            .assign_partition(
-                PartitionAssignment {
-                    partition_hash: other_hash,
-                    miner_address: miner,
-                    ledger_id: Some(DataLedger::Publish.into()),
-                    slot_index: Some(1),
-                },
-                15,
-            )
-            .expect("assign a different hash below the notice");
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x31);
-        let (mut inner, _receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.expiry_update_height = 40;
-        inner.expiry_partition_hash = Some(expired_hash);
-        assert!(
-            inner
-                .expire_to_capacity()
-                .expect("the expiry read succeeds")
-                .is_none(),
-            "a different hash must not be reset"
-        );
-
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, other_hash);
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Publish.into()));
-        assert_eq!(assignment.slot_index, Some(1));
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-        let (_assignment, height) = storage_module
-            .partition_assignment_with_height()
-            .expect("packing params");
-        assert_eq!(height, Some(15));
-    }
-
-    /// A failed expiry stays armed. A later notice that does not name this
-    /// hash drops that expiry. The retry must not store capacity, and it
-    /// must not stamp the old expiry height onto the slot.
-    #[test]
-    fn notice_that_omits_the_hash_clears_a_failed_expiry() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x7c, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the failed expiry");
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x41);
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        storage_module.fail_next_reset_for_test();
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 40);
-        assert!(inner.expiry_reset_pending);
-        assert!(storage_module.reset_incomplete());
-        assert!(receivers.packing.try_recv().is_err());
-
-        inner.handle_partitions_expiration(&H256List(vec![H256::repeat_byte(0x7d)]), 50);
-        assert!(
-            !inner.expiry_reset_pending,
-            "a notice that omits this hash must drop the armed expiry"
-        );
-
-        inner.finish_expiry_reset();
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, partition_hash);
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Submit.into()));
-        assert_eq!(assignment.slot_index, Some(0));
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-        let (_assignment, height) = storage_module
-            .partition_assignment_with_height()
-            .expect("packing params");
-        assert_eq!(height, Some(10));
-        assert!(receivers.packing.try_recv().is_err());
-    }
-
-    /// A later notice that still names the hash finishes the failed expiry.
-    #[test]
-    fn later_notice_that_names_the_hash_still_resets() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x7e, Some((DataLedger::Submit, 0)));
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the slot before the failed expiry");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        storage_module.fail_next_reset_for_test();
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 40);
-        assert!(inner.expiry_reset_pending);
-        assert!(receivers.packing.try_recv().is_err());
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 50);
-        assert!(!inner.expiry_reset_pending);
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, partition_hash);
-        assert_eq!(assignment.ledger_id, None);
-        assert_eq!(assignment.slot_index, None);
-        let (_assignment, height) = storage_module
-            .partition_assignment_with_height()
-            .expect("packing params");
-        assert_eq!(height, Some(50));
-        assert!(receivers.packing.try_recv().is_ok());
-    }
-
-    fn write_packing_params(path: &std::path::Path, params: &PackingParams) {
-        params.write_to_disk(path).expect("rewrite packing params");
-    }
-
-    /// The slot this notice must keep is Publish at the notice height. A
-    /// packing file that cannot be read must not clear that index. The expiry
-    /// stays armed until the file can be read, then the ledger stays.
-    #[test]
-    fn unreadable_packing_params_does_not_reset_a_ledger_the_notice_keeps() {
-        let (tmp_dir, config, storage_module, partition_hash) =
-            open_expiry_module(0x81, Some((DataLedger::Publish, 1)));
-        let miner = config.node_config.miner_address();
-        let publish = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(publish, 20)
-            .expect("store the ledger at the notice height");
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x51);
-        let params_path = tmp_dir.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
-        std::fs::write(&params_path, b"not toml\n").expect("corrupt packing params");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data),
-            "an unreadable packing file must not clear the index"
-        );
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Publish.into()));
-        assert!(inner.expiry_reset_pending);
-        assert!(!storage_module.reset_incomplete());
-        assert!(receivers.packing.try_recv().is_err());
-
-        inner.finish_expiry_reset();
-        assert!(
-            inner.expiry_reset_pending,
-            "the expiry stays armed until the capacity assignment is stored or the slot is kept"
-        );
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-
-        write_packing_params(
-            &params_path,
-            &PackingParams {
-                packing_address: miner,
-                partition_hash: Some(partition_hash),
-                ledger: Some(DataLedger::Publish.into()),
-                slot: Some(1),
-                last_updated_height: Some(20),
-                entropy_packing_iterations: Some(config.consensus.entropy_packing_iterations),
-                chunk_size: Some(32),
-            },
-        );
-        inner.finish_expiry_reset();
-        assert!(!inner.expiry_reset_pending);
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Publish.into()));
-        assert_eq!(assignment.slot_index, Some(1));
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-        assert!(receivers.packing.try_recv().is_err());
-    }
-
-    /// A real expiry whose packing file cannot be read must not reset yet.
-    /// Once the file is readable again, the old slot is reset and packed.
-    #[test]
-    fn unreadable_packing_params_retries_an_expiry_that_must_reset() {
-        let (tmp_dir, config, storage_module, partition_hash) =
-            open_expiry_module(0x82, Some((DataLedger::Submit, 0)));
-        let miner = config.node_config.miner_address();
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store the expiring slot");
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x61);
-        let params_path = tmp_dir.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
-        std::fs::write(&params_path, b"not toml\n").expect("corrupt packing params");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-        assert!(inner.expiry_reset_pending);
-        assert!(receivers.packing.try_recv().is_err());
-
-        inner.finish_expiry_reset();
-        assert!(inner.expiry_reset_pending);
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-
-        write_packing_params(
-            &params_path,
-            &PackingParams {
-                packing_address: miner,
-                partition_hash: Some(partition_hash),
-                ledger: Some(DataLedger::Submit.into()),
-                slot: Some(0),
-                last_updated_height: Some(10),
-                entropy_packing_iterations: Some(config.consensus.entropy_packing_iterations),
-                chunk_size: Some(32),
-            },
-        );
-        inner.finish_expiry_reset();
-        assert!(!inner.expiry_reset_pending);
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.ledger_id, None);
-        assert_eq!(assignment.slot_index, None);
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Uninitialized)
-        );
-        let (_assignment, height) = storage_module
-            .partition_assignment_with_height()
-            .expect("packing params");
-        assert_eq!(height, Some(20));
-        assert!(receivers.packing.try_recv().is_ok());
-    }
-
-    /// The reset failed, then the storage task stored Publish at the notice
-    /// height and wrote a chunk. The retry must keep that slot and must not
-    /// pack over it.
-    #[test]
-    fn finish_expiry_reset_keeps_a_ledger_installed_while_pending() {
-        let (_tmp, config, storage_module, partition_hash) =
-            open_expiry_module(0x83, Some((DataLedger::Submit, 0)));
-        let miner = config.node_config.miner_address();
-        let submit = storage_module.partition_assignment().expect("assigned");
-        storage_module
-            .assign_partition(submit, 10)
-            .expect("store submit slot 0");
-        let (mut inner, mut receivers) = expiry_service(&config, Arc::clone(&storage_module));
-
-        storage_module.fail_next_reset_for_test();
-        inner.handle_partitions_expiration(&H256List(vec![partition_hash]), 20);
-        assert!(inner.expiry_reset_pending);
-        assert!(storage_module.reset_incomplete());
-        assert!(receivers.packing.try_recv().is_err());
-
-        storage_module
-            .assign_partition(
-                PartitionAssignment {
-                    partition_hash,
-                    miner_address: miner,
-                    ledger_id: Some(DataLedger::Publish.into()),
-                    slot_index: Some(1),
-                },
-                20,
-            )
-            .expect("install publish while the reset is pending");
-        let offset = PartitionChunkOffset::from(0);
-        write_synced_data(&storage_module, 0x71);
-
-        inner.finish_expiry_reset();
-        assert!(!inner.expiry_reset_pending);
-        let assignment = storage_module.partition_assignment().expect("assigned");
-        assert_eq!(assignment.partition_hash, partition_hash);
-        assert_eq!(assignment.ledger_id, Some(DataLedger::Publish.into()));
-        assert_eq!(assignment.slot_index, Some(1));
-        assert_eq!(
-            storage_module.get_chunk_type(&offset),
-            Some(ChunkType::Data)
-        );
-        let (_assignment, height) = storage_module
-            .partition_assignment_with_height()
-            .expect("packing params");
-        assert_eq!(height, Some(20));
-        assert!(receivers.packing.try_recv().is_err());
-    }
 
     fn open_recall_miner(
         recall_range: u64,
@@ -2158,10 +1253,12 @@ mod tests {
         // The VDF thread re-anchors the buffer in place (steps 1..=3 rewritten onto
         // canonical seeds) and then broadcasts `Reanchored`.
         let corrected: Vec<H256> = (1..=3_u8).map(|n| H256::repeat_byte(0xB0 + n)).collect();
-        vdf_state
-            .write()
-            .unwrap()
-            .reanchor_seeds(corrected.iter().copied().map(Seed).collect());
+        vdf_state.write().unwrap().reanchor_seeds_to(
+            corrected.iter().copied().map(Seed).collect(),
+            3,
+            3,
+            true,
+        );
 
         inner.handle_reanchored();
         assert_eq!(
@@ -2188,6 +1285,33 @@ mod tests {
             "post-reanchor recall range must equal a rebuild from the corrected steps"
         );
         assert_eq!(inner.ranges.last_step_num, 4);
+    }
+
+    /// A new partition on the module starts a fresh rotation: the next
+    /// consecutive step answers as a miner that only ever mined that
+    /// partition, not from the old partition's rotation or cache.
+    #[test]
+    fn partition_change_restarts_the_rotation() {
+        let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(1);
+        for step in 1..=3_u64 {
+            vdf_state
+                .write()
+                .unwrap()
+                .store_step(Seed(H256::repeat_byte(0xA0 + step as u8)), step);
+        }
+        let other = H256::repeat_byte(0x99);
+        assert_ne!(other, partition_hash);
+
+        let mut inner = recall_inner(&config, Arc::clone(&storage_module), Arc::clone(&vdf_state));
+        for step in 1..=3_u64 {
+            inner.test_get_recall_range(step, H256::repeat_byte(step as u8), partition_hash);
+        }
+        // A miner that starts on the new partition at step 3.
+        let mut oracle = recall_inner(&config, storage_module, Arc::clone(&vdf_state));
+        let expected = oracle.test_get_recall_range(3, H256::repeat_byte(3), other);
+
+        let got = inner.test_get_recall_range(3, H256::repeat_byte(3), other);
+        assert_eq!(got, expected, "the old partition's rotation answered");
     }
 
     /// A step behind the rotation iterator must rebuild. The oracle only
@@ -2275,7 +1399,12 @@ mod tests {
                 &chunk,
                 solution.chunk_offset,
                 &seed,
-                irys_types::hardfork_config::Activation::Inactive,
+                config.consensus.hardforks.delta_for_block(
+                    irys_types::global_clock()
+                        .now_ms()
+                        .expect("clock")
+                        .to_secs()
+                ),
             ),
             "solution hash must be over the true offset"
         );
@@ -2305,7 +1434,6 @@ mod tests {
 
     /// `tx_data` replaces the four full chunks when `indexed` is set. The
     /// partition stays [`DATA_CHUNKS`] long, so a short tail still has a slot.
-    // MDBX-SUBMODULE-INDEX: this helper opens only MDBX. Retarget it at RocksDB, or delete the tests that call open_data_miner.
     fn open_data_miner_with_tx_data(
         difficulty: U256,
         indexed: bool,
@@ -2316,20 +1444,13 @@ mod tests {
         PartitionMiningServiceInner,
         Option<irys_types::DataTransactionHeader>,
     ) {
-        open_data_miner_for_index(
-            difficulty,
-            indexed,
-            tx_data,
-            SubmoduleIndexEngine::Mdbx,
-            false,
-        )
+        open_data_miner_for_index(difficulty, indexed, tx_data, false)
     }
 
     fn open_data_miner_for_index(
         difficulty: U256,
         indexed: bool,
         tx_data: Option<Vec<u8>>,
-        index: SubmoduleIndexEngine,
         with_consensus_db: bool,
     ) -> (
         irys_testing_utils::utils::tempfile::TempDir,
@@ -2339,7 +1460,7 @@ mod tests {
     ) {
         let tmp_dir = TempDirBuilder::new().build();
         let chunks = DATA_CHUNKS;
-        let mut node_config = NodeConfig {
+        let node_config = NodeConfig {
             consensus: ConsensusOptions::Custom(ConsensusConfig {
                 chunk_size: 32,
                 num_chunks_in_partition: chunks,
@@ -2355,7 +1476,6 @@ mod tests {
             base_directory: tmp_dir.path().to_path_buf(),
             ..NodeConfig::testing()
         };
-        node_config.database.submodule_index = index;
         let config = Config::new_with_random_peer_id(node_config);
         let partition_hash = H256::repeat_byte(0x11);
         let info = StorageModuleInfo {
@@ -2486,13 +1606,8 @@ mod tests {
     fn unplaced_data_chunk_does_not_stop_the_recall_scan() {
         use irys_database::submodule::SubmoduleStore as _;
 
-        let (_tmp, storage, mut inner, _header) = open_data_miner_for_index(
-            U256::zero(),
-            true,
-            None,
-            SubmoduleIndexEngine::Rocksdb,
-            true,
-        );
+        let (_tmp, storage, mut inner, _header) =
+            open_data_miner_for_index(U256::zero(), true, None, true);
         let first = PartitionChunkOffset::from(0);
         let second = PartitionChunkOffset::from(1);
         let submodule = storage.get_submodule(first).expect("submodule");
@@ -2582,7 +1697,17 @@ mod tests {
     /// sends no broadcast, yet the miner must still mine the tip's target.
     #[test]
     fn tip_difficulty_overrides_stale_broadcast() {
-        let (_tmp, _storage, mut inner, _header) = open_data_miner(U256::zero(), true);
+        let (_tmp, storage, mut inner, _header) = open_data_miner(U256::zero(), true);
+        for offset in 0..DATA_CHUNKS {
+            assert!(storage.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![0_u8; storage.config.consensus.chunk_size as usize],
+                ChunkType::Entropy,
+            ));
+        }
+        storage
+            .force_sync_pending_chunks()
+            .expect("sync entropy fixture");
         inner.update_difficulty(U256::MAX);
         assert!(
             mine_once(&mut inner).is_none(),
@@ -2611,29 +1736,136 @@ mod tests {
         assert_eq!(inner.difficulty, U256::zero());
     }
 
+    /// When the tip has already activated Fission, `handle_seeds` must refresh
+    /// geometry before resolving `recall_range_index`, otherwise the first step
+    /// after activation resolves under the legacy rotation and reads under the
+    /// resized one.
     #[test]
-    fn winning_data_chunk_reads_its_own_paths() {
-        let (_tmp, storage, mut inner, _header) = open_data_miner(U256::zero(), true);
-        let offset = PartitionChunkOffset::from(0);
-        let (expected_tx, expected_data) = storage
-            .read_tx_data_path(LedgerChunkOffset::from(*offset))
-            .expect("pre-read paths");
-        let expected_tx = expected_tx.expect("tx path");
-        let expected_data = expected_data.expect("data path");
-        inner.clear_data_path_lookups();
+    fn handle_seeds_refreshes_fission_geometry_before_resolving_range() {
+        let tmp_dir = TempDirBuilder::new().prefix("fission_seed_refresh").build();
+        let fission = irys_types::hardfork_config::Fission {
+            activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
+            partition_chunks: 8,
+            recall_chunks: 2,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+        };
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp_dir.path().to_path_buf();
+        let c = node_config.consensus.get_mut();
+        c.chunk_size = 32;
+        c.num_chunks_in_partition = 20;
+        c.num_chunks_in_recall_range = 4; // 5 legacy ranges vs 4 resized ranges
+        c.hardforks.fission = Some(fission);
+        let config = Config::new_with_random_peer_id(node_config);
+        let partition_hash = H256::repeat_byte(0x33);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+            }),
+            submodules: vec![(partition_chunk_offset_ie!(0, 20), "hdd0".into())],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config).expect("storage module"));
+        for offset in 0..20_u32 {
+            assert!(storage_module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![offset as u8; 32],
+                ChunkType::Entropy,
+            ));
+        }
+        storage_module.force_sync_pending_chunks().expect("sync");
 
-        let solution = mine_once(&mut inner).expect("difficulty 0 finds the first chunk");
-        assert_eq!(solution.chunk_offset, 0);
-        assert_eq!(solution.tx_path, TxPathSource::Stored(Some(expected_tx)));
-        assert_eq!(
-            solution.data_path.as_deref(),
-            Some(expected_data.as_slice())
-        );
-        assert_eq!(
-            inner.data_path_lookup_count(),
-            1,
-            "one winning offset opens one path read"
-        );
+        let seed1 = H256::repeat_byte(0x11);
+        // Pick a step-2 seed where legacy 5-range rotation (origin 1) picks a
+        // different recall range than the resized 4-range rotation (origin 2).
+        let (seed2, expected_resized_range) = (1_u8..=255)
+            .find_map(|b| {
+                let s2 = H256::repeat_byte(b);
+                let legacy = irys_efficient_sampling::get_recall_range(
+                    5,
+                    &H256List(vec![seed1, s2]),
+                    &partition_hash,
+                )
+                .unwrap();
+                let resized = irys_efficient_sampling::get_recall_range(
+                    4,
+                    &H256List(vec![s2]),
+                    &partition_hash,
+                )
+                .unwrap();
+                (legacy != resized).then_some((s2, resized as u32))
+            })
+            .expect("divergent seed");
+
+        let mut vdf = VdfState::new(8, 0, Arc::new(AtomicBool::new(false)));
+        vdf.store_step(Seed(seed1), 1);
+        vdf.store_step(Seed(seed2), 2);
+        let vdf_guard = VdfStateReadonly::new(Arc::new(RwLock::new(vdf)));
+
+        let mut tip = irys_types::IrysBlockHeader::new_mock_header();
+        tip.height = config.consensus.epoch.num_blocks_in_epoch;
+        tip.diff = U256::zero();
+        irys_testing_utils::IrysBlockHeaderTestExt::test_sign(&mut tip);
+        let mut tree = irys_domain::BlockTree::new(&tip, config.consensus.clone());
+        let mut snapshot = irys_domain::EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        snapshot.partition_resize = Some(irys_types::partition_resize::PartitionResizeState {
+            params: fission,
+            activation_height: tip.height,
+            activation_hash: tip.block_hash,
+            sampling_origin: 2,
+            preserved_id_floor: 0,
+            reference_partition_chunks: 20,
+        });
+        tree.blocks.get_mut(&tip.block_hash).unwrap().epoch_snapshot = Arc::new(snapshot);
+
+        let (service_senders, mut receivers) = ServiceSenders::new();
+        let mut inner = PartitionMiningServiceInner::new(
+            &config,
+            service_senders,
+            Arc::clone(&storage_module),
+            true,
+            vdf_guard,
+            U256::MAX,
+            None,
+            None,
+        )
+        .with_block_tree(irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(
+            tree,
+        ))));
+
+        // Miner starts on legacy geometry (20 chunks / 4 recall); tip is already
+        // on the activated epoch with sampling_origin = 2. Step 1 precedes origin
+        // and must be skipped; step 2 must resolve under the resized 4-range pass.
+        let msg1 = BroadcastMiningSeed {
+            seed: Seed(seed1),
+            checkpoints: H256List::default(),
+            global_step: 1,
+        };
+        let msg2 = BroadcastMiningSeed {
+            seed: Seed(seed2),
+            checkpoints: H256List::default(),
+            global_step: 2,
+        };
+        inner.handle_seeds(&[&msg1, &msg2]);
+
+        let (cmd, _span) = receivers
+            .block_producer
+            .try_recv()
+            .expect("resized step-2 seed must emit a solution")
+            .into_inner();
+        let BlockProducerCommand::SolutionFound { solution, .. } = cmd else {
+            panic!("expected SolutionFound");
+        };
+        assert_eq!(solution.vdf_step, 2);
+        assert_eq!(solution.chunk_offset / 2, expected_resized_range);
+        assert!(solution.chunk_offset < 8);
     }
 
     #[test]
@@ -2653,7 +1885,15 @@ mod tests {
 
     #[test]
     fn winning_data_chunk_whose_leaf_does_not_bind_submits_nothing() {
-        let (_tmp, storage, mut inner, _header) = open_data_miner(U256::zero(), true);
+        let (tmp, storage, _inner, header) = open_data_miner(U256::zero(), true);
+        let header = header.expect("indexed header");
+        // Derivation works, so only the leaf binding can reject the win.
+        let (mut inner, runtime) = miner_with_tx_path_derivation(tmp.path(), &storage, &header);
+        let _enter = runtime.enter();
+        assert!(
+            mine_once(&mut inner).is_some(),
+            "the intact chunk binds its leaf and wins"
+        );
         let end = PartitionChunkOffset::from(DATA_CHUNKS - 1);
         let mut before = Vec::new();
         for offset in 0..=*end {
@@ -2666,7 +1906,7 @@ mod tests {
         assert!(
             before
                 .iter()
-                .all(|(tx_path, data_path)| tx_path.is_some() && data_path.is_some())
+                .all(|(tx_path, data_path)| tx_path.is_none() && data_path.is_some())
         );
         let garbage = vec![0xA5_u8; 32];
         for offset in 0..DATA_CHUNKS {
@@ -2833,7 +2073,6 @@ mod tests {
     #[test]
     fn missing_tx_path_without_a_database_submits_nothing() {
         let (_tmp, storage, mut inner, _header) = open_data_miner(U256::zero(), true);
-        clear_stored_tx_paths(&storage);
         let (tx_path, data_path) = storage
             .read_tx_data_paths(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))
             .expect("read")
@@ -2848,23 +2087,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn missing_stored_tx_path_derives_the_merkle_proof() {
-        // RocksDB v1 stores no tx path, so a data win derives it. The chunk
-        // keeps its placement, which gives the chunk index.
-        let (tmp, storage, _inner, header) = open_data_miner_for_index(
-            U256::zero(),
-            true,
-            None,
-            SubmoduleIndexEngine::Rocksdb,
-            false,
-        );
-        let header = header.expect("indexed header");
-        let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
-        let expected = tx_paths[0].proof.clone();
-        let db_dir = tmp.path().join("consensus");
+    /// A miner over `storage` that derives tx paths from a consensus database
+    /// holding `header` in a Submit block. Keep the runtime entered until
+    /// `resolve`: dropping it first drops a blocking task that has not started.
+    fn miner_with_tx_path_derivation(
+        tmp: &std::path::Path,
+        storage: &Arc<StorageModule>,
+        header: &irys_types::DataTransactionHeader,
+    ) -> (PartitionMiningServiceInner, tokio::runtime::Runtime) {
+        let db_dir = tmp.join("consensus");
         std::fs::create_dir_all(&db_dir).expect("consensus dir");
-        let db = write_submit_chain(&db_dir, &header, storage.config.consensus.chunk_size);
+        let db = write_submit_chain(&db_dir, header, storage.config.consensus.chunk_size);
         let pool =
             Arc::new(irys_database::tx_path_derive::tx_path_derive_pool(2).expect("tx path pool"));
         let vdf_state = Arc::new(RwLock::new(VdfState::new(
@@ -2873,21 +2106,148 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         )));
         let (service_senders, _receivers) = ServiceSenders::new();
-        let mut inner = PartitionMiningServiceInner::new(
+        let inner = PartitionMiningServiceInner::new(
             &storage.config,
             service_senders,
-            Arc::clone(&storage),
+            Arc::clone(storage),
             false,
             VdfStateReadonly::new(vdf_state),
             U256::zero(),
             Some(db),
             Some(pool),
         );
-        // Keep the runtime alive until `resolve`. Dropping it first drops a
-        // blocking task that has not started.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
+        (inner, runtime)
+    }
+
+    #[test]
+    fn startup_derive_checks_assigned_drive_without_a_seed_and_parked_drive_on_a_seed() {
+        use irys_database::submodule::SubmoduleStore as _;
+
+        let (assigned_tmp, assigned_storage, _inner, assigned_header) =
+            open_data_miner(U256::zero(), true);
+        let assigned_header = assigned_header.expect("indexed header");
+        let assigned_submodule = assigned_storage
+            .get_submodule(PartitionChunkOffset::from(0))
+            .expect("submodule");
+        assigned_submodule
+            .db
+            .update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                    None,
+                )
+            })
+            .expect("clear placement");
+        let (assigned_inner, _assigned_derive_runtime) =
+            miner_with_tx_path_derivation(assigned_tmp.path(), &assigned_storage, &assigned_header);
+
+        let (parked_tmp, parked_storage, _inner, parked_header) =
+            open_data_miner(U256::zero(), true);
+        let parked_header = parked_header.expect("indexed header");
+        let parked_submodule = parked_storage
+            .get_submodule(PartitionChunkOffset::from(0))
+            .expect("submodule");
+        parked_submodule
+            .db
+            .update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                    None,
+                )
+            })
+            .expect("clear placement");
+        let (parked_inner, _parked_derive_runtime) =
+            miner_with_tx_path_derivation(parked_tmp.path(), &parked_storage, &parked_header);
+        let parked_assignment = parked_storage
+            .park_assignment()
+            .expect("assigned before parking");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async move {
+            let before_assigned = metrics::tx_path_derive_failed_for_test();
+            let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let broadcast_rx = assigned_inner.service_senders.subscribe_mining_broadcast();
+            let assigned_service = PartitionMiningService {
+                shutdown: shutdown_rx,
+                state: assigned_inner,
+                cmd_rx,
+                broadcast_rx,
+            };
+            drop(cmd_tx);
+            assigned_service.start().await;
+            assert_eq!(
+                metrics::tx_path_derive_failed_for_test(),
+                before_assigned + 1,
+                "an assigned drive checks before receiving a seed"
+            );
+
+            let before_parked = metrics::tx_path_derive_failed_for_test();
+            let bus = parked_inner.service_senders.mining_bus();
+            let broadcast_rx = parked_inner.service_senders.subscribe_mining_broadcast();
+            let (_shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+            let (cmd_tx, cmd_rx) = unbounded_channel();
+            let parked_service = PartitionMiningService {
+                shutdown: shutdown_rx,
+                state: parked_inner,
+                cmd_rx,
+                broadcast_rx,
+            };
+            // Poll once so `start` reads the parked assignment before the
+            // adopt below, then keep running the same future.
+            let mut parked_start = Box::pin(parked_service.start());
+            std::future::poll_fn(|cx| {
+                let _ = parked_start.as_mut().poll(cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let task = tokio::spawn(parked_start);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(
+                metrics::tx_path_derive_failed_for_test(),
+                before_parked,
+                "a parked drive does not check at start"
+            );
+
+            assert!(parked_storage.adopt_recorded(parked_assignment));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(
+                metrics::tx_path_derive_failed_for_test(),
+                before_parked,
+                "assignment alone does not run the deferred check"
+            );
+            bus.send_seed(Seed(H256::repeat_byte(0x42)), H256List::default(), 1);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while metrics::tx_path_derive_failed_for_test() == before_parked {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("startup derive check after assignment seed");
+
+            drop(cmd_tx);
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("parked service stops")
+                .expect("parked service task");
+        });
+    }
+
+    #[test]
+    fn missing_stored_tx_path_derives_the_merkle_proof() {
+        let (tmp, storage, _inner, header) = open_data_miner(U256::zero(), true);
+        let header = header.expect("indexed header");
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
+        let expected = paths[0].proof.clone();
+        let (mut inner, runtime) = miner_with_tx_path_derivation(tmp.path(), &storage, &header);
         let _enter = runtime.enter();
         let solution = mine_once(&mut inner).expect("difficulty 0 finds the first chunk");
         let derived = solution
@@ -3108,20 +2468,6 @@ mod tests {
         assert_eq!(svc.state.data_path_lookup_count(), 2);
         assert!(receivers.block_producer.try_recv().is_err());
         assert_eq!(svc.state.ranges.last_step_num, 5);
-    }
-
-    fn clear_stored_tx_paths(storage: &StorageModule) {
-        use irys_database::submodule::SubmoduleStore as _;
-        let end = PartitionChunkOffset::from((DATA_CHUNKS - 1) as u32);
-        let submodule = storage
-            .get_submodule(PartitionChunkOffset::from(0))
-            .expect("submodule");
-        submodule
-            .db
-            .update(|tx| {
-                tx.add_tx_path_hash_to_offset_range(PartitionChunkOffset::from(0), end, None)
-            })
-            .expect("clear tx paths");
     }
 
     fn write_submit_chain(

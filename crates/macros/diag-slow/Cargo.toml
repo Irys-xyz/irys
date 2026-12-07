@@ -10,10 +10,16 @@ authors.workspace = true
 
 [lib]
 proc-macro = true
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
 
 [dependencies]
 syn = { workspace = true, features = ["full"] }
 quote = { workspace = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
 
 [lints]
 workspace = true

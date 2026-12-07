@@ -38,7 +38,8 @@ pub static SHADOW_TX_DESTINATION_ADDR: LazyLock<Address> =
     LazyLock::new(|| Address::from_word(keccak256("irys_shadow_tx_processor")));
 
 /// A versioned shadow transaction, valid for a single block, encoding a protocol-level action.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, arbitrary::Arbitrary)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[non_exhaustive]
 pub enum ShadowTransaction {
     /// Version 1 shadow transaction format with solution hash support
@@ -51,7 +52,8 @@ pub enum ShadowTransaction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, arbitrary::Arbitrary)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum TransactionPacket {
     /// Unstake at inclusion: fee-only via priority fee. No amount in packet; log-only.
     UnstakeDebit(UnstakeDebit),
@@ -80,7 +82,8 @@ pub enum TransactionPacket {
     UpdateRewardAddress(UpdateRewardAddressDebit),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, arbitrary::Arbitrary)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum EitherIncrementOrDecrement {
     BalanceIncrement(BalanceIncrement),
     BalanceDecrement(BalanceDecrement),
@@ -98,8 +101,8 @@ pub enum EitherIncrementOrDecrement {
     Ord,
     Default,
     // manual Borsh impls below
-    arbitrary::Arbitrary,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UnstakeDebit {
     /// Target account address (fee payer for priority fee).
     pub target: Address,
@@ -119,8 +122,8 @@ pub struct UnstakeDebit {
     Ord,
     Default,
     // manual Borsh impls below
-    arbitrary::Arbitrary,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UpdateRewardAddressDebit {
     /// Target account address (fee payer for priority fee).
     pub target: Address,
@@ -508,8 +511,8 @@ impl Default for TransactionPacket {
     Ord,
     Default,
     // manual Borsh impls below
-    arbitrary::Arbitrary,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BalanceDecrement {
     /// Amount to decrement from the target account.
     pub amount: U256,
@@ -559,8 +562,8 @@ impl BorshDeserialize for BalanceDecrement {
     Ord,
     Default,
     // manual Borsh impls below
-    arbitrary::Arbitrary,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BalanceIncrement {
     /// Amount to increment to the target account.
     pub amount: U256,
@@ -582,8 +585,8 @@ pub struct BalanceIncrement {
     Ord,
     Default,
     // manual Borsh impls below
-    arbitrary::Arbitrary,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UnpledgeDebit {
     /// Target account address (fee payer for priority fee).
     pub target: Address,
@@ -703,9 +706,8 @@ impl BorshDeserialize for BalanceIncrement {
     Ord,
     Default,
     // manual Borsh impls below
-    arbitrary::Arbitrary,
 )]
-
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BlockRewardIncrement {
     /// Amount to increment to the beneficiary account.
     pub amount: U256,

@@ -98,7 +98,7 @@ release/<major>.x  (canonical version source; never deployed directly)
 
 1. Work merges into `master`. Devnet builds from `release/devnet` (merged forward from `master` on demand).
 2. When ready to release, cherry-pick changes from `master` into `release/<major>.x`, bump the version in `crates/chain/Cargo.toml`, and stabilize.
-3. Merge `release/<major>.x` forward into `release/testnet/<major>.x`. Apply any per-release testnet patches as additional commits. Trigger the **Release** workflow as `testnet` → validates (including that the commit's `release/<major>.x` merge-base had a passing core CI run; Benchmarks and Coverage do not gate), builds, pushes `testnet-X.Y.Z` git tag, pushes image to `irys-testnet:X.Y.Z`, updates `testnet-latest` (both Docker and git), creates auto-published prerelease. Deploy to testnet.
+3. Merge `release/<major>.x` forward into `release/testnet/<major>.x`. Apply any per-release testnet patches as additional commits. Trigger the **Release** workflow as `testnet` → validates (including that the commit's `release/<major>.x` merge-base had a passing core CI run; Benchmarks, Coverage and the nightly Flaky Test Detection / Heavy Nightly Specs runs do not gate), builds, pushes `testnet-X.Y.Z` git tag, pushes image to `irys-testnet:X.Y.Z`, updates `testnet-latest` (both Docker and git), creates auto-published prerelease. Deploy to testnet.
 4. Once `testnet-X.Y.Z` is tagged, cherry-pick the version-bump commit from `release/<major>.x` up to `master` via PR, so `master` mirrors the newest released version. See [Version Mirroring on `master`](#version-mirroring-on-master).
 5. After testnet validation, merge `release/<major>.x` forward into `release/mainnet/<major>.x`. Apply any per-release mainnet patches as additional commits. Trigger the **Release** workflow as `mainnet` on a commit whose `release/<major>.x` merge-base matches the testnet release's → validates, builds, pushes `mainnet-X.Y.Z` git tag, pushes image to `irys-mainnet:X.Y.Z`, updates `mainnet-latest`, creates **draft** release. A maintainer reviews the notes and publishes.
 
@@ -227,6 +227,13 @@ This is the fastest rollback path — it re-uses the existing tested image.
 > is `Data`. Nodes on the RocksDB index are not affected: the conversion leaves
 > `db/` unchanged, and 4.0.x refuses a config that sets `submodule_index`.
 >
+> **Rollback to 4.1.x after the startup move to RocksDB.** A release that moves
+> each submodule `db/` to `rocks/` on start renames `db/` to `db.migrated/` and
+> no longer parses `database.submodule_index`. Before starting 4.1.x, set
+> `database.submodule_index = "rocksdb"`: 4.1.x then reads `rocks/`. Without
+> the key, 4.1.x selects MDBX and refuses to open beside `rocks/`. See
+> `docs/60-indexes/06-storage-module-indexes.md`.
+>
 > **If a release is in flight, cancel it first.** `release.yml`, `docker.yml`,
 > and `docker-retag.yml` share the `release` concurrency group (with
 > `cancel-in-progress: false`) so they can never race each other over `:latest`
@@ -264,4 +271,4 @@ Deployment-specific patches (e.g., chain IDs, bootstrap peer addresses, env-spec
 - Patches that should apply to multiple envs go on `release/<major>.x`, not on individual deployment branches.
 - Patches that change protocol behavior should never be env-specific. Env patches are for env-bound values only.
 - The testnet ↔ mainnet validation in the release workflow enforces that both commits share the same `release/<major>.x` merge-base — i.e. same upstream code, only env-patches differ.
-- The release workflow also requires that `release/<major>.x` merge-base to have had a passing core CI run (Rust Checks and other required jobs; Benchmarks and Coverage do not gate). This is defense-in-depth on top of branch protection. `force=true` bypasses this for emergency hotfixes; `dry_run=true` skips it. Note this gates the upstream merge-base, not the env-patch commits on the deployment branch — keep env patches to env-bound values only (per the rule above) so untested protocol behavior cannot ride in via a deployment-branch patch.
+- The release workflow also requires that `release/<major>.x` merge-base to have had a passing core CI run (Rust Checks and other required jobs; Benchmarks, Coverage and the nightly Flaky Test Detection / Heavy Nightly Specs runs do not gate). This is defense-in-depth on top of branch protection. When `release/<major>.x` has its own CI runs on that commit, only those gate (runs of the same SHA on other branches are ignored). `force=true` bypasses this for emergency hotfixes; `dry_run=true` runs it in report-only mode (warns, never fails). Note this gates the upstream merge-base, not the env-patch commits on the deployment branch — keep env patches to env-bound values only (per the rule above) so untested protocol behavior cannot ride in via a deployment-branch patch.

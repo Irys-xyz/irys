@@ -217,6 +217,9 @@ jobs:
       - name: Update submodules
         run: git submodule update --init --recursive
 
+      - name: defect catalogue check
+        run: cargo xtask defects check
+
       - name: cargo check
         run: cargo xtask full-check
 
@@ -309,6 +312,12 @@ jobs:
 
       - name: cargo unused deps
         run: cargo xtask unused-deps
+
+      - name: workspace-hack up to date
+        run: cargo xtask workspace-hack
+
+      - name: no duplicate test builds, no test-only features in release binaries
+        run: cargo xtask build-dups
 
       - name: sccache stats
         if: always()

@@ -10,9 +10,8 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Arbitrary, Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList,
-    IrysSignature, Proof, U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256,
-    option_u64_stringify,
+    Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList, IrysSignature, Proof,
+    U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256, option_u64_stringify,
     partition::PartitionHash,
     resolve_proofs,
     serialization::{optional_string_u64, string_u64},
@@ -57,11 +56,11 @@ pub type EvmBlockHash = B256;
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct VDFLimiterInfo {
@@ -183,7 +182,8 @@ impl VDFLimiterInfo {
     }
 }
 
-#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Arbitrary, Display)]
+#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Display)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[integer_tagged(tag = "version")]
 pub enum IrysBlockHeader {
     #[integer_tagged(version = 1)]
@@ -431,11 +431,11 @@ impl Versioned for IrysBlockHeaderV1 {
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct IrysBlockHeaderV1 {
@@ -542,27 +542,6 @@ impl IrysBlockHeaderV1 {
         Encodable::encode(&self, buf);
     }
 
-    // treat any block whose height is a multiple of blocks_in_price_adjustment_interval
-    pub fn is_ema_recalculation_block(&self, blocks_in_price_adjustment_interval: u64) -> bool {
-        is_ema_recalculation_block(self.height, blocks_in_price_adjustment_interval)
-    }
-
-    /// Returns the height of the "previous" EMA recalculation block.
-    ///
-    /// - For the first two intervals (`height < 2 * blocks_in_price_adjustment_interval`), always return 0.
-    /// - Otherwise, return the largest multiple of `blocks_in_price_adjustment_interval` less than `height`.
-    ///   (If the current block is exactly on an interval boundary, step one interval back.)
-    pub fn previous_ema_recalculation_block_height(
-        &self,
-        blocks_in_price_adjustment_interval: u64,
-    ) -> u64 {
-        previous_ema_recalculation_block_height(self.height, blocks_in_price_adjustment_interval)
-    }
-
-    pub fn block_height_to_use_for_price(&self, blocks_in_price_adjustment_interval: u64) -> u64 {
-        block_height_to_use_for_price(self.height, blocks_in_price_adjustment_interval)
-    }
-
     /// Returns a borrowed slice of commitment ledger transaction IDs.
     pub fn commitment_tx_ids(&self) -> &[H256] {
         self.system_ledgers
@@ -606,59 +585,6 @@ impl IrysBlockHeaderV1 {
     }
 }
 
-// treat any block whose height is a multiple of blocks_in_price_adjustment_interval
-pub fn is_ema_recalculation_block(height: u64, blocks_in_price_adjustment_interval: u64) -> bool {
-    // the first 2 adjustment intervals have special handling where we calculate the
-    // EMA for each block using the value from the preceding one
-    if height < (blocks_in_price_adjustment_interval * 2) {
-        true
-    } else {
-        (height.saturating_add(1)).is_multiple_of(blocks_in_price_adjustment_interval)
-    }
-}
-
-pub fn block_height_to_use_for_price(height: u64, blocks_in_price_adjustment_interval: u64) -> u64 {
-    // we need to use the genesis price
-    if height < (blocks_in_price_adjustment_interval * 2) {
-        0
-    } else {
-        // we need to use the price from 2 intervals ago
-        let prev_ema_height =
-            prev_ema_ignore_genesis_rules(height, blocks_in_price_adjustment_interval);
-
-        // the preceding ema
-        prev_ema_ignore_genesis_rules(prev_ema_height, blocks_in_price_adjustment_interval)
-    }
-}
-
-/// Returns the height of the "previous" EMA recalculation block.
-pub fn previous_ema_recalculation_block_height(
-    height: u64,
-    blocks_in_price_adjustment_interval: u64,
-) -> u64 {
-    // the first 2 adjustment intervals have special handling where we calculate the
-    // EMA for each block using the value from the preceding one
-    if height < (blocks_in_price_adjustment_interval * 2) {
-        return height.saturating_sub(1);
-    }
-
-    // After the first 2 adjustment intervals we start calculating the EMA
-    // only using the last EMA block
-    prev_ema_ignore_genesis_rules(height, blocks_in_price_adjustment_interval)
-}
-
-fn prev_ema_ignore_genesis_rules(height: u64, blocks_in_price_adjustment_interval: u64) -> u64 {
-    // heights are zero indexed hence adding +1
-    let remainder = (height + 1) % blocks_in_price_adjustment_interval;
-    if remainder == 0 {
-        // If the current block is on an interval boundary, go one interval back.
-        height.saturating_sub(blocks_in_price_adjustment_interval)
-    } else {
-        // Otherwise, drop the remainder.
-        height.saturating_sub(remainder)
-    }
-}
-
 #[derive(
     Default,
     Clone,
@@ -667,11 +593,11 @@ fn prev_ema_ignore_genesis_rules(height: u64, blocks_in_price_adjustment_interva
     PartialEq,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 /// Stores deserialized fields from a `poa` (Proof of Access) JSON
@@ -701,11 +627,11 @@ pub type TxRoot = H256;
     PartialEq,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct DataTransactionLedger {
@@ -847,11 +773,11 @@ impl IndexMut<DataLedger> for Vec<DataTransactionLedger> {
     PartialEq,
     Serialize,
     Deserialize,
-    Arbitrary,
     RlpDecodable,
     RlpEncodable,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemTransactionLedger {
@@ -1024,10 +950,10 @@ pub struct CombinedBlockHeader {
     PartialOrd,
     Ord,
     Hash,
-    Arbitrary,
     Compact,
     strum::VariantArray,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u32)]
 #[derive(Default)]
 pub enum DataLedger {
@@ -1215,7 +1141,8 @@ pub struct BlockIndexItem {
 
 /// A [`BlockIndexItem`] contains a vec of [`LedgerIndexItem`]s which store the size
 /// and and the `tx_root` of the ledger in that block.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, Arbitrary, Compact)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LedgerIndexItem {
     /// The total number of chunks in this ledger since genesis
     #[serde(with = "string_u64")]
@@ -1657,7 +1584,6 @@ mod tests {
     use alloy_primitives::{Signature, keccak256};
     use alloy_rlp::Decodable;
     use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
-    use rstest::rstest;
     use serde_json;
     use zerocopy::IntoBytes as _;
 
@@ -1831,64 +1757,6 @@ mod tests {
 
         // assert
         assert_eq!(derived_header, header);
-    }
-
-    #[rstest]
-    #[case(0, 0)]
-    #[case(1, 0)]
-    #[case(15, 14)]
-    #[case(19, 18)]
-    #[case(20, 19)]
-    #[case(21, 19)]
-    #[case(29, 19)]
-    #[case(30, 29)]
-    #[case(31, 29)]
-    #[case(39, 29)]
-    #[case(40, 39)]
-    #[case(41, 39)]
-    #[case(99, 89)]
-    #[case(100, 99)]
-    fn test_previous_ema_for_multiple_intervals(
-        #[case] height: u64,
-        #[case] expected_prev_ema: u64,
-    ) {
-        let interval = 10;
-        let header = IrysBlockHeaderV1 {
-            height,
-            ..Default::default()
-        };
-        let result = header.previous_ema_recalculation_block_height(interval);
-
-        assert_eq!(
-            result, expected_prev_ema,
-            "For height={height}, expected {expected_prev_ema} but got {result}"
-        );
-    }
-
-    #[rstest]
-    #[case(0, true)]
-    #[case(1, true)]
-    #[case(9, true)]
-    #[case(10, true)]
-    #[case(11, true)]
-    #[case(19, true)]
-    #[case(20, false)]
-    #[case(21, false)]
-    #[case(30, false)]
-    #[case(99, true)]
-    #[case(100, false)]
-    fn test_is_ema_recalculation_block(#[case] height: u64, #[case] expected_is_ema: bool) {
-        let interval = 10;
-        let header = IrysBlockHeaderV1 {
-            height,
-            ..Default::default()
-        };
-        let is_ema = header.is_ema_recalculation_block(interval);
-
-        assert_eq!(
-            is_ema, expected_is_ema,
-            "For height={height}, expected is_ema_recalculation_block={expected_is_ema} but got {is_ema}"
-        );
     }
 
     #[test]

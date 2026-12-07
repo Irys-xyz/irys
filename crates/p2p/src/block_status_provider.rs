@@ -65,13 +65,6 @@ impl BlockStatus {
 pub struct BlockStatusProvider {
     block_index_read_guard: BlockIndexReadGuard,
     block_tree_read_guard: BlockTreeReadGuard,
-    /// Maximum depth from the latest indexed height at which a competing block
-    /// (same height, different hash) is still treated as a potential reorg
-    /// candidate rather than a pruned fork. Derived from `block_tree_depth`.
-    max_reorg_depth: u64,
-    /// Confirmation depth (in blocks) past which a reset seed is treated as final by
-    /// the VDF reset-boundary gate. Equals `block_migration_depth`.
-    block_migration_depth: u64,
 }
 
 impl Default for BlockStatusProvider {
@@ -84,14 +77,10 @@ impl BlockStatusProvider {
     pub fn new(
         block_index_read_guard: BlockIndexReadGuard,
         block_tree_read_guard: BlockTreeReadGuard,
-        block_tree_depth: u64,
-        block_migration_depth: u64,
     ) -> Self {
         Self {
             block_tree_read_guard,
             block_index_read_guard,
-            max_reorg_depth: block_tree_depth,
-            block_migration_depth,
         }
     }
 
@@ -109,8 +98,8 @@ impl BlockStatusProvider {
     /// - `ProcessedButCanBeReorganized`: The block is in the tree and has been validated; it
     ///   may or may not be in the block index.
     /// - `Finalized`: The block is in the index, but the tree has already pruned it.
-    /// - `PartOfAPrunedFork`: The block is at an indexed height with a different hash and is
-    ///   too old to be a valid reorg candidate.
+    /// - `PartOfAPrunedFork`: The block is at an indexed height with a different hash, at or
+    ///   below the lowest block tree height, so it cannot attach to the tree.
     /// NOTE: block height is UNTRUSTED here, we haven't validated it yet
     pub fn block_status(&self, block_height: u64, block_hash: &BlockHash) -> BlockStatus {
         let binding = self.block_index_read_guard.read();
@@ -132,8 +121,12 @@ impl BlockStatusProvider {
             if self.is_block_in_the_tree(block_hash) {
                 return BlockStatus::ProcessedButCanBeReorganized;
             }
-            let latest_indexed = binding.latest_height();
-            if latest_indexed.saturating_sub(block_height) <= self.max_reorg_depth {
+            // A block can attach only to a parent in the tree, so a competing block at
+            // or below the lowest tree height can never be accepted. The tree floor
+            // is not a fixed distance from the index tip: the tree keeps unmigrated
+            // blocks while migration lags.
+            let tree_lowest_height = self.block_tree_read_guard.read().lowest_height();
+            if tree_lowest_height.is_some_and(|lowest| block_height > lowest) {
                 // Within reorg range — let the block tree decide via
                 // recover_from_network_partition if needed.
                 return BlockStatus::NotProcessed;
@@ -142,16 +135,31 @@ impl BlockStatusProvider {
         }
 
         // Index has nothing at this height. Distinguish "block missing from tree"
-        // (orphan — re-pull from network) from "block in tree, validation pending"
-        // (parent is locally known — children of such a parent must not trigger
-        // the orphan re-pull path).
-        match self
-            .block_tree_read_guard
-            .read()
+        // (orphan or competing block at/below the tree floor) from "block in tree,
+        // validation pending" (parent is locally known — children of such a parent
+        // must not trigger the orphan re-pull path).
+        let tree = self.block_tree_read_guard.read();
+        match tree
             .get_block_and_status(block_hash)
             .map(|(_, state)| *state)
         {
-            None => BlockStatus::NotProcessed,
+            None => {
+                // Even if migration lags one block behind the tree floor (e.g.
+                // `index_tip = 6`, `tree_floor = 7`), a competing unindexed block at
+                // or below the lowest tree height has no parent in the tree and can
+                // never attach. Guard on a non-empty index so unit-test stubs with
+                // an empty index and a mock tree rooted at an arbitrary height still
+                // classify unknown blocks as `NotProcessed`.
+                if binding.num_blocks() > 0
+                    && tree
+                        .lowest_height()
+                        .is_some_and(|lowest| block_height <= lowest)
+                {
+                    BlockStatus::PartOfAPrunedFork
+                } else {
+                    BlockStatus::NotProcessed
+                }
+            }
             Some(
                 ChainState::NotOnchain(BlockState::Unknown | BlockState::ValidationScheduled)
                 | ChainState::Validated(BlockState::Unknown | BlockState::ValidationScheduled),
@@ -213,11 +221,6 @@ impl BlockStatusProvider {
         &self.block_tree_read_guard
     }
 
-    /// Get the block index read guard
-    pub fn block_index_read_guard(&self) -> &BlockIndexReadGuard {
-        &self.block_index_read_guard
-    }
-
     pub fn canonical_height(&self) -> u64 {
         let binding = self.block_tree_read_guard.read();
         binding.get_latest_canonical_entry().height()
@@ -249,8 +252,6 @@ impl BlockStatusProvider {
                 node_config.consensus_config(),
             )))),
             block_index_read_guard: BlockIndexReadGuard::new(BlockIndex::new_for_testing(db)),
-            max_reorg_depth: node_config.consensus_config().block_tree_depth,
-            block_migration_depth: u64::from(node_config.consensus_config().block_migration_depth),
         }
     }
 
@@ -477,8 +478,6 @@ impl BlockProvider for BlockStatusProvider {
             .unwrap_or(tip.header().vdf_limiter_info.next_seed);
         Some(CanonicalVdfSnapshot {
             vdf_info: tip.header().vdf_limiter_info.clone(),
-            confirmed_global_step_number: binding
-                .confirmed_canonical_step(self.block_migration_depth),
             reset_seed_for_step,
         })
     }
@@ -507,17 +506,11 @@ mod tests {
     }
 
     #[test]
-    fn canonical_vdf_snapshot_reports_confirmed_step() {
+    fn canonical_vdf_snapshot_reports_genesis_tip() {
         let (provider, genesis, _tmp) = mock_provider();
         let snap = provider
             .canonical_vdf_snapshot(genesis.vdf_limiter_info.global_step_number)
             .expect("a canonical snapshot");
-        // Genesis is the only (and deepest) canonical block, so it is the confirmed tip
-        // regardless of `block_migration_depth`.
-        assert_eq!(
-            snap.confirmed_global_step_number,
-            genesis.vdf_limiter_info.global_step_number
-        );
         assert_eq!(
             snap.vdf_info.global_step_number,
             genesis.vdf_limiter_info.global_step_number
@@ -587,14 +580,13 @@ mod tests {
     //
     // - `NotOnchain(Unknown)`: default state after `BlockTree::add_block` —
     //   the canonical "in tree pending validation" state.
-    // - `Validated(Unknown)`: locally-produced blocks are inserted directly as
-    //   `ChainState::Validated(BlockState::Unknown)` (see `BlockTree::add_common`
-    //   call sites). `block_status` must still treat this as
-    //   `InTreePendingValidation` so children of a not-yet-fully-validated local
+    // - `Validated(Unknown)`: production does not create this state; only tests
+    //   insert it, through `BlockTree::add_common`. `block_status` must still treat
+    //   it as `InTreePendingValidation` so children of a not-yet-fully-validated
     //   block don't enter the orphan re-pull path.
-    // - `Validated(ValidationScheduled)`: the state a locally produced block
-    //   transitions to once `mark_block_as_validation_scheduled` fires but
-    //   before validation completes.
+    // - `Validated(ValidationScheduled)`: the state a `Validated(Unknown)` block
+    //   transitions to once `mark_block_as_validation_scheduled` fires but before
+    //   validation completes.
     #[rstest]
     #[case(ChainState::NotOnchain(BlockState::Unknown))]
     #[case(ChainState::NotOnchain(BlockState::ValidationScheduled))]
@@ -638,6 +630,144 @@ mod tests {
         assert_eq!(status, BlockStatus::ProcessedButCanBeReorganized);
         assert!(status.is_in_tree());
         assert!(status.is_processed());
+    }
+
+    /// In steady state, `BlockTreeService` prunes the block tree with
+    /// `BlockTree::prune(block_tree_depth - 1)` after updating the tip, removing
+    /// canonical blocks below `head - (block_tree_depth - 1)`. The block index tip
+    /// is `block_migration_depth` below the head. A competing block can only attach
+    /// to a parent that is still in the tree (`on_block_prevalidated` returns
+    /// `ParentNotInCache` otherwise), so a competing block at the tree floor or
+    /// below can never be accepted.
+    #[test]
+    fn block_status_marks_competing_block_below_tree_floor_as_pruned_fork() {
+        // Production depths (`ConsensusConfig` mainnet/testnet).
+        const BLOCK_TREE_DEPTH: u64 = 50;
+        const BLOCK_MIGRATION_DEPTH: u32 = 6;
+        const HEAD_HEIGHT: u64 = 100;
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("block-status-provider-test-")
+            .build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))
+            .expect("to open test db");
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().block_tree_depth = BLOCK_TREE_DEPTH;
+        node_config.consensus.get_mut().block_migration_depth = BLOCK_MIGRATION_DEPTH;
+        let provider = BlockStatusProvider::mock(&node_config, db);
+
+        // The tree holds the canonical chain from the tree floor up to the head, and the
+        // block index holds it up to `head - block_migration_depth`.
+        let genesis = provider.genesis_header();
+        let chain = BlockStatusProvider::produce_mock_chain(
+            HEAD_HEIGHT,
+            Some(&genesis),
+            &node_config.consensus_config(),
+        );
+        for block in &chain {
+            provider.add_block_mock_to_the_tree(block);
+        }
+        provider.set_tip_for_testing(&chain.last().expect("head block").block_hash);
+        let tree_floor_height = HEAD_HEIGHT - (BLOCK_TREE_DEPTH - 1);
+        provider.delete_mocked_blocks_older_than(tree_floor_height);
+        let index_tip_height = HEAD_HEIGHT - u64::from(BLOCK_MIGRATION_DEPTH);
+        {
+            let block_index = provider.block_index_read_guard.read();
+            for block in std::iter::once(&genesis).chain(&chain) {
+                if block.height > index_tip_height {
+                    break;
+                }
+                block_index
+                    .push_item(
+                        &BlockIndexItem {
+                            block_hash: block.block_hash,
+                            num_ledgers: 0,
+                            ledgers: vec![],
+                        },
+                        block.height,
+                    )
+                    .expect("to push index item");
+            }
+        }
+        assert_eq!(provider.index_height(), index_tip_height);
+        assert_eq!(provider.oldest_tree_height(), tree_floor_height);
+
+        let lowest_attachable_height = tree_floor_height + 1;
+
+        let competing_hash = BlockHash::repeat_byte(0xC0);
+        assert_eq!(
+            provider.block_status(lowest_attachable_height, &competing_hash),
+            BlockStatus::NotProcessed,
+            "a competing block whose parent is in the tree is a reorg candidate"
+        );
+        let mut not_rejected = vec![];
+        for height in index_tip_height.saturating_sub(BLOCK_TREE_DEPTH)..lowest_attachable_height {
+            let status = provider.block_status(height, &competing_hash);
+            if status != BlockStatus::PartOfAPrunedFork {
+                not_rejected.push((height, status));
+            }
+        }
+        assert!(
+            not_rejected.is_empty(),
+            "a competing block at or below the tree floor (height {tree_floor_height}) cannot \
+             attach, so it must be PartOfAPrunedFork; got {not_rejected:?}"
+        );
+    }
+
+    #[test]
+    fn block_status_marks_unindexed_competing_block_at_tree_floor_as_pruned_fork() {
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("block-status-provider-unindexed-floor-")
+            .build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))
+            .expect("to open test db");
+        let node_config = NodeConfig::testing();
+        let provider = BlockStatusProvider::mock(&node_config, db);
+
+        let genesis = provider.genesis_header();
+        let chain = BlockStatusProvider::produce_mock_chain(
+            10,
+            Some(&genesis),
+            &node_config.consensus_config(),
+        );
+        for block in &chain {
+            provider.add_block_mock_to_the_tree(block);
+        }
+        provider.set_tip_for_testing(&chain.last().expect("head block").block_hash);
+        // Simulate migration lagging at height 6 while the tree floor is at height 7.
+        provider.delete_mocked_blocks_older_than(7);
+        {
+            let block_index = provider.block_index_read_guard.read();
+            for block in std::iter::once(&genesis).chain(&chain) {
+                if block.height > 6 {
+                    break;
+                }
+                block_index
+                    .push_item(
+                        &BlockIndexItem {
+                            block_hash: block.block_hash,
+                            num_ledgers: 0,
+                            ledgers: vec![],
+                        },
+                        block.height,
+                    )
+                    .expect("to push index item");
+            }
+        }
+        assert_eq!(provider.index_height(), 6);
+        assert_eq!(provider.oldest_tree_height(), 7);
+
+        let competing_hash = BlockHash::repeat_byte(0xC1);
+        assert_eq!(
+            provider.block_status(7, &competing_hash),
+            BlockStatus::PartOfAPrunedFork,
+            "an unindexed competing block at the tree floor has no parent in the tree"
+        );
+        assert_eq!(
+            provider.block_status(8, &competing_hash),
+            BlockStatus::NotProcessed,
+            "an unindexed competing block above the tree floor can still attach"
+        );
     }
 
     #[test]

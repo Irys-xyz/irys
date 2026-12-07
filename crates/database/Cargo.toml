@@ -5,19 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-test-utils = []
-# Native engine for the submodule index. Any crate that depends on
-# `irys-domain` turns this on (`irys-domain` enables it), so the node binary
-# links RocksDB. An `irys-database`-only build leaves it off. The converter
-# and bench bins built from this crate alone need `--features rocksdb`.
-# `cargo xtask check` turns it on via `--all-features`.
-rocksdb = ["dep:rocksdb"]
+test-utils = ["arbitrary"]
+# `Arbitrary` impls for fuzz and property tests. Off in release builds.
+arbitrary = ["dep:arbitrary", "irys-types/arbitrary", "alloy-primitives/arbitrary"]
 
 [dependencies]
 rayon.workspace = true
 alloy-primitives.workspace = true
 irys-config.workspace = true
-arbitrary = { workspace = true, features = ["derive"] }
+arbitrary = { workspace = true, features = ["derive"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 bytes.workspace = true
 modular-bitfield.workspace = true
@@ -37,14 +33,13 @@ reth-primitives-traits.workspace = true
 paste.workspace = true
 strum.workspace = true
 # Only irys-database depends on rocksdb (reth does not). Default features include lz4 and leave jemalloc off.
-rocksdb = { version = "0.24.0", optional = true }
+rocksdb = "0.24.0"
 libc = "0.2"
 
 [[bin]]
 # MDBX-SUBMODULE-INDEX: delete the MDBX engine path of this bench. The RocksDB timings can stay.
 name = "submodule-index-bench"
 path = "src/bin/submodule_index_bench.rs"
-required-features = ["rocksdb"]
 
 [[bin]]
 # MDBX-SUBMODULE-INDEX: remove this bin with the v1 to v2 MDBX migration.
@@ -55,13 +50,17 @@ path = "src/bin/submodule_index_migrate.rs"
 # MDBX-SUBMODULE-INDEX: remove this bin once the rollback window is closed.
 name = "submodule-index-convert"
 path = "src/bin/submodule_index_convert.rs"
-required-features = ["rocksdb"]
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
 
 [[bin]]
 name = "tx-path-derive-bench"
 path = "src/bin/tx_path_derive_bench.rs"
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-database = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
 irys-data-tree.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

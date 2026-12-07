@@ -7,7 +7,6 @@ use crate::{
 };
 use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
-use arbitrary::Arbitrary;
 use bytes::BufMut;
 use irys_data_tree::Geometry;
 use irys_macros_integer_tagged::IntegerTagged;
@@ -19,7 +18,8 @@ use reth_db_api::table::{Compress, Decompress};
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 
-#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, Arbitrary, Compact)]
+#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 #[integer_tagged(tag = "version")]
 pub enum IngressProof {
@@ -130,7 +130,8 @@ impl IngressProof {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Arbitrary)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressProof {
     pub address: IrysAddress,
     pub proof: IngressProof,
@@ -165,12 +166,12 @@ impl Compact for CachedIngressProof {
     Deserialize,
     PartialEq,
     Eq,
-    Arbitrary,
     alloy_rlp::RlpEncodable,
     alloy_rlp::RlpDecodable,
     Compact,
 )]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IngressProofV2 {
     #[rlp(skip)]
     #[rlp(default)]

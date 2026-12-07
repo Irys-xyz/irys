@@ -14,12 +14,14 @@ use reth::rpc::types::BlockNumberOrTag;
 use reth_db::Database as _;
 use std::collections::HashMap;
 use tokio::time::{Duration, sleep};
-use tracing::{debug, error, info};
+use tracing::{debug, error};
 
+/// Verify full-node `IrysNode`/`RethService` devp2p block gossip between genesis and a peer:
+/// advancing an EVM block on genesis via `advance_block_testing()` and updating forkchoice on
+/// the peer propagates the block through Reth devp2p without CL `/gossip/execution_payload`.
 #[test_log::test(tokio::test)]
 async fn heavy_test_p2p_reth_gossip() -> eyre::Result<()> {
     let seconds_to_wait = 20;
-    reth_tracing::init_test_tracing();
     let mut genesis_config = NodeConfig::testing();
     let peer_account = genesis_config.new_random_signer();
     genesis_config.fund_genesis_accounts(vec![&peer_account]);
@@ -29,35 +31,15 @@ async fn heavy_test_p2p_reth_gossip() -> eyre::Result<()> {
         .await;
 
     let peer_config = genesis.testing_peer_with_signer(&peer_account);
-    let peer1 = IrysNodeTest::new(peer_config.clone())
+    let peer1 = IrysNodeTest::new(peer_config)
         .start_with_name("PEER1")
         .await;
-    let peer2 = IrysNodeTest::new(peer_config.clone())
-        .start_with_name("PEER2")
-        .await;
-
-    tracing::info!("peer info: {:?}", &genesis.node_ctx.config.node_config.reth);
-
-    tracing::info!(
-        "genesis: {:?}, peer 1: {:?}, peer 2: {:?}",
-        &genesis.node_ctx.config.node_config.reth,
-        &peer1.node_ctx.config.node_config.reth,
-        &peer2.node_ctx.config.node_config.reth
-    );
-
-    // mine_blocks(&genesis.node_ctx, 3).await.unwrap();
 
     let mut genctx = genesis.node_ctx.reth_node_adapter.clone();
     let p1ctx = peer1.node_ctx.reth_node_adapter.clone();
 
-    // don't use if the reth service connect messages are used
-    // genctx.connect(&mut p1ctx).await;
-    // p1ctx.connect(&mut genctx).await; <- will fail as it expects to see a new peer session event, and will hang if the peer is already connected
-
     let (block_hash, block_number) = {
-        // make the node advance
         let payload = genctx.advance_block_testing().await?;
-
         (payload.block().hash(), payload.block().number)
     };
 
@@ -71,84 +53,12 @@ async fn heavy_test_p2p_reth_gossip() -> eyre::Result<()> {
         .assert_new_block_irys(block_hash, block_number)
         .await?;
 
-    // sleep(Duration::from_millis(2_000)).await;
-
     let a2 = peer1
         .wait_for_reth_marker(BlockNumberOrTag::Number(block_number), block_hash, 10)
         .await?;
-
     assert_eq!(a2, block_hash, "Retrieved block hash should match expected");
 
     peer1.stop().await;
-    peer2.stop().await;
-    genesis.stop().await;
-
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_test_p2p_evm_gossip_new_rpc() -> eyre::Result<()> {
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing();
-    let peer_account = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&peer_account]);
-
-    let genesis = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    let peer_config = genesis.testing_peer_with_signer(&peer_account);
-    let peer1 = IrysNodeTest::new(peer_config.clone())
-        .start_with_name("PEER1")
-        .await;
-    let peer2 = IrysNodeTest::new(peer_config.clone())
-        .start_with_name("PEER2")
-        .await;
-
-    info!(
-        "genesis: {:?}, peer 1: {:?}, peer 2: {:?}",
-        &genesis.node_ctx.config.node_config.reth,
-        &peer1.node_ctx.config.node_config.reth,
-        &peer2.node_ctx.config.node_config.reth
-    );
-
-    // mine_blocks(&genesis.node_ctx, 3).await.unwrap();
-
-    let mut genctx = genesis.node_ctx.reth_node_adapter.clone();
-    let p1ctx = peer1.node_ctx.reth_node_adapter.clone();
-
-    // don't use if the reth service connect messages are used
-    // genctx.connect(&mut p1ctx).await;
-    // p1ctx.connect(&mut genctx).await; <- will fail as it expects to see a new peer session event, and will hang if the peer is already connected
-
-    let (block_hash, block_number) = {
-        let built = genctx.advance_block_testing().await?;
-
-        (built.block().hash(), built.block().number)
-    };
-
-    // assert the block has been committed to the blockchain
-    genctx
-        .assert_new_block_irys(block_hash, block_number)
-        .await?;
-
-    // only send forkchoice update to second node
-    p1ctx.update_forkchoice(block_hash, block_hash).await?;
-
-    // expect second node advanced via p2p gossip
-
-    p1ctx
-        .assert_new_block_irys(block_hash, block_number)
-        .await?;
-
-    let a2 = peer1
-        .wait_for_reth_marker(BlockNumberOrTag::Number(block_number), block_hash, 10)
-        .await?;
-
-    assert_eq!(a2, block_hash, "Retrieved block hash should match expected");
-
-    peer1.stop().await;
-    peer2.stop().await;
     genesis.stop().await;
 
     Ok(())

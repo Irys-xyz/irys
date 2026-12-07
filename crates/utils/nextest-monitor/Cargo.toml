@@ -28,6 +28,7 @@ regex = "1.10"
 heap-profile = []
 
 [dev-dependencies]
+workspace-hack.workspace = true
 tempfile = "3"
 rstest.workspace = true
 proptest.workspace = true

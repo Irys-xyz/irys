@@ -31,7 +31,7 @@ async fn assert_new_stake_rejected_at_ingress(
 #[tokio::test]
 /// demonstrate that duplicate txs are allowed into mempool, to allow for forks, but not returned by handle_get_best_mempool_txs()
 /// demonstrate that duplicate txs are blocked from mempool ingress when tx is in database after block migration
-async fn heavy_double_spend_rejection_after_block_migration() -> eyre::Result<()> {
+async fn double_spend_rejection_after_block_migration() -> eyre::Result<()> {
     initialize_tracing();
 
     // basic node config
@@ -196,5 +196,6 @@ async fn heavy_double_spend_rejection_after_block_migration() -> eyre::Result<()
     // finally, mine block to ensure block is valid
     node.mine_block().await?;
 
+    node.stop().await;
     Ok(())
 }

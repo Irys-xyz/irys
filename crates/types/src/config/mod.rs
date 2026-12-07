@@ -390,6 +390,15 @@ impl Config {
                     <= crate::storage_pricing::PRECISION_SCALE,
                 "hardforks.delta.ingress_proof_reward_pool_percent must be <= 1.0 (100%)"
             );
+            ensure!(
+                delta.token_price_safe_range.amount <= crate::storage_pricing::PRECISION_SCALE,
+                "hardforks.delta.token_price_safe_range must be <= 1.0 (100%)"
+            );
+            // Divisor of the EMA interval-boundary computation (`height % interval`).
+            ensure!(
+                delta.ema_price_adjustment_interval > 0,
+                "hardforks.delta.ema_price_adjustment_interval must be > 0: EMA block selection takes the height modulo it"
+            );
         }
         // Entropy packing emits whole SHA-256 hashes, so a chunk size that is
         // not a multiple of the hash size leaves the chunk's tail unpacked.
@@ -510,12 +519,14 @@ impl Config {
             self.consensus.vdf.num_checkpoints_in_vdf_step,
         );
 
-        // The reset-boundary confirmation gate parks the VDF loop at a boundary
-        // until the rotation block is confirmed (block_migration_depth deep). For the gate to
-        // reopen before the next boundary — i.e. for honest mining not to wedge — a reset
-        // window must comfortably outspan the confirmation lag. With the VDF clocked at ~1
-        // step/sec a block spans ~block_time steps, so the lag is block_migration_depth blocks
-        // ≈ block_migration_depth * block_time steps; require 2x that for headroom.
+        // A reorg within block_migration_depth changes the reset seed of a boundary the VDF
+        // loop already crossed only when the loop is about a reset window or more past the
+        // fork point (see `irys_vdf::first_divergent_boundary`). With the VDF clocked at ~1
+        // step/sec a block spans ~block_time steps, so the confirmation lag is
+        // block_migration_depth blocks ≈ block_migration_depth * block_time steps. A reset
+        // window of 2x that makes such reorgs, and the recompute they cost, rare unless the
+        // chain runs much slower than block_time. This is a heuristic, not a bound, and the
+        // loop never waits on it: see `design/docs/vdf-reset-seed-fork-handling.md`.
         let reset_window_steps = self.consensus.vdf.reset_frequency as u64;
         let confirmation_lag_steps = (self.consensus.block_migration_depth as u64)
             .saturating_mul(self.consensus.difficulty_adjustment.block_time);
@@ -532,7 +543,7 @@ impl Config {
             })?;
         ensure!(
             reset_window_steps >= required_reset_window_steps,
-            "vdf.reset_frequency ({} steps) must be >= 2x the confirmation lag ({} steps = block_migration_depth {} x block_time {}s); a smaller reset window wedges honest mining at the reset boundary",
+            "vdf.reset_frequency ({} steps) must be >= 2x the confirmation lag ({} steps = block_migration_depth {} x block_time {}s); a smaller reset window lets reorgs within the migration depth change reset seeds the VDF already folded",
             reset_window_steps,
             required_reset_window_steps,
             self.consensus.block_migration_depth,
@@ -1365,6 +1376,18 @@ mod tests {
     use rstest::rstest;
     use toml;
 
+    /// `crates/config/templates`, found from the test's package directory at run time: an
+    /// `env!("CARGO_MANIFEST_DIR")` would tie this crate's test binary to one checkout.
+    pub(super) fn templates_dir() -> PathBuf {
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest");
+        PathBuf::from(manifest_dir)
+            .parent()
+            .expect("crates/types has a parent directory")
+            .join("config")
+            .join("templates")
+    }
+
     /// Publish storage fees pay for the ingress proof total before Delta and for the
     /// slot replica count from Delta.
     #[test]
@@ -1383,6 +1406,8 @@ mod tests {
             capacity_chunk_reward_percent: Amount::percentage(rust_decimal_macros::dec!(0.5))
                 .unwrap(),
             ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
+            token_price_safe_range: Delta::default_token_price_safe_range(),
+            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
         });
         let config = Config::new_with_random_peer_id(node_config);
 
@@ -1416,6 +1441,8 @@ mod tests {
                 .unwrap(),
             ingress_proof_reward_pool_percent: Amount::percentage(rust_decimal_macros::dec!(0.02))
                 .unwrap(),
+            token_price_safe_range: Delta::default_token_price_safe_range(),
+            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
         });
         let config = Config::new_with_random_peer_id(node_config);
         let term_fee = U256::from(1_000);
@@ -1583,6 +1610,10 @@ mod tests {
         one_year_epoch_length = 365
         thirty_day_epoch_length = 30
         annual_cost_per_gb = 0.028
+
+        # Delta parameters other than the activation take their serde defaults.
+        [hardforks.delta]
+        activation_timestamp = "1970-01-01T00:00:00+00:00"
 
         [hardforks.echo]
         activation_height = 0
@@ -1952,12 +1983,7 @@ mod tests {
 
     #[test]
     fn test_parse_testnet_config_template() {
-        let template_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates")
-            .join("testnet_config.toml");
+        let template_path = templates_dir().join("testnet_config.toml");
 
         println!("path: {template_path:?}");
 
@@ -1977,12 +2003,7 @@ mod tests {
 
     #[test]
     fn test_parse_mainnet_config_template() {
-        let template_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates")
-            .join("mainnet_config.toml");
+        let template_path = templates_dir().join("mainnet_config.toml");
 
         println!("path: {template_path:?}");
 
@@ -2797,11 +2818,7 @@ mod validate_tests {
     /// defaults to production).
     #[test]
     fn validate_accepts_shipped_consensus_presets_and_templates() {
-        let templates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates");
+        let templates_dir = super::tests::templates_dir();
         let mut node_configs = Vec::new();
         for (label, consensus) in [
             ("mainnet preset", ConsensusConfig::mainnet()),
@@ -2849,8 +2866,8 @@ mod validate_tests {
     }
 
     #[test]
-    fn validate_rejects_reset_frequency_below_confirmation_gate() {
-        // One step below the gate's liveness floor (2x the confirmation lag), computed from
+    fn validate_rejects_reset_frequency_below_reorg_recompute_heuristic() {
+        // One step below the 2x confirmation-lag reorg-recompute heuristic, computed from
         // the config so the test stays correct if the testing defaults change.
         let cfg = config_with_consensus(|c| {
             let floor = 2 * c.block_migration_depth as u64 * c.difficulty_adjustment.block_time;
@@ -2948,12 +2965,55 @@ mod validate_tests {
                     rust_decimal_macros::dec!(1.01),
                 )
                 .unwrap(),
+                token_price_safe_range:
+                    crate::hardfork_config::Delta::default_token_price_safe_range(),
+                ema_price_adjustment_interval:
+                    crate::hardfork_config::Delta::default_ema_price_adjustment_interval(),
             });
         });
         let err = cfg.validate().unwrap_err();
         assert!(
             err.to_string()
                 .contains("ingress_proof_reward_pool_percent must be <= 1.0"),
+            "unexpected validation error: {err}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::safe_range_above_full_price(
+        |delta: &mut crate::hardfork_config::Delta| {
+            delta.token_price_safe_range =
+                crate::storage_pricing::Amount::percentage(rust_decimal_macros::dec!(1.01)).unwrap();
+        },
+        "hardforks.delta.token_price_safe_range must be <= 1.0"
+    )]
+    #[case::zero_ema_interval(
+        |delta: &mut crate::hardfork_config::Delta| {
+            delta.ema_price_adjustment_interval = 0;
+        },
+        "hardforks.delta.ema_price_adjustment_interval must be > 0"
+    )]
+    fn validate_rejects_bad_delta_oracle_params(
+        #[case] mutate: fn(&mut crate::hardfork_config::Delta),
+        #[case] expected_error: &str,
+    ) {
+        use crate::hardfork_config::Delta;
+        let cfg = config_with_consensus(|c| {
+            let mut delta = Delta {
+                activation_timestamp: crate::UnixTimestamp::from_secs(1500),
+                initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
+                capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
+                ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(
+                ),
+                token_price_safe_range: Delta::default_token_price_safe_range(),
+                ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
+            };
+            mutate(&mut delta);
+            c.hardforks.delta = Some(delta);
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains(expected_error),
             "unexpected validation error: {err}"
         );
     }
@@ -2971,6 +3031,10 @@ mod validate_tests {
                 .unwrap(),
                 ingress_proof_reward_pool_percent:
                     crate::hardfork_config::Delta::default_ingress_proof_reward_pool_percent(),
+                token_price_safe_range:
+                    crate::hardfork_config::Delta::default_token_price_safe_range(),
+                ema_price_adjustment_interval:
+                    crate::hardfork_config::Delta::default_ema_price_adjustment_interval(),
             });
         });
         let err = cfg.validate().unwrap_err();
@@ -3464,6 +3528,8 @@ mod validate_tests {
             initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
             capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
             ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
+            token_price_safe_range: Delta::default_token_price_safe_range(),
+            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
         });
         let config = Config::new_with_random_peer_id(node_config);
         let blocks_in_epoch = config.consensus.epoch.num_blocks_in_epoch;
@@ -3503,6 +3569,8 @@ mod validate_tests {
             initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
             capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
             ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
+            token_price_safe_range: Delta::default_token_price_safe_range(),
+            ema_price_adjustment_interval: Delta::default_ema_price_adjustment_interval(),
         });
         if !cascade {
             consensus.hardforks.cascade = None;

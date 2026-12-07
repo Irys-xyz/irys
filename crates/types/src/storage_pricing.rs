@@ -8,7 +8,6 @@
 pub use crate::U256;
 use crate::{ConsensusConfig, UnixTimestamp};
 use alloy_rlp::{Decodable, Encodable};
-use arbitrary::Arbitrary;
 use core::{fmt::Debug, marker::PhantomData};
 use eyre::{Result, ensure, eyre};
 use reth_codecs::Compact;
@@ -33,9 +32,8 @@ const TAYLOR_TERMS: u32 = 30;
 /// `Amount<T>` represents a value stored as a U256.
 ///
 /// The actual scale is defined by the usage: pr
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Arbitrary, Default, Hash,
-)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Amount<T> {
     pub amount: U256,
     #[serde(skip_serializing, default)]
@@ -170,41 +168,49 @@ impl<T: std::fmt::Debug> Amount<T> {
 
 // Phantom markers for type safety.
 pub mod phantoms {
-    use arbitrary::Arbitrary;
 
     /// The cost of storing a single chunk of data.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct CostPerChunk;
 
     /// The cost of storing 1 GB of data.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct CostPerGb;
 
     /// Currency denominator util type.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct Usd;
 
     /// Currency denominator util type.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct Irys;
 
     /// Decay rate to account for storage hardware getting cheaper.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct DecayRate;
 
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct Percentage;
 
     /// The network fee, that the user would have to pay for storing his data on Irys.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct NetworkFee;
 
     /// Price of the $IRYS token.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct IrysPrice;
 
     /// Cost per storing 1 chunk of data. Includes adjustment for storage duration.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Arbitrary, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct CostPerChunkDurationAdjusted;
 }
 
@@ -225,7 +231,9 @@ impl Amount<Irys> {
     ) -> Result<Self> {
         // The formula is: pledge_value = pledge_base_fee / ((count + 1) ^ decay_rate)
         // We use the identity: x^y = exp(y * ln(x))
-        let count_plus_one = current_pledge_count + 1;
+        let count_plus_one = current_pledge_count
+            .checked_add(1)
+            .ok_or_else(|| eyre!("pledge count overflow: {current_pledge_count}"))?;
 
         // Convert count+1 to fixed-point
         let count_fp18 = safe_mul(U256::from(count_plus_one), TOKEN_SCALE)?;
@@ -2823,5 +2831,15 @@ mod tests {
     fn decimal_to_u256_rejects_negative() {
         let result = Amount::<()>::decimal_to_u256(dec!(-1.0), TOKEN_SCALE_NATIVE);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn apply_pledge_decay_rejects_u64_max_without_panicking() {
+        let base_fee = Amount::token(dec!(100.0)).unwrap();
+        let decay_rate = Amount::percentage(dec!(0.50)).unwrap();
+        let err = base_fee
+            .apply_pledge_decay(u64::MAX, decay_rate)
+            .expect_err("u64::MAX pledge count must return Err instead of panicking");
+        assert!(err.to_string().contains("pledge count overflow"), "{err}");
     }
 }

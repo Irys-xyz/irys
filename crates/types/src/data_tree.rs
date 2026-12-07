@@ -18,7 +18,6 @@
 use crate::{H256, TxChunkOffset};
 use alloy_primitives::bytes::BufMut;
 use alloy_rlp::{Decodable, Encodable};
-use arbitrary::Arbitrary;
 /// Re-exported so node crates can name the geometry through `irys-types`.
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
@@ -38,8 +37,9 @@ macro_rules! h256_newtype {
         $(#[$meta])*
         #[derive(
             Clone, Copy, Default, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
-            Serialize, Deserialize, Arbitrary,
+            Serialize, Deserialize,
         )]
+        #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
         #[serde(transparent)]
         pub struct $name(pub H256);
 

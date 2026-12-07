@@ -39,48 +39,6 @@ async fn wait_for_mempool_len(
 }
 
 #[tokio::test]
-async fn heavy_should_broadcast_message_to_an_established_connection() -> eyre::Result<()> {
-    let mut gossip_service_test_fixture_1 = GossipServiceTestFixture::new();
-    let mut gossip_service_test_fixture_2 = GossipServiceTestFixture::new();
-
-    gossip_service_test_fixture_1.add_peer(&gossip_service_test_fixture_2);
-    gossip_service_test_fixture_2.add_peer(&gossip_service_test_fixture_1);
-
-    let (service1_handle, gossip_service1_message_bus) =
-        gossip_service_test_fixture_1.run_service();
-    let (service2_handle, _gossip_service2_message_bus) =
-        gossip_service_test_fixture_2.run_service();
-
-    wait_until_listening(gossip_service_test_fixture_1.gossip_addr()).await;
-    wait_until_listening(gossip_service_test_fixture_2.gossip_addr()).await;
-    let data = GossipBroadcastMessageV2::from(generate_test_tx().header);
-
-    // Service 1 receives a message through the message bus from a system's component
-    gossip_service1_message_bus
-        .send_traced(data)
-        .expect("Failed to send transaction through message bus");
-
-    poll_until(
-        Duration::from_secs(10),
-        "Expected 1 transaction in service 2 mempool",
-        || {
-            gossip_service_test_fixture_2
-                .mempool_txs
-                .read()
-                .expect("read mempool")
-                .len()
-                == 1
-        },
-    )
-    .await?;
-
-    service1_handle.stop().await?;
-    service2_handle.stop().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn should_broadcast_message_to_multiple_peers() -> eyre::Result<()> {
     let mut fixtures = vec![
         GossipServiceTestFixture::new(),
@@ -181,7 +139,7 @@ async fn should_not_resend_recently_seen_data() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn heavy3_should_broadcast_chunk_data() -> eyre::Result<()> {
+async fn should_broadcast_chunk_data() -> eyre::Result<()> {
     let mut fixture1 = GossipServiceTestFixture::new();
     let mut fixture2 = GossipServiceTestFixture::new();
 

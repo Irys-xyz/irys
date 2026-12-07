@@ -9,180 +9,7 @@ use irys_types::{
 };
 
 #[test_log::test(tokio::test)]
-async fn heavy_pricing_endpoint_a_lot_of_data() -> eyre::Result<()> {
-    // setup
-    let ctx = IrysNodeTest::default_async().start().await;
-    let address = format!(
-        "http://127.0.0.1:{}",
-        ctx.node_ctx.config.node_config.http.bind_port
-    );
-    let data_size_bytes = ctx.node_ctx.config.consensus.chunk_size * 5;
-
-    // Calculate the expected term fee using hardfork params from config to match API behavior
-    let replica_count = ctx
-        .node_ctx
-        .config
-        .publish_replica_count_at(UnixTimestamp::from_secs(0));
-    let expected_term_fee = calculate_term_fee_from_config(
-        data_size_bytes,
-        &ctx.node_ctx.config.consensus,
-        replica_count,
-        ctx.node_ctx.config.consensus.genesis.genesis_price,
-        UnixTimestamp::from_secs(0),
-    )?;
-
-    // Calculate expected perm_fee using the same method as the API
-    let expected_perm_fee = calculate_perm_fee_from_config(
-        data_size_bytes,
-        &ctx.node_ctx.config.consensus,
-        replica_count,
-        ctx.node_ctx
-            .config
-            .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?,
-        ctx.node_ctx.config.consensus.genesis.genesis_price,
-        UnixTimestamp::from_secs(0),
-    )?;
-
-    // action
-    let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
-
-    // assert
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        response.headers().get("content-type").unwrap(),
-        &ContentType::json().to_string()
-    );
-    let price_info = response.json::<PriceInfo>().await?;
-    // Check that perm_fee includes both base fee and ingress rewards
-    assert_eq!(price_info.perm_fee, expected_perm_fee.amount);
-    // Verify term_fee is calculated correctly
-    assert_eq!(price_info.term_fee, expected_term_fee);
-    assert_eq!(price_info.ledger, 0);
-    assert_eq!(price_info.bytes, data_size_bytes);
-    assert!(
-        data_size_bytes > ctx.node_ctx.config.consensus.chunk_size,
-        "for the test to be accurate, the requested size must be larger to the configs chunk size"
-    );
-
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_pricing_endpoint_small_data() -> eyre::Result<()> {
-    // setup
-    let ctx = IrysNodeTest::default_async().start().await;
-    let address = format!(
-        "http://127.0.0.1:{}",
-        ctx.node_ctx.config.node_config.http.bind_port
-    );
-    let data_size_bytes = 4_u64;
-
-    // Calculate the expected base storage fee
-    let expected_base_fee = {
-        let epochs_for_storage = ctx
-            .node_ctx
-            .config
-            .consensus
-            .years_to_epochs(ctx.node_ctx.config.consensus.safe_minimum_number_of_years);
-        // Timestamp-aware, as the API is.
-        let cost_per_chunk_per_epoch = ctx
-            .node_ctx
-            .config
-            .consensus
-            .cost_per_chunk_per_epoch_at(UnixTimestamp::from_secs(0))?;
-        // Convert annual decay rate to per-epoch
-        let epochs_per_year =
-            irys_types::U256::from(ctx.node_ctx.config.consensus.epochs_per_year());
-        let decay_rate_per_epoch =
-            irys_types::storage_pricing::Amount::new(irys_types::storage_pricing::safe_div(
-                ctx.node_ctx.config.consensus.decay_rate.amount,
-                epochs_per_year,
-            )?);
-        let cost_per_chunk_duration_adjusted = cost_per_chunk_per_epoch
-            .cost_per_replica(epochs_for_storage, decay_rate_per_epoch)?
-            .replica_count(
-                ctx.node_ctx
-                    .config
-                    .publish_replica_count_at(UnixTimestamp::from_secs(0)),
-            )?;
-
-        cost_per_chunk_duration_adjusted.base_network_fee(
-            // the original data_size_bytes is too small to fill up a whole chunk
-            U256::from(ctx.node_ctx.config.consensus.chunk_size),
-            ctx.node_ctx.config.consensus.chunk_size,
-            // node just started up, using genesis ema price
-            ctx.node_ctx.config.consensus.genesis.genesis_price,
-        )?
-    };
-
-    // Calculate the expected term fee using hardfork params from config to match API behavior
-    let replica_count = ctx
-        .node_ctx
-        .config
-        .publish_replica_count_at(UnixTimestamp::from_secs(0));
-    let expected_term_fee = calculate_term_fee_from_config(
-        ctx.node_ctx.config.consensus.chunk_size, // small data rounds up to chunk_size
-        &ctx.node_ctx.config.consensus,
-        replica_count,
-        ctx.node_ctx.config.consensus.genesis.genesis_price,
-        UnixTimestamp::from_secs(0),
-    )?;
-
-    // Calculate expected perm_fee using the same method as the API
-    let expected_perm_fee = expected_base_fee.amount
-        + ctx
-            .node_ctx
-            .config
-            .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?;
-
-    // action
-    let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
-
-    // assert
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        response.headers().get("content-type").unwrap(),
-        &ContentType::json().to_string()
-    );
-    let price_info = response.json::<PriceInfo>().await?;
-    // Check that perm_fee includes both base fee and ingress rewards
-    assert_eq!(price_info.perm_fee, expected_perm_fee);
-    // Verify term_fee is calculated correctly
-    assert_eq!(price_info.term_fee, expected_term_fee);
-    assert_eq!(price_info.ledger, 0);
-    assert_eq!(price_info.bytes, ctx.node_ctx.config.consensus.chunk_size);
-    assert!(
-        data_size_bytes < ctx.node_ctx.config.consensus.chunk_size,
-        "for the test to be accurate, the requested size must be smaller to the configs chunk size"
-    );
-
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_pricing_endpoint_submit_ledger_rejected() -> eyre::Result<()> {
-    // setup
-    let ctx = IrysNodeTest::default_async().start().await;
-    let address = format!(
-        "http://127.0.0.1:{}",
-        ctx.node_ctx.config.node_config.http.bind_port
-    );
-    let data_size_bytes = ctx.node_ctx.config.consensus.chunk_size;
-
-    // action - get price for Submit ledger (should be rejected as non-user-targetable)
-    let response = price_endpoint_request(&address, DataLedger::Submit, data_size_bytes).await;
-
-    // assert - Submit is not user-targetable, should return 400
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_pricing_endpoint_rejects_size_over_max_tx_size() -> eyre::Result<()> {
+async fn pricing_endpoint_default_queries() -> eyre::Result<()> {
     // setup
     let ctx = IrysNodeTest::default_async().start().await;
     let address = format!(
@@ -190,119 +17,209 @@ async fn heavy_pricing_endpoint_rejects_size_over_max_tx_size() -> eyre::Result<
         ctx.node_ctx.config.node_config.http.bind_port
     );
     let chunk_size = ctx.node_ctx.config.consensus.chunk_size;
-    let max_bytes = ctx.node_ctx.config.consensus.mempool.max_data_tx_chunks * chunk_size;
 
-    // assert - exactly the max tx size is priced
-    let response = price_endpoint_request(&address, DataLedger::Publish, max_bytes).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    // assert - one byte over (an extra chunk) is rejected
-    let response = price_endpoint_request(&address, DataLedger::Publish, max_bytes + 1).await;
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    // assert - u64::MAX is rejected instead of overflowing the chunk round-up
-    let response = price_endpoint_request(&address, DataLedger::Publish, u64::MAX).await;
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    // assert - the node survived and still answers
-    let response = price_endpoint_request(&address, DataLedger::Publish, chunk_size).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    ctx.stop().await;
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn heavy_pricing_endpoint_round_data_chunk_up() -> eyre::Result<()> {
-    // setup
-    let ctx = IrysNodeTest::default_async().start().await;
-    let address = format!(
-        "http://127.0.0.1:{}",
-        ctx.node_ctx.config.node_config.http.bind_port
-    );
-    let data_size_bytes = ctx.node_ctx.config.consensus.chunk_size + 1;
-
-    // Calculate the expected base storage fee
-    let expected_base_fee = {
-        let epochs_for_storage = ctx
+    // 1. A lot of data (5 * chunk_size)
+    {
+        let data_size_bytes = chunk_size * 5;
+        let replica_count = ctx
             .node_ctx
             .config
-            .consensus
-            .years_to_epochs(ctx.node_ctx.config.consensus.safe_minimum_number_of_years);
-        // Timestamp-aware, as the API is.
-        let cost_per_chunk_per_epoch = ctx
-            .node_ctx
-            .config
-            .consensus
-            .cost_per_chunk_per_epoch_at(UnixTimestamp::from_secs(0))?;
-        // Convert annual decay rate to per-epoch
-        let epochs_per_year =
-            irys_types::U256::from(ctx.node_ctx.config.consensus.epochs_per_year());
-        let decay_rate_per_epoch =
-            irys_types::storage_pricing::Amount::new(irys_types::storage_pricing::safe_div(
-                ctx.node_ctx.config.consensus.decay_rate.amount,
-                epochs_per_year,
-            )?);
-        let cost_per_chunk_duration_adjusted = cost_per_chunk_per_epoch
-            .cost_per_replica(epochs_for_storage, decay_rate_per_epoch)?
-            .replica_count(
-                ctx.node_ctx
-                    .config
-                    .publish_replica_count_at(UnixTimestamp::from_secs(0)),
-            )?;
-
-        cost_per_chunk_duration_adjusted.base_network_fee(
-            // round to the chunk size boundary
-            U256::from(ctx.node_ctx.config.consensus.chunk_size * 2),
-            ctx.node_ctx.config.consensus.chunk_size,
-            // node just started up, using genesis ema price
+            .publish_replica_count_at(UnixTimestamp::from_secs(0));
+        let expected_term_fee = calculate_term_fee_from_config(
+            data_size_bytes,
+            &ctx.node_ctx.config.consensus,
+            replica_count,
             ctx.node_ctx.config.consensus.genesis.genesis_price,
-        )?
-    };
+            UnixTimestamp::from_secs(0),
+        )?;
+        let expected_perm_fee = calculate_perm_fee_from_config(
+            data_size_bytes,
+            &ctx.node_ctx.config.consensus,
+            replica_count,
+            ctx.node_ctx
+                .config
+                .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?,
+            ctx.node_ctx.config.consensus.genesis.genesis_price,
+            UnixTimestamp::from_secs(0),
+        )?;
 
-    // Calculate the expected term fee using hardfork params from config to match API behavior
-    let replica_count = ctx
-        .node_ctx
-        .config
-        .publish_replica_count_at(UnixTimestamp::from_secs(0));
-    let expected_term_fee = calculate_term_fee_from_config(
-        ctx.node_ctx.config.consensus.chunk_size * 2, // data rounds up to 2 chunks
-        &ctx.node_ctx.config.consensus,
-        replica_count,
-        ctx.node_ctx.config.consensus.genesis.genesis_price,
-        UnixTimestamp::from_secs(0),
-    )?;
+        let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            &ContentType::json().to_string()
+        );
+        let price_info = response.json::<PriceInfo>().await?;
+        assert_eq!(price_info.perm_fee, expected_perm_fee.amount);
+        assert_eq!(price_info.term_fee, expected_term_fee);
+        assert_eq!(price_info.ledger, 0);
+        assert_eq!(price_info.bytes, data_size_bytes);
+        assert!(
+            data_size_bytes > chunk_size,
+            "for the test to be accurate, the requested size must be larger to the configs chunk size"
+        );
+    }
 
-    // Calculate expected perm_fee using the same method as the API
-    let expected_perm_fee = expected_base_fee.amount
-        + ctx
+    // 2. Small data (4 bytes, rounds up to chunk_size)
+    {
+        let data_size_bytes = 4_u64;
+        let expected_base_fee = {
+            let epochs_for_storage = ctx
+                .node_ctx
+                .config
+                .consensus
+                .years_to_epochs(ctx.node_ctx.config.consensus.safe_minimum_number_of_years);
+            let cost_per_chunk_per_epoch = ctx
+                .node_ctx
+                .config
+                .consensus
+                .cost_per_chunk_per_epoch_at(UnixTimestamp::from_secs(0))?;
+            let epochs_per_year =
+                irys_types::U256::from(ctx.node_ctx.config.consensus.epochs_per_year());
+            let decay_rate_per_epoch =
+                irys_types::storage_pricing::Amount::new(irys_types::storage_pricing::safe_div(
+                    ctx.node_ctx.config.consensus.decay_rate.amount,
+                    epochs_per_year,
+                )?);
+            let cost_per_chunk_duration_adjusted = cost_per_chunk_per_epoch
+                .cost_per_replica(epochs_for_storage, decay_rate_per_epoch)?
+                .replica_count(
+                    ctx.node_ctx
+                        .config
+                        .publish_replica_count_at(UnixTimestamp::from_secs(0)),
+                )?;
+
+            cost_per_chunk_duration_adjusted.base_network_fee(
+                U256::from(chunk_size),
+                chunk_size,
+                ctx.node_ctx.config.consensus.genesis.genesis_price,
+            )?
+        };
+        let replica_count = ctx
             .node_ctx
             .config
-            .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?;
+            .publish_replica_count_at(UnixTimestamp::from_secs(0));
+        let expected_term_fee = calculate_term_fee_from_config(
+            chunk_size,
+            &ctx.node_ctx.config.consensus,
+            replica_count,
+            ctx.node_ctx.config.consensus.genesis.genesis_price,
+            UnixTimestamp::from_secs(0),
+        )?;
+        let expected_perm_fee = expected_base_fee.amount
+            + ctx
+                .node_ctx
+                .config
+                .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?;
 
-    // action
-    let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
+        let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            &ContentType::json().to_string()
+        );
+        let price_info = response.json::<PriceInfo>().await?;
+        assert_eq!(price_info.perm_fee, expected_perm_fee);
+        assert_eq!(price_info.term_fee, expected_term_fee);
+        assert_eq!(price_info.ledger, 0);
+        assert_eq!(price_info.bytes, chunk_size);
+        assert!(
+            data_size_bytes < chunk_size,
+            "for the test to be accurate, the requested size must be smaller to the configs chunk size"
+        );
+    }
 
-    // assert
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        response.headers().get("content-type").unwrap(),
-        &ContentType::json().to_string()
-    );
-    let price_info = response.json::<PriceInfo>().await?;
-    // Check that perm_fee includes both base fee and ingress rewards
-    assert_eq!(price_info.perm_fee, expected_perm_fee);
-    // Verify term_fee is calculated correctly
-    assert_eq!(price_info.term_fee, expected_term_fee);
-    assert_eq!(price_info.ledger, 0);
-    assert_eq!(
-        price_info.bytes,
-        ctx.node_ctx.config.consensus.chunk_size * 2
-    );
-    assert_ne!(
-        data_size_bytes, ctx.node_ctx.config.consensus.chunk_size,
-        "for the test to be accurate, the requested size must not be equal to the configs chunk size"
-    );
+    // 3. Submit ledger is not user-targetable → 400
+    {
+        let response = price_endpoint_request(&address, DataLedger::Submit, chunk_size).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // 4. Max tx size boundary & u64::MAX overflow guard
+    {
+        let max_bytes = ctx.node_ctx.config.consensus.mempool.max_data_tx_chunks * chunk_size;
+
+        let response = price_endpoint_request(&address, DataLedger::Publish, max_bytes).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let response = price_endpoint_request(&address, DataLedger::Publish, max_bytes + 1).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let response = price_endpoint_request(&address, DataLedger::Publish, u64::MAX).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let response = price_endpoint_request(&address, DataLedger::Publish, chunk_size).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    // 5. Round data chunk up (chunk_size + 1 → 2 * chunk_size)
+    {
+        let data_size_bytes = chunk_size + 1;
+        let expected_base_fee = {
+            let epochs_for_storage = ctx
+                .node_ctx
+                .config
+                .consensus
+                .years_to_epochs(ctx.node_ctx.config.consensus.safe_minimum_number_of_years);
+            let cost_per_chunk_per_epoch = ctx
+                .node_ctx
+                .config
+                .consensus
+                .cost_per_chunk_per_epoch_at(UnixTimestamp::from_secs(0))?;
+            let epochs_per_year =
+                irys_types::U256::from(ctx.node_ctx.config.consensus.epochs_per_year());
+            let decay_rate_per_epoch =
+                irys_types::storage_pricing::Amount::new(irys_types::storage_pricing::safe_div(
+                    ctx.node_ctx.config.consensus.decay_rate.amount,
+                    epochs_per_year,
+                )?);
+            let cost_per_chunk_duration_adjusted = cost_per_chunk_per_epoch
+                .cost_per_replica(epochs_for_storage, decay_rate_per_epoch)?
+                .replica_count(
+                    ctx.node_ctx
+                        .config
+                        .publish_replica_count_at(UnixTimestamp::from_secs(0)),
+                )?;
+
+            cost_per_chunk_duration_adjusted.base_network_fee(
+                U256::from(chunk_size * 2),
+                chunk_size,
+                ctx.node_ctx.config.consensus.genesis.genesis_price,
+            )?
+        };
+        let replica_count = ctx
+            .node_ctx
+            .config
+            .publish_replica_count_at(UnixTimestamp::from_secs(0));
+        let expected_term_fee = calculate_term_fee_from_config(
+            chunk_size * 2,
+            &ctx.node_ctx.config.consensus,
+            replica_count,
+            ctx.node_ctx.config.consensus.genesis.genesis_price,
+            UnixTimestamp::from_secs(0),
+        )?;
+        let expected_perm_fee = expected_base_fee.amount
+            + ctx
+                .node_ctx
+                .config
+                .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?;
+
+        let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            &ContentType::json().to_string()
+        );
+        let price_info = response.json::<PriceInfo>().await?;
+        assert_eq!(price_info.perm_fee, expected_perm_fee);
+        assert_eq!(price_info.term_fee, expected_term_fee);
+        assert_eq!(price_info.ledger, 0);
+        assert_eq!(price_info.bytes, chunk_size * 2);
+        assert_ne!(
+            data_size_bytes, chunk_size,
+            "for the test to be accurate, the requested size must not be equal to the configs chunk size"
+        );
+    }
 
     ctx.stop().await;
     Ok(())
@@ -312,12 +229,15 @@ async fn heavy_pricing_endpoint_round_data_chunk_up() -> eyre::Result<()> {
 // We expect the pricing endpoint to choose the LOWER of the two EMAs
 // during the last quarter. This yields lower IRYS amounts (higher USD price -> lower IRYS).
 #[test_log::test(tokio::test)]
-async fn heavy_pricing_ema_switches_at_last_quarter_boundary() -> eyre::Result<()> {
+async fn pricing_ema_switches_at_last_quarter_boundary() -> eyre::Result<()> {
     // Setup: Configure with interval of 4 blocks
     // Last 25% = 1 block (tip height % interval == 3)
     let price_adjustment_interval = 4;
     let mut config = crate::utils::IrysNodeTest::<()>::default_async().cfg;
-    config.consensus.get_mut().ema.price_adjustment_interval = price_adjustment_interval;
+    crate::utils::set_ema_price_adjustment_interval(
+        config.consensus.get_mut(),
+        price_adjustment_interval,
+    );
 
     // Configure mock oracle with consistent price increases (smoothing_interval = 999999).
     // This ensures ema_price_1_interval_ago > ema_price_2_intervals_ago throughout the test.
@@ -412,15 +332,18 @@ async fn heavy_pricing_ema_switches_at_last_quarter_boundary() -> eyre::Result<(
     Ok(())
 }
 
-// Same boundary test, but ensure behavior when EMA trend is decreasing.
-// We still expect the pricing endpoint to choose the LOWER of the two EMAs
-// during the last quarter. This yields higher IRYS amounts (lower USD price -> higher IRYS).
+// Same boundary test when EMA trend is decreasing, plus verifying a quote obtained
+// on the last tip before an interval roll stays valid across the roll.
 #[test_log::test(tokio::test)]
-async fn heavy_pricing_ema_switches_at_last_quarter_boundary_decreasing() -> eyre::Result<()> {
+async fn pricing_ema_switches_at_last_quarter_boundary_decreasing_and_quote_survives_roll()
+-> eyre::Result<()> {
     // Configure with interval of 4 blocks
     let price_adjustment_interval = 4;
     let mut config = crate::utils::IrysNodeTest::<()>::default_async().cfg;
-    config.consensus.get_mut().ema.price_adjustment_interval = price_adjustment_interval;
+    crate::utils::set_ema_price_adjustment_interval(
+        config.consensus.get_mut(),
+        price_adjustment_interval,
+    );
 
     // Configure mock oracle with an initially decreasing trend
     config.oracles = vec![irys_types::OracleConfig::Mock {
@@ -435,7 +358,7 @@ async fn heavy_pricing_ema_switches_at_last_quarter_boundary_decreasing() -> eyr
         poll_interval_ms: 500,
     }];
 
-    // Fund a test signer so we can submit a tx using the quoted price
+    // Fund a test signer so we can submit txs using the quoted price
     let signer = config.new_random_signer();
     config.fund_genesis_accounts(vec![&signer]);
 
@@ -473,10 +396,15 @@ async fn heavy_pricing_ema_switches_at_last_quarter_boundary_decreasing() -> eyr
     )
     .await?;
 
-    // Stage 2: First block of last quarter (interval=4)
+    // Stage 2: First block of last quarter (interval=4, tip_height % 4 == 3)
     last_block = ctx
         .ema_mine_until_tip_in_last_quarter(price_adjustment_interval)
         .await?;
+    let tip_height = last_block.height;
+    assert_eq!(
+        tip_height % price_adjustment_interval,
+        price_adjustment_interval - 1
+    );
     let ema_stage2 = ctx
         .node_ctx
         .block_tree_guard
@@ -499,61 +427,13 @@ async fn heavy_pricing_ema_switches_at_last_quarter_boundary_decreasing() -> eyr
     )
     .await?;
 
-    // Also submit a tx priced via the API at the last-quarter boundary and ensure acceptance
+    // Submit a tx priced via the API at the last-quarter boundary and ensure acceptance
     let data = vec![2_u8; 1024];
     ctx.post_publish_data_tx(&signer, data)
         .await
         .expect("Tx using API price in decreasing last-quarter scenario was not accepted");
-    ctx.stop().await;
-    Ok(())
-}
 
-// A quote made on the last tip before an EMA interval roll must stay valid after
-// the roll. The next block (height a multiple of the interval) shifts the public
-// pricing EMA, so a tx ingested after it is priced against the rolled snapshot.
-// With a falling price the rolled EMA is lower, which raises the required fee.
-#[test_log::test(tokio::test)]
-async fn heavy_pricing_quote_on_last_tip_before_roll_survives_roll() -> eyre::Result<()> {
-    let price_adjustment_interval = 4;
-    let mut config = crate::utils::IrysNodeTest::<()>::default_async().cfg;
-    config.consensus.get_mut().ema.price_adjustment_interval = price_adjustment_interval;
-    config.oracles = vec![irys_types::OracleConfig::Mock {
-        initial_price: irys_types::storage_pricing::Amount::token(rust_decimal_macros::dec!(1.0))
-            .unwrap(),
-        incremental_change: irys_types::storage_pricing::Amount::token(rust_decimal_macros::dec!(
-            0.05
-        ))
-        .unwrap(),
-        smoothing_interval: 999999,
-        initial_direction_up: false,
-        poll_interval_ms: 500,
-    }];
-    let signer = config.new_random_signer();
-    config.fund_genesis_accounts(vec![&signer]);
-
-    let ctx = crate::utils::IrysNodeTest::new_genesis(config)
-        .start()
-        .await;
-    let data_size_bytes = ctx.node_ctx.config.consensus.chunk_size;
-
-    ctx.mine_two_ema_intervals(price_adjustment_interval)
-        .await?;
-    while ctx.get_canonical_chain_height().await % price_adjustment_interval
-        != price_adjustment_interval - 1
-    {
-        ctx.mine_block().await?;
-    }
-    let tip_height = ctx.get_canonical_chain_height().await;
-    let tip = ctx.get_block_by_height(tip_height).await?;
-    let ema_before_roll = ctx
-        .get_ema_snapshot(&tip.block_hash)
-        .expect("EMA snapshot should exist");
-    assert!(
-        ema_before_roll.ema_price_1_interval_ago.amount
-            < ema_before_roll.ema_price_2_intervals_ago.amount,
-        "Expected newer EMA to be lower (decreasing trend)"
-    );
-
+    // Capture quote at the last tip before the interval roll, then roll the interval
     let quote = ctx
         .get_data_price(DataLedger::Publish, data_size_bytes)
         .await?;
@@ -566,7 +446,7 @@ async fn heavy_pricing_quote_on_last_tip_before_roll_survives_roll() -> eyre::Re
         .expect("EMA snapshot should exist");
     assert_eq!(
         ema_after_roll.ema_for_public_pricing(),
-        ema_before_roll.ema_price_1_interval_ago,
+        ema_stage2.ema_price_1_interval_ago,
         "The roll should move ema_price_1_interval_ago into public pricing"
     );
 
@@ -588,7 +468,7 @@ async fn heavy_pricing_quote_on_last_tip_before_roll_survives_roll() -> eyre::Re
         data_size_bytes,
         &ctx.node_ctx.config.consensus,
         replica_count,
-        ema_before_roll.ema_price_1_interval_ago,
+        ema_stage2.ema_price_1_interval_ago,
         UnixTimestamp::from_secs(0),
     )?;
     let expected_perm_fee = calculate_perm_fee_from_config(
@@ -598,7 +478,7 @@ async fn heavy_pricing_quote_on_last_tip_before_roll_survives_roll() -> eyre::Re
         ctx.node_ctx
             .config
             .ingress_proof_reward_pool_at(UnixTimestamp::from_secs(0), expected_term_fee)?,
-        ema_before_roll.ema_price_1_interval_ago,
+        ema_stage2.ema_price_1_interval_ago,
         UnixTimestamp::from_secs(0),
     )?;
     assert_eq!(
@@ -665,66 +545,7 @@ async fn verify_pricing_uses_ema(
 }
 
 #[test_log::test(tokio::test)]
-async fn heavy_cascade_pricing_endpoint_term_ledgers_pre_post_activation() -> eyre::Result<()> {
-    use irys_types::hardfork_config::Cascade;
-
-    let num_blocks_in_epoch = 4_u64;
-
-    let config = IrysNodeTest::<()>::default_async()
-        .cfg
-        .with_consensus(|consensus| {
-            consensus.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-            consensus.hardforks.cascade = Some(Cascade {
-                activation_timestamp: UnixTimestamp::from_secs(0),
-                one_year_epoch_length: 365,
-                thirty_day_epoch_length: 30,
-                annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
-            });
-            // Disable minimum term fee so calculated fees reflect actual epoch-length differences
-            consensus.minimum_term_fee_usd =
-                irys_types::storage_pricing::Amount::token(rust_decimal_macros::dec!(0)).unwrap();
-        });
-
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    let address = format!(
-        "http://127.0.0.1:{}",
-        ctx.node_ctx.config.node_config.http.bind_port
-    );
-    let data_size_bytes = ctx.node_ctx.config.consensus.chunk_size;
-
-    // Cascade activates from genesis with timestamp 0, so OneYear and ThirtyDay
-    // should be available immediately.
-
-    // Post-Cascade: OneYear should return 200 with perm_fee=0, term_fee > 0
-    let one_year_after =
-        price_endpoint_request(&address, DataLedger::OneYear, data_size_bytes).await;
-    assert_eq!(one_year_after.status(), reqwest::StatusCode::OK);
-    let one_year_price = one_year_after.json::<PriceInfo>().await?;
-    assert_eq!(one_year_price.perm_fee, U256::from(0));
-    assert!(one_year_price.term_fee > U256::from(0));
-
-    // Post-Cascade: ThirtyDay should return 200 with perm_fee=0, term_fee > 0
-    let thirty_day_after =
-        price_endpoint_request(&address, DataLedger::ThirtyDay, data_size_bytes).await;
-    assert_eq!(thirty_day_after.status(), reqwest::StatusCode::OK);
-    let thirty_day_price = thirty_day_after.json::<PriceInfo>().await?;
-    assert_eq!(thirty_day_price.perm_fee, U256::from(0));
-    assert!(thirty_day_price.term_fee > U256::from(0));
-
-    // Longer storage = higher fee
-    assert!(
-        one_year_price.term_fee > thirty_day_price.term_fee,
-        "OneYear term_fee should be higher than ThirtyDay term_fee"
-    );
-
-    ctx.stop().await;
-    Ok(())
-}
-
-/// Verify that after Cascade activates, the pricing API returns higher fees
-/// based on the Cascade `annual_cost_per_gb` ($0.028) vs the pre-Cascade base ($0.01).
-#[test_log::test(tokio::test)]
-async fn heavy_cascade_pricing_endpoint_uses_higher_annual_cost() -> eyre::Result<()> {
+async fn cascade_pricing_endpoint_term_ledgers_and_higher_annual_cost() -> eyre::Result<()> {
     use irys_types::hardfork_config::Cascade;
     use irys_types::ledger_expiry::calculate_submit_ledger_expiry;
     use irys_types::storage_pricing::calculate_term_fee;
@@ -736,15 +557,15 @@ async fn heavy_cascade_pricing_endpoint_uses_higher_annual_cost() -> eyre::Resul
         .cfg
         .with_consensus(|consensus| {
             consensus.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-            // Disable minimum term fee so calculated fees reflect actual cost-basis
-            consensus.minimum_term_fee_usd =
-                irys_types::storage_pricing::Amount::token(dec!(0)).unwrap();
             consensus.hardforks.cascade = Some(Cascade {
                 activation_timestamp: UnixTimestamp::from_secs(0),
                 one_year_epoch_length: 365,
                 thirty_day_epoch_length: 30,
                 annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
             });
+            // Disable minimum term fee so calculated fees reflect actual epoch-length / cost-basis differences
+            consensus.minimum_term_fee_usd =
+                irys_types::storage_pricing::Amount::token(dec!(0)).unwrap();
         });
 
     let ctx = IrysNodeTest::new_genesis(config).start().await;
@@ -752,20 +573,35 @@ async fn heavy_cascade_pricing_endpoint_uses_higher_annual_cost() -> eyre::Resul
         "http://127.0.0.1:{}",
         ctx.node_ctx.config.node_config.http.bind_port
     );
-    // Use enough data so fees are above the minimum floor
-    let data_size_bytes = ctx.node_ctx.config.consensus.chunk_size * 100;
     let consensus = &ctx.node_ctx.config.consensus;
+    let chunk_size = consensus.chunk_size;
 
-    // Cascade activates from genesis (timestamp 0), so the Cascade annual_cost_per_gb
-    // ($0.028) applies immediately. Query Publish pricing and verify it uses the higher rate.
+    // 1. OneYear & ThirtyDay term ledgers (perm_fee = 0, term_fee > 0, OneYear > ThirtyDay)
+    let one_year_after = price_endpoint_request(&address, DataLedger::OneYear, chunk_size).await;
+    assert_eq!(one_year_after.status(), reqwest::StatusCode::OK);
+    let one_year_price = one_year_after.json::<PriceInfo>().await?;
+    assert_eq!(one_year_price.perm_fee, U256::from(0));
+    assert!(one_year_price.term_fee > U256::from(0));
+
+    let thirty_day_after =
+        price_endpoint_request(&address, DataLedger::ThirtyDay, chunk_size).await;
+    assert_eq!(thirty_day_after.status(), reqwest::StatusCode::OK);
+    let thirty_day_price = thirty_day_after.json::<PriceInfo>().await?;
+    assert_eq!(thirty_day_price.perm_fee, U256::from(0));
+    assert!(thirty_day_price.term_fee > U256::from(0));
+
+    assert!(
+        one_year_price.term_fee > thirty_day_price.term_fee,
+        "OneYear term_fee should be higher than ThirtyDay term_fee"
+    );
+
+    // 2. Publish pricing at post-Cascade height (tip = 0 -> next_height = 1) uses Cascade annual_cost_per_gb
+    let data_size_bytes = chunk_size * 100;
     let response_after =
         price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
     assert_eq!(response_after.status(), reqwest::StatusCode::OK);
     let price_after = response_after.json::<PriceInfo>().await?;
-    let term_fee_after = price_after.term_fee;
 
-    // Verify post-Cascade term_fee matches manual calculation using the same
-    // formula as the API route (calculate_submit_ledger_expiry + calculate_term_fee)
     let next_height = ctx.get_canonical_chain_height().await + 1;
     let replica_count = ctx
         .node_ctx
@@ -784,94 +620,18 @@ async fn heavy_cascade_pricing_endpoint_uses_higher_annual_cost() -> eyre::Resul
         consensus.genesis.genesis_price,
         UnixTimestamp::from_secs(0),
     )?;
+    assert!(
+        expected_term_fee > U256::from(0),
+        "Fee at height 1 with Cascade active should be non-zero"
+    );
     assert_eq!(
-        term_fee_after, expected_term_fee,
+        price_after.term_fee, expected_term_fee,
         "API term_fee should match manual calculation at post-Cascade height"
     );
-
-    // Perm fee should be non-zero with Cascade active
     assert!(
         price_after.perm_fee > U256::from(0),
         "Post-Cascade perm_fee ({}) should be non-zero",
         price_after.perm_fee,
-    );
-
-    ctx.stop().await;
-    Ok(())
-}
-
-/// Verify the exact transition: fees at height (activation-1) use the base cost,
-/// while fees at height (activation) use the Cascade cost.
-#[test_log::test(tokio::test)]
-async fn heavy_cascade_pricing_transition_at_exact_activation_height() -> eyre::Result<()> {
-    use irys_types::hardfork_config::Cascade;
-    use irys_types::ledger_expiry::calculate_submit_ledger_expiry;
-    use irys_types::storage_pricing::calculate_term_fee;
-    use rust_decimal_macros::dec;
-
-    let num_blocks_in_epoch = 2_u64;
-
-    let config = IrysNodeTest::<()>::default_async()
-        .cfg
-        .with_consensus(|consensus| {
-            consensus.epoch.num_blocks_in_epoch = num_blocks_in_epoch;
-            consensus.minimum_term_fee_usd =
-                irys_types::storage_pricing::Amount::token(dec!(0)).unwrap();
-            consensus.hardforks.cascade = Some(Cascade {
-                activation_timestamp: UnixTimestamp::from_secs(0),
-                one_year_epoch_length: 365,
-                thirty_day_epoch_length: 30,
-                annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
-            });
-        });
-
-    let ctx = IrysNodeTest::new_genesis(config).start().await;
-    let consensus = &ctx.node_ctx.config.consensus;
-    let data_size_bytes = consensus.chunk_size * 100;
-
-    let replica_count = ctx
-        .node_ctx
-        .config
-        .publish_replica_count_at(UnixTimestamp::from_secs(0));
-
-    // Cascade activates from genesis (timestamp 0). Verify the fee at height 1
-    // uses the Cascade annual_cost_per_gb rate.
-    let compute_api_fee = |height: u64| -> eyre::Result<U256> {
-        let epochs = calculate_submit_ledger_expiry(
-            height,
-            consensus.epoch.num_blocks_in_epoch,
-            consensus.epoch.submit_ledger_epoch_length,
-        );
-        calculate_term_fee(
-            data_size_bytes,
-            epochs,
-            consensus,
-            replica_count,
-            consensus.genesis.genesis_price,
-            UnixTimestamp::from_secs(0),
-        )
-    };
-
-    let fee_at = compute_api_fee(1)?;
-    assert!(
-        fee_at > U256::from(0),
-        "Fee at height 1 with Cascade active should be non-zero"
-    );
-
-    let address = format!(
-        "http://127.0.0.1:{}",
-        ctx.node_ctx.config.node_config.http.bind_port
-    );
-
-    // The API prices for the *next* block (tip+1). At genesis (tip=0), next block = 1,
-    // and Cascade is already active, so the API should return the Cascade fee.
-    let response = price_endpoint_request(&address, DataLedger::Publish, data_size_bytes).await;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let price_info = response.json::<PriceInfo>().await?;
-
-    assert_eq!(
-        price_info.term_fee, fee_at,
-        "API should return Cascade-rate fee when Cascade is active from genesis"
     );
 
     ctx.stop().await;

@@ -1,9 +1,8 @@
 use crate::Versioned;
 pub use crate::{
-    Arbitrary, Base64, CommitmentValidationError, ConsensusConfig, H256, IrysAddress,
-    IrysSignature, IrysTransactionId, Node, PledgeDataProvider, Proof, Signature, U256,
-    address_base58_stringify, compare_commitment_transactions, ingress::IngressProof,
-    optional_string_u64, string_u64,
+    Base64, CommitmentValidationError, ConsensusConfig, H256, IrysAddress, IrysSignature,
+    IrysTransactionId, Node, PledgeDataProvider, Proof, Signature, U256, address_base58_stringify,
+    compare_commitment_transactions, ingress::IngressProof, optional_string_u64, string_u64,
 };
 use alloy_rlp::{Decodable, Encodable, Error as RlpError};
 use alloy_rlp::{RlpDecodable, RlpEncodable};
@@ -19,12 +18,12 @@ use serde::{Deserialize, Serialize};
     Serialize,
     Deserialize,
     PartialEq,
-    Arbitrary,
     RlpEncodable,
     RlpDecodable,
     Hash,
     Compact,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
 /// Stores deserialized fields from a JSON formatted commitment transaction.
 /// NOTE: be CAREFUL with using serde(default) it should ONLY be for `Option`al fields.
@@ -255,6 +254,16 @@ impl CommitmentTransactionV1 {
             CommitmentTypeV1::Pledge {
                 pledge_count_before_executing,
             } => {
+                // Reject u64::MAX before computing decay: count + 1 overflows u64 and
+                // calculate_pledge_value_at_count would otherwise fall back to base value.
+                if pledge_count_before_executing.checked_add(1).is_none() {
+                    return Err(CommitmentValidationError::InvalidPledgeValue {
+                        provided: self.value,
+                        expected: U256::zero(),
+                        pledge_count: *pledge_count_before_executing,
+                    });
+                }
+
                 // For pledge, validate using the embedded pledge count
                 let expected_value =
                     Self::calculate_pledge_value_at_count(config, *pledge_count_before_executing);
@@ -308,17 +317,9 @@ const U64_SIZE: usize = 8;
 const PARTITION_HASH_SIZE: usize = 32;
 
 #[derive(
-    PartialEq,
-    Debug,
-    Default,
-    Eq,
-    Clone,
-    Copy,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    arbitrary::Arbitrary,
+    PartialEq, Debug, Default, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum CommitmentTypeV1 {
     #[default]
@@ -620,5 +621,29 @@ mod tests {
         #[case] expected_length: usize,
     ) {
         assert_eq!(commitment_type.length(), expected_length);
+    }
+
+    #[test]
+    fn validate_value_pledge_u64_max_returns_err_without_panicking() {
+        let config = ConsensusConfig::testing();
+        let tx = CommitmentTransactionV1 {
+            id: H256::zero(),
+            signer: IrysAddress::from([1_u8; 20]),
+            commitment_type: CommitmentTypeV1::Pledge {
+                pledge_count_before_executing: u64::MAX,
+            },
+            anchor: H256::zero(),
+            chain_id: config.chain_id,
+            fee: config.mempool.commitment_fee,
+            value: config.pledge_base_value.amount,
+            signature: IrysSignature::default(),
+        };
+        assert!(matches!(
+            tx.validate_value(&config),
+            Err(CommitmentValidationError::InvalidPledgeValue {
+                pledge_count: u64::MAX,
+                ..
+            })
+        ));
     }
 }

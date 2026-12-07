@@ -480,6 +480,10 @@ impl ChunkOrchestrator {
             .storage_module
             .partition_assignment()
             .is_some_and(|pa| pa.ledger_id.is_some())
+            && self
+                .storage_module
+                .get_storage_module_ledger_offsets()
+                .is_ok()
         {
             self.cache_lookups_this_tick = 0;
             self.reload_pending_body_coverage();
@@ -1304,6 +1308,14 @@ impl ChunkOrchestrator {
     /// stop the current round when this storage module cannot make progress.
     #[tracing::instrument(skip_all)]
     pub fn dispatch_next(&mut self) -> bool {
+        // Queued root-addressed requests also wait for canonical slot geometry.
+        if self
+            .storage_module
+            .get_storage_module_ledger_offsets()
+            .is_err()
+        {
+            return false;
+        }
         if self.should_throttle_requests() {
             debug!("Throttling chunk requests due to storage throughput");
             return false;
@@ -2867,6 +2879,18 @@ fn entropy_scan_runs(
     reverse: bool,
     max_offsets: usize,
 ) -> EntropyScan {
+    let Some(last_valid) = storage_module
+        .partition_chunks()
+        .checked_sub(1)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+    else {
+        return EntropyScan {
+            runs: Vec::new(),
+            visited_edge: None,
+            interval_budget_spent: false,
+        };
+    };
+    let range_end = range_end.min(last_valid);
     if max_offsets == 0 || range_start > range_end {
         return EntropyScan {
             runs: Vec::new(),
@@ -2986,16 +3010,22 @@ fn clip_entropy_run(
 fn entropy_interval_fingerprint(storage_module: &StorageModule) -> u64 {
     #[cfg(test)]
     ENTROPY_FINGERPRINT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    let Some(last_valid) = storage_module.partition_chunks().checked_sub(1) else {
+        return 0;
+    };
     let intervals = storage_module.label_runs();
     let mut mixed = 0_u64;
     let mut count = 0_u64;
     for (interval, chunk_type) in intervals.iter() {
+        let start = u64::from(*interval.start());
+        if start > last_valid {
+            break;
+        }
         if *chunk_type != ChunkType::Entropy {
             continue;
         }
         count += 1;
-        let start = u64::from(*interval.start());
-        let end = u64::from(*interval.end());
+        let end = u64::from(*interval.end()).min(last_valid);
         mixed = mixed
             .wrapping_mul(0x9E37_79B1_85EB_CA87)
             .wrapping_add(start)

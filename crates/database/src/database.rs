@@ -1498,6 +1498,68 @@ pub fn cached_chunk_by_chunk_offset(
     }
 }
 
+/// Checks whether a chunk is held in the cache without copying its 256 KiB body
+/// on the common hit path.
+///
+/// Looks up the small [`CachedChunksIndex`] row for `(data_commitment, tx_offset)`
+/// and compares its `chunk_key`. The index row and body are written and
+/// deleted together, so an index match confirms possession directly. Falls back
+/// to [`CachedChunks`] only on an index miss, preserving possession checks for
+/// keys cached under different coordinates while costing nothing on a miss.
+pub fn cached_chunk_is_held(
+    tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+    data_commitment: DataCommitment,
+    tx_offset: TxChunkOffset,
+    expected_chunk_key: &irys_types::ChunkKey,
+) -> eyre::Result<bool> {
+    if let Some(meta) = cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)?
+        && meta.chunk_key == *expected_chunk_key
+    {
+        return Ok(true);
+    }
+    Ok(tx.get::<CachedChunks>(*expected_chunk_key)?.is_some())
+}
+
+/// Announcement metadata for `(data_commitment, tx_offset)` from the chunk cache
+/// index without reading the 256 KiB chunk body from [`CachedChunks`].
+///
+/// The tree root and size come from [`CachedDataRoots`]. `Ok(None)` when the commitment is
+/// not cached, the offset is outside `[0, chunk_count(data_size))`, or the
+/// offset is not indexed (reclaim deletes the index entry and body atomically).
+pub fn cached_chunk_announcement(
+    tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+    data_commitment: DataCommitment,
+    tx_offset: TxChunkOffset,
+    geometry: &Geometry,
+) -> eyre::Result<Option<irys_types::gossip::v2::ChunkAnnouncement>> {
+    let Some(cached_data_root) = cached_data_root_by_commitment(tx, data_commitment)? else {
+        return Ok(None);
+    };
+    let Ok(chunk_count) = crate::db_cache::data_size_to_chunk_count(
+        cached_data_root.data_size,
+        geometry.chunk_size(),
+    ) else {
+        return Ok(None);
+    };
+    if *tx_offset >= chunk_count {
+        debug!(
+            %data_commitment,
+            tx_offset = %tx_offset,
+            data_size = cached_data_root.data_size,
+            "data commitment offset is past the cached data size"
+        );
+        return Ok(None);
+    }
+    if cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(irys_types::gossip::v2::ChunkAnnouncement {
+        data_tree_root: cached_data_root.data_tree_root,
+        data_size: cached_data_root.data_size,
+        tx_offset,
+    }))
+}
+
 /// Unpacked body for `(data_commitment, tx_offset)` from the chunk cache.
 ///
 /// `data_tree_root` and `data_size` come from [`CachedDataRoots`], never from a
@@ -2569,6 +2631,78 @@ pub fn database_schema_version<T: DbTx>(tx: &mut T) -> Result<Option<u32>, Datab
     }
 }
 
+/// The finalized block last sent to the execution layer.
+///
+/// Stored before the fork-choice update that announces it, so a restart can
+/// never announce, or open a reorg window below, a lower finalized block. The
+/// block index derives a finalized height from its tip, but the tip can go down
+/// (a stop between the fork-choice update and migration, or a partition
+/// recovery onto a fork that is not taller). This record cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizedBlock {
+    pub height: BlockHeight,
+    pub block_hash: BlockHash,
+}
+
+const FINALIZED_BLOCK_RECORD_LEN: usize = 8 + 32;
+
+/// Reads the [`FinalizedBlock`] record. `None` when no fork-choice update has
+/// stored one yet, or an operator rollback deleted it.
+pub fn finalized_block<T: DbTx>(tx: &T) -> eyre::Result<Option<FinalizedBlock>> {
+    let Some(bytes) = tx.get::<Metadata>(MetadataKey::FinalizedBlock)? else {
+        return Ok(None);
+    };
+    let record: [u8; FINALIZED_BLOCK_RECORD_LEN] = bytes.as_slice().try_into().map_err(|_| {
+        eyre::eyre!(
+            "finalized block record has {} bytes, expected {FINALIZED_BLOCK_RECORD_LEN}",
+            bytes.len()
+        )
+    })?;
+    let (height, block_hash) = record.split_at(8);
+    Ok(Some(FinalizedBlock {
+        height: u64::from_be_bytes(height.try_into().expect("8-byte split")),
+        block_hash: BlockHash::from_slice(block_hash),
+    }))
+}
+
+/// Stores `block` as the [`FinalizedBlock`] record.
+///
+/// The record only advances. The same block again is a no-op. A lower height,
+/// or a different block at the same height, is an error: either means the
+/// caller is about to announce a finalized block that contradicts one it
+/// already announced.
+pub fn advance_finalized_block<T: DbTxMut + DbTx>(
+    tx: &T,
+    block: &FinalizedBlock,
+) -> eyre::Result<()> {
+    if let Some(stored) = finalized_block(tx)? {
+        if stored == *block {
+            return Ok(());
+        }
+        eyre::ensure!(
+            block.height > stored.height,
+            "finalized block would recede or conflict: stored {}@{}, new {}@{}",
+            stored.block_hash,
+            stored.height,
+            block.block_hash,
+            block.height,
+        );
+    }
+    let mut record = Vec::with_capacity(FINALIZED_BLOCK_RECORD_LEN);
+    record.extend_from_slice(&block.height.to_be_bytes());
+    record.extend_from_slice(block.block_hash.as_bytes());
+    tx.put::<Metadata>(MetadataKey::FinalizedBlock, record)?;
+    Ok(())
+}
+
+/// Deletes the [`FinalizedBlock`] record. Only an operator rollback below the
+/// finalized block does this; the node then derives finalized from the block
+/// index again.
+pub fn delete_finalized_block<T: DbTxMut>(tx: &T) -> eyre::Result<()> {
+    tx.delete::<Metadata>(MetadataKey::FinalizedBlock, None)?;
+    Ok(())
+}
+
 /// Resolves the ordered transaction headers of one ledger of a migrated block.
 ///
 /// Fails closed: a tx id with no header row aborts the read rather than yielding a truncated
@@ -2722,6 +2856,7 @@ mod tests {
         block_header_by_hash, commitment_tx_by_txid, db::IrysDatabaseExt as _,
         insert_commitment_tx, tables::ConsensusTables,
     };
+    #[cfg(feature = "arbitrary")]
     use arbitrary::Arbitrary as _;
     use irys_types::{CommitmentTransaction, DataTransactionHeader, H256, IrysBlockHeader};
     use rand::Rng as _;
@@ -2924,6 +3059,64 @@ mod tests {
         assert!(read(small_commitment)?.is_none());
         let (_, large_body) = read(large_commitment)?.expect("large size survives the prune");
         assert_eq!(large_body.chunk, Some(large.bytes));
+        Ok(())
+    }
+
+    #[test]
+    fn finalized_block_record_only_advances() -> eyre::Result<()> {
+        use super::{
+            FinalizedBlock, advance_finalized_block, delete_finalized_block, finalized_block,
+        };
+
+        let path = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(db.view_eyre(finalized_block)?, None);
+
+        let first = FinalizedBlock {
+            height: 5,
+            block_hash: H256::random(),
+        };
+        db.update_eyre(|tx| advance_finalized_block(tx, &first))?;
+        assert_eq!(db.view_eyre(finalized_block)?, Some(first));
+
+        // The same block again is a no-op.
+        db.update_eyre(|tx| advance_finalized_block(tx, &first))?;
+        assert_eq!(db.view_eyre(finalized_block)?, Some(first));
+
+        // A lower height, or another block at the same height, is refused.
+        for refused in [
+            FinalizedBlock {
+                height: 4,
+                block_hash: H256::random(),
+            },
+            FinalizedBlock {
+                height: 5,
+                block_hash: H256::random(),
+            },
+        ] {
+            assert!(
+                db.update_eyre(|tx| advance_finalized_block(tx, &refused))
+                    .is_err(),
+                "{refused:?} must be refused"
+            );
+            assert_eq!(db.view_eyre(finalized_block)?, Some(first));
+        }
+
+        let higher = FinalizedBlock {
+            height: 6,
+            block_hash: H256::random(),
+        };
+        db.update_eyre(|tx| advance_finalized_block(tx, &higher))?;
+        assert_eq!(db.view_eyre(finalized_block)?, Some(higher));
+
+        db.update_eyre(delete_finalized_block)?;
+        assert_eq!(db.view_eyre(finalized_block)?, None);
         Ok(())
     }
 
@@ -5003,6 +5196,209 @@ mod tests {
             let young: Vec<u32> = (0..MANY).filter(|index| index % 3 == 0).collect();
             assert_eq!(pruned, u64::from(MANY) - young.len() as u64);
             assert_eq!(remaining_offsets(&db, data_root), young);
+        }
+
+        #[test]
+        fn cached_chunk_announcement_returns_fields_and_none_cases() {
+            use crate::{ScopedTx, cache_chunk, cache_data_root, cached_chunk_announcement};
+            use irys_types::{
+                Base64, DataCommitment, DataTransactionHeaderV1,
+                DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot,
+                UnpackedChunk,
+                data_tree::{Geometry, data_commitment},
+            };
+
+            let (db, _dir) = open_db();
+            let geometry = Geometry::TESTING;
+            let chunk_size = geometry.chunk_size();
+            let data_size = chunk_size * 2;
+            let data_tree_root = DataTreeRoot(H256::random());
+            let data_commitment = data_commitment(&geometry, data_tree_root, data_size);
+            let missing_commitment = DataCommitment(H256::random());
+
+            let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    data_tree_root,
+                    data_size,
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            });
+            let chunk0 = UnpackedChunk {
+                data_tree_root,
+                data_size,
+                data_path: Base64(vec![1, 2, 3, 4]),
+                bytes: Base64(vec![0xAA; 32]),
+                tx_offset: TxChunkOffset::from(0_u32),
+            };
+
+            let wtx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
+            cache_data_root(&wtx, &tx_header, None, &geometry).unwrap();
+            cache_chunk(&wtx, &chunk0, &geometry).unwrap();
+            wtx.commit().unwrap();
+
+            let rtx = ScopedTx::<Cache>::new(db.tx().unwrap());
+
+            // Hit: returns the externally announced coordinates from metadata + index.
+            let ann = cached_chunk_announcement(
+                &rtx,
+                data_commitment,
+                TxChunkOffset::from(0_u32),
+                &geometry,
+            )
+            .unwrap()
+            .expect("cached offset 0 should return an announcement");
+            assert_eq!(ann.data_tree_root, data_tree_root);
+            assert_eq!(ann.data_size, data_size);
+            assert_eq!(ann.tx_offset, TxChunkOffset::from(0_u32));
+
+            // Miss 1: no CachedDataRoots row.
+            assert!(
+                cached_chunk_announcement(
+                    &rtx,
+                    missing_commitment,
+                    TxChunkOffset::from(0_u32),
+                    &geometry
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            // Miss 2: offset past data_size (data_size holds 2 chunks: 0 and 1).
+            assert!(
+                cached_chunk_announcement(
+                    &rtx,
+                    data_commitment,
+                    TxChunkOffset::from(2_u32),
+                    &geometry,
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            // Miss 3: offset within data_size, but no CachedChunksIndex row for offset 1.
+            assert!(
+                cached_chunk_announcement(
+                    &rtx,
+                    data_commitment,
+                    TxChunkOffset::from(1_u32),
+                    &geometry,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn cached_chunk_is_held_uses_index_and_falls_back_to_body_table() {
+            use crate::{
+                ScopedTx, cache_chunk, cache_data_root, cached_chunk_is_held,
+                db_cache::{CachedChunkIndexEntry, CachedChunkIndexMetadata},
+            };
+            use irys_types::{
+                Base64, ChunkKey, DataCommitment, DataTransactionHeaderV1,
+                DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot,
+                UnpackedChunk,
+                data_tree::{Geometry, data_commitment},
+            };
+
+            let (db, _dir) = open_db();
+            let geometry = Geometry::TESTING;
+            let chunk_size = geometry.chunk_size();
+            let data_tree_root = DataTreeRoot(H256::random());
+            let data_commitment = data_commitment(&geometry, data_tree_root, chunk_size);
+            let other_commitment = DataCommitment(H256::random());
+            let index_only_commitment = DataCommitment(H256::random());
+            let index_only_key = ChunkKey(H256::random());
+            let missing_key = ChunkKey(H256::random());
+
+            let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1 {
+                    data_tree_root,
+                    data_size: chunk_size,
+                    ..Default::default()
+                },
+                metadata: DataTransactionMetadata::new(),
+            });
+            let chunk0 = UnpackedChunk {
+                data_tree_root,
+                data_size: chunk_size,
+                data_path: Base64(vec![9, 8, 7, 6]),
+                bytes: Base64(vec![0xBB; 32]),
+                tx_offset: TxChunkOffset::from(0_u32),
+            };
+            let chunk0_key = chunk0.chunk_key(&geometry);
+
+            let wtx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
+            cache_data_root(&wtx, &tx_header, None, &geometry).unwrap();
+            cache_chunk(&wtx, &chunk0, &geometry).unwrap();
+            // Insert an index-only row (no CachedChunks body) to prove the fast
+            // path answers directly from CachedChunksIndex without decoding the body.
+            wtx.put::<CachedChunksIndex>(
+                index_only_commitment,
+                CachedChunkIndexEntry {
+                    index: TxChunkOffset::from(0_u32),
+                    meta: CachedChunkIndexMetadata {
+                        chunk_key: index_only_key,
+                        updated_at: UnixTimestamp::from_secs(1),
+                    },
+                },
+            )
+            .unwrap();
+            wtx.commit().unwrap();
+
+            let rtx = ScopedTx::<Cache>::new(db.tx().unwrap());
+
+            // 1. Normal hit via index row.
+            assert!(
+                cached_chunk_is_held(
+                    &rtx,
+                    data_commitment,
+                    TxChunkOffset::from(0_u32),
+                    &chunk0_key,
+                )
+                .unwrap()
+            );
+            // 2. Fast-path proof: index match alone returns true without reading CachedChunks.
+            assert!(
+                cached_chunk_is_held(
+                    &rtx,
+                    index_only_commitment,
+                    TxChunkOffset::from(0_u32),
+                    &index_only_key
+                )
+                .unwrap()
+            );
+            // 3. Index hit with a different hash must not false-positive.
+            assert!(
+                !cached_chunk_is_held(
+                    &rtx,
+                    index_only_commitment,
+                    TxChunkOffset::from(0_u32),
+                    &missing_key
+                )
+                .unwrap()
+            );
+            // 4. Fallback hit: hash cached under different coordinates is still found.
+            assert!(
+                cached_chunk_is_held(
+                    &rtx,
+                    other_commitment,
+                    TxChunkOffset::from(5_u32),
+                    &chunk0_key,
+                )
+                .unwrap()
+            );
+            // 5. True miss: neither index nor body present.
+            assert!(
+                !cached_chunk_is_held(
+                    &rtx,
+                    other_commitment,
+                    TxChunkOffset::from(0_u32),
+                    &missing_key,
+                )
+                .unwrap()
+            );
         }
     }
 }

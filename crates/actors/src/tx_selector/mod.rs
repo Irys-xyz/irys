@@ -12,8 +12,8 @@ use crate::shadow_tx_generator::PublishLedgerWithTxs;
 use eyre::{OptionExt as _, eyre};
 use futures::FutureExt as _;
 use helpers::{
-    CoverageTx, anchor_valid_ingress_proofs, min_ingress_proof_anchor_height, select_coverage,
-    unexpired_ingress_proofs,
+    CoverageTx, anchor_valid_ingress_proofs, min_ingress_proof_anchor_height,
+    same_chain_ingress_proofs, select_coverage, unexpired_ingress_proofs,
 };
 use irys_database::DatabaseProvider;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
@@ -31,7 +31,7 @@ use irys_types::ingress::IngressProof;
 use irys_types::transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges};
 use irys_types::{
     BlockHash, BoundedFee, CommitmentTypeV2, DataCommitment, DataLedger, DataTransactionHeader,
-    IngressProofsList, IrysTransactionId,
+    IngressProofsList, IrysTransactionId, TxKnownStatus,
 };
 use irys_types::{Config, H256, IrysTransactionCommon as _, U256};
 use irys_types::{IrysAddress, SystemLedger, UnixTimestamp};
@@ -554,6 +554,8 @@ pub async fn select_best_txs(
 
     // Select data transactions in fee-priority order, respecting funding limits
     // and maximum transaction count per block
+    let mut individually_unfunded_tx_ids: Vec<H256> = Vec::new();
+    let mut pending_balances_cache: HashMap<IrysAddress, Option<U256>> = HashMap::new();
     for tx in submit_ledger_txs {
         // Validate fees based on ledger type
         let Ok(ledger) = irys_types::DataLedger::try_from(tx.ledger_id) else {
@@ -806,7 +808,39 @@ pub async fn select_best_txs(
                 tx.validation_failed_reason = "insufficient_funds",
                 "Data transaction failed funding check"
             );
+            // Drop transactions that cannot cover their own fee on either the parent block or
+            // the canonical+pending view (matching API ingress), so unfunded gossip txs do not
+            // linger in the mempool until anchor expiry. Transactions that only failed due to
+            // cumulative spend from earlier txs in the same block or a pending EVM funding
+            // transfer are preserved.
+            let balance_at_parent = balances
+                .get(&tx.signer())
+                .copied()
+                .unwrap_or_else(U256::zero);
+            if balance_at_parent < tx.total_cost() {
+                let pending_balance =
+                    *pending_balances_cache
+                        .entry(tx.signer())
+                        .or_insert_with(|| {
+                            ctx.reth_adapter
+                                .get_balance_irys_canonical_and_pending(tx.signer(), None)
+                                .ok()
+                        });
+                if pending_balance.is_some_and(|bal| bal < tx.total_cost()) {
+                    individually_unfunded_tx_ids.push(tx.id);
+                }
+            }
         }
+    }
+
+    if !individually_unfunded_tx_ids.is_empty() {
+        debug!(
+            dropped_count = individually_unfunded_tx_ids.len(),
+            "Dropping individually unfunded data transactions from mempool"
+        );
+        mempool_state
+            .remove_unfunded_submit_txs(&individually_unfunded_tx_ids)
+            .await;
     }
 
     // The block producer seals Submit ledgers in `compare_tx` order. Same-block
@@ -1020,13 +1054,30 @@ async fn get_publish_txs_and_proofs(
                 missing.txids = ?missing,
                 "Skipping txids not found in mempool or DB (stale CachedDataRoot references)"
             );
-            // this debug assert is here so that tests that cause this behaviour hard-fail
-            debug_assert!(
-                missing.is_empty(),
-                "Stale txids found in publish candidate lookup — \
-                 CachedDataRoot.txid_set contains txids not in mempool or DB: {:?}",
-                missing
-            );
+            // The mempool prune removes a tx first, and the cache service
+            // scrubs it from `txid_set` later on its own thread. Until the
+            // scrub ends, the pruned txid is still a candidate. The prune
+            // marks the tx invalid in the same write, so a missing txid that
+            // the mempool knows as invalid is expected. Any other missing
+            // txid is a stale reference, and this debug assert makes tests
+            // that cause one hard-fail. Limit: a pruned txid whose scrub is
+            // lost (the worker returned an error) also passes while the txid
+            // stays in the mempool's bounded invalid-tx cache.
+            if cfg!(debug_assertions) {
+                let mut unexplained = Vec::new();
+                for txid in &missing {
+                    let status = ctx.mempool_state.mempool_data_tx_status(txid).await;
+                    if !matches!(status, Some(TxKnownStatus::InvalidSeen)) {
+                        unexplained.push(*txid);
+                    }
+                }
+                debug_assert!(
+                    unexplained.is_empty(),
+                    "Stale txids found in publish candidate lookup — \
+                     CachedDataRoot.txid_set contains txids not in mempool or DB: {:?}",
+                    unexplained
+                );
+            }
         }
 
         // Same priority as the Submit ledger: highest fee first, then tx id.
@@ -1189,8 +1240,11 @@ async fn get_publish_txs_and_proofs(
                         ingress_proofs_by_commitment(read_tx, data_commitment)
                     })?
                     .into_iter()
-                    .map(|(_root, cached_proof)| cached_proof)
-                    .collect::<Vec<_>>();
+                    .map(|(_root, cached_proof)| cached_proof);
+                // External ingest rejects foreign-chain proofs, but direct or
+                // pre-existing cache rows can bypass that path.
+                let stored_proofs =
+                    same_chain_ingress_proofs(stored_proofs, ctx.config.consensus.chain_id);
                 let non_expired =
                     unexpired_ingress_proofs(stored_proofs, ctx.block_tree, ctx.db, ctx.config);
                 let anchor_valid_proofs = anchor_valid_ingress_proofs(
@@ -1202,9 +1256,6 @@ async fn get_publish_txs_and_proofs(
                 let candidates = anchor_valid_proofs
                     .into_iter()
                     .filter_map(|cached| {
-                        if cached.proof.chain_id != ctx.config.consensus.chain_id {
-                            return None;
-                        }
                         let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
                             && cached.proof.chunk_end <= chunk_count;
                         match cached.proof.data_commitment(&geometry) {

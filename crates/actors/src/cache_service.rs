@@ -24,14 +24,16 @@ use irys_domain::{
     EpochSnapshot, StorageModule, StorageModulesReadGuard,
 };
 use irys_types::ingress::CachedIngressProof;
-use irys_types::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
+#[cfg(test)]
+use irys_types::v2::ChunkBroadcastMode;
+use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     Config, DataCommitment, DataLedger, DataTransactionHeader, GIGABYTE, H256, IngressProof,
     IrysBlockHeader, LedgerChunkOffset, PartitionChunkOffset, SendTraced as _, TokioServiceHandle,
     Traced, TxChunkOffset, UnixTimestamp,
 };
 use reth::tasks::shutdown::Shutdown;
-use reth_db::cursor::DbCursorRO as _;
+use reth_db::cursor::{DbCursorRO as _, DbDupCursorRO as _};
 use reth_db::*;
 use rust_decimal::prelude::ToPrimitive as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -174,6 +176,22 @@ enum RootMigration {
     TxPending,
 }
 
+/// Result of splitting unprotected candidates into releasable and held sets.
+struct SplitReplicated {
+    /// Bodies released by remote attestation or (in `Reclaim`, for bodies of
+    /// known placement) by the custody hold TTL, grouped by root for batch deletion.
+    released_by_root: Vec<(DataCommitment, BTreeSet<TxChunkOffset>)>,
+    /// Subset of `released_by_root` released solely by the custody hold TTL so
+    /// any key whose deletion is skipped still gets announced in this pass.
+    ttl_released: BTreeSet<(DataCommitment, TxChunkOffset)>,
+    /// Bodies kept in replica custody (including unknown-placement bodies,
+    /// which are exempt from the custody hold TTL).
+    held: BTreeSet<(DataCommitment, TxChunkOffset)>,
+    /// Candidates whose placement could not be computed (no slot position).
+    /// Ordered after known-placement bodies during `CacheFull` pressure eviction.
+    unknown_placement: BTreeSet<(DataCommitment, TxChunkOffset)>,
+}
+
 /// Why one chunk-pruning pass kept or deleted each cached body it looked at.
 /// `too_young` covers every body the scan visited; the rest cover old bodies
 /// collected as candidates, each counted once.
@@ -183,7 +201,9 @@ pub(crate) struct PruneTally {
     pub candidates: u64,
     /// Deleted: persisted `Data` here with this signer's ingress hash.
     pub deleted_durable: u64,
-    /// Deleted: not stored or proven here, with a migrated root and remote custody.
+    /// Deleted: not stored, proven or owed here, with a migrated root, and
+    /// released by remote attestation, the custody hold limit (known placement),
+    /// or `CacheFull` pressure eviction.
     pub deleted_unplaced: u64,
     /// Kept: younger than migration depth plus the cache clean lag.
     pub too_young: u64,
@@ -208,15 +228,21 @@ pub(crate) struct PruneTally {
     /// Offered to the unplaced path. What it did not delete was placed or
     /// updated since the scan.
     pub unplaced_attempted: u64,
-    /// Kept: not stored, proven or owed here, and no remote assignee has
-    /// attested a persisted copy for every live slot the body occupies.
+    /// Offered to the unplaced path, then skipped at write time because a tx
+    /// of its root was no longer migrated (already counted in
+    /// `root_not_migrated`, so excluded from `unplaced_kept()`).
+    pub unplaced_unmigrated: u64,
+    /// Kept: not stored, proven or owed here, held in replica custody (not
+    /// attested, not released by the custody hold limit, and not offered to
+    /// `CacheFull` pressure eviction).
     pub kept_unreplicated: u64,
     /// Kept: a `HoldOnly` pass, below the cache threshold, deletes nothing.
     /// These are the durable and released bodies a `Reclaim` pass would
     /// have offered for deletion.
     pub hold_only: u64,
-    /// Held bodies announced to peers this pass. Not an outcome: each is
-    /// also counted in `kept_unreplicated`.
+    /// Surviving unplaced bodies announced to peers this pass. Not an outcome:
+    /// each is also counted in `kept_unreplicated` (or `unplaced_kept` if its
+    /// deletion was skipped).
     pub reannounced: u64,
 }
 
@@ -234,6 +260,7 @@ impl PruneTally {
     pub(crate) fn unplaced_kept(&self) -> u64 {
         self.unplaced_attempted
             .saturating_sub(self.deleted_unplaced)
+            .saturating_sub(self.unplaced_unmigrated)
     }
 }
 /// Maximum ingress proofs to scan per pruning invocation.
@@ -417,6 +444,10 @@ impl InnerCacheTask {
 
     #[tracing::instrument(level = "trace", skip_all, fields(migration_height))]
     fn prune_cache(&self, migration_height: u64) -> eyre::Result<()> {
+        self.prune_cache_at(migration_height, Instant::now())
+    }
+
+    fn prune_cache_at(&self, migration_height: u64, pass_now: Instant) -> eyre::Result<()> {
         // First, prune ingress proofs to figure out what data roots are still in use
         self.prune_ingress_proofs()?;
 
@@ -474,11 +505,13 @@ impl InnerCacheTask {
         // Below the threshold the pass still runs, at most every
         // `HOLD_ONLY_INTERVAL`, so bodies this node alone holds keep being
         // re-announced to their assignees. It deletes nothing then.
+        // One `pass_now` drives the pass-mode decision, hold tracker, and
+        // re-announce schedule so consecutive `HoldOnly` passes stay aligned.
         if let Some(mode) = self
             .replica_custody
-            .next_pass_mode(above_threshold, Instant::now())
+            .next_pass_mode(above_threshold, pass_now)
         {
-            self.prune_chunk_bodies(migration_height, mode)?;
+            self.prune_chunk_bodies_at(migration_height, mode, pass_now)?;
         }
 
         // Last: the restore sweep must not delay the reclaim that frees space.
@@ -595,19 +628,33 @@ impl InnerCacheTask {
     ///
     /// A placed or proven body requires persisted `Data` at every local
     /// placement and the current signer's compact ingress hash before deletion.
-    /// A body this node neither stores, proves nor owes requires a remote
-    /// assignee's attestation for every live slot it occupies instead.
+    /// A body this node neither stores, proves nor owes normally requires a
+    /// remote assignee's attestation for every live slot it occupies; in
+    /// `Reclaim` mode, bodies of known placement are also released once
+    /// `MAX_CUSTODY_HOLD` elapses, and if the cache remains at or above
+    /// `max_cache_size_bytes`, the oldest held bodies are evicted under
+    /// pressure (known placement first, then unknown placement).
     /// Both paths require every transaction of the root to be migrated:
     /// before migration, "unassigned" cannot be distinguished from
     /// "assigned, not migrated".
     ///
     /// A `HoldOnly` pass classifies and consults replica coverage, then
     /// announces held bodies without deleting anything.
-    #[tracing::instrument(level = "trace", skip_all)]
+    #[cfg(test)]
     fn prune_chunk_bodies(
         &self,
         migration_height: u64,
         mode: PassMode,
+    ) -> eyre::Result<PruneTally> {
+        self.prune_chunk_bodies_at(migration_height, mode, Instant::now())
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    fn prune_chunk_bodies_at(
+        &self,
+        migration_height: u64,
+        mode: PassMode,
+        pass_now: Instant,
     ) -> eyre::Result<PruneTally> {
         let local_address = self.config.irys_signer().address();
         let min_chunk_age_in_blocks = self
@@ -629,6 +676,8 @@ impl InnerCacheTask {
         // gated write (same shape as `prune_ingress_proofs`): holding a RO txn
         // across cache-writer-gate waits pins MVCC free-page reclamation.
         let mut candidates: BTreeMap<DataCommitment, BTreeSet<TxChunkOffset>> = BTreeMap::new();
+        let mut candidate_updated_at: BTreeMap<(DataCommitment, TxChunkOffset), UnixTimestamp> =
+            BTreeMap::new();
         let mut tally = PruneTally::default();
         {
             let tx = self.db.cache().begin_ro()?;
@@ -667,6 +716,8 @@ impl InnerCacheTask {
                         .entry(data_commitment)
                         .or_default()
                         .insert(entry.index);
+                    candidate_updated_at
+                        .insert((data_commitment, entry.index), entry.meta.updated_at);
                 }
                 if wrapped || candidates.len() >= MAX_EVICTIONS_PER_RUN {
                     break;
@@ -764,143 +815,204 @@ impl InnerCacheTask {
 
         // No local module stores or owes these bodies, so this node may hold
         // the only copy. Delete one only once a remote assignee attests a
-        // persisted copy for every live slot it occupies; hold the rest.
-        let (mut unprotected_by_root, held) =
-            self.split_replicated(unprotected_by_root, migration_height, &mut span_cache)?;
-        tally.kept_unreplicated += u64::try_from(held.len())?;
-        tally.reannounced += self.reannounce_held(&held)?;
+        // persisted copy for every live slot it occupies (or, in `Reclaim`,
+        // once the custody hold TTL elapses for bodies of known placement);
+        // hold the rest.
+        let SplitReplicated {
+            released_by_root,
+            ttl_released,
+            held,
+            unknown_placement,
+        } = self.split_replicated(
+            unprotected_by_root,
+            &candidate_updated_at,
+            migration_height,
+            mode,
+            pass_now,
+            &mut span_cache,
+        )?;
+        let mut pruned_chunks = 0_u64;
         if mode == PassMode::HoldOnly {
-            for (_, offsets) in durable_by_root.iter().chain(&unprotected_by_root) {
+            for (_, offsets) in durable_by_root.iter().chain(&released_by_root) {
                 tally.hold_only += u64::try_from(offsets.len())?;
             }
-            durable_by_root.clear();
-            unprotected_by_root.clear();
-        }
-        for (_, offsets) in &unprotected_by_root {
-            tally.unplaced_attempted += u64::try_from(offsets.len())?;
-        }
-
-        // The snapshot above can go stale before this delete. A checksum
-        // mismatch sets the live interval to Uninitialized. Re-read each
-        // batch here, still outside the MDBX write: `is_data_chunk_persisted_at`
-        // takes the interval-disk lock and must not hold the cache writer.
-        #[cfg(test)]
-        if !durable_by_root.is_empty() {
-            self.wait_if_prune_recheck_paused();
-        }
-        let mut pruned_chunks = 0_u64;
-        for batch in durable_by_root.chunks(256) {
-            let confirmed = self.recheck_durable_chunk_offsets(
-                &storage_modules,
-                batch,
-                migration_height,
-                &mut span_cache,
-            );
-            let offered: usize = batch.iter().map(|(_, offsets)| offsets.len()).sum();
-            let still_durable: usize = confirmed.iter().map(|(_, offsets)| offsets.len()).sum();
-            tally.not_durable += u64::try_from(offered.saturating_sub(still_durable))?;
-            if confirmed.is_empty() {
-                continue;
+            tally.kept_unreplicated += u64::try_from(held.len())?;
+            tally.reannounced += self.reannounce_held(&held, pass_now)?;
+        } else {
+            // The snapshot above can go stale before this delete. A checksum
+            // mismatch sets the live interval to Uninitialized. Re-read each
+            // batch here, still outside the MDBX write: `is_data_chunk_persisted_at`
+            // takes the interval-disk lock and must not hold the cache writer.
+            #[cfg(test)]
+            if !durable_by_root.is_empty() {
+                self.wait_if_prune_recheck_paused();
             }
-            let batch_counts = self
-                .db
-                .update_cache_eyre_at("cache_service.prune_chunks_batch", |write_tx| {
-                    let consensus_tx = self.db.tx()?;
-                    let mut batch_counts = irys_database::ReclaimCounts::default();
-                    for (root, durable_tx_offsets) in &confirmed {
-                        let migration = Self::root_migration(
-                            write_tx.inner(),
-                            &consensus_tx,
-                            *root,
-                            migration_height,
-                        )?;
-                        if migration != RootMigration::Migrated {
-                            let count = u64::try_from(durable_tx_offsets.len())?;
-                            tally.record_unmigrated(migration, count, count);
-                            continue;
-                        }
-                        trace!(
-                            chunk.data_commitment = ?root,
-                            "Pruning durably stored cached chunk bodies"
-                        );
-                        let counts = reclaim_cached_chunks_older_than(
-                            write_tx,
-                            *root,
-                            local_address,
-                            durable_tx_offsets,
-                            delete_chunks_older_than,
-                        )?;
-                        if counts.deleted > 0 {
-                            debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = counts.deleted, "Pruned durably stored cached chunk bodies");
-                        }
-                        batch_counts.deleted += counts.deleted;
-                        batch_counts.too_young += counts.too_young;
-                        batch_counts.no_ingress_hash += counts.no_ingress_hash;
-                    }
-                    Ok(batch_counts)
-                })?;
-            // Count only deletes whose enclosing MDBX transaction committed.
-            pruned_chunks = pruned_chunks.saturating_add(batch_counts.deleted);
-            tally.deleted_durable += batch_counts.deleted;
-            tally.too_young += batch_counts.too_young;
-            tally.no_ingress_hash += batch_counts.no_ingress_hash;
-        }
-
-        for batch in unprotected_by_root.chunks(256) {
-            let still = Self::recheck_unplaced_chunk_offsets(&storage_modules, batch);
-            let mut deletable = Vec::with_capacity(still.len());
-            for (root, offsets) in still {
-                let keep = self.assigned_unpersisted_offsets(
-                    root,
-                    &offsets,
+            for batch in durable_by_root.chunks(256) {
+                let confirmed = self.recheck_durable_chunk_offsets(
                     &storage_modules,
+                    batch,
                     migration_height,
                     &mut span_cache,
-                )?;
-                let remaining: BTreeSet<TxChunkOffset> =
-                    offsets.difference(&keep).copied().collect();
-                if !remaining.is_empty() {
-                    deletable.push((root, remaining));
+                );
+                let offered: usize = batch.iter().map(|(_, offsets)| offsets.len()).sum();
+                let still_durable: usize = confirmed.iter().map(|(_, offsets)| offsets.len()).sum();
+                tally.not_durable += u64::try_from(offered.saturating_sub(still_durable))?;
+                if confirmed.is_empty() {
+                    continue;
                 }
+                let batch_counts = self
+                    .db
+                    .update_cache_eyre_at("cache_service.prune_chunks_batch", |write_tx| {
+                        let consensus_tx = self.db.tx()?;
+                        let mut batch_counts = irys_database::ReclaimCounts::default();
+                        for (root, durable_tx_offsets) in &confirmed {
+                            let migration = Self::root_migration(
+                                write_tx.inner(),
+                                &consensus_tx,
+                                *root,
+                                migration_height,
+                            )?;
+                            if migration != RootMigration::Migrated {
+                                let count = u64::try_from(durable_tx_offsets.len())?;
+                                tally.record_unmigrated(migration, count, count);
+                                continue;
+                            }
+                            trace!(
+                                chunk.data_commitment = ?root,
+                                "Pruning durably stored cached chunk bodies"
+                            );
+                            let counts = reclaim_cached_chunks_older_than(
+                                write_tx,
+                                *root,
+                                local_address,
+                                durable_tx_offsets,
+                                delete_chunks_older_than,
+                            )?;
+                            if counts.deleted > 0 {
+                                debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = counts.deleted, "Pruned durably stored cached chunk bodies");
+                            }
+                            batch_counts.deleted += counts.deleted;
+                            batch_counts.too_young += counts.too_young;
+                            batch_counts.no_ingress_hash += counts.no_ingress_hash;
+                        }
+                        Ok(batch_counts)
+                    })?;
+                // Count only deletes whose enclosing MDBX transaction committed.
+                pruned_chunks = pruned_chunks.saturating_add(batch_counts.deleted);
+                tally.deleted_durable += batch_counts.deleted;
+                tally.too_young += batch_counts.too_young;
+                tally.no_ingress_hash += batch_counts.no_ingress_hash;
             }
-            if deletable.is_empty() {
-                continue;
+
+            for (_, offsets) in &released_by_root {
+                tally.unplaced_attempted += u64::try_from(offsets.len())?;
             }
-            let batch_pruned = self
-                .db
-                .update_cache_eyre_at("cache_service.prune_unprotected_chunks_batch", |write_tx| {
-                    let consensus_tx = self.db.tx()?;
-                    let mut batch_pruned = 0_u64;
-                    for (root, offsets) in &deletable {
-                        let migration = Self::root_migration(
-                            write_tx.inner(),
-                            &consensus_tx,
-                            *root,
-                            migration_height,
-                        )?;
-                        if migration != RootMigration::Migrated {
-                            tally.record_unmigrated(migration, u64::try_from(offsets.len())?, 0);
-                            continue;
-                        }
-                        // A proof generated since the scan protects the root.
-                        if Self::has_local_ingress_proof(write_tx.inner(), *root, local_address)? {
-                            continue;
-                        }
-                        let pruned = delete_unprotected_cached_chunks_older_than(
-                            write_tx,
-                            *root,
-                            offsets,
-                            delete_chunks_older_than,
-                        )?;
-                        if pruned > 0 {
-                            batch_pruned = batch_pruned.saturating_add(pruned);
-                            debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = pruned, "Pruned cached chunk bodies this node does not store");
-                        }
-                    }
-                    Ok(batch_pruned)
-                })?;
+            let (batch_pruned, released_deleted) = self.prune_unprotected_batches(
+                &released_by_root,
+                &storage_modules,
+                migration_height,
+                local_address,
+                delete_chunks_older_than,
+                &mut span_cache,
+                &mut tally,
+            )?;
             pruned_chunks = pruned_chunks.saturating_add(batch_pruned);
             tally.deleted_unplaced += batch_pruned;
+
+            // Pressure fallback: if normal reclamation still leaves the cache
+            // at or above `max_cache_size_bytes` (which causes HTTP
+            // `POST /v1/chunk` to return `503 CacheFull`), walk held bodies
+            // (known placement oldest-first, then unknown placement
+            // oldest-first) until enough deletes commit or no candidates
+            // remain. Bodies this node stores, proves, or owes remain
+            // protected by `prune_unprotected_batches`.
+            let mut pressure_attempted = 0_usize;
+            let mut pressure_deleted = BTreeSet::new();
+            if !held.is_empty() {
+                let chunk_size = self.config.consensus.chunk_size;
+                let max_cache_size_bytes = self.config.node_config.cache.max_cache_size_bytes;
+                let mut ordered: Option<Vec<(DataCommitment, TxChunkOffset)>> = None;
+                let mut cursor = 0_usize;
+                let mut pressure_pruned = 0_u64;
+                loop {
+                    // Re-read occupancy before each batch so concurrent
+                    // reclamation stops eviction as soon as the cache is
+                    // below `max_cache_size_bytes`, while exact capacity
+                    // (`==`) still budgets one deletion.
+                    let (_, current_cache_size) = self.db.view_cache_eyre(|tx| {
+                        get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)
+                    })?;
+                    if current_cache_size < max_cache_size_bytes {
+                        break;
+                    }
+                    let excess_bytes = current_cache_size.saturating_sub(max_cache_size_bytes);
+                    let Some(excess_chunks) = excess_bytes.checked_div(chunk_size) else {
+                        break;
+                    };
+                    let remaining_needed =
+                        usize::try_from(excess_chunks.saturating_add(1)).unwrap_or(usize::MAX);
+                    let ordered_list = ordered.get_or_insert_with(|| {
+                        warn!(
+                            chunk_cache_size = current_cache_size,
+                            max_cache_size_bytes,
+                            needed_deletions = remaining_needed,
+                            held_total = held.len(),
+                            "Cache at or above max capacity; releasing oldest held unplaced bodies to relieve CacheFull pressure"
+                        );
+                        self.replica_custody.oldest_held(&held, &unknown_placement)
+                    });
+                    if cursor >= ordered_list.len() {
+                        break;
+                    }
+                    let step = remaining_needed.min(256).min(ordered_list.len() - cursor);
+                    let slice = &ordered_list[cursor..cursor + step];
+                    cursor += step;
+                    pressure_attempted += slice.len();
+                    tally.unplaced_attempted += u64::try_from(slice.len())?;
+
+                    let mut by_root: BTreeMap<DataCommitment, BTreeSet<TxChunkOffset>> =
+                        BTreeMap::new();
+                    for &(root, offset) in slice {
+                        by_root.entry(root).or_default().insert(offset);
+                    }
+                    let pressure_batches: Vec<(DataCommitment, BTreeSet<TxChunkOffset>)> =
+                        by_root.into_iter().collect();
+                    let (step_pruned, step_deleted) = self.prune_unprotected_batches(
+                        &pressure_batches,
+                        &storage_modules,
+                        migration_height,
+                        local_address,
+                        delete_chunks_older_than,
+                        &mut span_cache,
+                        &mut tally,
+                    )?;
+                    pressure_pruned = pressure_pruned.saturating_add(step_pruned);
+                    pressure_deleted.extend(step_deleted);
+                }
+                pruned_chunks = pruned_chunks.saturating_add(pressure_pruned);
+                tally.deleted_unplaced += pressure_pruned;
+            }
+
+            // Announce after all deletions so no body is announced and then
+            // deleted in the same pass, while any TTL-expired key whose delete
+            // was skipped still gets announced.
+            let mut to_announce: BTreeSet<(DataCommitment, TxChunkOffset)> =
+                held.difference(&pressure_deleted).copied().collect();
+            if !ttl_released.is_empty() {
+                let released_deleted_set: BTreeSet<_> = released_deleted.into_iter().collect();
+                for key in ttl_released {
+                    if !released_deleted_set.contains(&key) {
+                        to_announce.insert(key);
+                    }
+                }
+            }
+            // Candidates offered to pressure eviction are already accounted for
+            // in `unplaced_attempted` (split across `deleted_unplaced` and
+            // `unplaced_kept`); only untouched held bodies count as
+            // `kept_unreplicated`.
+            tally.kept_unreplicated +=
+                u64::try_from(held.len().saturating_sub(pressure_attempted))?;
+            tally.reannounced += self.reannounce_held(&to_announce, pass_now)?;
         }
 
         info!(
@@ -967,18 +1079,123 @@ impl InnerCacheTask {
             .partition_chunks()
     }
 
-    /// Splits unprotected bodies into those replicas have released, still
-    /// grouped by root, and those this node must hold. One coverage call
-    /// covers the whole pass.
+    /// Re-checks unprotected candidates against local placements, local
+    /// assignments, migration, and local ingress proofs before deleting their
+    /// cached chunk bodies. Returns `(deleted_count, deleted_keys)` for keys
+    /// whose enclosing MDBX transaction committed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared write-path helper for normal and CacheFull-pressure unprotected pruning"
+    )]
+    fn prune_unprotected_batches(
+        &self,
+        unprotected_by_root: &[(DataCommitment, BTreeSet<TxChunkOffset>)],
+        storage_modules: &[Arc<irys_domain::StorageModule>],
+        migration_height: u64,
+        local_address: irys_types::IrysAddress,
+        delete_chunks_older_than: UnixTimestamp,
+        span_cache: &mut PruneSpanCache,
+        tally: &mut PruneTally,
+    ) -> eyre::Result<(u64, Vec<(DataCommitment, TxChunkOffset)>)> {
+        let mut total_pruned = 0_u64;
+        let mut deleted_keys = Vec::new();
+        for batch in unprotected_by_root.chunks(256) {
+            let still = Self::recheck_unplaced_chunk_offsets(storage_modules, batch);
+            let mut deletable = Vec::with_capacity(still.len());
+            for (root, offsets) in still {
+                let keep = self.assigned_unpersisted_offsets(
+                    root,
+                    &offsets,
+                    storage_modules,
+                    migration_height,
+                    span_cache,
+                )?;
+                let remaining: BTreeSet<TxChunkOffset> =
+                    offsets.difference(&keep).copied().collect();
+                if !remaining.is_empty() {
+                    deletable.push((root, remaining));
+                }
+            }
+            if deletable.is_empty() {
+                continue;
+            }
+            let (batch_pruned, batch_deleted) = self.db.update_cache_eyre_at(
+                "cache_service.prune_unprotected_chunks_batch",
+                |write_tx| {
+                    let consensus_tx = self.db.tx()?;
+                    let mut batch_pruned = 0_u64;
+                    let mut batch_deleted = Vec::new();
+                    for (root, offsets) in &deletable {
+                        let migration = Self::root_migration(
+                            write_tx.inner(),
+                            &consensus_tx,
+                            *root,
+                            migration_height,
+                        )?;
+                        if migration != RootMigration::Migrated {
+                            let count = u64::try_from(offsets.len())?;
+                            tally.record_unmigrated(migration, count, 0);
+                            tally.unplaced_unmigrated += count;
+                            continue;
+                        }
+                        // A proof generated since the scan protects the root.
+                        if Self::has_local_ingress_proof(write_tx.inner(), *root, local_address)? {
+                            continue;
+                        }
+                        let pruned = delete_unprotected_cached_chunks_older_than(
+                            write_tx,
+                            *root,
+                            offsets,
+                            delete_chunks_older_than,
+                        )?;
+                        if pruned > 0 {
+                            batch_pruned = batch_pruned.saturating_add(pruned);
+                            if pruned == u64::try_from(offsets.len())? {
+                                batch_deleted
+                                    .extend(offsets.iter().map(|offset| (*root, *offset)));
+                            } else {
+                                let mut cursor =
+                                    write_tx.cursor_dup_read::<CachedChunksIndex>()?;
+                                for &offset in offsets {
+                                    let still_present = cursor
+                                        .seek_by_key_subkey(*root, *offset)?
+                                        .is_some_and(|entry| entry.index == offset);
+                                    if !still_present {
+                                        batch_deleted.push((*root, offset));
+                                    }
+                                }
+                            }
+                            debug!(chunk.data_commitment = ?root, chunk.pruned_chunks = pruned, "Pruned cached chunk bodies this node does not store");
+                        }
+                    }
+                    Ok((batch_pruned, batch_deleted))
+                },
+            )?;
+            if !batch_deleted.is_empty() {
+                // Clear hold tracking as soon as each batch commits so a
+                // failure in a later batch cannot leave stale hold entries for
+                // already-deleted chunks.
+                self.replica_custody.forget_held(&batch_deleted);
+            }
+            total_pruned = total_pruned.saturating_add(batch_pruned);
+            deleted_keys.extend(batch_deleted);
+        }
+        Ok((total_pruned, deleted_keys))
+    }
+
+    /// Splits unprotected bodies into those replicas have released (or, in
+    /// `Reclaim`, bodies of known placement whose custody hold TTL has
+    /// expired), still grouped by root, and those this node must hold. One
+    /// coverage call covers the whole pass.
     fn split_replicated(
         &self,
         unprotected_by_root: Vec<(DataCommitment, BTreeSet<TxChunkOffset>)>,
+        candidate_updated_at: &BTreeMap<(DataCommitment, TxChunkOffset), UnixTimestamp>,
         migration_height: u64,
+        mode: PassMode,
+        pass_now: Instant,
         span_cache: &mut PruneSpanCache,
-    ) -> eyre::Result<(
-        Vec<(DataCommitment, BTreeSet<TxChunkOffset>)>,
-        BTreeSet<(DataCommitment, TxChunkOffset)>,
-    )> {
+    ) -> eyre::Result<SplitReplicated> {
         let chunks_per_partition = self.canonical_partition_chunks();
         let mut candidates = Vec::new();
         for (root, offsets) in &unprotected_by_root {
@@ -989,48 +1206,81 @@ impl InnerCacheTask {
                 points: slot_points(&spans, *tx_offset, chunks_per_partition),
             }));
         }
-        let released = self.replica_custody.released(&candidates);
+        let unknown_placement: BTreeSet<(DataCommitment, TxChunkOffset)> = candidates
+            .iter()
+            .filter(|c| c.points.is_empty())
+            .map(|candidate| (candidate.data_commitment, candidate.tx_offset))
+            .collect();
+        let mut released = self.replica_custody.released(&candidates);
+        let unreplicated: BTreeMap<(DataCommitment, TxChunkOffset), UnixTimestamp> = candidates
+            .iter()
+            .map(|candidate| (candidate.data_commitment, candidate.tx_offset))
+            .filter(|key| !released.contains(key))
+            .filter_map(|key| candidate_updated_at.get(&key).map(|&ts| (key, ts)))
+            .collect();
+        let ttl_expired = self
+            .replica_custody
+            .expire_held(&released, &unreplicated, pass_now);
+        // Only evict on TTL expiry when reclaiming space, and only for bodies
+        // whose placement is known. Bodies of unknown placement stay held
+        // (and tracked for age so pressure eviction can still order them after
+        // known-placement bodies at `max_cache_size_bytes`).
+        let mut ttl_released = BTreeSet::new();
+        if mode == PassMode::Reclaim {
+            ttl_released = ttl_expired
+                .into_iter()
+                .filter(|key| !unknown_placement.contains(key))
+                .collect();
+            if !ttl_released.is_empty() {
+                warn!(
+                    expired_count = ttl_released.len(),
+                    "Replica custody hold TTL elapsed for unplaced cached bodies; releasing for eviction"
+                );
+                released.extend(ttl_released.iter().copied());
+            }
+        }
         let mut held = BTreeSet::new();
-        let mut releasable_by_root = Vec::with_capacity(unprotected_by_root.len());
+        let mut released_by_root = Vec::with_capacity(unprotected_by_root.len());
         for (root, offsets) in unprotected_by_root {
             let (releasable, unreleased): (BTreeSet<_>, BTreeSet<_>) = offsets
                 .into_iter()
                 .partition(|offset| released.contains(&(root, *offset)));
             held.extend(unreleased.into_iter().map(|offset| (root, offset)));
             if !releasable.is_empty() {
-                releasable_by_root.push((root, releasable));
+                released_by_root.push((root, releasable));
             }
         }
-        Ok((releasable_by_root, held))
+        Ok(SplitReplicated {
+            released_by_root,
+            ttl_released,
+            held,
+            unknown_placement,
+        })
     }
 
-    /// Announces the held bodies that are due, without pushing them: an
-    /// assignee that lacks one pulls it through its fetch path. Returns how
-    /// many were announced.
+    /// Announces the held bodies that are due, without loading or pushing chunk
+    /// bodies: an assignee that lacks one pulls it through its fetch path.
+    /// Returns how many were announced.
     fn reannounce_held(
         &self,
         held: &BTreeSet<(DataCommitment, TxChunkOffset)>,
+        pass_now: Instant,
     ) -> eyre::Result<u64> {
-        let due = self
-            .replica_custody
-            .due_reannouncements(held, Instant::now());
+        let due = self.replica_custody.due_reannouncements(held, pass_now);
         if due.is_empty() {
             return Ok(0);
         }
         let geometry = self.config.data_tree_geometry();
-        // Load and send one body at a time: a pass may announce up to
-        // `MAX_REANNOUNCED_PER_PASS` bodies, too many to hold at once.
         self.db.view_cache_eyre(|tx| {
             let mut announced = 0_u64;
             for (root, tx_offset) in due {
                 // Deleted since the scan: nothing left to announce.
-                let Some(chunk) =
-                    irys_database::cached_unpacked_chunk(tx, root, tx_offset, &geometry)?
+                let Some(announcement) =
+                    irys_database::cached_chunk_announcement(tx, root, tx_offset, &geometry)?
                 else {
                     continue;
                 };
-                let message = GossipBroadcastMessageV2::chunk(Arc::new(chunk), &geometry)
-                    .with_chunk_mode(ChunkBroadcastMode::AnnounceOnly);
+                let message = GossipBroadcastMessageV2::chunk_announcement(announcement, &geometry);
                 if self.gossip_broadcast.send_traced(message).is_err() {
                     debug!("Gossip broadcast channel closed, stopping re-announcement");
                     break;
@@ -1162,6 +1412,12 @@ impl InnerCacheTask {
                         .is_none()
                     {
                         continue;
+                    }
+                    // A refused mapping (width clamped below the chain's) does
+                    // not show that this module holds no copy. Keep the body.
+                    if sm.get_storage_module_ledger_offsets().is_err() {
+                        keep_offset = true;
+                        break 'spans;
                     }
                     if !sm.contains_offset(ledger_offset) {
                         continue;
@@ -3076,6 +3332,7 @@ mod prune_timing;
 
 #[cfg(test)]
 mod tests {
+    use irys_database::submodule::SubmoduleStore as _;
     use irys_types::{DataTreeRoot, IngressMerkleLeaf};
     use reth_db::transaction::DbTxMut as _;
 
@@ -3114,6 +3371,16 @@ mod tests {
         StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new())))
     }
 
+    fn index_test_placement(
+        storage: &StorageModule,
+        header: &DataTransactionHeader,
+        range: LedgerChunkRange,
+        block_height: u64,
+    ) -> eyre::Result<()> {
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(header));
+        storage.index_transaction_data(header, &paths[0].proof, range, block_height)
+    }
+
     /// A guard holding one storage module that genuinely reports `offsets` of
     /// `data_root` as fsynced `Data` — indexed, written, and flushed the way the
     /// real write path does. Needed because reclamation is gated on the storage
@@ -3142,7 +3409,10 @@ mod tests {
         offsets: &[u32],
         ledger: DataLedger,
     ) -> eyre::Result<StorageModulesReadGuard> {
-        use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
+        use irys_database::submodule::{
+            SubmoduleStore as _,
+            tables::{DataRootInfo, TxLeafBinding},
+        };
         use irys_domain::{ChunkType, StorageModule, StorageModuleInfo};
         use irys_types::{
             ConsensusConfig, PartitionChunkOffset, RelativeChunkOffset,
@@ -3178,14 +3448,39 @@ mod tests {
             )],
         };
         let sm = Arc::new(StorageModule::new(&info, &sm_config)?);
+        let placement_end = u32::try_from(
+            data_size
+                .div_ceil(sm_config.consensus.chunk_size)
+                .saturating_sub(1),
+        )?;
+        let tx_path_hash = H256::random();
+        // Callers look this placement up by the commitment they pass. The
+        // tree root is a different value, so a check that mixes the two fails.
+        let data_commitment = data_root;
+        let mut root_bytes = data_commitment.0.0;
+        root_bytes[0] ^= 0xff;
+        let data_tree_root = H256(root_bytes);
         let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0_u32))?;
         submodule.db.update(|tx| {
+            tx.add_tx_leaf_binding(
+                tx_path_hash,
+                &TxLeafBinding {
+                    data_root: data_tree_root,
+                    prefix_hash: H256::zero(),
+                    data_commitment,
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(
+                PartitionChunkOffset::from(0_u32),
+                PartitionChunkOffset::from(placement_end),
+                Some(tx_path_hash),
+            )?;
             tx.add_data_root_info(
-                data_root,
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset::from(0_i32),
                     data_size,
-                    data_tree_root: DataTreeRoot(data_root.0),
+                    data_tree_root: DataTreeRoot(data_tree_root),
                 },
             )
         })?;
@@ -3321,17 +3616,15 @@ mod tests {
         db_cache::CachedDataRoot,
         tables::{CachedChunks, CachedChunksIndex, CachedDataRoots},
     };
-    use irys_domain::{BlockIndex, BlockTree};
+    use irys_domain::{BlockIndex, BlockTree, StorageModule};
     use irys_testing_utils::{
         IrysBlockHeaderTestExt as _, initialize_tracing, new_mock_signed_header,
     };
-    use irys_types::v2::GossipDataV2;
     use irys_types::{
         Base64, Config, DataTransactionHeader, DataTransactionHeaderV1,
-        DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256List, IrysAddress,
-        NodeConfig, TxChunkOffset, UnpackedChunk,
+        DataTransactionHeaderV1WithMetadata, DataTransactionLedger, DataTransactionMetadata,
+        H256List, IrysAddress, LedgerChunkRange, NodeConfig, TxChunkOffset, UnpackedChunk,
     };
-    use reth_db::cursor::DbDupCursorRO as _;
     use std::sync::{Arc, RwLock};
 
     /// `cache_data_root(_, _, None)` leaves expiry unset. Mempool ingress sets
@@ -3700,13 +3993,13 @@ mod tests {
         use irys_domain::{ChunkType, StorageModule, StorageModuleInfo};
         use irys_types::{
             ConsensusConfig, ConsensusOptions, DataTransactionLedger, LedgerChunkRange,
-            SubmoduleIndexEngine, irys::IrysSigner, ledger_chunk_offset_ii,
-            partition::PartitionAssignment, partition_chunk_offset_ii,
+            irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
+            partition_chunk_offset_ii,
         };
         use nodit::interval::ii;
 
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
-        let mut node_config = NodeConfig {
+        let node_config = NodeConfig {
             base_directory: temp_dir.path().join("storage"),
             consensus: ConsensusOptions::Custom(ConsensusConfig {
                 chunk_size: 32,
@@ -3718,7 +4011,6 @@ mod tests {
             }),
             ..NodeConfig::testing()
         };
-        node_config.database.submodule_index = SubmoduleIndexEngine::Rocksdb;
         let config = Config::new_with_random_peer_id(node_config);
         let local_address = config.irys_signer().address();
         let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
@@ -3932,7 +4224,7 @@ mod tests {
     struct OldBodyTask {
         _temp_dir: irys_testing_utils::utils::tempfile::TempDir,
         db: DatabaseProvider,
-        data_root: DataCommitment,
+        data_commitment: DataCommitment,
         task: InnerCacheTask,
         broadcasts: tokio::sync::mpsc::UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
     }
@@ -3942,11 +4234,11 @@ mod tests {
         fn survives(&self) -> eyre::Result<bool> {
             self.db.view_cache(|rtx| -> eyre::Result<bool> {
                 let mut dup_cursor = rtx.cursor_dup_read::<CachedChunksIndex>()?;
-                let mut walk = dup_cursor.walk(Some(self.data_root))?;
+                let mut walk = dup_cursor.walk(Some(self.data_commitment))?;
                 Ok(walk
                     .next()
                     .transpose()?
-                    .is_some_and(|(root, _)| root == self.data_root))
+                    .is_some_and(|(root, _)| root == self.data_commitment))
             })?
         }
     }
@@ -3966,6 +4258,7 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
+                data_tree_root: DataTreeRoot(H256::random()),
                 data_size: 64,
                 ..Default::default()
             },
@@ -4091,7 +4384,7 @@ mod tests {
         Ok(OldBodyTask {
             _temp_dir,
             db,
-            data_root: tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+            data_commitment: tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
             task,
             broadcasts,
         })
@@ -4138,7 +4431,7 @@ mod tests {
             .collect();
         assert_eq!(
             offered,
-            vec![(fixture.data_root, TxChunkOffset::from(0_u32))]
+            vec![(fixture.data_commitment, TxChunkOffset::from(0_u32))]
         );
         Ok(())
     }
@@ -4157,7 +4450,7 @@ mod tests {
             .keys
             .lock()
             .unwrap()
-            .insert((fixture.data_root, TxChunkOffset::from(0_u32)));
+            .insert((fixture.data_commitment, TxChunkOffset::from(0_u32)));
 
         let tally = fixture.task.prune_durably_migrated_chunk_bodies(10)?;
 
@@ -4236,21 +4529,613 @@ mod tests {
     }
 
     /// The offsets announced through the task's gossip sender since the last
-    /// call, each checked to be announce-only.
+    /// call, each checked to be a metadata-only `AnnounceOnly` message.
     fn announced(fixture: &mut OldBodyTask) -> Vec<(DataCommitment, TxChunkOffset)> {
         let mut announced = Vec::new();
         while let Ok(message) = fixture.broadcasts.try_recv() {
             let (message, _span) = message.into_parts();
             assert_eq!(message.chunk_mode, ChunkBroadcastMode::AnnounceOnly);
-            let GossipDataV2::Chunk(chunk) = &message.data else {
-                panic!("chunk broadcast");
+            let irys_types::v2::GossipBroadcastDataV2::ChunkAnnouncement(ann) = &message.data
+            else {
+                panic!("expected metadata-only chunk announcement broadcast");
             };
             announced.push((
-                chunk.data_commitment(&irys_types::data_tree::Geometry::TESTING),
-                chunk.tx_offset,
+                irys_types::data_tree::data_commitment(
+                    &fixture.task.config.data_tree_geometry(),
+                    ann.data_tree_root,
+                    ann.data_size,
+                ),
+                ann.tx_offset,
             ));
         }
         announced
+    }
+
+    fn root_survives(db: &DatabaseProvider, data_commitment: DataCommitment) -> eyre::Result<bool> {
+        db.view_cache_eyre(|tx| {
+            let mut dup_cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+            let mut walk = dup_cursor.walk(Some(data_commitment))?;
+            Ok(walk
+                .next()
+                .transpose()?
+                .is_some_and(|(root, _)| root == data_commitment))
+        })
+    }
+
+    fn testing_data_commitment(tx_header: &DataTransactionHeader) -> DataCommitment {
+        tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING)
+    }
+
+    /// Inserts an aged, migrated single-chunk root into `db`.
+    /// When `with_header` is true, also stores the tx header so it can be
+    /// linked into a canonical block for known placement; otherwise it has
+    /// unknown placement (no resolvable span).
+    fn add_aged_migrated_root(
+        db: &DatabaseProvider,
+        chunk_size: u64,
+        with_header: bool,
+        local_proof_signer: Option<irys_types::IrysAddress>,
+    ) -> eyre::Result<DataTransactionHeader> {
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: H256::random(),
+                data_tree_root: DataTreeRoot(H256::random()),
+                data_size: chunk_size,
+                ledger_id: DataLedger::Submit as u32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let data_commitment = testing_data_commitment(&tx_header);
+        db.update(|wtx| {
+            db.update_cache_eyre(|cache_tx| {
+                database::cache_data_root(
+                    cache_tx,
+                    &tx_header,
+                    None,
+                    &irys_types::data_tree::Geometry::TESTING,
+                )?;
+                if with_header {
+                    irys_database::insert_tx_header(wtx, &tx_header)?;
+                }
+                irys_database::set_data_tx_included_height(wtx, &tx_header.id, 1)
+                    .map_err(|e| eyre::eyre!("set_data_tx_included_height: {e:?}"))?;
+                let chunk = UnpackedChunk {
+                    data_tree_root: tx_header.data_tree_root,
+                    data_size: tx_header.data_size,
+                    // Unique path per root so each chunk has its own `CachedChunks` row.
+                    data_path: Base64(tx_header.data_tree_root.0.as_bytes().to_vec()),
+                    bytes: Base64(vec![2_u8; 8]),
+                    tx_offset: TxChunkOffset::from(0_u32),
+                };
+                database::cache_chunk(cache_tx, &chunk, &irys_types::data_tree::Geometry::TESTING)?;
+                let mut cur = cache_tx.cursor_dup_write::<CachedChunksIndex>()?;
+                let mut walk = cur.walk_dup(Some(data_commitment), None)?;
+                let mut aged_entries = Vec::new();
+                while let Some((_k, entry)) = walk.next().transpose()? {
+                    walk.delete_current()?;
+                    let mut updated = entry;
+                    updated.meta.updated_at = UnixTimestamp::from_secs(0);
+                    aged_entries.push(updated);
+                }
+                for updated in aged_entries {
+                    cache_tx.put::<CachedChunksIndex>(data_commitment, updated)?;
+                }
+                if let Some(signer) = local_proof_signer {
+                    let ingress_proof =
+                        test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+                    store_test_ingress_proof(
+                        cache_tx,
+                        &ingress_proof,
+                        signer,
+                        &irys_types::data_tree::Geometry::TESTING,
+                    )?;
+                }
+                eyre::Ok(())
+            })
+        })??;
+        Ok(tx_header)
+    }
+
+    /// Writes genesis (height 0) and a migrated Submit block (height 1)
+    /// containing `tx_ids` so `ledger_spans_for_root` resolves real spans for
+    /// those transactions.
+    fn install_migrated_submit_block(db: &DatabaseProvider, tx_ids: Vec<H256>) -> eyre::Result<()> {
+        use irys_database::tables::{IrysBlockHeaders, MigratedBlockHashes};
+        use irys_types::U256;
+
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.previous_block_hash = H256::zero();
+        genesis.data_ledgers[DataLedger::Submit].total_chunks = 0;
+        genesis.test_sign();
+
+        let mut included = IrysBlockHeader::new_mock_header();
+        included.height = 1;
+        included.previous_block_hash = genesis.block_hash;
+        included.cumulative_diff = U256::from(2_u64);
+        included.data_ledgers[DataLedger::Submit].total_chunks = u64::try_from(tx_ids.len())?;
+        included.data_ledgers[DataLedger::Submit].tx_ids = H256List(tx_ids);
+        included.test_sign();
+
+        db.update(|wtx| {
+            wtx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+            wtx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
+            wtx.put::<IrysBlockHeaders>(included.block_hash, included.clone().into())?;
+            wtx.put::<MigratedBlockHashes>(1, included.block_hash)?;
+            eyre::Ok(())
+        })??;
+        Ok(())
+    }
+
+    /// Builds an empty `OldBodyTask` (no pre-seeded root) so tests can compose
+    /// exact mixtures of known-placement, unknown-placement, and proven roots.
+    fn empty_cache_task(replica_custody: ReplicaCustody) -> eyre::Result<OldBodyTask> {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let _temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
+        let genesis_block = new_mock_signed_header();
+        let block_tree = BlockTree::new(&genesis_block, config.consensus.clone());
+        let block_tree_guard =
+            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        let block_index_guard =
+            irys_domain::block_index_guard::BlockIndexReadGuard::new(block_index);
+        let (cache_sender, _cache_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gossip_broadcast, broadcasts) = tokio::sync::mpsc::unbounded_channel();
+        let task = InnerCacheTask {
+            db: db.clone(),
+            block_tree_guard,
+            block_index_guard,
+            config,
+            gossip_broadcast,
+            ingress_proof_generation_state: IngressProofGenerationState::new(),
+            cache_sender,
+            storage_modules_guard: test_storage_modules_guard(),
+            replica_custody,
+            #[cfg(test)]
+            prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
+        };
+        Ok(OldBodyTask {
+            _temp_dir,
+            db,
+            data_commitment: DataCommitment(H256::zero()),
+            task,
+            broadcasts,
+        })
+    }
+
+    /// A held unplaced body of known placement is released once the bounded
+    /// custody hold TTL elapses during `Reclaim`, while a `HoldOnly` pass still
+    /// keeps and re-announces it without resetting its hold timer.
+    #[tokio::test]
+    async fn bounded_custody_ttl_releases_held_unplaced_body() -> eyre::Result<()> {
+        let custody =
+            ReplicaCustody::new(Arc::new(replica_custody::stubs::ReleasedOnly::default()))
+                .with_max_custody_hold(std::time::Duration::ZERO);
+        let mut fixture = empty_cache_task(custody)?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let tx = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![tx.id])?;
+        fixture.data_commitment = testing_data_commitment(&tx);
+
+        let hold_only = fixture.task.prune_chunk_bodies(10, PassMode::HoldOnly)?;
+        assert_eq!(hold_only.kept_unreplicated, 1);
+        assert_eq!(hold_only.reannounced, 1);
+        assert_eq!(
+            announced(&mut fixture),
+            vec![(fixture.data_commitment, TxChunkOffset::from(0_u32))]
+        );
+        assert!(fixture.survives()?);
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert_eq!(tally.deleted_unplaced, 1);
+        assert_eq!(tally.kept_unreplicated, 0);
+        assert_eq!(tally.reannounced, 0);
+        assert!(announced(&mut fixture).is_empty());
+        assert!(!fixture.survives()?, "TTL-expired body should be evicted");
+        Ok(())
+    }
+
+    /// A body whose placement cannot be computed (no resolvable span) is exempt
+    /// from the custody hold TTL in `Reclaim` and continues to be announced.
+    #[tokio::test]
+    async fn unknown_placement_body_outlives_custody_ttl_in_reclaim() -> eyre::Result<()> {
+        let custody =
+            ReplicaCustody::new(Arc::new(replica_custody::stubs::ReleasedOnly::default()))
+                .with_max_custody_hold(std::time::Duration::ZERO);
+        let mut fixture = old_body_task(
+            OldBody {
+                migrated: true,
+                ..Default::default()
+            },
+            custody,
+        )?;
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert_eq!(tally.deleted_unplaced, 0);
+        assert_eq!(tally.kept_unreplicated, 1);
+        assert_eq!(tally.reannounced, 1);
+        assert_eq!(
+            announced(&mut fixture),
+            vec![(fixture.data_commitment, TxChunkOffset::from(0_u32))]
+        );
+        assert!(
+            fixture.survives()?,
+            "unknown-placement body must outlive the custody hold TTL"
+        );
+        Ok(())
+    }
+
+    /// `HoldOnly` cadence and `ReannounceSchedule` share one pass `Instant`, so
+    /// a `HoldOnly` pass exactly `HOLD_ONLY_INTERVAL` after the first is both
+    /// admitted and announces held keys again without slipping to 2x interval.
+    #[tokio::test]
+    async fn hold_only_and_reannounce_share_pass_clock() -> eyre::Result<()> {
+        let mut fixture = old_body_task(
+            OldBody {
+                migrated: true,
+                ..Default::default()
+            },
+            ReplicaCustody::new(Arc::new(replica_custody::stubs::ReleasedOnly::default())),
+        )?;
+        let t0 = Instant::now();
+
+        fixture.task.prune_cache_at(10, t0)?;
+        assert_eq!(
+            announced(&mut fixture),
+            vec![(fixture.data_commitment, TxChunkOffset::from(0_u32))]
+        );
+
+        // One second early: HoldOnly pass is skipped.
+        fixture
+            .task
+            .prune_cache_at(10, t0 + std::time::Duration::from_secs(299))?;
+        assert!(announced(&mut fixture).is_empty());
+
+        // Exactly at HOLD_ONLY_INTERVAL (300s): admitted and due for re-announce.
+        fixture
+            .task
+            .prune_cache_at(10, t0 + std::time::Duration::from_secs(300))?;
+        assert_eq!(
+            announced(&mut fixture),
+            vec![(fixture.data_commitment, TxChunkOffset::from(0_u32))]
+        );
+        Ok(())
+    }
+
+    /// Under `CacheFull` pressure, `Reclaim` evicts only the needed budget:
+    /// known-placement bodies oldest-first before unknown-placement bodies,
+    /// never evicts locally proven bodies, and never announces a body it
+    /// deletes in the same pass.
+    #[tokio::test]
+    async fn cache_full_pressure_releases_held_unplaced_body() -> eyre::Result<()> {
+        let custody =
+            ReplicaCustody::new(Arc::new(replica_custody::stubs::ReleasedOnly::default()));
+        let mut fixture = empty_cache_task(custody)?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let signer = fixture.task.config.irys_signer().address();
+        let t0 = Instant::now();
+
+        // 1. Seed an unknown-placement body first so it has the oldest hold clock,
+        //    plus a locally proven body that must never be evicted.
+        let unknown_older = add_aged_migrated_root(&fixture.db, chunk_size, false, None)?;
+        let proven = add_aged_migrated_root(&fixture.db, chunk_size, true, Some(signer))?;
+        fixture
+            .task
+            .prune_chunk_bodies_at(10, PassMode::HoldOnly, t0)?;
+        let _ = announced(&mut fixture);
+
+        // 2. Seed `known_older` at t0 + 10s, then `known_newer` at t0 + 20s.
+        let known_older = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![proven.id, known_older.id])?;
+        fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::HoldOnly,
+            t0 + std::time::Duration::from_secs(10),
+        )?;
+        let _ = announced(&mut fixture);
+
+        let known_newer = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(
+            &fixture.db,
+            vec![proven.id, known_older.id, known_newer.id],
+        )?;
+        fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::HoldOnly,
+            t0 + std::time::Duration::from_secs(20),
+        )?;
+        let _ = announced(&mut fixture);
+
+        // Pass 1 (at t0 + 400s so all surviving bodies are due to announce):
+        // 4 chunks in cache, max = 4 * chunk_size -> budget = 1.
+        // Must delete `known_older` (not `unknown_older`, even though unknown is older).
+        let mut node_config = fixture.task.config.node_config.clone();
+        node_config.cache.max_cache_size_bytes = 4 * chunk_size;
+        fixture.task.config = Config::new(node_config, fixture.task.config.peer_id);
+
+        let tally1 = fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::Reclaim,
+            t0 + std::time::Duration::from_secs(400),
+        )?;
+        assert_eq!(tally1.deleted_unplaced, 1);
+        assert_eq!(tally1.unplaced_attempted, 1);
+        assert_eq!(tally1.unplaced_kept(), 0);
+        assert_eq!(tally1.kept_unreplicated, 2);
+        assert!(!root_survives(
+            &fixture.db,
+            testing_data_commitment(&known_older)
+        )?);
+        assert!(root_survives(
+            &fixture.db,
+            testing_data_commitment(&known_newer)
+        )?);
+        assert!(root_survives(
+            &fixture.db,
+            testing_data_commitment(&unknown_older)
+        )?);
+        assert!(root_survives(
+            &fixture.db,
+            testing_data_commitment(&proven)
+        )?);
+        let ann1 = announced(&mut fixture);
+        assert!(
+            !ann1.contains(&(
+                testing_data_commitment(&known_older),
+                TxChunkOffset::from(0_u32)
+            )),
+            "pressure-evicted body must not be announced in the same pass"
+        );
+        assert!(ann1.contains(&(
+            testing_data_commitment(&known_newer),
+            TxChunkOffset::from(0_u32)
+        )));
+        assert!(ann1.contains(&(
+            testing_data_commitment(&unknown_older),
+            TxChunkOffset::from(0_u32)
+        )));
+
+        // Pass 2: 3 chunks left, max = 3 * chunk_size -> budget = 1.
+        // Must delete `known_newer` before `unknown_older`.
+        let mut node_config = fixture.task.config.node_config.clone();
+        node_config.cache.max_cache_size_bytes = 3 * chunk_size;
+        fixture.task.config = Config::new(node_config, fixture.task.config.peer_id);
+        let tally2 = fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::Reclaim,
+            t0 + std::time::Duration::from_secs(800),
+        )?;
+        assert_eq!(tally2.deleted_unplaced, 1);
+        assert_eq!(tally2.kept_unreplicated, 1);
+        assert!(!root_survives(
+            &fixture.db,
+            testing_data_commitment(&known_newer)
+        )?);
+        assert!(root_survives(
+            &fixture.db,
+            testing_data_commitment(&unknown_older)
+        )?);
+        assert!(root_survives(
+            &fixture.db,
+            testing_data_commitment(&proven)
+        )?);
+
+        // Pass 3: 2 chunks left, max = 2 * chunk_size -> budget = 1.
+        // Now no known-placement held body remains, so `unknown_older` is evicted
+        // while `proven` remains protected.
+        let mut node_config = fixture.task.config.node_config.clone();
+        node_config.cache.max_cache_size_bytes = 2 * chunk_size;
+        fixture.task.config = Config::new(node_config, fixture.task.config.peer_id);
+        let tally3 = fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::Reclaim,
+            t0 + std::time::Duration::from_secs(1200),
+        )?;
+        assert_eq!(tally3.deleted_unplaced, 1);
+        assert_eq!(tally3.kept_unreplicated, 0);
+        assert!(!root_survives(
+            &fixture.db,
+            testing_data_commitment(&unknown_older)
+        )?);
+        assert!(
+            root_survives(&fixture.db, testing_data_commitment(&proven))?,
+            "locally proven body must never be evicted under CacheFull pressure"
+        );
+        Ok(())
+    }
+
+    /// Test coverage hook that stores a local ingress proof for a target root
+    /// after the scan phase (inside `ReplicaCoverage::released`), simulating a
+    /// body that becomes locally protected before the delete phase runs.
+    #[derive(Debug)]
+    struct ProofOnCoverageHook {
+        db: DatabaseProvider,
+        signer: irys_types::IrysAddress,
+        protect_tx: Mutex<Option<DataTransactionHeader>>,
+    }
+
+    impl replica_custody::ReplicaCoverage for ProofOnCoverageHook {
+        fn released(
+            &self,
+            _candidates: &[CoverageCandidate],
+        ) -> BTreeSet<(DataCommitment, TxChunkOffset)> {
+            if let Some(protected) = self.protect_tx.lock().unwrap().take() {
+                let proof = test_ingress_proof(protected.data_tree_root, protected.data_size);
+                self.db
+                    .update_cache_eyre(|tx| {
+                        store_test_ingress_proof(
+                            tx,
+                            &proof,
+                            self.signer,
+                            &irys_types::data_tree::Geometry::TESTING,
+                        )?;
+                        Ok(())
+                    })
+                    .expect("insert local ingress proof in hook");
+            }
+            BTreeSet::new()
+        }
+    }
+
+    /// When the write path skips the oldest pressure candidate (because a local
+    /// proof arrived since the scan), pressure eviction continues to the
+    /// next-oldest candidate instead of wasting its budget, and does not
+    /// double-count the skipped candidate in `kept_unreplicated`.
+    #[tokio::test]
+    async fn pressure_eviction_skips_newly_protected_body_without_wasting_budget_or_double_counting()
+    -> eyre::Result<()> {
+        let mut fixture = empty_cache_task(ReplicaCustody::all_replicated())?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let signer = fixture.task.config.irys_signer().address();
+        let hook = Arc::new(ProofOnCoverageHook {
+            db: fixture.db.clone(),
+            signer,
+            protect_tx: Mutex::new(None),
+        });
+        fixture.task.replica_custody = ReplicaCustody::new(hook.clone());
+        let t0 = Instant::now();
+
+        let older = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![older.id])?;
+        fixture
+            .task
+            .prune_chunk_bodies_at(10, PassMode::HoldOnly, t0)?;
+
+        let newer = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![older.id, newer.id])?;
+        fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::HoldOnly,
+            t0 + std::time::Duration::from_secs(10),
+        )?;
+        let _ = announced(&mut fixture);
+
+        // Arm the hook so `older` gets a local proof right before deletion.
+        *hook.protect_tx.lock().unwrap() = Some(older.clone());
+        let mut node_config = fixture.task.config.node_config.clone();
+        node_config.cache.max_cache_size_bytes = 2 * chunk_size;
+        fixture.task.config = Config::new(node_config, fixture.task.config.peer_id);
+
+        let tally = fixture.task.prune_chunk_bodies_at(
+            10,
+            PassMode::Reclaim,
+            t0 + std::time::Duration::from_secs(400),
+        )?;
+        assert!(
+            root_survives(&fixture.db, testing_data_commitment(&older))?,
+            "newly proven older body must be skipped"
+        );
+        assert!(
+            !root_survives(&fixture.db, testing_data_commitment(&newer))?,
+            "budget must continue to the next-oldest held body"
+        );
+        assert_eq!(tally.unplaced_attempted, 2);
+        assert_eq!(tally.deleted_unplaced, 1);
+        assert_eq!(tally.unplaced_kept(), 1);
+        assert_eq!(
+            tally.kept_unreplicated, 0,
+            "skipped pressure candidate must not be counted in both unplaced_kept and kept_unreplicated"
+        );
+        assert!(
+            !announced(&mut fixture)
+                .contains(&(testing_data_commitment(&newer), TxChunkOffset::from(0_u32))),
+            "deleted body must not be announced in the same pass"
+        );
+        Ok(())
+    }
+
+    /// A TTL-expired key whose delete is skipped by the write path still gets
+    /// announced in that pass instead of being dropped from the announce set
+    /// before its delete outcome is known.
+    #[tokio::test]
+    async fn ttl_expired_body_whose_delete_is_skipped_is_still_announced() -> eyre::Result<()> {
+        let mut fixture = empty_cache_task(ReplicaCustody::all_replicated())?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let signer = fixture.task.config.irys_signer().address();
+        let hook = Arc::new(ProofOnCoverageHook {
+            db: fixture.db.clone(),
+            signer,
+            protect_tx: Mutex::new(None),
+        });
+        fixture.task.replica_custody =
+            ReplicaCustody::new(hook.clone()).with_max_custody_hold(std::time::Duration::ZERO);
+
+        let tx = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![tx.id])?;
+        *hook.protect_tx.lock().unwrap() = Some(tx.clone());
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert!(root_survives(&fixture.db, testing_data_commitment(&tx))?);
+        assert_eq!(tally.deleted_unplaced, 0);
+        assert_eq!(tally.unplaced_attempted, 1);
+        assert_eq!(tally.reannounced, 1);
+        assert_eq!(
+            announced(&mut fixture),
+            vec![(testing_data_commitment(&tx), TxChunkOffset::from(0_u32))]
+        );
+        Ok(())
+    }
+
+    /// Test coverage hook that removes `CachedDataRoots` for a target root
+    /// between the scan and write phases so `prune_unprotected_batches` skips
+    /// it via the write-time migration check.
+    #[derive(Debug)]
+    struct UnmigrateOnCoverageHook {
+        db: DatabaseProvider,
+        target_root: Mutex<Option<DataCommitment>>,
+    }
+
+    impl replica_custody::ReplicaCoverage for UnmigrateOnCoverageHook {
+        fn released(
+            &self,
+            candidates: &[CoverageCandidate],
+        ) -> BTreeSet<(DataCommitment, TxChunkOffset)> {
+            if let Some(root) = self.target_root.lock().unwrap().take() {
+                self.db
+                    .update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(root, None)?;
+                        Ok(())
+                    })
+                    .expect("remove CachedDataRoots in hook");
+            }
+            candidates
+                .iter()
+                .map(|c| (c.data_commitment, c.tx_offset))
+                .collect()
+        }
+    }
+
+    /// An unplaced candidate skipped at write time because its root lost
+    /// migrated status is counted in `root_not_migrated` and excluded from
+    /// `unplaced_kept()`.
+    #[tokio::test]
+    async fn migration_skipped_unplaced_candidate_is_not_double_counted_in_unplaced_kept()
+    -> eyre::Result<()> {
+        let mut fixture = empty_cache_task(ReplicaCustody::all_replicated())?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let hook = Arc::new(UnmigrateOnCoverageHook {
+            db: fixture.db.clone(),
+            target_root: Mutex::new(None),
+        });
+        fixture.task.replica_custody = ReplicaCustody::new(hook.clone());
+
+        let tx = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![tx.id])?;
+        *hook.target_root.lock().unwrap() = Some(testing_data_commitment(&tx));
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        assert!(root_survives(&fixture.db, testing_data_commitment(&tx))?);
+        assert_eq!(tally.deleted_unplaced, 0);
+        assert_eq!(tally.root_not_migrated, 1);
+        assert_eq!(tally.unplaced_unmigrated, 1);
+        assert_eq!(
+            tally.unplaced_kept(),
+            0,
+            "migration-skipped unplaced candidate must not also count in unplaced_kept"
+        );
+        Ok(())
     }
 
     /// A held body is announced by a pass in either mode, and not again
@@ -4269,7 +5154,7 @@ mod tests {
         assert_eq!(first.reannounced, 1);
         assert_eq!(
             announced(&mut fixture),
-            vec![(fixture.data_root, TxChunkOffset::from(0_u32))]
+            vec![(fixture.data_commitment, TxChunkOffset::from(0_u32))]
         );
 
         let second = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
@@ -4557,6 +5442,7 @@ mod tests {
         let data_size = 32_u64.saturating_mul(u64::from(chunk_count.max(1)));
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
+                data_tree_root: DataTreeRoot(H256::random()),
                 data_size,
                 ..Default::default()
             },
@@ -4713,6 +5599,7 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
+                data_tree_root: DataTreeRoot(H256::random()),
                 data_size: chunk_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
@@ -4792,6 +5679,14 @@ mod tests {
                 &[0],
             )?;
             let sm = guard.read()[0].clone();
+            let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+            submodule.db.update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                    None,
+                )
+            })?;
             sm.clear_data_root_infos_in_range(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(0),
@@ -4857,6 +5752,16 @@ mod tests {
         base_directory: std::path::PathBuf,
         slot_index: usize,
     ) -> eyre::Result<StorageModulesReadGuard> {
+        assigned_module_with_fission(base_directory, slot_index, None)
+    }
+
+    /// [`assigned_module_without_placement`] with an optional Fission resize
+    /// geometry, so a test can finalize a resize on the module.
+    fn assigned_module_with_fission(
+        base_directory: std::path::PathBuf,
+        slot_index: usize,
+        fission: Option<irys_types::hardfork_config::Fission>,
+    ) -> eyre::Result<StorageModulesReadGuard> {
         use irys_domain::{StorageModule, StorageModuleInfo};
         use irys_types::{
             ConsensusConfig, PartitionChunkOffset, partition::PartitionAssignment,
@@ -4864,16 +5769,18 @@ mod tests {
         };
 
         let num_chunks = 10_u64;
+        let mut consensus = ConsensusConfig {
+            chunk_size: 32,
+            num_chunks_in_partition: num_chunks,
+            num_chunks_in_recall_range: 2,
+            num_partitions_per_slot: irys_types::ReplicaCount::new(1),
+            entropy_packing_iterations: 1,
+            chain_id: 1,
+            ..ConsensusConfig::testing()
+        };
+        consensus.hardforks.fission = fission;
         let node_config = NodeConfig {
-            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
-                chunk_size: 32,
-                num_chunks_in_partition: num_chunks,
-                num_chunks_in_recall_range: 2,
-                num_partitions_per_slot: irys_types::ReplicaCount::new(1),
-                entropy_packing_iterations: 1,
-                chain_id: 1,
-                ..ConsensusConfig::testing()
-            }),
+            consensus: irys_types::ConsensusOptions::Custom(consensus),
             base_directory,
             ..NodeConfig::testing()
         };
@@ -5249,6 +6156,10 @@ mod tests {
             !shifted_slot_body_survives(SlotLabel::OtherSlot)?.0,
             "a module on another slot does not keep this chunk"
         );
+        assert!(
+            shifted_slot_body_survives(SlotLabel::RefusedMapping)?.0,
+            "a module whose ledger mapping is refused may still hold the only copy"
+        );
         Ok(())
     }
 
@@ -5267,6 +6178,9 @@ mod tests {
         OtherPlacement,
         /// The module's slot does not cover the cached span.
         OtherSlot,
+        /// `OwnData`, then a finalized resize clamps the module below the
+        /// width the chain sets, so its ledger mapping is refused.
+        RefusedMapping,
     }
 
     /// One old migrated body at the start of slot 1. `num_chunks` is 10, so
@@ -5276,12 +6190,11 @@ mod tests {
     /// visits during prune)`.
     fn shifted_slot_body_survives(label: SlotLabel) -> eyre::Result<(bool, u64, u64)> {
         use irys_database::insert_tx_header;
-        use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
         use irys_database::tables::{IrysBlockHeaders, MigratedBlockHashes};
         use irys_domain::ChunkType;
         use irys_types::{
             DataTransactionLedger, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange,
-            PartitionChunkOffset, RelativeChunkOffset, U256, irys::IrysSigner,
+            PartitionChunkOffset, U256, irys::IrysSigner,
         };
         use nodit::interval::ii;
 
@@ -5293,6 +6206,7 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
+                data_tree_root: DataTreeRoot(H256::random()),
                 data_size: chunk_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
@@ -5340,7 +6254,10 @@ mod tests {
             for updated in aged_entries {
                 wtx.put::<CachedChunksIndex>(data_key, updated)?;
             }
-            if matches!(label, SlotLabel::OwnData | SlotLabel::OtherPlacement) {
+            if matches!(
+                label,
+                SlotLabel::OwnData | SlotLabel::OtherPlacement | SlotLabel::RefusedMapping
+            ) {
                 irys_database::store_ingress_data_hash(
                     wtx,
                     data_key,
@@ -5377,9 +6294,18 @@ mod tests {
             SlotLabel::OtherSlot => 0,
             _ => 1,
         };
+        let fission = matches!(label, SlotLabel::RefusedMapping).then(|| {
+            irys_types::hardfork_config::Fission {
+                activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
+                partition_chunks: 4,
+                recall_chunks: 1,
+                target_ingress_bytes_per_second: 1,
+                minimum_partition_ids: 0,
+            }
+        });
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let storage_modules_guard =
-            assigned_module_without_placement(sm_dir.path().to_path_buf(), module_slot)?;
+            assigned_module_with_fission(sm_dir.path().to_path_buf(), module_slot, fission)?;
         let sm = storage_modules_guard.read()[0].clone();
         let partition_zero = PartitionChunkOffset::from(0_u32);
         match label {
@@ -5418,24 +6344,24 @@ mod tests {
                     "fixture index does not name the old root at partition offset 0, got {named:?}"
                 );
             }
-            SlotLabel::ClearedData | SlotLabel::OwnData | SlotLabel::OtherPlacement => {
-                let (_, submodule) = sm.get_submodule_for_offset(partition_zero)?;
-                submodule.db.update(|tx| {
-                    tx.add_data_root_info(
-                        data_key,
-                        &DataRootInfo {
-                            start_offset: RelativeChunkOffset::from(
-                                if matches!(label, SlotLabel::OtherPlacement) {
-                                    2
-                                } else {
-                                    0
-                                },
-                            ),
-                            data_size: sm.config.consensus.chunk_size,
-                            data_tree_root: DataTreeRoot(data_root.0),
-                        },
-                    )
-                })?;
+            SlotLabel::ClearedData
+            | SlotLabel::OwnData
+            | SlotLabel::OtherPlacement
+            | SlotLabel::RefusedMapping => {
+                let ledger_at = if matches!(label, SlotLabel::OtherPlacement) {
+                    NUM_CHUNKS + 2
+                } else {
+                    NUM_CHUNKS
+                };
+                index_test_placement(
+                    &sm,
+                    &tx_header,
+                    LedgerChunkRange(ii(
+                        LedgerChunkOffset::from(ledger_at),
+                        LedgerChunkOffset::from(ledger_at),
+                    )),
+                    0,
+                )?;
             }
         }
         let write_data = !matches!(label, SlotLabel::ForeignUnpersisted);
@@ -5478,16 +6404,40 @@ mod tests {
             );
         }
         if matches!(label, SlotLabel::ClearedData) {
+            let (_, submodule) = sm.get_submodule_for_offset(partition_zero)?;
+            submodule.db.update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(partition_zero, partition_zero, None)
+            })?;
             sm.clear_data_root_infos_in_range(partition_zero, partition_zero, &[data_key])?;
             eyre::ensure!(
                 sm.is_data_chunk_persisted_at(partition_zero),
                 "clearing the placement row cleared the Data label"
             );
         }
+        if let Some(params) = fission {
+            // The drive keeps the first 4 chunks; the chain view is back to 10.
+            sm.finalize_partition_resize(&irys_types::partition_resize::PartitionResizeState {
+                params,
+                activation_height: sm.config.consensus.epoch.num_blocks_in_epoch,
+                activation_hash: H256::repeat_byte(7),
+                sampling_origin: 0,
+                preserved_id_floor: 0,
+                reference_partition_chunks: 10,
+            })?;
+            sm.set_partition_chunks(10)?;
+            eyre::ensure!(
+                sm.get_storage_module_ledger_offsets().is_err(),
+                "fixture did not refuse the ledger mapping"
+            );
+            eyre::ensure!(
+                sm.is_data_chunk_persisted_at(partition_zero),
+                "the resize dropped the persisted body"
+            );
+        }
         let placed = sm
             .placed_tx_offsets_for_data_root(data_key, &BTreeSet::from([TxChunkOffset::from(0)]))?;
         match label {
-            SlotLabel::OwnData | SlotLabel::OtherPlacement => {
+            SlotLabel::OwnData | SlotLabel::OtherPlacement | SlotLabel::RefusedMapping => {
                 eyre::ensure!(!placed.is_empty(), "own placement row is missing");
             }
             _ => {
@@ -5547,9 +6497,9 @@ mod tests {
     async fn keeps_cached_body_when_prune_snapshot_becomes_stale(
         #[case] mutation: PruneMutation,
     ) -> eyre::Result<()> {
-        use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
         use irys_domain::{ChunkType, StorageModule};
-        use irys_types::{PartitionChunkOffset, RelativeChunkOffset};
+        use irys_types::{LedgerChunkOffset, PartitionChunkOffset};
+        use nodit::interval::ii;
 
         let node_config = NodeConfig::testing();
         let config = Config::new_with_random_peer_id(node_config);
@@ -5684,17 +6634,12 @@ mod tests {
                 })?;
             }
             PruneMutation::NewPlacement => {
-                let (_, submodule) = sm.get_submodule_for_offset(offset)?;
-                submodule.db.update(|tx| {
-                    tx.add_data_root_info(
-                        tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
-                        &DataRootInfo {
-                            start_offset: RelativeChunkOffset::from(4),
-                            data_size: 32,
-                            data_tree_root: DataTreeRoot(data_root),
-                        },
-                    )
-                })?;
+                index_test_placement(
+                    &sm,
+                    &tx_header,
+                    LedgerChunkRange(ii(LedgerChunkOffset::from(4), LedgerChunkOffset::from(4))),
+                    2,
+                )?;
                 assert!(!sm.is_data_chunk_persisted_at(PartitionChunkOffset::from(4)));
             }
         }

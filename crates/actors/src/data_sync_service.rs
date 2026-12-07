@@ -2116,9 +2116,11 @@ impl DataSyncServiceInner {
 }
 
 fn storage_module_has_entropy(storage_module: &StorageModule) -> bool {
+    let limit = storage_module.partition_chunks();
     storage_module
         .label_runs()
         .iter()
+        .take_while(|(interval, _)| u64::from(*interval.start()) < limit)
         .any(|(_, chunk_type)| *chunk_type == ChunkType::Entropy)
 }
 
@@ -2126,9 +2128,11 @@ fn storage_module_has_entropy_at_or_below(
     storage_module: &StorageModule,
     max_offset: PartitionChunkOffset,
 ) -> bool {
+    let limit = storage_module.partition_chunks();
     storage_module
         .label_runs()
         .iter()
+        .take_while(|(interval, _)| u64::from(*interval.start()) < limit)
         .any(|(interval, chunk_type)| {
             *chunk_type == ChunkType::Entropy && *interval.start() <= *max_offset
         })
@@ -2153,6 +2157,13 @@ fn push_residual_root(
 /// come first. A span wider than the remaining budget contributes only its
 /// prefix, never one step per chunk.
 fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>, Vec<u32>) {
+    let Some(last_valid) = storage_module
+        .partition_chunks()
+        .checked_sub(1)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+    else {
+        return (Vec::new(), Vec::new());
+    };
     let intervals = storage_module.label_runs();
     let mut low = Vec::new();
     let mut high = Vec::new();
@@ -2162,11 +2173,14 @@ fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>,
         if sampled >= MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN {
             break;
         }
+        let start = *interval.start();
+        if start > last_valid {
+            break;
+        }
         if *chunk_type != ChunkType::Entropy {
             continue;
         }
-        let start = *interval.start();
-        let end = *interval.end();
+        let end = (*interval.end()).min(last_valid);
         if start < threshold {
             let low_end = end.min(threshold - 1);
             sampled = take_offset_prefix(start, low_end, sampled, &mut low);
@@ -2688,7 +2702,7 @@ mod storage_module_lookup_tests {
     #[test]
     fn storage_module_by_id_ignores_vec_index() {
         let tmp = TempDirBuilder::new().with_tracing().build();
-        // Mimic map_storage_modules_to_partition_assignments order:
+        // Mimic the drive verdict placement order (ledger priority):
         // Publish(id=0), Submit(id=1), OneYear(id=7), ThirtyDay(id=6).
         let modules = vec![
             test_sm(0, Some(DataLedger::Publish.into()), tmp.path()),
@@ -2970,15 +2984,16 @@ mod ingress_proof_peer_tests {
 #[cfg(test)]
 mod write_outcome_tests {
     use super::{DataSyncWriteOutcome, attempt_data_sync_write};
-    use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
     use irys_domain::{StorageModule, StorageModuleInfo, WriteDataChunkError};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataTreeRoot;
     use irys_types::{
-        Config, DataLedger, H256, IrysAddress, PartitionChunkOffset, RelativeChunkOffset,
-        StorageSyncConfig, TxChunkOffset, UnpackedChunk, partition::PartitionAssignment,
+        Config, DataLedger, DataTransactionLedger, H256, IrysAddress, LedgerChunkOffset,
+        LedgerChunkRange, PartitionChunkOffset, StorageSyncConfig, TxChunkOffset, UnpackedChunk,
+        irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
         partition_chunk_offset_ie,
     };
+    use nodit::interval::ii;
     use std::sync::Arc;
 
     /// Unindexed data_root must classify as MissingDataRootIndex (not Other/requeue thrash).
@@ -3058,36 +3073,20 @@ mod write_outcome_tests {
         let sm = Arc::new(StorageModule::new(&info, &config).expect("storage module"));
         sm.pack_with_zeros();
 
-        let data_root = H256::random();
         let offset = PartitionChunkOffset::from(0_u32);
-        let (_, submodule) = sm
-            .get_submodule_for_offset(offset)
-            .expect("submodule for offset");
-        submodule
-            .db
-            .update(|tx| {
-                tx.add_data_root_info(
-                    irys_types::data_tree::data_commitment(
-                        &config.data_tree_geometry(),
-                        DataTreeRoot(data_root),
-                        chunk_size,
-                    ),
-                    &DataRootInfo {
-                        start_offset: RelativeChunkOffset::from(0_i32),
-                        data_size: chunk_size,
-                        data_tree_root: DataTreeRoot(data_root),
-                    },
-                )
-            })
-            .expect("index data root");
-
-        let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
-            data_size: chunk_size,
-            data_path: vec![1, 2, 3, 4].into(),
-            bytes: vec![0xcd; chunk_size as usize].into(),
-            tx_offset: TxChunkOffset::from(0_u32),
-        };
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .create_transaction(vec![0xcd; chunk_size as usize], H256::zero())
+            .expect("tx");
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        sm.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )
+        .expect("index transaction");
+        let chunk = tx.data_chunks().expect("chunk").remove(0);
 
         assert_eq!(
             attempt_data_sync_write(&sm, &chunk, offset).await,
@@ -3222,15 +3221,14 @@ mod peer_chunk_validation_tests {
     use crate::services::ServiceSenders;
     use irys_database::DatabaseProvider;
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
     use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataTreeRoot;
     use irys_types::{
         Base64, ChunkFormat, Config, DataLedger, H256, IrysAddress, IrysBlockHeader,
-        LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, RelativeChunkOffset, Traced,
-        TxChunkOffset, UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, Traced, TxChunkOffset,
+        UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
+        partition_chunk_offset_ie,
     };
     use nodit::interval::ii;
     use std::{
@@ -3360,20 +3358,15 @@ mod peer_chunk_validation_tests {
             .expect("tx");
         let good = tx.data_chunks().expect("chunk").remove(0);
         let offset = PartitionChunkOffset::from(0_u32);
-        let (_, submodule) = sm.get_submodule_for_offset(offset).expect("submodule");
-        submodule
-            .db
-            .update(|db_tx| {
-                db_tx.add_data_root_info(
-                    good.data_commitment(&config.data_tree_geometry()),
-                    &DataRootInfo {
-                        start_offset: RelativeChunkOffset::from(0_i32),
-                        data_size: good.data_size,
-                        data_tree_root: DataTreeRoot::default(),
-                    },
-                )
-            })
-            .expect("index data root");
+        let (_root, proofs) =
+            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        sm.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )
+        .expect("index transaction");
 
         let db = DatabaseProvider::for_testing(
             &(tmp.path().join("db")),
@@ -3778,8 +3771,8 @@ mod peer_chunk_validation_tests {
         chunk: UnpackedChunk,
     }
 
-    /// One storage module on `ledger` with a one-chunk tx at offset 0. With
-    /// `index` false the offset has a data-root row but no placement.
+    /// One storage module on `ledger` with a one-chunk tx at offset 0.
+    /// With `index` false the offset has no placement.
     /// The second value is the temp dir; keep it alive for the test.
     fn route_harness(ledger: DataLedger, index: bool) -> (RouteHarness, impl Sized) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3820,23 +3813,6 @@ mod peer_chunk_validation_tests {
                 0,
             )
             .expect("index tx");
-        } else {
-            let (_, submodule) = sm
-                .get_submodule_for_offset(PartitionChunkOffset::from(0_u32))
-                .expect("submodule");
-            submodule
-                .db
-                .update(|db_tx| {
-                    db_tx.add_data_root_info(
-                        chunk.data_commitment(&config.data_tree_geometry()),
-                        &DataRootInfo {
-                            start_offset: RelativeChunkOffset::from(0_i32),
-                            data_size: chunk.data_size,
-                            data_tree_root: DataTreeRoot::default(),
-                        },
-                    )
-                })
-                .expect("index data root");
         }
 
         let env = DatabaseProvider::for_testing(
@@ -5711,5 +5687,56 @@ mod assignment_follow_tests {
             "an untracked body sends no result"
         );
         assert!(matches!(t.state(offset).0, ChunkRequestState::Pending));
+    }
+
+    #[test]
+    fn entropy_helpers_ignore_tail_past_logical_partition_chunks() -> eyre::Result<()> {
+        use super::{
+            sample_residual_entropy_offsets, storage_module_has_entropy,
+            storage_module_has_entropy_at_or_below,
+        };
+        use irys_domain::ChunkType;
+        use irys_types::NodeConfig;
+
+        let dir = TempDirBuilder::new().prefix("sync_fission_clamp").build();
+        let mut node = NodeConfig::testing();
+        node.base_directory = dir.path().to_path_buf();
+        node.consensus.get_mut().chunk_size = 32;
+        node.consensus.get_mut().num_chunks_in_partition = 8;
+        let config = Config::new_with_random_peer_id(node);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![(partition_chunk_offset_ie!(0, 8), "hdd0".into())],
+        };
+        let sm = StorageModule::new(&info, &config)?;
+        // Only offsets 4..8 hold Entropy; offsets 0..4 hold Data.
+        for offset in 0..4_u32 {
+            assert!(sm.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![1; 32],
+                ChunkType::Data,
+            ));
+        }
+        for offset in 4..8_u32 {
+            assert!(sm.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![2; 32],
+                ChunkType::Entropy,
+            ));
+        }
+        sm.force_sync_pending_chunks()?;
+        assert!(storage_module_has_entropy(&sm));
+        assert_eq!(sample_residual_entropy_offsets(&sm).0, vec![4, 5, 6, 7]);
+
+        // After logical Fission shrink to 4 chunks, the tail 4..8 is hidden.
+        sm.set_partition_chunks(4)?;
+        assert!(!storage_module_has_entropy(&sm));
+        assert!(!storage_module_has_entropy_at_or_below(
+            &sm,
+            PartitionChunkOffset::from(7)
+        ));
+        assert_eq!(sample_residual_entropy_offsets(&sm), (vec![], vec![]));
+        Ok(())
     }
 }

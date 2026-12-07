@@ -142,10 +142,21 @@ fn module_intervals_in_window(
 ) -> (Vec<ChunkInterval>, u32) {
     // At least one, so a capped answer always reports a run and moves forward.
     let max = max.max(1);
+    let Some(last_valid) = sm
+        .partition_chunks()
+        .checked_sub(1)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+    else {
+        return (Vec::new(), end);
+    };
+    if start > last_valid {
+        return (Vec::new(), end);
+    }
+    let clamped_end = end.min(last_valid);
     let runs = sm.label_runs();
     let query = ii(
         PartitionChunkOffset::from(start),
-        PartitionChunkOffset::from(end),
+        PartitionChunkOffset::from(clamped_end),
     );
     let mut intervals: Vec<ChunkInterval> = Vec::new();
     for (interval, kind) in runs.overlapping(query) {
@@ -153,7 +164,7 @@ fn module_intervals_in_window(
             continue;
         }
         let run_start = (*interval.start()).max(start);
-        let run_end = (*interval.end()).min(end);
+        let run_end = (*interval.end()).min(clamped_end);
         if let Some(last) = intervals.last_mut()
             && last.end.checked_add(1) == Some(run_start)
         {
@@ -847,11 +858,28 @@ mod tests {
         // Fully packed: one interval spanning the whole partition,
         // 0 ..= num_chunks_in_partition - 1
         found.pack_with_zeros();
+        found.force_sync_pending_chunks().expect("sync chunks");
         let full: Vec<(u32, u32)> = module_intervals(&found, ChunkType::Entropy)
             .iter()
             .map(|i| (i.start, i.end))
             .collect();
         assert_eq!(full, vec![(0, PARTITION_CHUNKS as u32 - 1)]);
+
+        // A logical Fission shrink before finality clips both unwindowed and
+        // windowed interval queries to the active partition bound.
+        found.set_partition_chunks(4).expect("shrink logical bound");
+        assert_eq!(
+            module_intervals(&found, ChunkType::Entropy),
+            vec![ChunkInterval { start: 0, end: 3 }]
+        );
+        assert_eq!(
+            module_intervals_in_window(&found, ChunkType::Entropy, 0, u32::MAX, 16),
+            (vec![ChunkInterval { start: 0, end: 3 }], u32::MAX)
+        );
+        assert_eq!(
+            module_intervals_in_window(&found, ChunkType::Entropy, 4, u32::MAX, 16),
+            (Vec::new(), u32::MAX)
+        );
 
         // A valid hash this node does not host resolves to None (→ 404)
         assert!(
@@ -1002,8 +1030,8 @@ mod tests {
     #[actix_web::test]
     async fn persisted_offsets_reads_a_real_storage_module() -> eyre::Result<()> {
         use irys_types::{
-            DataTransactionLedger, LedgerChunkOffset, LedgerChunkRange, SubmoduleIndexEngine,
-            irys::IrysSigner, ledger_chunk_offset_ii,
+            DataTransactionLedger, LedgerChunkOffset, LedgerChunkRange, irys::IrysSigner,
+            ledger_chunk_offset_ii,
         };
 
         let tmp_dir = TempDirBuilder::new()
@@ -1017,7 +1045,6 @@ mod tests {
             ..node_config.consensus_config()
         });
         node_config.base_directory = tmp_dir.path().to_path_buf();
-        node_config.database.submodule_index = SubmoduleIndexEngine::Rocksdb;
         let config = Config::new_with_random_peer_id(node_config);
         let module = module_with_assignment(
             0,

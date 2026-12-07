@@ -3,7 +3,6 @@ use crate::{
     Base64, ChunkKey, DataCommitment, DataTreeRoot, H256, LedgerChunkOffset, PartitionChunkOffset,
     hash_sha256, partition::PartitionHash, string_u64,
 };
-use arbitrary::Arbitrary;
 use core::fmt;
 use derive_more::{Add, From, Into};
 use eyre::eyre;
@@ -286,11 +285,11 @@ pub type ChunkPathHash = H256;
     Eq,
     PartialOrd,
     Ord,
-    Arbitrary,
     Add,
     From,
     Into,
 )]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TxChunkOffset(pub u32);
 impl TxChunkOffset {
     pub fn from_be_bytes(bytes: [u8; 4]) -> Self {

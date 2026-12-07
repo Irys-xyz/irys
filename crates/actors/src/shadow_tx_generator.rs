@@ -466,6 +466,10 @@ impl<'a> ShadowTxGenerator<'a> {
             block_timestamp_secs,
             epoch_snapshot,
         );
+        // Fission is active for children of an epoch snapshot that has
+        // activated it. Producer and validator both pass the parent epoch
+        // snapshot, so both resolve the same state.
+        let fission = epoch_snapshot.consensus_context().fission();
         let mut rewards_map: BTreeMap<IrysAddress, (RewardAmount, RollingHash)> = BTreeMap::new();
 
         // The producer and validators must interpret the flat proof list in
@@ -541,16 +545,26 @@ impl<'a> ShadowTxGenerator<'a> {
                     .ingress_proof_rewards(&signer_amounts)
                     .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
 
-                // A reward address folds this tx ID once even if several proofs
-                // or signers contribute to it.
-                let mut rewarded_addresses = BTreeSet::new();
+                let mut reward_addresses_hashed_for_tx = BTreeSet::new();
+
+                // Aggregate rewards by address and update rolling hash. Each
+                // charge is one proof credited for this tx.
                 for charge in fee_charges {
+                    // Resolve to reward_address (falls back to miner address if no stake entry)
                     let reward_addr = epoch_snapshot.resolve_reward_address(charge.address);
                     let entry = rewards_map
                         .entry(reward_addr)
                         .or_insert((RewardAmount::zero(), RollingHash::zero()));
-                    entry.0.add_assign(charge.amount)?;
-                    if rewarded_addresses.insert(reward_addr) {
+                    entry.0.checked_add_assign(charge.amount)?;
+                    // XOR the rolling hash with the transaction ID. Before Fission
+                    // every charge does this, so an even number of charges to one
+                    // reward address for one tx cancels the tx id. From Fission
+                    // the tx id goes in once per (reward address, tx).
+                    let add_tx_id_to_hash = match fission {
+                        Activation::Active(_) => reward_addresses_hashed_for_tx.insert(reward_addr),
+                        Activation::Inactive => true,
+                    };
+                    if add_tx_id_to_hash {
                         entry.1.xor_assign(U256::from_be_bytes(tx.id.0));
                     }
                 }
@@ -1034,11 +1048,15 @@ impl RewardAmount {
         Self(U256::zero())
     }
 
-    fn add_assign(&mut self, amount: U256) -> Result<()> {
+    /// Adds `amount`. The summed amounts come from peer-supplied publish tx
+    /// fees, so an overflow is a fault of the block: `TreasuryArithmetic`
+    /// (consensus rejection), and the sum stays unchanged.
+    fn checked_add_assign(&mut self, amount: U256) -> Result<()> {
         self.0 = self.0.checked_add(amount).ok_or_else(|| {
-            ShadowTxGenError::TreasuryArithmetic(
-                "ingress proof reward sum overflow for one reward address".to_string(),
-            )
+            ShadowTxGenError::TreasuryArithmetic(format!(
+                "ingress proof reward sum overflow: {} + {}",
+                self.0, amount
+            ))
         })?;
         Ok(())
     }
@@ -1678,6 +1696,10 @@ mod tests {
                 irys_types::hardfork_config::Delta::default_capacity_chunk_reward_percent(),
             ingress_proof_reward_pool_percent:
                 irys_types::hardfork_config::Delta::default_ingress_proof_reward_pool_percent(),
+            token_price_safe_range:
+                irys_types::hardfork_config::Delta::default_token_price_safe_range(),
+            ema_price_adjustment_interval:
+                irys_types::hardfork_config::Delta::default_ema_price_adjustment_interval(),
         });
     }
 
@@ -1693,6 +1715,8 @@ mod tests {
         config.hardforks.frontier.number_of_ingress_proofs_total = 1;
         if delta_active {
             config_with_delta_active(&mut config);
+        } else {
+            config.hardforks.delta = None;
         }
         let block_timestamp_secs = UnixTimestamp::from_secs(0);
         let term_fee = U256::from(30000);
@@ -2758,8 +2782,13 @@ mod tests {
         assert!(first.0.into_inner() > second.0.into_inner());
     }
 
-    #[test]
-    fn two_proofs_of_one_signer_hash_the_tx_once() {
+    /// From Fission a signer paid by two proofs for one tx puts the tx id
+    /// into its rolling hash once. Before Fission each charge XORs the tx id,
+    /// so the two charges cancel it.
+    #[rstest::rstest]
+    #[case::before_fission(false)]
+    #[case::fission_active(true)]
+    fn two_proofs_of_one_signer_hash_the_tx_once_from_fission(#[case] fission_active: bool) {
         let mut config = ConsensusConfig::testing();
         config.chunk_size = 16;
         config.hardforks.frontier.number_of_ingress_proofs_total = 1;
@@ -2795,10 +2824,13 @@ mod tests {
             ])),
             submit_start_offsets: vec![0],
         };
-        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[(
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[(
             proof_signer.address(),
             proof_signer.address(),
         )]);
+        if fission_active {
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+        }
 
         let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
             &publish_ledger,
@@ -2814,7 +2846,12 @@ mod tests {
             .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
             .expect("reward pool");
         assert_eq!(reward.into_inner(), pool);
-        assert_eq!(rolling_hash.0, U256::from_be_bytes(publish_tx.id.0));
+        let expected_hash = if fission_active {
+            U256::from_be_bytes(publish_tx.id.0)
+        } else {
+            U256::zero()
+        };
+        assert_eq!(rolling_hash.0, expected_hash);
     }
 
     #[test]
@@ -2981,7 +3018,7 @@ mod tests {
     }
 
     #[test]
-    fn two_signers_with_one_reward_address_hash_the_tx_once() {
+    fn two_signers_with_one_reward_address_hash_the_tx_once_from_fission() {
         let mut config = ConsensusConfig::testing();
         config.hardforks.frontier.number_of_ingress_proofs_total = 2;
         let block_timestamp_secs = UnixTimestamp::from_secs(0);
@@ -3017,10 +3054,12 @@ mod tests {
             ])),
             submit_start_offsets: vec![0],
         };
-        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
-            (first_signer.address(), reward_address),
-            (second_signer.address(), reward_address),
-        ]);
+        let epoch_snapshot = crate::test_helpers::with_fission_activated(
+            test_epoch_snapshot_with_reward_addresses(&[
+                (first_signer.address(), reward_address),
+                (second_signer.address(), reward_address),
+            ]),
+        );
 
         let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
             &publish_ledger,
@@ -3037,24 +3076,6 @@ mod tests {
         let first_proof_reward = reward_per_proof + pool % U256::from(2);
         assert_eq!(reward.into_inner(), first_proof_reward + reward_per_proof);
         assert_eq!(rolling_hash.0, U256::from_be_bytes(publish_tx.id.0));
-    }
-
-    #[test]
-    fn ingress_reward_sum_overflow_is_treasury_arithmetic() {
-        let mut reward = RewardAmount(U256::MAX);
-        let error = reward
-            .add_assign(U256::from(1))
-            .expect_err("an overflowing reward-address sum must be rejected");
-        assert!(
-            matches!(error, ShadowTxGenError::TreasuryArithmetic(_)),
-            "peer-derived reward overflow must be a consensus arithmetic error: {error:?}",
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("ingress proof reward sum overflow"),
-            "overflow error must identify the reward aggregation site: {error}",
-        );
     }
 
     #[test]
@@ -3360,6 +3381,277 @@ mod tests {
         let amount: reth::revm::primitives::U256 = pool.into();
         assert_eq!(rewarded[0].target, target);
         assert_eq!(rewarded[0].amount, amount);
+    }
+
+    /// Runs the generator over one publish tx per byte offset in `tx_id_offsets`,
+    /// all with one data commitment, with one whole-tx ingress proof per signer
+    /// in `proof_signers` in the commitment's shared group, and returns the
+    /// txs, the per-tx ingress proof reward pool, and the emitted ingress proof
+    /// reward packets.
+    fn ingress_proof_reward_increments_for_txs(
+        mut config: ConsensusConfig,
+        proof_signers: &[&IrysSigner],
+        epoch_snapshot: &EpochSnapshot,
+        tx_id_offsets: &[usize],
+    ) -> (Vec<DataTransactionHeader>, U256, Vec<BalanceIncrement>) {
+        config.hardforks.frontier.number_of_ingress_proofs_total =
+            u8::try_from(proof_signers.len()).expect("few signers");
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let perm_fee = U256::from(10_000_000_u64);
+
+        let tx_signer = IrysSigner::random_signer(&config);
+        let mut txs = Vec::with_capacity(tx_id_offsets.len());
+        for &offset in tx_id_offsets {
+            let mut publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
+            publish_tx.id = H256(std::array::from_fn(|index| {
+                u8::try_from(index + offset).expect("32 bytes")
+            }));
+            txs.push(publish_tx);
+        }
+        let chunk_count = config
+            .data_tree_geometry()
+            .expect("geometry")
+            .chunk_count(txs[0].data_size)
+            .expect("chunk count");
+        // One group per commitment, listed by (chunk_start, signer address).
+        let mut sorted_signers = proof_signers.to_vec();
+        sorted_signers.sort_unstable_by_key(|signer| signer.address());
+        let proofs = sorted_signers
+            .iter()
+            .enumerate()
+            .map(|(signer_idx, signer)| {
+                create_test_ingress_proof(
+                    signer,
+                    &txs[0],
+                    0,
+                    chunk_count,
+                    H256::repeat_byte(60 + u8::try_from(signer_idx).expect("few proofs")),
+                )
+            })
+            .collect();
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: txs.clone(),
+            proofs: Some(IngressProofsList(proofs)),
+            submit_start_offsets: (0..txs.len())
+                .map(|index| u64::try_from(index).expect("few txs") * u64::from(chunk_count))
+                .collect(),
+        };
+        let expired_fees = LedgerExpiryBalanceDelta::default();
+
+        let block_height = 101_u64;
+        let reward_address = IrysAddress::from([20_u8; 20]);
+        let reward_amount = U256::from(5000_u64);
+        let solution_hash = H256::zero();
+        let generator = ShadowTxGenerator::new(
+            &block_height,
+            &reward_address,
+            &reward_amount,
+            U256::zero(),
+            block_timestamp_secs,
+            &solution_hash,
+            &config,
+            &[],
+            &[],
+            &[],
+            &[],
+            &publish_ledger,
+            U256::from(100_000_000_u64),
+            &expired_fees,
+            &[],
+            &[],
+            epoch_snapshot,
+        )
+        .expect("generator");
+        let reward_pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("pool");
+        let increments = generator
+            .map(|result| result.expect("shadow tx"))
+            .filter_map(|meta| match meta.shadow_tx {
+                ShadowTransaction::V1 {
+                    packet: TransactionPacket::IngressProofReward(increment),
+                    ..
+                } => Some(increment),
+                _ => None,
+            })
+            .collect();
+        (txs, reward_pool, increments)
+    }
+
+    fn ingress_proof_reward_increments(
+        config: ConsensusConfig,
+        proof_signers: &[&IrysSigner],
+        epoch_snapshot: &EpochSnapshot,
+    ) -> (DataTransactionHeader, U256, Vec<BalanceIncrement>) {
+        let (txs, reward_pool, increments) =
+            ingress_proof_reward_increments_for_txs(config, proof_signers, epoch_snapshot, &[1]);
+        (txs[0].clone(), reward_pool, increments)
+    }
+
+    /// After Fission, two signers that share one reward address and a third
+    /// independent signer all paid for one tx each put the tx id once into
+    /// their respective reward address's rolling hash.
+    #[test]
+    fn fission_hashes_each_tx_once_per_shared_reward_address() {
+        let config = ConsensusConfig::testing();
+        let first_signer = IrysSigner::random_signer(&config);
+        let second_signer = IrysSigner::random_signer(&config);
+        let independent_signer = IrysSigner::random_signer(&config);
+        let shared_reward_address = IrysAddress::random();
+        let independent_reward_address = IrysAddress::random();
+        let epoch_snapshot = crate::test_helpers::with_fission_activated(
+            test_epoch_snapshot_with_reward_addresses(&[
+                (first_signer.address(), shared_reward_address),
+                (second_signer.address(), shared_reward_address),
+                (independent_signer.address(), independent_reward_address),
+            ]),
+        );
+
+        let (publish_tx, reward_pool, increments) = ingress_proof_reward_increments(
+            config,
+            &[&first_signer, &second_signer, &independent_signer],
+            &epoch_snapshot,
+        );
+
+        assert_eq!(increments.len(), 2);
+        let shared_target: reth::revm::primitives::Address = shared_reward_address.into();
+        let ind_target: reth::revm::primitives::Address = independent_reward_address.into();
+        let tx_id_ref: reth::revm::primitives::B256 = publish_tx.id.into();
+
+        let shared_inc = increments
+            .iter()
+            .find(|inc| inc.target == shared_target)
+            .expect("shared reward increment");
+        let ind_inc = increments
+            .iter()
+            .find(|inc| inc.target == ind_target)
+            .expect("independent reward increment");
+        assert_eq!(shared_inc.irys_ref, tx_id_ref);
+        assert_eq!(ind_inc.irys_ref, tx_id_ref);
+
+        let total: reth::revm::primitives::U256 = reward_pool.into();
+        assert_eq!(shared_inc.amount + ind_inc.amount, total);
+        assert!(shared_inc.amount > ind_inc.amount);
+    }
+
+    /// Before Fission (unscheduled, or scheduled but not activated on the
+    /// branch of the parent epoch), each charge XORs the tx id, so two charges
+    /// to one reward address cancel it.
+    #[rstest::rstest]
+    #[case::fission_unscheduled(false)]
+    #[case::fission_pending(true)]
+    fn before_fission_shared_reward_address_hash_cancels_the_tx(#[case] fission_scheduled: bool) {
+        let mut config = ConsensusConfig::testing();
+        if fission_scheduled {
+            config.hardforks.fission =
+                Some(crate::test_helpers::fission_params_for_testing(&config));
+        }
+        let first_signer = IrysSigner::random_signer(&config);
+        let second_signer = IrysSigner::random_signer(&config);
+        let shared_reward_address = IrysAddress::random();
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_signer.address(), shared_reward_address),
+            (second_signer.address(), shared_reward_address),
+        ]);
+        let mut node_config = irys_types::NodeConfig::testing();
+        *node_config.consensus.get_mut() = config.clone();
+        epoch_snapshot.config = irys_types::Config::new_with_random_peer_id(node_config);
+        assert_eq!(
+            epoch_snapshot.consensus_context().pending_activation(),
+            fission_scheduled,
+            "epoch snapshot must mirror whether Fission is pending activation"
+        );
+        assert!(matches!(
+            epoch_snapshot.consensus_context().fission(),
+            Activation::Inactive
+        ));
+
+        let (_, reward_pool, increments) = ingress_proof_reward_increments(
+            config,
+            &[&first_signer, &second_signer],
+            &epoch_snapshot,
+        );
+
+        assert_eq!(increments.len(), 1);
+        let amount: reth::revm::primitives::U256 = reward_pool.into();
+        assert_eq!(increments[0].amount, amount);
+        assert_eq!(increments[0].irys_ref, reth::revm::primitives::B256::ZERO);
+    }
+
+    /// One signer paid once for one tx: Fission does not change the packet.
+    #[test]
+    fn fission_keeps_the_single_signer_reward_packet() {
+        let config = ConsensusConfig::testing();
+        let proof_signer = IrysSigner::random_signer(&config);
+        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[(
+            proof_signer.address(),
+            proof_signer.address(),
+        )]);
+
+        let (publish_tx, _, before_fission) =
+            ingress_proof_reward_increments(config.clone(), &[&proof_signer], &epoch_snapshot);
+        let (_, _, after_fission) = ingress_proof_reward_increments(
+            config,
+            &[&proof_signer],
+            &crate::test_helpers::with_fission_activated(epoch_snapshot),
+        );
+
+        assert_eq!(before_fission.len(), 1);
+        let tx_id_ref: reth::revm::primitives::B256 = publish_tx.id.into();
+        assert_eq!(before_fission[0].irys_ref, tx_id_ref);
+        assert_eq!(after_fission, before_fission);
+    }
+
+    /// After Fission, dedup is scoped per transaction: two distinct publish txs
+    /// paying the same shared reward address (via two signers each) XOR both tx
+    /// ids into that address's rolling hash.
+    #[test]
+    fn fission_hashes_multiple_txs_for_shared_reward_address() {
+        let config = ConsensusConfig::testing();
+        let first_signer = IrysSigner::random_signer(&config);
+        let second_signer = IrysSigner::random_signer(&config);
+        let shared_reward_address = IrysAddress::random();
+        let epoch_snapshot = crate::test_helpers::with_fission_activated(
+            test_epoch_snapshot_with_reward_addresses(&[
+                (first_signer.address(), shared_reward_address),
+                (second_signer.address(), shared_reward_address),
+            ]),
+        );
+
+        let (txs, _, increments) = ingress_proof_reward_increments_for_txs(
+            config,
+            &[&first_signer, &second_signer],
+            &epoch_snapshot,
+            &[1, 101],
+        );
+
+        assert_eq!(increments.len(), 1);
+        let expected_hash = U256::from_be_bytes(txs[0].id.0) ^ U256::from_be_bytes(txs[1].id.0);
+        let expected_ref: reth::revm::primitives::B256 = H256(expected_hash.to_be_bytes()).into();
+        assert_eq!(increments[0].irys_ref, expected_ref);
+    }
+
+    /// An ingress proof reward sum that overflows is a `TreasuryArithmetic`
+    /// error (consensus rejection), not a panic, and leaves the sum unchanged.
+    #[test]
+    fn ingress_reward_sum_overflow_is_treasury_arithmetic() {
+        let mut reward_sum = RewardAmount(U256::MAX);
+
+        let err = reward_sum
+            .checked_add_assign(U256::one())
+            .expect_err("sum overflows");
+
+        assert!(
+            matches!(err, ShadowTxGenError::TreasuryArithmetic(_)),
+            "got: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("ingress proof reward sum overflow"),
+            "overflow error must identify the reward aggregation site: {err}",
+        );
+        assert_eq!(reward_sum.into_inner(), U256::MAX);
     }
 
     /// `ShadowTxGenError::Display` carries the message verbatim with the

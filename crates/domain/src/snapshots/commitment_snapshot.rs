@@ -76,6 +76,7 @@ impl CommitmentSnapshot {
         })
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_from_commitments(commitment_txs: Option<Vec<CommitmentTransaction>>) -> Self {
         let mut snapshot = Self::default();
 
@@ -105,7 +106,7 @@ impl CommitmentSnapshot {
             CommitmentTypeV2::Stake => self
                 .existing_stake_status(commitment_tx, epoch_snapshot)
                 .unwrap_or(CommitmentSnapshotStatus::Unknown),
-            CommitmentTypeV2::Pledge { .. } | CommitmentTypeV2::Unpledge { .. } => {
+            CommitmentTypeV2::Pledge { .. } => {
                 // For pledges, we need to ensure there's a stake (either current epoch or local)
                 if epoch_snapshot.is_staked(*signer) {
                     // Has stake in current epoch, check for duplicate pledge locally
@@ -142,6 +143,33 @@ impl CommitmentSnapshot {
                         CommitmentSnapshotStatus::Unstaked
                     }
                 }
+            }
+            CommitmentTypeV2::Unpledge { partition_hash, .. } => {
+                // Unpledge requires signer to be staked (epoch or local)
+                if !self.has_stake(signer, epoch_snapshot) {
+                    return CommitmentSnapshotStatus::Unstaked;
+                }
+                if let Some(commitments) = self.commitments.get(signer) {
+                    if commitments.unpledges.iter().any(|u| u.id() == txid) {
+                        return CommitmentSnapshotStatus::Accepted;
+                    }
+                    if commitments.unpledges.iter().any(|tx| {
+                        matches!(
+                            tx.commitment_type(),
+                            CommitmentTypeV2::Unpledge { partition_hash: ph, .. } if ph == *partition_hash
+                        )
+                    }) {
+                        return CommitmentSnapshotStatus::UnpledgePending;
+                    }
+                }
+                let owned = epoch_snapshot
+                    .partition_assignments
+                    .get_assignment(*partition_hash)
+                    .is_some_and(|pa| pa.miner_address == *signer);
+                if !owned {
+                    return CommitmentSnapshotStatus::Unowned;
+                }
+                CommitmentSnapshotStatus::Unknown
             }
             CommitmentTypeV2::Unstake => {
                 // Unstake requires signer to be staked (epoch or local) and not already pending unstake
@@ -1251,6 +1279,117 @@ mod tests {
                 .reward_address,
             new_reward,
             "signer reward_address must become new_reward after apply"
+        );
+    }
+
+    #[test]
+    fn get_commitment_status_handles_unpledge_lifecycle() {
+        let signer = IrysAddress::random();
+        let other_signer = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x42);
+        let unowned_partition = H256::repeat_byte(0x99);
+
+        let mut epoch_snapshot = EpochSnapshot::default();
+        epoch_snapshot.commitment_state.stake_commitments.insert(
+            signer,
+            StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer,
+                amount: U256::from(1000),
+                reward_address: signer,
+            },
+        );
+        epoch_snapshot.commitment_state.pledge_commitments.insert(
+            signer,
+            vec![PledgeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer,
+                amount: U256::from(1000),
+                partition_hash: Some(partition_hash),
+            }],
+        );
+        epoch_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .insert(
+                partition_hash,
+                irys_types::partition::PartitionAssignment {
+                    partition_hash,
+                    miner_address: signer,
+                    ledger_id: None,
+                    slot_index: None,
+                },
+            );
+        epoch_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .insert(
+                unowned_partition,
+                irys_types::partition::PartitionAssignment {
+                    partition_hash: unowned_partition,
+                    miner_address: other_signer,
+                    ledger_id: None,
+                    slot_index: None,
+                },
+            );
+
+        let mut snapshot = CommitmentSnapshot::default();
+
+        // Unowned partition is rejected even when signer is staked.
+        let unowned_unpledge = create_test_commitment_v2(
+            signer,
+            CommitmentTypeV2::Unpledge {
+                pledge_count_before_executing: 1,
+                partition_hash: unowned_partition,
+            },
+            U256::from(1000),
+        );
+        assert_eq!(
+            snapshot.get_commitment_status(&unowned_unpledge, &epoch_snapshot),
+            CommitmentSnapshotStatus::Unowned
+        );
+
+        // Owned partition not yet unpledged returns Unknown before inclusion.
+        let unpledge = create_test_commitment_v2(
+            signer,
+            CommitmentTypeV2::Unpledge {
+                pledge_count_before_executing: 1,
+                partition_hash,
+            },
+            U256::from(1000),
+        );
+        assert_eq!(
+            snapshot.get_commitment_status(&unpledge, &epoch_snapshot),
+            CommitmentSnapshotStatus::Unknown
+        );
+
+        // Include the unpledge in the snapshot.
+        assert_eq!(
+            snapshot.add_commitment(&unpledge, &epoch_snapshot),
+            CommitmentSnapshotStatus::Accepted
+        );
+
+        // Re-checking the same unpledge txid must return Accepted (previously returned Unknown).
+        assert_eq!(
+            snapshot.get_commitment_status(&unpledge, &epoch_snapshot),
+            CommitmentSnapshotStatus::Accepted
+        );
+
+        // A second distinct unpledge targeting the same partition must return UnpledgePending.
+        let duplicate_unpledge = create_test_commitment_v2(
+            signer,
+            CommitmentTypeV2::Unpledge {
+                pledge_count_before_executing: 1,
+                partition_hash,
+            },
+            U256::from(1000),
+        );
+        assert_ne!(unpledge.id(), duplicate_unpledge.id());
+        assert_eq!(
+            snapshot.get_commitment_status(&duplicate_unpledge, &epoch_snapshot),
+            CommitmentSnapshotStatus::UnpledgePending
         );
     }
 }

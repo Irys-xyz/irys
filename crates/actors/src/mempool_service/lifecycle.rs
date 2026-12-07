@@ -478,25 +478,13 @@ impl Inner {
         }
     }
 
-    fn get_confirmed_range(
-        &self,
-        fork: &[Arc<SealedBlock>],
-    ) -> eyre::Result<Vec<Arc<SealedBlock>>> {
-        let migration_depth = self.config.consensus.block_migration_depth;
-        let fork_len: u32 = fork.len().try_into()?;
-        let end_index: usize = migration_depth.min(fork_len).try_into()?;
-
-        Ok(fork[0..end_index].to_vec())
-    }
-
     /// Handles reorging confirmed commitments (system ledger txs)
     /// Goals:
     /// - resubmit orphaned commitments to the mempool
     /// Steps:
-    /// 1) slice just the confirmed block ranges for each fork (old and new)
-    /// 2) reduce down both forks to a `HashMap<SystemLedger, HashSet<IrysTransactionId>>`
-    /// 3) reduce down to a set of SystemLedger specific orphaned transactions
-    /// 4) resubmit these orphaned commitment transactions to the mempool
+    /// 1) reduce both full divergent forks (`old_fork` and `new_fork`) to `HashMap<SystemLedger, HashSet<IrysTransactionId>>`
+    /// 2) diff `old_fork` against `new_fork` to obtain orphaned system transactions
+    /// 3) clear in-memory `included_height` and resubmit orphaned commitment transactions to the mempool
     #[tracing::instrument(level = "trace", skip_all, fields(fork_parent.height = event.fork_parent.height))]
     pub async fn handle_confirmed_commitment_tx_reorg(
         &self,
@@ -506,51 +494,12 @@ impl Inner {
             old_fork, new_fork, ..
         } = event;
 
-        let old_fork_confirmed = self.get_confirmed_range(old_fork)?;
-        let new_fork_confirmed = self.get_confirmed_range(new_fork)?;
-
-        // reduce down the system tx ledgers (or well, ledger)
-
-        let reduce_system_ledgers = |fork: &[Arc<SealedBlock>]| -> eyre::Result<
-            HashMap<SystemLedger, HashSet<IrysTransactionId>>,
-        > {
-            let mut ledger_txs_map = HashMap::<SystemLedger, HashSet<IrysTransactionId>>::new();
-            for ledger in SystemLedger::ALL {
-                // blocks can not have a system ledger if it's empty, so we pre-populate the HM with all possible ledgers so the diff algo has an easier time
-                ledger_txs_map.insert(ledger, HashSet::new());
-            }
-            for block in fork.iter().rev() {
-                for ledger in block.header().system_ledgers.iter() {
-                    // we shouldn't need to deduplicate txids, but we use a HashSet for efficient set operations & as a dedupe
-                    ledger_txs_map
-                        .entry(ledger.ledger_id.try_into()?)
-                        .or_default()
-                        .extend(ledger.tx_ids.iter());
-                }
-            }
-            Ok(ledger_txs_map)
-        };
-
-        let old_fork_reduction = reduce_system_ledgers(&old_fork_confirmed)?;
-        let new_fork_reduction = reduce_system_ledgers(&new_fork_confirmed)?;
-
-        // diff the two
-        let mut orphaned_system_txs: HashMap<SystemLedger, Vec<IrysTransactionId>> = HashMap::new();
-
-        for ledger in SystemLedger::ALL {
-            let new_txs = new_fork_reduction
-                .get(&ledger)
-                .expect("should be populated");
-            let old_txs = old_fork_reduction
-                .get(&ledger)
-                .expect("should be populated");
-            // get the txs in old that are not in new (orphans)
-            // add them to the orphaned map
-            orphaned_system_txs
-                .entry(ledger)
-                .or_default()
-                .extend(old_txs.difference(new_txs));
-        }
+        // Diff the entire divergent forks without truncating to `block_migration_depth`.
+        // On a shallow reorg both forks are already `<= block_migration_depth`; on a deep
+        // reorg (`recover_from_network_partition`) migrated blocks on `old_fork` are rolled
+        // back to the LCA, so every block in `old_fork` is orphaned and every block in
+        // `new_fork` is newly canonical.
+        let mut orphaned_system_txs = diff_reorg_system_ledgers(old_fork, new_fork)?;
 
         // resubmit orphaned system txs
 
@@ -655,99 +604,37 @@ impl Inner {
         Ok(())
     }
 
-    /// Handles reorging confirmed data (Submit, Publish) ledger transactions
+    /// Handles reorging confirmed data (Submit, Publish, OneYear, ThirtyDay) ledger transactions
     /// Goals:
-    /// - resubmit orphaned submit txs to the mempool
+    /// - resubmit orphaned term-ledger txs to the mempool
     /// - handle orphaned promotions
-    ///     - ensure that the mempool's state doesn't have an associated ingress proof for these txs
-    ///         this is so when get_best_mempool_txs is called, the txs are eligible for promotion again.
+    ///     - ensure that the mempool's state clears `promoted_height` for these txs
+    ///         so when `get_best_mempool_txs` is called, the txs are eligible for promotion again.
     /// - handle double-promotions (promoted in both forks)
-    ///     - ensure the transaction is associated only with the ingress proofs from the new fork
-    ///         this is so transactions are only associated with the canonical ingress proofs responsible for their promotion
+    ///     - update `promoted_height` to match the new canonical fork
     /// Steps:
-    /// 1) slice just the confirmed block ranges for each fork (old and new)
-    /// 2) reduce down both forks to a `HashMap<DataLedger, HashSet<IrysTransactionId>>`
-    ///     with a secondary `HashMap<DataLedger, HashMap<IrysTransactionId, Arc<IrysBlockHeader>>>` for reverse txid -> block lookups
-    /// 3) reduce these reductions down to just the list of orphaned transactions, using a set diff
-    /// 4) handle orphaned Submit transactions
-    ///     4.1) re-submit them back to the mempool
-    /// 5) handle orphaned Publish txs
-    ///     5.1) remove the orphaned ingress proofs from the mempool state
-    /// 6) handle double promotions (when a publish tx is promoted in both forks)
-    ///     6.1) get the associated proof from the new fork
-    ///     6.2) update mempool state valid_submit_ledger_tx to store the correct ingress proof
+    /// 1) reduce both full divergent forks (`old_fork` and `new_fork`) to ledger-specific txid sets
+    ///     with a secondary `HashMap<DataLedger, HashMap<IrysTransactionId, Arc<SealedBlock>>>` for reverse txid -> block lookups
+    /// 2) diff `old_fork` against `new_fork` to obtain orphaned transactions and dual-published transactions
+    /// 3) handle orphaned term-ledger transactions (clear `included_height` and re-submit to mempool)
+    /// 4) handle orphaned Publish txs (clear `promoted_height` in mempool)
+    /// 5) handle double promotions (update `promoted_height` from the new canonical fork)
     #[tracing::instrument(level = "trace", skip_all, fields(fork_parent.height = event.fork_parent.height))]
     pub async fn handle_confirmed_data_tx_reorg(&self, event: &ReorgEvent) -> eyre::Result<()> {
         let ReorgEvent {
             old_fork, new_fork, ..
         } = event;
 
-        // get the range of confirmed blocks from the old fork
-        // we will then reduce these down into a list of txids, which we will check against the *entire* new fork block range
-        // this is because a tx that is in the tip block of the old fork could be included in the base block of the new fork
-
-        let old_fork_confirmed = self.get_confirmed_range(old_fork)?;
-        let new_fork_confirmed = self.get_confirmed_range(new_fork)?;
-
-        // reduce the old fork and new fork into a list of ledger-specific txids
-        let reduce_data_ledgers = |fork: &[Arc<SealedBlock>]| -> eyre::Result<(
-            HashMap<DataLedger, HashSet<IrysTransactionId>>,
-            HashMap<DataLedger, HashMap<IrysTransactionId, Arc<SealedBlock>>>,
-        )> {
-            let mut ledger_txs_map = HashMap::new();
-            let mut tx_block_map = HashMap::new();
-            for ledger in DataLedger::ALL {
-                // blocks can not have a data ledger if it's empty, so we pre-populate the HM with all possible ledgers so the diff algo has an easier time
-                ledger_txs_map.insert(ledger, HashSet::new());
-                tx_block_map.insert(ledger, HashMap::new());
-            }
-            for block in fork.iter().rev() {
-                for ledger in block.header().data_ledgers.iter() {
-                    let ledger_id: DataLedger = ledger.ledger_id.try_into()?;
-                    // we shouldn't need to deduplicate txids, but we use a HashSet for efficient set operations & as a dedupe
-                    ledger_txs_map
-                        .entry(ledger_id)
-                        .or_default()
-                        .extend(ledger.tx_ids.iter());
-                    ledger.tx_ids.iter().for_each(|tx_id| {
-                        tx_block_map
-                            .entry(ledger_id)
-                            .or_default()
-                            .insert(*tx_id, Arc::clone(block));
-                    });
-                }
-            }
-            Ok((ledger_txs_map, tx_block_map))
-        };
-
-        let (old_fork_confirmed_reduction, _) = reduce_data_ledgers(&old_fork_confirmed)?;
-
-        let (new_fork_confirmed_reduction, new_fork_tx_block_map) =
-            reduce_data_ledgers(&new_fork_confirmed)?;
-
-        // diff the two
-        let mut orphaned_confirmed_ledger_txs: HashMap<DataLedger, Vec<IrysTransactionId>> =
-            HashMap::new();
-
-        for ledger in DataLedger::ALL {
-            let new_txs = new_fork_confirmed_reduction
-                .get(&ledger)
-                .expect("should be populated");
-            let old_txs = old_fork_confirmed_reduction
-                .get(&ledger)
-                .expect("should be populated");
-            // get the txs in old that are not in new (orphans)
-            // add them to the orphaned map
-            let orphaned_txs = old_txs.difference(new_txs).collect::<Vec<_>>();
-            debug!(
-                "{:?} Ledger reorg txs, old_confirmed: {:?}, new_confirmed: {:?}, orphaned: {:?}",
-                &ledger, &old_txs, &new_txs, &orphaned_txs
-            );
-            orphaned_confirmed_ledger_txs
-                .entry(ledger)
-                .or_default()
-                .extend(orphaned_txs);
-        }
+        // Diff the entire divergent forks without truncating to `block_migration_depth`.
+        // On a shallow reorg both forks are already `<= block_migration_depth`; on a deep
+        // reorg (`recover_from_network_partition`) migrated blocks on `old_fork` are rolled
+        // back to the LCA, so every block in `old_fork` is orphaned and every block in
+        // `new_fork` is newly canonical.
+        let ReorgDataLedgerDiff {
+            orphaned_by_ledger: orphaned_confirmed_ledger_txs,
+            published_in_both,
+            new_fork_tx_block_map,
+        } = diff_reorg_data_ledgers(old_fork, new_fork)?;
 
         // Term ledger txs (Submit, OneYear, ThirtyDay) confirmed in the old fork but orphaned
         // in the new should be re-submitted to the mempool.
@@ -792,7 +679,7 @@ impl Inner {
 
         // Extract full orphaned term transactions from old fork blocks
         let mut orphaned_term_tx_map = HashMap::new();
-        for block in old_fork_confirmed.iter() {
+        for block in old_fork.iter() {
             for ledger in term_ledgers {
                 for tx in block.transactions().get_ledger_txs(ledger) {
                     orphaned_term_tx_map.insert(tx.id, tx.clone());
@@ -880,23 +767,12 @@ impl Inner {
             }
         }
 
-        // 5. If a transaction was promoted in both forks, make sure the transaction has the ingress proofs from the canonical fork
-        let published_in_both: Vec<IrysTransactionId> = old_fork_confirmed_reduction
-            .get(&DataLedger::Publish)
-            .expect("data ledger entry")
-            .intersection(
-                new_fork_confirmed_reduction
-                    .get(&DataLedger::Publish)
-                    .expect("data ledger entry"),
-            )
-            .copied()
-            .collect();
-
+        // 5. If a transaction was promoted in both forks, update promoted_height from the canonical fork
         debug!("published in both forks: {:?}", &published_in_both);
 
         // Extract dual-published transactions
         let mut published_tx_from_blocks = HashMap::new();
-        for block in new_fork_confirmed.iter() {
+        for block in new_fork.iter() {
             for tx in block.transactions().get_ledger_txs(DataLedger::Publish) {
                 published_tx_from_blocks.insert(tx.id, tx.clone());
             }
@@ -1031,6 +907,267 @@ mod tests {
         assert_eq!(
             best_effort_reorg_tx_proof_count(&proofs, &tx_headers, second_txid, 80),
             2
+        );
+    }
+}
+
+struct ReorgDataLedgerDiff {
+    orphaned_by_ledger: HashMap<DataLedger, Vec<IrysTransactionId>>,
+    published_in_both: Vec<IrysTransactionId>,
+    new_fork_tx_block_map: HashMap<DataLedger, HashMap<IrysTransactionId, Arc<SealedBlock>>>,
+}
+
+fn diff_reorg_system_ledgers(
+    old_fork: &[Arc<SealedBlock>],
+    new_fork: &[Arc<SealedBlock>],
+) -> eyre::Result<HashMap<SystemLedger, Vec<IrysTransactionId>>> {
+    let reduce_system_ledgers = |fork: &[Arc<SealedBlock>]| -> eyre::Result<
+        HashMap<SystemLedger, HashSet<IrysTransactionId>>,
+    > {
+        let mut ledger_txs_map = HashMap::<SystemLedger, HashSet<IrysTransactionId>>::new();
+        for ledger in SystemLedger::ALL {
+            // blocks can not have a system ledger if it's empty, so we pre-populate the HM with all possible ledgers so the diff algo has an easier time
+            ledger_txs_map.insert(ledger, HashSet::new());
+        }
+        for block in fork.iter().rev() {
+            for ledger in block.header().system_ledgers.iter() {
+                // we shouldn't need to deduplicate txids, but we use a HashSet for efficient set operations & as a dedupe
+                ledger_txs_map
+                    .entry(ledger.ledger_id.try_into()?)
+                    .or_default()
+                    .extend(ledger.tx_ids.iter());
+            }
+        }
+        Ok(ledger_txs_map)
+    };
+
+    let old_fork_reduction = reduce_system_ledgers(old_fork)?;
+    let new_fork_reduction = reduce_system_ledgers(new_fork)?;
+
+    let mut orphaned_system_txs: HashMap<SystemLedger, Vec<IrysTransactionId>> = HashMap::new();
+    for ledger in SystemLedger::ALL {
+        let new_txs = new_fork_reduction
+            .get(&ledger)
+            .expect("should be populated");
+        let old_txs = old_fork_reduction
+            .get(&ledger)
+            .expect("should be populated");
+        orphaned_system_txs
+            .entry(ledger)
+            .or_default()
+            .extend(old_txs.difference(new_txs));
+    }
+
+    Ok(orphaned_system_txs)
+}
+
+fn diff_reorg_data_ledgers(
+    old_fork: &[Arc<SealedBlock>],
+    new_fork: &[Arc<SealedBlock>],
+) -> eyre::Result<ReorgDataLedgerDiff> {
+    let reduce_data_ledgers = |fork: &[Arc<SealedBlock>]| -> eyre::Result<(
+        HashMap<DataLedger, HashSet<IrysTransactionId>>,
+        HashMap<DataLedger, HashMap<IrysTransactionId, Arc<SealedBlock>>>,
+    )> {
+        let mut ledger_txs_map = HashMap::new();
+        let mut tx_block_map = HashMap::new();
+        for ledger in DataLedger::ALL {
+            // blocks can not have a data ledger if it's empty, so we pre-populate the HM with all possible ledgers so the diff algo has an easier time
+            ledger_txs_map.insert(ledger, HashSet::new());
+            tx_block_map.insert(ledger, HashMap::new());
+        }
+        for block in fork.iter().rev() {
+            for ledger in block.header().data_ledgers.iter() {
+                let ledger_id: DataLedger = ledger.ledger_id.try_into()?;
+                // we shouldn't need to deduplicate txids, but we use a HashSet for efficient set operations & as a dedupe
+                ledger_txs_map
+                    .entry(ledger_id)
+                    .or_default()
+                    .extend(ledger.tx_ids.iter());
+                ledger.tx_ids.iter().for_each(|tx_id| {
+                    tx_block_map
+                        .entry(ledger_id)
+                        .or_default()
+                        .insert(*tx_id, Arc::clone(block));
+                });
+            }
+        }
+        Ok((ledger_txs_map, tx_block_map))
+    };
+
+    let (old_fork_reduction, _) = reduce_data_ledgers(old_fork)?;
+    let (new_fork_reduction, new_fork_tx_block_map) = reduce_data_ledgers(new_fork)?;
+
+    let mut orphaned_by_ledger: HashMap<DataLedger, Vec<IrysTransactionId>> = HashMap::new();
+    for ledger in DataLedger::ALL {
+        let new_txs = new_fork_reduction
+            .get(&ledger)
+            .expect("should be populated");
+        let old_txs = old_fork_reduction
+            .get(&ledger)
+            .expect("should be populated");
+        let orphaned_txs = old_txs.difference(new_txs).collect::<Vec<_>>();
+        debug!(
+            "{:?} Ledger reorg txs, old_fork: {:?}, new_fork: {:?}, orphaned: {:?}",
+            &ledger, &old_txs, &new_txs, &orphaned_txs
+        );
+        orphaned_by_ledger
+            .entry(ledger)
+            .or_default()
+            .extend(orphaned_txs);
+    }
+
+    let published_in_both: Vec<IrysTransactionId> = old_fork_reduction
+        .get(&DataLedger::Publish)
+        .expect("data ledger entry")
+        .intersection(
+            new_fork_reduction
+                .get(&DataLedger::Publish)
+                .expect("data ledger entry"),
+        )
+        .copied()
+        .collect();
+
+    Ok(ReorgDataLedgerDiff {
+        orphaned_by_ledger,
+        published_in_both,
+        new_fork_tx_block_map,
+    })
+}
+
+#[cfg(test)]
+mod reorg_diff_tests {
+    use super::*;
+    use irys_types::{
+        BlockTransactions, DataTransactionLedger, H256List, IrysBlockHeader,
+        SystemTransactionLedger,
+    };
+
+    fn make_block(
+        height: u64,
+        submit_txs: &[H256],
+        publish_txs: &[H256],
+        commitment_txs: &[H256],
+    ) -> Arc<SealedBlock> {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = height;
+        header.block_hash = H256::from_low_u64_be(height);
+        header.data_ledgers = vec![
+            DataTransactionLedger {
+                ledger_id: DataLedger::Publish.into(),
+                tx_ids: H256List(publish_txs.to_vec()),
+                ..Default::default()
+            },
+            DataTransactionLedger {
+                ledger_id: DataLedger::Submit.into(),
+                tx_ids: H256List(submit_txs.to_vec()),
+                ..Default::default()
+            },
+        ];
+        if !commitment_txs.is_empty() {
+            header.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.into(),
+                tx_ids: H256List(commitment_txs.to_vec()),
+            }];
+        }
+        Arc::new(SealedBlock::new_unchecked(
+            Arc::new(header),
+            BlockTransactions::default(),
+        ))
+    }
+
+    #[test]
+    fn deep_reorg_diffs_entire_old_and_new_forks_including_tips() {
+        // Forks are oldest-first ([LCA+1, ..., tip]) and deeper than typical
+        // block_migration_depth (e.g. 6), so slicing `[0..migration_depth]` would
+        // drop the tip blocks of both forks.
+        let tx_re_included_at_new_tip = H256::repeat_byte(0x01);
+        let tx_orphaned_at_old_tip = H256::repeat_byte(0x02);
+        let tx_dual_published_at_tips = H256::repeat_byte(0x03);
+        let commit_re_included_at_new_tip = H256::repeat_byte(0x11);
+        let commit_orphaned_at_old_tip = H256::repeat_byte(0x12);
+
+        let mut old_fork = Vec::new();
+        let mut new_fork = Vec::new();
+        for offset in 1..=10_u64 {
+            let old_submit = match offset {
+                1 => vec![tx_re_included_at_new_tip],
+                10 => vec![tx_orphaned_at_old_tip],
+                _ => vec![],
+            };
+            let old_publish = if offset == 10 {
+                vec![tx_dual_published_at_tips]
+            } else {
+                vec![]
+            };
+            let old_commit = match offset {
+                1 => vec![commit_re_included_at_new_tip],
+                10 => vec![commit_orphaned_at_old_tip],
+                _ => vec![],
+            };
+            old_fork.push(make_block(
+                100 + offset,
+                &old_submit,
+                &old_publish,
+                &old_commit,
+            ));
+
+            let new_submit = if offset == 10 {
+                vec![tx_re_included_at_new_tip]
+            } else {
+                vec![]
+            };
+            let new_publish = if offset == 9 {
+                vec![tx_dual_published_at_tips]
+            } else {
+                vec![]
+            };
+            let new_commit = if offset == 10 {
+                vec![commit_re_included_at_new_tip]
+            } else {
+                vec![]
+            };
+            new_fork.push(make_block(
+                100 + offset,
+                &new_submit,
+                &new_publish,
+                &new_commit,
+            ));
+        }
+
+        let data_diff = diff_reorg_data_ledgers(&old_fork, &new_fork).unwrap();
+        let orphaned_submit: HashSet<H256> = data_diff.orphaned_by_ledger[&DataLedger::Submit]
+            .iter()
+            .copied()
+            .collect();
+        assert!(
+            orphaned_submit.contains(&tx_orphaned_at_old_tip),
+            "submit tx at old fork tip must be marked orphaned"
+        );
+        assert!(
+            !orphaned_submit.contains(&tx_re_included_at_new_tip),
+            "submit tx re-included at new fork tip must not be marked orphaned"
+        );
+        assert_eq!(data_diff.published_in_both, vec![tx_dual_published_at_tips]);
+        assert_eq!(
+            data_diff.new_fork_tx_block_map[&DataLedger::Publish][&tx_dual_published_at_tips]
+                .header()
+                .height,
+            109
+        );
+
+        let sys_diff = diff_reorg_system_ledgers(&old_fork, &new_fork).unwrap();
+        let orphaned_commits: HashSet<H256> = sys_diff[&SystemLedger::Commitment]
+            .iter()
+            .copied()
+            .collect();
+        assert!(
+            orphaned_commits.contains(&commit_orphaned_at_old_tip),
+            "commitment tx at old fork tip must be marked orphaned"
+        );
+        assert!(
+            !orphaned_commits.contains(&commit_re_included_at_new_tip),
+            "commitment tx re-included at new fork tip must not be marked orphaned"
         );
     }
 }

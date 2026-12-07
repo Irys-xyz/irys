@@ -303,6 +303,181 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         "signer B should have 1 proof per data root"
     );
 
+    // Block validation path: a signer's proofs for one commitment must never
+    // overlap, and each group is sorted by (chunk_start, signer). An evil block
+    // carrying proof_1a1 and proof_1a2 (both [0, 2) from signer A) has equal
+    // sort keys and is rejected before the overlap scan runs.
+    {
+        use crate::utils::solution_context;
+        use irys_actors::{
+            BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
+            block_discovery::{
+                BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl,
+            },
+            block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
+            block_validation::PreValidationError,
+            ingress_proof_coverage::CoverageRuleError,
+            shadow_tx_generator::PublishLedgerWithTxs,
+        };
+        use irys_types::{
+            IngressProofsList, IrysBlockHeader, SealedBlock, ingress::CachedIngressProof,
+        };
+        use std::sync::Arc;
+
+        struct EvilDupProofStrategy {
+            pub prod: ProductionStrategy,
+            pub data_tx: DataTransactionHeader,
+            pub duplicate_proofs: Vec<CachedIngressProof>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilDupProofStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+
+            async fn get_mempool_txs(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                _block_timestamp: irys_types::UnixTimestampMs,
+            ) -> Result<
+                irys_actors::block_producer::MempoolTxsBundle,
+                irys_actors::tx_selector::TxSelectorError,
+            > {
+                let proofs = IngressProofsList(
+                    self.duplicate_proofs
+                        .iter()
+                        .map(|p| p.proof.clone())
+                        .collect(),
+                );
+                let epoch_snapshot = self
+                    .inner()
+                    .block_tree_guard
+                    .read()
+                    .get_epoch_snapshot(&prev_block_header.block_hash)
+                    .expect("forged producer parent must have an epoch snapshot");
+                Ok(irys_actors::block_producer::MempoolTxsBundle {
+                    commitment_txs: vec![],
+                    commitment_txs_to_bill: vec![],
+                    submit_txs: vec![],
+                    one_year_txs: vec![],
+                    thirty_day_txs: vec![],
+                    publish_txs: PublishLedgerWithTxs {
+                        txs: vec![self.data_tx.clone()],
+                        proofs: Some(proofs),
+                        submit_start_offsets: vec![0],
+                    },
+                    aggregated_miner_fees: LedgerExpiryBalanceDelta {
+                        reward_balance_increment: std::collections::BTreeMap::new(),
+                        user_perm_fee_refunds: Vec::new(),
+                    },
+                    commitment_refund_events: vec![],
+                    unstake_refund_events: vec![],
+                    epoch_snapshot,
+                })
+            }
+        }
+
+        assert_eq!(proof_1a1.data_commitment(&geometry)?, data_commitment_1);
+        assert_eq!(proof_1a2.data_commitment(&geometry)?, data_commitment_1);
+        assert_eq!(proof_1a1.recover_signer()?, signer_a.address());
+        assert_eq!(proof_1a2.recover_signer()?, signer_a.address());
+
+        let duplicate_proofs = vec![
+            CachedIngressProof {
+                address: signer_a.address(),
+                proof: proof_1a1,
+            },
+            CachedIngressProof {
+                address: signer_a.address(),
+                proof: proof_1a2,
+            },
+        ];
+
+        let block_prod_strategy = EvilDupProofStrategy {
+            data_tx: data_tx_1.clone(),
+            duplicate_proofs,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+
+        let block_discovery = BlockDiscoveryFacadeImpl::new(
+            genesis_node
+                .node_ctx
+                .service_senders
+                .block_discovery
+                .clone(),
+        );
+        let result = block_discovery.handle_block(block.clone(), false).await;
+        assert!(
+            matches!(
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::IngressProofCoverageRule {
+                        rule: CoverageRuleError::ProofsNotSorted { group_index: 0, .. },
+                        ..
+                    }
+                ))
+            ),
+            "expected canonical group ordering to reject equal keys, got: {result:?}",
+        );
+
+        // Distinct starts make the group canonical, so the overlap scan must now
+        // reject [0, 2) and [1, 2) from the same signer.
+        let overlapping_proofs = IngressProofsList(vec![
+            generate_ingress_proof(
+                &signer_a,
+                data_tx_1.data_tree_root,
+                data_tx_1.data_size,
+                0,
+                2,
+                data_bytes_1.chunks(chunk_size).map(Ok),
+                chain_id,
+                anchor,
+            )?,
+            generate_ingress_proof(
+                &signer_a,
+                data_tx_1.data_tree_root,
+                data_tx_1.data_size,
+                1,
+                2,
+                data_bytes_1.chunks(chunk_size).skip(1).map(Ok),
+                chain_id,
+                anchor,
+            )?,
+        ]);
+        let mut overlapping_header = (**block.header()).clone();
+        overlapping_header.data_ledgers[DataLedger::Publish].proofs = Some(overlapping_proofs);
+        genesis_node
+            .node_ctx
+            .config
+            .irys_signer()
+            .sign_block_header(&mut overlapping_header)?;
+        let mut overlapping_body = block.to_block_body();
+        overlapping_body.block_hash = overlapping_header.block_hash;
+        let overlapping_block = Arc::new(SealedBlock::new(overlapping_header, overlapping_body)?);
+        let result = block_discovery.handle_block(overlapping_block, false).await;
+        assert!(
+            matches!(
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::IngressProofCoverageRule {
+                        rule: CoverageRuleError::OverlappingProofsForSigner { .. },
+                        ..
+                    }
+                ))
+            ),
+            "expected the no-overlap-per-signer rule, got: {result:?}",
+        );
+    }
+
     genesis_node.stop().await;
     Ok(())
 }

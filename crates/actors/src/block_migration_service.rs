@@ -10,8 +10,8 @@ use irys_database::{
 };
 use irys_domain::{
     BlockIndex, BlockTree, StorageModule, StorageModulesReadGuard, SupplyState,
-    block_index_guard::BlockIndexReadGuard, forkchoice_markers::finalized_height,
-    get_overlapped_storage_modules,
+    block_index_guard::BlockIndexReadGuard,
+    forkchoice_markers::{finalized_height, stored_finalized_height},
 };
 use irys_reward_curve::HalvingCurve;
 use irys_storage::ii;
@@ -19,8 +19,7 @@ use irys_types::block_stream::{BlockEvent, BlockRef, StreamEvent, StreamFrame};
 use irys_types::data_tree::Geometry;
 use irys_types::{
     DataCommitment, DataLedger, DataTransactionHeader, H256, IrysBlockHeader, LedgerChunkOffset,
-    LedgerChunkRange, PartitionChunkOffset, PartitionChunkRange, SealedBlock, SendTraced as _,
-    SystemLedger, Traced, U256,
+    LedgerChunkRange, SealedBlock, SendTraced as _, SystemLedger, Traced, U256,
 };
 use lru::LruCache;
 use std::{
@@ -685,7 +684,11 @@ impl BlockMigrationService {
             return Ok(());
         }
 
-        let finalized = finalized_height(latest, self.block_tree_depth, self.block_migration_depth);
+        // The stored finalized block can be above the height derived from the index
+        // tip: the tip goes down when a stop falls between a fork-choice update and
+        // migration, or after an earlier recovery onto a fork that was not taller.
+        let finalized = finalized_height(latest, self.block_tree_depth, self.block_migration_depth)
+            .max(stored_finalized_height(&self.db)?);
         if fork_parent_height < finalized {
             return Err(eyre::eyre!(
                 "network-partition recovery would roll back to height {fork_parent_height}, below the \
@@ -705,6 +708,7 @@ impl BlockMigrationService {
         // Phase 1: Collect per-block chunk ranges, tx data_roots, and emissions
         // while the block index is still intact.
         struct BlockRollbackInfo {
+            height: u64,
             ledger_ranges: Vec<(DataLedger, LedgerChunkRange)>,
             data_roots: Vec<DataCommitment>,
             emission: U256,
@@ -758,6 +762,7 @@ impl BlockMigrationService {
             }
 
             rollback_infos.push(BlockRollbackInfo {
+                height: h,
                 ledger_ranges,
                 data_roots,
                 emission: block_emission(&self.reward_curve, self.block_time_secs, h)?,
@@ -768,10 +773,13 @@ impl BlockMigrationService {
         // per-submodule DBs, the block index, and in-memory supply state — so a
         // failure partway leaves them inconsistent. Once mutation begins we abort
         // the node rather than return an error and keep running on a
-        // partially-rolled-back state; a clean restart re-runs the (idempotent)
-        // rollback. Crash-safe journaled recovery is the proper fix, tracked for
-        // the storage-module rework. Everything above this point is read-only, so
-        // its failures propagate normally.
+        // partially-rolled-back state. Nothing re-runs this roll back on restart:
+        // the next start keeps the block index as it is, re-packs the cleared module
+        // ranges, re-indexes them from the block index and syncs their data from
+        // peers. If the heavier fork arrives again, its reorg runs the roll back
+        // again (each step is idempotent). Crash-safe journaled recovery is the
+        // proper fix, tracked for the storage-module rework. Everything above this
+        // point is read-only, so its failures propagate normally.
         /// Holds every module's data writes paused for the rollback; resumes on
         /// drop, including on the abort path.
         struct PausedDataWrites(Vec<Arc<StorageModule>>);
@@ -810,62 +818,14 @@ impl BlockMigrationService {
                 .iter()
                 .map(|module| module.lock_index_recovery_exclusive())
                 .collect();
-            // Phase 2: Unassign storage module offsets and clear orphaned index entries
+            // Phase 2: Unassign storage module offsets and clear orphaned index entries.
+            // Every module is checked, parked ones included: a parked drive
+            // still holds the bytes and rows of the slot its packing file
+            // records, and a later adopt of that slot must not find the
+            // orphaned `Data` (canonical migration does not write over it).
             for info in &rollback_infos {
                 for (ledger, range) in &info.ledger_ranges {
-                    let modules =
-                        get_overlapped_storage_modules(storage_modules_guard, *ledger, range);
-
-                    for module in modules {
-                        // `modules` merely overlap `range`: clip to each module's own
-                        // ledger range before converting (as `index_transaction_data`
-                        // does), otherwise partially covered modules are skipped and
-                        // their orphaned offsets never unassigned.
-                        let module_range = match module.get_storage_module_ledger_offsets() {
-                            Ok(r) => r,
-                            Err(err) => {
-                                warn!(
-                                    module_id = module.id,
-                                    ?ledger,
-                                    %err,
-                                    "skipping storage module with no ledger offsets during rollback"
-                                );
-                                continue;
-                            }
-                        };
-                        // Fully qualified method call: importing `InclusiveInterval`
-                        // module-wide breaks inference on `PartitionChunkRange`,
-                        // which implements the trait for two point types.
-                        let Some(overlap) =
-                            nodit::InclusiveInterval::intersection(&module_range, range)
-                        else {
-                            warn!(
-                                module_id = module.id,
-                                ?ledger,
-                                ?range,
-                                ?module_range,
-                                "skipping storage module: orphaned range no longer overlaps during rollback"
-                            );
-                            continue;
-                        };
-                        // The clipped range is contained by construction, so this
-                        // only fails if the module's assignment changed mid-loop.
-                        let partition_range = match module.make_range_partition_relative(overlap) {
-                            Ok(r) => r,
-                            Err(err) => {
-                                warn!(
-                                    module_id = module.id,
-                                    ?ledger,
-                                    %err,
-                                    "skipping storage module: clipped range conversion failed during rollback"
-                                );
-                                continue;
-                            }
-                        };
-
-                        let range_start = PartitionChunkOffset::from(*partition_range.start());
-                        let range_end = PartitionChunkOffset::from(*partition_range.end());
-
+                    for module in ordered.iter() {
                         // Wait out a durable point that already copied this batch.
                         // That point holds `sync_in_progress` until it has labeled
                         // the run. The clear runs after that label, then publishes
@@ -873,12 +833,11 @@ impl BlockMigrationService {
                         // The span is stored with the other deferred packing ranges.
                         // The storage-module tick resends it while any offset is
                         // still `Uninitialized`.
-                        module.rollback_unassigned_range(
-                            range_start,
-                            range_end,
-                            &info.data_roots,
-                        )?;
-
+                        let Some(partition_range) =
+                            module.rollback_ledger_range(*ledger, range, &info.data_roots)?
+                        else {
+                            continue;
+                        };
                         // The range is packed again. Zeros in the rewritten span
                         // must not stay mismatches under the old flag.
                         if let Err(err) = module.clear_chunk_crc_complete() {
@@ -889,6 +848,11 @@ impl BlockMigrationService {
                             );
                         }
 
+                        // A parked module cannot pack; the adopt that assigns it
+                        // again packs every `Uninitialized` span.
+                        if module.partition_assignment().is_none() {
+                            continue;
+                        }
                         // Re-request packing for the re-marked range. These offsets
                         // are now `Uninitialized` with no entropy on disk; packing is
                         // otherwise only requested at startup / assignment
@@ -904,10 +868,7 @@ impl BlockMigrationService {
                         // entropy and are skipped by `write_data_chunk`. Those
                         // offsets stay `Uninitialized`. Data sync does not read that
                         // label. The deferred pack is what fills them.
-                        let range = PartitionChunkRange(ii(
-                            PartitionChunkOffset::from(*partition_range.start()),
-                            PartitionChunkOffset::from(*partition_range.end()),
-                        ));
+                        let range = partition_range;
                         let accepted = match PackingRequest::new(module.clone(), range) {
                             Ok(req) => match self.packing_sender.try_send(req) {
                                 Ok(()) => true,
@@ -947,16 +908,21 @@ impl BlockMigrationService {
                 }
             }
 
-            // Phase 3: Truncate block index
-            block_index.truncate_to_height(fork_parent_height)?;
-
-            // Phase 4: Roll back supply state
+            // Phase 3: Roll back supply state BEFORE truncating the block index.
+            // Persisting the rewound checkpoint first guarantees `supply_state.dat`
+            // never ends up ahead of the block index on a write failure or crash:
+            // if truncation fails after this write, startup backfill simply re-sums
+            // the gap between the lower checkpoint and the intact block index.
             if let Some(supply_state) = &self.supply_state {
-                let reward_sum: U256 = rollback_infos
+                let rolled_back_emissions: Vec<(u64, U256)> = rollback_infos
                     .iter()
-                    .fold(U256::zero(), |acc, info| acc.saturating_add(info.emission));
-                supply_state.rollback_reward(fork_parent_height, reward_sum);
+                    .map(|info| (info.height, info.emission))
+                    .collect();
+                supply_state.rollback_reward(fork_parent_height, &rolled_back_emissions)?;
             }
+
+            // Phase 4: Truncate block index
+            block_index.truncate_to_height(fork_parent_height)?;
 
             Ok(())
         };
@@ -964,9 +930,10 @@ impl BlockMigrationService {
         if let Err(err) = apply_rollback() {
             panic!(
                 "network-partition rollback failed after mutation began; aborting the \
-                 node to avoid running on partially-rolled-back state (storage modules \
-                 and the block index may be left inconsistent until a restart re-runs \
-                 recovery): {err:#}"
+                 node to avoid running on partially-rolled-back state (storage modules, \
+                 supply_state.dat and the block index may be left partially rolled back; \
+                 the next start keeps the block index, backfills supply_state.dat from \
+                 the lower checkpoint, and re-syncs the cleared storage ranges): {err:#}"
             );
         }
 
@@ -1338,6 +1305,7 @@ mod tests {
         H256, H256List, IrysBlockHeader, LedgerIndexItem, NodeConfig, U256,
         partition_chunk_offset_ii,
     };
+    use irys_types::{PartitionChunkOffset, PartitionChunkRange};
     use reth_db::Database as _;
 
     /// Build a `BlockMigrationService` whose only meaningful field is `db`.
@@ -2981,12 +2949,104 @@ mod tests {
         Ok(())
     }
 
+    /// The stored finalized block can be above the height derived from the index
+    /// tip (the tip went down after the fork-choice update that announced it). The
+    /// guard must hold at the stored height: a fork parent between the derived and
+    /// the stored height is refused, and a fork parent at the stored height is
+    /// allowed (the finalized block stays). A stored record that does not match the
+    /// index is refused too, because the guard can then not know which block is final.
+    #[rstest::rstest]
+    #[case::fork_parent_below_stored_finalized(18, true, Some("below the finalized height 20"))]
+    #[case::fork_parent_at_stored_finalized(20, true, None)]
+    #[case::stored_record_not_in_index(18, false, Some("is not in the block index"))]
+    fn recover_from_network_partition_holds_at_stored_finalized_block(
+        #[case] fork_parent_height: u64,
+        #[case] record_matches_index: bool,
+        #[case] expected_error: Option<&str>,
+    ) -> eyre::Result<()> {
+        let (db, _db_tmp) = open_db()?;
+        let (mut svc, _svc_tmp) = make_service(db.clone());
+        svc.set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(
+            Vec::new(),
+        ))));
+
+        // depth_delta = 44, so the derived finalized height is 60 - 44 = 16.
+        let latest_indexed = 60_u64;
+        let stored_finalized_height = 20_u64;
+
+        let mut prev_hash = H256::zero();
+        let mut headers = Vec::new();
+        for height in 0..=latest_indexed {
+            let header = make_block_header(height, prev_hash, 1, vec![]);
+            prev_hash = header.block_hash;
+            headers.push(header);
+        }
+        db.update_eyre(|tx| {
+            for header in &headers {
+                irys_database::insert_block_header(tx, header)?;
+            }
+            irys_database::advance_finalized_block(
+                tx,
+                &irys_database::FinalizedBlock {
+                    height: stored_finalized_height,
+                    block_hash: if record_matches_index {
+                        headers[stored_finalized_height as usize].block_hash
+                    } else {
+                        H256::random()
+                    },
+                },
+            )
+        })?;
+        {
+            let index = svc.block_index_guard.read();
+            for (height, header) in headers.iter().enumerate() {
+                index.push_item(
+                    &BlockIndexItem {
+                        block_hash: header.block_hash,
+                        num_ledgers: 1,
+                        ledgers: vec![LedgerIndexItem {
+                            total_chunks: 1,
+                            tx_root: H256::zero(),
+                            ledger: DataLedger::Submit,
+                        }],
+                    },
+                    height as u64,
+                )?;
+            }
+        }
+
+        let result = svc.recover_from_network_partition(fork_parent_height);
+        let Some(expected) = expected_error else {
+            result.expect("a rollback to the stored finalized block is allowed");
+            assert_eq!(
+                svc.block_index_guard.read().latest_height(),
+                fork_parent_height,
+                "the block index is rolled back to the fork parent"
+            );
+            return Ok(());
+        };
+        let err = result.expect_err("the rollback must be refused");
+        assert!(
+            err.to_string().contains(expected),
+            "error must name {expected:?}; got: {err}"
+        );
+        assert_eq!(
+            svc.block_index_guard.read().latest_height(),
+            latest_indexed,
+            "the block index must not be truncated when the rollback is refused",
+        );
+        Ok(())
+    }
+
     /// Regression test: the rollback must clear only the orphaned
     /// `DataRootInfo` placements, not wipe the whole list for a data_root that
     /// is also placed by a still-canonical block.
     #[test]
     fn recover_from_network_partition_scopes_data_root_infos_clear() -> eyre::Result<()> {
-        use irys_database::submodule::{SubmoduleStore as _, tables::DataRootInfo};
+        use irys_database::submodule::{
+            SubmoduleStore as _,
+            tables::{DataRootInfo, TxLeafBinding},
+        };
         use irys_types::RelativeChunkOffset;
 
         let (db, _db_tmp) = open_db()?;
@@ -3025,34 +3085,42 @@ mod tests {
         // offset 3 (inside it).
         let shared_data_root = H256::random();
         let orphan_txid = H256::random();
-        // The orphaned block carries the tx whose data_root is shared; its
+        // The orphaned block carries the tx whose data root is shared; its
         // header must be resolvable so recovery adds it to the clear set.
         let orphan_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: orphan_txid,
                 data_tree_root: DataTreeRoot(shared_data_root),
+                data_size: 32,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
         });
-
         let shared_commitment = orphan_tx.data_commitment(&config.data_tree_geometry());
-        {
-            let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(3))?;
+        // One update per placement. RocksDB fills the data-root row of the
+        // interval written in that same update, and two unfilled intervals of
+        // one commitment in one update are refused.
+        let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(3))?;
+        for (start, tx_path_hash) in [(0_u32, H256::random()), (3, H256::random())] {
             submodule.db.update(|tx| {
-                tx.add_data_root_info(
-                    shared_commitment,
-                    &DataRootInfo {
-                        start_offset: RelativeChunkOffset(0),
-                        data_size: 32,
-                        data_tree_root: DataTreeRoot(shared_data_root),
+                tx.add_tx_leaf_binding(
+                    tx_path_hash,
+                    &TxLeafBinding {
+                        data_root: shared_data_root,
+                        prefix_hash: H256::zero(),
+                        data_commitment: shared_commitment,
                     },
+                )?;
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(start),
+                    PartitionChunkOffset::from(start),
+                    Some(tx_path_hash),
                 )?;
                 tx.add_data_root_info(
                     shared_commitment,
                     &DataRootInfo {
-                        start_offset: RelativeChunkOffset(3),
+                        start_offset: RelativeChunkOffset(i32::try_from(start)?),
                         data_size: 32,
                         data_tree_root: DataTreeRoot(shared_data_root),
                     },

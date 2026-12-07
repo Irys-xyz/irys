@@ -1124,7 +1124,7 @@ dependencies = [
  "alloy-transport",
  "futures",
  "http 1.4.0",
- "rustls",
+ "rustls 0.23.37",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -3839,21 +3839,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
-name = "foreign-types"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
-dependencies = [
- "foreign-types-shared",
-]
-
-[[package]]
-name = "foreign-types-shared"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
-
-[[package]]
 name = "form_urlencoded"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4539,6 +4524,20 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec3efd23720e2049821a693cbc7e65ea87c72f1c58ff2f9522ff332b1491e590"
+dependencies = [
+ "futures-util",
+ "http 0.2.12",
+ "hyper 0.14.32",
+ "rustls 0.21.12",
+ "tokio",
+ "tokio-rustls 0.24.1",
+]
+
+[[package]]
+name = "hyper-rustls"
 version = "0.27.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c93eb611681b207e1fe55d5a71ecf91572ec8a6705cdb6857f7d8d5242cf58"
@@ -4547,11 +4546,11 @@ dependencies = [
  "hyper 1.9.0",
  "hyper-util",
  "log",
- "rustls",
+ "rustls 0.23.37",
  "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.4",
  "tower-service",
  "webpki-roots 1.0.6",
 ]
@@ -4566,35 +4565,6 @@ dependencies = [
  "hyper-util",
  "pin-project-lite",
  "tokio",
- "tower-service",
-]
-
-[[package]]
-name = "hyper-tls"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6183ddfa99b85da61a140bea0efc93fdf56ceaa041b37d553518030827f9905"
-dependencies = [
- "bytes",
- "hyper 0.14.32",
- "native-tls",
- "tokio",
- "tokio-native-tls",
-]
-
-[[package]]
-name = "hyper-tls"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
-dependencies = [
- "bytes",
- "http-body-util",
- "hyper 1.9.0",
- "hyper-util",
- "native-tls",
- "tokio",
- "tokio-native-tls",
  "tower-service",
 ]
 
@@ -4956,6 +4926,7 @@ dependencies = [
  "eyre",
  "fastrand",
  "futures",
+ "irys-actors",
  "irys-api-client",
  "irys-config",
  "irys-data-tree",
@@ -4978,7 +4949,6 @@ dependencies = [
  "libc",
  "lru 0.14.0",
  "nodit",
- "openssl",
  "opentelemetry",
  "opentelemetry_sdk",
  "priority-queue",
@@ -5003,6 +4973,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "tracing-test",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5011,8 +4982,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "eyre",
+ "irys-actors",
+ "irys-api-client",
  "irys-api-server",
+ "irys-config",
+ "irys-database",
+ "irys-domain",
+ "irys-storage",
  "irys-types",
+ "irys-vdf",
  "proptest",
  "reqwest 0.12.28",
  "rstest",
@@ -5021,6 +4999,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5035,13 +5014,16 @@ dependencies = [
  "eyre",
  "hex",
  "irys-actors",
+ "irys-config",
  "irys-database",
  "irys-domain",
  "irys-reth-node-bridge",
  "irys-reward-curve",
+ "irys-storage",
  "irys-testing-utils",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "opentelemetry",
  "proptest",
  "reth",
@@ -5054,6 +5036,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-actix-web",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5063,19 +5046,16 @@ dependencies = [
  "bindgen",
  "cc",
  "irys-types",
- "openssl",
- "openssl-src",
- "pkg-config",
  "proptest",
- "rand 0.8.5",
  "rstest",
+ "sha2",
  "test-log",
- "vcpkg",
+ "workspace-hack",
 ]
 
 [[package]]
 name = "irys-chain"
-version = "4.1.0"
+version = "5.0.1"
 dependencies = [
  "actix-web",
  "alloy-contract",
@@ -5118,6 +5098,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -5180,6 +5161,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5191,6 +5173,8 @@ dependencies = [
  "color-eyre",
  "eyre",
  "hex",
+ "irys-actors",
+ "irys-api-client",
  "irys-chain",
  "irys-config",
  "irys-database",
@@ -5202,6 +5186,7 @@ dependencies = [
  "irys-tui",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "k256",
  "proptest",
  "reth-node-core",
@@ -5220,6 +5205,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
  "zeroize",
  "zstd",
 ]
@@ -5231,6 +5217,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "eyre",
+ "irys-config",
  "irys-testing-utils",
  "irys-types",
  "proptest",
@@ -5239,6 +5226,7 @@ dependencies = [
  "test-log",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5253,6 +5241,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5265,6 +5254,7 @@ dependencies = [
  "eyre",
  "irys-config",
  "irys-data-tree",
+ "irys-database",
  "irys-testing-utils",
  "irys-types",
  "irys-utils",
@@ -5291,6 +5281,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5299,6 +5290,7 @@ version = "0.1.0"
 dependencies = [
  "eyre",
  "hex",
+ "irys-config",
  "irys-database",
  "irys-types",
  "reth-node-core",
@@ -5306,6 +5298,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5322,6 +5315,7 @@ dependencies = [
  "eyre",
  "irys-config",
  "irys-database",
+ "irys-domain",
  "irys-packing",
  "irys-reth-node-bridge",
  "irys-storage",
@@ -5332,7 +5326,6 @@ dependencies = [
  "metrics",
  "nodit",
  "num-bigfloat",
- "openssl",
  "opentelemetry",
  "proptest",
  "rand 0.8.5",
@@ -5347,11 +5340,13 @@ dependencies = [
  "semver 1.0.27",
  "serde",
  "serde_json",
+ "sha2",
  "test-log",
  "thiserror 1.0.69",
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5361,11 +5356,12 @@ dependencies = [
  "criterion",
  "eyre",
  "irys-types",
- "openssl",
  "proptest",
  "rstest",
+ "sha2",
  "test-log",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5374,6 +5370,7 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 2.0.117",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5382,6 +5379,7 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 2.0.117",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5405,6 +5403,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5413,14 +5412,23 @@ version = "0.0.0"
 dependencies = [
  "dotenvy",
  "eyre",
+ "irys-actors",
+ "irys-api-client",
  "irys-chain",
+ "irys-config",
+ "irys-database",
+ "irys-domain",
+ "irys-storage",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "reth-cli-util",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5465,6 +5473,7 @@ dependencies = [
  "tracing",
  "tracing-actix-web",
  "tracing-opentelemetry",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5480,6 +5489,7 @@ dependencies = [
  "serde",
  "serde_json",
  "test-log",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5503,6 +5513,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5524,6 +5535,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5585,6 +5597,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5599,6 +5612,7 @@ dependencies = [
  "alloy-rpc-types-engine",
  "clap",
  "eyre",
+ "irys-config",
  "irys-database",
  "irys-reth",
  "irys-testing-utils",
@@ -5625,6 +5639,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5638,6 +5653,7 @@ dependencies = [
  "proptest",
  "rstest",
  "test-log",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5646,8 +5662,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "eyre",
+ "irys-config",
  "irys-database",
  "irys-domain",
+ "irys-storage",
  "irys-testing-utils",
  "irys-types",
  "libc",
@@ -5659,6 +5677,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5666,7 +5685,9 @@ name = "irys-storage"
 version = "0.1.0"
 dependencies = [
  "eyre",
+ "irys-config",
  "irys-database",
+ "irys-storage",
  "irys-testing-utils",
  "irys-types",
  "nodit",
@@ -5677,6 +5698,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5691,6 +5713,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5719,6 +5742,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5750,6 +5774,7 @@ dependencies = [
  "hex",
  "irys-data-tree",
  "irys-macros-integer-tagged",
+ "irys-types",
  "k256",
  "modular-bitfield",
  "nodit",
@@ -5778,6 +5803,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "uint 0.9.5",
+ "workspace-hack",
  "zerocopy",
 ]
 
@@ -5807,6 +5833,7 @@ dependencies = [
  "tracing-error",
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5816,12 +5843,15 @@ dependencies = [
  "criterion",
  "eyre",
  "hex",
+ "irys-config",
+ "irys-database",
  "irys-domain",
  "irys-efficient-sampling",
+ "irys-storage",
  "irys-types",
  "irys-utils",
+ "irys-vdf",
  "nodit",
- "openssl",
  "opentelemetry",
  "opentelemetry_sdk",
  "proptest",
@@ -5834,6 +5864,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5994,13 +6025,13 @@ dependencies = [
  "http 1.4.0",
  "jsonrpsee-core",
  "pin-project",
- "rustls",
+ "rustls 0.23.37",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "soketto",
  "thiserror 2.0.18",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.4",
  "tokio-util",
  "tracing",
  "url",
@@ -6043,11 +6074,11 @@ dependencies = [
  "base64 0.22.1",
  "http-body 1.0.1",
  "hyper 1.9.0",
- "hyper-rustls",
+ "hyper-rustls 0.27.7",
  "hyper-util",
  "jsonrpsee-core",
  "jsonrpsee-types",
- "rustls",
+ "rustls 0.23.37",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -6764,23 +6795,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e94e1e6445d314f972ff7395df2de295fe51b71821694f0b0e1e79c4f12c8577"
 
 [[package]]
-name = "native-tls"
-version = "0.2.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465500e14ea162429d264d44189adc38b199b62b1c21eea9f69e4b73cb03bbf2"
-dependencies = [
- "libc",
- "log",
- "openssl",
- "openssl-probe",
- "openssl-sys",
- "schannel",
- "security-framework",
- "security-framework-sys",
- "tempfile",
-]
-
-[[package]]
 name = "nextest-monitor"
 version = "0.1.0"
 dependencies = [
@@ -6795,6 +6809,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "toml 0.8.23",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7212,58 +7227,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
-name = "openssl"
-version = "0.10.76"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "951c002c75e16ea2c65b8c7e4d3d51d5530d8dfa7d060b4776828c88cfb18ecf"
-dependencies = [
- "bitflags 2.11.0",
- "cfg-if",
- "foreign-types",
- "libc",
- "once_cell",
- "openssl-macros",
- "openssl-sys",
-]
-
-[[package]]
-name = "openssl-macros"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
-
-[[package]]
-name = "openssl-src"
-version = "300.5.5+3.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f1787d533e03597a7934fd0a765f0d28e94ecc5fb7789f8053b1e699a56f709"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "openssl-sys"
-version = "0.9.112"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57d55af3b3e226502be1526dfdba67ab0e9c96fc293004e79576b2b9edb0dbdb"
-dependencies = [
- "cc",
- "libc",
- "openssl-src",
- "pkg-config",
- "vcpkg",
-]
 
 [[package]]
 name = "opentelemetry"
@@ -7998,7 +7965,7 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rustc-hash",
- "rustls",
+ "rustls 0.23.37",
  "socket2 0.6.3",
  "thiserror 2.0.18",
  "tokio",
@@ -8018,7 +7985,7 @@ dependencies = [
  "rand 0.9.2",
  "ring",
  "rustc-hash",
- "rustls",
+ "rustls 0.23.37",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.18",
@@ -8402,15 +8369,15 @@ dependencies = [
  "http 0.2.12",
  "http-body 0.4.6",
  "hyper 0.14.32",
- "hyper-tls 0.5.0",
+ "hyper-rustls 0.24.2",
  "ipnet",
  "js-sys",
  "log",
  "mime",
- "native-tls",
  "once_cell",
  "percent-encoding",
  "pin-project-lite",
+ "rustls 0.21.12",
  "rustls-pemfile",
  "serde",
  "serde_json",
@@ -8418,12 +8385,13 @@ dependencies = [
  "sync_wrapper 0.1.2",
  "system-configuration 0.5.1",
  "tokio",
- "tokio-native-tls",
+ "tokio-rustls 0.24.1",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots 0.25.4",
  "winreg",
 ]
 
@@ -8444,17 +8412,15 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper 1.9.0",
- "hyper-rustls",
- "hyper-tls 0.6.0",
+ "hyper-rustls 0.27.7",
  "hyper-util",
  "js-sys",
  "log",
  "mime",
- "native-tls",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls",
+ "rustls 0.23.37",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde",
@@ -8462,8 +8428,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper 1.0.2",
  "tokio",
- "tokio-native-tls",
- "tokio-rustls",
+ "tokio-rustls 0.26.4",
  "tokio-util",
  "tower",
  "tower-http",
@@ -8749,7 +8714,6 @@ dependencies = [
  "secp256k1 0.30.0",
  "serde",
  "thiserror 2.0.18",
- "tikv-jemallocator",
 ]
 
 [[package]]
@@ -11675,6 +11639,18 @@ dependencies = [
 
 [[package]]
 name = "rustls"
+version = "0.21.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f56a14d1f48b391359b22f731fd4bd7e43c97f3c50eee276f3aa09c94784d3e"
+dependencies = [
+ "log",
+ "ring",
+ "rustls-webpki 0.101.7",
+ "sct",
+]
+
+[[package]]
+name = "rustls"
 version = "0.23.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "758025cb5fccfd3bc2fd74708fd4682be41d99e5dff73c377c0646c6012c73a4"
@@ -11684,7 +11660,7 @@ dependencies = [
  "once_cell",
  "ring",
  "rustls-pki-types",
- "rustls-webpki",
+ "rustls-webpki 0.103.10",
  "subtle",
  "zeroize",
 ]
@@ -11731,10 +11707,10 @@ dependencies = [
  "jni",
  "log",
  "once_cell",
- "rustls",
+ "rustls 0.23.37",
  "rustls-native-certs",
  "rustls-platform-verifier-android",
- "rustls-webpki",
+ "rustls-webpki 0.103.10",
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 0.26.11",
@@ -11746,6 +11722,16 @@ name = "rustls-platform-verifier-android"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
+
+[[package]]
+name = "rustls-webpki"
+version = "0.101.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
+dependencies = [
+ "ring",
+ "untrusted",
+]
 
 [[package]]
 name = "rustls-webpki"
@@ -11850,6 +11836,16 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sct"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da046153aa2352493d6cb7da4b6e5c0c057d8a1d0a9aa8560baffdd945acd414"
+dependencies = [
+ "ring",
+ "untrusted",
+]
 
 [[package]]
 name = "sdd"
@@ -13055,12 +13051,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-native-tls"
-version = "0.3.1"
+name = "tokio-rustls"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
+checksum = "c28327cf380ac148141087fbfb9de9d7bd4e84ab5d2c28fbc911d753de8a7081"
 dependencies = [
- "native-tls",
+ "rustls 0.21.12",
  "tokio",
 ]
 
@@ -13070,7 +13066,7 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
- "rustls",
+ "rustls 0.23.37",
  "tokio",
 ]
 
@@ -13094,10 +13090,10 @@ checksum = "d25a406cddcc431a75d3d9afc6a7c0f7428d4891dd973e4d54c56b46127bf857"
 dependencies = [
  "futures-util",
  "log",
- "rustls",
+ "rustls 0.23.37",
  "rustls-pki-types",
  "tokio",
- "tokio-rustls",
+ "tokio-rustls 0.26.4",
  "tungstenite",
  "webpki-roots 0.26.11",
 ]
@@ -13578,7 +13574,7 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.2",
- "rustls",
+ "rustls 0.23.37",
  "rustls-pki-types",
  "sha1",
  "thiserror 2.0.18",
@@ -14058,6 +14054,12 @@ checksum = "804f18a4ac2676ffb4e8b5b5fa9ae38af06df08162314f96a68d2a363e21a8ca"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "webpki-roots"
+version = "0.25.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
 
 [[package]]
 name = "webpki-roots"
@@ -14659,6 +14661,226 @@ dependencies = [
 ]
 
 [[package]]
+name = "workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "actix-router",
+ "ahash 0.8.12",
+ "alloy-consensus",
+ "alloy-consensus-any",
+ "alloy-eip2124",
+ "alloy-eip2930",
+ "alloy-eip7702",
+ "alloy-eip7928",
+ "alloy-eips",
+ "alloy-evm",
+ "alloy-genesis",
+ "alloy-hardforks",
+ "alloy-json-abi",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-client",
+ "alloy-rpc-types-engine",
+ "alloy-rpc-types-eth",
+ "alloy-serde",
+ "alloy-signer-local",
+ "alloy-sol-macro",
+ "alloy-sol-macro-expander",
+ "alloy-sol-macro-input",
+ "alloy-sol-type-parser",
+ "alloy-sol-types",
+ "alloy-trie",
+ "alloy-tx-macros",
+ "arrayvec",
+ "backon",
+ "base64 0.21.7",
+ "base64 0.22.1",
+ "bindgen",
+ "bitflags 2.11.0",
+ "bitvec",
+ "blst",
+ "bs58",
+ "byteorder",
+ "bytes",
+ "c-kzg",
+ "cc",
+ "chrono",
+ "clap",
+ "clap_builder",
+ "const-hex",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "crunchy",
+ "crypto-common",
+ "dashmap",
+ "data-encoding",
+ "derive-where",
+ "derive_more",
+ "digest 0.10.7",
+ "ecdsa",
+ "either",
+ "elliptic-curve",
+ "errno",
+ "fastrand",
+ "fixed-map",
+ "foldhash 0.1.5",
+ "form_urlencoded",
+ "futures",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-timer",
+ "futures-util",
+ "generic-array",
+ "getrandom 0.2.17",
+ "hashbrown 0.14.5",
+ "hashbrown 0.15.5",
+ "hashbrown 0.16.1",
+ "hyper 1.9.0",
+ "hyper-rustls 0.27.7",
+ "hyper-util",
+ "indexmap 2.13.0",
+ "itertools 0.13.0",
+ "itertools 0.14.0",
+ "jsonrpsee-core",
+ "k256",
+ "libc",
+ "libz-sys",
+ "linux-raw-sys 0.12.1",
+ "lock_api",
+ "log",
+ "memchr",
+ "miniz_oxide",
+ "mio",
+ "nix",
+ "nom",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "nybbles",
+ "once_cell",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "parity-scale-codec",
+ "parking_lot",
+ "percent-encoding",
+ "portable-atomic",
+ "ppv-lite86",
+ "prettyplease",
+ "proc-macro2",
+ "proptest",
+ "quote",
+ "rand 0.8.5",
+ "rand 0.9.2",
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "reqwest 0.12.28",
+ "reth-chain-state",
+ "reth-chainspec",
+ "reth-codecs",
+ "reth-consensus",
+ "reth-db",
+ "reth-db-api",
+ "reth-db-models",
+ "reth-discv4",
+ "reth-downloaders",
+ "reth-engine-tree",
+ "reth-ethereum-engine-primitives",
+ "reth-ethereum-forks",
+ "reth-ethereum-primitives",
+ "reth-evm",
+ "reth-evm-ethereum",
+ "reth-execution-types",
+ "reth-metrics",
+ "reth-network",
+ "reth-network-p2p",
+ "reth-network-peers",
+ "reth-network-types",
+ "reth-nippy-jar",
+ "reth-node-builder",
+ "reth-payload-builder",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-prune-types",
+ "reth-revm",
+ "reth-stages",
+ "reth-stages-api",
+ "reth-stages-types",
+ "reth-static-file-types",
+ "reth-storage-api",
+ "reth-storage-errors",
+ "reth-tasks",
+ "reth-tracing",
+ "reth-transaction-pool",
+ "reth-trie",
+ "reth-trie-common",
+ "reth-trie-db",
+ "reth-trie-parallel",
+ "reth-trie-sparse",
+ "revm",
+ "revm-bytecode",
+ "revm-context",
+ "revm-context-interface",
+ "revm-handler",
+ "revm-inspector",
+ "revm-interpreter",
+ "revm-precompile",
+ "revm-primitives",
+ "revm-state",
+ "ring",
+ "ripemd",
+ "ruint",
+ "rust_decimal",
+ "rustc-hash",
+ "rustix 1.1.4",
+ "rustls 0.23.37",
+ "rustls-webpki 0.103.10",
+ "sec1",
+ "security-framework-sys",
+ "semver 1.0.27",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "serde_with",
+ "sha1",
+ "sha2",
+ "sha3",
+ "slab",
+ "smallvec",
+ "socket2 0.5.10",
+ "socket2 0.6.3",
+ "spki",
+ "sqlx-core",
+ "sqlx-sqlite",
+ "strum 0.27.2",
+ "syn 2.0.117",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-stream",
+ "tokio-util",
+ "toml_parser",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+ "tracing-subscriber 0.3.23",
+ "url",
+ "winnow 0.7.15",
+ "winnow 1.0.1",
+ "zerocopy",
+ "zeroize",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14726,14 +14948,20 @@ dependencies = [
  "clap",
  "color-eyre",
  "eyre",
+ "glob",
  "irys-testing-utils",
+ "irys-types",
  "nextest-monitor",
+ "regex",
  "rstest",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber 0.3.23",
+ "workspace-hack",
  "xshell",
 ]
 

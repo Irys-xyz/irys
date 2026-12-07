@@ -45,7 +45,6 @@ use irys_types::{
 use irys_vdf::state::VdfStateReadonly;
 use ledger_expiry::LedgerExpiryBalanceDelta;
 use nodit::interval::ii;
-use openssl::sha;
 use reth::{
     api::{ConsensusEngineHandle, NodeTypes, PayloadKind},
     core::primitives::SealedBlock,
@@ -175,7 +174,7 @@ fn assemble_poa(
         }
     };
     let poa_chunk = Base64(solution.chunk.clone());
-    let poa_chunk_hash = H256(sha::sha256(&poa_chunk.0));
+    let poa_chunk_hash = H256(irys_types::hash_sha256(&poa_chunk.0));
     let poa = PoaData {
         tx_path: tx_path.map(Base64),
         data_path: solution.data_path.clone().map(Base64),
@@ -543,6 +542,9 @@ pub struct BlockProducerInner {
     pub chunk_ingress_state: ChunkIngressState,
     /// Consecutive PoA drops caused by a tx-path derive. Reset when a PoA is built.
     pub tx_path_fail_streak: std::sync::atomic::AtomicU32,
+    /// Hash-keyed cache of historical recall-range step windows shared across
+    /// solutions so Fission-era geometry checks avoid re-walking MDBX headers.
+    pub recall_window_cache: Arc<crate::block_validation::RecallWindowCache>,
 }
 
 /// Event emitted on epoch blocks to refund Unpledge commitments (fee charged at inclusion; value refunded at epoch).
@@ -963,86 +965,19 @@ pub trait BlockProdStrategy {
         }
     }
 
-    /// A solution read with stale sampling geometry (a miner that has not yet
-    /// adopted the parent epoch's resize) must not be sealed. Every rejection
-    /// is logged: a silent drop hides a miner stuck on the old geometry.
-    fn solution_fits_partition_geometry(
+    async fn capture_post_parent_steps(
         &self,
-        solution: &SolutionContext,
         prev_block_header: &IrysBlockHeader,
-    ) -> eyre::Result<bool> {
-        let consensus_context = {
-            let tree = self.inner().block_tree_guard.read();
-            tree.get_epoch_snapshot(&prev_block_header.block_hash)
-                .ok_or_else(|| {
-                    eyre!(
-                        "parent epoch snapshot missing for {}",
-                        prev_block_header.block_hash
-                    )
-                })?
-                .consensus_context()
-        };
-        if !consensus_context.resize_configured() {
-            return Ok(true);
-        }
-        let geometry = consensus_context.geometry();
-        let origin = geometry.sampling_origin;
-        if solution.vdf_step < origin
-            || u64::from(solution.chunk_offset) >= geometry.partition_chunks
-        {
-            warn!(
-                solution.vdf_step = solution.vdf_step,
-                solution.chunk_offset = solution.chunk_offset,
-                geometry.sampling_origin = origin,
-                geometry.partition_chunks = geometry.partition_chunks,
-                "dropping solution outside the active partition geometry"
-            );
-            return Ok(false);
-        }
-        let count = geometry.recall_ranges();
-        let start =
-            irys_efficient_sampling::reset_step_from_origin(solution.vdf_step, count, origin)?;
-        let mut seeds = if start < solution.vdf_step {
-            match self
-                .inner()
-                .vdf_steps_guard
-                .get_steps(ii(start, solution.vdf_step - 1))
-            {
-                Ok(seeds) => seeds,
-                // A gap in the local seed buffer says nothing about the
-                // solution; drop it rather than abort production.
-                Err(err) => {
-                    warn!(
-                        solution.vdf_step = solution.vdf_step,
-                        window.start = start,
-                        "recall-range window unavailable; dropping solution: {err:?}"
-                    );
-                    return Ok(false);
-                }
-            }
-        } else {
-            H256List::new()
-        };
-        seeds.push(solution.seed.0);
-        let expected = irys_efficient_sampling::get_recall_range(
-            usize::try_from(count).map_err(|_| eyre!("recall range count exceeds usize"))?,
-            &seeds,
-            &solution.partition_hash,
-        )?;
-        let expected =
-            u64::try_from(expected).map_err(|_| eyre!("recall range index exceeds u64"))?;
-        let actual = u64::from(solution.chunk_offset) / geometry.recall_chunks;
-        if actual != expected {
-            warn!(
-                solution.vdf_step = solution.vdf_step,
-                solution.chunk_offset = solution.chunk_offset,
-                recall_range.expected = expected,
-                recall_range.actual = actual,
-                "dropping solution from the wrong recall range for the active geometry"
-            );
-            return Ok(false);
-        }
-        Ok(true)
+        solution: &SolutionContext,
+    ) -> Result<Option<H256List>, BlockProductionError> {
+        let inner = self.inner();
+        capture_post_parent_steps_from_state(
+            &inner.vdf_steps_guard,
+            &inner.config.vdf,
+            prev_block_header,
+            solution,
+        )
+        .await
     }
 
     /// Core block production logic that can be used for both initial production and rebuilds.
@@ -1120,11 +1055,29 @@ pub trait BlockProdStrategy {
             return Ok(None);
         }
 
+        // Capture the post-parent VDF suffix once before geometry check and
+        // Reth payload build, verifying `solution.seed` still matches the buffer.
+        let Some(captured_post_parent_steps) = self
+            .capture_post_parent_steps(&prev_block_header, solution)
+            .await?
+        else {
+            return Ok(None);
+        };
+
         // After Fission the parent epoch's geometry decides which recall range
         // the solution may come from. Checked before the Reth payload is built.
-        if !self
-            .solution_fits_partition_geometry(solution, &prev_block_header)
-            .map_err(BlockProductionError::recoverable("partition_geometry"))?
+        let inner = self.inner();
+        if !check_solution_fits_partition_geometry(
+            solution,
+            &prev_block_header,
+            &parent_epoch_snapshot,
+            &inner.block_tree_guard,
+            &inner.db,
+            &captured_post_parent_steps,
+            &inner.recall_window_cache,
+        )
+        .await
+        .map_err(BlockProductionError::recoverable("partition_geometry"))?
         {
             return Ok(None);
         }
@@ -1211,6 +1164,7 @@ pub trait BlockProdStrategy {
                 &prev_block_ema_snapshot,
                 final_treasury,
                 reward_address,
+                captured_post_parent_steps,
             )
             .await?;
 
@@ -1713,6 +1667,7 @@ pub trait BlockProdStrategy {
         perv_block_ema_snapshot: &EmaSnapshot,
         final_treasury: U256,
         reward_address: IrysAddress,
+        captured_post_parent_steps: H256List,
     ) -> Result<Option<(Arc<IrysSealedBlock>, Option<AdjustmentStats>)>, BlockProductionError> {
         let prev_block_hash = prev_block_header.block_hash;
         let block_height = prev_block_header.height + 1;
@@ -1771,23 +1726,17 @@ pub trait BlockProdStrategy {
             return Ok(None);
         };
 
-        let mut steps = if prev_block_header.vdf_limiter_info.global_step_number + 1
-            > solution.vdf_step - 1
-        {
-            H256List::new()
-        } else {
-            self.inner().vdf_steps_guard.get_steps(ii(prev_block_header.vdf_limiter_info.global_step_number + 1, solution.vdf_step - 1))
-                .map_err(|e| eyre!("VDF step range {} unavailable while producing block {}, reason: {:?}, aborting", solution.vdf_step, &block_height, e))
-                // The VDF state keeps a bounded window of steps and can be
-                // re-anchored, so a missing range is not proof of a local bug.
-                .map_err(BlockProductionError::recoverable("vdf_steps_unavailable"))?
-        };
+        let mut steps = captured_post_parent_steps;
         steps.push(solution.seed.0);
 
         // From here on each step is a local computation over inputs already in
         // hand, so a failure repeats on every attempt.
         let ema_calculation = self
-            .get_ema_price(prev_block_header, perv_block_ema_snapshot)
+            .get_ema_price(
+                prev_block_header,
+                perv_block_ema_snapshot,
+                current_timestamp,
+            )
             .await
             .map_err(BlockProductionError::irrecoverable)?;
 
@@ -1994,9 +1943,9 @@ pub trait BlockProdStrategy {
             .map_err(BlockProductionError::irrecoverable)?;
 
         // Build BlockTransactions from the mempool bundle.
-        // Clear internal metadata (promoted_height, included_height) so block
-        // contents match wire format — metadata is mempool-internal state and
-        // must not leak into produced blocks.
+        // Clear internal metadata (promoted_height, included_height) on both data
+        // and commitment txs so block contents match wire format — metadata is
+        // mempool-internal state and must not leak into produced blocks.
         let mut all_data_txs = Vec::new();
         all_data_txs.extend(mempool_bundle.submit_txs);
         all_data_txs.extend(mempool_bundle.one_year_txs);
@@ -2005,10 +1954,14 @@ pub trait BlockProdStrategy {
         for tx in &mut all_data_txs {
             *tx.metadata_mut() = Default::default();
         }
+        let mut commitment_txs = mempool_bundle.commitment_txs;
+        for tx in &mut commitment_txs {
+            *tx.metadata_mut() = Default::default();
+        }
 
         let block_body = BlockBody {
             block_hash: irys_block.block_hash,
-            commitment_transactions: mempool_bundle.commitment_txs,
+            commitment_transactions: commitment_txs,
             data_transactions: all_data_txs,
         };
 
@@ -2130,6 +2083,7 @@ pub trait BlockProdStrategy {
         &self,
         parent_block: &IrysBlockHeader,
         parent_block_ema_snapshot: &EmaSnapshot,
+        block_timestamp: UnixTimestampMs,
     ) -> eyre::Result<ExponentialMarketAvgCalculation> {
         let oracle_irys_price = match self.inner().price_oracle.current_snapshot() {
             Ok((fresh_price, oracle_updated_at)) => choose_oracle_price(
@@ -2149,11 +2103,17 @@ pub trait BlockProdStrategy {
             }
         };
 
+        // The rules of the block being produced, which can be on the other side
+        // of Delta activation from its parent.
+        let ema_rules = self
+            .inner()
+            .config
+            .consensus
+            .ema_rules_at(block_timestamp.to_secs());
         let ema_calculation = parent_block_ema_snapshot.calculate_ema_for_new_block(
             parent_block,
             oracle_irys_price,
-            self.inner().config.consensus.token_price_safe_range,
-            self.inner().config.consensus.ema.price_adjustment_interval,
+            &ema_rules,
         );
 
         Ok(ema_calculation)
@@ -2679,6 +2639,399 @@ pub fn calculate_chunks_added(txs: &[DataTransactionHeader], chunk_size: u64) ->
     });
 
     bytes_added / chunk_size
+}
+
+/// Capture post-parent VDF steps `[prev_last + 1 ..= solution.vdf_step - 1]`
+/// and verify both `vdf_steps_guard[solution.vdf_step] == solution.seed` and
+/// continuity from `prev_block_header.vdf_limiter_info.output` under one read
+/// lock. Returns `Ok(None)` if a tail rewrite/re-anchor or fork switch invalidated
+/// the solution. When `prev_last` aged past the retained window, reconstructs
+/// `(prev_last + 1)..stored_first` on a cancellable `spawn_blocking` worker and
+/// verifies continuity at the buffer seam.
+async fn capture_post_parent_steps_from_state(
+    vdf_steps_guard: &VdfStateReadonly,
+    vdf_config: &irys_types::VdfConfig,
+    prev_block_header: &IrysBlockHeader,
+    solution: &SolutionContext,
+) -> Result<Option<H256List>, BlockProductionError> {
+    struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let prev_last = prev_block_header.vdf_limiter_info.global_step_number;
+    let prev_output = prev_block_header.vdf_limiter_info.output;
+    let prev_seed = prev_block_header.vdf_limiter_info.seed;
+    let prev_next_seed = prev_block_header.vdf_limiter_info.next_seed;
+    let vdf_step = solution.vdf_step;
+    let block_height = prev_block_header.height + 1;
+    let unavailable = |e: eyre::Report| {
+        BlockProductionError::recoverable("vdf_steps_unavailable")(eyre!(
+            "VDF steps {}..={} unavailable for block {block_height}: {e:?}",
+            prev_last + 1,
+            vdf_step
+        ))
+    };
+
+    enum CapturePlan {
+        Fast(H256List),
+        Slow {
+            stored_first: u64,
+            buffered: H256List,
+            seam_expected: H256,
+        },
+    }
+
+    let plan = {
+        let guard = vdf_steps_guard.read();
+        let Some((stored_first, _)) = guard.stored_window_bounds() else {
+            return Err(unavailable(eyre!("VDF step buffer is empty")));
+        };
+        let current_seed = guard
+            .get_steps(ii(vdf_step, vdf_step))
+            .map_err(unavailable)?;
+        if current_seed.0.first().copied() != Some(solution.seed.0) {
+            warn!(
+                solution.vdf_step,
+                "Skipping stale solution: VDF buffer step no longer matches solution seed"
+            );
+            return Ok(None);
+        }
+        // Fast path: parent's output is still in the retained window (or parent
+        // is genesis at step 0 with step 1 retained). Verify `buffer[prev_last] ==
+        // prev_output` under the same lock so a fork switch cannot splice an old
+        // buffer suffix onto a new parent.
+        if (prev_last == 0 && stored_first == 1) || (prev_last > 0 && prev_last >= stored_first) {
+            if prev_last > 0 {
+                let buffered_prev = guard
+                    .get_steps(ii(prev_last, prev_last))
+                    .map_err(unavailable)?;
+                if buffered_prev.0.first().copied() != Some(prev_output) {
+                    warn!(
+                        prev_last,
+                        solution.vdf_step,
+                        "Skipping stale solution: VDF buffer disagrees with selected parent output"
+                    );
+                    return Ok(None);
+                }
+            }
+            let steps = if prev_last + 1 > vdf_step.saturating_sub(1) {
+                H256List::new()
+            } else {
+                guard
+                    .get_steps(ii(prev_last + 1, vdf_step - 1))
+                    .map_err(unavailable)?
+            };
+            CapturePlan::Fast(steps)
+        } else {
+            // Slow path: `prev_last < stored_first <= vdf_step` (either `prev_last`
+            // just aged out or a stalled tip aged past `2 * capacity`). Reconstruct
+            // `(prev_last + 1)..=stored_first` from `prev_output` and verify the seam.
+            let (buffered, seam_expected) = if stored_first < vdf_step {
+                let buffered = guard
+                    .get_steps(ii(stored_first, vdf_step - 1))
+                    .map_err(unavailable)?;
+                let seam = buffered.0[0];
+                (buffered, seam)
+            } else {
+                (H256List::new(), solution.seed.0)
+            };
+            CapturePlan::Slow {
+                stored_first,
+                buffered,
+                seam_expected,
+            }
+        }
+    };
+
+    let (stored_first, buffered, seam_expected) = match plan {
+        CapturePlan::Fast(steps) => {
+            let rf = vdf_config.reset_frequency as u64;
+            let first_boundary = if rf > 0 {
+                prev_last.max(1).div_ceil(rf).saturating_mul(rf)
+            } else {
+                u64::MAX
+            };
+            if first_boundary >= vdf_step {
+                return Ok(Some(steps));
+            }
+            // Verify each positive reset boundary in `[prev_last .. vdf_step)` folded
+            // the seed required by the selected parent and solution step.
+            let vdf_config = vdf_config.clone();
+            let solution_seed = solution.seed.0;
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+            let valid = tokio::task::spawn_blocking(move || {
+                verify_captured_boundary_seeds(
+                    &vdf_config,
+                    prev_last,
+                    prev_output,
+                    prev_seed,
+                    prev_next_seed,
+                    vdf_step,
+                    solution_seed,
+                    &steps.0,
+                    first_boundary,
+                    &cancel_flag,
+                )
+                .then_some(steps)
+            })
+            .await
+            .map_err(|e| unavailable(eyre!("VDF boundary verification task failed: {e}")))?;
+            if valid.is_none() {
+                warn!(
+                    prev_last,
+                    vdf_step,
+                    "Skipping stale solution: buffered reset boundary used wrong reset seed for selected parent"
+                );
+            }
+            return Ok(valid);
+        }
+        CapturePlan::Slow {
+            stored_first,
+            buffered,
+            seam_expected,
+        } => (stored_first, buffered, seam_expected),
+    };
+    let vdf_config = vdf_config.clone();
+    let solution_seed = solution.seed.0;
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let reconstructed = tokio::task::spawn_blocking(move || -> eyre::Result<Option<H256List>> {
+        let rf = vdf_config.reset_frequency as u64;
+        let mut running = prev_output;
+        let mut checkpoints = vec![H256::default(); vdf_config.num_checkpoints_in_vdf_step];
+        let prefix_len = usize::try_from(stored_first - (prev_last + 1))?;
+        let mut steps = Vec::with_capacity(prefix_len + buffered.0.len() + 1);
+        for step in (prev_last + 1)..=stored_first {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let prev_step = step - 1;
+            let reset_seed = if rf > 0 && prev_step > 0 && prev_step.is_multiple_of(rf) {
+                irys_vdf::vdf_utils::tip_child_reset_seed(
+                    prev_last,
+                    prev_seed,
+                    prev_next_seed,
+                    prev_step,
+                    vdf_step,
+                    rf,
+                )
+            } else {
+                H256::zero()
+            };
+            running = irys_vdf::compute_step_into(
+                &vdf_config,
+                step,
+                running,
+                reset_seed,
+                &mut checkpoints,
+            );
+            if step < stored_first {
+                steps.push(running);
+            }
+        }
+        if running != seam_expected {
+            return Ok(None);
+        }
+        steps.extend_from_slice(&buffered.0);
+        if rf > 0 {
+            let first_buffered_boundary = stored_first.div_ceil(rf).saturating_mul(rf);
+            if first_buffered_boundary < vdf_step
+                && !verify_captured_boundary_seeds(
+                    &vdf_config,
+                    prev_last,
+                    prev_output,
+                    prev_seed,
+                    prev_next_seed,
+                    vdf_step,
+                    solution_seed,
+                    &steps,
+                    first_buffered_boundary,
+                    &cancel_flag,
+                )
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(H256List(steps)))
+    })
+    .await
+    .map_err(|e| unavailable(eyre!("stalled-tip VDF reconstruction task failed: {e}")))?
+    .map_err(unavailable)?;
+
+    if reconstructed.is_none() {
+        warn!(
+            prev_last,
+            stored_first,
+            vdf_step,
+            "Skipping stale solution: reconstructed stalled-tip prefix disagreed at buffer seam"
+        );
+    }
+    Ok(reconstructed)
+}
+
+#[expect(clippy::too_many_arguments, reason = "boundary-seed check inputs")]
+fn verify_captured_boundary_seeds(
+    vdf_config: &irys_types::VdfConfig,
+    prev_last: u64,
+    prev_output: H256,
+    prev_seed: H256,
+    prev_next_seed: H256,
+    vdf_step: u64,
+    solution_seed: H256,
+    steps: &[H256],
+    first_boundary: u64,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let rf = vdf_config.reset_frequency as u64;
+    if rf == 0 {
+        return true;
+    }
+    let mut checkpoints = vec![H256::default(); vdf_config.num_checkpoints_in_vdf_step];
+    for boundary in (first_boundary..vdf_step).step_by(vdf_config.reset_frequency) {
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let raw_b = if boundary == prev_last {
+            prev_output
+        } else {
+            let Ok(idx) = usize::try_from(boundary - prev_last - 1) else {
+                return false;
+            };
+            let Some(&h) = steps.get(idx) else {
+                return false;
+            };
+            h
+        };
+        let post_b = if boundary + 1 == vdf_step {
+            solution_seed
+        } else {
+            let Ok(idx) = usize::try_from(boundary - prev_last) else {
+                return false;
+            };
+            let Some(&h) = steps.get(idx) else {
+                return false;
+            };
+            h
+        };
+        let expected_seed = irys_vdf::vdf_utils::tip_child_reset_seed(
+            prev_last,
+            prev_seed,
+            prev_next_seed,
+            boundary,
+            vdf_step,
+            rf,
+        );
+        if irys_vdf::compute_step_into(
+            vdf_config,
+            boundary + 1,
+            raw_b,
+            expected_seed,
+            &mut checkpoints,
+        ) != post_b
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Offloaded, hash-cached Fission partition-geometry recall check using the
+/// immutable `post_parent_steps` captured once before payload building.
+async fn check_solution_fits_partition_geometry(
+    solution: &SolutionContext,
+    prev_block_header: &IrysBlockHeader,
+    parent_epoch_snapshot: &EpochSnapshot,
+    block_tree_guard: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    post_parent_steps: &H256List,
+    recall_window_cache: &Arc<crate::block_validation::RecallWindowCache>,
+) -> eyre::Result<bool> {
+    let consensus_context = parent_epoch_snapshot.consensus_context();
+    if !consensus_context.resize_configured() {
+        return Ok(true);
+    }
+    let geometry = consensus_context.geometry();
+    if solution.vdf_step < geometry.sampling_origin
+        || u64::from(solution.chunk_offset) >= geometry.partition_chunks
+    {
+        warn!(
+            solution.vdf_step,
+            solution.chunk_offset, "dropping solution outside active partition geometry"
+        );
+        return Ok(false);
+    }
+    let count = geometry.recall_ranges();
+    let start = irys_efficient_sampling::reset_step_from_origin(
+        solution.vdf_step,
+        count,
+        geometry.sampling_origin,
+    )?;
+    let prev_last = prev_block_header.vdf_limiter_info.global_step_number;
+    let mut seeds = H256List::new();
+    if start < solution.vdf_step {
+        if start <= prev_last {
+            let (parent_owned, tree_guard, db_owned, cache_owned) = (
+                prev_block_header.clone(),
+                block_tree_guard.clone(),
+                db.clone(),
+                Arc::clone(recall_window_cache),
+            );
+            let hist_window = tokio::task::spawn_blocking(move || {
+                crate::block_validation::build_fork_local_step_window_arc(
+                    &parent_owned,
+                    start,
+                    &tree_guard,
+                    &db_owned,
+                    Some(cache_owned.as_ref()),
+                )
+            })
+            .await
+            .map_err(|e| eyre!("producer recall-range ancestry task failed: {e}"))?;
+            let Some(hist_window) = hist_window else {
+                warn!(
+                    solution.vdf_step,
+                    window.start = start,
+                    "recall-range ancestry window unavailable; dropping solution"
+                );
+                return Ok(false);
+            };
+            seeds.0.extend_from_slice(&hist_window.0);
+        }
+        let post_start = (prev_last + 1).max(start);
+        if post_start < solution.vdf_step {
+            let expected_len = usize::try_from(solution.vdf_step.saturating_sub(prev_last + 1))?;
+            if post_parent_steps.0.len() != expected_len {
+                warn!(
+                    solution.vdf_step,
+                    captured = post_parent_steps.0.len(),
+                    expected = expected_len,
+                    "captured post-parent VDF window mismatch; dropping solution"
+                );
+                return Ok(false);
+            }
+            let offset = usize::try_from(post_start - (prev_last + 1))?;
+            seeds.0.extend_from_slice(&post_parent_steps.0[offset..]);
+        }
+    }
+    seeds.push(solution.seed.0);
+    let expected = u64::try_from(irys_efficient_sampling::get_recall_range(
+        usize::try_from(count)?,
+        &seeds,
+        &solution.partition_hash,
+    )?)?;
+    let actual = u64::from(solution.chunk_offset) / geometry.recall_chunks;
+    if actual != expected {
+        warn!(
+            solution.vdf_step,
+            solution.chunk_offset, expected, actual, "dropping solution from wrong recall range"
+        );
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3295,5 +3648,221 @@ mod retry_tests {
             "{err:?}"
         );
         assert_eq!(strategy.attempts.load(Ordering::Relaxed), 5);
+    }
+
+    /// Producer VDF ancestry & post-parent capture scenarios:
+    /// 1. Under Fission geometry, historical steps `[start..=prev_last]` come from
+    ///    parent ancestry (cached via `RecallWindowCache`), not a poisoned buffer,
+    ///    and multi-step post-parent suffixes use the captured immutable slice.
+    /// 2. `capture_post_parent_steps_from_state` drops stale pre-rewrite solutions,
+    ///    reconstructs evicted stalled-tip prefixes across reset boundaries, rejects
+    ///    seam mismatches, and rejects retained-window parent-output mismatches.
+    #[tokio::test]
+    async fn producer_vdf_ancestry_and_post_parent_capture_scenarios() {
+        use super::{capture_post_parent_steps_from_state, check_solution_fits_partition_geometry};
+        use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+        use irys_domain::{
+            BlockTree, BlockTreeReadGuard, ChainState, CommitmentSnapshot, EpochSnapshot,
+        };
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
+        use irys_types::{
+            BlockBody, Config, ConsensusConfig, ConsensusOptions, H256, H256List, NodeConfig,
+            SealedBlock, UnixTimestamp, block_production::Seed, hardfork_config::Fission,
+        };
+        use nodit::interval::ii;
+        use std::sync::{Arc, RwLock, atomic::AtomicBool};
+
+        // 1. Fission partition-geometry ancestry + captured post-parent suffix.
+        let tmp = TempDirBuilder::new().prefix("producer-geom-").build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache")).unwrap();
+        let mut consensus = ConsensusConfig::testing();
+        consensus.num_chunks_in_partition = 40;
+        consensus.num_chunks_in_recall_range = 4;
+        consensus.hardforks.fission = Some(Fission::proposed(UnixTimestamp::from_secs(10)));
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus = ConsensusOptions::Custom(consensus.clone());
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.vdf_limiter_info.global_step_number = 0;
+        genesis.test_sign();
+
+        let (ancestry_1, ancestry_2, poison_1, step_3, step_4, part) = (
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            H256::repeat_byte(0xAA),
+            H256::repeat_byte(0x33),
+            H256::repeat_byte(0x44),
+            H256::repeat_byte(0x55),
+        );
+        let mut parent = IrysBlockHeader::new_mock_header();
+        parent.height = 1;
+        parent.previous_block_hash = genesis.block_hash;
+        parent.vdf_limiter_info.global_step_number = 2;
+        parent.vdf_limiter_info.steps = H256List(vec![ancestry_1, ancestry_2]);
+        parent.test_sign();
+
+        let epoch_snap = Arc::new(EpochSnapshot::new(genesis.clone(), vec![], &config));
+        let mut tree = BlockTree::new(&genesis, consensus);
+        let sealed = Arc::new(
+            SealedBlock::new(
+                parent.clone(),
+                BlockBody {
+                    block_hash: parent.block_hash,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        tree.add_common(
+            parent.block_hash,
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::clone(&epoch_snap),
+            EmaSnapshot::genesis(&genesis),
+            ChainState::Onchain,
+        )
+        .unwrap();
+        let tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let parent_epoch = tree_guard
+            .read()
+            .get_epoch_snapshot(&parent.block_hash)
+            .unwrap();
+        let geom = epoch_snap.consensus_context().geometry();
+        let count = usize::try_from(geom.recall_ranges()).unwrap();
+        let recall_of = |steps: Vec<H256>| {
+            irys_efficient_sampling::get_recall_range(count, &H256List(steps), &part).unwrap()
+        };
+        let ancestry_range = recall_of(vec![ancestry_1, ancestry_2, step_3]);
+        let poisoned_range = (0x10_u8..=0xFF)
+            .find_map(|b| {
+                let r = recall_of(vec![poison_1, H256::repeat_byte(b), step_3]);
+                (r != ancestry_range).then_some(r)
+            })
+            .expect("distinct poisoned range");
+        let cache = Arc::new(crate::block_validation::RecallWindowCache::new());
+        let make_sol = |vdf_step: u64, seed: H256, range_idx: usize| SolutionContext {
+            vdf_step,
+            seed: Seed(seed),
+            partition_hash: part,
+            chunk_offset: u32::try_from(range_idx as u64 * geom.recall_chunks).unwrap(),
+            ..SolutionContext::default()
+        };
+        let empty = H256List::new();
+        let fits = |sol: SolutionContext, suffix: H256List| {
+            let (parent, parent_epoch, tree_guard, db, cache) = (
+                parent.clone(),
+                Arc::clone(&parent_epoch),
+                tree_guard.clone(),
+                db.clone(),
+                Arc::clone(&cache),
+            );
+            async move {
+                check_solution_fits_partition_geometry(
+                    &sol,
+                    &parent,
+                    &parent_epoch,
+                    &tree_guard,
+                    &db,
+                    &suffix,
+                    &cache,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(fits(make_sol(3, step_3, ancestry_range), empty.clone()).await);
+        assert!(!fits(make_sol(3, step_3, poisoned_range), empty).await);
+        let step4_range = recall_of(vec![ancestry_1, ancestry_2, step_3, step_4]);
+        assert!(fits(make_sol(4, step_4, step4_range), H256List(vec![step_3])).await);
+
+        // 2. Post-parent step capture: stale drop, evicted-prefix reconstruction,
+        //    seam mismatch, and retained-window parent-output mismatch.
+        let mut nc = NodeConfig::testing();
+        let vdf = &mut nc.consensus.get_mut().vdf;
+        vdf.reset_frequency = 4;
+        vdf.sha_1s_difficulty = 4;
+        vdf.num_checkpoints_in_vdf_step = 4;
+        let vdf_cfg = Config::new_with_random_peer_id(nc).vdf.clone();
+
+        let (tip_seed, tip_next_seed, tip_output) = (
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            H256::repeat_byte(0x01),
+        );
+        let mut cap_parent = IrysBlockHeader::new_mock_header();
+        cap_parent.height = 1;
+        cap_parent.vdf_limiter_info.global_step_number = 1;
+        cap_parent.vdf_limiter_info.output = tip_output;
+        cap_parent.vdf_limiter_info.seed = tip_seed;
+        cap_parent.vdf_limiter_info.next_seed = tip_next_seed;
+
+        // capacity=3 (`2 * capacity = 6`) evicts steps 2..=6 by step 12.
+        let mut state = irys_vdf::state::VdfState::new(3, 1, Arc::new(AtomicBool::new(false)));
+        state.store_step(Seed(tip_output), 1);
+        let mut running = tip_output;
+        let mut cps = vec![H256::default(); vdf_cfg.num_checkpoints_in_vdf_step];
+        let mut expected_steps = Vec::new();
+        for step in 2..=12_u64 {
+            running = irys_vdf::compute_step_into(&vdf_cfg, step, running, tip_next_seed, &mut cps);
+            expected_steps.push(running);
+            state.store_step(Seed(running), step);
+        }
+        let guard = irys_vdf::state::VdfStateReadonly::new(Arc::new(RwLock::new(state)));
+        assert!(guard.get_steps(ii(2, 11)).is_err());
+
+        let capture = |hdr: &IrysBlockHeader, sol: &SolutionContext| {
+            let (guard, vdf_cfg, hdr, sol) =
+                (guard.clone(), vdf_cfg.clone(), hdr.clone(), sol.clone());
+            async move {
+                capture_post_parent_steps_from_state(&guard, &vdf_cfg, &hdr, &sol)
+                    .await
+                    .unwrap()
+            }
+        };
+        let stale_sol = SolutionContext {
+            vdf_step: 12,
+            seed: Seed(H256::repeat_byte(0xFF)),
+            ..SolutionContext::default()
+        };
+        assert!(capture(&cap_parent, &stale_sol).await.is_none());
+
+        let valid_sol = SolutionContext {
+            vdf_step: 12,
+            seed: Seed(*expected_steps.last().unwrap()),
+            ..SolutionContext::default()
+        };
+        assert_eq!(
+            capture(&cap_parent, &valid_sol).await.unwrap().0,
+            expected_steps[..expected_steps.len() - 1]
+        );
+
+        let mut wrong_parent = cap_parent.clone();
+        wrong_parent.vdf_limiter_info.output = H256::repeat_byte(0x99);
+        assert!(capture(&wrong_parent, &valid_sol).await.is_none());
+
+        for prev_step in [10_u64, 11] {
+            let mut fork_parent = cap_parent.clone();
+            fork_parent.vdf_limiter_info.global_step_number = prev_step;
+            fork_parent.vdf_limiter_info.output = H256::repeat_byte(0xAA);
+            assert!(capture(&fork_parent, &valid_sol).await.is_none());
+        }
+
+        // Fast-path boundary-seed mismatch: parent at retained boundary 8 matches
+        // `buffer[8]` and `valid_sol` matches `buffer[12]`, but `next_seed = 0xCC`
+        // disagrees with `tip_next_seed` folded into `buffer[9]` -> must drop.
+        let mut boundary_parent = cap_parent.clone();
+        boundary_parent.vdf_limiter_info.global_step_number = 8;
+        boundary_parent.vdf_limiter_info.output = expected_steps[6];
+        boundary_parent.vdf_limiter_info.seed = tip_next_seed;
+        boundary_parent.vdf_limiter_info.next_seed = H256::repeat_byte(0xCC);
+        assert!(capture(&boundary_parent, &valid_sol).await.is_none());
+        // With the matching `next_seed`, the same retained-window capture succeeds.
+        boundary_parent.vdf_limiter_info.next_seed = tip_next_seed;
+        assert_eq!(
+            capture(&boundary_parent, &valid_sol).await.unwrap().0,
+            expected_steps[7..expected_steps.len() - 1]
+        );
     }
 }

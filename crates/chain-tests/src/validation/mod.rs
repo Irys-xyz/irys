@@ -1,5 +1,4 @@
 mod anchor_canonical_reorg;
-mod cascade_block_rejection;
 mod cascade_ledger_shape;
 mod cascade_submit_expiry_promotion;
 mod cascade_term_balance;
@@ -20,17 +19,12 @@ mod poa_cases;
 mod poa_ownership;
 mod promote_after_activation_straddle;
 mod promote_after_submit_expiry;
-mod publish_after_submit_expiry_filtered;
 mod reorg_submit_expiry;
-mod reward_address_coinbase;
 mod rocks_v1_data_poa;
 mod same_block_promotion;
 mod slow_path_submit_expiry;
-mod unpledge_partition;
-mod unstake_edge_cases;
 mod zero_oracle_price;
 
-use irys_types::DataTreeRoot;
 use std::sync::Arc;
 
 use crate::utils::{
@@ -38,7 +32,6 @@ use crate::utils::{
     read_block_from_state, solution_context,
 };
 use irys_actors::block_validation::ValidationError;
-use irys_actors::validation_service::ValidationServiceMessage;
 use irys_actors::{
     BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
     block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
@@ -50,15 +43,15 @@ use irys_actors::{
 use irys_chain::IrysNodeCtx;
 use irys_domain::BlockTreeReadGuard;
 use irys_types::{
-    BlockBody, CommitmentTransaction, DataTransaction, DataTransactionHeader,
-    DataTransactionHeaderV1, H256, H256List, IngressProofsList, IrysBlockHeader,
+    CommitmentTransaction, DataTransaction, DataTransactionHeader, DataTransactionHeaderV1,
+    DataTransactionLedger, H256, H256List, IngressProofsList, IrysBlockHeader,
     IrysTransactionCommon as _, NodeConfig, SealedBlock, SystemTransactionLedger, UnixTimestampMs,
 };
 use irys_types::{DataLedger, SendTraced as _, SystemLedger};
 
-/// Shared test-setup result used by both the §4b producer test and the §4c
-/// validator test. Both tests require the same config, two-node topology, and
-/// initial data-tx posting step; only what they do *after* the data block differs.
+/// Shared test-setup result used by the Submit/Publish expiry validation tests
+/// (`promote_after_submit_expiry.rs`). Sets up a two-node topology and initial
+/// Submit data-tx posting step.
 pub(super) struct ExpiryTestSetup {
     pub genesis_config: NodeConfig,
     pub genesis_node: IrysNodeTest<IrysNodeCtx>,
@@ -110,7 +103,7 @@ pub(super) async fn submit_expiry_two_node_setup(
         // both tests single-node on the promotion side.
         c.hardforks.frontier.number_of_ingress_proofs_total = 1;
         // Pin Cascade OFF. This is the precondition for the `refunded == expired`
-        // EXACT-equality assertion in `publish_after_submit_expiry_filtered.rs`:
+        // EXACT-equality assertion in `promote_after_submit_expiry.rs`:
         // pre-Cascade, Pipeline A's §4b drop set and Pipeline B's refund set are
         // identical. Under Cascade the §4b filter set is a strict SUPERSET of the
         // refund set (written-slot / last-write anchoring excludes rescued slots
@@ -204,15 +197,17 @@ pub(crate) async fn send_block_and_read_state(
 fn send_block_to_block_validation(
     node_ctx: &IrysNodeCtx,
     block: Arc<SealedBlock>,
-) -> Result<(), PreValidationError> {
+) -> eyre::Result<()> {
     node_ctx
         .service_senders
         .validation_service
-        .send_traced(ValidationServiceMessage::ValidateBlock {
-            block,
-            skip_vdf_validation: false,
-        })
-        .unwrap();
+        .send_traced(
+            irys_actors::validation_service::ValidationServiceMessage::ValidateBlock {
+                block,
+                skip_vdf_validation: false,
+            },
+        )
+        .map_err(|e| eyre::eyre!("failed to send block to validation service: {e}"))?;
     Ok(())
 }
 
@@ -278,655 +273,742 @@ impl BlockProdStrategy for EvilPublishStrategy {
     }
 }
 
-// This test creates a malicious block producer that includes a stake commitment with invalid value.
-// The assertion will fail (block will be discarded) because stake commitments must have exact stake_value
-// from the consensus config.
+struct EvilCommitmentsStrategy {
+    pub prod: ProductionStrategy,
+    pub commitments: Vec<CommitmentTransaction>,
+    pub bill: bool,
+}
+
+#[async_trait::async_trait]
+impl BlockProdStrategy for EvilCommitmentsStrategy {
+    fn inner(&self) -> &BlockProducerInner {
+        &self.prod.inner
+    }
+
+    async fn get_mempool_txs(
+        &self,
+        _prev_block_header: &IrysBlockHeader,
+        _block_timestamp: UnixTimestampMs,
+    ) -> Result<
+        irys_actors::block_producer::MempoolTxsBundle,
+        irys_actors::tx_selector::TxSelectorError,
+    > {
+        let commitments = self.commitments.clone();
+        Ok(irys_actors::block_producer::MempoolTxsBundle {
+            commitment_txs: commitments.clone(),
+            commitment_txs_to_bill: if self.bill { commitments } else { vec![] },
+            submit_txs: vec![],
+            one_year_txs: vec![],
+            thirty_day_txs: vec![],
+            publish_txs: PublishLedgerWithTxs {
+                txs: vec![],
+                proofs: None,
+                submit_start_offsets: vec![],
+            },
+            aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
+            commitment_refund_events: vec![],
+            unstake_refund_events: vec![],
+            epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+        })
+    }
+}
+
+/// Validates 12 commitment, ledger-metadata, direct-validation, and DB submit-inclusion
+/// rejections sequentially on a single `testing_with_epochs(4)` node:
+///  1. Invalid stake value (`CommitmentValueInvalid`)
+///  2. Stake fee below minimum (`CommitmentFeeInsufficient`)
+///  3. Invalid pledge value (`CommitmentValueInvalid`)
+///  4. Unpledge targeting unowned partition by a pledged miner (`UnpledgePartitionNotOwned`)
+///  5. Unpledge with corrupted refund value (`CommitmentValueInvalid`)
+///  6. Unstake while account has active pledges (`HasActivePledges`)
+///  7. Unstake for never-staked account (`Unstaked`)
+///  8. Term ledger metadata injected while Cascade inactive (`InvalidLedgerId`)
+///  9. Wrong commitment ordering (`[pledge, stake]` -> `CommitmentWrongOrder`)
+/// 10. Unpledge with invalid pledge count (`InvalidPledgeCount`)
+/// 11. Direct-to-`validation_service` block missing from `block_tree` (`ValidationCancelled(BlockMissing)`)
+/// 12. Publish tx whose DB `included_height > parent_height` (`PublishTxMissingPriorSubmit`)
+///     (Note: case 12 writes synthetic `MigratedBlockHashes` DB rows and must stay last.)
 #[test_log::test(tokio::test)]
-async fn block_invalid_stake_value_gets_rejected() -> eyre::Result<()> {
-    use irys_types::CommitmentTypeV2;
-    use irys_types::U256;
+async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<()> {
+    use irys_database::{
+        db::IrysDatabaseExt as _, db_index::set_data_tx_included_height, insert_tx_header,
+        tables::MigratedBlockHashes,
+    };
+    use irys_domain::CommitmentSnapshotStatus;
+    use irys_types::{CommitmentTypeV2, PledgeDataProvider as _, U256};
+    use reth_db::transaction::DbTxMut as _;
 
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub invalid_stake: CommitmentTransaction,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            let invalid_stake = self.invalid_stake.clone();
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![invalid_stake.clone()],
-                commitment_txs_to_bill: vec![invalid_stake],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Configure a test network with accelerated epochs
     let num_blocks_in_epoch = 4;
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     genesis_config.consensus.get_mut().chunk_size = 32;
+    genesis_config.consensus.get_mut().hardforks.cascade = None;
+    assert!(
+        genesis_config
+            .consensus_config()
+            .hardforks
+            .cascade
+            .is_none()
+    );
 
     let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    genesis_node.mine_block().await?;
-
-    // Create a pledge commitment with invalid value
-    let consensus_config = &genesis_node.node_ctx.config.consensus;
-    let mut invalid_pledge = CommitmentTransaction::new(consensus_config);
-    invalid_pledge.set_commitment_type(CommitmentTypeV2::Stake);
-    invalid_pledge.set_anchor(genesis_node.get_anchor().await?);
-    invalid_pledge.set_signer(genesis_config.signer().address());
-    invalid_pledge.set_fee(consensus_config.mempool.commitment_fee);
-    invalid_pledge.set_value(U256::from(1_000_000)); // Invalid!
-
-    // Sign the commitment
-    genesis_config
-        .signer()
-        .sign_commitment(&mut invalid_pledge)?;
-
-    // Create block with evil strategy
-    let block_prod_strategy = EvilBlockProdStrategy {
-        invalid_stake: invalid_pledge.clone(),
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Send block directly to block tree service for validation
-    // Note: We do NOT gossip the invalid commitment to mempool because mempool validation
-    // would reject it. We're testing block validation, not mempool validation.
-    let outcome = send_block_and_read_state(&genesis_node.node_ctx, block.clone(), false).await?;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::CommitmentValueInvalid { .. }),
-        "block with invalid stake value should be rejected",
-    );
-
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// A malicious block producer includes a stake commitment with a fee below the minimum commitment fee.
-// The block is rejected because block validation applies the same fee rule as mempool ingress.
-#[test_log::test(tokio::test)]
-async fn block_stake_fee_below_minimum_gets_rejected() -> eyre::Result<()> {
-    use irys_types::CommitmentTypeV2;
-
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub invalid_stake: CommitmentTransaction,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            let invalid_stake = self.invalid_stake.clone();
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![invalid_stake.clone()],
-                commitment_txs_to_bill: vec![invalid_stake],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Configure a test network with accelerated epochs
-    let num_blocks_in_epoch = 4;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
+    let evil_signer = genesis_config.new_random_signer();
+    let pledged_evil_signer = genesis_config.new_random_signer();
+    genesis_config.fund_genesis_accounts(vec![&test_signer, &evil_signer, &pledged_evil_signer]);
 
     let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
     genesis_node.mine_block().await?;
 
-    // Create a stake commitment with a fee below the minimum
     let consensus_config = &genesis_node.node_ctx.config.consensus;
-    let mut invalid_stake_commitment = CommitmentTransaction::new(consensus_config);
-    invalid_stake_commitment.set_commitment_type(CommitmentTypeV2::Stake);
-    invalid_stake_commitment.set_anchor(genesis_node.get_anchor().await?);
-    invalid_stake_commitment.set_signer(genesis_config.signer().address());
-    invalid_stake_commitment.set_fee(consensus_config.mempool.commitment_fee - 1); // Below minimum!
-    invalid_stake_commitment.set_value(consensus_config.stake_value.amount); // Valid value
+    let genesis_signer = genesis_node.cfg.signer();
+    let genesis_addr = genesis_signer.address();
 
-    // Sign the commitment
-    genesis_config
-        .signer()
-        .sign_commitment(&mut invalid_stake_commitment)?;
+    // Give `pledged_evil_signer` a real stake + pledge so case 4 exercises
+    // `UnpledgePartitionNotOwned` for an otherwise-eligible pledged miner.
+    {
+        let mut stake =
+            CommitmentTransaction::new_stake(consensus_config, genesis_node.get_anchor().await?);
+        pledged_evil_signer.sign_commitment(&mut stake)?;
+        genesis_node.post_commitment_tx(&stake).await?;
+        genesis_node
+            .wait_for_mempool(stake.id(), seconds_to_wait)
+            .await?;
 
-    // Create block with evil strategy
-    let block_prod_strategy = EvilBlockProdStrategy {
-        invalid_stake: invalid_stake_commitment.clone(),
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Send block directly to block tree service for validation
-    // Note: We do NOT gossip the invalid commitment to mempool because mempool validation
-    // would reject it. We're testing block validation, not mempool validation.
-    let outcome = send_block_and_read_state(&genesis_node.node_ctx, block.clone(), false).await?;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::CommitmentFeeInsufficient { .. }),
-        "block with stake fee below minimum should be rejected",
-    );
-
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// This test creates a malicious block producer that includes a pledge commitment with invalid value.
-// The assertion will fail (block will be discarded) because pledge commitments must have value
-// calculated using calculate_pledge_value_at_count().
-#[test_log::test(tokio::test)]
-async fn block_invalid_pledge_value_gets_rejected() -> eyre::Result<()> {
-    use irys_types::CommitmentTypeV2;
-    use irys_types::U256;
-
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub invalid_pledge: CommitmentTransaction,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            let invalid_pledge = self.invalid_pledge.clone();
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![invalid_pledge.clone()],
-                commitment_txs_to_bill: vec![invalid_pledge],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Configure a test network with accelerated epochs
-    let num_blocks_in_epoch = 4;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
+        let mut pledge = CommitmentTransaction::new_pledge(
+            consensus_config,
+            genesis_node.get_anchor().await?,
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            pledged_evil_signer.address(),
+        )
         .await;
-    genesis_node.mine_block().await?;
+        pledged_evil_signer.sign_commitment(&mut pledge)?;
+        genesis_node.post_commitment_tx(&pledge).await?;
+        genesis_node
+            .wait_for_mempool(pledge.id(), seconds_to_wait)
+            .await?;
 
-    // Create a pledge commitment with invalid value
-    let consensus_config = &genesis_node.node_ctx.config.consensus;
-    let pledge_count = 0;
-    let mut invalid_pledge = CommitmentTransaction::new(consensus_config);
-    invalid_pledge.set_commitment_type(CommitmentTypeV2::Pledge {
-        pledge_count_before_executing: pledge_count,
-    });
-    invalid_pledge.set_anchor(genesis_node.get_anchor().await?);
-    invalid_pledge.set_signer(genesis_config.signer().address());
-    invalid_pledge.set_fee(consensus_config.mempool.commitment_fee);
-    invalid_pledge.set_value(U256::from(1_000_000)); // Invalid! Should use calculate_pledge_value_at_count
-
-    // Sign the commitment
-    genesis_config
-        .signer()
-        .sign_commitment(&mut invalid_pledge)?;
-
-    // Create block with evil strategy
-    let block_prod_strategy = EvilBlockProdStrategy {
-        invalid_pledge: invalid_pledge.clone(),
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Send block directly to block tree service for validation
-    // Note: We do NOT gossip the invalid commitment to mempool because mempool validation
-    // would reject it. We're testing block validation, not mempool validation.
-    let outcome =
-        send_block_and_read_state(&genesis_node.node_ctx, Arc::clone(&block), false).await?;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::CommitmentValueInvalid { .. }),
-        "block with invalid pledge value should be rejected",
-    );
-
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// This test creates a malicious block producer that includes commitments in wrong order.
-// The assertion will fail (block will be discarded) because stake commitments must come before pledge commitments.
-#[test_log::test(tokio::test)]
-async fn block_wrong_commitment_order_gets_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub commitments: Vec<CommitmentTransaction>,
+        let _ = genesis_node.mine_until_next_epoch().await?;
+        let pledged_count = genesis_node
+            .node_ctx
+            .mempool_pledge_provider
+            .as_ref()
+            .pledge_count(pledged_evil_signer.address())
+            .await;
+        assert_eq!(
+            pledged_count, 1,
+            "pledged_evil_signer must hold 1 active pledge before case 4"
+        );
     }
 
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
+    // 1. Invalid stake value -> CommitmentValueInvalid
+    {
+        let mut invalid_stake = CommitmentTransaction::new(consensus_config);
+        invalid_stake.set_commitment_type(CommitmentTypeV2::Stake);
+        invalid_stake.set_anchor(genesis_node.get_anchor().await?);
+        invalid_stake.set_signer(genesis_addr);
+        invalid_stake.set_fee(consensus_config.mempool.commitment_fee);
+        invalid_stake.set_value(U256::from(1_000_000));
+        genesis_signer.sign_commitment(&mut invalid_stake)?;
 
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            let commitments = self.commitments.clone();
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: commitments.clone(),
-                commitment_txs_to_bill: commitments,
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Configure a test network with accelerated epochs
-    let num_blocks_in_epoch = 4;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    genesis_node.mine_block().await?;
-
-    // Create a stake commitment from an unstaked signer (the genesis miner is
-    // already staked, and a signer has at most one stake)
-    let consensus_config = &genesis_node.node_ctx.config.consensus;
-    let miner_address = genesis_config.signer().address();
-    let mut stake =
-        CommitmentTransaction::new_stake(consensus_config, genesis_node.get_anchor().await?);
-    stake.set_fee(consensus_config.mempool.commitment_fee * 2); // Higher fee
-    test_signer.sign_commitment(&mut stake)?;
-
-    // Create a pledge commitment
-    let _pledge_count = 0;
-    let mut pledge = CommitmentTransaction::new_pledge(
-        consensus_config,
-        genesis_node.get_anchor().await?,
-        genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
-        miner_address,
-    )
-    .await;
-    genesis_config.signer().sign_commitment(&mut pledge)?;
-
-    // Create block with commitments in WRONG order (pledge before stake)
-    let block_prod_strategy = EvilBlockProdStrategy {
-        commitments: vec![pledge.clone(), stake.clone()], // Wrong order!
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Manually set the commitment IDs in wrong order in the block
-    let mut header = (**block.header()).clone();
-    header.system_ledgers = vec![SystemTransactionLedger {
-        ledger_id: SystemLedger::Commitment as u32,
-        tx_ids: H256List(vec![pledge.id(), stake.id()]), // Wrong order!
-    }];
-    genesis_config.signer().sign_block_header(&mut header)?;
-
-    // Reconstruct SealedBlock with wrong header order
-    let mut tampered_body = block.to_block_body();
-    tampered_body.block_hash = header.block_hash;
-    let block = Arc::new(SealedBlock::new(header, tampered_body)?);
-
-    // Gossip both commitments to the node's mempool
-    gossip_commitment_to_node(&genesis_node, &pledge).await?;
-    gossip_commitment_to_node(&genesis_node, &stake).await?;
-
-    // Send block directly to block tree service for validation
-    let outcome = send_block_and_read_state(&genesis_node.node_ctx, block.clone(), false).await?;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::CommitmentWrongOrder { .. }),
-        "block with wrong commitment order should be rejected",
-    );
-
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// This test validates fee-based ordering for two Unstake commitments.
-// Creates 2 peers with assignments, unpledges all their partitions, mines to next
-// epoch to clear pledges. Each peer then creates an unstake with different fees.
-// The evil block swaps the order (low fee before high fee), violating the
-// canonical fee-descending ordering.
-#[test_log::test(tokio::test)]
-async fn spiky_heavy4_block_unstake_wrong_order_gets_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub commitments: Vec<CommitmentTransaction>,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            let commitments = self.commitments.clone();
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: commitments.clone(),
-                commitment_txs_to_bill: commitments,
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Setup network with short epochs
-    let num_blocks_in_epoch = 4;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    // Create and fund 2 peer signers BEFORE starting genesis node
-    let test_signer = genesis_config.new_random_signer();
-    let peer1_signer = genesis_config.new_random_signer();
-    let peer2_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer, &peer1_signer, &peer2_signer]);
-
-    // Start genesis node
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // Create 2 peers with assignments (both auto-stake and auto-pledge)
-    let peer1_node = genesis_node
-        .testing_peer_with_assignments(&peer1_signer)
-        .await?;
-    let peer2_node = genesis_node
-        .testing_peer_with_assignments(&peer2_signer)
-        .await?;
-
-    let consensus_config = &peer1_node.node_ctx.config.consensus;
-
-    // Unpledge all partitions for both peers
-    for (peer_node, peer_signer) in [(&peer1_node, &peer1_signer), (&peer2_node, &peer2_signer)] {
-        let partitions: Vec<_> = {
-            let sms = peer_node.node_ctx.storage_modules_guard.read();
-            sms.iter()
-                .filter_map(|sm| sm.partition_assignment())
-                .collect()
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![invalid_stake],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
         };
-        for assignment in &partitions {
-            let mut unpledge = CommitmentTransaction::new_unpledge(
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::CommitmentValueInvalid { .. }),
+            "block with invalid stake value should be rejected",
+        );
+    }
+
+    // 2. Stake fee below minimum -> CommitmentFeeInsufficient
+    {
+        let mut invalid_stake = CommitmentTransaction::new(consensus_config);
+        invalid_stake.set_commitment_type(CommitmentTypeV2::Stake);
+        invalid_stake.set_anchor(genesis_node.get_anchor().await?);
+        invalid_stake.set_signer(genesis_addr);
+        invalid_stake.set_fee(consensus_config.mempool.commitment_fee - 1);
+        invalid_stake.set_value(consensus_config.stake_value.amount);
+        genesis_signer.sign_commitment(&mut invalid_stake)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![invalid_stake],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::CommitmentFeeInsufficient { .. }),
+            "block with stake fee below minimum should be rejected",
+        );
+    }
+
+    // 3. Invalid pledge value -> CommitmentValueInvalid
+    {
+        let mut invalid_pledge = CommitmentTransaction::new(consensus_config);
+        invalid_pledge.set_commitment_type(CommitmentTypeV2::Pledge {
+            pledge_count_before_executing: 0,
+        });
+        invalid_pledge.set_anchor(genesis_node.get_anchor().await?);
+        invalid_pledge.set_signer(genesis_addr);
+        invalid_pledge.set_fee(consensus_config.mempool.commitment_fee);
+        invalid_pledge.set_value(U256::from(1_000_000));
+        genesis_signer.sign_commitment(&mut invalid_pledge)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![invalid_pledge],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::CommitmentValueInvalid { .. }),
+            "block with invalid pledge value should be rejected",
+        );
+    }
+
+    let genesis_assignments = genesis_node.get_partition_assignments(genesis_addr);
+    eyre::ensure!(
+        genesis_assignments.len() >= 3,
+        "genesis node must expose at least three partitions"
+    );
+
+    // 4. Unpledge partition not owned by an otherwise-eligible pledged miner -> UnpledgePartitionNotOwned
+    {
+        let stolen_partition_hash = genesis_assignments[0].partition_hash;
+        let mut invalid_unpledge = CommitmentTransaction::new_unpledge(
+            consensus_config,
+            genesis_node.get_anchor().await?,
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            pledged_evil_signer.address(),
+            stolen_partition_hash,
+        )
+        .await;
+        pledged_evil_signer.sign_commitment(&mut invalid_unpledge)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![invalid_unpledge.clone()],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("Block producer strategy returned no block"))?;
+
+        let _ = gossip_commitment_to_node(&genesis_node, &invalid_unpledge).await;
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::UnpledgePartitionNotOwned { .. }),
+            "genesis node should discard block with unpledge referencing unowned partition",
+        );
+    }
+
+    // 5. Unpledge with invalid refund value -> CommitmentValueInvalid
+    {
+        let mut unpledge_tx = CommitmentTransaction::new_unpledge(
+            consensus_config,
+            genesis_node.get_anchor().await?,
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            genesis_addr,
+            genesis_assignments[0].partition_hash,
+        )
+        .await;
+        unpledge_tx.set_value(unpledge_tx.value().saturating_add(U256::from(1_u64)));
+        genesis_signer.sign_commitment(&mut unpledge_tx)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![unpledge_tx],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("Block producer strategy returned no block"))?;
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::CommitmentValueInvalid { .. }),
+            "block containing invalid unpledge refund amount should be rejected",
+        );
+    }
+
+    // 6. Unstake with active pledges (shrunk 2 nodes -> 1 node) -> HasActivePledges
+    {
+        let pledge_count = genesis_node
+            .node_ctx
+            .mempool_pledge_provider
+            .as_ref()
+            .pledge_count(genesis_addr)
+            .await;
+        eyre::ensure!(
+            pledge_count > 0,
+            "genesis miner must have pledge_count > 0 for this test"
+        );
+        let mut invalid_unstake =
+            CommitmentTransaction::new_unstake(consensus_config, genesis_node.get_anchor().await?);
+        invalid_unstake.set_signer(genesis_addr);
+        genesis_signer.sign_commitment(&mut invalid_unstake)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![invalid_unstake.clone()],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("Block producer strategy returned no block"))?;
+        let _ = gossip_commitment_to_node(&genesis_node, &invalid_unstake).await;
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::CommitmentSnapshotRejected {
+                        status: CommitmentSnapshotStatus::HasActivePledges,
+                        ..
+                    }
+                )
+            },
+            "Expected CommitmentSnapshotRejected with HasActivePledges status",
+        );
+    }
+
+    // 7. Unstake for never-staked account -> Unstaked
+    {
+        let never_staked_addr = evil_signer.address();
+        let head_height = genesis_node.get_canonical_chain_height().await;
+        let head_block = genesis_node.get_block_by_height(head_height).await?;
+        let balance = genesis_node
+            .get_balance(never_staked_addr, head_block.evm_block_hash)
+            .await;
+        eyre::ensure!(
+            balance > U256::from(0_u64),
+            "user must have balance (was funded in genesis)"
+        );
+        let epoch_snapshot = genesis_node
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .canonical_epoch_snapshot();
+        eyre::ensure!(
+            !epoch_snapshot
+                .commitment_state
+                .stake_commitments
+                .contains_key(&never_staked_addr),
+            "user must not be staked (never submitted stake commitment)"
+        );
+
+        let mut invalid_unstake =
+            CommitmentTransaction::new_unstake(consensus_config, genesis_node.get_anchor().await?);
+        invalid_unstake.set_signer(never_staked_addr);
+        evil_signer.sign_commitment(&mut invalid_unstake)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![invalid_unstake.clone()],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("Block producer strategy returned no block"))?;
+        let _ = gossip_commitment_to_node(&genesis_node, &invalid_unstake).await;
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::CommitmentSnapshotRejected {
+                        status: CommitmentSnapshotStatus::Unstaked,
+                        ..
+                    }
+                )
+            },
+            "Expected CommitmentSnapshotRejected with Unstaked status",
+        );
+    }
+
+    // 8. Term ledger metadata injected while Cascade inactive -> PreValidationError::InvalidLedgerId
+    {
+        let block_prod_strategy = ProductionStrategy {
+            inner: genesis_node.node_ctx.block_producer_inner.clone(),
+        };
+        let (block, _, _) = block_prod_strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        assert_eq!(block.header().data_ledgers.len(), 2);
+
+        let mut header = (**block.header()).clone();
+        header.data_ledgers.push(DataTransactionLedger {
+            ledger_id: DataLedger::OneYear as u32,
+            tx_root: H256::zero(),
+            tx_ids: H256List::default(),
+            total_chunks: 0,
+            expires: Some(365),
+            proofs: None,
+            required_proof_count: None,
+        });
+        header.data_ledgers.push(DataTransactionLedger {
+            ledger_id: DataLedger::ThirtyDay as u32,
+            tx_root: H256::zero(),
+            tx_ids: H256List::default(),
+            total_chunks: 0,
+            expires: Some(30),
+            proofs: None,
+            required_proof_count: None,
+        });
+        genesis_signer.sign_block_header(&mut header)?;
+        let mut tampered_body = block.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let tampered_block = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
+
+        let block_discovery = BlockDiscoveryFacadeImpl::new(
+            genesis_node
+                .node_ctx
+                .service_senders
+                .block_discovery
+                .clone(),
+        );
+        let result = block_discovery.handle_block(tampered_block, false).await;
+        assert!(
+            matches!(
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::InvalidLedgerId { .. }
+                ))
+            ),
+            "block with OneYear/ThirtyDay ledgers should be rejected when Cascade is not active, got: {:?}",
+            result
+        );
+    }
+
+    // 9. Wrong commitment order ([pledge, stake]) -> CommitmentWrongOrder
+    {
+        let mut stake =
+            CommitmentTransaction::new_stake(consensus_config, genesis_node.get_anchor().await?);
+        stake.set_fee(consensus_config.mempool.commitment_fee * 2);
+        test_signer.sign_commitment(&mut stake)?;
+
+        let mut pledge = CommitmentTransaction::new_pledge(
+            consensus_config,
+            genesis_node.get_anchor().await?,
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            genesis_addr,
+        )
+        .await;
+        genesis_signer.sign_commitment(&mut pledge)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![pledge.clone(), stake.clone()],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+
+        let mut header = (**block.header()).clone();
+        header.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment as u32,
+            tx_ids: H256List(vec![pledge.id(), stake.id()]),
+        }];
+        genesis_signer.sign_block_header(&mut header)?;
+        let mut tampered_body = block.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let block = Arc::new(SealedBlock::new(header, tampered_body)?);
+
+        gossip_commitment_to_node(&genesis_node, &pledge).await?;
+        gossip_commitment_to_node(&genesis_node, &stake).await?;
+
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::CommitmentWrongOrder { .. }),
+            "block with wrong commitment order should be rejected",
+        );
+    }
+
+    // 10. Unpledge with invalid pledge count -> CommitmentSnapshotRejected(InvalidPledgeCount)
+    // (Run after pledge-dependent checks because gossiping count=3 unpledge updates mempool_pledge_provider.)
+    {
+        let anchor = genesis_node.get_anchor().await?;
+        let target_counts = [3_u64, 2, 4];
+        let mut unpledge_txs = Vec::with_capacity(target_counts.len());
+        for (idx, assignment) in genesis_assignments
+            .iter()
+            .take(target_counts.len())
+            .enumerate()
+        {
+            let mut tx = CommitmentTransaction::new_unpledge(
                 consensus_config,
-                peer_node.get_anchor().await?,
-                peer_node.node_ctx.mempool_pledge_provider.as_ref(),
-                peer_signer.address(),
+                anchor,
+                genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+                genesis_addr,
                 assignment.partition_hash,
             )
             .await;
-            peer_signer.sign_commitment(&mut unpledge)?;
-            genesis_node.post_commitment_tx(&unpledge).await?;
+            let count = target_counts[idx];
+            tx.set_commitment_type(CommitmentTypeV2::Unpledge {
+                pledge_count_before_executing: count,
+                partition_hash: assignment.partition_hash,
+            });
+            tx.set_value(CommitmentTransaction::calculate_pledge_value_at_count(
+                consensus_config,
+                count
+                    .checked_sub(1)
+                    .ok_or_else(|| eyre::eyre!("pledge count must be greater than zero"))?,
+            ));
+            genesis_signer.sign_commitment(&mut tx)?;
+            unpledge_txs.push(tx);
         }
+        for tx in &unpledge_txs {
+            let _ = gossip_commitment_to_node(&genesis_node, tx).await;
+        }
+        let strategy = EvilCommitmentsStrategy {
+            commitments: unpledge_txs,
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("Block producer strategy returned no block"))?;
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::CommitmentSnapshotRejected {
+                        status: CommitmentSnapshotStatus::InvalidPledgeCount,
+                        ..
+                    }
+                )
+            },
+            "block containing invalid unpledge count should be rejected",
+        );
     }
 
-    // Mine a block to include unpledges
-    genesis_node.mine_block().await?;
-
-    // Mine to next epoch to process unpledge refunds and clear pledges
-    genesis_node.mine_until_next_epoch().await?;
-
-    // Wait for epoch processing
-    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-    let base_fee = consensus_config.mempool.commitment_fee;
-
-    // Peer 1: Create unstake with HIGH fee (should come FIRST)
-    let mut unstake_high_fee =
-        CommitmentTransaction::new_unstake(consensus_config, peer1_node.get_anchor().await?);
-    unstake_high_fee.set_signer(peer1_signer.address());
-    unstake_high_fee.set_fee(base_fee * 2); // HIGH fee
-    peer1_signer.sign_commitment(&mut unstake_high_fee)?;
-
-    // Peer 2: Create unstake with LOW fee (should come SECOND)
-    let mut unstake_low_fee =
-        CommitmentTransaction::new_unstake(consensus_config, peer2_node.get_anchor().await?);
-    unstake_low_fee.set_signer(peer2_signer.address());
-    unstake_low_fee.set_fee(base_fee); // LOW fee
-    peer2_signer.sign_commitment(&mut unstake_low_fee)?;
-
-    // Create evil block with WRONG order: [low fee, high fee]
-    // Canonical order should be: [high fee, low fee]
-    // Genesis produces it: both peers unpledged every partition, so neither
-    // has a partition it may mine.
-    let block_prod_strategy = EvilBlockProdStrategy {
-        commitments: vec![unstake_low_fee.clone(), unstake_high_fee.clone()], // WRONG!
-        prod: ProductionStrategy {
+    // 11. Direct-to-`validation_service` block missing from `block_tree` -> ValidationCancelled(BlockMissing)
+    {
+        let strategy = ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
+        };
+        let (uninserted_block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("ProductionStrategy returned no block"))?;
 
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
+        let uninserted_hash = uninserted_block.header().block_hash;
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        let outcome = read_block_from_state(&genesis_node.node_ctx, &uninserted_hash, event_rx);
+        send_block_to_block_validation(&genesis_node.node_ctx, uninserted_block)?;
+        let outcome = outcome.await;
+        assert_validation_error(
+            outcome,
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::ValidationCancelled {
+                        reason: irys_actors::block_validation::ValidationCancelReason::BlockMissing
+                    }
+                )
+            },
+            "block sent directly to validation_service without entering block_tree should cancel with BlockMissing",
+        );
+    }
 
-    // Manually override commitment order in block
-    let mut header = (**block.header()).clone();
-    header.system_ledgers = vec![SystemTransactionLedger {
-        ledger_id: SystemLedger::Commitment as u32,
-        tx_ids: H256List(vec![unstake_low_fee.id(), unstake_high_fee.id()]), // WRONG order!
-    }];
-    genesis_config.signer().sign_block_header(&mut header)?;
+    // 12. Publish tx whose DB submit inclusion height exceeds parent height -> PublishTxMissingPriorSubmit
+    // (Writes synthetic MigratedBlockHashes DB rows, so this case must stay last.)
+    {
+        struct EvilPublishOneProofStrategy {
+            pub prod: ProductionStrategy,
+            pub publish_tx: DataTransactionHeader,
+            pub proofs: IngressProofsList,
+        }
 
-    let mut tampered_body = block.to_block_body();
-    tampered_body.block_hash = header.block_hash;
-    let block = Arc::new(SealedBlock::new(header, tampered_body)?);
+        #[async_trait::async_trait]
+        impl BlockProdStrategy for EvilPublishOneProofStrategy {
+            fn inner(&self) -> &BlockProducerInner {
+                &self.prod.inner
+            }
+            async fn get_mempool_txs(
+                &self,
+                prev_block_header: &IrysBlockHeader,
+                _block_timestamp: UnixTimestampMs,
+            ) -> Result<
+                irys_actors::block_producer::MempoolTxsBundle,
+                irys_actors::tx_selector::TxSelectorError,
+            > {
+                Ok(irys_actors::block_producer::MempoolTxsBundle {
+                    commitment_txs: vec![],
+                    commitment_txs_to_bill: vec![],
+                    submit_txs: vec![],
+                    one_year_txs: vec![],
+                    thirty_day_txs: vec![],
+                    publish_txs: PublishLedgerWithTxs {
+                        txs: vec![self.publish_tx.clone()],
+                        proofs: Some(self.proofs.clone()),
+                        submit_start_offsets: vec![0],
+                    },
+                    aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
+                    commitment_refund_events: vec![],
+                    unstake_refund_events: vec![],
+                    epoch_snapshot: self
+                        .inner()
+                        .block_tree_guard
+                        .read()
+                        .get_epoch_snapshot(&prev_block_header.block_hash)
+                        .expect("forged producer parent must have an epoch snapshot"),
+                })
+            }
+        }
 
-    // Gossip both commitments to genesis node
-    gossip_commitment_to_node(&genesis_node, &unstake_low_fee).await?;
-    gossip_commitment_to_node(&genesis_node, &unstake_high_fee).await?;
+        let mut fake_tx =
+            DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
+                tx: DataTransactionHeaderV1::new(consensus_config),
+                metadata: Default::default(),
+            });
+        // The Publish ledger decoder needs one proof group per commitment, so
+        // the tx carries a real data root and a whole-tx proof.
+        let data = vec![0_u8; 32];
+        let anchor = genesis_node.get_anchor().await?;
+        fake_tx.data_size = data.len() as u64;
+        fake_tx.data_tree_root = genesis_signer
+            .create_transaction(data.clone(), anchor)?
+            .header
+            .data_tree_root;
+        fake_tx.perm_fee = Some(U256::from(1_000).into());
+        fake_tx.anchor = anchor;
+        let fake_tx = fake_tx.sign(&genesis_signer)?;
+        let fake_tx_id = fake_tx.id();
+        let proof = irys_types::ingress::generate_ingress_proof(
+            &genesis_signer,
+            fake_tx.data_tree_root,
+            fake_tx.data_size,
+            0,
+            1,
+            std::iter::once(Ok(data.as_slice())),
+            consensus_config.chain_id,
+            anchor,
+        )?;
 
-    // Validate the malicious block on genesis node
-    let outcome = send_block_and_read_state(&genesis_node.node_ctx, block.clone(), false).await?;
-    assert_validation_error(
-        outcome,
-        |e| matches!(e, ValidationError::CommitmentWrongOrder { .. }),
-        "block with unstakes in wrong fee order should be rejected",
-    );
+        let fake_block_hash = H256::random();
+        genesis_node.node_ctx.db.update_eyre(|tx| {
+            insert_tx_header(tx, &fake_tx)?;
+            set_data_tx_included_height(tx, &fake_tx_id, 100)?;
+            tx.put::<MigratedBlockHashes>(100, fake_block_hash)?;
+            Ok(())
+        })?;
 
-    peer1_node.stop().await;
-    peer2_node.stop().await;
+        let strategy = EvilPublishOneProofStrategy {
+            publish_tx: fake_tx,
+            proofs: IngressProofsList(vec![proof]),
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, true).await?;
+        assert_validation_error(
+            outcome,
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::PreValidation(
+                        PreValidationError::PublishTxMissingPriorSubmit { .. }
+                    )
+                )
+            },
+            "publish tx with DB submit inclusion beyond parent height should be rejected",
+        );
+    }
+
     genesis_node.stop().await;
-
     Ok(())
 }
 
-// This test creates a malicious block producer that includes wrong commitments in an epoch block.
-// The assertion will fail (block will be discarded) because epoch blocks must contain exactly
-// the commitments from the parent's snapshot.
+/// Validates all three epoch-block commitment-snapshot mismatch rejections
+/// (`PreValidationError::InvalidEpochSnapshot`) on one `testing_with_epochs(2)` node:
+///  1. Missing expected commitment (`vec![]`)
+///  2. Extra unpledge not included in the epoch (`vec![legitimate_unpledge, extra_unpledge]`)
+///  3. Wrong commitment not in the snapshot (`vec![wrong_stake]`)
 #[test_log::test(tokio::test)]
-async fn block_epoch_commitment_mismatch_gets_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub wrong_commitment: CommitmentTransaction,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![self.wrong_commitment.clone()],
-                commitment_txs_to_bill: vec![],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Configure a test network with 2 blocks per epoch so we can quickly reach epoch blocks
+async fn block_epoch_snapshot_mismatch_gets_rejected() -> eyre::Result<()> {
     let num_blocks_in_epoch = 2;
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
@@ -939,86 +1021,189 @@ async fn block_epoch_commitment_mismatch_gets_rejected() -> eyre::Result<()> {
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
 
-    // Create a different commitment that's NOT in the snapshot
-    let consensus_config = &genesis_node.node_ctx.config.consensus;
-    let mut wrong_commitment =
-        CommitmentTransaction::new_stake(consensus_config, genesis_node.get_anchor().await?);
-    wrong_commitment.set_signer(test_signer.address());
-    test_signer.sign_commitment(&mut wrong_commitment)?;
-    genesis_node.mine_block().await?;
-
-    // Now mine block 2 (epoch block) with wrong commitment
-    let block_prod_strategy = EvilBlockProdStrategy {
-        wrong_commitment: wrong_commitment.clone(),
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adj_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Ensure this is an epoch block
-    assert_eq!(
-        block.header().height % num_blocks_in_epoch as u64,
-        0,
-        "Block must be an epoch block"
+    let genesis_signer = genesis_node.cfg.signer();
+    let genesis_addr = genesis_signer.address();
+    let assignments = genesis_node.get_partition_assignments(genesis_addr);
+    eyre::ensure!(
+        assignments.len() >= 2,
+        "genesis node must expose at least two partitions for epoch snapshot mismatch test"
     );
 
-    // Send block directly to block tree service for validation
-    let err = send_block_to_block_tree(&genesis_node.node_ctx, block.clone(), false)
-        .await
-        .expect_err("block with wrong commitment should be rejected");
+    let consensus = &genesis_node.node_ctx.config.consensus;
+    let mut legitimate_unpledge = CommitmentTransaction::new_unpledge(
+        consensus,
+        genesis_node.get_anchor().await?,
+        genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+        genesis_addr,
+        assignments[0].partition_hash,
+    )
+    .await;
+    genesis_signer.sign_commitment(&mut legitimate_unpledge)?;
 
-    let err = err.downcast::<PreValidationError>()?;
-    assert!(matches!(
-        err,
-        PreValidationError::InvalidEpochSnapshot { .. }
-    ));
+    genesis_node
+        .post_commitment_tx(&legitimate_unpledge)
+        .await?;
+    genesis_node
+        .wait_for_mempool(legitimate_unpledge.id(), seconds_to_wait)
+        .await?;
+    let inclusion_block = genesis_node.mine_block().await?;
+    assert_ne!(
+        inclusion_block.height % num_blocks_in_epoch as u64,
+        0,
+        "Inclusion block must not be an epoch block"
+    );
+
+    // 1. Missing expected commitment (`vec![]`) -> InvalidEpochSnapshot
+    {
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![],
+            bill: false,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        assert_eq!(
+            block.header().height % num_blocks_in_epoch as u64,
+            0,
+            "Block must be an epoch block"
+        );
+        let err = send_block_to_block_tree(&genesis_node.node_ctx, block, false)
+            .await
+            .expect_err("block with missing commitments should be rejected");
+        let err = err.downcast::<PreValidationError>()?;
+        assert!(matches!(
+            err,
+            PreValidationError::InvalidEpochSnapshot { .. }
+        ));
+    }
+
+    // 2. Extra unpledge (`vec![legitimate_unpledge, extra_unpledge]`) -> InvalidEpochSnapshot
+    {
+        let mut extra_unpledge = CommitmentTransaction::new_unpledge(
+            consensus,
+            genesis_node.get_anchor().await?,
+            genesis_node.node_ctx.mempool_pledge_provider.as_ref(),
+            genesis_addr,
+            assignments[1].partition_hash,
+        )
+        .await;
+        genesis_signer.sign_commitment(&mut extra_unpledge)?;
+        let _ = gossip_commitment_to_node(&genesis_node, &extra_unpledge).await;
+
+        let mut commitments = vec![legitimate_unpledge, extra_unpledge];
+        commitments.sort();
+        let strategy = EvilCommitmentsStrategy {
+            commitments,
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .ok_or_else(|| eyre::eyre!("Block producer strategy returned no block"))?;
+        assert_eq!(
+            block.header().height % num_blocks_in_epoch as u64,
+            0,
+            "Malicious block must be at epoch boundary"
+        );
+        let err = send_block_to_block_tree(&genesis_node.node_ctx, block, false)
+            .await
+            .expect_err("epoch block with extra unpledge should be rejected");
+        let err = err
+            .downcast::<PreValidationError>()
+            .expect("should be PreValidationError");
+        assert!(
+            matches!(err, PreValidationError::InvalidEpochSnapshot { .. }),
+            "epoch block with extra unpledge should be rejected during pre-validation, got: {:?}",
+            err
+        );
+    }
+
+    // 3. Wrong commitment (`vec![wrong_stake]`) -> InvalidEpochSnapshot
+    {
+        let mut wrong_commitment =
+            CommitmentTransaction::new_stake(consensus, genesis_node.get_anchor().await?);
+        wrong_commitment.set_signer(test_signer.address());
+        test_signer.sign_commitment(&mut wrong_commitment)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![wrong_commitment],
+            bill: false,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        assert_eq!(
+            block.header().height % num_blocks_in_epoch as u64,
+            0,
+            "Block must be an epoch block"
+        );
+        let err = send_block_to_block_tree(&genesis_node.node_ctx, block, false)
+            .await
+            .expect_err("block with wrong commitment should be rejected");
+        let err = err.downcast::<PreValidationError>()?;
+        assert!(matches!(
+            err,
+            PreValidationError::InvalidEpochSnapshot { .. }
+        ));
+    }
 
     genesis_node.stop().await;
-
     Ok(())
 }
 
-// This test ensures that blocks with incorrect `last_epoch_hash` are rejected during validation.
-// Firstly verify rejection of malformed/incorrect last_epoch_hash
-// Secondly verify the first-after-epoch rule
+/// Validates `last_epoch_hash` rules (mid-epoch and first-after-epoch) alongside
+/// fee-descending unstake commitment ordering (`[low_fee, high_fee]` rejected with
+/// `CommitmentWrongOrder`, shrunk 3 nodes -> 1 node) and valid first-after-epoch acceptance.
 #[test_log::test(tokio::test)]
-async fn block_with_invalid_last_epoch_hash_gets_rejected() -> eyre::Result<()> {
+async fn block_last_epoch_hash_and_unstake_order_validation() -> eyre::Result<()> {
     let num_blocks_in_epoch = 4;
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     genesis_config.consensus.get_mut().chunk_size = 32;
 
-    let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
+    let signer1 = genesis_config.new_random_signer();
+    let signer2 = genesis_config.new_random_signer();
+    genesis_config.fund_genesis_accounts(vec![&signer1, &signer2]);
+
     let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
 
-    // Mine an initial block so we can tamper with the next block
+    // Stake signer1 and signer2 with 0 pledges so both can unstake after epoch activation
+    let stake1 = genesis_node
+        .post_stake_commitment_with_signer(&signer1)
+        .await?;
+    let stake2 = genesis_node
+        .post_stake_commitment_with_signer(&signer2)
+        .await?;
+    genesis_node
+        .wait_for_mempool(stake1.id(), seconds_to_wait)
+        .await?;
+    genesis_node
+        .wait_for_mempool(stake2.id(), seconds_to_wait)
+        .await?;
+
+    // Mine block 1 (height = 1) including both stakes
     genesis_node.mine_block().await?;
 
-    let block_prod_strategy = ProductionStrategy {
-        inner: genesis_node.node_ctx.block_producer_inner.clone(),
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-    // Tamper with last_epoch_hash to make it invalid
-    let mut header = (**block.header()).clone();
-    header.last_epoch_hash = H256::random(); // Use random hash to ensure it's invalid
-    genesis_config.signer().sign_block_header(&mut header)?;
-    let mut tampered_body = block.to_block_body();
-    tampered_body.block_hash = header.block_hash;
-    let block = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
-
-    // Send the malformed block for validation via BlockDiscovery (includes prevalidation)
+    // 1. Mid-epoch invalid last_epoch_hash -> PreValidationError::LastEpochHashMismatch
     let block_discovery = BlockDiscoveryFacadeImpl::new(
         genesis_node
             .node_ctx
@@ -1026,20 +1211,37 @@ async fn block_with_invalid_last_epoch_hash_gets_rejected() -> eyre::Result<()> 
             .block_discovery
             .clone(),
     );
-    let result = block_discovery.handle_block(block.clone(), false).await;
-    assert!(
-        matches!(
-            result,
-            Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::LastEpochHashMismatch { .. }
-            ))
-        ),
-        "block with invalid last_epoch_hash should fail prevalidation, got: {:?}",
-        result
-    );
+    {
+        let block_prod_strategy = ProductionStrategy {
+            inner: genesis_node.node_ctx.block_producer_inner.clone(),
+        };
+        let (block, _, _) = block_prod_strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        let mut header = (**block.header()).clone();
+        header.last_epoch_hash = H256::random();
+        genesis_config.signer().sign_block_header(&mut header)?;
+        let mut tampered_body = block.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let block = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
 
-    // Additionally verify the first-after-epoch rule (height % num_blocks_in_epoch == 1)
-    // Step 1: Mine up to the next epoch boundary (height % N == 0)
+        let result = block_discovery.handle_block(block, false).await;
+        assert!(
+            matches!(
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::LastEpochHashMismatch { .. }
+                ))
+            ),
+            "block with invalid last_epoch_hash should fail prevalidation, got: {:?}",
+            result
+        );
+    }
+
+    // Mine up to the next epoch boundary (height % N == 0) so signer1 & signer2 stakes activate
     let current_height = genesis_node.get_canonical_chain_height().await;
     let num_blocks_in_epoch_u64: u64 = num_blocks_in_epoch.try_into()?;
     let blocks_until_boundary = (num_blocks_in_epoch_u64
@@ -1051,696 +1253,119 @@ async fn block_with_invalid_last_epoch_hash_gets_rejected() -> eyre::Result<()> 
             .await?;
     }
 
-    // Step 2: Produce the first block after the epoch boundary
-    let block_prod_strategy = ProductionStrategy {
-        inner: genesis_node.node_ctx.block_producer_inner.clone(),
-    };
-
-    let (block_after_epoch, _adjustment_stats2, _eth_payload2) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // ensure we're testing the intended height
-    assert_eq!(
-        block_after_epoch.header().height % num_blocks_in_epoch_u64,
-        1,
-        "Must be first block after an epoch boundary"
-    );
-
-    // Step 3: Tamper with last_epoch_hash to be the previous block's last_epoch_hash
-    // (invalid for first-after-epoch; should be previous block's block_hash)
-    let prev = genesis_node
-        .get_block_by_hash(&block_after_epoch.header().previous_block_hash)
-        .expect("prev header");
-
-    let mut header = (**block_after_epoch.header()).clone();
-    header.last_epoch_hash = prev.last_epoch_hash;
-    genesis_config.signer().sign_block_header(&mut header)?;
-    let mut tampered_body = block_after_epoch.to_block_body();
-    tampered_body.block_hash = header.block_hash;
-    let block_after_epoch = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
-
-    // Step 4: Send and expect prevalidation rejection via BlockDiscovery
-    let block_discovery = BlockDiscoveryFacadeImpl::new(
-        genesis_node
-            .node_ctx
-            .service_senders
-            .block_discovery
-            .clone(),
-    );
-    let result = block_discovery
-        .handle_block(block_after_epoch.clone(), false)
-        .await;
-    assert!(
-        matches!(
-            result,
-            Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::LastEpochHashMismatch { .. }
-            ))
-        ),
-        "first block after epoch with invalid last_epoch_hash should fail prevalidation, got: {:?}",
-        result
-    );
-
-    // Positive case: mine a valid first-after-epoch block and expect it to be stored
-    let valid_block_after_epoch = genesis_node.mine_block().await?;
-
-    // ensure we're still testing the intended height
-    assert_eq!(
-        valid_block_after_epoch.height % num_blocks_in_epoch_u64,
-        1,
-        "Must be first block after an epoch boundary"
-    );
-
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    let outcome = read_block_from_state(
-        &genesis_node.node_ctx,
-        &valid_block_after_epoch.block_hash,
-        event_rx,
-    )
-    .await;
-    assert!(matches!(outcome, BlockValidationOutcome::StoredOnNode(_)));
-
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-// A signer's proofs for one commitment must never overlap. Disjoint ranges from
-// one signer are valid, and each group is sorted by (chunk_start, signer).
-#[test_log::test(tokio::test)]
-async fn block_duplicate_ingress_proof_signers_gets_rejected() -> eyre::Result<()> {
-    use irys_actors::block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl};
-    use irys_actors::ingress_proof_coverage::CoverageRuleError;
-    use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
-    use irys_types::{
-        IngressProofsList, U256,
-        ingress::{CachedIngressProof, generate_ingress_proof},
-    };
-    use reth_db::transaction::DbTxMut as _;
-
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub data_tx: DataTransactionHeader,
-        pub duplicate_proofs: Vec<CachedIngressProof>,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn get_mempool_txs(
-            &self,
-            prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            // Create publish ledger with duplicate proofs from the same signer for one transaction
-            // This tests that each transaction must have unique signers
-            let proofs = IngressProofsList(
-                self.duplicate_proofs
-                    .iter()
-                    .map(|p| p.proof.clone())
-                    .collect(),
-            );
-
-            let epoch_snapshot = self
-                .inner()
-                .block_tree_guard
-                .read()
-                .get_epoch_snapshot(&prev_block_header.block_hash)
-                .expect("forged producer parent must have an epoch snapshot");
-
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![],
-                commitment_txs_to_bill: vec![],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![self.data_tx.clone()],
-                    proofs: Some(proofs),
-                    submit_start_offsets: vec![0],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot,
-            })
-        }
-    }
-
-    // Configure a test network
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing();
-    genesis_config.consensus.get_mut().chunk_size = 256;
-    // Reduce epoch length for faster testing
-    genesis_config.consensus.get_mut().epoch.num_blocks_in_epoch = 3;
-    // Set to expect 2 proofs per transaction so we can test duplicate signers
-    genesis_config
-        .consensus
-        .get_mut()
-        .hardforks
-        .frontier
-        .number_of_ingress_proofs_total = 2;
-
-    let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // Stake the test_signer so they can sign ingress proofs
-    genesis_node
-        .post_stake_commitment_with_signer(&test_signer)
-        .await?;
-
-    // Mine to next epoch so the stake is in the snapshot
-    genesis_node.mine_until_next_epoch().await?;
-
-    // Create test data
-    let chunk_size = 256_usize;
-    let data_bytes = vec![0_u8; chunk_size * 3];
-    let chunks: Vec<Vec<u8>> = data_bytes.chunks(chunk_size).map(Vec::from).collect();
-    let anchor = genesis_node.get_anchor().await?;
-
-    // Generate data root
-    let data_root = test_signer
-        .create_transaction(data_bytes.clone(), anchor)?
-        .header
-        .data_tree_root
-        .0;
-
-    // Create data transaction header and sign it
-    let data_tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-        tx: DataTransactionHeaderV1 {
-            id: H256::zero(),
-            anchor,
-            signer: test_signer.address(),
-            data_tree_root: DataTreeRoot(data_root),
-            data_size: data_bytes.len() as u64,
-            prefix_size: 0,
-            prefix_hash: H256::zero(),
-            term_fee: U256::from(1000).into(),
-            perm_fee: Some(U256::from(1000).into()), // Increased to cover 2 ingress proofs + base storage
-            ledger_id: DataLedger::Publish.into(),
-            metadata_format: 0,
-            chain_id: 1,
-            signature: Default::default(),
-        },
-        metadata: irys_types::DataTransactionMetadata::with_promoted_height(1),
-    })
-    .sign(&test_signer)?;
-    let geometry = genesis_node.node_ctx.config.data_tree_geometry();
-    let data_commitment = data_tx.data_commitment(&geometry);
-
-    // Generate two ingress proofs from the SAME signer (duplicate!)
-    let chain_id = 1_u64;
-    let proof1 = generate_ingress_proof(
-        &test_signer,
-        data_tx.data_tree_root,
-        data_tx.data_size,
-        0,
-        geometry.chunk_count(data_tx.data_size)?,
-        chunks.clone().into_iter().map(Ok),
-        chain_id,
-        anchor,
-    )?;
-
-    // IMPORTANT: Create a second proof with the same signer but make it slightly different
-    // so it's not an identical proof (which might be filtered out elsewhere)
-    // We'll use the same data but the proof generation creates a different proof hash
-    let proof2 = generate_ingress_proof(
-        &test_signer,
-        data_tx.data_tree_root,
-        data_tx.data_size,
-        0,
-        geometry.chunk_count(data_tx.data_size)?,
-        chunks.into_iter().map(Ok),
-        chain_id,
-        anchor,
-    )?;
-
-    // Verify both proofs have the same data commitment and can recover the same signer
-    assert_eq!(proof1.data_commitment(&geometry)?, data_commitment);
-    assert_eq!(proof2.data_commitment(&geometry)?, data_commitment);
-    assert_eq!(proof1.recover_signer()?, test_signer.address());
-    assert_eq!(proof2.recover_signer()?, test_signer.address());
-
-    // Create cached proofs with the same address (duplicate signers!)
-    let duplicate_proofs = vec![
-        CachedIngressProof {
-            address: test_signer.address(),
-            proof: proof1,
-        },
-        CachedIngressProof {
-            address: test_signer.address(), // Same address!
-            proof: proof2,
-        },
-    ];
-
-    // First, add the data transaction and ingress proofs to the database so discovery can find them.
-    // Consensus tables (IrysDataTxHeaders) and cache tables (CachedDataRoots, IngressProofs)
-    // are in separate envs — write them in two separate transactions.
+    // 2. First-after-epoch invalid last_epoch_hash -> PreValidationError::LastEpochHashMismatch
     {
-        use irys_database::tables::{CompactTxHeader, IrysDataTxHeaders};
-        genesis_node.node_ctx.db.update_eyre(|tx| {
-            tx.put::<IrysDataTxHeaders>(data_tx.id, CompactTxHeader(data_tx.clone()))?;
-            Ok(())
-        })?;
-    }
-    {
-        genesis_node.node_ctx.db.update_cache_eyre(|tx| {
-            irys_database::cache_data_root(tx, &data_tx, None, &geometry)?;
-            for cached_proof in &duplicate_proofs {
-                irys_database::store_external_ingress_proof_checked(
-                    tx,
-                    &cached_proof.proof,
-                    cached_proof.address,
-                    &geometry,
-                    Some(u64::MAX),
-                    0,
-                    0,
-                    |_| Ok(Some(0)),
-                )?;
-            }
-            Ok(())
-        })?;
-    }
-
-    // Create block with evil strategy
-    let block_prod_strategy = EvilBlockProdStrategy {
-        data_tx: data_tx.clone(),
-        duplicate_proofs,
-        prod: ProductionStrategy {
+        let block_prod_strategy = ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Send block to discovery service for prevalidation
-    let block_discovery = BlockDiscoveryFacadeImpl::new(
-        genesis_node
-            .node_ctx
-            .service_senders
-            .block_discovery
-            .clone(),
-    );
-
-    // Equal (chunk_start, signer) keys are non-canonical before the overlap
-    // scan runs.
-    let result = block_discovery.handle_block(block.clone(), false).await;
-
-    assert!(
-        matches!(
-            result,
-            Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::IngressProofCoverageRule {
-                    rule: CoverageRuleError::ProofsNotSorted { group_index: 0, .. },
-                    ..
-                }
-            ))
-        ),
-        "expected canonical group ordering to reject equal keys, got: {result:?}",
-    );
-
-    // Distinct starts make the group canonical, so the overlap scan must now
-    // reject [0, 2) and [1, 3) from the same signer.
-    let overlapping_proofs = IngressProofsList(vec![
-        generate_ingress_proof(
-            &test_signer,
-            data_tx.data_tree_root,
-            data_tx.data_size,
-            0,
-            2,
-            data_bytes.chunks(chunk_size).take(2).map(Ok),
-            chain_id,
-            anchor,
-        )?,
-        generate_ingress_proof(
-            &test_signer,
-            data_tx.data_tree_root,
-            data_tx.data_size,
+        };
+        let (block_after_epoch, _, _) = block_prod_strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
+            )
+            .await?
+            .unwrap();
+        assert_eq!(
+            block_after_epoch.header().height % num_blocks_in_epoch_u64,
             1,
-            3,
-            data_bytes.chunks(chunk_size).skip(1).map(Ok),
-            chain_id,
-            anchor,
-        )?,
-    ]);
-    let mut overlapping_header = (**block.header()).clone();
-    overlapping_header.data_ledgers[DataLedger::Publish].proofs = Some(overlapping_proofs);
-    genesis_node
-        .node_ctx
-        .config
-        .irys_signer()
-        .sign_block_header(&mut overlapping_header)?;
-    let mut overlapping_body = block.to_block_body();
-    overlapping_body.block_hash = overlapping_header.block_hash;
-    let overlapping_block = Arc::new(SealedBlock::new(overlapping_header, overlapping_body)?);
-    let result = block_discovery.handle_block(overlapping_block, false).await;
-    assert!(
-        matches!(
-            result,
-            Err(BlockDiscoveryError::BlockValidationError(
-                PreValidationError::IngressProofCoverageRule {
-                    rule: CoverageRuleError::OverlappingProofsForSigner { .. },
-                    ..
-                }
-            ))
-        ),
-        "expected the no-overlap-per-signer rule, got: {result:?}",
-    );
+            "Must be first block after an epoch boundary"
+        );
 
-    genesis_node.stop().await;
+        let prev = genesis_node
+            .get_block_by_hash(&block_after_epoch.header().previous_block_hash)
+            .expect("prev header");
+        let mut header = (**block_after_epoch.header()).clone();
+        header.last_epoch_hash = prev.last_epoch_hash;
+        genesis_config.signer().sign_block_header(&mut header)?;
+        let mut tampered_body = block_after_epoch.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let block_after_epoch = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
 
-    Ok(())
-}
-
-// This test creates a malicious block producer that omits expected commitments from an epoch block.
-// The assertion will fail (block will be discarded) because epoch blocks must contain all
-// commitments from the parent's snapshot.
-#[test_log::test(tokio::test)]
-async fn block_epoch_missing_commitments_gets_rejected() -> eyre::Result<()> {
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-
-        async fn get_mempool_txs(
-            &self,
-            _prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![],
-                commitment_txs_to_bill: vec![],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![],
-                    proofs: None,
-                    submit_start_offsets: vec![],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
-            })
-        }
-    }
-
-    // Configure a test network with 2 blocks per epoch
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().chunk_size = 32;
-    genesis_config.consensus.get_mut().block_migration_depth = 1;
-
-    let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // Post a valid stake commitment to be included in the epoch
-    let pledge_tx = genesis_node.post_pledge_commitment(None).await?;
-    genesis_node
-        .wait_for_mempool(pledge_tx.id(), seconds_to_wait)
-        .await?;
-
-    // Mine block 1 to include the commitment
-    genesis_node.mine_block().await?;
-
-    // Now mine block 2 (epoch block) WITHOUT expected commitments
-    let block_prod_strategy = EvilBlockProdStrategy {
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // Ensure this is an epoch block
-    assert_eq!(
-        block.header().height % num_blocks_in_epoch as u64,
-        0,
-        "Block must be an epoch block"
-    );
-    dbg!(&block);
-
-    let err = send_block_to_block_tree(&genesis_node.node_ctx, block.clone(), false)
-        .await
-        .expect_err("block with missing commitments should be rejected");
-
-    let err = err.downcast::<PreValidationError>()?;
-    assert!(matches!(
-        err,
-        PreValidationError::InvalidEpochSnapshot { .. }
-    ));
-
-    genesis_node.stop().await;
-
-    Ok(())
-}
-
-/// Peer mines a block on top of common state with genesis, with gossip disabled.
-/// The test sends the block directly to the genesis validation service, so the block
-/// never enters the genesis block tree.
-///
-/// Expectation: the VDF task finds the block missing from the block tree, and its
-/// validation is cancelled with `BlockMissing`
-#[test_log::test(tokio::test)]
-async fn heavy_block_validation_cancels_a_block_missing_from_the_tree() -> eyre::Result<()> {
-    let num_blocks_in_epoch = 2;
-    let seconds_to_wait = 20;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    genesis_config.consensus.get_mut().block_tree_depth = 3;
-    genesis_config.consensus.get_mut().block_migration_depth = 1;
-    let test_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&test_signer]);
-
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-    let peer_node = genesis_node
-        .testing_peer_with_assignments(&test_signer)
-        .await?;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    peer_node.gossip_disable();
-    let (header, _payload, txs) = peer_node.mine_block_without_gossip().await?;
-    let event_rx = genesis_node
-        .node_ctx
-        .service_senders
-        .subscribe_block_state_updates();
-    let outcome = read_block_from_state(&genesis_node.node_ctx, &header.block_hash, event_rx);
-
-    let body = BlockBody {
-        block_hash: header.block_hash,
-        commitment_transactions: txs.all_system_txs().cloned().collect(),
-        data_transactions: txs.all_data_txs().cloned().collect(),
-    };
-    let sealed_block = Arc::new(SealedBlock::new(Arc::clone(&header), body)?);
-
-    // send directly to validation service, otherwise (if we send to block tree) block producer of genesis
-    // node will wait for this block to be validated for quite a while until it starts mining
-    send_block_to_block_validation(&genesis_node.node_ctx, sealed_block)?;
-
-    genesis_node.mine_blocks_without_gossip(3).await?;
-
-    let outcome = outcome.await;
-
-    assert_validation_error(
-        outcome,
-        |e| {
+        let result = block_discovery.handle_block(block_after_epoch, false).await;
+        assert!(
             matches!(
-                e,
-                ValidationError::ValidationCancelled {
-                    reason: irys_actors::block_validation::ValidationCancelReason::BlockMissing
-                }
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::LastEpochHashMismatch { .. }
+                ))
+            ),
+            "first block after epoch with invalid last_epoch_hash should fail prevalidation, got: {:?}",
+            result
+        );
+    }
+
+    // 3. Wrong unstake fee ordering ([low fee, high fee], shrunk 3 -> 1 node) -> CommitmentWrongOrder
+    {
+        let consensus_config = &genesis_node.node_ctx.config.consensus;
+        let base_fee = consensus_config.mempool.commitment_fee;
+
+        let mut unstake_high_fee =
+            CommitmentTransaction::new_unstake(consensus_config, genesis_node.get_anchor().await?);
+        unstake_high_fee.set_signer(signer1.address());
+        unstake_high_fee.set_fee(base_fee * 2);
+        signer1.sign_commitment(&mut unstake_high_fee)?;
+
+        let mut unstake_low_fee =
+            CommitmentTransaction::new_unstake(consensus_config, genesis_node.get_anchor().await?);
+        unstake_low_fee.set_signer(signer2.address());
+        unstake_low_fee.set_fee(base_fee);
+        signer2.sign_commitment(&mut unstake_low_fee)?;
+
+        let strategy = EvilCommitmentsStrategy {
+            commitments: vec![unstake_low_fee.clone(), unstake_high_fee.clone()],
+            bill: true,
+            prod: ProductionStrategy {
+                inner: genesis_node.node_ctx.block_producer_inner.clone(),
+            },
+        };
+        let (block, _, _) = strategy
+            .fully_produce_new_block_without_gossip(
+                &solution_context(&genesis_node.node_ctx).await?,
             )
-        },
-        "block missing from the tree should be cancelled with BlockMissing",
-    );
-    genesis_node.stop().await;
-    peer_node.stop().await;
+            .await?
+            .unwrap();
 
-    Ok(())
-}
+        let mut header = (**block.header()).clone();
+        header.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment as u32,
+            tx_ids: H256List(vec![unstake_low_fee.id(), unstake_high_fee.id()]),
+        }];
+        genesis_config.signer().sign_block_header(&mut header)?;
+        let mut tampered_body = block.to_block_body();
+        tampered_body.block_hash = header.block_hash;
+        let block = Arc::new(SealedBlock::new(header, tampered_body)?);
 
-/// A publish tx in a block must have a prior Submit ledger inclusion.
-/// The DB fallback (`canonical_submit_height`) constrains results to the canonical chain
-/// at or below the parent height. This test plants a tx header in the DB at a height far beyond
-/// the parent, then builds a block containing that tx in the Publish ledger.
-/// The validator must reject it with `PublishTxMissingPriorSubmit`.
-#[test_log::test(tokio::test)]
-async fn publish_tx_rejected_when_db_submit_inclusion_exceeds_parent_height() -> eyre::Result<()> {
-    use irys_database::{
-        db::IrysDatabaseExt as _, db_index::set_data_tx_included_height, insert_tx_header,
-        tables::MigratedBlockHashes,
-    };
-    use irys_types::ingress::generate_ingress_proof;
-    use reth_db::transaction::DbTxMut as _;
+        gossip_commitment_to_node(&genesis_node, &unstake_low_fee).await?;
+        gossip_commitment_to_node(&genesis_node, &unstake_high_fee).await?;
 
-    struct EvilBlockProdStrategy {
-        pub prod: ProductionStrategy,
-        pub publish_tx: DataTransactionHeader,
-        pub proofs: IngressProofsList,
+        let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
+        assert_validation_error(
+            outcome,
+            |e| matches!(e, ValidationError::CommitmentWrongOrder { .. }),
+            "block with unstakes in wrong fee order should be rejected",
+        );
     }
 
-    #[async_trait::async_trait]
-    impl BlockProdStrategy for EvilBlockProdStrategy {
-        fn inner(&self) -> &BlockProducerInner {
-            &self.prod.inner
-        }
-        async fn get_mempool_txs(
-            &self,
-            prev_block_header: &IrysBlockHeader,
-            _block_timestamp: irys_types::UnixTimestampMs,
-        ) -> Result<
-            irys_actors::block_producer::MempoolTxsBundle,
-            irys_actors::tx_selector::TxSelectorError,
-        > {
-            Ok(irys_actors::block_producer::MempoolTxsBundle {
-                commitment_txs: vec![],
-                commitment_txs_to_bill: vec![],
-                submit_txs: vec![],
-                one_year_txs: vec![],
-                thirty_day_txs: vec![],
-                publish_txs: PublishLedgerWithTxs {
-                    txs: vec![self.publish_tx.clone()],
-                    proofs: Some(self.proofs.clone()),
-                    submit_start_offsets: vec![0],
-                },
-                aggregated_miner_fees: LedgerExpiryBalanceDelta {
-                    reward_balance_increment: std::collections::BTreeMap::new(),
-                    user_perm_fee_refunds: Vec::new(),
-                },
-                commitment_refund_events: vec![],
-                unstake_refund_events: vec![],
-                epoch_snapshot: self
-                    .inner()
-                    .block_tree_guard
-                    .read()
-                    .get_epoch_snapshot(&prev_block_header.block_hash)
-                    .expect("forged producer parent must have an epoch snapshot"),
-            })
-        }
-    }
-
-    // 1. Start a single-node test network
-    let mut genesis_config = NodeConfig::testing();
-    genesis_config.consensus.get_mut().chunk_size = 32;
-
-    let genesis_node = IrysNodeTest::new_genesis(genesis_config.clone())
-        .start_and_wait_for_packing("GENESIS", 20)
+    // 4. Positive case: mine a valid first-after-epoch block and expect it to be stored
+    {
+        let valid_block_after_epoch = genesis_node.mine_block().await?;
+        assert_eq!(
+            valid_block_after_epoch.height % num_blocks_in_epoch_u64,
+            1,
+            "Must be first block after an epoch boundary"
+        );
+        let event_rx = genesis_node
+            .node_ctx
+            .service_senders
+            .subscribe_block_state_updates();
+        let outcome = read_block_from_state(
+            &genesis_node.node_ctx,
+            &valid_block_after_epoch.block_hash,
+            event_rx,
+        )
         .await;
-    // Mine one block so the chain is at height 1 (parent_height for next block = 1)
-    genesis_node.mine_block().await?;
-
-    // 2. Create a properly-signed data transaction header for the Publish ledger
-    let consensus = &genesis_node.node_ctx.config.consensus;
-    let signer = genesis_config.signer();
-    let mut fake_tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
-        tx: DataTransactionHeaderV1::new(consensus),
-        metadata: Default::default(),
-    });
-    let data = vec![0_u8; 32];
-    let anchor = genesis_node.get_anchor().await?;
-    fake_tx.data_size = data.len() as u64;
-    fake_tx.data_tree_root = signer
-        .create_transaction(data.clone(), anchor)?
-        .header
-        .data_tree_root;
-    fake_tx.perm_fee = Some(irys_types::U256::from(1_000).into());
-    fake_tx.anchor = anchor;
-    let fake_tx = fake_tx.sign(&signer)?;
-    let fake_tx_id = fake_tx.id();
-    let proof = generate_ingress_proof(
-        &signer,
-        fake_tx.data_tree_root,
-        fake_tx.data_size,
-        0,
-        1,
-        std::iter::once(Ok(data.as_slice())),
-        consensus.chain_id,
-        anchor,
-    )?;
-
-    // 3. Plant the tx in the validator's DB with included_height = 100 and a
-    //    MigratedBlockHashes entry at height 100 — so it passes the "is migrated" check
-    //    but fails the "included_height <= parent_height" check (parent is at height 1).
-    let fake_block_hash = H256::random();
-    genesis_node.node_ctx.db.update_eyre(|tx| {
-        insert_tx_header(tx, &fake_tx)?;
-        set_data_tx_included_height(tx, &fake_tx_id, 100)?;
-        tx.put::<MigratedBlockHashes>(100, fake_block_hash)?;
-        Ok(())
-    })?;
-
-    // 4. Build a block using the evil strategy that puts the tx in the Publish ledger
-    let block_prod_strategy = EvilBlockProdStrategy {
-        publish_tx: fake_tx,
-        proofs: IngressProofsList(vec![proof]),
-        prod: ProductionStrategy {
-            inner: genesis_node.node_ctx.block_producer_inner.clone(),
-        },
-    };
-
-    let (block, _adjustment_stats, _eth_payload) = block_prod_strategy
-        .fully_produce_new_block_without_gossip(&solution_context(&genesis_node.node_ctx).await?)
-        .await?
-        .unwrap();
-
-    // 5. Send block for validation (skip VDF since we crafted the solution)
-    let outcome = send_block_and_read_state(&genesis_node.node_ctx, block.clone(), true).await?;
-
-    // 6. Assert the block is rejected because the DB fallback rejects the tx
-    //    (included_height 100 > parent_height 1)
-    assert_validation_error(
-        outcome,
-        |e| {
-            matches!(
-                e,
-                ValidationError::PreValidation(
-                    PreValidationError::PublishTxMissingPriorSubmit { .. }
-                )
-            )
-        },
-        "publish tx with DB submit inclusion beyond parent height should be rejected",
-    );
+        assert!(matches!(outcome, BlockValidationOutcome::StoredOnNode(_)));
+    }
 
     genesis_node.stop().await;
-
     Ok(())
 }

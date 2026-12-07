@@ -18,7 +18,7 @@ sol!(
     "../../fixtures/contracts/out/IrysERC20.sol/IrysERC20.json"
 );
 #[test_log::test(tokio::test)]
-async fn heavy_test_erc20() -> eyre::Result<()> {
+async fn test_erc20() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
 
     let account1 = IrysSigner::random_signer(&config.consensus_config());

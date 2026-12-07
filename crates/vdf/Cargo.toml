@@ -8,7 +8,7 @@ rust-version.workspace = true
 # Exposes narrow test mutation handles (`VdfStateReadonly::test_set_step`,
 # `ReanchorSignals::test_record_heal_applied`) for downstream crates' tests
 # (e.g. irys-p2p, irys-actors). Production code must never enable this.
-test-utils = []
+test-utils = ["irys-types/test-utils"]
 
 [dependencies]
 irys-types.workspace = true
@@ -22,7 +22,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 eyre.workspace = true
 tracing.workspace = true
-openssl.workspace = true
 hex.workspace = true
 nodit.workspace = true
 thiserror.workspace = true
@@ -35,6 +34,12 @@ thiserror.workspace = true
 sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
+workspace-hack.workspace = true
+irys-vdf = { workspace = true, features = ["test-utils"] }
+irys-storage = { workspace = true, features = ["test-utils"] }
+irys-domain = { workspace = true, features = ["bench", "test-utils"] }
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-config = { workspace = true, features = ["test-utils"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

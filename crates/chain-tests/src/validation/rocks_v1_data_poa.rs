@@ -23,14 +23,13 @@ use irys_types::hardfork_config::Cascade;
 use irys_types::irys::IrysSigner;
 use irys_types::{
     BoundedFee, DataLedger, DataTransaction, H256, IrysBlockHeader, NodeConfig, PoaData,
-    SendTraced as _, SubmoduleIndexEngine, UnixTimestamp,
+    SendTraced as _, UnixTimestamp,
 };
 
 const CHUNK_SIZE: usize = 32;
 
 fn rocks_config(chunks_in_partition: u64, blocks_in_epoch: u64) -> NodeConfig {
     let mut config = NodeConfig::testing();
-    config.database.submodule_index = SubmoduleIndexEngine::Rocksdb;
     // The process-wide cache is installed by the first submodule. A chain
     // test does not need the production 1 GiB cache.
     config.database.rocksdb_block_cache_bytes = 128 * 1024 * 1024;
@@ -262,7 +261,7 @@ fn assert_derived_tx_index(
 /// produces a Submit data PoA and, once the txs promote, a Publish data PoA.
 /// Both go through validation on a RocksDB v1 index.
 #[test_log::test(tokio::test)]
-async fn heavy_test_rocks_v1_submit_and_publish_data_poa() -> eyre::Result<()> {
+async fn test_rocks_v1_submit_and_publish_data_poa() -> eyre::Result<()> {
     initialize_tracing();
     let (node, signer) = start_rocks_node(rocks_config(4, 100), 3).await?;
 
@@ -296,34 +295,86 @@ async fn heavy_test_rocks_v1_submit_and_publish_data_poa() -> eyre::Result<()> {
     })
     .await?;
 
+    // A solution whose derive already failed is dropped before a block is built,
+    // incrementing the failure metric and streak, and the node continues mining.
+    let before = irys_actors::tx_path_derive_failed_for_test();
+    let height = node.get_canonical_chain_height().await;
+
+    node.node_ctx
+        .service_senders
+        .block_producer
+        .send_traced(BlockProducerCommand::SetTestBlocksRemaining(Some(1)))
+        .unwrap();
+
+    let mut solution = utils::solution_context(&node.node_ctx).await?;
+    let job = TxPathJob::finished(Err(eyre::eyre!("data_root mismatch at offset 0")));
+    solution.tx_path = TxPathSource::Derive(job);
+
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    node.node_ctx
+        .service_senders
+        .block_producer
+        .send_traced(BlockProducerCommand::SolutionFound {
+            solution,
+            response: response_tx,
+        })
+        .unwrap();
+    let produced = response_rx.await??;
+    assert!(produced.is_none(), "a failed derive must not build a block");
+    assert!(
+        irys_actors::tx_path_derive_failed_for_test() > before,
+        "tx path derive failure metric did not increase"
+    );
+    assert_eq!(
+        node.node_ctx
+            .block_producer_inner
+            .tx_path_fail_streak
+            .load(Ordering::Relaxed),
+        1,
+        "one dropped solution starts the failure streak"
+    );
+
+    let block = node.mine_block().await?;
+    assert!(block.height > height, "mining continues after the drop");
+
     node.stop().await;
     Ok(())
 }
 
-/// OneYear and ThirtyDay use the same cascade setup and the same slot-0 PoA
-/// wait. The fill byte only distinguishes the payload.
-async fn mine_cascaded_ledger_data_poa(
-    ledger: DataLedger,
-    fill: u8,
-    label: &str,
-) -> eyre::Result<()> {
+/// Chunk-aligned OneYear and ThirtyDay txs are both mined as data chunks on their term ledgers.
+#[test_log::test(tokio::test)]
+async fn test_rocks_v1_term_ledger_data_poa() -> eyre::Result<()> {
+    initialize_tracing();
     let mut config = rocks_config(4, 2);
     cascade_since_unix_epoch(&mut config);
     // Publish, Submit, OneYear, ThirtyDay, and one capacity partition.
     let (node, signer) = start_rocks_node(config, 5).await?;
     mine_past_epoch(&node).await?;
-    let _tx = post_ledger_tx(&node, &signer, ledger, aligned_bytes(4, fill)).await?;
-    wait_for_data_on_slot(&node, ledger, 0).await?;
-    mine_until(&node, label, |block| is_data_poa(&block.poa, ledger)).await?;
+    let _oy = post_ledger_tx(&node, &signer, DataLedger::OneYear, aligned_bytes(4, 0x33)).await?;
+    let _td = post_ledger_tx(
+        &node,
+        &signer,
+        DataLedger::ThirtyDay,
+        aligned_bytes(4, 0x34),
+    )
+    .await?;
+    wait_for_data_on_slot(&node, DataLedger::OneYear, 0).await?;
+    wait_for_data_on_slot(&node, DataLedger::ThirtyDay, 0).await?;
+
+    let (mut seen_1y, mut seen_30d) = (false, false);
+    mine_until(&node, "one-year and thirty-day data poa", |block| {
+        if is_data_poa(&block.poa, DataLedger::OneYear) {
+            seen_1y = true;
+        }
+        if is_data_poa(&block.poa, DataLedger::ThirtyDay) {
+            seen_30d = true;
+        }
+        seen_1y && seen_30d
+    })
+    .await?;
+
     node.stop().await;
     Ok(())
-}
-
-/// A chunk-aligned OneYear tx is mined as a data chunk on the term ledger.
-#[test_log::test(tokio::test)]
-async fn heavy_test_rocks_v1_term_ledger_data_poa() -> eyre::Result<()> {
-    initialize_tracing();
-    mine_cascaded_ledger_data_poa(DataLedger::OneYear, 0x33, "one-year data poa").await
 }
 
 /// Two chunk-aligned publish txs overflow one partition. The epoch gives the
@@ -336,16 +387,15 @@ async fn heavy_test_rocks_v1_term_ledger_data_poa() -> eyre::Result<()> {
 /// slot 1. The later slots stay empty, and the eight chunks occupy slot 0
 /// and slot 1.
 #[test_log::test(tokio::test)]
-async fn heavy_test_rocks_v1_nonzero_slot_data_poa() -> eyre::Result<()> {
+async fn test_rocks_v1_nonzero_slot_data_poa() -> eyre::Result<()> {
     initialize_tracing();
     // Testing config activates Cascade, so genesis assigns Publish, Submit,
     // OneYear, and ThirtyDay. The fifth module is the capacity partition
     // that becomes Publish slot 1.
     let (node, signer) = start_rocks_node(rocks_config(4, 2), 5).await?;
 
-    let _first =
-        post_ledger_tx(&node, &signer, DataLedger::Publish, aligned_bytes(4, 0x41)).await?;
-    let _second =
+    let first = post_ledger_tx(&node, &signer, DataLedger::Publish, aligned_bytes(4, 0x41)).await?;
+    let second =
         post_ledger_tx(&node, &signer, DataLedger::Publish, aligned_bytes(4, 0x42)).await?;
     let multi = node.mine_block().await?;
     assert!(
@@ -353,6 +403,11 @@ async fn heavy_test_rocks_v1_nonzero_slot_data_poa() -> eyre::Result<()> {
         "one block must carry both txs, got {}",
         ledger_tx_count(&multi, DataLedger::Submit)
     );
+    // Inclusion starts proof generation for each tx. A block mined before both
+    // proofs are stored promotes the txs in different blocks, and slot 1 then
+    // holds the first tx of its Publish block.
+    node.wait_for_ingress_proofs_no_mining(vec![first.header.id, second.header.id], 20)
+        .await?;
 
     let slot_one = wait_for_data_on_slot(&node, DataLedger::Publish, 1).await?;
     let block = mine_until(&node, "slot 1 data poa", |block| {
@@ -367,19 +422,12 @@ async fn heavy_test_rocks_v1_nonzero_slot_data_poa() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A chunk-aligned ThirtyDay tx is mined as a data chunk on that ledger.
-#[test_log::test(tokio::test)]
-async fn heavy_test_rocks_v1_thirty_day_data_poa() -> eyre::Result<()> {
-    initialize_tracing();
-    mine_cascaded_ledger_data_poa(DataLedger::ThirtyDay, 0x34, "thirty-day data poa").await
-}
-
 /// Two chunk-aligned publish txs overflow one partition. They live on the
 /// Submit ledger until promotion. One node cannot produce the two ingress
 /// proofs promotion requires, so the spare capacity partition becomes Submit
 /// slot 1. The PoA is mined there while Publish still has no data.
 #[test_log::test(tokio::test)]
-async fn heavy_test_rocks_v1_submit_nonzero_slot_data_poa() -> eyre::Result<()> {
+async fn test_rocks_v1_submit_nonzero_slot_data_poa() -> eyre::Result<()> {
     initialize_tracing();
     let mut config = rocks_config(4, 2);
     // One signer produces one ingress proof. Promotion needs two, so the
@@ -429,56 +477,6 @@ async fn heavy_test_rocks_v1_submit_nonzero_slot_data_poa() -> eyre::Result<()> 
     })
     .await?;
     assert_derived_tx_index(&node, &block, DataLedger::Submit, 1)?;
-
-    node.stop().await;
-    Ok(())
-}
-
-/// A solution whose derive already failed is dropped before a block is built.
-/// The node then mines a later block.
-#[test_log::test(tokio::test)]
-async fn heavy_test_rocks_v1_failed_derive_drops_the_solution() -> eyre::Result<()> {
-    initialize_tracing();
-    let (node, _signer) = start_rocks_node(rocks_config(4, 100), 3).await?;
-    let before = irys_actors::tx_path_derive_failed_for_test();
-    let height = node.get_canonical_chain_height().await;
-
-    node.node_ctx
-        .service_senders
-        .block_producer
-        .send_traced(BlockProducerCommand::SetTestBlocksRemaining(Some(1)))
-        .unwrap();
-
-    let mut solution = utils::solution_context(&node.node_ctx).await?;
-    let job = TxPathJob::finished(Err(eyre::eyre!("data_root mismatch at offset 0")));
-    solution.tx_path = TxPathSource::Derive(job);
-
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-    node.node_ctx
-        .service_senders
-        .block_producer
-        .send_traced(BlockProducerCommand::SolutionFound {
-            solution,
-            response: response_tx,
-        })
-        .unwrap();
-    let produced = response_rx.await??;
-    assert!(produced.is_none(), "a failed derive must not build a block");
-    assert!(
-        irys_actors::tx_path_derive_failed_for_test() > before,
-        "tx path derive failure metric did not increase"
-    );
-    assert_eq!(
-        node.node_ctx
-            .block_producer_inner
-            .tx_path_fail_streak
-            .load(Ordering::Relaxed),
-        1,
-        "one dropped solution starts the failure streak"
-    );
-
-    let block = node.mine_block().await?;
-    assert!(block.height > height, "mining continues after the drop");
 
     node.stop().await;
     Ok(())

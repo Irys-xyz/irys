@@ -1,14 +1,8 @@
-#![allow(non_upper_case_globals)]
-#![allow(non_camel_case_types)]
-#![allow(non_snake_case)]
-// and for some reason, clippy::all... doesn't actually cover all lints??
-#![allow(
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::unused_trait_names,
-    clippy::needless_raw_strings,
-    clippy::unseparated_literal_suffix,
-    clippy::allow_attributes
-)]
-include!(concat!(env!("OUT_DIR"), "/capacity_bindings.rs"));
+//! Entropy chunk layout. Mirrors `c_src/types.h`, which the CUDA kernel is compiled against.
+
+/// SHA-256 hashes (segments) per entropy chunk, which is also the Phase 1 hash count.
+pub const HASH_ITERATIONS_PER_BLOCK: u32 = 8192;
+/// Bytes per segment (one SHA-256 digest).
+pub const PACKING_HASH_SIZE: u32 = 32;
+/// Entropy chunk size in bytes.
+pub const DATA_CHUNK_SIZE: u32 = HASH_ITERATIONS_PER_BLOCK * PACKING_HASH_SIZE;

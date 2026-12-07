@@ -265,7 +265,7 @@ fn fixture_irys_tx_response_commitment() -> wire::IrysTransactionResponse {
 // =============================================================================
 
 fn fixture_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/gossip_fixtures.json")
+    irys_testing_utils::workspace_root().join("fixtures/gossip_fixtures.json")
 }
 
 fn load_fixtures() -> serde_json::Map<String, serde_json::Value> {
@@ -827,7 +827,10 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 ///    `EXCLUDED` below with a reason.
 #[test]
 fn all_wire_types_have_fixture_coverage() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest"),
+    );
     let wire_types_dir = manifest_dir.join("src/wire_types");
 
     // Collect test source text to check type name references against.
