@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_idle_proofs() {
+    fn keeps_proofs_credited_by_different_txs() {
         let candidates = vec![
             candidate(1, 0, 10, 1),
             candidate(2, 0, 5, 2),
@@ -723,7 +723,10 @@ mod tests {
 
         let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
-        assert_eq!(selected, vec![proof(0, 5, 2), proof(5, 10, 3)]);
+        assert_eq!(
+            selected,
+            vec![proof(0, 10, 1), proof(0, 5, 2), proof(5, 10, 3)]
+        );
         assert_eq!(tx_indices, vec![0, 1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }

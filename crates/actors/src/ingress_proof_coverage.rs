@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -742,7 +743,14 @@ pub fn credit_tx(
         .map(|&signer| ingress_proof_credit_order_key(signer, tx_id))
         .collect::<Vec<_>>();
     let mut credit_order = (0..group.proofs.len()).collect::<Vec<_>>();
-    credit_order.sort_unstable_by_key(|&proof_index| (credit_keys[proof_index], proof_index));
+    credit_order.sort_unstable_by_key(|&proof_index| {
+        let proof = &group.proofs[proof_index];
+        (
+            Reverse(proof.chunk_end - proof.chunk_start),
+            credit_keys[proof_index],
+            proof_index,
+        )
+    });
     let mut eligible_by_slot = Vec::with_capacity(slot_ranges.len());
     for (slot_offset, (slot_range, assignees)) in slot_ranges.iter().zip(slot_assignees).enumerate()
     {
@@ -920,6 +928,7 @@ pub fn coverage_rewards(
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Reverse;
     use std::collections::BTreeSet;
     use std::sync::{Arc, RwLock};
 
@@ -1334,6 +1343,108 @@ mod tests {
         assert_eq!(credited[3 - expected_winner], 0);
     }
 
+    #[test]
+    fn widest_proof_prevents_an_adjacent_narrow_proof_from_receiving_credit() {
+        let tx_id = H256::repeat_byte(7);
+        let first = address(30);
+        let second = address(31);
+        let (high_ranked, low_ranked) = if ingress_proof_credit_order_key(first, tx_id)
+            < ingress_proof_credit_order_key(second, tx_id)
+        {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let proofs = vec![
+            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_tree_root(1), 10, 0, 1),
+        ];
+        let credited = credit_tx(
+            tx_id,
+            10,
+            1,
+            &group(&proofs),
+            &[low_ranked, high_ranked],
+            &touched_slot_ranges(0, 10, 10),
+            &[BTreeSet::new()],
+            &CoverageRequirement {
+                required_count: 1,
+                required_assignee_counts: vec![0],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(credited, vec![10, 0]);
+        assert_eq!(
+            check_no_idle_proofs(0, &[credited]),
+            Err(CoverageRuleError::IdleProof {
+                group_index: 0,
+                proof_index: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn widest_eligible_assignee_proof_receives_credit_first() {
+        let tx_id = H256::repeat_byte(8);
+        let first = address(32);
+        let second = address(33);
+        let (high_ranked, low_ranked) = if ingress_proof_credit_order_key(first, tx_id)
+            < ingress_proof_credit_order_key(second, tx_id)
+        {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let proofs = vec![
+            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_tree_root(1), 10, 0, 2),
+        ];
+        let signers = [low_ranked, high_ranked];
+        let ranges = touched_slot_ranges(8, 10, 10);
+        let credited = credit_tx(
+            tx_id,
+            10,
+            1,
+            &group(&proofs),
+            &signers,
+            &ranges,
+            &[addresses(&signers), BTreeSet::new()],
+            &CoverageRequirement {
+                required_count: 1,
+                required_assignee_counts: vec![1, 0],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(credited, vec![10, 0]);
+    }
+
+    #[test]
+    fn narrow_proof_receives_credit_where_wide_coverage_is_below_required() {
+        let proofs = vec![
+            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_tree_root(1), 10, 0, 7),
+            proof(data_tree_root(1), 10, 7, 10),
+        ];
+        let credited = credit_tx(
+            H256::repeat_byte(9),
+            10,
+            1,
+            &group(&proofs),
+            &[address(34), address(35), address(36)],
+            &touched_slot_ranges(0, 10, 10),
+            &[BTreeSet::new()],
+            &CoverageRequirement {
+                required_count: 2,
+                required_assignee_counts: vec![0],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(credited, vec![10, 7, 3]);
+    }
+
     fn rotating_tx_ids(x: IrysAddress, y: IrysAddress) -> (H256, H256) {
         let first = H256::repeat_byte(0);
         let first_order =
@@ -1350,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn credit_order_rotates_with_tx_id() {
+    fn equal_widths_fall_back_to_credit_key() {
         let x = address(20);
         let y = address(21);
         let (first_tx_id, second_tx_id) = rotating_tx_ids(x, y);
@@ -1838,7 +1949,12 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 eligible_assignees.sort_unstable_by_key(|&proof_index| {
-                    (credit_keys[proof_index], proof_index)
+                    let proof = &group.proofs[proof_index];
+                    (
+                        Reverse(proof.chunk_end - proof.chunk_start),
+                        credit_keys[proof_index],
+                        proof_index,
+                    )
                 });
                 let mut selected = eligible_assignees.into_iter()
                     .take(requirement.required_assignee_counts[slot_offset])
@@ -1851,7 +1967,12 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 covering.sort_unstable_by_key(|&proof_index| {
-                    (credit_keys[proof_index], proof_index)
+                    let proof = &group.proofs[proof_index];
+                    (
+                        Reverse(proof.chunk_end - proof.chunk_start),
+                        credit_keys[proof_index],
+                        proof_index,
+                    )
                 });
                 for proof_index in covering {
                     if selected.len() == required_count {
