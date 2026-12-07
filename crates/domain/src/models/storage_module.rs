@@ -10220,7 +10220,9 @@ impl StorageModule {
         if placement.tx_start_offset > partition_rel {
             return Ok(None);
         }
-        let tx_offset_i32 = *partition_rel - *placement.tx_start_offset;
+        let tx_offset_i32 = partition_rel
+            .checked_sub(*placement.tx_start_offset)
+            .ok_or_else(|| eyre!("tx offset subtraction overflow"))?;
         if tx_offset_i32 < 0 {
             return Ok(None);
         }
@@ -11540,6 +11542,18 @@ mod tests {
         )
         .expect_err("partition offset above i32::MAX");
         assert!(err.to_string().contains("does not fit in i32"), "{err}");
+    }
+
+    #[test]
+    fn tx_offset_subtraction_overflow_is_an_error() {
+        let err = StorageModule::tx_offset_in_placement(
+            &sample_placement(i32::MIN, u64::MAX),
+            PartitionChunkOffset(i32::MAX as u32),
+            1,
+        )
+        .expect_err("extreme placement offsets must not overflow");
+
+        assert!(err.to_string().contains("subtraction overflow"), "{err}");
     }
 
     #[test]
