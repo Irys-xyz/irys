@@ -127,8 +127,8 @@ pub(crate) fn assigned_slot_ranges_to_prove(
 }
 
 /// Calls `sign` once for each widest-first held run that still needs this
-/// signer's proof. Runs containing an assigned range come first and cannot be
-/// skipped. Other runs use the caller's unassigned skip policy.
+/// signer's proof. Runs containing an assigned range come first. The callback
+/// result says whether the attempt consumes the generation limit.
 pub(super) fn sign_held_ingress_proof_runs(
     held_leaves: BTreeMap<u32, IngressMerkleLeaf>,
     assigned_ranges: Option<&[SlotRange]>,

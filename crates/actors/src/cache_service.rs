@@ -2599,9 +2599,9 @@ impl InnerCacheTask {
     ///
     /// A root is considered when this node is staked, its cached row has a
     /// non-empty `block_set`, and at least one tx is unpromoted. Assigned
-    /// canonical slot ranges are tried without the unassigned skip policy and
-    /// require a live Submit module to persist them. Otherwise the widest
-    /// complete leaf range can be generated from durable compact leaves.
+    /// canonical slot ranges require a live Submit module to persist them.
+    /// Otherwise the widest complete leaf range can be generated from durable
+    /// compact leaves.
     /// Placement reads run after the database scan transaction is closed.
     fn restore_submit_ingress_proofs_limited(
         &self,
@@ -2779,24 +2779,7 @@ impl InnerCacheTask {
                 needs,
                 &usable_own_proofs,
                 remaining_budget,
-                |chunk_start, chunk_end, _, contains_assigned_range| {
-                    if !contains_assigned_range {
-                        match self.unassigned_restore_has_enough_covering_proofs(
-                            data_commitment,
-                            local_address,
-                            chunk_start,
-                            chunk_end,
-                            latest_height,
-                            &epoch_snapshot,
-                        ) {
-                            Ok(true) => return false,
-                            Ok(false) => {}
-                            Err(error) => {
-                                restore_error = Some(error);
-                                return false;
-                            }
-                        }
-                    }
+                |chunk_start, chunk_end, _, _| {
                     let Some(generation_lease) = self
                         .ingress_proof_generation_state
                         .try_acquire(data_commitment, chunk_start)
@@ -2875,61 +2858,6 @@ impl InnerCacheTask {
             }
         }
         Ok(attempted)
-    }
-
-    fn unassigned_restore_has_enough_covering_proofs(
-        &self,
-        data_commitment: DataCommitment,
-        local_address: irys_types::IrysAddress,
-        chunk_start: u32,
-        chunk_end: u32,
-        latest_height: u64,
-        epoch_snapshot: &EpochSnapshot,
-    ) -> eyre::Result<bool> {
-        let minimum_anchor_height = latest_height.saturating_sub(
-            u64::from(
-                self.config
-                    .consensus
-                    .mempool
-                    .ingress_proof_anchor_expiry_depth,
-            ) / 2,
-        );
-        let proofs = self.db.view_cache_eyre(|tx| {
-            irys_database::ingress_proofs_by_commitment(tx, data_commitment)
-        })?;
-        let mut signers = BTreeSet::new();
-        for (_, compact) in proofs {
-            if compact.address == local_address
-                || !epoch_snapshot.is_staked(compact.address)
-                || compact.proof.chunk_start > chunk_start
-                || compact.proof.chunk_end < chunk_end
-            {
-                continue;
-            }
-            if crate::anchor_validation::get_anchor_height(
-                &self.block_tree_guard,
-                &self.db,
-                compact.proof.anchor,
-                true,
-            )?
-            .is_some_and(|height| height >= minimum_anchor_height)
-            {
-                signers.insert(compact.address);
-            }
-        }
-        let timestamp = self
-            .block_tree_guard
-            .read()
-            .get_latest_canonical_entry()
-            .header()
-            .timestamp
-            .to_secs();
-        Ok(signers.len()
-            >= usize::from(crate::block_validation::required_ingress_proofs_total(
-                &self.config.consensus.hardforks,
-                timestamp,
-                epoch_snapshot,
-            )))
     }
 
     /// True when a cached body has no persisted placement or still has an
@@ -7993,9 +7921,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skip_policy_ignores_pending_stake_signers() -> eyre::Result<()> {
+    async fn restore_signs_despite_staked_covering_proof() -> eyre::Result<()> {
         let fixture = proof_fixture(AtCapacityCase {
             no_sibling_proof: false,
+            stake_sibling: true,
             ..AtCapacityCase::RESTORE
         })?;
         assert_eq!(
@@ -8005,7 +7934,7 @@ mod tests {
                 MAX_RESTORES_PER_RUN,
             )?,
             1,
-            "a signer outside the active epoch stake snapshot cannot suppress generation"
+            "another staked signer's covering proof must not suppress generation"
         );
         let local_address = fixture.task.config.irys_signer().address();
         assert_eq!(
@@ -8023,7 +7952,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assigned_miner_never_skips() -> eyre::Result<()> {
+    async fn restore_signs_assigned_range_despite_covering_proof() -> eyre::Result<()> {
         let fixture = proof_fixture(AtCapacityCase {
             module: Some(StoredCopy::FULL_SUBMIT),
             no_sibling_proof: false,
@@ -9241,6 +9170,8 @@ mod tests {
         no_expired_proof: bool,
         /// No other signer has a covering proof.
         no_sibling_proof: bool,
+        /// The sibling signer has active stake in the canonical epoch snapshot.
+        stake_sibling: bool,
         /// The canonical epoch snapshot has two Submit slots, slot 0 expired.
         expire_submit_slot_0: bool,
         /// This node has no active stake in the canonical epoch snapshot.
@@ -9300,6 +9231,7 @@ mod tests {
             remote_author: false,
             no_expired_proof: true,
             no_sibling_proof: true,
+            stake_sibling: false,
             expire_submit_slot_0: false,
             unstaked: false,
             missing_leaf: false,
@@ -9393,6 +9325,14 @@ mod tests {
             .hardforks
             .frontier
             .number_of_ingress_proofs_from_assignees = case.configured_assigned_copies;
+        if case.stake_sibling {
+            node_config
+                .consensus
+                .get_mut()
+                .hardforks
+                .frontier
+                .number_of_ingress_proofs_total = 1;
+        }
         if !case.under_capacity {
             // Force at_capacity = true: chunk_cache_size (0) >= 0.
             node_config.cache.max_cache_size_bytes = 0;
@@ -9654,6 +9594,18 @@ mod tests {
                     signer: local_addr,
                     amount: irys_types::U256::from(10_000_u64),
                     reward_address: local_addr,
+                },
+            );
+        }
+        if case.stake_sibling {
+            snapshot.commitment_state.stake_commitments.insert(
+                sibling_addr,
+                irys_domain::StakeEntry {
+                    id: H256::random(),
+                    commitment_status: irys_types::CommitmentStatus::Active,
+                    signer: sibling_addr,
+                    amount: irys_types::U256::from(10_000_u64),
+                    reward_address: sibling_addr,
                 },
             );
         }
