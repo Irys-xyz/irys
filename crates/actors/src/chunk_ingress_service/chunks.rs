@@ -165,8 +165,8 @@ pub fn select_data_size_from_storage_modules(
 enum ModuleWrites {
     /// Written, skipped, or not assigned to any module.
     Settled,
-    /// Nothing written: another write still occupies every placement, and
-    /// that write may yet fail.
+    /// Not fully settled: another write still occupies every placement, or a
+    /// module could not be checked. A later sender retry must reach placement.
     InFlight,
 }
 
@@ -265,20 +265,24 @@ async fn write_chunk_to_assigned_modules(
 ) -> Result<ModuleWrites, ChunkIngressError> {
     let mut wrote_any = false;
     let mut in_flight = false;
+    let mut checked_any = false;
+    let mut skipped_any = false;
     for sm in modules {
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
-            Ok(offsets) => offsets,
+            Ok(offsets) => {
+                checked_any = true;
+                offsets
+            }
             Err(error) => {
-                error!(
+                skipped_any = true;
+                warn!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
-                    "Failed to resolve writeable offsets"
+                    "Skipping storage module whose writeable offsets could not be resolved"
                 );
-                return Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::DatabaseError,
-                ));
+                continue;
             }
         };
         if writeable_offsets.is_empty() {
@@ -314,6 +318,14 @@ async fn write_chunk_to_assigned_modules(
             }
         }
     }
+    if skipped_any && !checked_any {
+        return Err(ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError,
+        ));
+    }
+    if skipped_any {
+        return Ok(ModuleWrites::InFlight);
+    }
     if !wrote_any && in_flight {
         // Another write already queued this placement, and the body is in
         // the chunk cache. The caller finishes the post-write steps; the
@@ -338,20 +350,24 @@ fn enqueue_chunk_to_assigned_modules(
 ) -> Result<ModuleWrites, ChunkIngressError> {
     let mut queued_any = false;
     let mut in_flight = false;
+    let mut checked_any = false;
+    let mut skipped_any = false;
     for sm in modules {
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
-            Ok(offsets) => offsets,
+            Ok(offsets) => {
+                checked_any = true;
+                offsets
+            }
             Err(error) => {
-                error!(
+                skipped_any = true;
+                warn!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
-                    "Failed to resolve writeable offsets"
+                    "Skipping storage module whose writeable offsets could not be resolved"
                 );
-                return Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::DatabaseError,
-                ));
+                continue;
             }
         };
         if writeable_offsets.is_empty() {
@@ -396,6 +412,14 @@ fn enqueue_chunk_to_assigned_modules(
                 ));
             }
         }
+    }
+    if skipped_any && !checked_any {
+        return Err(ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError,
+        ));
+    }
+    if skipped_any {
+        return Ok(ModuleWrites::InFlight);
     }
     if !queued_any && in_flight {
         debug!(
@@ -4091,6 +4115,60 @@ mod tests {
         module.force_sync_pending_chunks()?;
         assert_eq!(module.get_chunk_type(&offset), Some(ChunkType::Data));
         assert!(module.is_data_chunk_durable_at(offset));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn module_index_failure_does_not_block_a_healthy_module() -> eyre::Result<()> {
+        use irys_types::PartitionChunkOffset;
+
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_failed_module_index")
+            .build();
+        let healthy_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_healthy_module_index")
+            .build();
+        let chunk = five_byte_chunk(1);
+        let failed = indexed_module(&five_byte_config(failed_tmp.path(), None), &[&chunk]);
+        let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+
+        let writes =
+            write_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk)
+                .await?;
+
+        assert_eq!(writes, ModuleWrites::InFlight);
+        healthy.force_sync_pending_chunks()?;
+        assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        assert!(matches!(
+            write_chunk_to_assigned_modules(&[failed], &chunk).await,
+            Err(ChunkIngressError::Critical(
+                CriticalChunkIngressError::DatabaseError
+            ))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enqueue_skips_a_failed_module_index_and_queues_on_a_healthy_module() -> eyre::Result<()>
+    {
+        use irys_types::PartitionChunkOffset;
+
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_enqueue_failed_module_index")
+            .build();
+        let healthy_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_enqueue_healthy_module_index")
+            .build();
+        let chunk = five_byte_chunk(1);
+        let failed = indexed_module(&five_byte_config(failed_tmp.path(), None), &[&chunk]);
+        let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+
+        let writes = enqueue_chunk_to_assigned_modules(&[failed, Arc::clone(&healthy)], &chunk)?;
+
+        assert_eq!(writes, ModuleWrites::InFlight);
+        assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         Ok(())
     }
 
