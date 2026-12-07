@@ -1066,28 +1066,50 @@ async fn a_backlog_announcer_takes_the_slot_of_a_failed_source() -> eyre::Result
 }
 
 #[tokio::test]
-async fn parked_fetch_is_fetched_again_in_a_later_round() -> eyre::Result<()> {
+async fn parked_fetch_completes_the_claim_without_another_source() -> eyre::Result<()> {
     let chunk = valid_chunk(32, 27);
-    let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 0).await;
+    let mut receiver =
+        GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_fetch_delay_ms = 0);
+    receiver.chunk_announce_limits = Some(fast_limits());
     receiver.script_chunk_ingest(vec![ScriptedIngest::Reply(Ok(()))]); // Ok, no row: a park
-    // clone: the fake serves the body on both rounds
-    let (fake, requests) = serving_fake(vec![chunk.clone()]);
-    let source = add_fake_peer(&receiver, 0x68, spawn_fake(fake).await);
+    let (handle, _) = receiver.run_service();
+    wait_until_listening(receiver.gossip_addr()).await;
+    // clone: either source can serve the body, but accepted ingress ends the claim
+    let (first_fake, first_requests) = serving_fake(vec![chunk.clone()]);
+    let (second_fake, second_requests) = serving_fake(vec![chunk.clone()]);
+    let first = add_fake_peer(&receiver, 0x68, spawn_fake(first_fake).await);
+    let second = add_fake_peer(&receiver, 0x69, spawn_fake(second_fake).await);
+    let handler = receiver.data_handler().expect("handler");
+    let permits = handler.chunk_announce.fetch_permits.available_permits();
+    let blocked_fetches = Arc::clone(&handler.chunk_announce.fetch_permits)
+        .acquire_many_owned(u32::try_from(permits).expect("fits"))
+        .await
+        .expect("drain fetch permits");
 
-    post_announce(
-        receiver.gossip_addr(),
-        &source,
-        ChunkAnnouncement::from(&chunk),
-    )
-    .await;
-    poll_until(Duration::from_secs(10), "held after the re-fetch", || {
-        held(&receiver, &chunk.chunk_path_hash())
+    let claim = ChunkAnnouncement::from(&chunk);
+    post_announce(receiver.gossip_addr(), &first, claim).await;
+    post_announce(receiver.gossip_addr(), &second, claim).await;
+    assert_eq!(
+        handler.chunk_announce.sources(&claim),
+        vec![first.peer_id, second.peer_id],
+        "both sources join before the first fetch"
+    );
+    drop(blocked_fetches);
+    poll_until(Duration::from_secs(5), "accepted claim released", || {
+        handler.chunk_announce.claim_count() == 0
     })
     .await?;
+    assert!(!held(&receiver, &chunk.chunk_path_hash()));
+    assert_eq!(handler.chunk_announce.stats().bodies_fetch, 1);
     assert_eq!(
-        requests.load(Ordering::SeqCst),
-        2,
-        "one fetch per round until the row exists"
+        first_requests.load(Ordering::SeqCst),
+        1,
+        "the first source supplied the accepted body"
+    );
+    assert_eq!(
+        second_requests.load(Ordering::SeqCst),
+        0,
+        "accepted ingress finishes before another source or exhausted failure"
     );
     handle.stop().await?;
     Ok(())
