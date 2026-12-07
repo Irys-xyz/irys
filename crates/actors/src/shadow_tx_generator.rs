@@ -498,6 +498,9 @@ impl<'a> ShadowTxGenerator<'a> {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
+            // Credit assumes a group that passed the group-order rules (sorted,
+            // no overlap per signer, per-signer cap). Block validation and the
+            // producer's selection both run that check before this point.
             for &tx_index in &group.tx_indices {
                 let tx = &publish_ledger.txs[tx_index];
                 let perm_fee = tx.perm_fee.ok_or_else(|| {
