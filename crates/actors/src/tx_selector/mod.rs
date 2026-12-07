@@ -928,6 +928,7 @@ fn select_coverage_with_capacity(
     txs: &[CoverageTx],
     chunk_size: u64,
     max_proofs_per_commitment: usize,
+    max_proofs_per_signer: usize,
     remaining_capacity: usize,
 ) -> Option<(Vec<IngressProof>, Vec<usize>)> {
     let mut tx_prefix_len = txs.len();
@@ -937,6 +938,7 @@ fn select_coverage_with_capacity(
             &txs[..tx_prefix_len],
             chunk_size,
             max_proofs_per_commitment,
+            max_proofs_per_signer,
         )?;
         if selection.1.len() <= remaining_capacity {
             return Some(selection);
@@ -1151,6 +1153,12 @@ async fn get_publish_txs_and_proofs(
                 .hardforks
                 .max_ingress_proofs_per_commitment_at(current_timestamp),
         );
+        let max_proofs_per_signer = usize::from(
+            ctx.config
+                .consensus
+                .hardforks
+                .max_ingress_proofs_per_signer_per_commitment_at(current_timestamp),
+        );
         let geometry = ctx.config.data_tree_geometry();
 
         for tx_header in &tx_headers {
@@ -1316,6 +1324,7 @@ async fn get_publish_txs_and_proofs(
                 &group.coverage_txs,
                 ctx.config.consensus.chunk_size,
                 max_proofs_per_commitment,
+                max_proofs_per_signer,
                 remaining_capacity,
             );
             let Some((proofs, tx_indices)) = selected else {

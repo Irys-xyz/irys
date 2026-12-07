@@ -1838,6 +1838,10 @@ pub async fn prevalidate_block(
         .consensus
         .hardforks
         .max_ingress_proofs_per_commitment_at(block.timestamp_secs());
+    let max_ingress_proofs_per_signer_per_commitment = config
+        .consensus
+        .hardforks
+        .max_ingress_proofs_per_signer_per_commitment_at(block.timestamp_secs());
     let publish_txs = transactions.get_ledger_txs(DataLedger::Publish);
     // Reject a proof signed for another chain before signer recovery, PoA and VDF work.
     ingress_proof_chain_ids_are_valid(publish_ledger, publish_txs, config.consensus.chain_id)?;
@@ -2007,6 +2011,7 @@ pub async fn prevalidate_block(
             publish_txs,
             &parent_epoch_snapshot,
             max_ingress_proofs_per_commitment,
+            max_ingress_proofs_per_signer_per_commitment,
         )?;
     debug!(
         block.hash = ?block.block_hash,
@@ -7481,12 +7486,17 @@ pub async fn data_txs_are_valid(
         .consensus
         .hardforks
         .max_ingress_proofs_per_commitment_at(block.timestamp_secs());
+    let max_ingress_proofs_per_signer_per_commitment = config
+        .consensus
+        .hardforks
+        .max_ingress_proofs_per_signer_per_commitment_at(block.timestamp_secs());
     let (decoded_ingress_proofs, decoded_ingress_signers) =
         decode_and_validate_ingress_proof_signers(
             publish_ledger,
             publish_txs,
             &parent_epoch_snapshot,
             max_ingress_proofs_per_commitment,
+            max_ingress_proofs_per_signer_per_commitment,
         )?;
     let own_submit_txs = submit_txs
         .iter()
@@ -7953,6 +7963,7 @@ fn validate_ingress_proof_signers(
     groups: &[IngressProofGroup<'_>],
     publish_txs: &[DataTransactionHeader],
     parent_epoch_snapshot: &EpochSnapshot,
+    max_proofs_per_signer: u16,
 ) -> Result<Vec<Vec<IrysAddress>>, PreValidationError> {
     let mut decoded_signers = Vec::with_capacity(groups.len());
     for (group_index, group) in groups.iter().enumerate() {
@@ -7974,8 +7985,13 @@ fn validate_ingress_proof_signers(
             }
             signers.push(signer);
         }
-        check_group_order(group_index, group, &signers)
-            .map_err(|rule| PreValidationError::IngressProofCoverageRule { tx_id, rule })?;
+        check_group_order(
+            group_index,
+            group,
+            &signers,
+            usize::from(max_proofs_per_signer),
+        )
+        .map_err(|rule| PreValidationError::IngressProofCoverageRule { tx_id, rule })?;
         decoded_signers.push(signers);
     }
     Ok(decoded_signers)
@@ -7986,13 +8002,19 @@ fn decode_and_validate_ingress_proof_signers<'a>(
     publish_txs: &[DataTransactionHeader],
     parent_epoch_snapshot: &EpochSnapshot,
     max_proofs_per_commitment: u16,
+    max_proofs_per_signer: u16,
 ) -> Result<(Vec<IngressProofGroup<'a>>, Vec<Vec<IrysAddress>>), PreValidationError> {
     let decoded = decode_publish_ingress_proof_groups(
         publish_ledger,
         publish_txs,
         max_proofs_per_commitment,
     )?;
-    let signers = validate_ingress_proof_signers(&decoded, publish_txs, parent_epoch_snapshot)?;
+    let signers = validate_ingress_proof_signers(
+        &decoded,
+        publish_txs,
+        parent_epoch_snapshot,
+        max_proofs_per_signer,
+    )?;
     Ok((decoded, signers))
 }
 
@@ -9355,7 +9377,7 @@ mod tests {
             decode_publish_ingress_proof_groups(&ledger, std::slice::from_ref(&tx), 80).unwrap();
 
         assert!(matches!(
-            validate_ingress_proof_signers(&groups, std::slice::from_ref(&tx), &snapshot),
+            validate_ingress_proof_signers(&groups, std::slice::from_ref(&tx), &snapshot, 8),
             Err(PreValidationError::IngressProofCoverageRule {
                 rule: CoverageRuleError::ProofsNotSorted { group_index: 0, .. },
                 ..
@@ -9743,7 +9765,7 @@ mod tests {
         let groups = decode_publish_ingress_proof_groups(&unsorted, &txs, 80).unwrap();
         let snapshot = snapshot_with_active_signers(&[lower, higher]);
         assert!(matches!(
-            validate_ingress_proof_signers(&groups, &txs, &snapshot),
+            validate_ingress_proof_signers(&groups, &txs, &snapshot, 8),
             Err(PreValidationError::IngressProofCoverageRule {
                 tx_id,
                 rule: CoverageRuleError::ProofsNotSorted {
@@ -9774,6 +9796,7 @@ mod tests {
             std::slice::from_ref(&tx),
             &EpochSnapshot::default(),
             80,
+            8,
         )
         .unwrap_err();
         assert!(matches!(
@@ -9812,11 +9835,74 @@ mod tests {
                 std::slice::from_ref(&tx),
                 &snapshot,
                 80,
+                8,
             ),
             Err(PreValidationError::IngressProofCoverageRule {
                 rule: CoverageRuleError::OverlappingProofsForSigner { .. },
                 ..
             })
+        ));
+    }
+
+    #[tokio::test]
+    async fn prevalidation_rejects_too_many_proofs_from_one_signer() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let mut snapshot = snapshot_with_active_signers(&[&signer]);
+        snapshot.config = config.clone();
+        let tx_id = H256::repeat_byte(5);
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
+        let tx = publish_tx_header(tx_id, data_tree_root, 9);
+        let proofs = (0..9)
+            .map(|chunk_start| {
+                signed_range_proof(&signer, data_tree_root, 9, chunk_start, chunk_start + 1)
+            })
+            .collect();
+        let publish_ledger = DataTransactionLedger {
+            ledger_id: DataLedger::Publish.into(),
+            tx_root: H256::zero(),
+            tx_ids: H256List(vec![tx_id]),
+            total_chunks: 0,
+            expires: None,
+            proofs: Some(irys_types::IngressProofsList(proofs)),
+            required_proof_count: Some(1),
+        };
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.data_ledgers[DataLedger::Publish] = publish_ledger;
+        block.poa.chunk = None;
+        let transactions = BlockTransactions {
+            data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
+            ..Default::default()
+        };
+        let sealed_block = SealedBlock::new_unchecked(Arc::new(block), transactions);
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let result = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(PreValidationError::IngressProofCoverageRule {
+                tx_id: rejected_tx_id,
+                rule: CoverageRuleError::TooManyProofsForSigner {
+                    group_index: 0,
+                    signer: rejected_signer,
+                    count: 9,
+                    limit: 8,
+                },
+            }) if rejected_tx_id == tx_id && rejected_signer == signer.address()
         ));
     }
 
@@ -9864,6 +9950,7 @@ mod tests {
                 std::slice::from_ref(&tx),
                 &snapshot,
                 80,
+                8,
             )
             .is_ok()
         );
@@ -9924,6 +10011,7 @@ mod tests {
             std::slice::from_ref(&tx),
             &candidate_parent_snapshot,
             80,
+            8,
         )
         .unwrap();
         let slot_ranges = coverage_touched_slot_ranges(0, 1, 4);
@@ -11805,6 +11893,7 @@ mod commitment_version_tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: 80,
+                    max_ingress_proofs_per_signer_per_commitment: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -11827,6 +11916,7 @@ mod commitment_version_tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: 80,
+                    max_ingress_proofs_per_signer_per_commitment: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,

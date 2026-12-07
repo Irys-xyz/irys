@@ -12,7 +12,7 @@ use irys_types::ingress::CachedIngressProof;
 use irys_types::{Config, H256, IngressProof, IrysAddress, IrysTransactionCommon, U256};
 use reth::rpc::types::BlockId;
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tracing::{debug, warn};
 
 pub(crate) async fn fetch_balances_for_transactions<T: IrysTransactionCommon>(
@@ -265,8 +265,13 @@ pub(crate) fn select_coverage(
     txs: &[CoverageTx],
     chunk_size: u64,
     max_proofs_per_commitment: usize,
+    max_proofs_per_signer: usize,
 ) -> Option<(Vec<IngressProof>, Vec<usize>)> {
-    if chunk_size == 0 || max_proofs_per_commitment == 0 || candidates.is_empty() {
+    if chunk_size == 0
+        || max_proofs_per_commitment == 0
+        || max_proofs_per_signer == 0
+        || candidates.is_empty()
+    {
         return None;
     }
 
@@ -278,6 +283,18 @@ pub(crate) fn select_coverage(
     candidate_order.dedup_by_key(|&mut index| {
         let (proof, signer) = &candidates[index];
         (*signer, proof.chunk_start, proof.chunk_end)
+    });
+    let mut proof_count_by_signer = BTreeMap::<IrysAddress, usize>::new();
+    candidate_order.retain(|&index| {
+        let count = proof_count_by_signer
+            .entry(candidates[index].1)
+            .or_default();
+        if *count == max_proofs_per_signer {
+            false
+        } else {
+            *count += 1;
+            true
+        }
     });
 
     let mut active_tx_indices = (0..txs.len()).collect::<Vec<_>>();
@@ -445,7 +462,7 @@ pub(crate) fn select_coverage(
                 return None;
             }
             let group = group_for(&proofs, &active_tx_indices);
-            if check_group_order(0, &group, &signers).is_err() {
+            if check_group_order(0, &group, &signers, max_proofs_per_signer).is_err() {
                 return None;
             }
             let mut credited_bytes_per_tx = Vec::with_capacity(active_tx_indices.len());
@@ -501,8 +518,8 @@ mod tests {
     use proptest::prelude::*;
 
     use crate::ingress_proof_coverage::{
-        CoverageRequirement, check_group_order, check_no_idle_proofs, credit_tx, split_into_groups,
-        touched_slot_ranges,
+        CoverageRequirement, IngressProofGroup, check_group_order, check_no_idle_proofs, credit_tx,
+        split_into_groups, touched_slot_ranges,
     };
     use crate::tx_selector::select_coverage_with_capacity;
 
@@ -597,7 +614,7 @@ mod tests {
         let [group] = groups.as_slice() else {
             panic!("selection must emit exactly one proof group");
         };
-        check_group_order(0, group, &signers).unwrap();
+        check_group_order(0, group, &signers, 8).unwrap();
         let credits = selected_tx_indices
             .iter()
             .map(|&tx_index| {
@@ -626,7 +643,7 @@ mod tests {
             coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
         assert_eq!(selected, vec![proof(0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
@@ -643,7 +660,7 @@ mod tests {
         ];
         let txs = vec![coverage_tx(1, 0, 3, vec![0], vec![BTreeSet::new()])];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
         assert_eq!(selected.len(), 4);
         assert_eq!(tx_indices, vec![0]);
@@ -668,7 +685,7 @@ mod tests {
             coverage_tx(2, 5, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
         assert_eq!(selected, vec![proof(0, 5, 2), proof(5, 10, 3)]);
         assert_eq!(tx_indices, vec![0, 1]);
@@ -683,7 +700,7 @@ mod tests {
             coverage_tx(2, 0, 1, vec![0], vec![BTreeSet::new()]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
         assert_eq!(tx_indices, vec![1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
@@ -697,7 +714,7 @@ mod tests {
             coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
         assert_eq!(selected, vec![proof(0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
@@ -712,12 +729,12 @@ mod tests {
         ];
 
         let (all_proofs, all_tx_indices) =
-            select_coverage(&candidates, &txs, CHUNK_SIZE, 80).unwrap();
+            select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
         assert_eq!(all_tx_indices, vec![0, 1]);
         assert_eq!(all_proofs.len(), 2);
 
         let (limited_proofs, limited_tx_indices) =
-            select_coverage_with_capacity(&candidates, &txs, CHUNK_SIZE, 80, 1).unwrap();
+            select_coverage_with_capacity(&candidates, &txs, CHUNK_SIZE, 80, 8, 1).unwrap();
         assert_eq!(limited_tx_indices, vec![0]);
         assert_eq!(limited_proofs, vec![proof(0, 10, 1)]);
         assert_valid_selection(&limited_proofs, &limited_tx_indices, &candidates, &txs);
@@ -731,10 +748,55 @@ mod tests {
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 1).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 1, 8).unwrap();
 
         assert_eq!(selected, vec![proof(0, 10, 1)]);
         assert_eq!(tx_indices, vec![0]);
+        assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
+    }
+
+    #[test]
+    fn group_respects_the_per_signer_cap() {
+        let candidates = vec![
+            candidate(1, 0, 2, 1),
+            candidate(1, 2, 4, 2),
+            candidate(1, 4, 6, 3),
+            candidate(1, 6, 10, 4),
+            candidate(2, 6, 9, 5),
+            candidate(3, 9, 10, 6),
+        ];
+        let txs = vec![coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()])];
+
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 3).unwrap();
+        let signers = selected_signers(&selected, &candidates);
+
+        assert_eq!(
+            signers
+                .iter()
+                .filter(|&&signer| signer == address(1))
+                .count(),
+            3
+        );
+        assert_eq!(selected.len(), 5);
+        assert_eq!(tx_indices, vec![0]);
+        let group = IngressProofGroup {
+            data_tree_root: selected[0].data_tree_root,
+            data_size: selected[0].data_size,
+            proofs: &selected,
+            tx_indices: tx_indices.clone(),
+        };
+        let credited = credit_tx(
+            txs[0].tx_id,
+            txs[0].data_size,
+            CHUNK_SIZE,
+            &group,
+            &signers,
+            &txs[0].slot_ranges,
+            &txs[0].slot_assignees,
+            &txs[0].requirement,
+        )
+        .unwrap();
+        assert_eq!(credited, vec![2, 2, 2, 3, 1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 
@@ -758,7 +820,7 @@ mod tests {
                 vec![BTreeSet::new()],
             )];
 
-            let Some((selected, tx_indices)) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80) else {
+            let Some((selected, tx_indices)) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8) else {
                 return Ok(());
             };
             assert_valid_selection(&selected, &tx_indices, &candidates, &txs);

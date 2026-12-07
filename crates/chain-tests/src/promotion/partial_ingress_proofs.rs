@@ -470,7 +470,18 @@ fn assert_promoted_tx_proofs(
         .iter()
         .map(irys_types::IngressProof::recover_signer)
         .collect::<eyre::Result<Vec<_>>>()?;
-    check_group_order(0, group, &signers)?;
+    check_group_order(
+        0,
+        group,
+        &signers,
+        usize::from(
+            network
+                .config
+                .consensus_config()
+                .hardforks
+                .max_ingress_proofs_per_signer_per_commitment_at(promotion_block.timestamp_secs()),
+        ),
+    )?;
 
     let chunk_count = network
         .config

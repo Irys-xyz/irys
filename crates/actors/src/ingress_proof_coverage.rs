@@ -430,6 +430,15 @@ pub enum CoverageRuleError {
         first_proof_index: usize,
         second_proof_index: usize,
     },
+    #[error(
+        "proof group {group_index} has {count} proofs from signer {signer:?}, above the limit {limit}"
+    )]
+    TooManyProofsForSigner {
+        group_index: usize,
+        signer: IrysAddress,
+        count: usize,
+        limit: usize,
+    },
     #[error("expected {expected} proof signers but found {actual}")]
     SignerCountMismatch { expected: usize, actual: usize },
     #[error("expected {expected} slot-assignee entries but found {actual}")]
@@ -523,6 +532,7 @@ pub fn check_group_order(
     group_index: usize,
     group: &IngressProofGroup<'_>,
     signers: &[IrysAddress],
+    max_proofs_per_signer: usize,
 ) -> Result<(), CoverageRuleError> {
     if signers.len() != group.proofs.len() {
         return Err(CoverageRuleError::SignerCountMismatch {
@@ -550,7 +560,15 @@ pub fn check_group_order(
             proof_index,
         ));
     }
-    for ranges in ranges_by_signer.values_mut() {
+    for (signer, ranges) in &mut ranges_by_signer {
+        if ranges.len() > max_proofs_per_signer {
+            return Err(CoverageRuleError::TooManyProofsForSigner {
+                group_index,
+                signer: *signer,
+                count: ranges.len(),
+                limit: max_proofs_per_signer,
+            });
+        }
         ranges.sort_unstable();
         for adjacent in ranges.windows(2) {
             if adjacent[1].0 < adjacent[0].1 {
@@ -1451,7 +1469,7 @@ mod tests {
             proof(data_tree_root(1), 10, 0, 5),
         ];
         assert_eq!(
-            check_group_order(7, &group(&proofs), &[address(1), address(2)]),
+            check_group_order(7, &group(&proofs), &[address(1), address(2)], 8),
             Err(CoverageRuleError::ProofsNotSorted {
                 group_index: 7,
                 proof_index: 1,
@@ -1465,7 +1483,7 @@ mod tests {
             proof(data_tree_root(1), 10, 0, 5),
             proof(data_tree_root(1), 10, 0, 10),
         ];
-        check_group_order(0, &group(&proofs), &[address(1), address(2)]).unwrap();
+        check_group_order(0, &group(&proofs), &[address(1), address(2)], 8).unwrap();
     }
 
     #[test]
@@ -1476,12 +1494,56 @@ mod tests {
             proof(data_tree_root(1), 10, 5, 10),
         ];
         assert_eq!(
-            check_group_order(0, &group(&proofs), &[signer, signer]),
+            check_group_order(0, &group(&proofs), &[signer, signer], 8),
             Err(CoverageRuleError::OverlappingProofsForSigner {
                 first_proof_index: 0,
                 second_proof_index: 1,
             })
         );
+    }
+
+    #[test]
+    fn signer_proof_cap_is_enforced_per_group() {
+        let signer = address(1);
+        let proofs = (0..9)
+            .map(|chunk_start| proof(data_tree_root(1), 10, chunk_start, chunk_start + 1))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            check_group_order(0, &group(&proofs), &[signer; 9], 8),
+            Err(CoverageRuleError::TooManyProofsForSigner {
+                group_index: 0,
+                signer,
+                count: 9,
+                limit: 8,
+            })
+        );
+    }
+
+    #[test]
+    fn signer_proof_cap_accepts_exactly_the_limit() {
+        let signer = address(1);
+        let proofs = (0..8)
+            .map(|chunk_start| proof(data_tree_root(1), 10, chunk_start, chunk_start + 1))
+            .collect::<Vec<_>>();
+
+        check_group_order(0, &group(&proofs), &[signer; 8], 8).unwrap();
+    }
+
+    #[test]
+    fn signer_proof_cap_counts_each_signer_separately() {
+        let first = address(1);
+        let second = address(2);
+        let mut proofs = Vec::new();
+        let mut signers = Vec::new();
+        for chunk_start in 0..8 {
+            proofs.push(proof(data_tree_root(1), 10, chunk_start, chunk_start + 1));
+            signers.push(first);
+            proofs.push(proof(data_tree_root(1), 10, chunk_start, chunk_start + 1));
+            signers.push(second);
+        }
+
+        check_group_order(0, &group(&proofs), &signers, 8).unwrap();
     }
 
     #[test]

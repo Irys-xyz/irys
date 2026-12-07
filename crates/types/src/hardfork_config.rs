@@ -73,12 +73,20 @@ pub struct FrontierParams {
     #[serde(default = "default_max_ingress_proofs_per_commitment")]
     pub max_ingress_proofs_per_commitment: u16,
 
+    /// Maximum number of proofs from one signer in one data commitment's proof group.
+    #[serde(default = "default_max_ingress_proofs_per_signer_per_commitment")]
+    pub max_ingress_proofs_per_signer_per_commitment: u16,
+
     /// Number of ingress proofs required from assignees
     pub number_of_ingress_proofs_from_assignees: u8,
 }
 
 fn default_max_ingress_proofs_per_commitment() -> u16 {
     80
+}
+
+fn default_max_ingress_proofs_per_signer_per_commitment() -> u16 {
+    8
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -464,6 +472,15 @@ impl IrysHardforkConfig {
         self.frontier.max_ingress_proofs_per_commitment
     }
 
+    /// Get the maximum number of ingress proofs per signer and commitment at a specific timestamp.
+    /// Only Frontier sets this value, so the timestamp does not change the result.
+    pub fn max_ingress_proofs_per_signer_per_commitment_at(
+        &self,
+        _timestamp: UnixTimestamp,
+    ) -> u16 {
+        self.frontier.max_ingress_proofs_per_signer_per_commitment
+    }
+
     /// Get the number of ingress proofs from assignees required at a specific timestamp (in seconds).
     /// Only Frontier sets this value, so the timestamp does not change the result.
     pub fn number_of_ingress_proofs_from_assignees_at(&self, _timestamp: UnixTimestamp) -> u8 {
@@ -633,6 +650,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -665,6 +684,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: Some(Aurora {
@@ -697,6 +718,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -751,6 +774,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -801,6 +826,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -843,6 +870,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -872,6 +901,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 0,
             },
             aurora: None,
@@ -956,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn max_ingress_proofs_per_commitment_defaults_to_eighty_when_absent_from_toml() {
+    fn ingress_proof_caps_default_when_absent_from_toml() {
         let config: IrysHardforkConfig = toml::from_str(
             "
             [frontier]
@@ -970,6 +1001,14 @@ mod tests {
         assert_eq!(
             config.max_ingress_proofs_per_commitment_at(UnixTimestamp::from_secs(0)),
             80
+        );
+        assert_eq!(
+            config.frontier.max_ingress_proofs_per_signer_per_commitment,
+            8
+        );
+        assert_eq!(
+            config.max_ingress_proofs_per_signer_per_commitment_at(UnixTimestamp::from_secs(0)),
+            8
         );
     }
 
@@ -1004,6 +1043,8 @@ mod tests {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 1,
                 max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                max_ingress_proofs_per_signer_per_commitment:
+                    default_max_ingress_proofs_per_signer_per_commitment(),
                 number_of_ingress_proofs_from_assignees: 0,
             },
             aurora: None,
@@ -1085,6 +1126,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1114,6 +1157,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1139,6 +1184,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
@@ -1171,6 +1218,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1206,6 +1255,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1225,6 +1276,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
@@ -1319,6 +1372,8 @@ mod tests {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
                     max_ingress_proofs_per_commitment: default_max_ingress_proofs_per_commitment(),
+                    max_ingress_proofs_per_signer_per_commitment:
+                        default_max_ingress_proofs_per_signer_per_commitment(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
