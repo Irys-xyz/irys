@@ -92,6 +92,8 @@ pub(crate) enum AnnounceDecision {
     OverCapacity,
 }
 
+/// Key for one announced chunk and proof.
+/// Separate proofs use separate claims, so one response cannot satisfy another claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ClaimKey {
     chunk_key: ChunkKey,

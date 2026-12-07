@@ -661,15 +661,15 @@ fn database_contains_data_transactions(consensus: &DatabaseEnv) -> eyre::Result<
     Ok(consensus.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0)
 }
 
-/// Checks the database schema version on startup and either:
-/// - Migrates forward from V0/V1/V2/V3/V4 through to CURRENT
-/// - Returns an error if either DB version is newer than the binary (rollback not supported)
-/// - No-ops if both versions match
+/// Checks the database schema version on startup.
+/// Migrates a compatible V0, V1, V2, V3, or V4 database to the current version.
+/// Rejects a database version that is newer than the binary.
+/// Does nothing when both versions match.
 ///
-/// An unstamped consensus database with no rows in any consensus or legacy cache table
-/// is treated as brand new and stamped `DatabaseVersion::CURRENT` directly. A non-empty
-/// unstamped consensus database is treated as V0 (the versioning system didn't exist yet):
-/// V0→V1 adds the stamp with no data format change, and then all migrations through V5 run.
+/// An unstamped empty consensus database is new.
+/// The function stamps it with `DatabaseVersion::CURRENT`.
+/// A non-empty unstamped consensus database is V0.
+/// A compatible V0 database runs each migration through V5.
 ///
 /// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
 /// The V4→V5 migration clears the data cache tables in the cache env, because from V5 they

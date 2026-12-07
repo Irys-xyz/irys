@@ -37,7 +37,7 @@ thread_local! {
 /// the caller should short-circuit `try_generate_ingress_proof_for_root`.
 ///
 /// The commitment fixes the size, so one check remains: `block_set.is_empty()`,
-/// a cheap "has this data_root been seen in any block yet?" gate.  `block_set`
+/// a cheap "has this commitment been seen in any block yet?" gate. `block_set`
 /// is a hint with two writers (mempool `BlockConfirmed` pre-migration
 /// forward-fill + `persist_metadata` canonical writer); a stale
 /// `BlockConfirmed` processed after a reorg can leave an orphan hash here, so
@@ -47,7 +47,7 @@ thread_local! {
 /// valid if any future canonical tx has the same data_commitment — i.e.
 /// speculative, not wasted.  Canonical truth is re-derived by
 /// `tx_inclusion::find_canonical_ledger_range` at validation / promotion time.
-/// An empty set, by contrast, means no writer has ever attached this data_root
+/// An empty set means no writer has ever attached this commitment
 /// to a block, so we short-circuit.  After a reorg that empties block_set, the
 /// next canonical confirmation re-populates it via the mempool
 /// `BlockConfirmed` path (`lifecycle.rs:96`).
@@ -724,7 +724,7 @@ impl ChunkIngressServiceInner {
         let recent_key_hit = self.recent_valid_chunks.read().await.contains(&chunk_key);
         let leaf_address = recent_key_hit.then_some(self.ingress_address);
 
-        // Check to see if we have a cached data_root for this chunk. The leaf
+        // Check whether this chunk has a cache row. The leaf
         // is read in the same transaction, so it belongs to this row.
         let _fetch_size_span = info_span!("chunk.fetch_data_size").entered();
         let (cached_data_root, processed_under_current_row) = self
@@ -869,8 +869,8 @@ impl ChunkIngressServiceInner {
                 ),
             }
 
-            // We don't have a data_root for this chunk but possibly the transaction containing this
-            // chunks data_root will arrive soon. Park it in the pending chunks LRU cache until it does.
+            // The transaction header can arrive after its chunk.
+            // Park this sent chunk until that header creates the cache row.
             return self.park_until_header(data_commitment, chunk, role).await;
         };
 

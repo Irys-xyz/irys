@@ -404,7 +404,8 @@ async fn forward_chunk_to_ingress(
     service_senders: &ServiceSenders,
     unpacked: UnpackedChunk,
 ) -> Result<(), ChunkIngressError> {
-    // A fetched chunk belongs to an old placement: it must not park.
+    // Data sync fetched this chunk for an existing local placement.
+    // Do not park it as a new upload.
     ChunkIngressFacadeImpl::from(service_senders)
         .handle_chunk_ingress(unpacked, ChunkIngressSource::Fetched)
         .await

@@ -62,16 +62,16 @@ impl std::fmt::Debug for HttpAdmissionGuard {
     }
 }
 
-/// Where an ingested chunk came from. The source matters only for a chunk
-/// with no cache row: on the placed path (a storage placement holds the
-/// commitment) and for the replay skip of a placed chunk.
+/// Where an ingested chunk came from.
+/// The source controls parking when no cache row exists.
+/// It also controls the replay shortcut for a placed chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkIngressSource {
-    /// A chunk a client or a peer sent to this node (HTTP upload, gossip).
-    /// On the placed path it is stored from the placement and also parks
-    /// under its commitment: a later header for the same commitment (the same
-    /// data uploaded again) then drains it into the cache. A replay of it
-    /// while the same chunk is still parked is skipped.
+    /// A chunk that a client or peer sent to this node.
+    /// The placed path stores it and then tries to park it under its commitment.
+    /// A later header can drain the parked chunk into the cache.
+    /// A replay skips placement work after all placements accept the chunk.
+    /// The replay tries to park the chunk again if no identical copy remains.
     Sent,
     /// A chunk this node fetched (data sync, block-validation fetch) or
     /// re-ingests from the pending map (a drain). On the placed path it is
@@ -212,22 +212,21 @@ pub(crate) struct ChunkIngressServiceInner {
     pub(crate) max_control_plane_tasks: u32,
     pub(crate) service_senders: ServiceSenders,
     pub(crate) storage_modules_guard: StorageModulesReadGuard,
-    /// Chunks already written, by commitment and path. Two commitments of one
-    /// data tree root share chunk paths, so the path alone does not identify
-    /// the chunk. A cache row prune does not remove keys, so a key can be left
-    /// over from an earlier upload of the same data. A hit skips the chunk
-    /// only when the cache row and this node's ingress leaf for the chunk are
-    /// also present: the prune deletes the leaves with the row.
+    /// Chunks already written, keyed by commitment and chunk index.
+    /// A cache prune does not remove these keys.
+    /// Therefore, a key can remain from an earlier upload of the same data.
+    /// A hit skips the chunk only when its cache row and ingress leaf remain.
+    /// The prune deletes the leaves with the row.
     pub(crate) recent_valid_chunks: tokio::sync::RwLock<LruCache<ChunkKey, ()>>,
-    /// Sent chunks (HTTP upload, gossip) recently stored from a storage
-    /// placement with no cache row, and parked. Only the no-row path of a sent
-    /// chunk reads it: a replay of such a chunk skips the placement reads and
-    /// the proof check, but only while the pending map still holds the same
-    /// chunk at its offset. A key outlives the parked chunk (a header drains
-    /// it, the pending map evicts it, or another chunk replaces it). A fetched
-    /// chunk (data sync) does not read or write it. It is separate from
-    /// `recent_valid_chunks` so that the cached path still takes the chunk
-    /// when its header arrives.
+    /// Sent chunks that every storage placement holds or has accepted.
+    /// These chunks have no cache row.
+    /// A replay skips the placement scan, proof check, and module write.
+    /// It still verifies the body before it replaces a missing parked copy.
+    /// The key can outlive the parked chunk.
+    /// A header can drain the copy, or the pending map can remove it.
+    /// Fetched chunks do not read or write this cache.
+    /// This cache is separate from `recent_valid_chunks`.
+    /// Therefore, a later cache row still sends the chunk through the cached path.
     pub(crate) recent_placed_chunks: tokio::sync::RwLock<LruCache<ChunkKey, ()>>,
     pub(crate) pending_chunks: Arc<RwLock<PriorityPendingChunks>>,
     pub(crate) pending_ingress_proofs: Mutex<PendingIngressProofs>,

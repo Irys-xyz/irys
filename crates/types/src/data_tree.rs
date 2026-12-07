@@ -313,8 +313,8 @@ mod tests {
         let geometry = config.data_tree_geometry().unwrap();
         let signer = crate::irys::IrysSigner::random_signer(&config);
         let data_size = geometry.chunk_size() * 2;
-        // The chunks differ, so their proofs differ (identical chunks can
-        // share a proof, spec §7).
+        // The chunk index binds each leaf and proof.
+        // Use two proofs to test a proof mismatch.
         let data: Vec<u8> = (0..data_size).map(|byte| byte as u8).collect();
         let tx = signer.create_transaction(data, H256::zero()).unwrap();
         let root = tx.header.data_tree_root;

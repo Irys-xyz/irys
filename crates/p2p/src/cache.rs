@@ -164,8 +164,8 @@ mod tests {
     use super::*;
     use irys_types::{Base64, DataTreeRoot, TxChunkOffset, UnpackedChunk, data_tree::Geometry};
 
-    /// Two indices of one commitment can carry byte-identical proofs. The seen
-    /// cache keys chunks by index, so each gets its own entry.
+    /// This fixture gives two indices the same dummy proof bytes.
+    /// The seen cache keys chunks by index, so each gets its own entry.
     #[test]
     fn seen_cache_tells_two_indices_apart() {
         let geometry = Geometry::TESTING;

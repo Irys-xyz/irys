@@ -317,7 +317,8 @@ pub trait SubmoduleWrite: SubmoduleRead {
 
     /// Record one tx-path interval for the inclusive range `[start, end]`.
     ///
-    /// Only the same data root may overlap live coverage. `None` removes coverage.
+    /// Only the same data commitment may overlap live coverage.
+    /// `None` removes coverage.
     /// A data-path hash already stored on an offset stays.
     fn add_tx_path_hash_to_offset_range(
         &mut self,

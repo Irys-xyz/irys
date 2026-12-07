@@ -330,14 +330,16 @@ No prefix extractor. Bloom is off unless every family has a bloom.
 
 ### DataRootPlacements
 
-Key: data root, 32 bytes, then the interval start `u32`. 36 bytes. No
-separator.
+Key: data commitment, 32 bytes, then the interval start `u32`. The key is
+36 bytes and has no separator. The family keeps its old on-disk name.
 
 Value: 16 bytes. `end u32`, `tx_start i32`, `data_size u64`.
 
-No prefix extractor. A read seeks the 32-byte data root. Bloom is off
-unless every family has a bloom. A whole-key bloom cannot answer that
-seek.
+Prefix extractor `rocksdb.FixedPrefix.32`. A lookup seeks the 32-byte
+data commitment. It sets `prefix_same_as_start` and does not set
+`total_order_seek`. A full scan sets `total_order_seek`. The prefix bloom
+is always on at 10 bits per prefix. `whole_key_filtering` is false. The
+memtable prefix bloom ratio is 0.1.
 
 ### PendingBodyMigrations
 

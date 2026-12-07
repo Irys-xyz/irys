@@ -1166,9 +1166,9 @@ pub fn cached_data_root_by_commitment(
 
 /// Ensures `block_hash` is present in the `block_set` of an existing
 /// [`CachedDataRoot`] and clears `expiry_height` (matching `cache_data_root`'s
-/// confirmation semantics).  No-op if no entry exists for `data_root` — this
+/// confirmation semantics). No-op if no entry exists for `data_commitment`.
 /// helper is intended for migration-time consistency and must not fabricate
-/// cache entries for data_roots whose chunks the node never tracked.
+/// cache entries for commitments whose chunks the node never tracked.
 ///
 /// **Append-before-clear ordering** (mirrors the `(empty, None)` warn in
 /// `remove_data_root_block_set_entry`): the `block_set.push` happens before
@@ -1285,8 +1285,8 @@ pub fn cache_chunk_verified(
     geometry: &Geometry,
 ) -> eyre::Result<CacheChunkOutcome> {
     let data_commitment = chunk.data_commitment(geometry);
-    // The body is keyed by (commitment, chunk index). Two commitments of one
-    // data tree root can share a data_path, so each keeps its own body row.
+    // The body is keyed by commitment and chunk index.
+    // Proof storage identity does not define body identity.
     let chunk_key = chunk_key(data_commitment, chunk.tx_offset);
 
     if tx.get::<CachedDataRoots>(data_commitment)?.is_none() {
@@ -1730,7 +1730,8 @@ pub fn backfill_cached_ingress_data_hashes(
     Ok(retry_roots)
 }
 
-/// Deletes every compact leaf associated with a data root, across signer keys.
+/// Deletes every compact leaf associated with a data commitment.
+/// The deletion covers all signer keys.
 pub fn delete_ingress_leaves_by_data_root(
     tx: &ScopedTxMut<Cache>,
     data_commitment: DataCommitment,
@@ -1907,8 +1908,7 @@ pub fn delete_peer_list_item<T: DbTxMut>(tx: &T, peer_id: &IrysPeerId) -> eyre::
     Ok(tx.delete::<PeerListItems>(*peer_id, None)?)
 }
 
-/// Gets all ingress proofs associated with a specific data_root
-///
+/// Gets all ingress proofs associated with a data commitment.
 pub fn ingress_proofs_by_commitment(
     read_tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
     data_commitment: DataCommitment,
@@ -1938,7 +1938,7 @@ pub fn ingress_proof_by_commitment_address(
     }
 }
 
-/// Deletes only the ingress proof row for a specific (data_root, address) pair,
+/// Deletes only the ingress proof row for a commitment and address pair.
 /// leaving proofs from other signers intact.
 /// Returns `true` if a row was deleted, `false` if no matching row was found.
 ///
@@ -1965,7 +1965,7 @@ pub(crate) fn delete_ingress_proof_by_signer(
     }
 }
 
-/// Deletes the ingress proof for (data_root, address) ONLY if the stored row
+/// Deletes the ingress proof for a commitment and address only if the stored row
 /// still matches `expected`. Used by the prune loop to close the TOCTOU window
 /// between the scan and the delete: if another task stored a fresh proof for the
 /// same key between the scan and this call, the stale scanned value will not

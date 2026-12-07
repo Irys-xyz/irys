@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
-/// Shared, process-local exclusion so one task generates a data root's proof.
+/// Shared, process-local exclusion so one task generates a commitment's proof.
 ///
 /// Cache eviction does not take this lock.
 #[derive(Clone, Debug, Default)]
@@ -154,13 +154,13 @@ pub enum IngressProofGenerationError {
     /// Node is not staked in the current epoch - this is expected behavior for unstaked nodes.
     #[error("Node is not staked in current epoch")]
     NodeNotStaked,
-    /// Proof generation is already in progress for this data root.
+    /// Proof generation is already in progress for this commitment.
     #[error("Proof generation already in progress")]
     AlreadyGenerating,
     /// Invalid data size for the transaction.
     #[error("Invalid data size: {0}")]
     InvalidDataSize(String),
-    /// The data root was removed before proof generation could begin.
+    /// The cached commitment was removed before proof generation could begin.
     #[error("Cached data root is no longer available")]
     DataRootUnavailable,
     /// Validated compact leaves have not arrived for every expected position.
@@ -617,7 +617,7 @@ pub fn gossip_ingress_proof(
     }
 }
 
-/// Loads the exact gap-free compact leaf sequence for a confirmed data root.
+/// Loads the exact gap-free compact leaf sequence for a confirmed commitment.
 /// This is the sole database scan used by proof generation.
 pub fn load_complete_ingress_leaves(
     db: &DatabaseProvider,

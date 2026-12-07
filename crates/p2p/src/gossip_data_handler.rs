@@ -76,9 +76,9 @@ fn jittered_fetch_delay(base: Duration) -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(half_ms..=max_ms))
 }
 
-/// A fetched body answers a claim when it names the same chunk.
-/// The tree root, data size and chunk index all participate in identity:
-/// accepting a different size would change the data commitment and chunk key.
+/// A fetched body answers a claim when it names the same chunk and proof.
+/// The tree root, data size, and chunk index define the chunk identity.
+/// The proof hash binds the response to the announced proof.
 fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnnouncement) -> bool {
     body.data_tree_root == claim.data_tree_root
         && body.data_size == claim.data_size
@@ -292,10 +292,11 @@ where
         }
     }
 
-    /// Verified possession: a `CachedChunks` row exists. Ingress writes the
-    /// row only after validating path, length, byte range and leaf hash,
-    /// and commits it before replying. A DB error counts as not held, so
-    /// the caller fetches rather than drops the chunk.
+    /// Verified possession means that a `CachedChunks` row exists.
+    /// Ingress writes the row only after the v2 proof opens the commitment.
+    /// It also checks the body length and chunk index against the claimed size.
+    /// Ingress commits the row before it replies.
+    /// A database error counts as not held, so the caller fetches the chunk.
     #[cfg(test)]
     pub(crate) fn chunk_is_held(&self, chunk_key: &ChunkKey) -> bool {
         match self
@@ -1557,6 +1558,8 @@ where
 
                 Ok(None)
             }
+            // Generic gossip pulls do not serve chunk bodies.
+            // The dedicated chunk-fetch route applies its own limits and proof claim.
             GossipDataRequestV2::Chunk(_chunk_key) => Ok(None),
         }
     }

@@ -183,8 +183,8 @@ pub mod v2 {
     use std::fmt::Debug;
     use std::sync::Arc;
 
-    /// Lightweight metadata for announcing a cached chunk without loading its
-    /// body into memory.
+    /// Metadata for announcing a cached chunk without loading its body.
+    /// The proof hash prevents claims for different proofs from sharing one fetch.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ChunkAnnouncement {
         pub data_tree_root: DataTreeRoot,
@@ -466,6 +466,8 @@ pub mod v2 {
         ExecutionPayload(B256),
         BlockHeader(BlockHash),
         BlockBody(BlockHash),
+        /// Retained for wire compatibility.
+        /// Generic gossip pulls do not serve chunk bodies.
         Chunk(ChunkKey),
         Transaction(H256),
     }

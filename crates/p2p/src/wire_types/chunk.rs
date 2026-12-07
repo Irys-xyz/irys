@@ -23,8 +23,10 @@ impl From<std::sync::Arc<irys_types::UnpackedChunk>> for UnpackedChunk {
     }
 }
 
-/// "I hold this chunk." Sent by a node re-broadcasting a chunk it received
-/// from gossip or data sync; also the body of a chunk-fetch request.
+/// "I hold this chunk and this proof."
+/// A node sends this when it advertises a cached chunk.
+/// It can rebroadcast after gossip or data sync, or read the cache metadata.
+/// It is also the body of a chunk-fetch request.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChunkAnnouncement {

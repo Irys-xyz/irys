@@ -965,10 +965,10 @@ pub struct StorageModule {
     reset_incomplete: AtomicBool,
     #[cfg(any(test, feature = "test-utils"))]
     reset_fail_next: AtomicBool,
-    /// `partition_offsets_for_commitment_chunk` fails while this is set.
-    /// Return a drive transition fault instead of aborting. Tests opt in.
+    /// Return a drive transition fault to tests instead of stopping the process.
     #[cfg(any(test, feature = "test-utils"))]
     return_drive_faults: AtomicBool,
+    /// Make `partition_offsets_for_commitment_chunk` fail in tests.
     #[cfg(any(test, feature = "test-utils"))]
     fail_data_root_index_read: AtomicBool,
     #[cfg(test)]
@@ -3690,14 +3690,14 @@ impl StorageModule {
         self.reset_fail_next.store(true, Ordering::SeqCst);
     }
 
-    /// `partition_offsets_for_commitment_chunk` returns an error while `fail` is set.
-    /// Let tests inspect a drive fault instead of aborting the process. This
-    /// switch is off by default.
+    /// Let tests inspect a drive fault instead of stopping the process.
+    /// This switch is off by default.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn return_drive_faults_for_test(&self, enabled: bool) {
         self.return_drive_faults.store(enabled, Ordering::SeqCst);
     }
 
+    /// Make `partition_offsets_for_commitment_chunk` return an error in tests.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_data_root_index_reads(&self, fail: bool) {
         self.fail_data_root_index_read.store(fail, Ordering::SeqCst);
@@ -3895,8 +3895,8 @@ impl StorageModule {
     /// chunk. This is the canonical forward mapping used by ingress writes,
     /// migration, and durability queries.
     ///
-    /// `None` means this storage module has no index entry for `data_root`.
-    /// `Some([])` means the root is indexed, but this transaction-relative
+    /// `None` means this storage module has no entry for `data_commitment`.
+    /// `Some([])` means the commitment is indexed, but this transaction-relative
     /// offset is not funded inside this partition.
     pub fn partition_offsets_for_commitment_chunk(
         &self,
@@ -4215,7 +4215,7 @@ impl StorageModule {
         Ok(true)
     }
 
-    /// Candidate offsets of `data_root` that this module is assigned to
+    /// Candidate offsets of `data_commitment` that this module is assigned to
     /// store: a local placement covers them, durable or not.
     pub fn placed_tx_offsets_for_data_root(
         &self,
@@ -9733,14 +9733,12 @@ impl StorageModule {
         None
     }
 
-    /// Aggregates DataRootInfo entries for a data_root across all submodules.
+    /// Aggregates `DataRootInfo` entries for a data commitment across all submodules.
     ///
-    /// Returns a combined DataRootInfoList containing all start_offsets and data_sizes
-    /// for this data_root found in any submodule's database.
+    /// Returns the start offsets and data sizes for this commitment.
     ///
-    /// # Returns
-    /// * `Ok(DataRootInfoList)` - Combined DataRootInfo List (may be empty if not found)
-    /// * `Err` - If any database read fails
+    /// Returns an empty list when the commitment is not found.
+    /// Returns an error when a database read fails.
     pub fn collect_data_root_infos(
         &self,
         data_commitment: DataCommitment,
