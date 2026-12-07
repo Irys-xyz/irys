@@ -48,28 +48,15 @@ impl PendingIngressProofs {
     ) -> bool {
         let id = proof.id();
         let new_anchor = proof.anchor;
-        if let Some((
-            existing,
-            existing_signer,
-            existing_anchor_height,
-            existing_parked_at_height,
-        )) = self.by_id.get(&id)
+        if let Some((_, existing_signer, existing_anchor_height, existing_parked_at_height)) =
+            self.by_id.get(&id)
         {
+            // The id covers every signed field, so an equal id means the
+            // same anchor and the same signer.
             debug_assert_eq!(*existing_signer, signer, "a proof id has one signer");
             let existing_signer = *existing_signer;
-            let existing_anchor = existing.anchor;
-            let (anchor_height, parked_at_height) = if existing_anchor == new_anchor {
-                (
-                    anchor_height.or(*existing_anchor_height),
-                    parked_at_height.min(*existing_parked_at_height),
-                )
-            } else {
-                (anchor_height, parked_at_height)
-            };
-            if existing_anchor != new_anchor {
-                self.unindex(id, existing_anchor);
-                self.index(id, new_anchor);
-            }
+            let anchor_height = anchor_height.or(*existing_anchor_height);
+            let parked_at_height = parked_at_height.min(*existing_parked_at_height);
             self.by_id.insert(
                 id,
                 (proof, existing_signer, anchor_height, parked_at_height),
