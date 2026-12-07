@@ -987,6 +987,13 @@ impl From<&NodeConfig> for MempoolConfig {
             max_valid_submit_txs: value.mempool.max_valid_submit_txs,
             max_valid_commitment_addresses: value.mempool.max_valid_commitment_addresses,
             max_commitments_per_address: value.mempool.max_commitments_per_address,
+            max_pending_ingress_proofs: value.mempool.max_pending_ingress_proofs,
+            max_pending_ingress_proofs_per_signer: value
+                .mempool
+                .max_pending_ingress_proofs_per_signer,
+            max_pending_ingress_proofs_per_submit_assigned_signer: value
+                .mempool
+                .max_pending_ingress_proofs_per_submit_assigned_signer,
             // consensus
             max_data_txs_per_block: consensus.max_data_txs_per_block,
             max_commitment_txs_per_block: consensus.max_commitment_txs_per_block,
@@ -1120,6 +1127,15 @@ pub struct MempoolConfig {
     /// Limits the resources that can be consumed by a single address
     pub max_commitments_per_address: usize,
 
+    /// See `MempoolNodeConfig::max_pending_ingress_proofs`.
+    pub max_pending_ingress_proofs: usize,
+
+    /// See `MempoolNodeConfig::max_pending_ingress_proofs_per_signer`.
+    pub max_pending_ingress_proofs_per_signer: usize,
+
+    /// See `MempoolNodeConfig::max_pending_ingress_proofs_per_submit_assigned_signer`.
+    pub max_pending_ingress_proofs_per_submit_assigned_signer: usize,
+
     /// Maximum number of concurrent handlers for mempool messages
     pub max_concurrent_mempool_tasks: usize,
 
@@ -1167,6 +1183,9 @@ impl MempoolConfig {
             max_valid_submit_txs: 1000,
             max_valid_commitment_addresses: 100,
             max_commitments_per_address: 10,
+            max_pending_ingress_proofs: 4096,
+            max_pending_ingress_proofs_per_signer: 8,
+            max_pending_ingress_proofs_per_submit_assigned_signer: 64,
             max_concurrent_mempool_tasks: 10,
             max_concurrent_chunk_ingress_tasks: 10,
             max_control_plane_concurrent_tasks: 4,
@@ -3235,6 +3254,13 @@ mod validate_tests {
         assert_eq!(nc.mempool.max_http_chunk_waiters, 32);
         assert_eq!(nc.mempool.http_chunk_admission_timeout_millis, 5000);
         assert!(!nc.mempool.http_ingest_waits_for_module_write);
+        assert_eq!(nc.mempool.max_pending_ingress_proofs, 4096);
+        assert_eq!(nc.mempool.max_pending_ingress_proofs_per_signer, 8);
+        assert_eq!(
+            nc.mempool
+                .max_pending_ingress_proofs_per_submit_assigned_signer,
+            64
+        );
 
         Config::new_with_random_peer_id(nc)
             .validate()

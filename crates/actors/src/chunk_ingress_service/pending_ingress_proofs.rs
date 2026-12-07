@@ -2,12 +2,6 @@ use irys_types::ingress::IngressProof;
 use irys_types::{BlockHash, H256, IrysAddress};
 use std::collections::{HashMap, HashSet};
 
-/// Cap on parked proofs. Signature and stake already passed, so this bounds
-/// in-flight proofs from staked miners whose anchors are not canonical here.
-pub(crate) const MAX_PENDING_INGRESS_PROOFS: usize = 512;
-/// Per-signer share of the parked-proof capacity.
-pub(crate) const MAX_PENDING_INGRESS_PROOFS_PER_SIGNER: usize = 8;
-
 /// Ingress proofs parked because their anchor is unknown or not canonical.
 ///
 /// Keyed by [`IngressProof::id`] (signature hash). Indexed by anchor so a
@@ -48,6 +42,7 @@ impl PendingIngressProofs {
         &mut self,
         proof: IngressProof,
         signer: IrysAddress,
+        signer_cap: usize,
         anchor_height: Option<u64>,
         parked_at_height: u64,
     ) -> bool {
@@ -82,8 +77,7 @@ impl PendingIngressProofs {
             return true;
         }
         if self.by_id.len() >= self.max_entries
-            || self.by_signer_count.get(&signer).copied().unwrap_or(0)
-                >= MAX_PENDING_INGRESS_PROOFS_PER_SIGNER
+            || self.by_signer_count.get(&signer).copied().unwrap_or(0) >= signer_cap
         {
             return false;
         }
@@ -156,6 +150,7 @@ impl PendingIngressProofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use irys_types::config::MempoolNodeConfig;
     use irys_types::ingress::IngressProofV2;
     use irys_types::{IrysAddress, IrysSignature, Signature};
 
@@ -180,9 +175,15 @@ mod tests {
         let mut cache = PendingIngressProofs::new(2);
         let a = H256::from([1_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(dummy_proof(1, a), signer, Some(0), 0));
-        assert!(cache.put(dummy_proof(2, a), signer, Some(0), 0));
-        assert!(!cache.put(dummy_proof(3, a), signer, Some(0), 0));
+        assert!(cache.put(dummy_proof(1, a), signer, usize::MAX, Some(0), 0));
+        assert!(cache.put(dummy_proof(2, a), signer, usize::MAX, Some(0), 0));
+        assert!(!cache.put(
+            dummy_proof(3, a),
+            IrysAddress::repeat_byte(2),
+            usize::MAX,
+            Some(0),
+            0
+        ));
         assert_eq!(cache.len(), 2);
     }
 
@@ -194,9 +195,9 @@ mod tests {
         let replacement = first.clone();
         let id = first.id();
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(first, signer, Some(0), 0));
+        assert!(cache.put(first, signer, 1, Some(0), 0));
         assert_eq!(replacement.id(), id);
-        assert!(cache.put(replacement, signer, Some(0), 0));
+        assert!(cache.put(replacement, signer, 1, Some(0), 0));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.take_for_anchor(a, 0, 0).len(), 1);
     }
@@ -207,9 +208,9 @@ mod tests {
         let a = H256::from([1_u8; 32]);
         let b = H256::from([2_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(dummy_proof(1, a), signer, Some(0), 0));
-        assert!(cache.put(dummy_proof(2, a), signer, Some(0), 0));
-        assert!(cache.put(dummy_proof(3, b), signer, Some(0), 0));
+        assert!(cache.put(dummy_proof(1, a), signer, usize::MAX, Some(0), 0));
+        assert!(cache.put(dummy_proof(2, a), signer, usize::MAX, Some(0), 0));
+        assert!(cache.put(dummy_proof(3, b), signer, usize::MAX, Some(0), 0));
 
         let drained = cache.take_for_anchor(a, 0, 0);
         assert_eq!(drained.len(), 2);
@@ -223,8 +224,8 @@ mod tests {
         let mut cache = PendingIngressProofs::new(8);
         let anchor = H256::from([1_u8; 32]);
         let signer = IrysAddress::repeat_byte(1);
-        assert!(cache.put(dummy_proof(1, anchor), signer, None, 10));
-        assert!(cache.put(dummy_proof(1, anchor), signer, None, 14));
+        assert!(cache.put(dummy_proof(1, anchor), signer, usize::MAX, None, 10));
+        assert!(cache.put(dummy_proof(1, anchor), signer, usize::MAX, None, 14));
 
         assert!(
             cache
@@ -244,37 +245,75 @@ mod tests {
     }
 
     #[test]
-    fn one_signer_cannot_fill_the_pending_pool() {
-        let mut cache = PendingIngressProofs::new(MAX_PENDING_INGRESS_PROOFS);
+    fn staked_only_signer_is_limited_to_default_cap() {
+        let config = MempoolNodeConfig::default();
+        let cap = config.max_pending_ingress_proofs_per_signer;
+        assert_eq!(cap, 8);
+        let mut cache = PendingIngressProofs::new(config.max_pending_ingress_proofs);
         let anchor = H256::from([1_u8; 32]);
         let first_signer = IrysAddress::repeat_byte(1);
-        for seed in 0..MAX_PENDING_INGRESS_PROOFS_PER_SIGNER {
-            assert!(cache.put(dummy_proof(seed as u64, anchor), first_signer, Some(0), 0));
+        for seed in 0..cap {
+            assert!(cache.put(
+                dummy_proof(seed as u64, anchor),
+                first_signer,
+                cap,
+                Some(0),
+                0
+            ));
         }
         assert!(!cache.put(
-            dummy_proof(MAX_PENDING_INGRESS_PROOFS_PER_SIGNER as u64, anchor),
+            dummy_proof(cap as u64, anchor),
             first_signer,
+            cap,
             Some(0),
             0,
         ));
 
         assert!(cache.put(
-            dummy_proof((MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 1) as u64, anchor),
+            dummy_proof((cap + 1) as u64, anchor),
             IrysAddress::repeat_byte(2),
+            cap,
             Some(0),
             0,
         ));
-        assert_eq!(cache.len(), MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 1);
+        assert_eq!(cache.len(), cap + 1);
 
-        assert_eq!(
-            cache.take_for_anchor(anchor, 0, 0).len(),
-            MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 1
-        );
+        assert_eq!(cache.take_for_anchor(anchor, 0, 0).len(), cap + 1);
         assert!(cache.put(
-            dummy_proof((MAX_PENDING_INGRESS_PROOFS_PER_SIGNER + 2) as u64, anchor),
+            dummy_proof((cap + 2) as u64, anchor),
             first_signer,
+            cap,
             Some(0),
             0,
         ));
+    }
+
+    #[test]
+    fn submit_assigned_signer_is_limited_to_default_cap() {
+        let config = MempoolNodeConfig::default();
+        let cap = config.max_pending_ingress_proofs_per_submit_assigned_signer;
+        assert_eq!(cap, 64);
+        let mut cache = PendingIngressProofs::new(config.max_pending_ingress_proofs);
+        let anchor = H256::from([1_u8; 32]);
+        let signer = IrysAddress::repeat_byte(1);
+
+        for seed in 0..cap {
+            assert!(cache.put(dummy_proof(seed as u64, anchor), signer, cap, Some(0), 0));
+        }
+        assert!(!cache.put(dummy_proof(cap as u64, anchor), signer, cap, Some(0), 0));
+        assert_eq!(cache.len(), cap);
+    }
+
+    #[test]
+    fn each_put_uses_the_current_signer_cap() {
+        let mut cache = PendingIngressProofs::new(4);
+        let anchor = H256::from([1_u8; 32]);
+        let signer = IrysAddress::repeat_byte(1);
+
+        assert!(cache.put(dummy_proof(1, anchor), signer, 1, Some(0), 0));
+        assert!(cache.put(dummy_proof(2, anchor), signer, 2, Some(0), 0));
+        assert!(!cache.put(dummy_proof(3, anchor), signer, 1, Some(0), 0));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.signer_count(signer), 2);
     }
 }

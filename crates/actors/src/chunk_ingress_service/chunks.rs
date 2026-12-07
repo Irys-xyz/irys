@@ -5158,6 +5158,7 @@ mod tests {
                 config.consensus.clone(),
             ))));
         let ingress_address = config.irys_signer().address();
+        let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
         let inner = ChunkIngressServiceInner {
             block_tree_read_guard,
             config,
@@ -5179,7 +5180,9 @@ mod tests {
                 super::super::PriorityPendingChunks::new(PENDING_ENTRY_CAP, preheader_cap),
             )),
             pending_ingress_proofs: std::sync::Mutex::new(
-                super::super::pending_ingress_proofs::PendingIngressProofs::new(8),
+                super::super::pending_ingress_proofs::PendingIngressProofs::new(
+                    max_pending_ingress_proofs,
+                ),
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
             ingress_proof_generation_state: super::super::IngressProofGenerationState::new(),

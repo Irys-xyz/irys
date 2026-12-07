@@ -8,8 +8,8 @@ use irys_domain::BlockTreeReadGuard;
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    BlockHash, Config, DataCommitment, H256, IngressMerkleLeaf, IngressProof, SendTraced as _,
-    Traced,
+    BlockHash, Config, DataCommitment, DataLedger, H256, IngressMerkleLeaf, IngressProof,
+    SendTraced as _, Traced,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -233,6 +233,17 @@ impl ChunkIngressServiceInner {
         if !epoch_snapshot.is_staked(address) && !commitment_snapshot.is_staked(address) {
             return Err(IngressProofError::UnstakedAddress);
         }
+        let signer_cap = if epoch_snapshot
+            .get_partition_assignments(address)
+            .iter()
+            .any(|assignment| assignment.ledger_id == Some(DataLedger::Submit.into()))
+        {
+            self.config
+                .mempool
+                .max_pending_ingress_proofs_per_submit_assigned_signer
+        } else {
+            self.config.mempool.max_pending_ingress_proofs_per_signer
+        };
 
         // First reject expired anchors using any known branch. Unknown and
         // live non-canonical anchors both wait for this node's chain choice.
@@ -269,7 +280,13 @@ impl ChunkIngressServiceInner {
                 self.pending_ingress_proofs
                     .lock()
                     .expect("pending ingress proofs lock poisoned")
-                    .put(ingress_proof, address, anchor_height, parked_at_height)
+                    .put(
+                        ingress_proof,
+                        address,
+                        signer_cap,
+                        anchor_height,
+                        parked_at_height,
+                    )
             };
             if !queued {
                 debug!(
@@ -1126,7 +1143,9 @@ mod unknown_anchor_tests {
                 super::super::PriorityPendingChunks::new(8, 8),
             )),
             pending_ingress_proofs: std::sync::Mutex::new(
-                super::super::pending_ingress_proofs::PendingIngressProofs::new(8),
+                super::super::pending_ingress_proofs::PendingIngressProofs::new(
+                    config.mempool.max_pending_ingress_proofs,
+                ),
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
             ingress_proof_generation_state: IngressProofGenerationState::new(),
@@ -1188,6 +1207,7 @@ mod ingest_tests {
         BlockBody, CommitmentStatus, IrysBlockHeader, NodeConfig, SealedBlock, U256,
         gossip::v2::{GossipBroadcastDataV2, GossipDataV2},
         ingress::generate_ingress_proof_from_root,
+        partition::PartitionAssignment,
     };
     use lru::LruCache;
     use reth::tasks::TaskExecutor;
@@ -1197,6 +1217,20 @@ mod ingest_tests {
 
     fn ingest_test_context(
         temp_dir: &std::path::Path,
+    ) -> (
+        ChunkIngressServiceInner,
+        crate::services::ServiceReceivers,
+        IrysSigner,
+        IrysBlockHeader,
+        IrysBlockHeader,
+        IrysBlockHeader,
+    ) {
+        ingest_test_context_with_submit_assignment(temp_dir, false)
+    }
+
+    fn ingest_test_context_with_submit_assignment(
+        temp_dir: &std::path::Path,
+        submit_assigned: bool,
     ) -> (
         ChunkIngressServiceInner,
         crate::services::ServiceReceivers,
@@ -1241,6 +1275,18 @@ mod ingest_tests {
                 reward_address: signer.address(),
             },
         );
+        if submit_assigned {
+            let partition_hash = H256::random();
+            epoch_snapshot.partition_assignments.data_partitions.insert(
+                partition_hash,
+                PartitionAssignment {
+                    partition_hash,
+                    miner_address: signer.address(),
+                    ledger_id: Some(DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                },
+            );
+        }
         let sealed_tip = Arc::new(
             SealedBlock::new(
                 tip.clone(),
@@ -1289,6 +1335,7 @@ mod ingest_tests {
                 .expect("open test database");
         let (service_senders, receivers) = crate::test_helpers::build_test_service_senders();
         let ingress_address = config.irys_signer().address();
+        let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
         let inner = ChunkIngressServiceInner {
             block_tree_read_guard: BlockTreeReadGuard::new(Arc::new(StdRwLock::new(block_tree))),
             config,
@@ -1306,7 +1353,9 @@ mod ingest_tests {
             recent_placed_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
             pending_chunks: Arc::new(RwLock::new(super::super::PriorityPendingChunks::new(8, 8))),
             pending_ingress_proofs: std::sync::Mutex::new(
-                super::super::pending_ingress_proofs::PendingIngressProofs::new(8),
+                super::super::pending_ingress_proofs::PendingIngressProofs::new(
+                    max_pending_ingress_proofs,
+                ),
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
             ingress_proof_generation_state: IngressProofGenerationState::new(),
@@ -1500,6 +1549,44 @@ mod ingest_tests {
     }
 
     #[test]
+    fn submit_assigned_signer_parks_beyond_staked_only_cap() {
+        let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-proof-submit-assigned-parked")
+            .build();
+        let (inner, _receivers, signer, _genesis, side_chain_block, _tip) =
+            ingest_test_context_with_submit_assignment(temp_dir.path(), true);
+        let staked_only_cap = inner.config.mempool.max_pending_ingress_proofs_per_signer;
+        let submit_cap = inner
+            .config
+            .mempool
+            .max_pending_ingress_proofs_per_submit_assigned_signer;
+        assert_eq!(staked_only_cap, 8);
+        assert_eq!(submit_cap, 64);
+
+        for _ in 0..=staked_only_cap {
+            let proof = signed_proof(
+                &signer,
+                irys_types::DataTreeRoot(H256::random()),
+                32,
+                0,
+                1,
+                H256::random(),
+                inner.config.consensus.chain_id,
+                side_chain_block.block_hash,
+            );
+            cache_data_root(&inner, &proof);
+            assert_eq!(inner.handle_ingest_ingress_proof(proof), Ok(false));
+        }
+
+        let pending = inner
+            .pending_ingress_proofs
+            .lock()
+            .expect("pending ingress proofs lock");
+        assert_eq!(pending.len(), staked_only_cap + 1);
+        assert_eq!(pending.signer_count(signer.address()), staked_only_cap + 1);
+    }
+
+    #[test]
     fn parked_proof_is_accepted_and_gossiped_after_reorg() {
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-proof-side-chain-reorg")
@@ -1583,8 +1670,9 @@ mod ingest_tests {
             .build();
         let (inner, _receivers, signer, _genesis, side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
+        let signer_cap = inner.config.mempool.max_pending_ingress_proofs_per_signer;
 
-        for _ in 0..8 {
+        for _ in 0..signer_cap {
             let proof = signed_proof(
                 &signer,
                 irys_types::DataTreeRoot(H256::random()),
@@ -1603,8 +1691,8 @@ mod ingest_tests {
                 .pending_ingress_proofs
                 .lock()
                 .expect("pending ingress proofs lock");
-            assert_eq!(pending.len(), 8);
-            assert_eq!(pending.signer_count(signer.address()), 8);
+            assert_eq!(pending.len(), signer_cap);
+            assert_eq!(pending.signer_count(signer.address()), signer_cap);
         }
 
         let expiry_depth = u64::from(

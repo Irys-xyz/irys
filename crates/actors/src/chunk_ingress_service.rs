@@ -482,6 +482,7 @@ impl ChunkIngressService {
                     chunk_writer_buffer_size,
                     &handle_for_inner,
                 );
+                let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
 
                 let service = Self {
                     shutdown: shutdown_rx,
@@ -506,7 +507,7 @@ impl ChunkIngressService {
                         )),
                         pending_chunks,
                         pending_ingress_proofs: Mutex::new(PendingIngressProofs::new(
-                            pending_ingress_proofs::MAX_PENDING_INGRESS_PROOFS,
+                            max_pending_ingress_proofs,
                         )),
                         chunk_data_writer,
                         ingress_proof_generation_state,
