@@ -2364,29 +2364,55 @@ fn store_ingress_proof_for_address_checked(
     let resulting_proof_count =
         existing_proofs.len() - replace.iter().filter(|replace| **replace).count() + 1;
     if resulting_proof_count > usize::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER) {
-        let oldest_live = existing_proofs
+        let new_anchor_is_live =
+            new_anchor_height.is_some_and(|height| height >= minimum_valid_anchor_height);
+        if !new_anchor_is_live {
+            return Ok(StoreOutcome::RejectedOverLimit);
+        }
+
+        let mut proofs_over_limit =
+            resulting_proof_count - usize::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER);
+        let mut dead_proofs = existing_proofs
             .iter()
             .zip(&stored_anchor_heights)
             .enumerate()
             .filter_map(|(index, (existing, height))| {
-                if replace[index] {
-                    return None;
-                }
-                let height = (*height)?;
-                (height >= minimum_valid_anchor_height).then_some((
-                    index,
-                    height,
-                    existing.proof.chunk_start,
-                ))
+                (!replace[index]
+                    && !height.is_some_and(|height| height >= minimum_valid_anchor_height))
+                .then_some((index, existing.proof.chunk_start))
             })
-            .min_by_key(|(_, height, chunk_start)| (*height, *chunk_start));
-        let Some((oldest_index, oldest_height, _)) = oldest_live else {
-            return Ok(StoreOutcome::RejectedOverLimit);
-        };
-        if !new_anchor_height.is_some_and(|new_height| new_height > oldest_height) {
-            return Ok(StoreOutcome::RejectedOverLimit);
+            .collect::<Vec<_>>();
+        dead_proofs.sort_unstable_by_key(|(_, chunk_start)| *chunk_start);
+        for (index, _) in dead_proofs.into_iter().take(proofs_over_limit) {
+            replace[index] = true;
+            proofs_over_limit -= 1;
         }
-        replace[oldest_index] = true;
+
+        if proofs_over_limit > 0 {
+            let oldest_live = existing_proofs
+                .iter()
+                .zip(&stored_anchor_heights)
+                .enumerate()
+                .filter_map(|(index, (existing, height))| {
+                    if replace[index] {
+                        return None;
+                    }
+                    let height = (*height)?;
+                    (height >= minimum_valid_anchor_height).then_some((
+                        index,
+                        height,
+                        existing.proof.chunk_start,
+                    ))
+                })
+                .min_by_key(|(_, height, chunk_start)| (*height, *chunk_start));
+            let Some((oldest_index, oldest_height, _)) = oldest_live else {
+                return Ok(StoreOutcome::RejectedOverLimit);
+            };
+            if !new_anchor_height.is_some_and(|new_height| new_height > oldest_height) {
+                return Ok(StoreOutcome::RejectedOverLimit);
+            }
+            replace[oldest_index] = true;
+        }
     }
 
     let outcome = if replace.iter().any(|replace| *replace) {
@@ -4212,6 +4238,89 @@ mod tests {
             let stored = stored_proofs(&db, data_commitment, address)?;
             assert_eq!(stored.len(), usize::from(MAX_PROOFS));
             assert!(stored.iter().all(|stored| stored.proof != rejected));
+            Ok(())
+        }
+
+        #[test]
+        fn live_proof_at_limit_replaces_the_lowest_dead_proof() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let mut anchor_heights = Vec::new();
+            for index in 0..MAX_PROOFS {
+                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                store(&db, &stored, address, Some(49), &anchor_heights)?;
+                anchor_heights.push((stored.anchor, 49));
+            }
+            let replacement = proof(16, 17, 20);
+
+            assert_eq!(
+                store(&db, &replacement, address, Some(100), &anchor_heights)?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), usize::from(MAX_PROOFS));
+            assert!(stored.iter().all(|stored| stored.proof.chunk_start != 0));
+            assert!(stored.iter().any(|stored| stored.proof == replacement));
+            Ok(())
+        }
+
+        #[test]
+        fn live_proof_at_limit_replaces_dead_before_live() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let mut anchor_heights = Vec::new();
+            for index in 0..MAX_PROOFS {
+                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let height = if index == 0 { 49 } else { 100 };
+                store(&db, &stored, address, Some(height), &anchor_heights)?;
+                anchor_heights.push((stored.anchor, height));
+            }
+            let replacement = proof(16, 17, 20);
+
+            assert_eq!(
+                store(&db, &replacement, address, Some(101), &anchor_heights)?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), usize::from(MAX_PROOFS));
+            assert!(stored.iter().all(|stored| stored.proof.chunk_start != 0));
+            for live_start in (2..16).step_by(2) {
+                assert!(
+                    stored
+                        .iter()
+                        .any(|stored| stored.proof.chunk_start == live_start)
+                );
+            }
+            assert!(stored.iter().any(|stored| stored.proof == replacement));
+            Ok(())
+        }
+
+        #[test]
+        fn dead_proof_at_limit_does_not_evict_dead_proofs() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let mut original = Vec::new();
+            let mut anchor_heights = Vec::new();
+            for index in 0..MAX_PROOFS {
+                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                store(&db, &stored, address, Some(49), &anchor_heights)?;
+                anchor_heights.push((stored.anchor, 49));
+                original.push(stored);
+            }
+            let rejected = proof(16, 17, 20);
+
+            assert_eq!(
+                store(&db, &rejected, address, None, &anchor_heights)?,
+                StoreOutcome::RejectedOverLimit
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(
+                stored
+                    .into_iter()
+                    .map(|stored| stored.0.proof)
+                    .collect::<Vec<_>>(),
+                original
+            );
             Ok(())
         }
 
