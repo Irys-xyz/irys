@@ -777,7 +777,9 @@ impl ChunkIngressServiceInner {
             // header. A storage placement exists only for a tx that a block
             // included, so its commitment is anchored and its `data_size` is
             // the header's. Store the chunk in the modules that hold it.
-            // A failed placement read parks the chunk, as before this lookup.
+            // A failed placement read parks a sent chunk, as before this lookup.
+            // An external fetch belongs to an existing placement and must not
+            // wait for a header that will never arrive on this node.
             match self.placement_data_size_by_commitment(data_commitment) {
                 Ok(Some(data_size)) => {
                     return self
@@ -792,7 +794,27 @@ impl ChunkIngressServiceInner {
                         )
                         .await;
                 }
+                Ok(None)
+                    if source == ChunkIngressSource::Fetched
+                        && role == PendingDrainRole::External =>
+                {
+                    return Err(AdvisoryChunkIngressError::Other(
+                        "fetched chunk has no local storage placement".to_string(),
+                    )
+                    .into());
+                }
                 Ok(None) => {}
+                Err(error)
+                    if source == ChunkIngressSource::Fetched
+                        && role == PendingDrainRole::External =>
+                {
+                    warn!(
+                        ?error,
+                        chunk.data_commitment = %data_commitment,
+                        "Failed to read storage placements for a fetched chunk"
+                    );
+                    return Err(CriticalChunkIngressError::DatabaseError.into());
+                }
                 Err(error) => warn!(
                     ?error,
                     chunk.data_commitment = %data_commitment,
@@ -1079,7 +1101,7 @@ impl ChunkIngressServiceInner {
                 );
             }
         }
-        if source == ChunkIngressSource::Fetched {
+        if source == ChunkIngressSource::Fetched && role == PendingDrainRole::External {
             return Ok(());
         }
         // The module write above is already done when the park runs. If the
@@ -2336,6 +2358,61 @@ mod tests {
         Ok(())
     }
 
+    /// A fetched chunk is evidence for an existing local placement, not an
+    /// upload waiting for a header. Without either anchor, ingress rejects it
+    /// without filling the pending map.
+    #[tokio::test]
+    async fn fetched_chunk_with_no_cache_row_or_placement_does_not_park() -> eyre::Result<()> {
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-fetched-no-placement")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let data_commitment = size_key(data_root, 96);
+        let chunk = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 96,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+
+        let error = inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Fetched,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("a fetched chunk without a placement is not accepted");
+
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Advisory(AdvisoryChunkIngressError::Other(_))
+            ),
+            "{error:?}"
+        );
+        assert!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&data_commitment)
+                .is_none(),
+            "a fetched chunk without a placement does not park"
+        );
+        assert_eq!(
+            storage_module.get_chunk_type(&PartitionChunkOffset::from(1)),
+            Some(irys_domain::ChunkType::Entropy),
+            "nothing is stored without a matching placement"
+        );
+        Ok(())
+    }
+
     /// A chunk first lands in its module from the placement, and its key goes
     /// in `recent_placed_chunks`. Later a header for the same commitment is
     /// cached (the data is uploaded again), and the same chunk is sent again.
@@ -2486,6 +2563,49 @@ mod tests {
             );
             Ok(())
         })?;
+        Ok(())
+    }
+
+    /// A pending drain can run after the cache row was pruned or before the
+    /// header commit that triggered it became visible. A sent chunk that was
+    /// already accepted must remain pending even though its drain re-ingest is
+    /// marked as fetched internally.
+    #[tokio::test]
+    async fn sent_placed_chunk_is_restored_when_drained_without_a_cache_row() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-placement-drain-no-row")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (_storage_module, data, data_root, proofs) =
+            place_upload_without_cache_row(&mut inner)?;
+        let data_commitment = size_key(data_root, 64);
+        let chunk = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+        inner.process_pending_chunks_for_root(data_commitment).await;
+
+        let pending = inner.pending_chunks.read().await;
+        let restored = pending
+            .get(&data_commitment)
+            .and_then(|parked| parked.peek(&chunk.tx_offset));
+        assert_eq!(
+            restored,
+            Some(&chunk),
+            "the drain restores the sent chunk until a cache row can consume it"
+        );
         Ok(())
     }
 
@@ -2944,6 +3064,68 @@ mod tests {
             storage_module.get_chunk_type(&PartitionChunkOffset::from(1)),
             Some(irys_domain::ChunkType::Entropy),
             "a parked chunk is not written to the module"
+        );
+        Ok(())
+    }
+
+    /// A fetched chunk cannot safely park when the placement index is
+    /// unreadable. The local read failure is retryable and does not blame the
+    /// peer, but it is distinct from overload so data sync does not retry the
+    /// same ingress call forever.
+    #[tokio::test]
+    async fn fetched_chunk_returns_local_error_when_the_placement_read_fails() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-fetched-placement-read-fails")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let data_commitment = size_key(data_root, 64);
+        let chunk = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+
+        PLACEMENT_READ_FAULT_MODULES.with(|faulty| *faulty.borrow_mut() = vec![storage_module.id]);
+        let result = inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Fetched,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await;
+        PLACEMENT_READ_FAULT_MODULES.with(|faulty| faulty.borrow_mut().clear());
+        let error = result.expect_err("the placement read failure is returned");
+
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Critical(CriticalChunkIngressError::DatabaseError)
+            ),
+            "{error:?}"
+        );
+        assert!(
+            !crate::data_sync_service::ingress_error_is_invalid_peer_data(&error),
+            "a local placement read failure is not the peer's fault"
+        );
+        assert!(
+            !matches!(
+                error,
+                ChunkIngressError::Advisory(AdvisoryChunkIngressError::Overloaded)
+            ),
+            "data sync must requeue instead of retrying ingress forever"
+        );
+        assert!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&data_commitment)
+                .is_none(),
+            "a fetched chunk does not park after a placement read failure"
         );
         Ok(())
     }
