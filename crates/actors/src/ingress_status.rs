@@ -431,14 +431,15 @@ fn selector_candidates(
 ) -> eyre::Result<Vec<(IrysAddress, IrysAddress)>> {
     let non_expired =
         unexpired_ingress_proofs(stored_proofs, query.block_tree, query.db, query.config);
-    let (deduped, _) = dedup_ingress_proofs_by_signer(non_expired);
     let min_anchor_height = min_ingress_proof_anchor_height(query.parent_height + 1, query.config);
-    let anchor_valid =
-        anchor_valid_ingress_proofs(deduped, query.block_tree, query.db, min_anchor_height)?;
+    let mut anchor_valid =
+        anchor_valid_ingress_proofs(non_expired, query.block_tree, query.db, min_anchor_height)?;
+    anchor_valid.retain(|cached| cached.proof.chain_id == query.config.consensus.chain_id);
+    let (deduped, _) = dedup_ingress_proofs_by_signer(anchor_valid);
     let data_commitment = tx_header.data_commitment(&query.config.data_tree_geometry());
 
     let geometry = query.config.data_tree_geometry();
-    Ok(anchor_valid
+    Ok(deduped
         .into_iter()
         .filter_map(|cached| {
             let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
@@ -1028,23 +1029,56 @@ mod tests {
     }
 
     #[test]
-    fn ingress_status_dedup_keeps_the_invalid_anchor_over_a_later_valid_one() -> eyre::Result<()> {
+    fn ingress_status_filters_anchors_before_signer_dedup() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(1, 0), 201, 201)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let data_size = 2 * harness.config.consensus.chunk_size;
+        let header = data_header_with_size(H256::random(), data_root, data_size);
         let signer = harness.signer();
         harness.stake(signer.address());
         // Height 1 is inside the expiry window (min 1) and outside the inclusion
         // window (min 2) at tip 201. The canonical window does not reach height 1,
         // so persist that header or inclusion treats the anchor as unknown.
         persist_tree_block_as_canonical(&harness, 1)?;
-        let too_old_for_inclusion = harness.proof(&signer, data_root, harness.anchor_at(1), 1)?;
-        let valid = harness.proof(&signer, data_root, harness.anchor_at(201), 2)?;
+        let too_old_for_inclusion = harness.proof_for_range(
+            &signer,
+            data_root,
+            data_size,
+            0,
+            1,
+            harness.anchor_at(1),
+            1,
+        )?;
+        let valid = harness.proof_for_range(
+            &signer,
+            data_root,
+            data_size,
+            1,
+            2,
+            harness.anchor_at(201),
+            2,
+        )?;
 
         let got = harness.assess(&header, &[too_old_for_inclusion, valid], TS)?;
         assert_eq!(got.observed(), 1);
-        assert_eq!(got.eligible(), 0);
+        assert_eq!(got.eligible(), 1);
         assert_eq!(got.unassigned(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ingress_status_foreign_chain_proof_is_not_eligible() -> eyre::Result<()> {
+        let mut harness = Harness::testing()?;
+        let data_root = H256::random();
+        let header = data_header(H256::random(), data_root);
+        let signer = harness.signer();
+        harness.stake(signer.address());
+        let mut proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
+        proof.0.proof.chain_id += 1;
+
+        let got = harness.assess(&header, &[proof], TS)?;
+        assert_eq!(got.observed(), 1);
+        assert_eq!(got.eligible(), 0);
         Ok(())
     }
 
