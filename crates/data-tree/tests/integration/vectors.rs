@@ -11,9 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use irys_data_tree::{
-    DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash,
-    SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
-    depth, empty, leaf, node, size_witness, verify_chunk, verify_segment,
+    DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
+    MAX_SUBTREE_HEIGHT, NodeHash, SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf,
+    chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node, size_witness,
+    verify_chunk, verify_segment,
 };
 use serde::Deserialize;
 
@@ -27,6 +28,8 @@ const ZEROS: &str = "zeros";
 const PRIMITIVE_CASES: usize = 29;
 /// spec §10 testing root rows.
 const TESTING_ROOT_CASES: usize = 7;
+/// One short-final-chunk range under testing and mainnet geometry.
+const INGRESS_CASES: usize = 2;
 /// spec §10 mainnet sizes, each as mod251 and as zeros.
 const MAINNET_ROOT_CASES: usize = 34;
 /// Chunk counts 1..=17, plus 3 chunks of 1 GiB, plus the 4 chunks of the printed upload.
@@ -130,8 +133,10 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 7] = [
+const FILE_NAMES: [&str; 9] = [
     "chunk_proofs.json",
+    "ingress-independent.json",
+    "ingress.json",
     "multi_segment.json",
     "negative.json",
     "primitives.json",
@@ -147,6 +152,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     let roots_testing: VectorFile<RootCase> = read_json("roots_testing.json");
     let roots_mainnet: VectorFile<RootCase> = read_json("roots_mainnet.json");
     let chunk_proofs: VectorFile<ChunkProofCase> = read_json("chunk_proofs.json");
+    let ingress: VectorFile<IngressCase> = read_json("ingress.json");
     let segment_proofs: VectorFile<SegmentProofCase> = read_json("segment_proofs.json");
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
@@ -155,6 +161,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(roots_testing.cases.len(), TESTING_ROOT_CASES);
     assert_eq!(roots_mainnet.cases.len(), MAINNET_ROOT_CASES);
     assert_eq!(chunk_proofs.cases.len(), CHUNK_PROOF_CASES);
+    assert_eq!(ingress.cases.len(), INGRESS_CASES);
     assert_eq!(segment_proofs.cases.len(), SEGMENT_PROOF_CASES);
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
@@ -163,12 +170,14 @@ fn shared_vectors_match_the_crate_and_spec() {
         &roots_testing.description,
         &roots_mainnet.description,
         &chunk_proofs.description,
+        &ingress.description,
         &segment_proofs.description,
         &multi_segment.description,
         &negative.description,
     );
     assert!(primitives.geometry.is_none(), "primitives have no geometry");
     assert!(chunk_proofs.geometry.is_none());
+    assert!(ingress.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
     assert_same_geometry(roots_testing.geometry.as_ref().unwrap(), Geometry::TESTING);
     assert_same_geometry(roots_mainnet.geometry.as_ref().unwrap(), Geometry::MAINNET);
@@ -193,6 +202,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_roots(&roots_testing);
     check_roots(&roots_mainnet);
     check_chunk_proofs(&chunk_proofs);
+    check_ingress(&ingress);
     check_segment_proofs(&segment_proofs);
     check_multi_segment(&multi_segment);
     check_negative(&negative);
@@ -205,6 +215,7 @@ fn assert_descriptions(
     roots_testing: &str,
     roots_mainnet: &str,
     chunk_proofs: &str,
+    ingress: &str,
     segment_proofs: &str,
     multi_segment: &str,
     negative: &str,
@@ -239,6 +250,15 @@ fn assert_descriptions(
             "Testing geometry, mod251: every chunk of the printed 112-byte upload, including chunk 2. ",
             "size_proof is true when chunk_index is rightmost_chunk(data_size) = chunk_count - 1, ",
             "computed from data_size (spec §5, §9). Every upload here has that case."
+        )
+    );
+    assert_eq!(
+        ingress,
+        concat!(
+            "Signer-bound ingress roots (spec §10, §12). ",
+            "Testing and mainnet geometry each use mod251 bytes of length chunk_size + 1, ",
+            "signer 0x31 repeated 20 times, and range [0, 2). ",
+            "The second chunk is one byte and uses signer-bound empty tail subtrees."
         )
     );
     assert_eq!(
@@ -839,6 +859,54 @@ fn check_roots(file: &VectorFile<RootCase>) {
                 );
             }
         }
+    }
+}
+
+fn check_ingress(file: &VectorFile<IngressCase>) {
+    for case in &file.cases {
+        let geometry = geometry_of(&case.geometry);
+        let data = data_bytes(&case.pattern, case.data_size);
+        let tree = DataTree::from_bytes(geometry, &data).expect("ingress vector data tree");
+        let commitment = tree.data_commitment();
+        assert_eq!(
+            commitment.as_bytes(),
+            &decode_hash(&case.data_commitment),
+            "ingress commitment"
+        );
+        let signer_bytes = decode_hex(&case.signer, "ingress signer");
+        let signer = <[u8; 20]>::try_from(signer_bytes.as_slice()).expect("signer is 20 bytes");
+        let witness = ingress_range_witness(
+            &geometry,
+            &commitment,
+            case.data_size,
+            &signer,
+            case.chunk_start,
+            case.chunk_end,
+        )
+        .expect("ingress vector range");
+        assert_eq!(witness.as_bytes(), &decode_hash(&case.range_witness));
+
+        let mut builder = IngressTreeBuilder::new(
+            geometry,
+            commitment,
+            case.data_size,
+            signer,
+            case.chunk_start,
+            case.chunk_end,
+        )
+        .expect("ingress vector builder");
+        for chunk_index in case.chunk_start..case.chunk_end {
+            builder
+                .push_chunk(chunk_slice(&geometry, &data, case.data_size, chunk_index))
+                .expect("ingress vector chunk");
+        }
+        assert_eq!(
+            builder
+                .finish()
+                .expect("complete ingress vector")
+                .as_bytes(),
+            &decode_hash(&case.ingress_root)
+        );
     }
 }
 
@@ -1646,6 +1714,7 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::Size(SizeError::DataSizeOutOfRange { .. }) => "DataSizeOutOfRange",
         VerifyError::Size(SizeError::ChunkIndexOutOfRange { .. }) => "ChunkIndexOutOfRange",
         VerifyError::Size(SizeError::SegmentIndexOutOfRange { .. }) => "SegmentIndexOutOfRange",
+        VerifyError::Size(SizeError::ChunkRangeOutOfRange { .. }) => "ChunkRangeOutOfRange",
         VerifyError::InvalidChunkLength { .. } => "InvalidChunkLength",
         VerifyError::InvalidSegmentLength { .. } => "InvalidSegmentLength",
         VerifyError::InvalidProofLength { .. } => "InvalidProofLength",
@@ -1754,6 +1823,20 @@ struct RootCase {
     data_tree_root: String,
     size_witness: String,
     data_commitment: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressCase {
+    geometry: GeometryJson,
+    pattern: String,
+    data_size: u64,
+    signer: String,
+    chunk_start: u32,
+    chunk_end: u32,
+    data_commitment: String,
+    range_witness: String,
+    ingress_root: String,
 }
 
 #[derive(Debug, Deserialize)]

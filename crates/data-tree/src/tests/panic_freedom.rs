@@ -7,10 +7,15 @@
 use proptest::prelude::*;
 
 use super::strategies;
+use crate::IngressTreeBuilder;
 use crate::chunk_key;
 use crate::depth;
 use crate::geometry::Geometry;
-use crate::verify::{verify_chunk, verify_segment, verify_size};
+use crate::hash::ingress_range_witness;
+use crate::types::IngressRoot;
+use crate::verify::{
+    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment, verify_size,
+};
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -98,6 +103,24 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         let _ = depth(input.chunk_index, chunk_count).expect("chunk_index < chunk_count");
     }
     let _ = chunk_key(&input.commitment, input.chunk_index);
+    let signer = [0x31; 20];
+    let ingress_root = IngressRoot::from([0x92; 32]);
+    let _ = ingress_range_witness(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        &signer,
+        input.chunk_index,
+        input.segment_index,
+    );
+    let _ = IngressTreeBuilder::new(
+        geometry,
+        input.commitment,
+        input.data_size,
+        signer,
+        input.chunk_index,
+        input.segment_index,
+    );
 
     let chunk = verify_chunk(
         &geometry,
@@ -123,6 +146,41 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     assert!(
         segment.is_err(),
         "verify_segment accepted a commitment that was not built from these bytes (spec §6, §9)"
+    );
+    let ingress_chunk = verify_ingress_chunk(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        &ingress_root,
+        &signer,
+        input.chunk_index,
+        input.segment_index,
+        input.chunk_index,
+        &input.bytes,
+        &input.proof,
+        &input.proof,
+    );
+    assert!(
+        ingress_chunk.is_err(),
+        "verify_ingress_chunk accepted an unrelated commitment and ingress root"
+    );
+    let ingress_segment = verify_ingress_segment(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        &ingress_root,
+        &signer,
+        input.chunk_index,
+        input.segment_index,
+        input.chunk_index,
+        input.segment_index,
+        &input.bytes,
+        &input.proof,
+        &input.proof,
+    );
+    assert!(
+        ingress_segment.is_err(),
+        "verify_ingress_segment accepted an unrelated commitment and ingress root"
     );
     let size = verify_size(
         &geometry,
