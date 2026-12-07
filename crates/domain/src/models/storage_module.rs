@@ -103,6 +103,22 @@ fn data_runs_cover(map: &StorageIntervals, span: Interval<PartitionChunkOffset>)
     false
 }
 
+fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(u32, u32)> {
+    let mut intersections = Vec::new();
+    for (start, end) in ranges {
+        let span = ii(
+            PartitionChunkOffset::from(start),
+            PartitionChunkOffset::from(end),
+        );
+        for (run, chunk_type) in map.overlapping(span) {
+            if *chunk_type == ChunkType::Data {
+                intersections.push((run.start().0.max(start), run.end().0.min(end)));
+            }
+        }
+    }
+    merge_inclusive_ranges(intersections)
+}
+
 /// Real data tree root and data commitment for a stored tx path, checked
 /// against the proof leaf.
 ///
@@ -4149,6 +4165,78 @@ impl StorageModule {
             }
         }
         Ok(false)
+    }
+
+    /// Returns crash-persisted owned `Data` runs inside `span`.
+    pub fn persisted_owned_ranges(
+        &self,
+        data_commitment: DataCommitment,
+        span: Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
+        let mut owned = Vec::new();
+        for (range, submodule) in self.submodules.overlapping(span) {
+            let start = range.start().max(span.start());
+            let end = range.end().min(span.end());
+            submodule.db.view(|tx| {
+                for row in tx.tx_intervals_in_range(start, end)? {
+                    if tx.interval_data_commitment(&row)? == data_commitment {
+                        owned.push((row.start.0.max(start.0), row.end.0.min(end.0)));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let live = self
+            .intervals
+            .read()
+            .map_err(|_| eyre!("intervals lock poisoned"))?;
+        let owned = intersect_data_runs(merge_inclusive_ranges(owned), &live);
+        drop(live);
+        let pending = self
+            .pending_writes
+            .read()
+            .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+        let mut unavailable = pending
+            .keys()
+            .chain(pending.written_ahead.keys())
+            .map(|offset| (offset.0, offset.0))
+            .collect::<Vec<_>>();
+        drop(pending);
+        let disk = self.lock_interval_disk();
+        let owned = intersect_data_runs(owned, &disk.written);
+        unavailable.extend(
+            disk.mid_write
+                .values()
+                .flat_map(mid_write_intervals::MidWriteLog::spans)
+                .map(|span| (span.start().0, span.end().0)),
+        );
+        drop(disk);
+        let owned = subtract_inclusive_ranges(owned, merge_inclusive_ranges(unavailable));
+
+        let mut persisted = Vec::new();
+        let mut pending = owned;
+        while let Some((start, end)) = pending.pop() {
+            let range = ii(
+                PartitionChunkOffset::from(start),
+                PartitionChunkOffset::from(end),
+            );
+            if self.is_owned_span_persisted(data_commitment, range)? {
+                persisted.push((start, end));
+            } else if start < end {
+                let middle = start + (end - start) / 2;
+                pending.push((start, middle));
+                pending.push((middle + 1, end));
+            }
+        }
+        Ok(merge_inclusive_ranges(persisted)
+            .into_iter()
+            .map(|(start, end)| {
+                ii(
+                    PartitionChunkOffset::from(start),
+                    PartitionChunkOffset::from(end),
+                )
+            })
+            .collect())
     }
 
     /// True when `info` lies entirely inside this partition and every chunk
@@ -11436,6 +11524,41 @@ fn merge_inclusive_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     merged
 }
 
+fn subtract_inclusive_ranges(
+    ranges: Vec<(u32, u32)>,
+    excluded: Vec<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let mut result = Vec::new();
+    let mut excluded_index = 0;
+    for (start, end) in ranges {
+        let mut cursor = start;
+        let mut exhausted = false;
+        while excluded_index < excluded.len() && excluded[excluded_index].1 < cursor {
+            excluded_index += 1;
+        }
+        let mut index = excluded_index;
+        while index < excluded.len() && excluded[index].0 <= end {
+            let (excluded_start, excluded_end) = excluded[index];
+            if cursor < excluded_start {
+                result.push((cursor, end.min(excluded_start - 1)));
+            }
+            let Some(next) = excluded_end.checked_add(1) else {
+                exhausted = true;
+                break;
+            };
+            cursor = cursor.max(next);
+            if cursor > end {
+                break;
+            }
+            index += 1;
+        }
+        if !exhausted && cursor <= end {
+            result.push((cursor, end));
+        }
+    }
+    result
+}
+
 //==============================================================================
 // Tests
 //------------------------------------------------------------------------------
@@ -13150,6 +13273,24 @@ mod tests {
         assert!(!lower.holds_persisted_range(data_commitment, data_size, 2, 4)?);
         assert!(upper.holds_persisted_range(data_commitment, data_size, 2, 4)?);
         assert!(!upper.holds_persisted_range(data_commitment, data_size, 0, 2)?);
+        assert_eq!(
+            lower.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(6, 7)]
+        );
+        assert_eq!(
+            upper.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(0, 1)]
+        );
+        assert!(lower.write_chunk(
+            PartitionChunkOffset::from(6),
+            vec![7_u8; 32],
+            ChunkType::Data,
+        ));
+        assert_eq!(
+            lower.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(7, 7)],
+            "pending rewrites are not crash-persisted proof backing"
+        );
         Ok(())
     }
 

@@ -33,6 +33,86 @@ pub struct IngressMerkleLeaf {
     pub max_byte_range: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IngressMerklePeak {
+    id: [u8; HASH_SIZE],
+    min_byte_range: usize,
+    max_byte_range: usize,
+}
+
+/// Incrementally builds an ingress Merkle root without retaining its leaves.
+#[derive(Debug, Default)]
+pub struct IngressMerkleHasher {
+    peaks: [Option<IngressMerklePeak>; 32],
+    leaf_count: u32,
+    last_max_byte_range: usize,
+}
+
+impl IngressMerkleHasher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, leaf: IngressMerkleLeaf) -> Result<(), Error> {
+        let max_byte_range: usize = leaf
+            .max_byte_range
+            .try_into()
+            .map_err(|_| eyre!("ingress leaf byte range exceeds usize"))?;
+        eyre::ensure!(
+            max_byte_range > self.last_max_byte_range,
+            "ingress leaf boundaries must be strictly increasing: {} then {}",
+            self.last_max_byte_range,
+            max_byte_range
+        );
+        let next_count = self
+            .leaf_count
+            .checked_add(1)
+            .ok_or_else(|| eyre!("ingress Merkle tree exceeds u32 leaves"))?;
+        let mut peak = IngressMerklePeak {
+            id: leaf.id.0,
+            min_byte_range: self.last_max_byte_range,
+            max_byte_range,
+        };
+        let mut level = 0_usize;
+        while let Some(left) = self.peaks[level].take() {
+            peak = merge_ingress_peaks(left, peak);
+            level += 1;
+            eyre::ensure!(level < self.peaks.len(), "ingress Merkle tree is too large");
+        }
+        self.peaks[level] = Some(peak);
+        self.leaf_count = next_count;
+        self.last_max_byte_range = max_byte_range;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Node, Error> {
+        eyre::ensure!(self.leaf_count > 0, "At least one data node is required");
+        let peak = self
+            .peaks
+            .into_iter()
+            .flatten()
+            .reduce(|right, left| merge_ingress_peaks(left, right))
+            .expect("a non-empty frontier has a peak");
+        Ok(Node {
+            id: peak.id,
+            data_hash: None,
+            min_byte_range: peak.min_byte_range,
+            max_byte_range: peak.max_byte_range,
+            left_child: None,
+            right_child: None,
+        })
+    }
+}
+
+fn merge_ingress_peaks(left: IngressMerklePeak, right: IngressMerklePeak) -> IngressMerklePeak {
+    let pivot_note = left.max_byte_range.to_note_vec();
+    IngressMerklePeak {
+        id: hash_all_sha256(vec![&left.id, &right.id, &pivot_note]),
+        min_byte_range: left.min_byte_range,
+        max_byte_range: right.max_byte_range,
+    }
+}
+
 /// Returns the exact transaction-relative byte range assigned to a chunk
 /// position under the protocol's fixed-size chunking rule.
 pub fn expected_chunk_byte_range(
@@ -619,6 +699,66 @@ pub fn hash_all_sha256(messages: Vec<&[u8]>) -> [u8; 32] {
 mod tests {
     use super::ProofDeserialize as _;
     use super::*;
+
+    #[test]
+    fn incremental_ingress_hasher_matches_layer_builder() -> eyre::Result<()> {
+        for count in [1_usize, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33, 257] {
+            let leaves = (0..count)
+                .map(|index| IngressMerkleLeaf {
+                    id: H256::from_low_u64_be(index as u64 + 1),
+                    max_byte_range: (index as u64 + 1) * 32,
+                })
+                .collect::<Vec<_>>();
+            let expected = generate_ingress_root_from_leaves(leaves.iter().copied())?;
+            let mut hasher = IngressMerkleHasher::new();
+            for leaf in leaves {
+                hasher.push(leaf)?;
+            }
+            let actual = hasher.finish()?;
+            assert_eq!(actual.id, expected.id, "leaf count {count}");
+            assert_eq!(actual.min_byte_range, expected.min_byte_range);
+            assert_eq!(actual.max_byte_range, expected.max_byte_range);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_ingress_hasher_rejects_empty_and_nonincreasing_inputs() {
+        assert!(IngressMerkleHasher::new().finish().is_err());
+
+        let mut hasher = IngressMerkleHasher::new();
+        hasher
+            .push(IngressMerkleLeaf {
+                id: H256::repeat_byte(1),
+                max_byte_range: 32,
+            })
+            .expect("first leaf");
+        assert!(
+            hasher
+                .push(IngressMerkleLeaf {
+                    id: H256::repeat_byte(2),
+                    max_byte_range: 32,
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn incremental_ingress_hasher_matches_a_transaction_subrange() -> eyre::Result<()> {
+        let leaves = (2_u64..7)
+            .map(|index| IngressMerkleLeaf {
+                id: H256::from_low_u64_be(index + 1),
+                max_byte_range: (index + 1) * 32,
+            })
+            .collect::<Vec<_>>();
+        let expected = generate_ingress_root_from_leaves(leaves.iter().copied())?;
+        let mut hasher = IngressMerkleHasher::new();
+        for leaf in leaves {
+            hasher.push(leaf)?;
+        }
+        assert_eq!(hasher.finish()?.id, expected.id);
+        Ok(())
+    }
 
     #[test]
     fn expected_chunk_ranges_include_a_partial_tail() {
