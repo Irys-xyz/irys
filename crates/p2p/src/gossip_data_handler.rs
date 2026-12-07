@@ -19,7 +19,9 @@ use irys_actors::{
     ChunkIngressSource, MempoolFacade, block_discovery::BlockDiscoveryFacade,
     chunk_ingress_service::facade::ChunkIngressFacadeImpl,
 };
-use irys_database::{db::DatabaseProviderCacheExt as _, tables::CachedChunks};
+use irys_database::db::DatabaseProviderCacheExt as _;
+#[cfg(test)]
+use irys_database::tables::CachedChunks;
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, ExecutionPayloadCache, PeerList, ScoreDecreaseReason,

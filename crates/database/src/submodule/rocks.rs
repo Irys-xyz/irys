@@ -154,8 +154,9 @@ pub struct RocksTuning {
     /// `0` leaves the hook off. The call runs off the write lock, one at a time.
     pub small_file_compact_threshold: usize,
     /// `true`: 10-bit bloom on every family. `false`: only families whose
-    /// point lookups can miss. `ChunkOffsetsByContentHash` always uses a
-    /// 32-byte prefix bloom. A whole-key bloom cannot answer that seek.
+    /// point or prefix lookups can miss. `DataRootPlacements` and
+    /// `ChunkOffsetsByContentHash` always use a 32-byte prefix bloom. A
+    /// whole-key bloom cannot answer those seeks.
     /// Does not change `partition_filters`.
     pub bloom_all_families: bool,
     /// Bloom on `ChunkMetaByOffset`. A proof write reads the stored row first,
@@ -659,10 +660,9 @@ impl Cf {
     }
 
     /// A bloom can reject a miss. `bloom_all_families` forces one elsewhere.
-    /// [`Self::Content`] always has a prefix bloom. Data-root reads are
-    /// prefix seeks, and a whole-key bloom cannot answer them.
+    /// Data-root and content reads always use a 32-byte prefix bloom.
     fn uses_bloom(self, tuning: &RocksTuning) -> bool {
-        matches!(self, Self::Content)
+        matches!(self, Self::DataRoots | Self::Content)
             || tuning.bloom_all_families
             || (tuning.data_path_bloom && matches!(self, Self::OffsetMeta))
     }
@@ -2741,7 +2741,7 @@ impl RocksSubmoduleStore {
             std::collections::BTreeMap::<(DataCommitment, u32), records::DataRootPlacement>::new();
         {
             let handle = cf_handle(&self.db, Cf::DataRoots)?;
-            for item in snap.iterator_cf(&handle, IteratorMode::Start) {
+            for item in snap.iterator_cf_opt(&handle, full_scan_options(), IteratorMode::Start) {
                 let (key, value) = item.wrap_err("scan data-root placements")?;
                 let (root, start) = records::decode_data_root_key(&key)?;
                 points.insert((root, start), records::decode_data_root(&value)?);
@@ -3521,7 +3521,7 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
     // and cannot answer it, so `whole_key_filtering` is off. A full scan
     // sets `total_order_seek`. A prefix seek sets `prefix_same_as_start`,
     // which is what consults this bloom.
-    if matches!(cf, Cf::Content) {
+    if matches!(cf, Cf::DataRoots | Cf::Content) {
         table.set_whole_key_filtering(false);
     }
     if tuning.partition_filters {
@@ -3544,10 +3544,14 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
     };
     let mut opts = Options::default();
     opts.set_block_based_table_factory(&table);
-    if matches!(cf, Cf::Content) {
+    if matches!(cf, Cf::DataRoots | Cf::Content) {
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(32));
-        opts.set_memtable_prefix_bloom_ratio(0.1);
         opts.set_memtable_whole_key_filtering(false);
+    }
+    // Keep one prefix memtable bloom per database. Each one reserves memory
+    // up front; the content family is retired, while data-root seeks are live.
+    if matches!(cf, Cf::DataRoots) {
+        opts.set_memtable_prefix_bloom_ratio(0.1);
     }
     opts.set_compression_type(compression);
     // Leveled sizing. Universal compaction ignores this flag.
@@ -5079,12 +5083,28 @@ impl Rows<'_> {
         start: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> eyre::Result<MergeCursor<'_>> {
-        let handle = cf_handle(self.db, cf)?;
-        // A prefix extractor stops `Next` at the first prefix unless the
-        // iterator is total order. Prefix lookups do not use this cursor.
+        // A scan that can cross prefixes must use total order. A lookup for
+        // one extracted prefix uses `prefix_cursor` instead.
         // The block cache stays on: pending and data-root reads are hot.
         let mut opts = ReadOptions::default();
         opts.set_total_order_seek(true);
+        self.cursor_with_read_options(cf, start, upper, opts)
+    }
+
+    fn prefix_cursor(&self, cf: Cf, prefix: &[u8]) -> eyre::Result<MergeCursor<'_>> {
+        let mut opts = ReadOptions::default();
+        opts.set_prefix_same_as_start(true);
+        self.cursor_with_read_options(cf, Some(prefix), None, opts)
+    }
+
+    fn cursor_with_read_options(
+        &self,
+        cf: Cf,
+        start: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        mut opts: ReadOptions,
+    ) -> eyre::Result<MergeCursor<'_>> {
+        let handle = cf_handle(self.db, cf)?;
         if let Some(upper) = upper {
             opts.set_iterate_upper_bound(upper);
         }
@@ -5664,9 +5684,14 @@ impl Rows<'_> {
         data_commitment: &DataCommitment,
     ) -> eyre::Result<Vec<(u32, records::DataRootPlacement)>> {
         let prefix = data_commitment.0.0;
-        let raw = self.collect_raw(Cf::DataRoots, Some(&prefix), |key| {
-            Ok(key.len() < 32 || key[..32] != prefix)
-        })?;
+        let mut cursor = self.prefix_cursor(Cf::DataRoots, &prefix)?;
+        let mut raw = Vec::new();
+        while let Some((key, value)) = cursor.next_kv()? {
+            if key.len() < 32 || key[..32] != prefix {
+                break;
+            }
+            raw.push((key, value));
+        }
         let mut rows = Vec::new();
         for (key, value) in raw {
             let (commitment, start) = records::decode_data_root_key(&key)?;
@@ -7140,8 +7165,8 @@ mod tests {
 
     /// An existing database that lacks a RocksDB v1 family is refused.
     /// Open does not create the family. The offset family is created with
-    /// default options. The placement family keeps the content prefix
-    /// extractor so open fails on the missing family, not on that extractor.
+    /// default options. Prefix families keep their extractors so open fails
+    /// on the missing family, not on an extractor mismatch.
     #[test]
     fn missing_known_family_is_refused_and_not_created() -> eyre::Result<()> {
         let cases: &[(&str, &str, &[&str], bool)] = &[
@@ -7213,11 +7238,11 @@ mod tests {
         bytes
     }
 
-    /// Writable reopen has to keep the content family's prefix extractor.
-    /// Read-only open accepts default options. A writable open does not.
+    /// Writable reopen has to keep each known prefix extractor. Read-only
+    /// open accepts default options. A writable open does not.
     fn reopen_options(name: &str) -> Options {
         let mut opts = Options::default();
-        if name == "ChunkOffsetsByContentHash" {
+        if matches!(name, "DataRootPlacements" | "ChunkOffsetsByContentHash") {
             opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(32));
         }
         opts
@@ -8484,6 +8509,149 @@ mod tests {
         })
     }
 
+    #[test]
+    fn data_root_prefix_seek_preserves_storage_and_overlay_reads() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_data_root_prefix_seek");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let present = H256::repeat_byte(0x41);
+        let other = H256::repeat_byte(0x42);
+        place_span(&store, 2, 3, present, 0, 7, 1, &[2], None)?;
+        place_span(&store, 10, 12, present, 0, 7, 2, &[10], None)?;
+        store.flush_memtables()?;
+        place_span(&store, 20, 21, present, 0, 7, 3, &[20], None)?;
+        place_span(&store, 40, 40, other, 0, 7, 4, &[40], None)?;
+
+        let placements = store.view(|tx| tx.placements_for_data_root(DataCommitment(present)))?;
+        assert_eq!(
+            placements
+                .iter()
+                .map(|placement| placement.start.0)
+                .collect::<Vec<_>>(),
+            vec![2, 10, 20],
+            "the prefix seek must merge persisted and memtable rows"
+        );
+
+        let entries = store.view(|tx| tx.data_root_entries())?;
+        assert_eq!(
+            entries.len(),
+            2,
+            "the full scan must return both commitments"
+        );
+        let present_infos = entries
+            .iter()
+            .find(|(commitment, _)| *commitment == DataCommitment(present))
+            .expect("present commitment");
+        assert_eq!(
+            present_infos
+                .1
+                .0
+                .iter()
+                .map(|info| info.start_offset.0)
+                .collect::<Vec<_>>(),
+            vec![2, 10, 20],
+            "the full scan must cross prefixes and retain every row"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(commitment, infos)| *commitment == DataCommitment(other)
+                    && infos.0.len() == 1),
+            "the full scan must include the other commitment"
+        );
+
+        let staged = H256::repeat_byte(0x43);
+        store.update(|tx| {
+            tx.add_tx_leaf_binding(
+                staged,
+                &TxLeafBinding {
+                    data_root: staged,
+                    prefix_hash: H256::repeat_byte(1),
+                    data_commitment: DataCommitment(staged),
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(
+                PartitionChunkOffset::from(30),
+                PartitionChunkOffset::from(31),
+                Some(staged),
+            )?;
+            tx.add_data_root_info(
+                DataCommitment(staged),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(30),
+                    data_size: 64,
+                    data_tree_root: DataTreeRoot(staged),
+                },
+            )?;
+            let staged_placements = tx.placements_for_data_root(DataCommitment(staged))?;
+            assert_eq!(staged_placements.len(), 1, "a staged put must be visible");
+            assert_eq!(staged_placements[0].start, PartitionChunkOffset::from(30));
+
+            tx.clear_paths_in_inclusive_range(
+                PartitionChunkOffset::from(2),
+                PartitionChunkOffset::from(3),
+            )?;
+            let remaining = tx.placements_for_data_root(DataCommitment(present))?;
+            assert_eq!(
+                remaining
+                    .iter()
+                    .map(|placement| placement.start.0)
+                    .collect::<Vec<_>>(),
+                vec![10, 20],
+                "a staged delete must hide the persisted row"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn data_root_prefix_seek_uses_bloom_for_missing_commitment() -> eyre::Result<()> {
+        use rocksdb::statistics::Ticker::{LastLevelSeekFiltered, NonLastLevelSeekFiltered};
+
+        let dir = temp_dir("submodule_rocks_data_root_bloom");
+        let store = RocksSubmoduleStore::open_with_stats(
+            dir.path().join("index"),
+            RocksTuning::baseline(),
+        )?;
+        place_span(&store, 2, 3, H256::repeat_byte(0x41), 0, 7, 1, &[2], None)?;
+        place_span(
+            &store,
+            10,
+            11,
+            H256::repeat_byte(0x70),
+            0,
+            7,
+            2,
+            &[10],
+            None,
+        )?;
+        store.flush_memtables()?;
+
+        let statistics = store.stats.as_ref().expect("statistics enabled");
+        // Iterator prefix rejections use the seek-filtered tickers. The
+        // prefix-bloom checked/useful tickers belong to the point-get path.
+        let filtered_before = statistics
+            .get_ticker_count(LastLevelSeekFiltered)
+            .saturating_add(statistics.get_ticker_count(NonLastLevelSeekFiltered));
+        for byte in 0x50..0x60 {
+            let missing = DataCommitment(H256::repeat_byte(byte));
+            assert!(
+                store
+                    .view(|tx| tx.placements_for_data_root(missing))?
+                    .is_empty(),
+                "a missing commitment must remain a clean miss"
+            );
+        }
+        let filtered_after = statistics
+            .get_ticker_count(LastLevelSeekFiltered)
+            .saturating_add(statistics.get_ticker_count(NonLastLevelSeekFiltered));
+        assert!(
+            filtered_after > filtered_before,
+            "prefix bloom did not reject a sorted-string table seek: before {filtered_before}, after {filtered_after}"
+        );
+        Ok(())
+    }
+
     /// Overwrite, uninitialized rollback, expiry, and reset leave no row
     /// outside a live interval.
     #[test]
@@ -9005,6 +9173,21 @@ mod tests {
         );
         assert_cf(
             &baseline_opts,
+            "DataRootPlacements",
+            "prefix_extractor",
+            "rocksdb.FixedPrefix.32",
+        );
+        assert!(
+            table_options_have_bloom(&baseline_opts, "DataRootPlacements"),
+            "{baseline_opts}"
+        );
+        assert_eq!(
+            table_option(&baseline_opts, "DataRootPlacements", "whole_key_filtering").as_deref(),
+            Some("false"),
+            "{baseline_opts}"
+        );
+        assert_cf(
+            &baseline_opts,
             "ChunkOffsetsByContentHash",
             "prefix_extractor",
             "rocksdb.FixedPrefix.32",
@@ -9012,7 +9195,7 @@ mod tests {
         assert!(
             cf_option(
                 &baseline_opts,
-                "ChunkOffsetsByContentHash",
+                "DataRootPlacements",
                 "memtable_prefix_bloom_size_ratio"
             )
             .is_some_and(|value| value.starts_with("0.100")),
