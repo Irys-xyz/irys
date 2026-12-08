@@ -178,6 +178,8 @@ pub enum PreValidationError {
     LedgerIdInvalid { ledger_id: u32 },
     #[error("Invalid merkle proof: {0}")]
     MerkleProofInvalid(String),
+    #[error("Non-Publish ledger {ledger_id} must not have ingress proof fields")]
+    NonPublishLedgerHasIngressProofFields { ledger_id: u32 },
     #[error("Oracle price invalid")]
     OraclePriceInvalid,
     #[error("Unable to update cache for scheduled validation at block_hash: {0}")]
@@ -689,6 +691,7 @@ impl PreValidationError {
             | Self::LedgerIdInvalid { .. }
             | Self::MerkleProofInvalid(_)
             | Self::MissingTransactions(_)
+            | Self::NonPublishLedgerHasIngressProofFields { .. }
             | Self::OraclePriceInvalid
             | Self::PartitionAssignmentMissing { .. }
             | Self::PartitionAssignmentSlotIndexMissing { .. }
@@ -777,6 +780,9 @@ impl PreValidationError {
             Self::LastDiffTimestampMismatch { .. } => "last_diff_timestamp_mismatch",
             Self::LedgerIdInvalid { .. } => "ledger_id_invalid",
             Self::MerkleProofInvalid(_) => "merkle_proof_invalid",
+            Self::NonPublishLedgerHasIngressProofFields { .. } => {
+                "non_publish_ledger_has_ingress_proof_fields"
+            }
             Self::OraclePriceInvalid => "oracle_price_invalid",
             Self::UpdateCacheForScheduledValidationError(_) => "update_cache_scheduled_validation",
             Self::PoACapacityChunkMismatch { .. } => "poa_capacity_chunk_mismatch",
@@ -1658,6 +1664,7 @@ impl ValidationError {
 ///   assignment in the parent epoch snapshot, and drops a solution whose partition
 ///   has no data ledger there);
 /// - the Publish ledger has `expires = None` (see `validate_term_ledger_expiry`).
+/// - only the Publish ledger may carry ingress proofs or a required proof count.
 ///
 /// Cheap and independent of chain state, so it runs before any signature work.
 pub fn block_header_fields_are_canonical(
@@ -1668,6 +1675,13 @@ pub fn block_header_fields_are_canonical(
         return Err(PreValidationError::PoALedgerIdMissing);
     }
     for dl in &block.data_ledgers {
+        if dl.ledger_id != DataLedger::Publish as u32
+            && (dl.proofs.is_some() || dl.required_proof_count.is_some())
+        {
+            return Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+                ledger_id: dl.ledger_id,
+            });
+        }
         if dl.ledger_id == DataLedger::Publish as u32 && dl.expires.is_some() {
             return Err(PreValidationError::TermLedgerExpiryMismatch {
                 ledger_id: dl.ledger_id,
@@ -13467,6 +13481,64 @@ mod canonical_header_field_tests {
         let mut entropy = IrysBlockHeader::new_mock_header();
         entropy.poa.ledger_id = Some(DataLedger::Submit.into());
         assert!(block_header_fields_are_canonical(&entropy).is_ok());
+    }
+
+    #[test]
+    fn submit_ledger_with_proofs_is_rejected() {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.data_ledgers[DataLedger::Submit].proofs = Some(IngressProofsList(vec![]));
+
+        assert_eq!(
+            block_header_fields_are_canonical(&header),
+            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+                ledger_id: DataLedger::Submit.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn submit_ledger_with_required_proof_count_is_rejected() {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.data_ledgers[DataLedger::Submit].required_proof_count = Some(1);
+
+        assert_eq!(
+            block_header_fields_are_canonical(&header),
+            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+                ledger_id: DataLedger::Submit.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn term_ledger_with_proofs_is_rejected() {
+        let mut header = IrysBlockHeader::new_mock_header();
+        let mut term_ledger = header.data_ledgers[DataLedger::Submit].clone();
+        term_ledger.ledger_id = DataLedger::OneYear.into();
+        term_ledger.proofs = Some(IngressProofsList(vec![]));
+        header.data_ledgers.push(term_ledger);
+
+        assert_eq!(
+            block_header_fields_are_canonical(&header),
+            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+                ledger_id: DataLedger::OneYear.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn term_ledger_with_required_proof_count_is_rejected() {
+        let mut header = IrysBlockHeader::new_mock_header();
+        let mut term_ledger = header.data_ledgers[DataLedger::Submit].clone();
+        term_ledger.ledger_id = DataLedger::ThirtyDay.into();
+        term_ledger.required_proof_count = Some(1);
+        header.data_ledgers.push(term_ledger);
+
+        assert_eq!(
+            block_header_fields_are_canonical(&header),
+            Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+                ledger_id: DataLedger::ThirtyDay.into(),
+            })
+        );
     }
 
     #[test]

@@ -318,6 +318,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::LastDiffTimestampMismatch { .. }
         | PreValidationError::LastEpochHashMismatch { .. }
         | PreValidationError::MissingTransactions(_)
+        | PreValidationError::NonPublishLedgerHasIngressProofFields { .. }
         | PreValidationError::OraclePriceInvalid
         | PreValidationError::PoAChunkMissing
         | PreValidationError::PoALedgerIdMissing
