@@ -28,6 +28,8 @@ const CHUNK_LEAF_TAG: u8 = 0x08;
 const NOTED_LEAF_TAG: u8 = 0x09;
 /// Tag of a noted-tree node (spec §12).
 const NOTED_NODE_TAG: u8 = 0x0A;
+/// Tag of a data commitment (spec §3).
+const COMMITMENT_TAG: u8 = 0x0E;
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
@@ -413,9 +415,12 @@ pub(crate) fn data_tree_root(chunk_leaves: &[Hash]) -> Hash {
     )
 }
 
-/// `data_commitment = node(data_tree_root, size_witness(G, n))` (spec §4).
+/// `data_commitment = H(0x0E ‖ data_tree_root ‖ size_witness(G, n))` (spec §4).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
-    node(root, &size_witness(geometry, data_size))
+    let mut preimage = vec![COMMITMENT_TAG];
+    preimage.extend_from_slice(root);
+    preimage.extend_from_slice(&size_witness(geometry, data_size));
+    sha256(&preimage)
 }
 
 /// `path(c, L[0..C])`: the sibling hashes of chunk `c`, leaf to root (spec §4).
@@ -673,14 +678,14 @@ pub(crate) fn verify_chunk(
     }
     let hashes = proof_hashes(proof);
     require_size_witness_last(geometry, data_size, &hashes)?;
-    let (witness, siblings) = hashes.split_last().expect("proof holds the witness");
+    let (_, siblings) = hashes.split_last().expect("proof holds the witness");
     let root = climb(
         chunk_leaf(chunk_index, &chunk_root(geometry, bytes)),
         chunk_index,
         chunk_count,
         siblings,
     )?;
-    if node(&root, witness) == *commitment {
+    if data_commitment(geometry, &root, data_size) == *commitment {
         Ok(())
     } else {
         Err(Rejection::Commitment)
@@ -712,7 +717,7 @@ pub(crate) fn verify_segment(
     }
     let hashes = proof_hashes(proof);
     require_size_witness_last(geometry, data_size, &hashes)?;
-    let (witness, siblings) = hashes.split_last().expect("proof holds the witness");
+    let (_, siblings) = hashes.split_last().expect("proof holds the witness");
     // `s`: a segment at or past this index is empty.
     let data_segment_count = geometry
         .chunk_len(data_size, chunk_index)
@@ -739,7 +744,7 @@ pub(crate) fn verify_segment(
         chunk_count,
         &siblings[subtree_height as usize..],
     )?;
-    if node(&root, witness) == *commitment {
+    if data_commitment(geometry, &root, data_size) == *commitment {
         Ok(())
     } else {
         Err(Rejection::Commitment)
@@ -802,7 +807,7 @@ pub(crate) fn verify_segment_range(
     }
     let hashes = proof_hashes(proof);
     require_size_witness_last(geometry, data_size, &hashes)?;
-    let (witness, siblings) = hashes.split_last().expect("proof holds witness");
+    let (_, siblings) = hashes.split_last().expect("proof holds witness");
     let mut cursor = BoundaryCursor::new(siblings);
     let mut byte_offset = 0_usize;
     let mut chunk_nodes = Vec::new();
@@ -844,7 +849,7 @@ pub(crate) fn verify_segment_range(
         None,
         &mut cursor,
     )?;
-    if !cursor.is_empty() || node(&root, witness) != *commitment {
+    if !cursor.is_empty() || data_commitment(geometry, &root, data_size) != *commitment {
         Err(Rejection::Commitment)
     } else {
         Ok(())

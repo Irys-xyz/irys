@@ -145,8 +145,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 0,
-      "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
-      "hash": "3a8084fdb9071bc9f674b5b6cde1e0acf5e362535fadb9108ef8f60cdfa72533"
+      "commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
+      "hash": "8977bb131e9118d791613f318576ebdbed60a3b20bf722d920165d2676291156"
     },
     {
       "kind": "chunk_key",
@@ -157,8 +157,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 1,
-      "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
-      "hash": "b22fd16aa4f293428b5953b0b175238cb132fc3eebf1d5efe58c8e298bc8c15c"
+      "commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
+      "hash": "be5a68e76ae0995a64010b9b328485640dd981643c4d7e4ed4935cb65d7f40ec"
     },
     {
       "kind": "chunk_key",
@@ -169,8 +169,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 16777216,
-      "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
-      "hash": "c198d0263317ddfc5220e0544c4299879d74d9e7e29b627f4807a296eec45e44"
+      "commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
+      "hash": "490715debbec67751e58bf636a418dd769b1e5c1819f50e9fcffbefdb6ab8d78"
     },
     {
       "kind": "chunk_key",
@@ -181,8 +181,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 3,
-      "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
-      "hash": "507655a3cf308a380bd30de15bade83e504e6271cbba0482de73d5e58fe37bbc"
+      "commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
+      "hash": "16d06cc6cb92333cf4b03a971fea1e13b265c655bc357d11538b22f9736b82a7"
     },
     {
       "kind": "chunk_leaf",

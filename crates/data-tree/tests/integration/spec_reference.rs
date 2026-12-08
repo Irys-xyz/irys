@@ -996,9 +996,10 @@ fn claimed_inputs(
             let source = uploads.get(geometry, pattern, case.source_data_size);
             assert_eq!(source.chunk_count(), 1, "{name}: one chunk");
             let bytes = source.chunk_bytes(case.chunk_index);
-            let commitment = reference::node(
+            let commitment = reference::data_commitment(
+                &source.geometry,
                 &reference::chunk_root(&source.geometry, &bytes),
-                &source.size_witness(),
+                case.data_size,
             );
             (bytes, source.chunk_proof(case.chunk_index), commitment)
         }

@@ -11,7 +11,7 @@
       "chunk_index": 0,
       "chunk_count": 1,
       "depth": 0,
-      "data_commitment": "9821bdbe69355f8a624164e5d73fb676e2cfb7af7483327cf6fc922c0b873b39",
+      "data_commitment": "2e30777d2cf86ccaf9a71b5e273b3302155d6e5fe4aa6d5d38b99a1184a8c68f",
       "proof": "86b2be42530761806437d0632cfb93c56f9294c8cc1c8776ad01d08b3078fa49",
       "size_proof": true
     },
@@ -25,7 +25,7 @@
       "chunk_index": 0,
       "chunk_count": 2,
       "depth": 1,
-      "data_commitment": "b62f6706a9f2d284d055e3fef94057dd5e0f58c1443263991b2ed4be5b57d214",
+      "data_commitment": "10eac657ea8e42868432cdeee2a71450f78d0ab17d522389ac5dc4a86afa3ef3",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5ace53fb5673ee14e4bb2d3056eb079bb9ca85f36c187025c0267fc3900c6e286",
       "size_proof": false
     },
@@ -39,7 +39,7 @@
       "chunk_index": 1,
       "chunk_count": 2,
       "depth": 1,
-      "data_commitment": "b62f6706a9f2d284d055e3fef94057dd5e0f58c1443263991b2ed4be5b57d214",
+      "data_commitment": "10eac657ea8e42868432cdeee2a71450f78d0ab17d522389ac5dc4a86afa3ef3",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0dace53fb5673ee14e4bb2d3056eb079bb9ca85f36c187025c0267fc3900c6e286",
       "size_proof": true
     },
@@ -53,7 +53,7 @@
       "chunk_index": 0,
       "chunk_count": 3,
       "depth": 2,
-      "data_commitment": "8b5b6959306ee91361fe811623855ef643e57d4c6af878f4dd0f9348012f5d5b",
+      "data_commitment": "de24bb191bc6bf990b996429585ae2ba3e717f5a5aab2cf62136e395da5546d1",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a904f524f97dbe246d4b82f69a930a6eb7b57ebf0a486b4d161d5383f8b04d1c0",
       "size_proof": false
     },
@@ -67,7 +67,7 @@
       "chunk_index": 1,
       "chunk_count": 3,
       "depth": 2,
-      "data_commitment": "8b5b6959306ee91361fe811623855ef643e57d4c6af878f4dd0f9348012f5d5b",
+      "data_commitment": "de24bb191bc6bf990b996429585ae2ba3e717f5a5aab2cf62136e395da5546d1",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0de2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a904f524f97dbe246d4b82f69a930a6eb7b57ebf0a486b4d161d5383f8b04d1c0",
       "size_proof": false
     },
@@ -81,7 +81,7 @@
       "chunk_index": 2,
       "chunk_count": 3,
       "depth": 1,
-      "data_commitment": "8b5b6959306ee91361fe811623855ef643e57d4c6af878f4dd0f9348012f5d5b",
+      "data_commitment": "de24bb191bc6bf990b996429585ae2ba3e717f5a5aab2cf62136e395da5546d1",
       "proof": "13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de4904f524f97dbe246d4b82f69a930a6eb7b57ebf0a486b4d161d5383f8b04d1c0",
       "size_proof": true
     },
@@ -95,7 +95,7 @@
       "chunk_index": 0,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "b3724ea2d938d35593021dd2ef5941bad4172d9131d25193bfc2b70bb44b19fe",
+      "data_commitment": "e8df173f55fa7d862d25b110e0497fc5539ec22abe8f98864b5a9fbfd59fd6c2",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f9f4c80484d7ba8f4749f05ff0e1d0ab5e810f8051841ff6919c2696f7b0da4b9",
       "size_proof": false
     },
@@ -109,7 +109,7 @@
       "chunk_index": 1,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "b3724ea2d938d35593021dd2ef5941bad4172d9131d25193bfc2b70bb44b19fe",
+      "data_commitment": "e8df173f55fa7d862d25b110e0497fc5539ec22abe8f98864b5a9fbfd59fd6c2",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f9f4c80484d7ba8f4749f05ff0e1d0ab5e810f8051841ff6919c2696f7b0da4b9",
       "size_proof": false
     },
@@ -123,7 +123,7 @@
       "chunk_index": 2,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "b3724ea2d938d35593021dd2ef5941bad4172d9131d25193bfc2b70bb44b19fe",
+      "data_commitment": "e8df173f55fa7d862d25b110e0497fc5539ec22abe8f98864b5a9fbfd59fd6c2",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de49f4c80484d7ba8f4749f05ff0e1d0ab5e810f8051841ff6919c2696f7b0da4b9",
       "size_proof": false
     },
@@ -137,7 +137,7 @@
       "chunk_index": 3,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "b3724ea2d938d35593021dd2ef5941bad4172d9131d25193bfc2b70bb44b19fe",
+      "data_commitment": "e8df173f55fa7d862d25b110e0497fc5539ec22abe8f98864b5a9fbfd59fd6c2",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de49f4c80484d7ba8f4749f05ff0e1d0ab5e810f8051841ff6919c2696f7b0da4b9",
       "size_proof": true
     },
@@ -151,7 +151,7 @@
       "chunk_index": 0,
       "chunk_count": 5,
       "depth": 3,
-      "data_commitment": "bac42e0026f41eff11d056d4ee30904dcf963734eef88c310c9a950f72ab0069",
+      "data_commitment": "f9b8269704549a7278995c608fa5b6cf487fa8bdd446d76b0504d03dd5422ad0",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a06b8e9ad27ac3780898008787127cf34d87a4f8312fd746cf6fb418fa9b6a196",
       "size_proof": false
     },
@@ -165,7 +165,7 @@
       "chunk_index": 1,
       "chunk_count": 5,
       "depth": 3,
-      "data_commitment": "bac42e0026f41eff11d056d4ee30904dcf963734eef88c310c9a950f72ab0069",
+      "data_commitment": "f9b8269704549a7278995c608fa5b6cf487fa8bdd446d76b0504d03dd5422ad0",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a06b8e9ad27ac3780898008787127cf34d87a4f8312fd746cf6fb418fa9b6a196",
       "size_proof": false
     },
@@ -179,7 +179,7 @@
       "chunk_index": 2,
       "chunk_count": 5,
       "depth": 3,
-      "data_commitment": "bac42e0026f41eff11d056d4ee30904dcf963734eef88c310c9a950f72ab0069",
+      "data_commitment": "f9b8269704549a7278995c608fa5b6cf487fa8bdd446d76b0504d03dd5422ad0",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de41158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a06b8e9ad27ac3780898008787127cf34d87a4f8312fd746cf6fb418fa9b6a196",
       "size_proof": false
     },
@@ -193,7 +193,7 @@
       "chunk_index": 3,
       "chunk_count": 5,
       "depth": 3,
-      "data_commitment": "bac42e0026f41eff11d056d4ee30904dcf963734eef88c310c9a950f72ab0069",
+      "data_commitment": "f9b8269704549a7278995c608fa5b6cf487fa8bdd446d76b0504d03dd5422ad0",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de41158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a06b8e9ad27ac3780898008787127cf34d87a4f8312fd746cf6fb418fa9b6a196",
       "size_proof": false
     },
@@ -207,7 +207,7 @@
       "chunk_index": 4,
       "chunk_count": 5,
       "depth": 1,
-      "data_commitment": "bac42e0026f41eff11d056d4ee30904dcf963734eef88c310c9a950f72ab0069",
+      "data_commitment": "f9b8269704549a7278995c608fa5b6cf487fa8bdd446d76b0504d03dd5422ad0",
       "proof": "6d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f06b8e9ad27ac3780898008787127cf34d87a4f8312fd746cf6fb418fa9b6a196",
       "size_proof": true
     },
@@ -221,7 +221,7 @@
       "chunk_index": 0,
       "chunk_count": 6,
       "depth": 3,
-      "data_commitment": "92a6ffc3d81bab45d84771587cd1c08edd8ac625fe37481e19f871cf342d5195",
+      "data_commitment": "0ce0ec0d71e9a2739b7adb7cc26f43001abf96429c5cdbc3bef9f0e4eb3a6896",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f20bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef61af6222f321e0c07155355b980a21b2db7c919f26778e0cd26cabf24ca3506fc",
       "size_proof": false
     },
@@ -235,7 +235,7 @@
       "chunk_index": 1,
       "chunk_count": 6,
       "depth": 3,
-      "data_commitment": "92a6ffc3d81bab45d84771587cd1c08edd8ac625fe37481e19f871cf342d5195",
+      "data_commitment": "0ce0ec0d71e9a2739b7adb7cc26f43001abf96429c5cdbc3bef9f0e4eb3a6896",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f20bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef61af6222f321e0c07155355b980a21b2db7c919f26778e0cd26cabf24ca3506fc",
       "size_proof": false
     },
@@ -249,7 +249,7 @@
       "chunk_index": 2,
       "chunk_count": 6,
       "depth": 3,
-      "data_commitment": "92a6ffc3d81bab45d84771587cd1c08edd8ac625fe37481e19f871cf342d5195",
+      "data_commitment": "0ce0ec0d71e9a2739b7adb7cc26f43001abf96429c5cdbc3bef9f0e4eb3a6896",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de420bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef61af6222f321e0c07155355b980a21b2db7c919f26778e0cd26cabf24ca3506fc",
       "size_proof": false
     },
@@ -263,7 +263,7 @@
       "chunk_index": 3,
       "chunk_count": 6,
       "depth": 3,
-      "data_commitment": "92a6ffc3d81bab45d84771587cd1c08edd8ac625fe37481e19f871cf342d5195",
+      "data_commitment": "0ce0ec0d71e9a2739b7adb7cc26f43001abf96429c5cdbc3bef9f0e4eb3a6896",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de420bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef61af6222f321e0c07155355b980a21b2db7c919f26778e0cd26cabf24ca3506fc",
       "size_proof": false
     },
@@ -277,7 +277,7 @@
       "chunk_index": 4,
       "chunk_count": 6,
       "depth": 2,
-      "data_commitment": "92a6ffc3d81bab45d84771587cd1c08edd8ac625fe37481e19f871cf342d5195",
+      "data_commitment": "0ce0ec0d71e9a2739b7adb7cc26f43001abf96429c5cdbc3bef9f0e4eb3a6896",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb896d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f1af6222f321e0c07155355b980a21b2db7c919f26778e0cd26cabf24ca3506fc",
       "size_proof": false
     },
@@ -291,7 +291,7 @@
       "chunk_index": 5,
       "chunk_count": 6,
       "depth": 2,
-      "data_commitment": "92a6ffc3d81bab45d84771587cd1c08edd8ac625fe37481e19f871cf342d5195",
+      "data_commitment": "0ce0ec0d71e9a2739b7adb7cc26f43001abf96429c5cdbc3bef9f0e4eb3a6896",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a6d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f1af6222f321e0c07155355b980a21b2db7c919f26778e0cd26cabf24ca3506fc",
       "size_proof": true
     },
@@ -305,7 +305,7 @@
       "chunk_index": 0,
       "chunk_count": 7,
       "depth": 3,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f7e3c55ca6f436f9066bf9020a210e9f32970242ba9196934d056efe440a96ced3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": false
     },
@@ -319,7 +319,7 @@
       "chunk_index": 1,
       "chunk_count": 7,
       "depth": 3,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f7e3c55ca6f436f9066bf9020a210e9f32970242ba9196934d056efe440a96ced3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": false
     },
@@ -333,7 +333,7 @@
       "chunk_index": 2,
       "chunk_count": 7,
       "depth": 3,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de47e3c55ca6f436f9066bf9020a210e9f32970242ba9196934d056efe440a96ced3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": false
     },
@@ -347,7 +347,7 @@
       "chunk_index": 3,
       "chunk_count": 7,
       "depth": 3,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de47e3c55ca6f436f9066bf9020a210e9f32970242ba9196934d056efe440a96ced3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": false
     },
@@ -361,7 +361,7 @@
       "chunk_index": 4,
       "chunk_count": 7,
       "depth": 3,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d0736d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": false
     },
@@ -375,7 +375,7 @@
       "chunk_index": 5,
       "chunk_count": 7,
       "depth": 3,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081ac88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d0736d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": false
     },
@@ -389,7 +389,7 @@
       "chunk_index": 6,
       "chunk_count": 7,
       "depth": 2,
-      "data_commitment": "9d041675e5ec839c11e6120644170230ff3aa79034ca7e05c03c77ac0c5b5a8a",
+      "data_commitment": "2dea8200c3bebf0efebfa3761bbc2475c790dd85d91d1c24d22cf44f828b5ff1",
       "proof": "20bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f3ceb20c79dc6991149f0fe4510b7e22fb5dcf8019ca6b40625227fd64b18fce9",
       "size_proof": true
     },
@@ -403,7 +403,7 @@
       "chunk_index": 0,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b266ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -417,7 +417,7 @@
       "chunk_index": 1,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b266ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -431,7 +431,7 @@
       "chunk_index": 2,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b266ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -445,7 +445,7 @@
       "chunk_index": 3,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b266ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -459,7 +459,7 @@
       "chunk_index": 4,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f6ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -473,7 +473,7 @@
       "chunk_index": 5,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f6ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -487,7 +487,7 @@
       "chunk_index": 6,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f6ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": false
     },
@@ -501,7 +501,7 @@
       "chunk_index": 7,
       "chunk_count": 8,
       "depth": 3,
-      "data_commitment": "1d1ac6bdc775c572f89faf53f56dc3a35435660687ef4faee070e3e33074668b",
+      "data_commitment": "b19aeeac7f1cd3aa4beb58bb67bd54e1d6bf3bfbed527a0385b5fedbb2ef64d4",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f6ae5b7923f8c6f1a54a5b3a9c07b2e50a29012f244b101706ee0816b0fe3a10a",
       "size_proof": true
     },
@@ -515,7 +515,7 @@
       "chunk_index": 0,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -529,7 +529,7 @@
       "chunk_index": 1,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -543,7 +543,7 @@
       "chunk_index": 2,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -557,7 +557,7 @@
       "chunk_index": 3,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -571,7 +571,7 @@
       "chunk_index": 4,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fa71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -585,7 +585,7 @@
       "chunk_index": 5,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fa71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -599,7 +599,7 @@
       "chunk_index": 6,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fa71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -613,7 +613,7 @@
       "chunk_index": 7,
       "chunk_count": 9,
       "depth": 4,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fa71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa4f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": false
     },
@@ -627,7 +627,7 @@
       "chunk_index": 8,
       "chunk_count": 9,
       "depth": 1,
-      "data_commitment": "fcf9e2029f9d4813ec978828f34adca617e3af1fb638a19b804d63bc9de24090",
+      "data_commitment": "75a16e2a444540255aaf09a2bb5c4566bba2c0532cc631c728136ac2722c850f",
       "proof": "7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f39010584f593dadfbfd076b686970600f8e81868820ca75909ccef2ecfede67fbc81966",
       "size_proof": true
     },
@@ -641,7 +641,7 @@
       "chunk_index": 0,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -655,7 +655,7 @@
       "chunk_index": 1,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -669,7 +669,7 @@
       "chunk_index": 2,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -683,7 +683,7 @@
       "chunk_index": 3,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -697,7 +697,7 @@
       "chunk_index": 4,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -711,7 +711,7 @@
       "chunk_index": 5,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -725,7 +725,7 @@
       "chunk_index": 6,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -739,7 +739,7 @@
       "chunk_index": 7,
       "chunk_count": 10,
       "depth": 4,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2709b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -753,7 +753,7 @@
       "chunk_index": 8,
       "chunk_count": 10,
       "depth": 2,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6f7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105809b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": false
     },
@@ -767,7 +767,7 @@
       "chunk_index": 9,
       "chunk_count": 10,
       "depth": 2,
-      "data_commitment": "2c36d5d1069c4ebcff1fefd35d663a6105ee89873bca768f5a3101d2048e71a8",
+      "data_commitment": "700a1a83a88090d5837cc7a59efab2f3b4ea96ec598650e07aa3a783d23a01b3",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105809b94d8eb8f694fa8aa6a17bbdcbe131ffb4289608d694a5729c433013885b26",
       "size_proof": true
     },
@@ -781,7 +781,7 @@
       "chunk_index": 0,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2634c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -795,7 +795,7 @@
       "chunk_index": 1,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2634c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -809,7 +809,7 @@
       "chunk_index": 2,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2634c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -823,7 +823,7 @@
       "chunk_index": 3,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2634c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -837,7 +837,7 @@
       "chunk_index": 4,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f34c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -851,7 +851,7 @@
       "chunk_index": 5,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f34c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -865,7 +865,7 @@
       "chunk_index": 6,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f34c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -879,7 +879,7 @@
       "chunk_index": 7,
       "chunk_count": 11,
       "depth": 4,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f34c6eecf2411dfb205af75d7c91129986fe62ed60eb00449fb83ed39300f1ee6630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -893,7 +893,7 @@
       "chunk_index": 8,
       "chunk_count": 11,
       "depth": 3,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6f7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd87d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -907,7 +907,7 @@
       "chunk_index": 9,
       "chunk_count": 11,
       "depth": 3,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaa7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd87d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": false
     },
@@ -921,7 +921,7 @@
       "chunk_index": 10,
       "chunk_count": 11,
       "depth": 2,
-      "data_commitment": "7f05e8adcf67815cde7a6fbd7905799b7314c817950200622796ea16c71ef7ea",
+      "data_commitment": "927560eb6f793e90433cf8b8071fc625e0dc6cb50dfd8dab1626e3709618243a",
       "proof": "d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b277d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058630d565982b096c237160763f5d8faa18de36299bbbdf0b3cc600901f6639f44",
       "size_proof": true
     },
@@ -935,7 +935,7 @@
       "chunk_index": 0,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b269d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -949,7 +949,7 @@
       "chunk_index": 1,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b269d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -963,7 +963,7 @@
       "chunk_index": 2,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b269d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -977,7 +977,7 @@
       "chunk_index": 3,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b269d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -991,7 +991,7 @@
       "chunk_index": 4,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1005,7 +1005,7 @@
       "chunk_index": 5,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1019,7 +1019,7 @@
       "chunk_index": 6,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1033,7 +1033,7 @@
       "chunk_index": 7,
       "chunk_count": 12,
       "depth": 4,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b841c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1047,7 +1047,7 @@
       "chunk_index": 8,
       "chunk_count": 12,
       "depth": 3,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6ff18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fd7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f39010581c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1061,7 +1061,7 @@
       "chunk_index": 9,
       "chunk_count": 12,
       "depth": 3,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaaf18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fd7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f39010581c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1075,7 +1075,7 @@
       "chunk_index": 10,
       "chunk_count": 12,
       "depth": 3,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "7628c0706f6591ee0ace89ee91a11de52f56c9b826036c0923a2786dcefdf58fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b277d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f39010581c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": false
     },
@@ -1089,7 +1089,7 @@
       "chunk_index": 11,
       "chunk_count": 12,
       "depth": 3,
-      "data_commitment": "e8f9eac86356be0400bcdf61d0cff09061e0547987073517b2bf194ab09b65c9",
+      "data_commitment": "9ffcc5d9f9969d18cfed684b88916d234d63fa9a71f90865191dd755de4a414a",
       "proof": "7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd8d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b277d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f39010581c7231d93f263e639b949282ff91749a6780568e3f138e0ac8827d83f8c19e40",
       "size_proof": true
     },
@@ -1103,7 +1103,7 @@
       "chunk_index": 0,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b268381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1117,7 +1117,7 @@
       "chunk_index": 1,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b268381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1131,7 +1131,7 @@
       "chunk_index": 2,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b268381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1145,7 +1145,7 @@
       "chunk_index": 3,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b268381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1159,7 +1159,7 @@
       "chunk_index": 4,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f8381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1173,7 +1173,7 @@
       "chunk_index": 5,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f8381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1187,7 +1187,7 @@
       "chunk_index": 6,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f8381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1201,7 +1201,7 @@
       "chunk_index": 7,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f8381749e34ea684018830cab9813a704a1223a0ca19c942a898a2126ad10711fac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1215,7 +1215,7 @@
       "chunk_index": 8,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6ff18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fdb3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058ac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1229,7 +1229,7 @@
       "chunk_index": 9,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaaf18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fdb3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058ac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1243,7 +1243,7 @@
       "chunk_index": 10,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "7628c0706f6591ee0ace89ee91a11de52f56c9b826036c0923a2786dcefdf58fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27b3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058ac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1257,7 +1257,7 @@
       "chunk_index": 11,
       "chunk_count": 13,
       "depth": 4,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd8d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27b3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058ac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": false
     },
@@ -1271,7 +1271,7 @@
       "chunk_index": 12,
       "chunk_count": 13,
       "depth": 2,
-      "data_commitment": "e4afc4708d1f5bf975330a5d3b82c82b92b597df8706f5a3685f7b92a1cd2b87",
+      "data_commitment": "30e0fc8e73a0ce9f9f1fb64f2753b1faa89174f00cb75a4e7a481c1707048dd2",
       "proof": "9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058ac244f25f0f521fcb74c4240c12f12579f27e77d5dee1e3530da9fafcbec7c21",
       "size_proof": true
     },
@@ -1285,7 +1285,7 @@
       "chunk_index": 0,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2663c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1299,7 +1299,7 @@
       "chunk_index": 1,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2663c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1313,7 +1313,7 @@
       "chunk_index": 2,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2663c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1327,7 +1327,7 @@
       "chunk_index": 3,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b2663c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1341,7 +1341,7 @@
       "chunk_index": 4,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f63c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1355,7 +1355,7 @@
       "chunk_index": 5,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f63c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1369,7 +1369,7 @@
       "chunk_index": 6,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f63c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1383,7 +1383,7 @@
       "chunk_index": 7,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f63c5d30916625862dd9735736e0909073f86df03f4c5c2f13af8340ef5370321c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1397,7 +1397,7 @@
       "chunk_index": 8,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6ff18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fd57a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1411,7 +1411,7 @@
       "chunk_index": 9,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaaf18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fd57a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1425,7 +1425,7 @@
       "chunk_index": 10,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "7628c0706f6591ee0ace89ee91a11de52f56c9b826036c0923a2786dcefdf58fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2757a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1439,7 +1439,7 @@
       "chunk_index": 11,
       "chunk_count": 14,
       "depth": 4,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd8d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b2757a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1453,7 +1453,7 @@
       "chunk_index": 12,
       "chunk_count": 14,
       "depth": 3,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "d25103b8ce830bf52b79fc6feda6957d5c4a8662b3cf5265581600332677499f9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": false
     },
@@ -1467,7 +1467,7 @@
       "chunk_index": 13,
       "chunk_count": 14,
       "depth": 3,
-      "data_commitment": "434614fe670a3563c918b336518d40add0a9ada25eb72599ad323ebdb317f107",
+      "data_commitment": "a168c5289a0d61f653ee3724b4fe8960c05054c586096085d4cf26f44ccaf3f8",
       "proof": "b3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058c0d0592e3fd608874ccacd8cc6668738cf38bb9bda36c306353f25401ee00e4b",
       "size_proof": true
     },
@@ -1481,7 +1481,7 @@
       "chunk_index": 0,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1495,7 +1495,7 @@
       "chunk_index": 1,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1509,7 +1509,7 @@
       "chunk_index": 2,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1523,7 +1523,7 @@
       "chunk_index": 3,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1537,7 +1537,7 @@
       "chunk_index": 4,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1551,7 +1551,7 @@
       "chunk_index": 5,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1565,7 +1565,7 @@
       "chunk_index": 6,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1579,7 +1579,7 @@
       "chunk_index": 7,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f893314182faabd926ded8225d436a7659213c82d2aa084bf6776a863ca8047aebfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1593,7 +1593,7 @@
       "chunk_index": 8,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6ff18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fd951eb9d21a991b6a35ccbe469536b869f652f1de352b0396ed13d1130b0dd8cb7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1607,7 +1607,7 @@
       "chunk_index": 9,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaaf18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fd951eb9d21a991b6a35ccbe469536b869f652f1de352b0396ed13d1130b0dd8cb7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1621,7 +1621,7 @@
       "chunk_index": 10,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "7628c0706f6591ee0ace89ee91a11de52f56c9b826036c0923a2786dcefdf58fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27951eb9d21a991b6a35ccbe469536b869f652f1de352b0396ed13d1130b0dd8cb7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1635,7 +1635,7 @@
       "chunk_index": 11,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd8d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27951eb9d21a991b6a35ccbe469536b869f652f1de352b0396ed13d1130b0dd8cb7d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1649,7 +1649,7 @@
       "chunk_index": 12,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "d25103b8ce830bf52b79fc6feda6957d5c4a8662b3cf5265581600332677499f3ed38667bc516b94411c2d419ee7703b99a7228261d539e8f1dfa6508ddfd4bb9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1663,7 +1663,7 @@
       "chunk_index": 13,
       "chunk_count": 15,
       "depth": 4,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "b3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd3ed38667bc516b94411c2d419ee7703b99a7228261d539e8f1dfa6508ddfd4bb9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": false
     },
@@ -1677,7 +1677,7 @@
       "chunk_index": 14,
       "chunk_count": 15,
       "depth": 3,
-      "data_commitment": "2aaf1d596130acbd4541e50922fffe694a8ffe32188ea74f4c5ece1687db46fb",
+      "data_commitment": "e2cb7501d5674660d2fb200ecebe6c704d74828670182f4d9d7c402153ab4183",
       "proof": "57a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058bfb555a3dfbf2c616e7f27b914ff85c8e7c69c0e23434d4cee80798cf312b4da",
       "size_proof": true
     },
@@ -1691,7 +1691,7 @@
       "chunk_index": 0,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1705,7 +1705,7 @@
       "chunk_index": 1,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1719,7 +1719,7 @@
       "chunk_index": 2,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1733,7 +1733,7 @@
       "chunk_index": 3,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1747,7 +1747,7 @@
       "chunk_index": 4,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1761,7 +1761,7 @@
       "chunk_index": 5,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1775,7 +1775,7 @@
       "chunk_index": 6,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1789,7 +1789,7 @@
       "chunk_index": 7,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1803,7 +1803,7 @@
       "chunk_index": 8,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6ff18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fdc61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1817,7 +1817,7 @@
       "chunk_index": 9,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaaf18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fdc61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1831,7 +1831,7 @@
       "chunk_index": 10,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "7628c0706f6591ee0ace89ee91a11de52f56c9b826036c0923a2786dcefdf58fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27c61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1845,7 +1845,7 @@
       "chunk_index": 11,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd8d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27c61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1859,7 +1859,7 @@
       "chunk_index": 12,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "d25103b8ce830bf52b79fc6feda6957d5c4a8662b3cf5265581600332677499f8a8d1f1d333bd5dc4de607b3139b4229eacd095debb51905ad8ae7ec6a75e2369d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1873,7 +1873,7 @@
       "chunk_index": 13,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "b3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd8a8d1f1d333bd5dc4de607b3139b4229eacd095debb51905ad8ae7ec6a75e2369d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1887,7 +1887,7 @@
       "chunk_index": 14,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "1583e16d5ba5dcd5befeb2bcee0b36fd154790e1353fabceffeaa3fce52ed94257a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": false
     },
@@ -1901,7 +1901,7 @@
       "chunk_index": 15,
       "chunk_count": 16,
       "depth": 4,
-      "data_commitment": "4d283c563aee995a5b45772bc691dd3f6f6b31c6e7dd3b259129c83130790142",
+      "data_commitment": "90695ba0980e73dd888e205e9570aeabd04dea5d0383a04ecb94299dc000d1eb",
       "proof": "3ed38667bc516b94411c2d419ee7703b99a7228261d539e8f1dfa6508ddfd4bb57a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f3901058704ccd54c8dd3941296613f4afa498bff1bbc9f3c3c3d78ea62797ef2e4d39d0",
       "size_proof": true
     },
@@ -1915,7 +1915,7 @@
       "chunk_index": 0,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -1929,7 +1929,7 @@
       "chunk_index": 1,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -1943,7 +1943,7 @@
       "chunk_index": 2,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "ff04045cb3897de91c057859589195ec41474f200a2bed095c43463cfaf280ec13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -1957,7 +1957,7 @@
       "chunk_index": 3,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "e2774e92043ae2f80400ebac384084f508221b20b7e25ae81b74116d3473d87a13373a18c9dd1b3427ed5e70a8808d1c5bd2b8712d19e938c2793b9692542de488ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -1971,7 +1971,7 @@
       "chunk_index": 4,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "82bf3b55997a6c364a20e74dae5d18b257461cf76e4e73aa2451bf69a007eb89991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -1985,7 +1985,7 @@
       "chunk_index": 5,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "1158ea272f1f088c50649334fced37ffe36675233d0f7a6b0966c2c74dd1081a991a7d09fdcec8db10d8e81162358134c3617d63f94806d33d156d709ac761046d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -1999,7 +1999,7 @@
       "chunk_index": 6,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "13700537a1f5594d9c74c5ec9546feec26dda7c78cbeb1a4fd640b84b197f9c120bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2013,7 +2013,7 @@
       "chunk_index": 7,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "c88bcac879d2d9ad8b5f005e7d65d84b474c1620ea4f6c3ffaa238bf9861d07320bd4b40b7f7a47d560e6822215b34a5e7f3950552296d5cc7ce9a26bc3f0ef66d52860d1a94ff2ec86bff307aaea8382b66a5e235f53d23acb71ae6a567337f134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab02f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2027,7 +2027,7 @@
       "chunk_index": 8,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "f166289705ecf400a4ac18c016dcf687dbff018aa7e4b2b45bcd3e666ace2e6ff18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fdc61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2041,7 +2041,7 @@
       "chunk_index": 9,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "a71e10e4a1d1eb677f05a98a6ffc60ced7742943705d00a310938773269efcaaf18e4fd26645ae8804fc70d4448b3239413f2ac68c30c577e3dd816e98b342fdc61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2055,7 +2055,7 @@
       "chunk_index": 10,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "7628c0706f6591ee0ace89ee91a11de52f56c9b826036c0923a2786dcefdf58fd1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27c61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2069,7 +2069,7 @@
       "chunk_index": 11,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "7b45527d835491e5c6a606bc8d85395aefcd9b9fa10ccc1922289b4421c74dd8d1ca007b5d3b1b1806576a18492fa3eb8d997f5d085a8a356ef8736c92ee5b27c61f693910aee51f63e43bb0e120b78cc43a436da835faf471bac135a20338417d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2083,7 +2083,7 @@
       "chunk_index": 12,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "d25103b8ce830bf52b79fc6feda6957d5c4a8662b3cf5265581600332677499f8a8d1f1d333bd5dc4de607b3139b4229eacd095debb51905ad8ae7ec6a75e2369d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2097,7 +2097,7 @@
       "chunk_index": 13,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "b3c29b9e4fa2baf0c102a6df499f8989a6e12c16709c787d8c020dea63e607fd8a8d1f1d333bd5dc4de607b3139b4229eacd095debb51905ad8ae7ec6a75e2369d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2111,7 +2111,7 @@
       "chunk_index": 14,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "1583e16d5ba5dcd5befeb2bcee0b36fd154790e1353fabceffeaa3fce52ed94257a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2125,7 +2125,7 @@
       "chunk_index": 15,
       "chunk_count": 17,
       "depth": 5,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "3ed38667bc516b94411c2d419ee7703b99a7228261d539e8f1dfa6508ddfd4bb57a804290ed99eec6fbd989b03f6f9de1a809410dd2a60aa8ccbe590e2b1c49b9d530d360ec86f70603e4fd3a55b0942fc9d8b2256fca691bccca98bad868b847d053fe3c6accc335dff4eb83fd950c494ca147790e7cd9d5f5dc712f390105802f2143f282f265ea048d1fa644cb5a17706c37b0760edec1d2b034a474bcd9ae9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": false
     },
@@ -2139,7 +2139,7 @@
       "chunk_index": 16,
       "chunk_count": 17,
       "depth": 1,
-      "data_commitment": "22924e4588d3da5c8bcbc16ecd85d41c5f14778403b7bd538722729e2f17fb01",
+      "data_commitment": "0cffbdf454076fdfdf80b8c91bd080c538b63a59dbf82d14bd59485e21175cf7",
       "proof": "6efd799af8de23143f0c945022f82fdaed285160137b318f7364f22c1c401e3fe9707161c687b527db0f81d790b244edae0127d0d4d575143b5f70cd0226fb20",
       "size_proof": true
     },
@@ -2153,7 +2153,7 @@
       "chunk_index": 0,
       "chunk_count": 4096,
       "depth": 12,
-      "data_commitment": "9aa8cc3134c84bc524a5f7e48f4b9532362a983025d5505e0c12ea8f89a38947",
+      "data_commitment": "364a082a04fb9eb9d6702baa1aa7bf54f3c0e7cd4e067fdfb6e0afaf2a220702",
       "proof": "b51eff8eeb1a4e465f05ff68356ed2162adc3a4d1e5f7870ef344c8226a1dab5512ca1ab50c6e1ddc2e6ccf861c8418b5c1d1f04187b29b21675a4af5919283f88ef5f80bc568ba2509dd0a22cdbe4aafc1da6fac15255f7762bef946c243b26134be8edac3ff82579981c036420d2660229462ed2a25fdb55b99edcac0e09ab298ef0619728b6331475d761a02050e1ec9067a31a6f63d64642b467e9b17bfa16021d0489c9338c8af89242f402f6351c688cc16a7113bfc4b02d505b4629958655fc2c04c74a69e4ec88750e6a41671f08373fdbfb0b6e39216ad710e22c6eed68f20b3dbefa511267bc0035f2c985c0ddeceeee6c42a6d0e17aedbeab3a2aaedb9b6540e280d1133dffeae4b28f965765e223bbd432889a5811f2d170d1e8ffc1bb25d5888ffa8b533f3083a3094ae94312fa472378417eca61f9428deede8ce3fe184d0d41ef2be92058c2c89555676176814a762ae4fa928ae96c8802cbd723711d4e897691318b0edfce6644e3dcd23e0cdfd116bfac405163f8a6ce1ca60320a45a420d9a67785d3a0f81c77bdfa76e339bc538cc74ea70045de4f52e",
       "size_proof": false
     },
@@ -2167,7 +2167,7 @@
       "chunk_index": 2047,
       "chunk_count": 4096,
       "depth": 12,
-      "data_commitment": "9aa8cc3134c84bc524a5f7e48f4b9532362a983025d5505e0c12ea8f89a38947",
+      "data_commitment": "364a082a04fb9eb9d6702baa1aa7bf54f3c0e7cd4e067fdfb6e0afaf2a220702",
       "proof": "39abaeda2ec034246b4198c97e2713d27ce70c250ce4f57c1bb29a54b9cd02bea6ec7b34c97bf9fbcc1f7da84123a27be834469b40749a8a1c7765b092c9115620df25e3486fa55a83bfdaccb2ce2f4c3c0048628eb7ba12c472228d06684afe33489570cd2cfafe1a6e888662321a56a59442f624df3f3ed10c7eae566c617553844a8be7c1367df1673172b1e92329eed71aa477f950bd8ca65d2f7e3dff2fdc89718a1a36f950a45c86f7611ea6614ca82c4603424d93527f294d81f7a04ed7799037029cb01ad3c803629ae54ed35604dd76b064f20b07017ffdead2042723cba1b538f16fe682d354486f4d862bb04e76f93e9a3ffea4ad001085bece0507e39b421a51076c12cd4169563eed6b62b27b4cb4f09b383181db0ec2926556b53315055d5da94e4aae8c119afe3cbcdcc4efe5225f1e245fe0b0792ba8b2ffdb62422f91a6e4bc15fb46547656b141b4699b378abdecb5c7d7972d0dea0a27d723711d4e897691318b0edfce6644e3dcd23e0cdfd116bfac405163f8a6ce1ca60320a45a420d9a67785d3a0f81c77bdfa76e339bc538cc74ea70045de4f52e",
       "size_proof": false
     },
@@ -2181,7 +2181,7 @@
       "chunk_index": 4095,
       "chunk_count": 4096,
       "depth": 12,
-      "data_commitment": "9aa8cc3134c84bc524a5f7e48f4b9532362a983025d5505e0c12ea8f89a38947",
+      "data_commitment": "364a082a04fb9eb9d6702baa1aa7bf54f3c0e7cd4e067fdfb6e0afaf2a220702",
       "proof": "ef48c0f6a7cd09ef5a164d58a01bf894a88d75ee0fb7b6da625e79d35d70c8d935cdb472852826ce9013770e86a5f66163dd368a23ef35a6a5f219ee2b01bbd4491eefe2bca53c2e9567820da3b92ef544a8e5ac2e588ae5ef94cfe2e8e00ecd9d1741247e87768517c588c2471c6f5b13c5fba9d51f13e47119a747003f4a62f6db1a41a892f48c0904805d00c3b0f744484f6b9125574459f8c031923be95c9ae066c0fa0187dba0d724bfcf3a77134f7fa5272c97030902629c9173b7f9f37df1ea78d557a3dbd8a6cf790ce69519a19f84ce4beb826ad67c90b297140374187bd6a79f2624ac8f2fd901ee611ca2db8a82aa615ab6e85fe4f7a00ebb5b6acf1c512ba6cc4e12af66879bc6976bbc0e0c1eaac78b1aaf1fb6a51129d785f306316fee869cb06f3140931967b9d6e974304838ceb87be91a6b3b9b3d2c1a534f6a4461e7bfb4f09db48fdc38024a281107fec49ce93e013bda764261d77d02c2043a773f9d226b9e89db86036ce00bcdbb49df81d99f64bf51a62a5e7d7f29a60320a45a420d9a67785d3a0f81c77bdfa76e339bc538cc74ea70045de4f52e",
       "size_proof": true
     },
@@ -2195,7 +2195,7 @@
       "chunk_index": 0,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
+      "data_commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
       "proof": "3aa18a228d2f3451956e247241308405d67fb04d8c590970eee71a6b0c7f9e98db6573cf8a12943ab732cdd782d1255eb26aaea2a904fa5163f1e93acdba278d80a98067aa92e3bf32b45c5afa5ff2bf38640d51a0e4e338b938bf735f99b0e9",
       "size_proof": false
     },
@@ -2209,7 +2209,7 @@
       "chunk_index": 1,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
+      "data_commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
       "proof": "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0ddb6573cf8a12943ab732cdd782d1255eb26aaea2a904fa5163f1e93acdba278d80a98067aa92e3bf32b45c5afa5ff2bf38640d51a0e4e338b938bf735f99b0e9",
       "size_proof": false
     },
@@ -2223,7 +2223,7 @@
       "chunk_index": 2,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
+      "data_commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
       "proof": "ec954565828ae61fff557dcb9cc3b4e6a5da4b5417db597bffc7e9d6ac7163324bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e39980a98067aa92e3bf32b45c5afa5ff2bf38640d51a0e4e338b938bf735f99b0e9",
       "size_proof": false
     },
@@ -2237,7 +2237,7 @@
       "chunk_index": 3,
       "chunk_count": 4,
       "depth": 2,
-      "data_commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
+      "data_commitment": "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
       "proof": "fbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e39980a98067aa92e3bf32b45c5afa5ff2bf38640d51a0e4e338b938bf735f99b0e9",
       "size_proof": true
     }

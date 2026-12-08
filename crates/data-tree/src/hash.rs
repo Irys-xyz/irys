@@ -18,7 +18,7 @@ const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
 /// Every data-tree preimage starts with one of these bytes. Tags `0x05` to
 /// `0x07` are reserved for proposed designs. Do not assign them. `0x08` is the
 /// chunk leaf. `0x09` and `0x0A` are the noted-tree tags. Tags `0x0B` through
-/// `0x0E` are reserved (spec §3).
+/// `0x0D` are reserved. `0x0E` is the data commitment (spec §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TreeDomainTag {
@@ -39,6 +39,8 @@ pub enum TreeDomainTag {
     NotedLeaf = 0x09,
     /// `0x0A ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §12).
     NotedNode = 0x0A,
+    /// `0x0E ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
+    Commitment = 0x0E,
 }
 
 impl TreeDomainTag {
@@ -148,9 +150,14 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// `node(data_tree_root, size_witness(G, data_size))` (spec §4).
+/// `H(0x0E ‖ data_tree_root ‖ size_witness(G, data_size))` (spec §4).
+///
+/// A commitment has its own tag. Thus, a commitment cannot have the same hash
+/// form as an internal tree node.
 pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64) -> DataCommitment {
-    let root_hash = NodeHash::from(*root.as_bytes());
-    let witness = NodeHash::from(*size_witness(geometry, data_size).as_bytes());
-    DataCommitment::from(*node(&root_hash, &witness).as_bytes())
+    let witness = size_witness(geometry, data_size);
+    DataCommitment::from(digest(
+        TreeDomainTag::Commitment.as_byte(),
+        &[root.as_bytes(), witness.as_bytes()],
+    ))
 }

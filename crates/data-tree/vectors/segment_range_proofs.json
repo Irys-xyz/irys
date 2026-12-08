@@ -11,7 +11,7 @@
       "first_segment": 0,
       "segment_count": 1,
       "byte_length": 8,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "3682213b734464998683960f225fe5985a0feef2f693f0f507168debb9d9d6b889aad7f309adaea2836641a96e1c9f0049d9a7967c30a6efc7e1a05d67f587f53aa18a228d2f3451956e247241308405d67fb04d8c590970eee71a6b0c7f9e9848af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -20,7 +20,7 @@
       "first_segment": 1,
       "segment_count": 2,
       "byte_length": 16,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "26d7dcdb54e4b5b32f7ea3bbe360927b0776ca475389591a8d5a47f4a4abdedabb0b582d2d0d1ba44b54d04436c4fdc72ac54ca9f9e72f66888c223cd3bd8e973aa18a228d2f3451956e247241308405d67fb04d8c590970eee71a6b0c7f9e9848af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -29,7 +29,7 @@
       "first_segment": 3,
       "segment_count": 2,
       "byte_length": 16,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "43f8fbb97a739fb6a6ac7d43602980e8e97ffeaefea8a32798c61bfc80c41e30da755e2df013ea7fb7f25d69fdbaa23944aee2693ef562df59196dcb4a1159ea37264afcdf562040c974eb8bb4d434c1ec19545e664edac438de4276123735cc6414474e4bb7a4a38fdef0c6fbc15528e4624d788df3d85594cef173f093943448af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -38,7 +38,7 @@
       "first_segment": 4,
       "segment_count": 4,
       "byte_length": 32,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0d48af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -47,7 +47,7 @@
       "first_segment": 2,
       "segment_count": 10,
       "byte_length": 80,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "da755e2df013ea7fb7f25d69fdbaa23944aee2693ef562df59196dcb4a1159eaf0907263dcdf844fcfe712c83780772926f1ab2663de0879b180d2ef492bdbf7fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -56,7 +56,7 @@
       "first_segment": 14,
       "segment_count": 1,
       "byte_length": 5,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dae5f5ffeeff9ea1c5559a6a40967f1536de441cd79f2f2bd5c3475d4a2ad2796fbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e399fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -65,7 +65,7 @@
       "first_segment": 0,
       "segment_count": 15,
       "byte_length": 117,
-      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "data_commitment": "166b6491b871a61ec7ec4ae4c16d4a81dbe1ea4a110139d911b45c8b7b6eba13",
       "proof": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dfa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
     },
     {
@@ -74,7 +74,7 @@
       "first_segment": 7,
       "segment_count": 3,
       "byte_length": 21,
-      "data_commitment": "07d16d054c496b5a45c2c13ab2dc307d82a7b654feb23a2d181109735475c6f6",
+      "data_commitment": "d97e637b321713ccf3b75fdf7938d9a7e44634e46e99aa8680f50a4f2b97ef69",
       "proof": "fcc54033aefccf8cd1492242a015bcb487a9e51166b545c4e83747df881c8e8fac8835df94118840aa8fbf1ec2b81eac714208475e18bc4a25c079691064aa04fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072a5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0de50cf48620ebc6b3b3dc88e2e0804eb249e8a0eeef49f8396121a54486d49fc8"
     },
     {
@@ -83,7 +83,7 @@
       "first_segment": 15,
       "segment_count": 3,
       "byte_length": 21,
-      "data_commitment": "1adea2df1ebfc30a87c589f39a7a60a8efac7e28cef19720177b59014871d346",
+      "data_commitment": "430a6f3929d349e1ff5de6c43002ae80f2ce292a06f3761f7366bee9576545a4",
       "proof": "369a55f07a302bbac39819c2fde8195142d7a0acdb4db6d2f0d9640ee6731443ae5f5ffeeff9ea1c5559a6a40967f1536de441cd79f2f2bd5c3475d4a2ad2796fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072afbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e3995ca0509f3e55677f6cfc472912b352de4cbabf0f08b15ccae6ded24740cb831b"
     },
     {
@@ -92,7 +92,7 @@
       "first_segment": 23,
       "segment_count": 3,
       "byte_length": 21,
-      "data_commitment": "d5d9e6c467dce0db111c4d347e48a002371c7efe00e91ce1ebb92b28639bd30f",
+      "data_commitment": "a58190ad4bfd2f79e2780b3644a501ac17e832bb070111b4f6f2d32c3a653391",
       "proof": "52ebd623329dbe97171f59b1651322054f9bce6dd9c0c2871611ca67de6c9d2c7f068133f844b581627644e621c3966c9f5adb907271b9254900e4d54f48eefafe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072a3cd876ce6eebf5a41f037abebf3f7683b74cffe5c7da1df3270b1471213c6d6d050979f1f7a6c551e86254d0da696d3c197bca8ed1591d4eafafa8873b38ad7fbd8cc9fc905722baca9fd6ab9bee010aaf34454bba7efc96782e559dcd28b0ca"
     },
     {
@@ -101,7 +101,7 @@
       "first_segment": 47,
       "segment_count": 3,
       "byte_length": 21,
-      "data_commitment": "4d83966f24e247c7ba1c8410e1cb05e3acb37eea7a1adbcdf7cc886d5e53d7ae",
+      "data_commitment": "1d6c9ffcbeafe2ee65b94264d11bb4433ee78a56ea943e0c2a44d10f8c74580b",
       "proof": "a06bc91e1db47e9041589a86e0921357d0d4a03b1494e7c0852691c5add27bc16d9820f8e5218c94a949cab0f2c5c1aeaf1c994626973b9188817e5467d065f5fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072afc0f5b9511c5614ec1c24cec09300e5e987390d766a083ffa87d9a781d72f5fcd659ff1c597e340e402bd1ea6b91ac4e3eab43f55da01afa2ace808dc66b00c8110920a30cd340d30a3a2a39b8f6b6151091f3bfd7ac1e79351446212c106aaad8a961dd0c20bbce26abd8760f3065a85062ac88c3d8ebf658a483fea5e2d690"
     }
   ]

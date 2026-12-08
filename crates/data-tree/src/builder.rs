@@ -362,7 +362,7 @@ impl DataTree {
         hash::size_witness(&self.geometry, self.data_size)
     }
 
-    /// `node(data_tree_root, size_witness(G, n))` (spec §4).
+    /// `H(0x0E ‖ data_tree_root ‖ size_witness(G, n))` (spec §4).
     pub fn data_commitment(&self) -> DataCommitment {
         hash::data_commitment(&self.geometry, &self.data_tree_root(), self.data_size)
     }
