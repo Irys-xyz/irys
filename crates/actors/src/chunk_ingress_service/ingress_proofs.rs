@@ -1,4 +1,5 @@
 use super::ChunkIngressServiceInner;
+use crate::anchor_validation::get_anchor_height;
 use crate::tx_selector::helpers::min_ingress_proof_anchor_height;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
@@ -6,6 +7,7 @@ use irys_database::db_cache::data_size_to_chunk_count;
 use irys_database::store_ingress_proof;
 use irys_database::{
     cached_data_root_by_data_root, complete_ingress_leaves, ingress_leaf_count_complete,
+    ingress_proof_by_data_root_address,
 };
 use irys_domain::{BlockIndexReadGuard, BlockTreeReadGuard};
 use irys_types::irys::IrysSigner;
@@ -16,7 +18,7 @@ use irys_types::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 /// Shared, process-local exclusion so one task generates a data root's proof.
 ///
@@ -79,6 +81,28 @@ impl IngressProofGenerationState {
         inner.retry_attempts.insert(data_root, attempt + 1);
         inner.retry_scheduled.insert(data_root);
         Some(Duration::from_secs(1_u64 << attempt))
+    }
+
+    /// Reserves a coalesced retry that does not count toward [`Self::reserve_retry`]'s
+    /// cap. The migrated anchor is below the signing floor until the index
+    /// catches the tip; a later attempt succeeds, so generation must not stop
+    /// after six failures.
+    pub(crate) fn reserve_retry_while_index_lags(&self, data_root: DataRoot) -> Option<Duration> {
+        const MAX_SHIFT: u32 = 5;
+        let mut inner = self
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        if inner.retry_scheduled.contains(&data_root) {
+            return None;
+        }
+        let attempt = *inner.retry_attempts.get(&data_root).unwrap_or(&0);
+        inner
+            .retry_attempts
+            .insert(data_root, attempt.saturating_add(1));
+        inner.retry_scheduled.insert(data_root);
+        let shift = u32::from(attempt).min(MAX_SHIFT);
+        Some(Duration::from_secs(1_u64 << shift))
     }
 
     pub(crate) fn mark_retry_dispatched(&self, data_root: DataRoot) {
@@ -189,6 +213,29 @@ impl IngressProofGenerationError {
                 | Self::IncompleteLeaves
         )
     }
+
+    /// True when generation should keep retrying until the block index
+    /// advances far enough for [`latest_migrated_anchor`] to succeed.
+    pub fn should_retry_until_index_catches_up(&self) -> bool {
+        matches!(self, Self::MigratedAnchorTooOld { .. })
+    }
+}
+
+/// Keep the stored proof when it is canonical and the incoming proof is not.
+/// A canonical repair must not yield to a delayed fork proof; the reverse
+/// replacement is still allowed.
+fn keep_canonical_ingress_proof(existing_canonical: bool, incoming_canonical: bool) -> bool {
+    existing_canonical && !incoming_canonical
+}
+
+fn anchor_is_canonical(
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    anchor: H256,
+) -> Result<bool, IngressProofError> {
+    Ok(get_anchor_height(block_tree, db, anchor, true)
+        .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?
+        .is_some())
 }
 
 impl ChunkIngressServiceInner {
@@ -241,7 +288,14 @@ impl ChunkIngressServiceInner {
             Err(error) => return Err(error),
         }
 
-        // TODO: we should only overwrite a proof we already have if the new one has a newer anchor than the old one
+        if self.should_keep_existing_ingress_proof(&ingress_proof, address)? {
+            debug!(
+                ingress_proof.data_root = ?ingress_proof.data_root,
+                "keeping existing canonical ingress proof; delayed fork proof is not stored"
+            );
+            return Ok(());
+        }
+
         self.irys_db
             .update_cache_eyre(|rw_tx| {
                 irys_database::store_external_ingress_proof_checked(rw_tx, &ingress_proof, address)
@@ -268,6 +322,38 @@ impl ChunkIngressServiceInner {
         }
 
         Ok(())
+    }
+
+    /// True when this node already holds a canonical proof for the same root
+    /// and signer, and `incoming` is not canonical. A delayed fork proof must
+    /// not replace a repair; a canonical proof still replaces a fork proof.
+    /// Canonical membership is the predicate, not anchor height: a migrated
+    /// repair can sit below the original fork block.
+    fn should_keep_existing_ingress_proof(
+        &self,
+        incoming: &IngressProof,
+        address: irys_types::IrysAddress,
+    ) -> Result<bool, IngressProofError> {
+        let existing = self
+            .irys_db
+            .view_cache_eyre(|tx| {
+                ingress_proof_by_data_root_address(tx, incoming.data_root, address)
+            })
+            .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        let existing_canonical = anchor_is_canonical(
+            &self.block_tree_read_guard,
+            &self.irys_db,
+            existing.proof.anchor,
+        )?;
+        let incoming_canonical =
+            anchor_is_canonical(&self.block_tree_read_guard, &self.irys_db, incoming.anchor)?;
+        Ok(keep_canonical_ingress_proof(
+            existing_canonical,
+            incoming_canonical,
+        ))
     }
 
     /// Re-ingest proofs parked for `anchor` now that that block is in the tree.
@@ -541,15 +627,19 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
 
     let anchor = latest_migrated_anchor(block_tree_guard, block_index_guard, config)?;
 
-    let proof = super::chunks::generate_ingress_proof(
-        db.clone(),
-        data_root,
-        leaves,
-        signer,
-        chain_id,
-        anchor,
+    let proof = irys_types::ingress::generate_ingress_proof_from_leaves(
+        &signer, data_root, leaves, chain_id, anchor,
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+
+    reject_if_anchor_too_old_for_live_tip(block_tree_guard, db, config, &proof)?;
+
+    info!(
+        "generated ingress proof {} for data root {}",
+        &proof.proof, &data_root
+    );
+    store_ingress_proof(db, &proof, &signer)
+        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
     gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
     Ok(proof)
@@ -598,6 +688,8 @@ pub fn reanchor_and_store_ingress_proof(
         .sign_ingress_proof(&mut proof)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
+    reject_if_anchor_too_old_for_live_tip(block_tree_guard, db, config, &proof)?;
+
     store_ingress_proof(db, &proof, signer)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
@@ -618,16 +710,9 @@ fn latest_migrated_anchor(
     block_index_guard: &BlockIndexReadGuard,
     config: &Config,
 ) -> Result<H256, IngressProofGenerationError> {
-    // Read the tip before the index, so a tip move between the two reads
-    // raises the anchor rather than the floor.
-    let tip_height = block_tree_guard
-        .latest_canonical_block_height()
-        .ok_or_else(|| {
-            IngressProofGenerationError::GenerationFailed(
-                "block tree has no canonical tip; cannot check the ingress proof anchor"
-                    .to_string(),
-            )
-        })?;
+    // Read the index first, then the tip, so a tip move between the two
+    // reads raises the signing floor. The previous order (tip then index)
+    // left the floor stale when the tip moved and migration had not run.
     let (anchor_height, anchor) = block_index_guard
         .read()
         .try_latest_item()
@@ -642,6 +727,24 @@ fn latest_migrated_anchor(
                 "block index is empty; cannot select a migrated ingress proof anchor".to_string(),
             )
         })?;
+    let tip_height = block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block tree has no canonical tip; cannot check the ingress proof anchor"
+                    .to_string(),
+            )
+        })?;
+    select_migrated_anchor(tip_height, anchor_height, anchor, config)
+}
+
+/// Accepts `anchor` when its height meets the signing floor for `tip_height`.
+fn select_migrated_anchor(
+    tip_height: u64,
+    anchor_height: u64,
+    anchor: H256,
+    config: &Config,
+) -> Result<H256, IngressProofGenerationError> {
     let min_anchor_height = min_signing_anchor_height(tip_height, config);
     if anchor_height < min_anchor_height {
         return Err(IngressProofGenerationError::MigratedAnchorTooOld {
@@ -650,6 +753,32 @@ fn latest_migrated_anchor(
         });
     }
     Ok(anchor)
+}
+
+/// The tip can move after [`latest_migrated_anchor`] samples it. Refuse to
+/// store a proof whose anchor is below the live tip's signing floor.
+fn reject_if_anchor_too_old_for_live_tip(
+    block_tree_guard: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    config: &Config,
+    proof: &IngressProof,
+) -> Result<(), IngressProofGenerationError> {
+    let tip_height = block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block tree has no canonical tip; cannot check the ingress proof anchor"
+                    .to_string(),
+            )
+        })?;
+    let anchor_height = get_anchor_height(block_tree_guard, db, proof.anchor, false)
+        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "generated proof anchor is no longer in the block tree".to_string(),
+            )
+        })?;
+    select_migrated_anchor(tip_height, anchor_height, proof.anchor, config).map(|_| ())
 }
 
 /// Lowest anchor height for a proof signed while the canonical tip is at
@@ -786,17 +915,69 @@ mod generation_state_tests {
         state.clear_retries(data_root);
         assert_eq!(state.reserve_retry(data_root), Some(Duration::from_secs(1)));
     }
+
+    #[test]
+    fn index_lag_retries_do_not_stop_after_the_ordinary_cap() {
+        let state = IngressProofGenerationState::new();
+        let data_root = H256::random();
+
+        assert_eq!(
+            state.reserve_retry_while_index_lags(data_root),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            state.reserve_retry_while_index_lags(data_root),
+            None,
+            "one retry at a time"
+        );
+
+        for expected_secs in [2, 4, 8, 16, 32, 32] {
+            state.mark_retry_dispatched(data_root);
+            assert_eq!(
+                state.reserve_retry_while_index_lags(data_root),
+                Some(Duration::from_secs(expected_secs))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_canonical_ingress_proof_tests {
+    use super::*;
+    use rstest::rstest;
+
+    /// A delayed fork proof must not replace a canonical repair. The other
+    /// three combinations still replace, including canonical-for-canonical.
+    #[rstest]
+    #[case::canonical_then_fork(true, false, true)]
+    #[case::canonical_then_canonical(true, true, false)]
+    #[case::fork_then_fork(false, false, false)]
+    #[case::fork_then_canonical(false, true, false)]
+    fn keep_canonical_only_when_existing_is_canonical_and_incoming_is_not(
+        #[case] existing_canonical: bool,
+        #[case] incoming_canonical: bool,
+        #[case] keep: bool,
+    ) {
+        assert_eq!(
+            keep_canonical_ingress_proof(existing_canonical, incoming_canonical),
+            keep
+        );
+    }
 }
 
 #[cfg(test)]
 mod unknown_anchor_tests {
     use super::*;
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::BlockTree;
+    use irys_domain::{
+        BlockState, BlockTree, ChainState, CommitmentSnapshot, StorageModulesReadGuard,
+        dummy_ema_snapshot,
+    };
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        CommitmentStatus, ConsensusConfig, DataTransactionHeader, IrysBlockHeader, IrysSignature,
-        NodeConfig, U256, ingress::IngressProofV1, irys::IrysSigner,
+        BlockTransactions, CommitmentStatus, ConsensusConfig, DataTransactionHeader,
+        IrysBlockHeader, IrysSignature, NodeConfig, SealedBlock, U256, ingress::IngressProofV1,
+        irys::IrysSigner,
     };
     use reth::tasks::TaskExecutor;
     use std::num::NonZeroUsize;
@@ -865,6 +1046,81 @@ mod unknown_anchor_tests {
         });
         signer.sign_ingress_proof(&mut proof).unwrap();
         proof
+    }
+
+    fn child_of(parent: &IrysBlockHeader, extra_diff: u64) -> IrysBlockHeader {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = parent.height + 1;
+        header.previous_block_hash = parent.block_hash();
+        header.cumulative_diff = parent.cumulative_diff + U256::from(extra_diff);
+        header.poa.chunk = Some(Default::default());
+        header.test_sign();
+        header
+    }
+
+    fn add_block(
+        tree: &mut BlockTree,
+        header: &IrysBlockHeader,
+        epoch_snapshot: Arc<irys_domain::EpochSnapshot>,
+        chain_state: ChainState,
+    ) {
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(header.clone()),
+            BlockTransactions::default(),
+        ));
+        tree.add_common(
+            header.block_hash(),
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            epoch_snapshot,
+            dummy_ema_snapshot(),
+            chain_state,
+        )
+        .expect("add_common");
+    }
+
+    fn chunk_ingress_inner(
+        block_tree_read_guard: BlockTreeReadGuard,
+        db: DatabaseProvider,
+        config: Config,
+        service_senders: crate::services::ServiceSenders,
+    ) -> ChunkIngressServiceInner {
+        ChunkIngressServiceInner {
+            block_index_guard: irys_domain::BlockIndexReadGuard::new(
+                irys_domain::BlockIndex::new_for_testing(db.clone()),
+            ),
+            block_tree_read_guard,
+            config,
+            exec: TaskExecutor::test(),
+            irys_db: db,
+            message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            max_concurrent_tasks: 1,
+            max_control_plane_tasks: 1,
+            service_senders,
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(vec![]))),
+            recent_valid_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            )),
+            pending_chunks: Arc::new(tokio::sync::RwLock::new(
+                super::super::PriorityPendingChunks::new(8, 8),
+            )),
+            pending_ingress_proofs: std::sync::Mutex::new(
+                super::super::pending_ingress_proofs::PendingIngressProofs::new(8),
+            ),
+            chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
+            ingress_proof_generation_state: IngressProofGenerationState::new(),
+            http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
+            after_missing_data_size_scan: None,
+        }
+    }
+
+    fn stored_anchor(db: &DatabaseProvider, data_root: H256) -> H256 {
+        let stored = db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_data_root(tx, data_root))
+            .unwrap();
+        assert_eq!(stored.len(), 1, "one proof per data root");
+        stored[0].1.proof.anchor
     }
 
     #[test]
@@ -973,6 +1229,133 @@ mod unknown_anchor_tests {
             .try_recv()
             .expect("same-chain proof is gossiped");
     }
+
+    /// Canonical membership, not height, decides replacement: a genesis-anchored
+    /// repair (height 0) must beat a later fork proof (height 1) in both
+    /// delivery orders.
+    #[test]
+    fn ingest_keeps_canonical_repair_over_delayed_fork_in_both_delivery_orders() {
+        use irys_database::cache_data_root;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let genesis = signed_genesis();
+        let fork = child_of(&genesis, 1);
+        let canonical = child_of(&genesis, 2);
+
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        {
+            let genesis_entry = tree.blocks.get_mut(&genesis.block_hash()).unwrap();
+            let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
+            epoch_snapshot.commitment_state.stake_commitments.insert(
+                signer.address(),
+                irys_domain::StakeEntry {
+                    id: H256::random(),
+                    commitment_status: CommitmentStatus::Active,
+                    signer: signer.address(),
+                    amount: U256::from(1),
+                    reward_address: signer.address(),
+                },
+            );
+        }
+        let snapshot = tree
+            .blocks
+            .get(&genesis.block_hash())
+            .unwrap()
+            .epoch_snapshot
+            .clone();
+        add_block(
+            &mut tree,
+            &fork,
+            Arc::clone(&snapshot),
+            ChainState::Validated(BlockState::ValidBlock),
+        );
+        add_block(&mut tree, &canonical, snapshot, ChainState::Onchain);
+        tree.mark_tip(&canonical.block_hash())
+            .expect("canonical child becomes the tip");
+
+        let db =
+            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))
+                .unwrap();
+        let canonical_then_fork_root = H256::repeat_byte(3);
+        let fork_then_canonical_root = H256::repeat_byte(4);
+        db.update_cache_eyre(|tx| {
+            for data_root in [canonical_then_fork_root, fork_then_canonical_root] {
+                let mut header = DataTransactionHeader::new(&config.consensus);
+                header.data_root = data_root;
+                header.data_size = 1;
+                cache_data_root(tx, &header, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let inner = chunk_ingress_inner(
+            BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree))),
+            db.clone(),
+            config.clone(),
+            service_senders,
+        );
+
+        let canonical_proof = |data_root| {
+            signed_proof(
+                &signer,
+                data_root,
+                genesis.block_hash(),
+                config.consensus.chain_id,
+            )
+        };
+        let fork_proof = |data_root| {
+            signed_proof(
+                &signer,
+                data_root,
+                fork.block_hash(),
+                config.consensus.chain_id,
+            )
+        };
+
+        inner
+            .handle_ingest_ingress_proof(canonical_proof(canonical_then_fork_root))
+            .expect("canonical repair is stored");
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("canonical repair is gossiped");
+        inner
+            .handle_ingest_ingress_proof(fork_proof(canonical_then_fork_root))
+            .expect("delayed fork is acknowledged without replacing the repair");
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "delayed fork is not re-gossiped"
+        );
+        assert_eq!(
+            stored_anchor(&db, canonical_then_fork_root),
+            genesis.block_hash()
+        );
+
+        inner
+            .handle_ingest_ingress_proof(fork_proof(fork_then_canonical_root))
+            .expect("fork proof is stored when no canonical repair exists");
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("fork proof is gossiped");
+        inner
+            .handle_ingest_ingress_proof(canonical_proof(fork_then_canonical_root))
+            .expect("canonical repair replaces the fork proof");
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("canonical repair is gossiped");
+        assert_eq!(
+            stored_anchor(&db, fork_then_canonical_root),
+            genesis.block_hash()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1006,5 +1389,36 @@ mod latest_migrated_anchor_tests {
             "unexpected error: {error:?}"
         );
         Ok(())
+    }
+
+    /// With migration depth 6 and expiry 13, index height 94 is above the
+    /// signing floor at tip 100 (93) and below it at tip 110 (103).
+    #[test]
+    fn select_migrated_anchor_uses_the_live_tip_as_the_signing_floor() {
+        let mut node_config = NodeConfig::testing();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 6;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 13;
+        }
+        let config = Config::new_with_random_peer_id(node_config);
+        let anchor = H256::random();
+
+        assert_eq!(
+            select_migrated_anchor(100, 94, anchor, &config).expect("94 is above floor 93"),
+            anchor
+        );
+        let error = select_migrated_anchor(110, 94, anchor, &config)
+            .expect_err("94 is below floor 103 after the tip moves");
+        assert!(
+            matches!(
+                error,
+                IngressProofGenerationError::MigratedAnchorTooOld {
+                    anchor_height: 94,
+                    min_anchor_height: 103
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 }

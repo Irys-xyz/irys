@@ -1242,7 +1242,12 @@ impl ChunkIngressServiceInner {
                     }
                     Err(error) => {
                         warn!(proof.data_root = ?data_root, "Failed to generate ingress proof: {error}");
-                        if let Some(delay) = generation_state.reserve_retry(data_root) {
+                        let delay = if error.should_retry_until_index_catches_up() {
+                            generation_state.reserve_retry_while_index_lags(data_root)
+                        } else {
+                            generation_state.reserve_retry(data_root)
+                        };
+                        if let Some(delay) = delay {
                             let retry_state = generation_state.clone();
                             runtime_handle.spawn(async move {
                                 tokio::time::sleep(delay).await;
