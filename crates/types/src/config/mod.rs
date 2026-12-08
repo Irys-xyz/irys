@@ -460,6 +460,12 @@ impl Config {
             "consensus.hardforks.frontier.max_ingress_proofs_per_tx must be > 0"
         );
         let max_proofs_per_tx = self.consensus.hardforks.frontier.max_ingress_proofs_per_tx;
+        ensure!(
+            u16::from(ingress_proofs_total) <= max_proofs_per_tx,
+            "consensus.hardforks.frontier.number_of_ingress_proofs_total \
+             ({ingress_proofs_total}) must be <= max_ingress_proofs_per_tx \
+             ({max_proofs_per_tx})"
+        );
         let max_proofs_per_signer = self
             .consensus
             .hardforks
@@ -2718,6 +2724,26 @@ mod validate_tests {
         assert!(
             error.contains(
                 "max_ingress_proofs_per_signer_per_tx (8) must be <= max_ingress_proofs_per_tx (7)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_required_ingress_proofs_above_group_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = 10;
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 9;
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 8;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "number_of_ingress_proofs_total (10) must be <= max_ingress_proofs_per_tx (9)"
             ),
             "unexpected validation error: {error}"
         );
