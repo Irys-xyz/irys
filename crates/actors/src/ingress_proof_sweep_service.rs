@@ -240,11 +240,19 @@ impl IngressProofSweepService {
             && active.handle.is_finished()
         {
             let active = self.active_build.take().expect("active build exists");
+            let pair = (active.data_commitment, active.tx_id);
             match active.handle.await {
                 Ok(Ok(result)) => {
+                    let rejected_over_limit = matches!(
+                        &result.disposition,
+                        BuildDisposition::Stored(StoreOutcome::RejectedOverLimit)
+                    );
                     stats.large_completed = 1;
                     stats.body_chunks += result.body_chunks;
                     classify_build_disposition(result.disposition, &mut stats);
+                    if rejected_over_limit {
+                        self.set_cursor(cursor_after(pair));
+                    }
                 }
                 Ok(Err(error)) => {
                     if self.shutdown.load(Ordering::Acquire) {
@@ -253,6 +261,7 @@ impl IngressProofSweepService {
                         self.cursor_dirty = true;
                     } else {
                         stats.failed = 1;
+                        self.set_cursor(cursor_after(pair));
                         warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof build failed");
                     }
                 }
@@ -263,6 +272,7 @@ impl IngressProofSweepService {
                         self.cursor_dirty = true;
                     } else {
                         stats.failed = 1;
+                        self.set_cursor(cursor_after(pair));
                         warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof worker stopped");
                     }
                 }
@@ -1121,6 +1131,26 @@ fn shutdown_requested(
     shutdown_watch: &tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     shutdown.load(Ordering::Acquire) || *shutdown_watch.borrow()
+}
+
+fn cursor_after(pair: (DataCommitment, H256)) -> Option<(DataCommitment, H256)> {
+    let mut tx_id = pair.1.0;
+    if increment_be(&mut tx_id) {
+        return Some((pair.0, H256(tx_id)));
+    }
+    let mut commitment = pair.0.0.0;
+    increment_be(&mut commitment).then_some((DataCommitment(H256(commitment)), H256::zero()))
+}
+
+fn increment_be(bytes: &mut [u8; 32]) -> bool {
+    for byte in bytes.iter_mut().rev() {
+        let (next, overflowed) = byte.overflowing_add(1);
+        *byte = next;
+        if !overflowed {
+            return true;
+        }
+    }
+    false
 }
 
 fn page_sweep_work(
@@ -2533,6 +2563,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_large_build_advances_to_the_later_work_unit() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(20_000)?;
+        let chunk_count = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK + 1;
+        let (commitment, mut cached) = fixture.seed_cached_run(chunk_count, 0, chunk_count)?;
+        let first_tx = H256::from_low_u64_be(1);
+        let later_tx = H256::from_low_u64_be(2);
+        cached.txid_set = vec![first_tx, later_tx];
+        fixture.service.db.update_cache_eyre(|tx| {
+            tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+            Ok(())
+        })?;
+
+        {
+            let mut tree = fixture.service.block_tree.write();
+            let parent = tree.get_latest_canonical_entry().header().clone();
+            let mut child = new_mock_signed_header();
+            child.height = parent.height + 1;
+            child.previous_block_hash = parent.block_hash;
+            child.cumulative_diff = parent.cumulative_diff + U256::from(1);
+            child.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![first_tx, later_tx]);
+            child.data_ledgers[DataLedger::Submit].total_chunks = u64::from(chunk_count) * 2;
+            child.test_sign();
+            let headers = [first_tx, later_tx]
+                .into_iter()
+                .map(|tx_id| {
+                    let mut tx = DataTransactionHeader::default();
+                    tx.id = tx_id;
+                    tx.data_size = cached.data_size;
+                    tx
+                })
+                .collect();
+            let mut transactions = BlockTransactions::default();
+            transactions.data_txs.insert(DataLedger::Submit, headers);
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(child.clone()),
+                transactions,
+            ));
+            tree.add_common(
+                child.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::clone(&fixture.snapshot),
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )?;
+            tree.mark_tip(&child.block_hash)?;
+        }
+
+        let pair = (commitment, first_tx);
+        fixture.service.cursor = Some(pair);
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: first_tx,
+            data_commitment: commitment,
+            resume_cursor: None,
+            remaining: Arc::new(AtomicU64::new(1)),
+            handle: tokio::task::spawn_blocking(|| eyre::bail!("terminal build failure")),
+        });
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("active build")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+
+        fixture.service.tick().await;
+
+        let active = fixture
+            .service
+            .active_build
+            .take()
+            .expect("later build starts");
+        assert_eq!(active.tx_id, later_tx);
+        assert_eq!(fixture.service.cursor, Some((commitment, later_tx)));
+        fixture.service.shutdown.store(true, Ordering::Release);
+        let _ = active.handle.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn over_limit_large_build_advances_past_its_work_unit() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let pair = (
+            DataCommitment(H256::from_low_u64_be(1)),
+            H256::from_low_u64_be(2),
+        );
+        fixture.service.cursor = Some(pair);
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: pair.1,
+            data_commitment: pair.0,
+            resume_cursor: None,
+            remaining: Arc::new(AtomicU64::new(0)),
+            handle: tokio::task::spawn_blocking(|| {
+                Ok(BuildResult {
+                    disposition: BuildDisposition::Stored(StoreOutcome::RejectedOverLimit),
+                    body_chunks: 0,
+                })
+            }),
+        });
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("active build")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        fixture.service.shutdown.store(true, Ordering::Release);
+
+        fixture.service.tick().await;
+
+        assert_eq!(fixture.service.cursor, cursor_after(pair));
+        assert_eq!(read_cursor(&fixture.service.db)?, cursor_after(pair));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn starting_a_large_build_continues_with_later_runs() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new_with_partition_chunks(20_000)?;
         let previous = DataCommitment(H256::repeat_byte(0x01));
@@ -3636,6 +3788,26 @@ mod tests {
         }
         let db = DatabaseProvider::for_testing(temp.path(), &cache_path).expect("reopen database");
         assert_eq!(read_cursor(&db).expect("read cursor"), Some(cursor));
+    }
+
+    #[test]
+    fn cursor_after_increments_the_pair_and_wraps() {
+        let commitment = DataCommitment(H256::from_low_u64_be(1));
+        assert_eq!(
+            cursor_after((commitment, H256::from_low_u64_be(2))),
+            Some((commitment, H256::from_low_u64_be(3)))
+        );
+        assert_eq!(
+            cursor_after((commitment, H256::repeat_byte(0xff))),
+            Some((DataCommitment(H256::from_low_u64_be(2)), H256::zero()))
+        );
+        assert_eq!(
+            cursor_after((
+                DataCommitment(H256::repeat_byte(0xff)),
+                H256::repeat_byte(0xff)
+            )),
+            None
+        );
     }
 
     #[test]
