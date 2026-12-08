@@ -744,12 +744,7 @@ where
                 Ok(())
             }
             Err(error) => {
-                if matches!(
-                    error,
-                    IngressProofError::InvalidSignature
-                        | IngressProofError::UnstakedAddress
-                        | IngressProofError::InvalidAnchor(_)
-                ) {
+                if matches!(error, IngressProofError::InvalidSignature) {
                     self.cache
                         .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_id))?;
                 }
@@ -3937,7 +3932,7 @@ mod ingress_tests {
         NodeConfig, Signature,
     };
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn body_matches_claim_checks_root_size_and_index() {
@@ -4044,6 +4039,93 @@ mod ingress_tests {
             .handle_ingress_proof(request())
             .await
             .expect("the same proof is processed again and becomes final");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unstaked_rejection_is_retried_after_signer_becomes_staked() {
+        let temp_dir = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp_dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test database");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let mut handler =
+            data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (service_senders, mut service_receivers) =
+            irys_actors::test_helpers::build_test_service_senders();
+        Arc::get_mut(&mut handler)
+            .expect("test handler has one owner")
+            .chunk_ingress =
+            irys_actors::chunk_ingress_service::facade::ChunkIngressFacadeImpl::from(
+                &service_senders,
+            );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        let signer_is_staked = Arc::new(AtomicBool::new(false));
+        let task_signer_is_staked = Arc::clone(&signer_is_staked);
+        tokio::spawn(async move {
+            while let Some(message) = service_receivers.chunk_ingress.recv().await {
+                let (message, _) = message.into_parts();
+                if let ChunkIngressMessage::IngestIngressProof(_, reply) = message {
+                    task_attempts.fetch_add(1, Ordering::SeqCst);
+                    let result = if task_signer_is_staked.load(Ordering::SeqCst) {
+                        Ok(true)
+                    } else {
+                        Err(irys_actors::chunk_ingress_service::IngressProofError::UnstakedAddress)
+                    };
+                    reply.send(result).expect("gossip handler awaits the reply");
+                }
+            }
+        });
+
+        let mut signature_bytes = [0_u8; 64];
+        signature_bytes[0] = 1;
+        let proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(Signature::from_bytes_and_parity(
+                &signature_bytes,
+                false,
+            )),
+            tx_id: H256::random(),
+            data_tree_root: DataTreeRoot(H256::random()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: irys_types::IngressRoot(H256::random()),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::random(),
+        });
+        let proof_id = proof.id();
+        let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(9));
+        let request = || GossipRequestV2 {
+            peer_id,
+            miner_address: IrysAddress::repeat_byte(10),
+            data: proof.clone(),
+        };
+
+        assert!(handler.handle_ingress_proof(request()).await.is_err());
+        assert!(
+            !handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
+
+        signer_is_staked.store(true, Ordering::SeqCst);
+        handler
+            .handle_ingress_proof(request())
+            .await
+            .expect("the proof is ingested after its signer becomes staked");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(
             handler
