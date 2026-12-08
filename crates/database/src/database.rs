@@ -1295,9 +1295,9 @@ pub fn cached_data_root_by_commitment(
 
 /// Ensures `block_hash` is present in the `block_set` of an existing
 /// [`CachedDataRoot`] and clears `expiry_height` (matching `cache_data_root`'s
-/// confirmation semantics).  No-op if no entry exists for `data_root` — this
+/// confirmation semantics). No-op if no entry exists for `data_commitment`.
 /// helper is intended for migration-time consistency and must not fabricate
-/// cache entries for data_roots whose chunks the node never tracked.
+/// cache entries for commitments whose chunks the node never tracked.
 ///
 /// **Append-before-clear ordering** (mirrors the `(empty, None)` warn in
 /// `remove_data_root_block_set_entry`): the `block_set.push` happens before
@@ -1414,8 +1414,8 @@ pub fn cache_chunk_verified(
     geometry: &Geometry,
 ) -> eyre::Result<CacheChunkOutcome> {
     let data_commitment = chunk.data_commitment(geometry);
-    // The body is keyed by (commitment, chunk index). Two commitments of one
-    // data tree root can share a data_path, so each keeps its own body row.
+    // The body is keyed by commitment and chunk index.
+    // Proof storage identity does not define body identity.
     let chunk_key = chunk_key(data_commitment, chunk.tx_offset);
 
     if tx.get::<CachedDataRoots>(data_commitment)?.is_none() {
@@ -1438,6 +1438,7 @@ pub fn cache_chunk_verified(
         index: chunk.tx_offset,
         meta: CachedChunkIndexMetadata {
             chunk_key,
+            chunk_path_hash: chunk.chunk_path_hash(),
             updated_at: UnixTimestamp::now()
                 .map_err(|e| eyre::eyre!("Failed to get current timestamp: {}", e))?,
         },
@@ -1550,13 +1551,14 @@ pub fn cached_chunk_announcement(
         );
         return Ok(None);
     }
-    if cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)?.is_none() {
+    let Some(meta) = cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)? else {
         return Ok(None);
-    }
+    };
     Ok(Some(irys_types::gossip::v2::ChunkAnnouncement {
         data_tree_root: cached_data_root.data_tree_root,
         data_size: cached_data_root.data_size,
         tx_offset,
+        chunk_path_hash: meta.chunk_path_hash,
     }))
 }
 
@@ -1929,7 +1931,8 @@ pub fn backfill_cached_ingress_chunk_roots(
     Ok(retry_roots)
 }
 
-/// Deletes every compact leaf associated with a data root, across signer keys.
+/// Deletes every cached ingress chunk root associated with a data commitment.
+/// The deletion covers all signer keys.
 pub fn delete_ingress_chunk_roots_by_data_root(
     tx: &ScopedTxMut<Cache>,
     data_commitment: DataCommitment,
@@ -5132,6 +5135,7 @@ mod tests {
                         index: offset(index),
                         meta: CachedChunkIndexMetadata {
                             chunk_key: chunk_key(index),
+                            chunk_path_hash: chunk_key(index).0,
                             updated_at: UnixTimestamp::from_secs(updated_at),
                         },
                     },
@@ -5399,6 +5403,7 @@ mod tests {
             assert_eq!(ann.data_tree_root, data_tree_root);
             assert_eq!(ann.data_size, data_size);
             assert_eq!(ann.tx_offset, TxChunkOffset::from(0_u32));
+            assert_eq!(ann.chunk_path_hash, chunk0.chunk_path_hash());
 
             // Miss 1: no CachedDataRoots row.
             assert!(
@@ -5488,6 +5493,7 @@ mod tests {
                     index: TxChunkOffset::from(0_u32),
                     meta: CachedChunkIndexMetadata {
                         chunk_key: index_only_key,
+                        chunk_path_hash: H256::random(),
                         updated_at: UnixTimestamp::from_secs(1),
                     },
                 },

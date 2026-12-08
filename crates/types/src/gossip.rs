@@ -173,8 +173,9 @@ pub mod v1 {
 
 pub mod v2 {
     use crate::{
-        BlockBody, BlockHash, ChunkKey, CommitmentTransaction, DataTransactionHeader, DataTreeRoot,
-        GossipCacheKey, H256, IngressProof, IrysBlockHeader, TxChunkOffset, UnpackedChunk,
+        BlockBody, BlockHash, ChunkKey, ChunkPathHash, CommitmentTransaction,
+        DataTransactionHeader, DataTreeRoot, GossipCacheKey, H256, IngressProof, IrysBlockHeader,
+        TxChunkOffset, UnpackedChunk,
     };
     use alloy_primitives::B256;
     use reth_ethereum_primitives::Block;
@@ -183,13 +184,14 @@ pub mod v2 {
     use std::fmt::Debug;
     use std::sync::Arc;
 
-    /// Lightweight metadata for announcing a cached chunk without loading its
-    /// body into memory.
+    /// Metadata for announcing a cached chunk without loading its body.
+    /// The proof hash prevents claims for different proofs from sharing one fetch.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ChunkAnnouncement {
         pub data_tree_root: DataTreeRoot,
         pub data_size: u64,
         pub tx_offset: TxChunkOffset,
+        pub chunk_path_hash: ChunkPathHash,
     }
 
     impl From<&UnpackedChunk> for ChunkAnnouncement {
@@ -198,6 +200,7 @@ pub mod v2 {
                 data_tree_root: chunk.data_tree_root,
                 data_size: chunk.data_size,
                 tx_offset: chunk.tx_offset,
+                chunk_path_hash: chunk.chunk_path_hash(),
             }
         }
     }
@@ -220,7 +223,7 @@ pub mod v2 {
                 Self::ChunkAnnouncement(ann) => {
                     format!(
                         "chunk announcement {} offset {} ({})",
-                        ann.data_tree_root, ann.tx_offset, ann.data_size
+                        ann.data_tree_root, ann.tx_offset, ann.chunk_path_hash
                     )
                 }
             }
@@ -463,6 +466,8 @@ pub mod v2 {
         ExecutionPayload(B256),
         BlockHeader(BlockHash),
         BlockBody(BlockHash),
+        /// Retained for wire compatibility.
+        /// Generic gossip pulls do not serve chunk bodies.
         Chunk(ChunkKey),
         Transaction(H256),
     }

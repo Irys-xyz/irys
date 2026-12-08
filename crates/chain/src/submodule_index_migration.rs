@@ -151,11 +151,7 @@ fn convert_into(
     let (stats, report) =
         convert_mdbx_to_rocks_at_startup(mdbx, target, &options, consensus, ledger_slot)
             .wrap_err_with(|| {
-                format!(
-                    "convert the submodule index {} to RocksDB. {} is unchanged",
-                    mdbx.display(),
-                    mdbx.display()
-                )
+                format!("convert the submodule index {} to RocksDB", mdbx.display())
             })?;
     info!(
         mdbx = %mdbx.display(),

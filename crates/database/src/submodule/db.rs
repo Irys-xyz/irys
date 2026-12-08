@@ -250,7 +250,8 @@ pub fn add_tx_path_hash_to_offset_index<T: DbTxMut + DbTx>(
 
 /// Record one tx-path interval for the inclusive range `[start, end]`.
 ///
-/// Only the same data root may overlap live coverage. `None` removes coverage.
+/// Only the same data commitment may overlap live coverage.
+/// `None` removes coverage.
 /// Data-path hashes already stored on those offsets stay.
 pub fn add_tx_path_hash_to_offset_range<T: DbTxMut + DbTx>(
     tx: &T,

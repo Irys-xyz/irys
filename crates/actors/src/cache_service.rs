@@ -6025,6 +6025,7 @@ mod tests {
                 index: chunk_old.tx_offset,
                 meta: irys_database::db_cache::CachedChunkIndexMetadata {
                     chunk_key: hash_old,
+                    chunk_path_hash: chunk_old.chunk_path_hash(),
                     updated_at: UnixTimestamp::from_secs(0),
                 },
             };
@@ -6062,6 +6063,7 @@ mod tests {
                 index: chunk_new.tx_offset,
                 meta: irys_database::db_cache::CachedChunkIndexMetadata {
                     chunk_key: hash_new,
+                    chunk_path_hash: chunk_new.chunk_path_hash(),
                     updated_at: UnixTimestamp::from_secs(10),
                 },
             };

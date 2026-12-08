@@ -19,9 +19,9 @@ use irys_actors::{
     ChunkIngressSource, IngressProofError, MempoolFacade, block_discovery::BlockDiscoveryFacade,
     chunk_ingress_service::facade::ChunkIngressFacadeImpl,
 };
-use irys_database::{
-    cached_data_root_by_commitment, db::DatabaseProviderCacheExt as _, tables::CachedChunks,
-};
+use irys_database::db::DatabaseProviderCacheExt as _;
+#[cfg(test)]
+use irys_database::tables::CachedChunks;
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, ExecutionPayloadCache, PeerList, ScoreDecreaseReason,
@@ -76,13 +76,14 @@ fn jittered_fetch_delay(base: Duration) -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(half_ms..=max_ms))
 }
 
-/// A fetched body answers a claim when it names the same chunk.
-/// The tree root, data size and chunk index all participate in identity:
-/// accepting a different size would change the data commitment and chunk key.
+/// A fetched body answers a claim when it names the same chunk and proof.
+/// The tree root, data size, and chunk index define the chunk identity.
+/// The proof hash binds the response to the announced proof.
 fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnnouncement) -> bool {
     body.data_tree_root == claim.data_tree_root
         && body.data_size == claim.data_size
         && body.tx_offset == claim.tx_offset
+        && body.chunk_path_hash() == claim.chunk_path_hash
 }
 
 enum SourceOutcome {
@@ -291,10 +292,11 @@ where
         }
     }
 
-    /// Verified possession: a `CachedChunks` row exists. Ingress writes the
-    /// row only after validating path, length, byte range and leaf hash,
-    /// and commits it before replying. A DB error counts as not held, so
-    /// the caller fetches rather than drops the chunk.
+    /// Verified possession means that a `CachedChunks` row exists.
+    /// Ingress writes the row only after the v2 proof opens the commitment.
+    /// It also checks the body length and chunk index against the claimed size.
+    /// Ingress commits the row before it replies.
+    /// A database error counts as not held, so the caller fetches the chunk.
     #[cfg(test)]
     pub(crate) fn chunk_is_held(&self, chunk_key: &ChunkKey) -> bool {
         match self
@@ -628,6 +630,9 @@ where
                 GossipError::Internal(InternalGossipError::Database(error.to_string()))
             })?;
         Ok(cached.filter(|chunk| {
+            if chunk.chunk_path_hash() != request.chunk_path_hash {
+                return false;
+            }
             // A stored body that does not open its commitment must not be
             // served: the fetcher would score it BogusData.
             match irys_types::validate_unpacked_chunk(chunk, &geometry) {
@@ -1558,45 +1563,10 @@ where
 
                 Ok(None)
             }
-            GossipDataRequestV2::Chunk(chunk_key) => Ok(self
-                .cached_chunk_by_chunk_key(*chunk_key)?
-                .map(|chunk| GossipDataV2::Chunk(Arc::new(chunk)))),
+            // Generic gossip pulls do not serve chunk bodies.
+            // The dedicated chunk-fetch route applies its own limits and proof claim.
+            GossipDataRequestV2::Chunk(_chunk_key) => Ok(None),
         }
-    }
-
-    /// The chunk cached under `chunk_key`, rebuilt for a pull. The cached
-    /// row keeps the commitment and the chunk index, and the commitment's
-    /// cache row keeps `data_tree_root` and `data_size`. `None` when the
-    /// body or that row is gone. Storage modules are not read here.
-    fn cached_chunk_by_chunk_key(
-        &self,
-        chunk_key: ChunkKey,
-    ) -> GossipResult<Option<UnpackedChunk>> {
-        self.block_pool
-            .db
-            .view_cache_eyre(|tx| {
-                let Some(cached_chunk) = tx.get::<CachedChunks>(chunk_key)? else {
-                    return Ok(None);
-                };
-                let Some(bytes) = cached_chunk.chunk else {
-                    return Ok(None);
-                };
-                let Some(cached_data_root) =
-                    cached_data_root_by_commitment(tx, cached_chunk.data_commitment)?
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(UnpackedChunk {
-                    data_tree_root: cached_data_root.data_tree_root,
-                    data_size: cached_data_root.data_size,
-                    data_path: cached_chunk.data_path,
-                    bytes,
-                    tx_offset: cached_chunk.tx_offset,
-                }))
-            })
-            .map_err(|error| {
-                GossipError::Internal(InternalGossipError::Database(error.to_string()))
-            })
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -1964,7 +1934,26 @@ async fn get_block_body<M: MempoolFacade, B: BlockDiscoveryFacade>(
 #[cfg(test)]
 mod fetch_body_retries_tests {
     use super::*;
-    use irys_types::PeerNetworkError;
+    use irys_types::{Base64, DataTreeRoot, H256, PeerNetworkError, TxChunkOffset};
+
+    #[test]
+    fn fetched_body_must_match_the_claim_path_hash() {
+        let body = UnpackedChunk {
+            data_tree_root: DataTreeRoot(H256::random()),
+            data_size: 32,
+            data_path: Base64(vec![1, 2, 3]),
+            bytes: Base64(vec![4; 32]),
+            tx_offset: TxChunkOffset::from(0),
+        };
+        let claim = crate::wire_types::ChunkAnnouncement::from(&body);
+
+        assert!(body_matches_claim(&body, &claim));
+        let different_path_claim = crate::wire_types::ChunkAnnouncement {
+            chunk_path_hash: H256::repeat_byte(0xFF),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_path_claim));
+    }
 
     #[test]
     fn no_peers_available_should_short_circuit_outer_retry() {
@@ -3371,552 +3360,6 @@ mod body_fetch_recovery_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod chunk_pull_tests {
-    use super::*;
-    use crate::tests::util::data_handler_stub;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_database::tables::CachedDataRoots;
-    use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
-    use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::data_tree::{chunk_key, verify_data_chunk};
-    use irys_types::{DataCommitment, DataTransaction, NodeConfig, TxChunkOffset};
-
-    const WINDOW: Duration = Duration::from_secs(10);
-
-    struct Fixture {
-        _dir: irys_testing_utils::tempfile::TempDir,
-        db: DatabaseProvider,
-        config: Config,
-        handler: Arc<
-            GossipDataHandler<
-                crate::tests::util::MempoolStub,
-                crate::tests::util::BlockDiscoveryStub,
-            >,
-        >,
-    }
-
-    fn fixture() -> Fixture {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let handler = data_handler_stub(
-            &config,
-            &peer_list,
-            db.clone(),
-            ChainSyncState::new(false, false),
-        );
-        Fixture {
-            _dir: dir,
-            db,
-            config,
-            handler,
-        }
-    }
-
-    /// Chunk `chunk_index` of `transaction`, as an uploader sends it.
-    fn unpacked_chunk(
-        fixture: &Fixture,
-        transaction: &DataTransaction,
-        data: &[u8],
-        chunk_index: u32,
-    ) -> UnpackedChunk {
-        let chunk_size = usize::try_from(fixture.config.consensus.chunk_size).expect("chunk size");
-        let start = chunk_index as usize * chunk_size;
-        let end = (start + chunk_size).min(data.len());
-        UnpackedChunk {
-            data_tree_root: transaction.header.data_tree_root,
-            data_size: transaction.header.data_size,
-            data_path: transaction
-                .chunk_proof(TxChunkOffset::from(chunk_index))
-                .expect("chunk proof"),
-            bytes: data[start..end].to_vec().into(),
-            tx_offset: TxChunkOffset::from(chunk_index),
-        }
-    }
-
-    /// Caches a three-chunk upload with a short last chunk: the header's row
-    /// and every chunk. Returns the transaction, its data and its commitment.
-    fn cache_upload(fixture: &Fixture) -> (DataTransaction, Vec<u8>, DataCommitment) {
-        let chunk_size = usize::try_from(fixture.config.consensus.chunk_size).expect("chunk size");
-        let data: Vec<u8> = (0..(2 * chunk_size + 5)).map(|i| i as u8).collect();
-        let transaction = fixture
-            .config
-            .irys_signer()
-            .create_transaction(data.clone(), H256::zero())
-            .expect("data transaction");
-        let geometry = fixture.config.data_tree_geometry();
-        fixture
-            .db
-            .update_cache_eyre(|tx| {
-                irys_database::cache_data_root(tx, &transaction.header, None, &geometry)?;
-                for chunk_index in 0..3 {
-                    let chunk = unpacked_chunk(fixture, &transaction, &data, chunk_index);
-                    irys_database::cache_chunk(tx, &chunk, &geometry)?;
-                }
-                Ok(())
-            })
-            .expect("cache the upload");
-        let data_commitment = transaction.header.data_commitment(&geometry);
-        (transaction, data, data_commitment)
-    }
-
-    fn chunk_request(peer_byte: u8, key: ChunkKey) -> GossipRequestV2<GossipDataRequestV2> {
-        let miner = IrysAddress::repeat_byte(peer_byte);
-        GossipRequestV2 {
-            peer_id: IrysPeerId::from(miner),
-            miner_address: miner,
-            data: GossipDataRequestV2::Chunk(key),
-        }
-    }
-
-    async fn pull(fixture: &Fixture, peer_byte: u8, key: ChunkKey) -> Option<GossipDataV2> {
-        fixture
-            .handler
-            .handle_get_data_sync(chunk_request(peer_byte, key), WINDOW)
-            .await
-            .expect("chunk pull")
-    }
-
-    /// A pull for a cached chunk answers that chunk, and the chunk verifies
-    /// against the commitment of its header.
-    #[tokio::test]
-    async fn pull_for_a_cached_chunk_returns_a_chunk_that_verifies() {
-        let fixture = fixture();
-        let (transaction, data, data_commitment) = cache_upload(&fixture);
-        let geometry = fixture.config.data_tree_geometry();
-
-        for chunk_index in 0..3_u32 {
-            let key = chunk_key(data_commitment, TxChunkOffset::from(chunk_index));
-            let Some(GossipDataV2::Chunk(served)) =
-                pull(&fixture, 10 + chunk_index as u8, key).await
-            else {
-                panic!("chunk {chunk_index} is served");
-            };
-            assert_eq!(
-                *served,
-                unpacked_chunk(&fixture, &transaction, &data, chunk_index),
-                "chunk {chunk_index}"
-            );
-            verify_data_chunk(
-                &geometry,
-                data_commitment,
-                transaction.header.data_size,
-                served.tx_offset,
-                &served.bytes.0,
-                &served.data_path.0,
-            )
-            .unwrap_or_else(|error| panic!("chunk {chunk_index} verifies: {error}"));
-        }
-    }
-
-    /// A key that no cached chunk has answers None.
-    #[tokio::test]
-    async fn pull_for_an_unknown_key_returns_none() {
-        let fixture = fixture();
-        let (_, _, data_commitment) = cache_upload(&fixture);
-
-        let unknown = chunk_key(data_commitment, TxChunkOffset::from(3));
-        assert!(pull(&fixture, 20, unknown).await.is_none());
-        assert!(
-            pull(&fixture, 21, ChunkKey(H256::repeat_byte(0x5A)))
-                .await
-                .is_none()
-        );
-    }
-
-    /// The body is still cached, but the header's row was pruned. Without
-    /// that row the chunk cannot be rebuilt, so the pull answers None.
-    #[tokio::test]
-    async fn pull_after_the_data_root_row_is_pruned_returns_none() {
-        let fixture = fixture();
-        let (_, _, data_commitment) = cache_upload(&fixture);
-        fixture
-            .db
-            .update_cache_eyre(|tx| {
-                tx.delete::<CachedDataRoots>(data_commitment, None)?;
-                Ok(())
-            })
-            .expect("prune the data root row");
-
-        let key = chunk_key(data_commitment, TxChunkOffset::from(0));
-        let body = fixture
-            .db
-            .view_cache_eyre(|tx| Ok(tx.get::<CachedChunks>(key)?))
-            .expect("read the body");
-        assert!(body.is_some(), "the body is still cached");
-        assert!(pull(&fixture, 30, key).await.is_none());
-    }
-}
-
-#[cfg(test)]
-mod execution_payload_tests {
-    use super::*;
-    use crate::tests::util::{FakeGossipServer, data_handler_stub, peer_list_item};
-    use crate::types::GossipResponse;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::PeerList;
-    use irys_domain::chain_sync_state::ChainSyncState;
-    use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::v2::GossipDataV2;
-    use irys_types::{NodeConfig, PeerScore};
-    use reth::primitives::proofs::calculate_ommers_root;
-    use reth::primitives::{Header, SignedTransaction as _};
-    use reth::revm::primitives::B256;
-    use reth_ethereum_primitives::{BlockBody as EvmBlockBody, TransactionSigned};
-
-    type TestHandler =
-        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
-
-    fn test_handler() -> (irys_testing_utils::tempfile::TempDir, Arc<TestHandler>) {
-        let dir = TempDirBuilder::new().with_tracing().build();
-        let mut node_config = NodeConfig::testing();
-        node_config.base_directory = dir.path().to_path_buf();
-        let config = Config::new_with_random_peer_id(node_config);
-        let db = DatabaseProvider::for_testing(
-            &config.node_config.base_directory,
-            &config.node_config.irys_cache_data_dir(),
-        )
-        .expect("open test db");
-        let peer_list = PeerList::test_mock().expect("peer list");
-        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
-        (dir, handler)
-    }
-
-    fn payload_request(block: Block) -> GossipRequestV2<Block> {
-        let miner_address = IrysAddress::repeat_byte(0x33);
-        GossipRequestV2 {
-            peer_id: IrysPeerId::from(miner_address),
-            miner_address,
-            data: block,
-        }
-    }
-
-    /// Returns a block whose header commits to one ommer, and a copy with
-    /// the same header (so the same hash) but an empty body.
-    fn matching_and_mismatched_blocks() -> (Block, Block) {
-        let ommers = vec![Header::default()];
-        let header = Header {
-            number: 1,
-            ommers_hash: calculate_ommers_root(&ommers),
-            ..Default::default()
-        };
-        let matching = Block {
-            header: header.clone(),
-            body: EvmBlockBody {
-                ommers,
-                ..Default::default()
-            },
-        };
-        let mismatched = Block {
-            header,
-            body: EvmBlockBody::default(),
-        };
-        (matching, mismatched)
-    }
-
-    fn block_with_transaction() -> Block {
-        let transaction: TransactionSigned = serde_json::from_str(
-            r#"{"hash":"0x018b2331d461a4aeedf6a1f9cc37463377578244e6a35216057a8370714e798f","nonce":"0x1","to":"0x5fbdb2315678afecb367f032d93f642f64180aa3","value":"0x0","gasPrice":"0x3a29f0f8","gas":"0x1c9c380","maxFeePerGas":"0xba43b7400","maxPriorityFeePerGas":"0x5f5e100","input":"0xd09de08a","r":"0xd309309a59a49021281cb6bb41d164c96eab4e50f0c1bd24c03ca336e7bc2bb7","s":"0x28a7f089143d0a1355ebeb2a1b9f0e5ad9eca4303021c1400d61bc23c9ac5319","v":"0x0","yParity":"0x0","chainId":"0x7a69","accessList":[],"type":"0x2"}"#,
-        )
-        .expect("valid transaction JSON");
-        assert_eq!(
-            *transaction.tx_hash(),
-            transaction.recalculate_hash(),
-            "fixture transaction hash must match its encoded bytes"
-        );
-        Block::from_transactions(
-            Header {
-                number: 1,
-                ..Default::default()
-            },
-            [transaction],
-        )
-    }
-
-    fn with_modified_transaction_hash(block: &Block) -> Block {
-        let mut json = serde_json::to_value(block).expect("serialize payload");
-        json["body"]["transactions"][0]["hash"] =
-            serde_json::to_value(B256::repeat_byte(0x77)).expect("serialize hash");
-        serde_json::from_value(json).expect("deserialize payload with modified transaction hash")
-    }
-
-    #[tokio::test]
-    async fn network_payload_transaction_hashes_are_validated() {
-        let (_dir, handler) = test_handler();
-        let matching = block_with_transaction();
-        let mismatched = with_modified_transaction_hash(&matching);
-        let evm_block_hash = matching.hash_slow();
-        assert_eq!(mismatched.hash_slow(), evm_block_hash);
-        assert_ne!(
-            mismatched.body.transactions[0].tx_hash(),
-            matching.body.transactions[0].tx_hash(),
-            "only the cached transaction hash must differ"
-        );
-
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |_| {
-            GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(mismatched.clone())))
-        });
-        let peer = peer_list_item(0x43, server.spawn(), true, PeerScore::INITIAL);
-        let peer_id = peer.peer_id;
-        handler.peer_list.add_or_update_peer(peer, true);
-
-        let result = handler
-            .pull_and_add_execution_payload_to_cache(evm_block_hash, false)
-            .await;
-        assert!(
-            matches!(
-                result,
-                Err(GossipError::PeerNetwork(
-                    PeerNetworkError::FailedToRequestData(_)
-                ))
-            ),
-            "{result:?}"
-        );
-        let score = handler
-            .peer_list
-            .get_peer(&peer_id)
-            .expect("peer is known")
-            .reputation_score
-            .get();
-        assert!(score < PeerScore::INITIAL, "score {score}");
-        assert!(
-            !handler
-                .execution_payload_cache
-                .is_payload_in_cache(&evm_block_hash)
-                .await
-        );
-
-        let mismatched = with_modified_transaction_hash(&matching);
-        let push_result = handler
-            .handle_execution_payload(payload_request(mismatched))
-            .await;
-        assert!(
-            matches!(
-                push_result,
-                Err(GossipError::InvalidData(
-                    InvalidDataError::ExecutionPayloadBodyMismatch(_)
-                ))
-            ),
-            "{push_result:?}"
-        );
-
-        handler
-            .handle_execution_payload(payload_request(matching.clone()))
-            .await
-            .expect("payload with correct transaction hashes is accepted");
-        assert!(
-            handler
-                .execution_payload_cache
-                .is_payload_in_cache(&evm_block_hash)
-                .await
-        );
-
-        let empty = Block {
-            header: Header {
-                number: 2,
-                ..Default::default()
-            },
-            body: EvmBlockBody::default(),
-        };
-        let empty_hash = empty.hash_slow();
-        handler
-            .handle_execution_payload(payload_request(empty))
-            .await
-            .expect("payload without transactions is accepted");
-        assert!(
-            handler
-                .execution_payload_cache
-                .is_payload_in_cache(&empty_hash)
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn mismatched_payload_is_rejected_and_matching_copy_is_accepted() {
-        let (_dir, handler) = test_handler();
-        let (matching, mismatched) = matching_and_mismatched_blocks();
-        let evm_block_hash = matching.hash_slow();
-        assert_eq!(mismatched.hash_slow(), evm_block_hash);
-
-        let result = handler
-            .handle_execution_payload(payload_request(mismatched))
-            .await;
-        assert!(
-            matches!(
-                result,
-                Err(GossipError::InvalidData(
-                    InvalidDataError::ExecutionPayloadBodyMismatch(_)
-                ))
-            ),
-            "{result:?}"
-        );
-        assert!(
-            !handler
-                .execution_payload_cache
-                .is_payload_in_cache(&evm_block_hash)
-                .await
-        );
-        assert!(
-            !handler
-                .cache
-                .seen_execution_payload_from_any_peer(&evm_block_hash)
-                .expect("seen check"),
-            "a rejected copy must not be recorded as seen"
-        );
-
-        handler
-            .handle_execution_payload(payload_request(matching.clone()))
-            .await
-            .expect("matching copy is accepted");
-        let cached = handler
-            .execution_payload_cache
-            .get_sealed_block_from_cache(&evm_block_hash)
-            .await
-            .expect("matching copy is cached");
-        assert_eq!(cached.into_block(), matching);
-        assert!(
-            handler
-                .cache
-                .seen_execution_payload_from_any_peer(&evm_block_hash)
-                .expect("seen check")
-        );
-    }
-
-    /// A peer that serves a payload the pull rejects on every attempt
-    /// must surface as an error to the caller, not as success.
-    #[tokio::test]
-    async fn pull_fails_when_every_served_payload_is_rejected() {
-        let (_dir, handler) = test_handler();
-        let (matching, mismatched) = matching_and_mismatched_blocks();
-        let evm_block_hash = matching.hash_slow();
-
-        let server = FakeGossipServer::new();
-        server.set_on_pull_data_request(move |_| {
-            GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(mismatched.clone())))
-        });
-        let addr = server.spawn();
-        let peer = peer_list_item(0x41, addr, true, PeerScore::INITIAL);
-        let peer_id = peer.peer_id;
-        handler.peer_list.add_or_update_peer(peer, true);
-
-        let result = handler
-            .pull_and_add_execution_payload_to_cache(evm_block_hash, false)
-            .await;
-        assert!(
-            matches!(
-                result,
-                Err(GossipError::PeerNetwork(
-                    PeerNetworkError::FailedToRequestData(_)
-                ))
-            ),
-            "{result:?}"
-        );
-        assert!(
-            !handler
-                .execution_payload_cache
-                .is_payload_in_cache(&evm_block_hash)
-                .await
-        );
-        let score = handler
-            .peer_list
-            .get_peer(&peer_id)
-            .expect("peer is known")
-            .reputation_score
-            .get();
-        assert!(score < PeerScore::INITIAL, "score {score}");
-    }
-
-    /// A peer that serves a payload with the requested hash but a body that
-    /// does not match its header is scored down, and the pull takes the
-    /// payload from the next peer.
-    #[tokio::test]
-    async fn pull_skips_peer_that_serves_mismatched_body() {
-        let (_dir, handler) = test_handler();
-        let (matching, mismatched) = matching_and_mismatched_blocks();
-        let evm_block_hash = matching.hash_slow();
-
-        let mismatched_server = FakeGossipServer::new();
-        mismatched_server.set_on_pull_data_request(move |_| {
-            GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(mismatched.clone())))
-        });
-        let mismatched_peer =
-            peer_list_item(0x41, mismatched_server.spawn(), true, PeerScore::INITIAL);
-        let mismatched_peer_id = mismatched_peer.peer_id;
-        handler.peer_list.add_or_update_peer(mismatched_peer, true);
-
-        // The first request gets no data, so the first round always waits
-        // for the mismatched peer. Later requests get the matching payload.
-        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let served = matching.clone();
-        let matching_server = FakeGossipServer::new();
-        matching_server.set_on_pull_data_request(move |_| {
-            if requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                GossipResponse::Accepted(None)
-            } else {
-                GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(served.clone())))
-            }
-        });
-        let matching_peer = peer_list_item(0x42, matching_server.spawn(), true, PeerScore::INITIAL);
-        handler.peer_list.add_or_update_peer(matching_peer, true);
-
-        handler
-            .pull_and_add_execution_payload_to_cache(evm_block_hash, false)
-            .await
-            .expect("pull takes the payload from the matching peer");
-        let cached = handler
-            .execution_payload_cache
-            .get_sealed_block_from_cache(&evm_block_hash)
-            .await
-            .expect("matching payload is cached");
-        assert_eq!(cached.into_block(), matching);
-        let score = handler
-            .peer_list
-            .get_peer(&mismatched_peer_id)
-            .expect("peer is known")
-            .reputation_score
-            .get();
-        assert!(score < PeerScore::INITIAL, "score {score}");
-    }
-
-    /// An EVM payload gossiped before its Irys block must be served when
-    /// validation of that block waits for it.
-    #[tokio::test]
-    async fn early_gossiped_payload_is_served_to_validation() {
-        let (_dir, handler) = test_handler();
-        let (matching, _) = matching_and_mismatched_blocks();
-        let evm_block_hash = matching.hash_slow();
-
-        handler
-            .handle_execution_payload(payload_request(matching.clone()))
-            .await
-            .expect("payload is accepted");
-
-        let payload = tokio::time::timeout(
-            Duration::from_secs(5),
-            handler
-                .execution_payload_cache
-                .wait_for_sealed_block(&evm_block_hash, false),
-        )
-        .await
-        .expect("served from the cache without a network request")
-        .expect("payload is in the cache");
-        assert_eq!(payload.into_block(), matching);
-    }
-}
-
 #[cfg(test)]
 mod ingress_tests {
     use super::{announced_chunk_key, body_matches_claim};

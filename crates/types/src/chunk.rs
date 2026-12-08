@@ -49,14 +49,12 @@ impl ChunkFormat {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UnpackedChunk {
-    /// The root hash for this chunk which should map to the root_hash in the
-    /// transaction header. Having this present makes it easier to do cached
-    /// chunk lookups by data_root on the ingress node.
+    /// The data tree root from the transaction header.
+    /// The root, size, and consensus geometry define the data commitment.
     #[serde(rename = "dataRoot")]
     pub data_tree_root: DataTreeRoot,
-    /// Total size of the data stored by this data_root in bytes. Helps identify if this
-    /// is the last chunk in the transactions data, or one that comes before it.
-    /// Only the last chunk can be smaller than CHUNK_SIZE.
+    /// Total data size in bytes.
+    /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     #[serde(with = "string_u64")]
     pub data_size: u64,
     /// The chunk proof: the sibling hashes from the chunk to the data tree
@@ -70,14 +68,19 @@ pub struct UnpackedChunk {
 }
 
 impl UnpackedChunk {
+    pub fn chunk_path_hash(&self) -> ChunkPathHash {
+        Self::hash_data_path(&self.data_path.0)
+    }
+
     /// The commitment this chunk claims: its `data_tree_root` and `data_size`
     /// under `geometry`. Data caches and parking key the chunk by it.
     pub fn data_commitment(&self, geometry: &irys_data_tree::Geometry) -> DataCommitment {
         crate::data_tree::data_commitment(geometry, self.data_tree_root, self.data_size)
     }
 
-    /// Identity of this chunk: its commitment and index. Independent of the
-    /// proof bytes, which two chunks of one commitment can share.
+    /// Identity of this chunk: its commitment and index.
+    /// The proof bytes are not part of the identity.
+    /// Two uploads that differ only at this index can share these proof bytes.
     pub fn chunk_key(&self, geometry: &irys_data_tree::Geometry) -> ChunkKey {
         crate::data_tree::chunk_key(self.data_commitment(geometry), self.tx_offset)
     }
@@ -125,14 +128,12 @@ impl UnpackedChunk {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PackedChunk {
-    /// The root hash for this chunk which should map to the root_hash in the
-    /// transaction header. Having this present makes it easier to do cached
-    /// chunk lookups by data_root on the ingress node.
+    /// The data tree root from the transaction header.
+    /// The root, size, and consensus geometry define the data commitment.
     #[serde(rename = "dataRoot")]
     pub data_tree_root: DataTreeRoot,
-    /// Total size of the data stored by this data_root. Helps identify if this
-    /// is the last chunk in the transactions data, or one that comes before it.
-    /// Only the last chunk can be smaller than CHUNK_SIZE.
+    /// Total data size in bytes.
+    /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     pub data_size: u64,
     /// The chunk proof: the sibling hashes from the chunk to the data tree
     /// root, then the size witness (data tree spec §5)
@@ -150,8 +151,9 @@ pub struct PackedChunk {
     /// The hash of the partition containing this chunk
     pub partition_hash: PartitionHash,
     /// The number of entropy packing iterations used to pack this chunk.
-    /// Receivers do not read it: consensus fixes the iteration count, and
-    /// unpacking takes it from the consensus config.
+    /// Receivers do not check this value yet.
+    /// Variable packing difficulty will add this check.
+    /// Until then, receivers unpack with the local consensus value.
     pub packing_iterations: u32,
 }
 
@@ -159,14 +161,12 @@ pub struct PackedChunk {
 /// A "partial chunk" that allows you to build up a chunk piece by piece
 /// type alignment with the Packed and Unpacked chunk structs is enforced by the TryInto methods
 pub struct PartialChunk {
-    /// The root hash for this chunk which should map to the root_hash in the
-    /// transaction header. Having this present makes it easier to do cached
-    /// chunk lookups by data_root on the ingress node.
+    /// The data tree root from the transaction header.
+    /// The root, size, and consensus geometry define the data commitment.
     #[serde(rename = "data_root")]
     pub data_tree_root: Option<DataTreeRoot>,
-    /// Total size of the data stored by this data_root. Helps identify if this
-    /// is the last chunk in the transactions data, or one that comes before it.
-    /// Only the last chunk can be smaller than CHUNK_SIZE.
+    /// Total data size in bytes.
+    /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     pub data_size: Option<u64>,
     /// The chunk proof: the sibling hashes from the chunk to the data tree
     /// root, then the size witness (data tree spec §5)
@@ -183,7 +183,10 @@ pub struct PartialChunk {
     pub tx_offset: Option<TxChunkOffset>,
     /// The hash of the partition containing this chunk
     pub partition_hash: Option<PartitionHash>,
-    /// The number of entropy packing iterations used to pack this chunk
+    /// The number of entropy packing iterations used to pack this chunk.
+    /// Receivers do not check this value yet.
+    /// Variable packing difficulty will add this check.
+    /// Until then, receivers unpack with the local consensus value.
     pub packing_iterations: Option<u32>,
 }
 
@@ -239,7 +242,7 @@ impl TryInto<PackedChunk> for PartialChunk {
         };
 
         Ok(PackedChunk {
-            data_tree_root: self.data_tree_root.ok_or(err_fn("data_tree_root"))?,
+            data_tree_root: self.data_tree_root.ok_or(err_fn("data_root"))?,
             data_size: self.data_size.ok_or(err_fn("data_size"))?,
             data_path: self.data_path.ok_or(err_fn("data_path"))?,
             bytes: self.bytes.ok_or(err_fn("bytes"))?,

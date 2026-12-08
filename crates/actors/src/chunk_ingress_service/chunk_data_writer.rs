@@ -276,8 +276,8 @@ mod tests {
     use irys_types::DataTreeRoot;
     use irys_types::{Base64, H256, TxChunkOffset};
 
-    /// Two indices of one commitment can carry byte-identical proofs. The queue
-    /// identifies chunks by index, so neither is mistaken for the other.
+    /// Queue identity includes the commitment and chunk index.
+    /// The same dummy proof in this fixture does not merge two indices.
     #[tokio::test]
     async fn two_indices_with_identical_proof_bytes_are_both_queued() {
         // No consumer: entries stay pending, so the duplicate flag is deterministic.

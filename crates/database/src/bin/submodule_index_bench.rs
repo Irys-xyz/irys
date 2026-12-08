@@ -1782,7 +1782,8 @@ fn crc_shape_proof(kind: CrcShape, index: u32) -> Vec<u8> {
             shared_data_proof(&[0x11_u8; 32], 4_096, leaf)
         }
         CrcShape::WorstShared => {
-            shared_data_proof(&[0x22_u8; 32], MAX_DATA_TX_CHUNKS, u64::from(index))
+            let leaf = u64::from(index) % MAX_DATA_TX_CHUNKS;
+            shared_data_proof(&[0x22_u8; 32], MAX_DATA_TX_CHUNKS, leaf)
         }
         CrcShape::WorstUniform => fill(DATA_PROOF_BYTES, u64::from(index)),
     }
@@ -2179,7 +2180,16 @@ fn shared_data_proof(data_root: &[u8; 32], chunk_count: u64, chunk_index: u64) -
         let width = u32::try_from(end - start).unwrap_or(u32::MAX);
         fill_id(&mut out, data_root, width, start, 1, HASH_SIZE);
     }
-    fill_id(&mut out, data_root, 0, chunk_count, 4, HASH_SIZE);
+    let geometry = irys_types::data_tree::Geometry::MAINNET;
+    let data_size = chunk_count
+        .checked_mul(geometry.chunk_size())
+        .expect("synthetic transaction size fits u64");
+    let mut geometry_id = [0_u8; 32];
+    geometry_id[..8].copy_from_slice(&geometry.chunk_size().to_be_bytes());
+    geometry_id[8..12].copy_from_slice(&geometry.segments_per_chunk().to_be_bytes());
+    geometry_id[12..16].copy_from_slice(&geometry.max_data_tx_chunks().to_be_bytes());
+    // Like a real v2 witness, the synthetic id binds only size and geometry.
+    fill_id(&mut out, &geometry_id, 0, data_size, 4, HASH_SIZE);
     out
 }
 
@@ -2747,15 +2757,15 @@ mod tests {
     use irys_database::submodule::BLOCK_CACHE_BYTES;
 
     use super::{
-        Args, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING, HASH_SIZE,
-        HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
+        Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING,
+        HASH_SIZE, HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
         MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, PARTITION_CHUNKS, SubmoduleIndex, TX_PROOF_BYTES,
-        TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, data_path_bytes, hash_at, head_tail,
-        mdbx_map_bytes, memory_predict, mid_spans, pairing_layers, parse_arg_list, parse_diskstats,
-        parse_mount_line, parse_proc_status, percentile, place_tx, proof_bytes, ranks,
-        rewritten_data_path, sample_offset, seq_offset, shaped_proof, shared_data_proof,
-        shuffled_runs, tx_count, tx_path_bytes, write_data_paths, write_entropy_rows,
-        write_tx_index,
+        TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes,
+        hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans, pairing_layers,
+        parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status, percentile, place_tx,
+        proof_bytes, ranks, rewritten_data_path, sample_offset, seq_offset, shaped_proof,
+        shared_data_proof, shuffled_runs, tx_count, tx_path_bytes, write_data_paths,
+        write_entropy_rows, write_tx_index,
     };
 
     #[test]
@@ -2953,7 +2963,17 @@ mod tests {
         let right = shared_data_proof(&root, 4_096, 7);
         assert_ne!(left[..HASH_SIZE], right[..HASH_SIZE]);
         assert_eq!(left[HASH_SIZE..], right[HASH_SIZE..]);
+        let other_root = shared_data_proof(&[0x44_u8; 32], 4_096, 6);
+        assert_ne!(
+            left[..left.len() - HASH_SIZE],
+            other_root[..other_root.len() - HASH_SIZE]
+        );
+        assert_eq!(
+            left[left.len() - HASH_SIZE..],
+            other_root[other_root.len() - HASH_SIZE..]
+        );
         assert!(shared_data_proof(&root, 3, 3).is_empty());
+        assert!(!crc_shape_proof(CrcShape::WorstShared, u32::MAX).is_empty());
     }
 
     #[test]

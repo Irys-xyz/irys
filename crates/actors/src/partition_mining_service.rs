@@ -1985,11 +1985,10 @@ mod tests {
         );
     }
 
-    /// Chunks 0 and 2 hold the same bytes, so the chunk bytes do not tell
-    /// them apart. Chunks 1 and 3 differ, so their proofs differ. (When every
-    /// chunk is the same, the proofs are the same too: data tree spec §7.)
-    /// The placement says offset 2 is chunk 2. A stored proof for chunk 0
-    /// must not bind there.
+    /// Chunks 0 and 2 hold the same bytes.
+    /// Their index-bound leaves and proofs differ.
+    /// The placement says that offset 2 contains chunk 2.
+    /// A proof for chunk 0 must not bind there.
     #[test]
     fn mining_reads_the_chunk_index_from_the_placement() {
         use irys_database::submodule::SubmoduleStore as _;

@@ -5033,6 +5033,7 @@ mod tests {
                 data_tree_root: irys_types::DataTreeRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
+                chunk_path_hash: H256::zero(),
             };
 
             let lazy = LazyPreserialized::new(Arc::new(GossipDataV2::Chunk(Arc::new(
@@ -5108,6 +5109,7 @@ mod tests {
                 data_tree_root: irys_types::DataTreeRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
+                chunk_path_hash: H256::zero(),
             };
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
@@ -5172,6 +5174,7 @@ mod tests {
                 data_tree_root: irys_types::DataTreeRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
+                chunk_path_hash: H256::zero(),
             };
             client.send_chunk_announcement_detached(
                 (&peer_id, &peer),
@@ -5237,6 +5240,7 @@ mod tests {
                 data_tree_root: irys_types::DataTreeRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
+                chunk_path_hash: H256::zero(),
             };
 
             client.send_chunk_announcement_detached(

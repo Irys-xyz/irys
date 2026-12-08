@@ -122,8 +122,8 @@ acquires extents through the same route.
     "ledger_id": 1,
     "offset": 42,            // absolute ledger chunk offset
     "bytes": [7, 0, 255],    // unpacked chunk data, plain integer array (not Base64)
-    "proof": [1, 2, 3]       // the chunk's data_path: a data tree v2 chunk proof; verify_chunk
-                             // checks it against the commitment of the tx's dataRoot and data_size
+    "proof": [1, 2, 3]       // the chunk's dataPath: a data tree v2 chunk proof; verify_chunk
+                             // checks it against the commitment from dataRoot and dataSize
   }
 ]
 ```
@@ -136,12 +136,29 @@ The response is still `200`: the gateway reads a shortfall as "this node lacks t
 to another node, so absence must stay distinguishable from a malformed request. Consumers must therefore
 size requests within `MAX_CHUNK_SPAN`, or a conforming node would answer with a permanently short page.
 
+## Public chunk upload: `POST /v1/chunk`
+
+The request body is an `UnpackedChunk` JSON object. It uses `dataRoot`,
+`dataSize`, `dataPath`, `bytes`, and `txOffset`. `dataSize` is a JSON string.
+`dataPath` is a data tree v2 chunk proof.
+
+The node returns `200` after it admits the body to chunk ingress. This status
+does not confirm proof validation, cache storage, or durable placement. The
+node can return `503` when admission or the cache watermark blocks new bodies.
+
+An HTTP upload sends the full chunk body to peers. Gossip and data-sync
+ingress rebroadcast chunk announcements. An announcement identifies the
+commitment and chunk index. It also includes `chunkPathHash` to bind the fetch
+to the announced proof. The receiver fetches through the dedicated chunk route.
+Generic gossip pulls do not serve chunk bodies.
+
 ## Public chunk read: `GET /v1/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}`
 
 This route is public (not under `/internal`). It returns one chunk of one tx's data as a `ChunkFormat`
 JSON object (packed or unpacked), or `404` when the node does not hold it.
 
-- `ledger_id` — the data ledger id: Publish is `0`, Submit is `1`.
+- `ledger_id` — the data ledger id: Publish is `0`, Submit is `1`, OneYear is
+  `10`, and ThirtyDay is `20`.
 - `data_commitment` — base58, 32 bytes. A malformed value is `400`.
 - `offset` — the chunk index in the tx's data, from `0`.
 
@@ -157,6 +174,10 @@ data_commitment = SHA-256(0x01 ‖ data_tree_root ‖ size_witness)
 `‖` is concatenation, `be64` / `be16` are big-endian integers, and `data_tree_root` is the 32 bytes of
 `dataRoot`. `chunk_size` and `segments_per_chunk` come from `GET /v1/network/config` (the consensus
 config): `chunkSize` is a JSON string (a `u64`), `segmentsPerChunk` is a JSON number.
+
+A packed response includes `packingIterations`. Receivers do not check this
+value yet. Variable packing difficulty will add this check. Until then,
+receivers unpack with the local consensus value.
 
 ## Error and probe conventions
 

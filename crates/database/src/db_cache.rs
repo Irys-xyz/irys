@@ -2,8 +2,8 @@ use crate::tables::{CompactRowCheck, require_min_compact_row_len};
 use alloy_primitives::aliases::U232;
 use bytes::Buf as _;
 use irys_types::{
-    Base64, ChunkKey, Compact, DataCommitment, DataTreeRoot, H256, IrysAddress, TxChunkOffset,
-    UnixTimestamp, partition::PartitionHash,
+    Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataTreeRoot, H256, IrysAddress,
+    TxChunkOffset, UnixTimestamp, partition::PartitionHash,
 };
 use reth_db::DatabaseError;
 use reth_db::table::{Decode, Encode};
@@ -111,15 +111,15 @@ mod cached_chunk_tests {
 #[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedDataRoot {
-    /// Total size (in bytes) of the data represented by the `data_root`
+    /// Total data size in bytes for this commitment.
     pub data_size: u64,
 
     /// Root of the data tree. The row key is the `data_commitment` of this
     /// root and `data_size`; the root is kept to build chunks for serving.
     pub data_tree_root: DataTreeRoot,
 
-    /// Set of tx.ids that *currently* reference this `data_root` — i.e. the
-    /// txs whose chunk-retention needs keep the CDR alive.
+    /// Set of transaction IDs that currently reference this commitment.
+    /// These transactions keep the cached data row alive.
     ///
     /// **Authoritative state, not a hint.**  Unlike `block_set` (below), this
     /// field is the load-bearing input to the prune loop's pending-tx guard
@@ -149,8 +149,8 @@ pub struct CachedDataRoot {
     /// signal for "still in mempool".
     pub txid_set: Vec<H256>,
 
-    /// Block hashes for blocks whose **Submit ledger** has included a tx
-    /// referencing this `data_root`.  Maintained by two writers:
+    /// Block hashes for blocks whose **Submit ledger** includes a transaction
+    /// that references this commitment. Maintained by two writers:
     ///   - **Mempool `BlockConfirmed`** writes the confirming block hash on
     ///     each newly confirmed tip (pre-migration forward-fill).  This is
     ///     what lets chunks arriving *after* block confirmation find a
@@ -174,8 +174,8 @@ pub struct CachedDataRoot {
     #[serde(default)]
     pub expiry_height: Option<u64>,
 
-    /// Unix timestamp (seconds) when this data root was first cached
-    /// Used for FIFO eviction strategies (both time-based and size-based)
+    /// Unix timestamp in seconds when this commitment was first cached.
+    /// Used for FIFO eviction strategies that use time or size.
     #[serde(default)]
     pub cached_at: UnixTimestamp,
 }
@@ -208,6 +208,8 @@ pub struct CachedChunkIndexEntry {
 pub struct CachedChunkIndexMetadata {
     /// Key of the body in `CachedChunks`: `chunk_key(data_commitment, chunk index)`.
     pub chunk_key: ChunkKey,
+    /// Hash of the proof bytes, retained so chunk announcements stay metadata-only.
+    pub chunk_path_hash: ChunkPathHash,
     /// Last time this index entry was updated
     pub updated_at: UnixTimestamp,
 }

@@ -43,6 +43,10 @@ fn fixture_unpacked_chunk() -> wire::UnpackedChunk {
     canonical_unpacked_chunk().into()
 }
 
+fn fixture_chunk_announcement() -> wire::ChunkAnnouncement {
+    wire::ChunkAnnouncement::from(&canonical_unpacked_chunk())
+}
+
 fn fixture_data_tx_header() -> wire::DataTransactionHeader {
     canonical_data_tx_header().into()
 }
@@ -345,6 +349,8 @@ macro_rules! fixture_tests {
 }
 
 fixture_tests! {
+    chunk_announcement => fixture_chunk_announcement(),
+
     // V1 Gossip Data variants
     v1_gossip_data_chunk =>
         wire::GossipDataV1::Chunk(fixture_unpacked_chunk()),

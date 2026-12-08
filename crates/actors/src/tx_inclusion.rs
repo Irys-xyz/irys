@@ -625,7 +625,7 @@ mod tests {
         tx_id: H256,
         data_root: H256,
         included_height: u64,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<DataCommitment> {
         let mut metadata = DataTransactionMetadata::new();
         metadata.included_height = Some(included_height);
         let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
@@ -637,12 +637,13 @@ mod tests {
             },
             metadata,
         });
+        let data_commitment = header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         db.update(|tx| -> eyre::Result<()> {
             insert_tx_header(tx, &header)?;
             set_data_tx_included_height(tx, &tx_id, included_height)?;
             Ok(())
         })??;
-        Ok(())
+        Ok(data_commitment)
     }
 
     /// Build a BlockTree with `genesis` seeded as Onchain, then add `extra` blocks
@@ -1239,10 +1240,10 @@ mod tests {
         put_block_header(&db, &h1)?;
         mark_migrated(&db, 0, h0.block_hash)?;
         mark_migrated(&db, 1, h1.block_hash)?;
-        write_tx_with_included_height(&db, tx_id, data_root, 1)?;
+        let data_commitment = write_tx_with_included_height(&db, tx_id, data_root, 1)?;
 
         // Inject a deliberately-corrupt CachedDataRoot for the same
-        // data_root.  If the helper were to consult `block_set`, the random
+        // data commitment.  If the helper were to consult `block_set`, the random
         // hashes resolve to nothing; if it consulted `txid_set`, the stale
         // entries would foul the lookup; if it consulted `data_size`, the
         // u64::MAX value would alias an absurd chunk range.  Any read would
@@ -1256,9 +1257,13 @@ mod tests {
                 cached_at: UnixTimestamp::from_secs(0),
                 data_tree_root: Default::default(),
             };
-            tx.put::<CachedDataRoots>(DataCommitment(data_root), cdr)?;
+            tx.put::<CachedDataRoots>(data_commitment, cdr)?;
             Ok(())
         })?;
+        let corrupt = db
+            .view_cache_eyre(|tx| Ok(tx.get::<CachedDataRoots>(data_commitment)?))?
+            .expect("corrupt cache row is stored under the header's commitment");
+        assert_eq!(corrupt.data_size, u64::MAX);
 
         let guard = empty_block_tree_guard();
         let range = find_canonical_ledger_range(

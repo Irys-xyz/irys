@@ -797,6 +797,51 @@ async fn body_at_another_data_size_is_rejected_before_ingest() -> eyre::Result<(
 }
 
 #[tokio::test]
+async fn body_with_another_path_hash_is_rejected_as_peer_fault() -> eyre::Result<()> {
+    let chunk = valid_chunk(32, 25);
+    let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 0).await;
+    let fake = FakeGossipServer::new();
+    let served = chunk.clone();
+    fake.set_on_chunk_fetch(move |_| GossipResponse::Accepted(Some(served.clone())));
+    let source = add_fake_peer(&receiver, 0x65, spawn_fake(fake).await);
+    let handler = receiver.data_handler().expect("handler");
+    let score_before = receiver
+        .peer_list
+        .peer_by_id(&source.peer_id)
+        .expect("source")
+        .reputation_score
+        .get();
+    let mut claim = ChunkAnnouncement::from(&chunk);
+    claim.chunk_path_hash = H256::repeat_byte(0xFF);
+
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &source, claim).await,
+        GossipResponse::Accepted(())
+    ));
+    poll_until(Duration::from_secs(10), "claim exhausted", || {
+        handler.chunk_announce.claim_count() == 0
+    })
+    .await?;
+    assert!(
+        receiver.mempool_chunks.read().expect("lock").is_empty(),
+        "a body with another path hash must not reach ingress"
+    );
+    assert!(!held(&receiver, &chunk));
+    let score_after = receiver
+        .peer_list
+        .peer_by_id(&source.peer_id)
+        .expect("source")
+        .reputation_score
+        .get();
+    assert!(
+        score_after < score_before,
+        "a body with another path hash scores the source down"
+    );
+    handle.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn truncated_push_does_not_stop_a_later_fetch() -> eyre::Result<()> {
     let chunk = valid_chunk(32, 24);
     let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 0).await;

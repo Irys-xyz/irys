@@ -152,10 +152,13 @@ async fn slow_heavy_two_nodes_upload_promote_migrate_sync_and_mine_v2_data() -> 
     // The peer takes the published chunks into its own Publish slot.
     let mut peer_has_data = false;
     for _ in 0..(WAIT_SECONDS * 2) {
-        if !peer
-            .get_storage_module_intervals(DataLedger::Publish, 0, ChunkType::Data)
-            .is_empty()
-        {
+        let intervals = peer.get_storage_module_intervals(DataLedger::Publish, 0, ChunkType::Data);
+        let has_all_chunks = (0..=3).all(|offset| {
+            intervals
+                .iter()
+                .any(|interval| interval.start().0 <= offset && offset <= interval.end().0)
+        });
+        if has_all_chunks {
             peer_has_data = true;
             break;
         }
