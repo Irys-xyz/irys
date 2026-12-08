@@ -587,6 +587,22 @@ impl ChunkIngressServiceInner {
                 .ingress_proof_anchor_expiry_depth,
         );
         let minimum_valid_anchor_height = latest_height.saturating_sub(anchor_expiry_depth);
+        let anchor_heights = super::chunks::precompute_ingress_proof_anchor_heights(
+            &self.irys_db,
+            ingress_proof.tx_id,
+            address,
+            ingress_proof.anchor,
+            Some(new_anchor_height),
+            |anchor| {
+                crate::anchor_validation::get_anchor_height(
+                    &self.block_tree_read_guard,
+                    &self.irys_db,
+                    anchor,
+                    true,
+                )
+            },
+        )
+        .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
         let store_outcome = self
             .irys_db
             .update_cache_eyre(|rw_tx| {
@@ -598,14 +614,7 @@ impl ChunkIngressServiceInner {
                     Some(new_anchor_height),
                     minimum_valid_anchor_height,
                     anchor_expiry_depth / 2,
-                    |anchor| {
-                        crate::anchor_validation::get_anchor_height(
-                            &self.block_tree_read_guard,
-                            &self.irys_db,
-                            anchor,
-                            true,
-                        )
-                    },
+                    |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
                 )
             })
             .map_err(|e| {
@@ -1067,17 +1076,20 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             irys_database::ingress_proofs_by_tx_signer(tx, proof.tx_id, signer.address())
         })
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+    let anchor_heights = super::chunks::precompute_ingress_proof_anchor_heights(
+        db,
+        proof.tx_id,
+        signer.address(),
+        latest_anchor,
+        Some(latest_height),
+        |anchor| crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true),
+    )
+    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     for compact in own {
         if compact.proof.chunk_start <= proof.chunk_start
             && compact.proof.chunk_end >= proof.chunk_end
         {
-            let height = crate::anchor_validation::get_anchor_height(
-                block_tree_guard,
-                db,
-                compact.proof.anchor,
-                true,
-            )
-            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+            let height = anchor_heights.get(&compact.proof.anchor).copied().flatten();
             if height.is_some_and(|height| {
                 height >= minimum && latest_height <= height.saturating_add(margin)
             }) {
@@ -1099,7 +1111,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
         Some(latest_height),
         minimum,
         margin,
-        |anchor| crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true),
+        |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
@@ -1195,7 +1207,10 @@ mod generation_state_tests {
             .try_acquire_root_check(data_commitment)
             .expect("first check takes the lease");
         assert!(state.try_acquire_root_check(data_commitment).is_none());
-        assert!(lease.take_pending_or_release(), "the arrival needs a recheck");
+        assert!(
+            lease.take_pending_or_release(),
+            "the arrival needs a recheck"
+        );
 
         assert!(!lease.take_pending_or_release(), "no arrival: release");
         // An arrival after the release, before the lease is dropped, must

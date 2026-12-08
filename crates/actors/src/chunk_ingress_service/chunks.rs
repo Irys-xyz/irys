@@ -23,7 +23,7 @@ use irys_utils::ElapsedMs as _;
 use lru::LruCache;
 use reth::revm::primitives::alloy_primitives::ChainId;
 use reth_db::cursor::DbDupCursorRO as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1754,6 +1754,34 @@ pub(super) fn held_upload_intervals(
     Ok(merged)
 }
 
+pub(crate) fn precompute_ingress_proof_anchor_heights(
+    db: &DatabaseProvider,
+    tx_id: H256,
+    address: irys_types::IrysAddress,
+    incoming_anchor: H256,
+    incoming_anchor_height: Option<u64>,
+    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+) -> eyre::Result<BTreeMap<H256, Option<u64>>> {
+    // The cache view is intentionally separate from the later write transaction.
+    // A proof inserted after this view has no entry in the map, so the store
+    // treats its anchor as unknown and therefore not live.
+    let stored_anchors = db.view_cache_eyre(|tx| {
+        Ok(
+            irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)?
+                .into_iter()
+                .map(|compact| compact.proof.anchor)
+                .collect::<BTreeSet<_>>(),
+        )
+    })?;
+    let mut heights = BTreeMap::from([(incoming_anchor, incoming_anchor_height)]);
+    for anchor in stored_anchors {
+        if let std::collections::btree_map::Entry::Vacant(entry) = heights.entry(anchor) {
+            entry.insert(anchor_height(anchor)?);
+        }
+    }
+    Ok(heights)
+}
+
 fn range_is_held(intervals: &[(u32, u32)], chunk_start: u32, chunk_end: u32) -> bool {
     intervals
         .iter()
@@ -2113,6 +2141,14 @@ pub fn generate_ingress_proof(
         "generated ingress proof {} for data commitment {}",
         &proof.ingress_root, &data_commitment
     );
+    let anchor_heights = precompute_ingress_proof_anchor_heights(
+        &db,
+        tx_id,
+        signer.address(),
+        anchor,
+        new_anchor_height,
+        &anchor_height,
+    )?;
     let store_outcome = db.update_cache_eyre(|rw_tx| {
         irys_database::store_ingress_proof_checked(
             rw_tx,
@@ -2122,7 +2158,7 @@ pub fn generate_ingress_proof(
             new_anchor_height,
             latest_height.saturating_sub(anchor_expiry_depth),
             anchor_expiry_depth / 2,
-            anchor_height,
+            |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
         )
     })?;
 
@@ -5845,6 +5881,78 @@ mod tests {
             ),
             (0, 2)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_proof_row_without_precomputed_height_is_not_live() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("precomputed-anchor-height-race")
+            .build();
+        let (inner, _, data_commitment) = hot_generation_promotion_fixture(
+            &tmp,
+            false,
+            false,
+            1,
+            &[],
+            DataTreeRoot(H256::random()),
+            64,
+            &[],
+        )?;
+        let address = inner.config.irys_signer().address();
+        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+            let cached = tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("cached root");
+            Ok((cached.txid_set[0], cached.data_tree_root))
+        })?;
+        let incoming_anchor = H256::random();
+        let anchor_heights = precompute_ingress_proof_anchor_heights(
+            &inner.irys_db,
+            tx_id,
+            address,
+            incoming_anchor,
+            Some(2),
+            |_| unreachable!("there are no stored rows in the initial view"),
+        )?;
+
+        let concurrent_anchor = H256::random();
+        let mut concurrent = IngressProof::default();
+        concurrent.tx_id = tx_id;
+        concurrent.data_tree_root = data_tree_root;
+        concurrent.data_size = 64;
+        concurrent.chunk_start = 1;
+        concurrent.chunk_end = 2;
+        concurrent.anchor = concurrent_anchor;
+        inner.irys_db.update_cache_eyre(|tx| {
+            irys_database::store_external_ingress_proof_checked(
+                tx,
+                &concurrent,
+                address,
+                &inner.config.data_tree_geometry(),
+                Some(1),
+                0,
+                0,
+                |_| Ok(Some(1)),
+            )?;
+            Ok(())
+        })?;
+
+        let mut incoming = concurrent.clone();
+        incoming.anchor = incoming_anchor;
+        let outcome = inner.irys_db.update_cache_eyre(|tx| {
+            irys_database::store_external_ingress_proof_checked(
+                tx,
+                &incoming,
+                address,
+                &inner.config.data_tree_geometry(),
+                Some(2),
+                0,
+                0,
+                |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+            )
+        })?;
+        assert_eq!(outcome, irys_database::StoreOutcome::Replaced);
         Ok(())
     }
 
