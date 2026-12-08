@@ -15,8 +15,9 @@ use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
 use irys_types::{
     BlockBody, BlockHash, BlockIndexItem, BlockIndexQuery, DATA_REQUEST_RETRIES, GossipCacheKey,
     H256, HandshakeRequest, HandshakeRequestV2, HandshakeResponseV1, HandshakeResponseV2,
-    IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionResponse, NodeInfo, PeerAddress,
-    PeerListItem, PeerNetworkError, PeerResponse, ProtocolVersion, SealedBlock, UnpackedChunk,
+    IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionCommon as _, IrysTransactionResponse,
+    NodeInfo, PeerAddress, PeerListItem, PeerNetworkError, PeerResponse, ProtocolVersion,
+    SealedBlock, UnpackedChunk,
 };
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use opentelemetry::propagation::Injector;
@@ -2376,7 +2377,7 @@ impl GossipClient {
             None,
             use_trusted_peers_only,
             peer_list,
-            Self::transaction,
+            |gossip_data| Self::transaction(tx_id, gossip_data),
         )
         .await
     }
@@ -2394,7 +2395,7 @@ impl GossipClient {
             data_request.clone(),
             peer,
             peer_list,
-            Self::transaction,
+            |gossip_data| Self::transaction(tx_id, gossip_data),
             || self.fetch_primitive_and_score(peer, data_request.clone(), peer_list),
         )
         .await
@@ -2434,7 +2435,7 @@ impl GossipClient {
             data_request,
             peer,
             peer_list,
-            Self::transaction,
+            |gossip_data| Self::transaction(tx_id, gossip_data),
         )
         .await
     }
@@ -2520,8 +2521,11 @@ impl GossipClient {
         Ok(block)
     }
 
-    fn transaction(gossip_data: GossipDataV2) -> Result<IrysTransactionResponse, PeerNetworkError> {
-        match gossip_data {
+    fn transaction(
+        requested_id: H256,
+        gossip_data: GossipDataV2,
+    ) -> Result<IrysTransactionResponse, PeerNetworkError> {
+        let transaction = match gossip_data {
             GossipDataV2::Transaction(tx) => Ok(IrysTransactionResponse::Storage(tx)),
             GossipDataV2::CommitmentTransaction(tx) => Ok(IrysTransactionResponse::Commitment(tx)),
             GossipDataV2::Chunk(_)
@@ -2532,7 +2536,22 @@ impl GossipClient {
                 "Expected Transaction or CommitmentTransaction, got {:?}",
                 gossip_data.data_type_and_id()
             ))),
+        }?;
+        let (received_id, signature_valid) = match &transaction {
+            IrysTransactionResponse::Storage(tx) => (tx.id(), tx.is_signature_valid()),
+            IrysTransactionResponse::Commitment(tx) => (tx.id(), tx.is_signature_valid()),
+        };
+        if received_id != requested_id {
+            return Err(PeerNetworkError::UnexpectedData(format!(
+                "Requested transaction {requested_id}, got {received_id}"
+            )));
         }
+        if !signature_valid {
+            return Err(PeerNetworkError::UnexpectedData(format!(
+                "Transaction {received_id} has an invalid signature"
+            )));
+        }
+        Ok(transaction)
     }
 
     fn block_body(gossip_data: GossipDataV2) -> Result<Arc<BlockBody>, PeerNetworkError> {
@@ -2555,17 +2574,18 @@ impl GossipClient {
     /// Runs the provided `fetch` closure up to twice. On the first attempt,
     /// if the peer responds with `HandshakeRequired`, a handshake is initiated
     /// and the request is retried once.
-    async fn pull_with_handshake_retry<T, F, Fut>(
+    async fn pull_with_handshake_retry<T, F, Fut, M>(
         &self,
         data_request: GossipDataRequestV2,
         peer: &(IrysPeerId, PeerListItem),
         peer_list: &PeerList,
-        map_data: fn(GossipDataV2) -> Result<T, PeerNetworkError>,
+        map_data: M,
         fetch: F,
     ) -> Result<(IrysPeerId, T), PeerNetworkError>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = GossipResult<GossipResponse<Option<GossipDataV2>>>>,
+        M: Fn(GossipDataV2) -> Result<T, PeerNetworkError>,
     {
         for attempt in 0..2 {
             let result = fetch().await;
@@ -2574,7 +2594,7 @@ impl GossipClient {
                 &data_request,
                 peer,
                 peer_list,
-                map_data,
+                &map_data,
                 attempt,
             )
             .await
@@ -2616,13 +2636,16 @@ impl GossipClient {
     /// `pull_primitive_data_and_update_the_score` to avoid the recursive cycle
     /// through `pull_block_body_from_v1_peer` → `pull_transaction_from_peer`.
     /// Used by `pull_transaction_from_peer`.
-    async fn pull_primitive_data_from_peer_with_retry<T>(
+    async fn pull_primitive_data_from_peer_with_retry<T, M>(
         &self,
         data_request: GossipDataRequestV2,
         peer: &(IrysPeerId, PeerListItem),
         peer_list: &PeerList,
-        map_data: fn(GossipDataV2) -> Result<T, PeerNetworkError>,
-    ) -> Result<(IrysPeerId, T), PeerNetworkError> {
+        map_data: M,
+    ) -> Result<(IrysPeerId, T), PeerNetworkError>
+    where
+        M: Fn(GossipDataV2) -> Result<T, PeerNetworkError>,
+    {
         self.pull_with_handshake_retry(data_request.clone(), peer, peer_list, map_data, || {
             self.pull_primitive_data_and_update_the_score(peer, data_request.clone(), peer_list)
         })
@@ -2630,19 +2653,28 @@ impl GossipClient {
     }
 
     /// Shared response handling for single-peer pull retries.
-    async fn handle_peer_pull_response<T>(
+    async fn handle_peer_pull_response<T, M>(
         result: GossipResult<GossipResponse<Option<GossipDataV2>>>,
         data_request: &GossipDataRequestV2,
         peer: &(IrysPeerId, PeerListItem),
         peer_list: &PeerList,
-        map_data: fn(GossipDataV2) -> Result<T, PeerNetworkError>,
+        map_data: M,
         attempt: u32,
-    ) -> PeerPullOutcome<T> {
+    ) -> PeerPullOutcome<T>
+    where
+        M: Fn(GossipDataV2) -> Result<T, PeerNetworkError>,
+    {
         match result {
             Ok(response) => match response {
                 GossipResponse::Accepted(Some(data)) => match map_data(data) {
                     Ok(mapped) => PeerPullOutcome::Ok((peer.0, mapped)),
-                    Err(e) => PeerPullOutcome::Err(e),
+                    Err(e) => {
+                        peer_list.decrease_peer_score_by_peer_id(
+                            &peer.0,
+                            ScoreDecreaseReason::BogusData(format!("{e}")),
+                        );
+                        PeerPullOutcome::Err(e)
+                    }
                 },
                 GossipResponse::Accepted(None) => {
                     PeerPullOutcome::Err(PeerNetworkError::FailedToRequestData(format!(
@@ -6970,6 +7002,132 @@ mod tests {
                     .get()
                     < PeerScore::INITIAL,
                 "a peer that sends another header is scored down"
+            );
+        }
+    }
+
+    mod requested_transaction_tests {
+        use super::*;
+        use crate::tests::util::{FakeGossipServer, peer_list_item};
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::irys::IrysSigner;
+        use irys_types::{ConsensusConfig, DataTransactionHeader, H256List, PeerScore};
+
+        fn signed_data_transaction(anchor: H256) -> DataTransactionHeader {
+            let config = ConsensusConfig::testing();
+            let signer = IrysSigner::random_signer(&config);
+            let mut transaction = DataTransactionHeader::new(&config);
+            transaction.anchor = anchor;
+            transaction.sign(&signer).expect("sign data transaction")
+        }
+
+        fn test_client() -> GossipClient {
+            GossipClient::new(
+                Duration::from_secs(5),
+                IrysAddress::from([1_u8; 20]),
+                IrysPeerId::from([2_u8; 20]),
+                tokio::runtime::Handle::current(),
+                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+            )
+        }
+
+        #[tokio::test]
+        async fn transaction_with_other_id_is_rejected_and_lowers_peer_score() {
+            let requested = signed_data_transaction(H256::repeat_byte(1));
+            let returned = signed_data_transaction(H256::repeat_byte(2));
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::Transaction(returned.clone())))
+            });
+            let peer = peer_list_item(0x72, server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_transaction_from_peer(requested.id, &(peer.peer_id, peer.clone()), &peer_list)
+                .await;
+
+            assert!(
+                matches!(result, Err(PeerNetworkError::UnexpectedData(_))),
+                "{result:?}"
+            );
+            assert!(
+                peer_list
+                    .get_peer(&peer.peer_id)
+                    .expect("peer in the list")
+                    .reputation_score
+                    .get()
+                    < PeerScore::INITIAL,
+                "a peer that sends another transaction is scored down"
+            );
+        }
+
+        #[tokio::test]
+        async fn valid_transaction_is_accepted_and_invalid_signature_is_rejected() {
+            let valid = signed_data_transaction(H256::repeat_byte(3));
+            let mut invalid = signed_data_transaction(H256::repeat_byte(4));
+            invalid.anchor = H256::repeat_byte(5);
+            let valid_id = valid.id;
+            let invalid_id = invalid.id;
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |request| {
+                let transaction = match request {
+                    GossipDataRequestV2::Transaction(id) if id == valid_id => valid.clone(),
+                    GossipDataRequestV2::Transaction(id) if id == invalid_id => invalid.clone(),
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                GossipResponse::Accepted(Some(GossipDataV2::Transaction(transaction)))
+            });
+            let peer = peer_list_item(0x73, server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+            let client = test_client();
+
+            let valid_result = client
+                .pull_transaction_from_peer(valid_id, &(peer.peer_id, peer.clone()), &peer_list)
+                .await;
+            assert!(valid_result.is_ok(), "{valid_result:?}");
+
+            let invalid_result = client
+                .pull_transaction_from_peer(invalid_id, &(peer.peer_id, peer), &peer_list)
+                .await;
+            assert!(
+                matches!(invalid_result, Err(PeerNetworkError::UnexpectedData(_))),
+                "{invalid_result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn v1_body_pull_stops_after_first_transaction_with_other_id() {
+            let first = signed_data_transaction(H256::repeat_byte(6));
+            let second = signed_data_transaction(H256::repeat_byte(7));
+            let returned = signed_data_transaction(H256::repeat_byte(8));
+            let mut header = irys_testing_utils::new_mock_signed_header();
+            header.data_ledgers[0].tx_ids = H256List(vec![first.id, second.id]);
+            header.test_sign();
+            let header = Arc::new(header);
+
+            let pulls = Arc::new(AtomicUsize::new(0));
+            let pull_count = Arc::clone(&pulls);
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                pull_count.fetch_add(1, Ordering::SeqCst);
+                GossipResponse::Accepted(Some(GossipDataV2::Transaction(returned.clone())))
+            });
+            let mut peer = peer_list_item(0x74, server.spawn(), true, PeerScore::INITIAL);
+            peer.protocol_version = ProtocolVersion::V1;
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_block_body_from_peer(&header, &(peer.peer_id, peer), &peer_list)
+                .await;
+
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(
+                pulls.load(Ordering::SeqCst),
+                1,
+                "the first wrong transaction must stop the body pull"
             );
         }
     }
