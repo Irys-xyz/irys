@@ -1763,24 +1763,30 @@ fn publish_ingress_proof_count_is_valid(
     number_of_ingress_proofs_total: u8,
     max_ingress_proofs_per_block: u16,
 ) -> Result<(), PreValidationError> {
+    if publish_tx_count > 0 && publish_ledger.proofs.is_none() {
+        return Err(PreValidationError::IngressProofsMissing);
+    }
+    // An empty Publish ledger is not pinned: released producers wrote the
+    // configured N there without the stake clamp, and those blocks must stay
+    // valid. Its count has no effect, because no proof is credited.
     let Some(proofs) = &publish_ledger.proofs else {
         return Ok(());
     };
     let proof_count = proofs.len();
+    // `proofs: None` is the one empty form.
+    if publish_tx_count == 0 {
+        return Err(PreValidationError::PublishLedgerProofCountMismatch {
+            proof_count,
+            tx_count: publish_tx_count,
+        });
+    }
     if proof_count > usize::from(max_ingress_proofs_per_block) {
         return Err(PreValidationError::TooManyIngressProofs {
             max: max_ingress_proofs_per_block,
             got: proof_count,
         });
     }
-    let mismatch = || PreValidationError::PublishLedgerProofCountMismatch {
-        proof_count,
-        tx_count: publish_tx_count,
-    };
     let n = usize::from(number_of_ingress_proofs_total);
-    if publish_tx_count == 0 && proof_count != 0 {
-        return Err(mismatch());
-    }
     let required_proof_count = publish_ledger.required_proof_count.map_or(0, usize::from);
     if required_proof_count != n {
         return Err(PreValidationError::IngressProofCountMismatch {
@@ -10551,10 +10557,31 @@ mod tests {
         let split_copy = publish_ledger_with_proofs(vec![tx_id], 5, Some(3));
         assert!(publish_ingress_proof_count_is_valid_for_test(&split_copy, 1, 3).is_ok());
 
-        // No proofs at all is not this guard's concern (handled downstream);
-        // the generator short-circuits on an empty list, so it cannot panic.
-        let none = ledger_with_tx(DataLedger::Publish, tx_id);
-        assert!(publish_ingress_proof_count_is_valid_for_test(&none, 1, 3).is_ok());
+        let mut canonical_empty = ledger_with_tx(DataLedger::Publish, tx_id);
+        canonical_empty.tx_ids = H256List::new();
+        canonical_empty.required_proof_count = Some(3);
+        assert!(publish_ingress_proof_count_is_valid_for_test(&canonical_empty, 0, 3).is_ok());
+
+        // An empty Publish ledger does not pin the count: released producers
+        // wrote the configured N there without the stake clamp.
+        let mut missing_count = canonical_empty;
+        missing_count.required_proof_count = None;
+        assert!(publish_ingress_proof_count_is_valid_for_test(&missing_count, 0, 3).is_ok());
+
+        let noncanonical_empty = publish_ledger_with_proofs(vec![], 0, Some(3));
+        assert_eq!(
+            publish_ingress_proof_count_is_valid_for_test(&noncanonical_empty, 0, 3),
+            Err(PreValidationError::PublishLedgerProofCountMismatch {
+                proof_count: 0,
+                tx_count: 0,
+            })
+        );
+
+        let missing_proofs = ledger_with_tx(DataLedger::Publish, tx_id);
+        assert_eq!(
+            publish_ingress_proof_count_is_valid_for_test(&missing_proofs, 1, 3),
+            Err(PreValidationError::IngressProofsMissing)
+        );
     }
 
     /// A commitment tx carrying a foreign `chain_id` is rejected by prevalidation:
