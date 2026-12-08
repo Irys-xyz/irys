@@ -5609,8 +5609,11 @@ mod tests {
                 metadata: DataTransactionMetadata::new(),
             });
             // Distinct leaves need distinct paths, just as in a real ledger tree.
-            let (_, proofs) =
-                irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
+            let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+                header.ledger_id,
+                std::slice::from_ref(&header),
+            )
+            .unwrap();
             module
                 .index_transaction_data(
                     &header,

@@ -1806,8 +1806,10 @@ pub trait BlockProdStrategy {
                     DataTransactionLedger {
                         ledger_id: DataLedger::Publish.into(),
                         tx_root: DataTransactionLedger::merklize_tx_root(
+                            DataLedger::Publish.get_id(),
                             &mempool_bundle.publish_txs.txs,
                         )
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?
                         .0,
                         tx_ids: H256List(
                             mempool_bundle
@@ -1834,8 +1836,10 @@ pub trait BlockProdStrategy {
                     DataTransactionLedger {
                         ledger_id: DataLedger::Submit.into(),
                         tx_root: DataTransactionLedger::merklize_tx_root(
+                            DataLedger::Submit.get_id(),
                             &mempool_bundle.submit_txs,
                         )
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?
                         .0,
                         tx_ids: H256List(
                             mempool_bundle
@@ -1880,8 +1884,10 @@ pub trait BlockProdStrategy {
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::OneYear.into(),
                         tx_root: DataTransactionLedger::merklize_tx_root(
+                            DataLedger::OneYear.get_id(),
                             &mempool_bundle.one_year_txs,
                         )
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?
                         .0,
                         tx_ids: H256List(
                             mempool_bundle
@@ -1898,8 +1904,10 @@ pub trait BlockProdStrategy {
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::ThirtyDay.into(),
                         tx_root: DataTransactionLedger::merklize_tx_root(
+                            DataLedger::ThirtyDay.get_id(),
                             &mempool_bundle.thirty_day_txs,
                         )
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?
                         .0,
                         tx_ids: H256List(
                             mempool_bundle

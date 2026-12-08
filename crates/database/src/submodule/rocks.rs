@@ -4770,7 +4770,7 @@ impl<'a> Batch<'a> {
                 }
                 Some(records::fresh_placement(
                     end.0,
-                    binding.data_root,
+                    binding.data_tree_root,
                     binding.data_commitment,
                     self.origin,
                 ))
@@ -7827,9 +7827,9 @@ mod tests {
             tx.add_tx_leaf_binding(
                 root,
                 &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
+                    data_tree_root: root,
                     data_commitment: DataCommitment(root),
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(covered, covered, Some(root))?;
@@ -7881,9 +7881,10 @@ mod tests {
             tx.add_tx_leaf_binding(
                 tx_hash,
                 &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::repeat_byte(1),
+                    data_tree_root: data_root,
                     data_commitment: DataCommitment(data_root),
+                    leaf_value: H256::repeat_byte(1),
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -8704,9 +8705,10 @@ mod tests {
             tx.add_tx_leaf_binding(
                 path_hash,
                 &TxLeafBinding {
-                    data_root,
-                    prefix_hash: H256::repeat_byte(1),
+                    data_tree_root: data_root,
                     data_commitment: DataCommitment(data_root),
+                    leaf_value: H256::repeat_byte(1),
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -8801,9 +8803,10 @@ mod tests {
             tx.add_tx_leaf_binding(
                 staged,
                 &TxLeafBinding {
-                    data_root: staged,
-                    prefix_hash: H256::repeat_byte(1),
+                    data_tree_root: staged,
                     data_commitment: DataCommitment(staged),
+                    leaf_value: H256::repeat_byte(1),
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -9030,9 +9033,10 @@ mod tests {
             tx.add_tx_leaf_binding(
                 hash,
                 &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::repeat_byte(1),
+                    data_tree_root: root,
                     data_commitment: DataCommitment(root),
+                    leaf_value: H256::repeat_byte(1),
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -10240,9 +10244,9 @@ mod tests {
             tx.add_tx_leaf_binding(
                 root,
                 &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
+                    data_tree_root: root,
                     data_commitment: DataCommitment(root),
+                    ..Default::default()
                 },
             )?;
             tx.set_path_hashes_by_offset(PartitionChunkOffset::from(offset), hashes)

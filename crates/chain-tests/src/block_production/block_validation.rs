@@ -311,7 +311,10 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Publish as u32)
             .expect("Publish ledger should exist");
         publish_ledger.tx_ids = H256List(vec![tx.id]);
-        publish_ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&tx));
+        publish_ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&tx),
+        )?;
         publish_ledger.total_chunks = 1;
         publish_ledger.proofs = Some(IngressProofsList(vec![
             IngressProof::default(),
@@ -360,7 +363,9 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ztx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&ztx));
+        // Structural validation rejects the zero-size transaction before it
+        // checks this root. A noted tree cannot contain a zero-size leaf.
+        ledger.tx_root = H256::zero();
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -394,7 +399,10 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ptx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&ptx));
+        ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&ptx),
+        )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -437,7 +445,10 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![otx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&otx));
+        ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&otx),
+        )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();
@@ -478,7 +489,10 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .find(|l| l.ledger_id == DataLedger::Submit as u32)
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ftx.id()]);
-        ledger.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&ftx));
+        ledger.tx_root = DataTransactionLedger::compute_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&ftx),
+        )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
         let mut body = ctx.block.to_block_body();

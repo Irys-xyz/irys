@@ -14,8 +14,8 @@ use irys_storage::ie;
 use irys_types::DataTreeRoot;
 use irys_types::{
     Base64, BlockHash, Config, DataCommitment, DataLedger, DataTransactionHeader,
-    DataTransactionLedger, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange, Proof,
-    SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, UnpackedChunk,
+    DataTransactionLedger, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange,
+    SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, TxRootProof, UnpackedChunk,
     data_tree::{Geometry, data_commitment, verify_data_chunk},
 };
 use reth::tasks::shutdown::Shutdown;
@@ -383,6 +383,9 @@ pub fn process_ledger_transactions(
     let path_pairs = get_tx_path_pairs(block, ledger, txs).map_err(|e| {
         MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
     })?;
+    let tx_root = block.data_ledgers[ledger].tx_root;
+    let tx_count = u32::try_from(txs.len())
+        .map_err(|_| MigrationError::Other("ledger tx count does not fit u32".to_owned()))?;
     let mut prev_chunk_offset = ledger_start_offset(block, ledger, block_index)?;
 
     for (tx_index, ((_txid, tx_path), tx)) in path_pairs.into_iter().enumerate() {
@@ -439,6 +442,8 @@ pub fn process_ledger_transactions(
             storage_modules_guard,
             block.height,
             tx_index,
+            tx_root,
+            tx_count,
             touched,
         )?;
 
@@ -723,8 +728,8 @@ fn get_tx_path_pairs<'a>(
     block: &'a IrysBlockHeader,
     ledger: DataLedger,
     txs: &'a [DataTransactionHeader],
-) -> eyre::Result<Vec<((H256, Proof), &'a DataTransactionHeader)>> {
-    let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(txs);
+) -> eyre::Result<Vec<((H256, TxRootProof), &'a DataTransactionHeader)>> {
+    let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs)?;
 
     let block_tx_root = block.data_ledgers[ledger].tx_root;
     if tx_root != block_tx_root {
@@ -752,6 +757,8 @@ fn update_storage_module_indexes(
     storage_modules_guard: &StorageModulesReadGuard,
     block_height: u64,
     tx_index: u32,
+    tx_root: H256,
+    tx_count: u32,
     touched: &mut Vec<Arc<StorageModule>>,
 ) -> Result<(), MigrationError> {
     let overlapped_modules =
@@ -766,6 +773,8 @@ fn update_storage_module_indexes(
                 block_height,
                 Some(ledger),
                 Some(tx_index),
+                Some(tx_root),
+                Some(tx_count),
             )
             .map_err(|e| {
                 error!(
@@ -1158,8 +1167,10 @@ mod tests {
         let data = vec![7_u8; (chunk_size * num_chunks) as usize];
         let signer = IrysSigner::random_signer(&config.consensus);
         let tx = signer.sign_transaction(signer.create_transaction(data.clone(), H256::zero())?)?;
-        let (tx_root, _) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+        )?;
 
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 0;
@@ -1199,9 +1210,9 @@ mod tests {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
                 &TxLeafBinding {
-                    data_root: data_tree_root.0,
-                    prefix_hash: H256::zero(),
+                    data_tree_root: data_tree_root.0,
                     data_commitment,
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(tx_path_hash))?;
@@ -2661,8 +2672,11 @@ mod tests {
         f.ensure_block_indexed()
             .map_err(|err| MigrationError::Other(err.to_string()))?;
         let mut block = (*f.block).clone();
-        let (tx_root, _) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&f.tx.header));
+        let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&f.tx.header),
+        )
+        .map_err(|err| MigrationError::Other(err.to_string()))?;
         {
             let publish = &mut block.data_ledgers[DataLedger::Publish];
             publish.tx_root = tx_root;

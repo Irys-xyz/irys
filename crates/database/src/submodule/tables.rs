@@ -141,13 +141,9 @@ tables! {
         type Value = DataRootInfos;
     }
 
-    /// Maps a tx_path hash to the `(data_root, prefix_hash)` of the transaction that
-    /// produced it. After the `prefix_hash` softfork, a tx_path leaf stores the folded
-    /// `hash_all_sha256([data_root, prefix_hash])` (the ledger `tx_root` leaf value), NOT
-    /// the raw `data_root`, so the `data_root` can no longer be read directly out of the
-    /// proof leaf. The stored pair is the source of the real `data_root` on read and is
-    /// cross-checked against the proof leaf via the same fold, so the binding and the
-    /// proof can never silently disagree (a mismatch indicates corruption).
+    /// Maps a tx_path hash to its data identity and noted-tree claims.
+    /// A read checks the path against the stored root, position, leaf value,
+    /// and raw range width before it uses the data-tree root.
     table TxLeafBindingByTxPathHash {
         type Key = TxPathHash;
         type Value = TxLeafBinding;
@@ -248,16 +244,29 @@ pub struct DataRootInfo {
     pub data_tree_root: DataTreeRoot,
 }
 
-/// The `(data_root, prefix_hash)` a tx_path leaf folds from. Stored per tx_path hash so
-/// the real `data_root` can be recovered (and the proof leaf re-verified via the fold)
-/// after `prefix_hash` is folded into the ledger `tx_root` leaf.
+/// The identity and trusted position of a stored noted `tx_path`.
+///
+/// The leaf value is stored instead of all fields in its 118-byte preimage. This is the
+/// smallest form that can bind the path to the value that the block header commits to.
+/// The index and count give the proof directions. The root, size, and returned range
+/// check bind the path to its claimed ledger tree and raw transaction byte range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct TxLeafBinding {
-    pub data_root: H256,
-    pub prefix_hash: H256,
+    /// Root of the transaction data tree. Serving needs this value.
+    pub data_tree_root: H256,
     /// Commitment of the tx's data: `data_root` and the tx's `data_size`
     /// under the consensus geometry. It keys the tx's [`DataRootInfos`] row.
     pub data_commitment: DataCommitment,
+    /// Ledger `tx_root` that this path must open against.
+    pub tx_root: H256,
+    /// Leaf value computed from the owning header and inclusion ledger.
+    pub leaf_value: H256,
+    /// Raw transaction size. The proved range must have this width.
+    pub data_size: u64,
+    /// Trusted position in the ledger entry's transaction list.
+    pub leaf_index: u32,
+    /// Trusted transaction count in that ledger entry.
+    pub leaf_count: u32,
 }
 
 /// One outstanding body-migration job: the chunk bodies a data_root placement
@@ -330,6 +339,25 @@ mod tests {
     use reth_db::mdbx::DatabaseArguments;
 
     use super::*;
+
+    #[test]
+    fn tx_leaf_binding_compact_round_trip() {
+        let binding = TxLeafBinding {
+            data_tree_root: H256::repeat_byte(1),
+            data_commitment: DataCommitment(H256::repeat_byte(2)),
+            tx_root: H256::repeat_byte(3),
+            leaf_value: H256::repeat_byte(4),
+            data_size: 5,
+            leaf_index: 6,
+            leaf_count: 7,
+        };
+        let mut bytes = Vec::new();
+        let len = binding.to_compact(&mut bytes);
+        assert_eq!(len, bytes.len());
+        let (decoded, rest) = TxLeafBinding::from_compact(&bytes, len);
+        assert_eq!(decoded, binding);
+        assert!(rest.is_empty());
+    }
 
     /// Ansible greps the irys binary for this sentence. The formatted error
     /// must contain it as one contiguous literal.

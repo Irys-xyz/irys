@@ -333,8 +333,8 @@ impl_compact_row_check_for_min_len!(
     CompactDataTxMetadata => DataTransactionMetadata::bitflag_encoded_bytes(),
     // `end` (its own flag header) and `tx_path_hash`
     TxPathInterval => PartitionChunkOffset::bitflag_encoded_bytes() + size_of::<H256>(),
-    // `data_root`, `prefix_hash` and `data_commitment`
-    TxLeafBinding => 2 * size_of::<H256>() + size_of::<DataCommitment>(),
+    // Three hashes and `data_commitment`. The three integers are varints and can be empty.
+    TxLeafBinding => 3 * size_of::<H256>() + size_of::<DataCommitment>(),
     // flag header, `data_commitment` and `tx_offset` (fixed 4 bytes, read unconditionally)
     CachedChunk => CachedChunk::bitflag_encoded_bytes() + size_of::<DataCommitment>() + size_of::<TxChunkOffset>(),
 );
@@ -722,7 +722,7 @@ mod compact_row_check_tests {
     #[case::commitment_metadata(row_case(CompactCommitmentTxMetadata::default(), 1, None))]
     #[case::data_metadata(row_case(CompactDataTxMetadata::default(), 1, None))]
     #[case::tx_path_interval(row_case(TxPathInterval::default(), 33, None))]
-    #[case::tx_leaf_binding(row_case(TxLeafBinding::default(), 96, None))]
+    #[case::tx_leaf_binding(row_case(TxLeafBinding::default(), 128, None))]
     #[case::data_root_infos(row_case(DataRootInfos::default(), 1, None))]
     #[case::partition_hashes(row_case(PartitionHashes::default(), 1, None))]
     #[case::h256(row_case(H256::repeat_byte(1), 32, None))]

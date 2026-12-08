@@ -18,11 +18,13 @@
 use crate::{H256, TxChunkOffset};
 use alloy_primitives::bytes::BufMut;
 use alloy_rlp::{Decodable, Encodable};
+use irys_data_tree::VerifyError;
 /// Re-exported so node crates can name the geometry through `irys-types`.
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
-pub use irys_data_tree::Geometry;
-use irys_data_tree::VerifyError;
+pub use irys_data_tree::{
+    Geometry, NodeHash, NotedError, NotedPath, NotedTree, validate_noted_path,
+};
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
 use reth_db_api::{

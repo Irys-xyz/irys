@@ -2951,7 +2951,10 @@ mod tests {
         range: LedgerChunkRange,
         block_height: u64,
     ) -> eyre::Result<()> {
-        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(header));
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(header),
+        )?;
         storage.index_transaction_data(header, &paths[0].proof, range, block_height)
     }
 
@@ -3039,9 +3042,9 @@ mod tests {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
                 &TxLeafBinding {
-                    data_root: data_tree_root,
-                    prefix_hash: H256::zero(),
+                    data_tree_root,
                     data_commitment,
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -3527,8 +3530,10 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("fixture transaction has no chunk"))?;
         let geometry = config.data_tree_geometry();
         let data_commitment = chunk.data_commitment(&geometry);
-        let (_, old_paths) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&old_tx.header));
+        let (_, old_paths) = DataTransactionLedger::merklize_tx_root(
+            old_tx.header.ledger_id,
+            std::slice::from_ref(&old_tx.header),
+        )?;
         storage.index_transaction_data(
             &old_tx.header,
             &old_paths[0].proof,
@@ -3541,8 +3546,10 @@ mod tests {
         let new_offset = PartitionChunkOffset::from(4);
         assert!(storage.is_data_chunk_persisted_at(old_offset));
 
-        let (_, new_paths) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&new_tx.header));
+        let (_, new_paths) = DataTransactionLedger::merklize_tx_root(
+            new_tx.header.ledger_id,
+            std::slice::from_ref(&new_tx.header),
+        )?;
         let new_ledger_offset = u64::try_from(new_slot)? * 8 + 4;
         new_storage.index_transaction_data(
             &new_tx.header,
@@ -5789,8 +5796,10 @@ mod tests {
                     old_tx.header.data_tree_root != data_root,
                     "fixture old root collided with the cached root"
                 );
-                let (_tx_root, proofs) =
-                    DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&old_tx.header));
+                let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                    old_tx.header.ledger_id,
+                    std::slice::from_ref(&old_tx.header),
+                )?;
                 sm.index_transaction_data(
                     &old_tx.header,
                     &proofs[0].proof,

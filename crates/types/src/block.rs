@@ -10,10 +10,9 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList, IrysSignature, Proof,
-    U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256, option_u64_stringify,
+    Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, U256, hash_sha256,
+    option_u64_stringify,
     partition::PartitionHash,
-    resolve_proofs,
     serialization::{optional_string_u64, string_u64},
     time::UnixTimestampMs,
     transaction::DataTransactionHeader,
@@ -26,6 +25,7 @@ use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
 use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
 use derive_more::Display;
+use irys_data_tree::{NotedError, NotedTree};
 use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
@@ -619,6 +619,20 @@ impl PoaData {
 
 pub type TxRoot = H256;
 
+/// Domain tag for a node ledger `tx_root` leaf.
+///
+/// The shared tag table is in `crates/data-tree/docs/spec.md` section 3.
+pub const TX_ROOT_LEAF_TAG: u8 = 0x0D;
+
+/// One transaction proof in a ledger `tx_root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxRootProof {
+    /// Cumulative last byte index of this transaction.
+    pub last_byte_index: u64,
+    /// Noted-tree proof bytes for this transaction.
+    pub proof: Vec<u8>,
+}
+
 #[derive(
     Default,
     Clone,
@@ -637,7 +651,7 @@ pub type TxRoot = H256;
 pub struct DataTransactionLedger {
     /// Unique identifier for this ledger, maps to discriminant in `Ledger` enum
     pub ledger_id: u32,
-    /// Root of the merkle tree built from the ledger transaction data_roots
+    /// Root of the noted tree built from the ledger transaction leaves.
     pub tx_root: H256,
     /// List of transaction ids included in the block
     pub tx_ids: H256List,
@@ -661,89 +675,73 @@ pub struct DataTransactionLedger {
 }
 
 impl DataTransactionLedger {
-    /// The value a transaction folds to in the ledger `tx_root` tree.
-    /// Thin wrapper over [`Self::fold_tx_root_leaf`].
-    pub fn tx_root_leaf_value(tx: &DataTransactionHeader) -> H256 {
-        Self::fold_tx_root_leaf(tx.data_tree_root.0, tx.prefix_hash)
-    }
-
-    /// The canonical `(data_root, prefix_hash)` fold — `hash_all_sha256([data_root,
-    /// prefix_hash])` — and the single definition of the ledger `tx_root` leaf value.
+    /// Return the value of one transaction leaf in a ledger `tx_root`.
     ///
-    /// Folding `prefix_hash` alongside `data_root` lets an indexer/light client holding
-    /// only the block-signature-sealed `tx_root` authenticate every tx's
-    /// `(data_root, prefix_hash)` pair without verifying any individual tx signature: it
-    /// reconstructs this leaf from each pair and rebuilds the tree. (This proves the pair
-    /// was *committed*; it does not prove `prefix_hash` matches the tx's actual prefix
-    /// bytes — the network never validates that. Checking
-    /// `prefix_hash == SHA-256(data[..prefix_size])` against the data is left to an
-    /// off-chain indexer.)
-    /// Every consumer that relates a `data_root`+`prefix_hash` to a tx_path leaf —
-    /// block production, validation's recompute, the PoA leaf binding, and the
-    /// submodule placement re-verification — goes through here, so the formula
-    /// lives in exactly one place and must stay byte-for-byte identical to the gateway's
-    /// leaf formula for cross-impl `tx_root` reconstruction.
-    pub fn fold_tx_root_leaf(data_root: H256, prefix_hash: H256) -> H256 {
-        // Byte-for-byte equal to `hash_all_sha256([data_root, prefix_hash])` —
-        // `SHA-256(SHA-256(data_root) ‖ SHA-256(prefix_hash))` — but folds through a stack
-        // `[u8; 64]` instead of allocating a `Vec` per call (this runs O(N) per block in the
-        // tx_root recompute and once per served chunk in the storage binding check). The
-        // equivalence is locked by `fold_tx_root_leaf_matches_hash_all_sha256`.
-        let mut buf = [0_u8; 64];
-        buf[..32].copy_from_slice(&hash_sha256(&data_root.0));
-        buf[32..].copy_from_slice(&hash_sha256(&prefix_hash.0));
-        H256(hash_sha256(&buf))
+    /// The 118-byte preimage is
+    /// `0x0D || be32(ledger_id) || tx.id || data_tree_root || be64(data_size) ||
+    /// prefix_hash || be64(prefix_size) || metadata_format`.
+    ///
+    /// This leaf lets a receipt identify the transaction and its inclusion ledger from
+    /// block-header data. A verifier does not need a transaction-header lookup or a
+    /// transaction-signature check. Submit inclusion and Publish promotion use different
+    /// leaves for the same transaction.
+    pub fn tx_root_leaf(ledger_id: u32, tx: &DataTransactionHeader) -> H256 {
+        let mut preimage = [0_u8; 118];
+        preimage[0] = TX_ROOT_LEAF_TAG;
+        preimage[1..5].copy_from_slice(&ledger_id.to_be_bytes());
+        preimage[5..37].copy_from_slice(tx.id.as_bytes());
+        preimage[37..69].copy_from_slice(tx.data_tree_root.0.as_bytes());
+        preimage[69..77].copy_from_slice(&tx.data_size.to_be_bytes());
+        // This is the only use of prefix_hash in the tx_root leaf.
+        preimage[77..109].copy_from_slice(tx.prefix_hash.as_bytes());
+        preimage[109..117].copy_from_slice(&tx.prefix_size.to_be_bytes());
+        preimage[117] = tx.metadata_format;
+        H256(hash_sha256(&preimage))
     }
 
-    /// Build the folded `DataRootLeaf`s for a set of data transactions, in `tx_ids` order.
-    /// Shared by [`Self::merklize_tx_root`] and [`Self::compute_tx_root`] so the leaf
-    /// derivation is defined in exactly one place.
-    fn folded_leaves(data_txs: &[DataTransactionHeader]) -> Vec<DataRootLeaf> {
+    fn noted_leaves(ledger_id: u32, data_txs: &[DataTransactionHeader]) -> Vec<([u8; 32], u64)> {
         data_txs
             .iter()
-            .map(|h| DataRootLeaf {
-                data_root: Self::tx_root_leaf_value(h),
-                tx_size: h.data_size as usize, // TODO: check this
-            })
+            .map(|tx| (Self::tx_root_leaf(ledger_id, tx).0, tx.data_size))
             .collect()
     }
 
-    /// Computes the tx_root and tx_paths. The TX Root is composed of taking the
-    /// `(data_root, prefix_hash)` fold of each of the storage transactions included, in
-    /// order, and building a merkle tree out of them. The root of this tree is the
-    /// tx_root.
+    /// Compute a ledger `tx_root` and all transaction paths.
     ///
-    /// Block production needs the per-leaf `tx_paths`; validation does not — it only
-    /// compares the root, so it should call the cheaper [`Self::compute_tx_root`].
-    pub fn merklize_tx_root(data_txs: &[DataTransactionHeader]) -> (H256, Vec<Proof>) {
+    /// Leaves use transaction order. Notes are cumulative raw `data_size` values. An
+    /// empty ledger keeps the protocol value `H256::zero()`.
+    pub fn merklize_tx_root(
+        ledger_id: u32,
+        data_txs: &[DataTransactionHeader],
+    ) -> Result<(H256, Vec<TxRootProof>), NotedError> {
         if data_txs.is_empty() {
-            return (H256::zero(), vec![]);
+            return Ok((H256::zero(), vec![]));
         }
-        let data_root_leaves = generate_leaves_from_data_roots(&Self::folded_leaves(data_txs))
-            .expect("generate_leaves_from_data_roots is infallible for non-empty input");
-        let root = generate_data_root(data_root_leaves)
-            .expect("generate_data_root is infallible for non-empty input");
-        let root_id = root.id;
-        let proofs =
-            resolve_proofs(root, None).expect("resolve_proofs is infallible for a valid tree");
-        (H256(root_id), proofs)
+        let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
+        let mut proofs = Vec::with_capacity(data_txs.len());
+        let mut end = 0_u64;
+        for (leaf_index, tx) in data_txs.iter().enumerate() {
+            end = end
+                .checked_add(tx.data_size)
+                .ok_or(NotedError::OffsetOverflow { leaf_index })?;
+            proofs.push(TxRootProof {
+                last_byte_index: end - 1,
+                proof: tree.proof(leaf_index)?,
+            });
+        }
+        Ok((H256(*tree.root().as_bytes()), proofs))
     }
 
-    /// Root-only variant of [`Self::merklize_tx_root`]: builds the same folded merkle tree
-    /// and returns just the `tx_root`, skipping the recursive `resolve_proofs` pass that
-    /// materializes a `Proof` per leaf (`O(N log N)` allocation/copying). Validation only
-    /// needs to recompute-and-compare the root, so it uses this to keep the consensus hot
-    /// path from building proofs it would immediately discard. The result is identical to
-    /// `merklize_tx_root(..).0` by construction (same leaves, same `generate_data_root`).
-    pub fn compute_tx_root(data_txs: &[DataTransactionHeader]) -> H256 {
+    /// Compute a ledger `tx_root` without transaction paths.
+    pub fn compute_tx_root(
+        ledger_id: u32,
+        data_txs: &[DataTransactionHeader],
+    ) -> Result<H256, NotedError> {
         if data_txs.is_empty() {
-            return H256::zero();
+            return Ok(H256::zero());
         }
-        let data_root_leaves = generate_leaves_from_data_roots(&Self::folded_leaves(data_txs))
-            .expect("generate_leaves_from_data_roots is infallible for non-empty input");
-        let root = generate_data_root(data_root_leaves)
-            .expect("generate_data_root is infallible for non-empty input");
-        H256(root.id)
+        let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
+        Ok(H256(*tree.root().as_bytes()))
     }
 }
 
@@ -1613,7 +1611,7 @@ impl SealedBlock {
 mod tests {
     use crate::DataTreeRoot;
     use crate::ingress::{IngressProof, IngressProofV1};
-    use crate::{Config, DataTransactionHeaderV1, NodeConfig, validate_path};
+    use crate::{Config, DataTransactionHeaderV1, NodeConfig};
 
     use super::*;
     use alloy_primitives::{Signature, keccak256};
@@ -1799,11 +1797,20 @@ mod tests {
             tx.data_size = 64
         }
 
-        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(&txs);
+        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(0, &txs).unwrap();
 
-        for proof in proofs {
-            let encoded_proof = Base64(proof.proof.clone());
-            validate_path(tx_root.0, &encoded_proof, proof.last_byte_index as u128).unwrap();
+        for (leaf_index, proof) in proofs.into_iter().enumerate() {
+            let opened = irys_data_tree::validate_noted_path(
+                &irys_data_tree::NodeHash::from(tx_root.0),
+                leaf_index,
+                txs.len(),
+                &proof.proof,
+            )
+            .unwrap();
+            assert_eq!(
+                opened.value,
+                DataTransactionLedger::tx_root_leaf(0, &txs[leaf_index]).0
+            );
         }
     }
 
@@ -1900,13 +1907,14 @@ mod tests {
         assert_eq!(deserialized.total_chunks, u64::MAX);
     }
 
-    /// Build a minimal data tx header carrying only the fields the `tx_root` fold
-    /// reads: `data_root`, `prefix_hash`, `data_size`.
-    fn folded_data_tx(data_root: H256, prefix_hash: H256, data_size: u64) -> DataTransactionHeader {
+    fn receipt_tx(data_root: H256, prefix_hash: H256, data_size: u64) -> DataTransactionHeader {
         let tx = DataTransactionHeaderV1 {
+            id: H256::from([0x55; 32]),
             data_tree_root: DataTreeRoot(data_root),
             prefix_hash,
+            prefix_size: 7,
             data_size,
+            metadata_format: 3,
             ..Default::default()
         };
         DataTransactionHeader::V1(crate::DataTransactionHeaderV1WithMetadata {
@@ -1915,104 +1923,272 @@ mod tests {
         })
     }
 
-    /// The alloc-free `fold_tx_root_leaf` MUST stay byte-identical to
-    /// `hash_all_sha256([data_root, prefix_hash])` — this is the gateway-compatible leaf
-    /// formula, and every node test below folds on both sides so would NOT catch a drift
-    /// from the canonical/gateway definition. This test is the guard for that.
+    fn vector_tx(
+        id: u8,
+        data_tree_root: u8,
+        data_size: u64,
+        prefix_hash: u8,
+        prefix_size: u64,
+        metadata_format: u8,
+    ) -> DataTransactionHeader {
+        let tx = DataTransactionHeaderV1 {
+            id: H256::repeat_byte(id),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(data_tree_root)),
+            data_size,
+            prefix_hash: H256::repeat_byte(prefix_hash),
+            prefix_size,
+            metadata_format,
+            ..Default::default()
+        };
+        DataTransactionHeader::V1(crate::DataTransactionHeaderV1WithMetadata {
+            tx,
+            metadata: crate::DataTransactionMetadata::new(),
+        })
+    }
+
+    fn independent_tx_root_preimage(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(118);
+        bytes.push(0x0D);
+        bytes.extend_from_slice(&ledger_id.to_be_bytes());
+        bytes.extend_from_slice(tx.id.as_bytes());
+        bytes.extend_from_slice(tx.data_tree_root.0.as_bytes());
+        bytes.extend_from_slice(&tx.data_size.to_be_bytes());
+        bytes.extend_from_slice(tx.prefix_hash.as_bytes());
+        bytes.extend_from_slice(&tx.prefix_size.to_be_bytes());
+        bytes.push(tx.metadata_format);
+        assert_eq!(bytes.len(), 118);
+        bytes
+    }
+
     #[test]
-    fn fold_tx_root_leaf_matches_hash_all_sha256() {
-        let cases = [
-            (H256::zero(), H256::zero()),
-            (H256::from([1_u8; 32]), H256::from([2_u8; 32])),
-            (H256::from([0xAB_u8; 32]), H256::zero()),
-            (H256::zero(), H256::from([0xCD_u8; 32])),
+    fn tx_root_leaf_matches_independent_byte_build() {
+        let tx = receipt_tx(
+            H256::from([1; 32]),
+            H256::from([2; 32]),
+            0x0102_0304_0506_0708,
+        );
+        let ledger_id = 0x1122_3344;
+        let bytes = independent_tx_root_preimage(ledger_id, &tx);
+        assert_eq!(&bytes[0..5], &[0x0D, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(
+            DataTransactionLedger::tx_root_leaf(ledger_id, &tx),
+            H256(hash_sha256(&bytes))
+        );
+    }
+
+    fn tx_root_vector_json() -> serde_json::Value {
+        use serde_json::json;
+
+        let shared = vector_tx(0x11, 0x21, 3, 0x31, 2, 1);
+        let second = vector_tx(0x12, 0x22, 5, 0x32, 3, 2);
+        let third = vector_tx(0x13, 0x23, 9, 0x33, 4, 3);
+        let leaf_cases = [
+            ("same_tx_publish", DataLedger::Publish.get_id(), &shared),
+            ("same_tx_submit", DataLedger::Submit.get_id(), &shared),
+            ("second_tx_submit", DataLedger::Submit.get_id(), &second),
         ];
-        for (data_root, prefix_hash) in cases {
-            assert_eq!(
-                DataTransactionLedger::fold_tx_root_leaf(data_root, prefix_hash),
-                H256(crate::hash_all_sha256(vec![&data_root.0, &prefix_hash.0])),
-                "fold must equal hash_all_sha256([data_root, prefix_hash]) for ({data_root:?}, {prefix_hash:?})",
-            );
-        }
+        let leaf_vectors: Vec<_> = leaf_cases
+            .into_iter()
+            .map(|(name, ledger_id, tx)| {
+                let preimage = independent_tx_root_preimage(ledger_id, tx);
+                json!({
+                    "name": name,
+                    "ledger_id": ledger_id,
+                    "tx_id": hex::encode(tx.id.as_bytes()),
+                    "data_tree_root": hex::encode(tx.data_tree_root.0.as_bytes()),
+                    "data_size": tx.data_size,
+                    "prefix_hash": hex::encode(tx.prefix_hash.as_bytes()),
+                    "prefix_size": tx.prefix_size,
+                    "metadata_format": tx.metadata_format,
+                    "preimage_hex": hex::encode(&preimage),
+                    "leaf_hex": hex::encode(DataTransactionLedger::tx_root_leaf(ledger_id, tx).0),
+                })
+            })
+            .collect();
+
+        let headers = vec![shared.clone(), second.clone(), third.clone()];
+        let ledger_id = DataLedger::Submit.get_id();
+        let (root, proofs) = DataTransactionLedger::merklize_tx_root(ledger_id, &headers).unwrap();
+        let leaves: Vec<_> = headers
+            .iter()
+            .map(|tx| hex::encode(DataTransactionLedger::tx_root_leaf(ledger_id, tx).0))
+            .collect();
+        let mut start = 0_u64;
+        let paths: Vec<_> = proofs
+            .iter()
+            .enumerate()
+            .map(|(leaf_index, proof)| {
+                let end = start + headers[leaf_index].data_size;
+                let value = json!({
+                    "leaf_index": leaf_index,
+                    "leaf_count": headers.len(),
+                    "tx_path_hex": hex::encode(&proof.proof),
+                    "expected_start": start,
+                    "expected_end": end,
+                });
+                start = end;
+                value
+            })
+            .collect();
+
+        let honest = irys_data_tree::validate_noted_path(
+            &irys_data_tree::NodeHash::from(root.0),
+            1,
+            headers.len(),
+            &proofs[1].proof,
+        )
+        .unwrap();
+        assert_eq!(
+            honest.value,
+            DataTransactionLedger::tx_root_leaf(ledger_id, &second).0
+        );
+        assert_eq!((honest.start, honest.end), (3, 8));
+        assert_ne!(
+            honest.value,
+            DataTransactionLedger::tx_root_leaf(DataLedger::Publish.get_id(), &second).0,
+            "the wrong ledger must cause a leaf mismatch"
+        );
+        assert_ne!(
+            honest.value,
+            DataTransactionLedger::tx_root_leaf(ledger_id, &third).0,
+            "the wrong transaction must cause a leaf mismatch"
+        );
+        assert_ne!(honest.end - honest.start, second.data_size + 1);
+        assert!(
+            irys_data_tree::validate_noted_path(
+                &irys_data_tree::NodeHash::from(root.0),
+                0,
+                headers.len(),
+                &proofs[1].proof,
+            )
+            .is_err()
+        );
+        assert!(
+            irys_data_tree::validate_noted_path(
+                &irys_data_tree::NodeHash::from(root.0),
+                1,
+                headers.len() - 1,
+                &proofs[1].proof,
+            )
+            .is_err()
+        );
+
+        json!({
+            "format": "irys-tx-root-noted-v1",
+            "leaf_tag_hex": "0d",
+            "leaf_vectors": leaf_vectors,
+            "tree_vector": {
+                "ledger_id": ledger_id,
+                "leaves_hex": leaves,
+                "sizes": headers.iter().map(|tx| tx.data_size).collect::<Vec<_>>(),
+                "root_hex": hex::encode(root.0),
+                "paths": paths,
+            },
+            "negative_vectors": [
+                {"name": "wrong_ledger_id", "path_index": 1, "wrong_ledger_id": 0, "expected": "leaf_mismatch"},
+                {"name": "wrong_tx", "path_index": 1, "wrong_tx_index": 2, "expected": "leaf_mismatch"},
+                {"name": "wrong_range_width", "path_index": 1, "claimed_data_size": second.data_size + 1, "expected": "range_width_mismatch"},
+                {"name": "wrong_leaf_index", "path_index": 1, "claimed_leaf_index": 0, "expected": "validation_error"},
+                {"name": "wrong_leaf_count", "path_index": 1, "claimed_leaf_count": 2, "expected": "validation_error"},
+            ],
+        })
+    }
+
+    #[test]
+    fn tx_root_shared_vectors_match_generated_values() {
+        let generated = tx_root_vector_json();
+        let stored: serde_json::Value =
+            serde_json::from_str(include_str!("../vectors/tx_root_noted.json")).unwrap();
+        assert_eq!(stored, generated);
     }
 
     #[test]
     fn merklize_tx_root_empty_is_zero() {
-        assert_eq!(DataTransactionLedger::merklize_tx_root(&[]).0, H256::zero());
-        assert_eq!(DataTransactionLedger::compute_tx_root(&[]), H256::zero());
+        assert_eq!(
+            DataTransactionLedger::merklize_tx_root(0, &[]).unwrap().0,
+            H256::zero()
+        );
+        assert_eq!(
+            DataTransactionLedger::compute_tx_root(0, &[]).unwrap(),
+            H256::zero()
+        );
     }
 
     #[test]
-    fn merklize_tx_root_folds_prefix_hash() {
-        let a = folded_data_tx(H256::from([1_u8; 32]), H256::from([0xAA_u8; 32]), 256);
-        let b = folded_data_tx(H256::from([2_u8; 32]), H256::from([0xBB_u8; 32]), 512);
+    fn merklize_tx_root_commits_all_leaf_fields() {
+        let a = receipt_tx(H256::from([1_u8; 32]), H256::from([0xAA_u8; 32]), 256);
+        let b = receipt_tx(H256::from([2_u8; 32]), H256::from([0xBB_u8; 32]), 512);
 
-        let root = DataTransactionLedger::merklize_tx_root(&[a.clone(), b.clone()]).0;
+        let root = DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b.clone()])
+            .unwrap()
+            .0;
 
-        // Changing ONLY a tx's prefix_hash must change the tx_root — the fold is
-        // load-bearing, otherwise prefix_hash would not be authenticated by tx_root.
-        let b_tampered = folded_data_tx(H256::from([2_u8; 32]), H256::from([0xCC_u8; 32]), 512);
-        let root_tampered = DataTransactionLedger::merklize_tx_root(&[a.clone(), b_tampered]).0;
+        // The prefix hash is a consensus field in the leaf. A change must change the root.
+        let b_tampered = receipt_tx(H256::from([2_u8; 32]), H256::from([0xCC_u8; 32]), 512);
+        let root_tampered = DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b_tampered])
+            .unwrap()
+            .0;
         assert_ne!(
             root, root_tampered,
             "tx_root must change when a tx's prefix_hash changes"
         );
 
-        // Changing only data_root must also change the root (data_root is folded too).
-        let a_diff_data = folded_data_tx(H256::from([9_u8; 32]), H256::from([0xAA_u8; 32]), 256);
-        let root_diff_data = DataTransactionLedger::merklize_tx_root(&[a_diff_data, b]).0;
+        // A data-tree root change must also change the ledger root.
+        let a_diff_data = receipt_tx(H256::from([9_u8; 32]), H256::from([0xAA_u8; 32]), 256);
+        let root_diff_data = DataTransactionLedger::merklize_tx_root(0, &[a_diff_data, b])
+            .unwrap()
+            .0;
         assert_ne!(root, root_diff_data);
 
-        // A single-tx root equals the lone folded leaf's tree root.
-        let single = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&a)).0;
-        let lone_leaf = generate_leaves_from_data_roots(&[DataRootLeaf {
-            data_root: DataTransactionLedger::tx_root_leaf_value(&a),
-            tx_size: 256,
-        }])
-        .unwrap();
-        assert_eq!(single, H256(generate_data_root(lone_leaf).unwrap().id));
+        let publish = DataTransactionLedger::merklize_tx_root(0, std::slice::from_ref(&a))
+            .unwrap()
+            .0;
+        let submit = DataTransactionLedger::merklize_tx_root(1, std::slice::from_ref(&a))
+            .unwrap()
+            .0;
+        assert_ne!(publish, submit);
     }
 
     #[test]
     fn compute_tx_root_matches_merklize_root() {
-        // The root-only fast path (used by block validation) must produce the exact
-        // same root as the full `merklize_tx_root` (used by block production).
+        // Block validation and block production must compute the same root.
         let txs = vec![
-            folded_data_tx(H256::from([1_u8; 32]), H256::from([0x11_u8; 32]), 100),
-            folded_data_tx(H256::from([2_u8; 32]), H256::from([0x22_u8; 32]), 200),
-            folded_data_tx(H256::from([3_u8; 32]), H256::from([0x33_u8; 32]), 300),
+            receipt_tx(H256::from([1_u8; 32]), H256::from([0x11_u8; 32]), 100),
+            receipt_tx(H256::from([2_u8; 32]), H256::from([0x22_u8; 32]), 200),
+            receipt_tx(H256::from([3_u8; 32]), H256::from([0x33_u8; 32]), 300),
         ];
         for n in 0..=txs.len() {
             let slice = &txs[..n];
             assert_eq!(
-                DataTransactionLedger::compute_tx_root(slice),
-                DataTransactionLedger::merklize_tx_root(slice).0,
+                DataTransactionLedger::compute_tx_root(1, slice).unwrap(),
+                DataTransactionLedger::merklize_tx_root(1, slice).unwrap().0,
                 "compute_tx_root must equal merklize_tx_root().0 for {n} txs",
             );
         }
     }
 
-    /// Indexer property: a verifier holding only each tx's `(data_root, prefix_hash)`
-    /// can reconstruct the folded `tx_root` and match the value the block signature
-    /// seals — i.e. `prefix_hash` is authenticated without verifying any tx signature.
     #[test]
-    fn indexer_can_reconstruct_tx_root_from_data_root_and_prefix_hash() {
+    fn receipt_can_reconstruct_tx_root_from_headers() {
         let signed_txs = vec![
-            folded_data_tx(H256::from([7_u8; 32]), H256::from([0x70_u8; 32]), 1024),
-            folded_data_tx(H256::from([8_u8; 32]), H256::from([0x80_u8; 32]), 2048),
+            receipt_tx(H256::from([7_u8; 32]), H256::from([0x70_u8; 32]), 1024),
+            receipt_tx(H256::from([8_u8; 32]), H256::from([0x80_u8; 32]), 2048),
         ];
-        // This is the value a block header would carry (sealed by the block signature).
-        let sealed_tx_root = DataTransactionLedger::merklize_tx_root(&signed_txs).0;
-
-        // Indexer reconstructs from only (data_root, prefix_hash, data_size) pairs.
-        let reconstructed: Vec<_> = signed_txs
-            .iter()
-            .map(|t| folded_data_tx(t.data_tree_root.0, t.prefix_hash, t.data_size))
-            .collect();
+        let sealed_tx_root = DataTransactionLedger::merklize_tx_root(1, &signed_txs)
+            .unwrap()
+            .0;
         assert_eq!(
-            DataTransactionLedger::compute_tx_root(&reconstructed),
+            DataTransactionLedger::compute_tx_root(1, &signed_txs).unwrap(),
             sealed_tx_root
         );
+    }
+
+    #[test]
+    fn merklize_tx_root_rejects_zero_size() {
+        let tx = receipt_tx(H256::from([1; 32]), H256::zero(), 0);
+        assert!(matches!(
+            DataTransactionLedger::merklize_tx_root(0, &[tx]),
+            Err(NotedError::ZeroSizeLeaf { leaf_index: 0 })
+        ));
     }
 
     #[test]

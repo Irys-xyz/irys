@@ -88,7 +88,8 @@ async fn multi_slot_poa_test() -> eyre::Result<()> {
     }
 
     // Validate the calculated tx_root matches the one in the block
-    let (tx_root, tx_path) = DataTransactionLedger::merklize_tx_root(&sorted_headers);
+    let (tx_root, tx_path) =
+        DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &sorted_headers)?;
     assert_eq!(tx_root, new_block.data_ledgers[DataLedger::Submit].tx_root);
 
     // Create the new epoch to expand the submit ledger to 2 slots
@@ -317,7 +318,8 @@ async fn data_poa_at_tip_validates_via_block_tree_fallback() -> eyre::Result<()>
 
     // Confirm the submit ledger contains our tx, and grab its tx-root path.
     let sorted_headers = vec![tx.header.clone()];
-    let (tx_root, tx_path) = DataTransactionLedger::merklize_tx_root(&sorted_headers);
+    let (tx_root, tx_path) =
+        DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &sorted_headers)?;
     assert_eq!(
         tx_root,
         data_block.data_ledgers[DataLedger::Submit].tx_root,

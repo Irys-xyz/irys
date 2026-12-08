@@ -1,0 +1,111 @@
+{
+  "format": "irys-tx-root-noted-v1",
+  "leaf_tag_hex": "0d",
+  "leaf_vectors": [
+    {
+      "data_size": 3,
+      "data_tree_root": "2121212121212121212121212121212121212121212121212121212121212121",
+      "leaf_hex": "372421e128b1d0448421b23bddd45f6e87e4c82d2cd75e0dc1925bd3d9bbf63a",
+      "ledger_id": 0,
+      "metadata_format": 1,
+      "name": "same_tx_publish",
+      "prefix_hash": "3131313131313131313131313131313131313131313131313131313131313131",
+      "prefix_size": 2,
+      "preimage_hex": "0d000000001111111111111111111111111111111111111111111111111111111111111111212121212121212121212121212121212121212121212121212121212121212100000000000000033131313131313131313131313131313131313131313131313131313131313131000000000000000201",
+      "tx_id": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "data_size": 3,
+      "data_tree_root": "2121212121212121212121212121212121212121212121212121212121212121",
+      "leaf_hex": "24d21e2c48db4eee7a73946a85311e280e4b29face04764b83deaecffc9012f7",
+      "ledger_id": 1,
+      "metadata_format": 1,
+      "name": "same_tx_submit",
+      "prefix_hash": "3131313131313131313131313131313131313131313131313131313131313131",
+      "prefix_size": 2,
+      "preimage_hex": "0d000000011111111111111111111111111111111111111111111111111111111111111111212121212121212121212121212121212121212121212121212121212121212100000000000000033131313131313131313131313131313131313131313131313131313131313131000000000000000201",
+      "tx_id": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "data_size": 5,
+      "data_tree_root": "2222222222222222222222222222222222222222222222222222222222222222",
+      "leaf_hex": "1f73ba4b1c8da289f2bc31ad707f9a7fee73b7b65a0a2a008f0c4135bca37592",
+      "ledger_id": 1,
+      "metadata_format": 2,
+      "name": "second_tx_submit",
+      "prefix_hash": "3232323232323232323232323232323232323232323232323232323232323232",
+      "prefix_size": 3,
+      "preimage_hex": "0d000000011212121212121212121212121212121212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222200000000000000053232323232323232323232323232323232323232323232323232323232323232000000000000000302",
+      "tx_id": "1212121212121212121212121212121212121212121212121212121212121212"
+    }
+  ],
+  "negative_vectors": [
+    {
+      "expected": "leaf_mismatch",
+      "name": "wrong_ledger_id",
+      "path_index": 1,
+      "wrong_ledger_id": 0
+    },
+    {
+      "expected": "leaf_mismatch",
+      "name": "wrong_tx",
+      "path_index": 1,
+      "wrong_tx_index": 2
+    },
+    {
+      "claimed_data_size": 6,
+      "expected": "range_width_mismatch",
+      "name": "wrong_range_width",
+      "path_index": 1
+    },
+    {
+      "claimed_leaf_index": 0,
+      "expected": "validation_error",
+      "name": "wrong_leaf_index",
+      "path_index": 1
+    },
+    {
+      "claimed_leaf_count": 2,
+      "expected": "validation_error",
+      "name": "wrong_leaf_count",
+      "path_index": 1
+    }
+  ],
+  "tree_vector": {
+    "leaves_hex": [
+      "24d21e2c48db4eee7a73946a85311e280e4b29face04764b83deaecffc9012f7",
+      "1f73ba4b1c8da289f2bc31ad707f9a7fee73b7b65a0a2a008f0c4135bca37592",
+      "8fe1342192a0bfc9094290955b0f11420faded9400d8c3b1becea66cff898ae5"
+    ],
+    "ledger_id": 1,
+    "paths": [
+      {
+        "expected_end": 3,
+        "expected_start": 0,
+        "leaf_count": 3,
+        "leaf_index": 0,
+        "tx_path_hex": "24d21e2c48db4eee7a73946a85311e280e4b29face04764b83deaecffc9012f70000000000000003a8b85ab67ff3ca0afdf812c81765ae885b257bf726980f162c3dcba7439b9f9800000000000000038c75e390fbca2b3a33124ba6b80759c209a0fbb4c030b1ef1759c20d5f31b3f80000000000000008"
+      },
+      {
+        "expected_end": 8,
+        "expected_start": 3,
+        "leaf_count": 3,
+        "leaf_index": 1,
+        "tx_path_hex": "1f73ba4b1c8da289f2bc31ad707f9a7fee73b7b65a0a2a008f0c4135bca375920000000000000008a07ccc18c88ee2cf893fc5aec5c280a1f5cc7f70913d5588c3df17e68c28c91c00000000000000038c75e390fbca2b3a33124ba6b80759c209a0fbb4c030b1ef1759c20d5f31b3f80000000000000008"
+      },
+      {
+        "expected_end": 17,
+        "expected_start": 8,
+        "leaf_count": 3,
+        "leaf_index": 2,
+        "tx_path_hex": "8fe1342192a0bfc9094290955b0f11420faded9400d8c3b1becea66cff898ae500000000000000118792212b6e77a7cd1856ea8e31f66d31d8e49838c3e76c0dc2aa87cbf71fc66d0000000000000008"
+      }
+    ],
+    "root_hex": "c594c798b239572af6f7965935641dce29fccb78c030c26aee3aa716776e9b04",
+    "sizes": [
+      3,
+      5,
+      9
+    ]
+  }
+}

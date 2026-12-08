@@ -15,6 +15,7 @@ use eyre::{WrapErr as _, eyre};
 use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
 use irys_database::submodule::{SubmoduleStore as _, SubmoduleWrite};
 use irys_domain::StorageModule;
+use irys_types::data_tree::NotedTree;
 use irys_types::{
     DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
 };
@@ -103,24 +104,25 @@ fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<
         let tx_end = tx_start.saturating_add(TX_CHUNKS - 1).min(to - 1);
         let tx_hash = keyed(b"tx", tx_index);
         let data_root = H256::from(tx_hash);
-        let tx_path = {
-            let mut bytes = Vec::with_capacity(64);
-            bytes.extend_from_slice(&tx_hash);
-            bytes.extend_from_slice(&tx_hash);
-            bytes
-        };
+        let chunk_count = tx_end - tx_start + 1;
+        let data_size = chunk_count.saturating_mul(crate::guard::CHUNK_SIZE);
+        let tree = NotedTree::from_leaves(&[(tx_hash, data_size)])?;
+        let tx_path = tree.proof(0)?;
         let tx_path_hash = H256::from(hash_sha256(&tx_path));
         tx.add_full_tx_path(tx_path_hash, tx_path)?;
         tx.add_tx_leaf_binding(
             tx_path_hash,
             &TxLeafBinding {
-                data_root,
-                prefix_hash: H256::zero(),
+                data_tree_root: data_root,
                 data_commitment: DataCommitment(data_root),
+                tx_root: H256(*tree.root().as_bytes()),
+                leaf_value: H256(tx_hash),
+                data_size,
+                leaf_index: 0,
+                leaf_count: 1,
             },
         )?;
         let start_i32 = i32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds i32"))?;
-        let chunk_count = tx_end - tx_start + 1;
         let start = PartitionChunkOffset::from(
             u32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds u32"))?,
         );
@@ -135,7 +137,7 @@ fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<
             DataCommitment(data_root),
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(start_i32),
-                data_size: chunk_count.saturating_mul(crate::guard::CHUNK_SIZE),
+                data_size,
                 data_tree_root: DataTreeRoot(data_root),
             },
         )?;

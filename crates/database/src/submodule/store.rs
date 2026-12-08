@@ -162,7 +162,7 @@ pub trait SubmoduleRead {
     /// Root owning a live interval, even when its placement info is incomplete.
     fn interval_data_root(&self, interval: &IntervalRow) -> eyre::Result<H256> {
         self.get_tx_leaf_binding(interval.tx_path_hash)?
-            .map(|binding| binding.data_root)
+            .map(|binding| binding.data_tree_root)
             .ok_or_else(|| eyre::eyre!("live interval has no data-root binding"))
     }
 
@@ -1817,9 +1817,9 @@ mod tests {
         tx.add_tx_leaf_binding(
             hash,
             &TxLeafBinding {
-                data_root: hash,
-                prefix_hash: H256::zero(),
+                data_tree_root: hash,
                 data_commitment: DataCommitment(hash),
+                ..Default::default()
             },
         )
     }
@@ -1907,11 +1907,20 @@ mod tests {
         Ok(())
     }
 
-    fn leaf_proof(data_root: H256, prefix: H256) -> (H256, Vec<u8>) {
-        let leaf = irys_types::DataTransactionLedger::fold_tx_root_leaf(data_root, prefix);
-        let mut proof = vec![0_u8; 64];
-        proof[..32].copy_from_slice(leaf.as_bytes());
-        (H256(irys_types::hash_sha256(&proof)), proof)
+    fn leaf_proof(data_root: H256, value: H256, data_size: u64) -> (H256, Vec<u8>, TxLeafBinding) {
+        let tree = irys_types::data_tree::NotedTree::from_leaves(&[(value.0, data_size)])
+            .expect("positive test size");
+        let proof = tree.proof(0).expect("one leaf");
+        let binding = TxLeafBinding {
+            data_tree_root: data_root,
+            data_commitment: DataCommitment(data_root),
+            tx_root: H256(*tree.root().as_bytes()),
+            leaf_value: value,
+            data_size,
+            leaf_index: 0,
+            leaf_count: 1,
+        };
+        (H256(irys_types::hash_sha256(&proof)), proof, binding)
     }
 
     fn install_placement(
@@ -1923,16 +1932,9 @@ mod tests {
         start_offset: i32,
         data_size: u64,
     ) -> eyre::Result<()> {
-        let (hash, proof) = leaf_proof(data_root, prefix);
+        let (hash, proof, binding) = leaf_proof(data_root, prefix, data_size);
         tx.add_full_tx_path(hash, proof)?;
-        tx.add_tx_leaf_binding(
-            hash,
-            &TxLeafBinding {
-                data_root,
-                prefix_hash: prefix,
-                data_commitment: DataCommitment(data_root),
-            },
-        )?;
+        tx.add_tx_leaf_binding(hash, &binding)?;
         tx.add_tx_path_hash_to_offset_range(
             PartitionChunkOffset::from(start),
             PartitionChunkOffset::from(end),
@@ -1961,16 +1963,9 @@ mod tests {
             let root = H256::repeat_byte(1);
             let prefix = H256::repeat_byte(2);
             store.update(|tx| {
-                let (hash, proof) = leaf_proof(root, prefix);
+                let (hash, proof, binding) = leaf_proof(root, prefix, 4 * 32);
                 tx.add_full_tx_path(hash, proof)?;
-                tx.add_tx_leaf_binding(
-                    hash,
-                    &TxLeafBinding {
-                        data_root: root,
-                        prefix_hash: prefix,
-                        data_commitment: DataCommitment(root),
-                    },
-                )?;
+                tx.add_tx_leaf_binding(hash, &binding)?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(0),
                     PartitionChunkOffset::from(3),
@@ -2106,9 +2101,10 @@ mod tests {
                 tx.add_tx_leaf_binding(
                     hash,
                     &TxLeafBinding {
-                        data_root: root_a,
-                        prefix_hash: prefix_a,
+                        data_tree_root: root_a,
                         data_commitment: DataCommitment(root_a),
+                        leaf_value: prefix_a,
+                        ..Default::default()
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
@@ -2133,16 +2129,10 @@ mod tests {
                     return Ok(());
                 }
                 assert!(at_30.is_none());
-                let (hash, proof) = leaf_proof(root_a, prefix_a);
+                let (hash, proof, mut binding) = leaf_proof(root_a, prefix_a, 262_144);
                 tx.add_full_tx_path(hash, proof)?;
-                tx.add_tx_leaf_binding(
-                    hash,
-                    &TxLeafBinding {
-                        data_root: root_a,
-                        prefix_hash: prefix_b,
-                        data_commitment: DataCommitment(root_a),
-                    },
-                )?;
+                binding.leaf_value = prefix_b;
+                tx.add_tx_leaf_binding(hash, &binding)?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(40),
                     PartitionChunkOffset::from(40),
@@ -2151,7 +2141,10 @@ mod tests {
                 let err = tx
                     .placement_at(PartitionChunkOffset::from(40))
                     .expect_err("a leaf that does not match the binding is corruption");
-                assert!(err.to_string().contains("submodule corruption"));
+                assert!(
+                    err.to_string()
+                        .contains("stored tx_path leaf does not match its binding")
+                );
                 Ok(())
             })?;
             Ok(())
@@ -2301,9 +2294,10 @@ mod tests {
                 tx.add_tx_leaf_binding(
                     foreign,
                     &TxLeafBinding {
-                        data_root: root,
-                        prefix_hash: foreign,
+                        data_tree_root: root,
                         data_commitment: owned,
+                        leaf_value: foreign,
+                        ..Default::default()
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
@@ -2383,9 +2377,10 @@ mod tests {
         tx.add_tx_leaf_binding(
             path,
             &TxLeafBinding {
-                data_root: root,
-                prefix_hash: path,
+                data_tree_root: root,
                 data_commitment: commitment,
+                leaf_value: path,
+                ..Default::default()
             },
         )?;
         tx.add_tx_path_hash_to_offset_range(
@@ -2538,9 +2533,10 @@ mod tests {
         tx.add_tx_leaf_binding(
             hash,
             &TxLeafBinding {
-                data_root: hash,
-                prefix_hash: H256::repeat_byte(1),
+                data_tree_root: hash,
                 data_commitment: DataCommitment(hash),
+                leaf_value: H256::repeat_byte(1),
+                ..Default::default()
             },
         )?;
         tx.add_tx_path_hash_to_offset_range(
@@ -2552,9 +2548,10 @@ mod tests {
 
     fn leaf_for(hash: H256) -> TxLeafBinding {
         TxLeafBinding {
-            data_root: hash,
-            prefix_hash: H256::repeat_byte(1),
+            data_tree_root: hash,
             data_commitment: DataCommitment(hash),
+            leaf_value: H256::repeat_byte(1),
+            ..Default::default()
         }
     }
 
@@ -3672,9 +3669,10 @@ mod tests {
             let data_root = H256::repeat_byte(4);
             let tx_path = vec![9_u8];
             let leaf = TxLeafBinding {
-                data_root,
-                prefix_hash: H256::repeat_byte(1),
+                data_tree_root: data_root,
                 data_commitment: DataCommitment(data_root),
+                leaf_value: H256::repeat_byte(1),
+                ..Default::default()
             };
             let info = DataRootInfo {
                 start_offset: RelativeChunkOffset(1),

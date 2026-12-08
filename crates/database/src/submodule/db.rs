@@ -212,7 +212,7 @@ pub fn add_full_tx_path<T: DbTxMut>(
     Ok(())
 }
 
-/// Get the `(data_root, prefix_hash)` binding for a tx_path hash.
+/// Get the data identity and noted-tree claims for a tx_path hash.
 pub fn get_tx_leaf_binding<T: DbTx>(
     tx: &T,
     path_hash: TxPathHash,
@@ -220,9 +220,7 @@ pub fn get_tx_leaf_binding<T: DbTx>(
     Ok(tx.get::<TxLeafBindingByTxPathHash>(path_hash)?)
 }
 
-/// Store the `(data_root, prefix_hash)` a tx_path leaf folds from, keyed by the tx_path
-/// hash, so the real `data_root` can be recovered (and the proof leaf re-verified via the
-/// fold) on read once `prefix_hash` is folded into the ledger `tx_root` leaf.
+/// Store the data identity and noted-tree claims for a tx_path hash.
 pub fn add_tx_leaf_binding<T: DbTxMut>(
     tx: &T,
     path_hash: TxPathHash,

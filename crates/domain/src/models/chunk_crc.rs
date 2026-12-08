@@ -958,7 +958,11 @@ mod tests {
         let tx =
             signer.sign_transaction(signer.create_transaction(bytes, irys_types::H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .expect("positive test tx size");
         module.index_transaction_data(
             &tx.header,
             &proofs[0].proof,

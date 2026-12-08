@@ -1482,7 +1482,8 @@ fn set_fixture_ledger(
     txs: &[DataTransactionHeader],
     total: u64,
 ) {
-    let (root, _) = DataTransactionLedger::merklize_tx_root(txs);
+    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs)
+        .expect("fixture txs have positive sizes");
     let slot = block
         .data_ledgers
         .iter_mut()
@@ -1499,7 +1500,8 @@ fn store_paths(
     headers: &[DataTransactionHeader],
     start: u64,
 ) -> eyre::Result<()> {
-    let (_, proofs) = DataTransactionLedger::merklize_tx_root(headers);
+    let (_, proofs) =
+        DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), headers)?;
     index.update(|write| {
         let mut cursor = start;
         for (header, proof) in headers.iter().zip(&proofs) {

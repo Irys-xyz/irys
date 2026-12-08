@@ -6,8 +6,8 @@
 
 use eyre::eyre;
 use irys_types::{
-    Base64, DataCommitment, DataTransactionLedger, DataTreeRoot, H256, PartitionChunkOffset,
-    ProofDeserialize as _, RelativeChunkOffset, get_leaf_proof,
+    DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
+    data_tree::{NodeHash, validate_noted_path},
 };
 
 use super::interval::IntervalRow;
@@ -219,10 +219,10 @@ fn covering_info(
 }
 
 /// Real data root and data commitment for a stored tx path, checked against
-/// the proof leaf.
+/// its claimed root, trusted position, leaf value, and raw range width.
 ///
 /// `Ok(None)` when the tx-path bytes are absent. A missing binding, or a leaf
-/// that does not match the stored fold, is corruption.
+/// that does not match the stored binding, is corruption.
 fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
     reader: &R,
     tx_path_hash: H256,
@@ -230,23 +230,25 @@ fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
     let Some(tx_path) = reader.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
     };
-    let leaf = get_leaf_proof(&Base64::from(tx_path))?
-        .hash()
-        .map(H256::from)
-        .ok_or_else(|| eyre!("Unable to parse tx_path leaf hash"))?;
-    let binding = reader.get_tx_leaf_binding(tx_path_hash)?.ok_or_else(|| {
-        eyre!("missing tx_path -> (data_root, prefix_hash) binding for stored tx_path")
-    })?;
-    let expected = DataTransactionLedger::fold_tx_root_leaf(binding.data_root, binding.prefix_hash);
+    let binding = reader
+        .get_tx_leaf_binding(tx_path_hash)?
+        .ok_or_else(|| eyre!("missing tx_path binding for stored tx_path"))?;
+    let opened = validate_noted_path(
+        &NodeHash::from(binding.tx_root.0),
+        usize::try_from(binding.leaf_index)?,
+        usize::try_from(binding.leaf_count)?,
+        &tx_path,
+    )?;
     eyre::ensure!(
-        leaf == expected,
-        "tx_path leaf {leaf:?} != fold(stored data_root {:?}, prefix_hash {:?}) = {expected:?} \
-         — submodule corruption (binding out of sync with stored proof)",
-        binding.data_root,
-        binding.prefix_hash,
+        H256(opened.value) == binding.leaf_value,
+        "stored tx_path leaf does not match its binding"
+    );
+    eyre::ensure!(
+        opened.end - opened.start == binding.data_size,
+        "stored tx_path range width does not match data_size"
     );
     Ok(Some((
-        DataTreeRoot(binding.data_root),
+        DataTreeRoot(binding.data_tree_root),
         binding.data_commitment,
     )))
 }

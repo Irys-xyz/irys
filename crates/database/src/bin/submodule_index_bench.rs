@@ -449,9 +449,9 @@ fn run_index_span(args: &Args) -> eyre::Result<()> {
             tx.add_tx_leaf_binding(
                 hash,
                 &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
+                    data_tree_root: root,
                     data_commitment: DataCommitment(root),
+                    ..Default::default()
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(PartitionChunkOffset::from(0), end, Some(hash))
@@ -522,9 +522,9 @@ fn write_offset_rows(store: &SubmoduleIndex, chunks: u32, batch: u32) -> eyre::R
                 tx.add_tx_leaf_binding(
                     hash,
                     &TxLeafBinding {
-                        data_root: hash,
-                        prefix_hash: H256::zero(),
+                        data_tree_root: hash,
                         data_commitment: DataCommitment(hash),
+                        ..Default::default()
                     },
                 )?;
                 tx.set_path_hashes_by_offset(
@@ -780,9 +780,9 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
                 tx.add_tx_leaf_binding(
                     piece.tx_hash,
                     &TxLeafBinding {
-                        data_root: piece.data_root,
-                        prefix_hash: H256::zero(),
+                        data_tree_root: piece.data_root,
                         data_commitment: DataCommitment(piece.data_root),
+                        ..Default::default()
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(piece.start, piece.end, Some(piece.tx_hash))?;

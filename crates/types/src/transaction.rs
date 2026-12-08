@@ -314,9 +314,8 @@ pub struct DataTransactionHeaderV1 {
     pub prefix_size: u64,
 
     /// `SHA-256(first prefix_size bytes of the transaction data)` (bare SHA-256,
-    /// no length suffix). Signed and folded into the ledger `tx_root` so that an indexer
-    /// holding only the block-signature-sealed `tx_root` can reconstruct the
-    /// `(data_root, prefix_hash)` pair without verifying each tx's signature.
+    /// with no length suffix). The signed field is also in the ledger `tx_root`
+    /// leaf. A receipt verifier does not have to check the tx signature.
     /// Signed automatically as a normal (non-`#[rlp(skip)]`) field.
     ///
     /// NOTE: the network does NOT validate `prefix_hash` (or `prefix_size`) against the

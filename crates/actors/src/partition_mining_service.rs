@@ -1532,8 +1532,11 @@ mod tests {
                 )
                 .expect("signed transaction");
             let unpacked = tx.data_chunks().expect("data chunks");
-            let (_, proofs) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+            let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Submit.get_id(),
+                std::slice::from_ref(&tx.header),
+            )
+            .unwrap();
             // The identity matches the chain `write_submit_chain` writes:
             // tx 0 of the Submit ledger at height 1.
             storage_module
@@ -1544,6 +1547,8 @@ mod tests {
                     1,
                     Some(DataLedger::Submit),
                     Some(0),
+                    Some(tx_root),
+                    Some(1),
                 )
                 .expect("index transaction");
             for chunk in &unpacked {
@@ -2244,7 +2249,11 @@ mod tests {
     fn missing_stored_tx_path_derives_the_merkle_proof() {
         let (tmp, storage, _inner, header) = open_data_miner(U256::zero(), true);
         let header = header.expect("indexed header");
-        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&header),
+        )
+        .unwrap();
         let expected = paths[0].proof.clone();
         let (mut inner, runtime) = miner_with_tx_path_derivation(tmp.path(), &storage, &header);
         let _enter = runtime.enter();
@@ -2507,7 +2516,8 @@ mod tests {
         txs: &[irys_types::DataTransactionHeader],
         total: u64,
     ) {
-        let (root, _) = DataTransactionLedger::merklize_tx_root(txs);
+        let (root, _) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), txs).unwrap();
         let slot = block
             .data_ledgers
             .iter_mut()
