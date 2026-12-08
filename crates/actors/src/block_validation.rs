@@ -1663,6 +1663,7 @@ impl ValidationError {
 ///   (a data PoA has all three; the producer takes `ledger_id` from the partition
 ///   assignment in the parent epoch snapshot, and drops a solution whose partition
 ///   has no data ledger there);
+/// - `vdf_difficulty` is not `Some(0)` when `next_vdf_difficulty` is set;
 /// - the Publish ledger has `expires = None` (see `validate_term_ledger_expiry`).
 /// - only the Publish ledger may carry ingress proofs or a required proof count.
 ///
@@ -1673,6 +1674,13 @@ pub fn block_header_fields_are_canonical(
     let poa = &block.poa;
     if (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none() {
         return Err(PreValidationError::PoALedgerIdMissing);
+    }
+    if block.vdf_limiter_info.vdf_difficulty == Some(0)
+        && block.vdf_limiter_info.next_vdf_difficulty.is_some()
+    {
+        return Err(PreValidationError::VDFCheckpointsInvalid(
+            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+        ));
     }
     for dl in &block.data_ledgers {
         if dl.ledger_id != DataLedger::Publish as u32
@@ -13579,6 +13587,24 @@ mod canonical_header_field_tests {
                 expected: None,
                 actual: Some(0),
             })
+        );
+    }
+
+    #[test]
+    fn zero_vdf_difficulty_with_next_difficulty_is_rejected_and_shares_signing_bytes() {
+        let mut honest = IrysBlockHeader::new_mock_header();
+        honest.vdf_limiter_info.vdf_difficulty = None;
+        honest.vdf_limiter_info.next_vdf_difficulty = Some(7);
+        let mut twin = honest.clone();
+        twin.vdf_limiter_info.vdf_difficulty = Some(0);
+
+        assert_eq!(signing_bytes(&honest), signing_bytes(&twin));
+        assert!(block_header_fields_are_canonical(&honest).is_ok());
+        assert_eq!(
+            block_header_fields_are_canonical(&twin),
+            Err(PreValidationError::VDFCheckpointsInvalid(
+                "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+            ))
         );
     }
 }
