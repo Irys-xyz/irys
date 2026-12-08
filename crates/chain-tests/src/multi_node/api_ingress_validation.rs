@@ -682,12 +682,13 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
 
         for offset in 0..preheader_cap {
+            let tx_offset = TxChunkOffset::from(offset);
             let chunk = UnpackedChunk {
                 data_tree_root: tx.header.data_tree_root,
                 data_size: tx.header.data_size,
-                data_path: Base64(vec![]),
+                data_path: tx.chunk_proof(tx_offset)?,
                 bytes: Base64(chunk_bytes.clone()),
-                tx_offset: TxChunkOffset::from(offset),
+                tx_offset,
             };
             let resp = test::call_service(
                 &app,
@@ -710,12 +711,13 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
                 .await?;
         }
 
+        let overflow_offset = TxChunkOffset::from(preheader_cap);
         let overflow_chunk = UnpackedChunk {
             data_tree_root: tx.header.data_tree_root,
             data_size: tx.header.data_size,
-            data_path: Base64(vec![]),
+            data_path: tx.chunk_proof(overflow_offset)?,
             bytes: Base64(chunk_bytes),
-            tx_offset: TxChunkOffset::from(preheader_cap),
+            tx_offset: overflow_offset,
         };
         let resp = test::call_service(
             &app,

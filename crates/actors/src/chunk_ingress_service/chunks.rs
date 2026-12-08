@@ -393,9 +393,9 @@ impl ChunkIngressServiceInner {
         }
     }
 
-    /// Limits on a chunk parked before its header arrives, so before its proof
-    /// is checked: `bytes` at most `chunk_size`, `data_path` at most the
-    /// configured max, and `tx_offset` valid for the claimed size.
+    /// Cheap limits on a chunk before its header arrives: `bytes` at most
+    /// `chunk_size`, `data_path` at most the configured max, and `tx_offset`
+    /// valid for the claimed size.
     fn check_unconfirmed_chunk_bounds(
         &self,
         chunk: &UnpackedChunk,
@@ -751,15 +751,21 @@ impl ChunkIngressServiceInner {
         let Some(cached_data_root) = cached_data_root else {
             // The cheap limits come before any index read.
             self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+            // A new pending body must prove that it belongs to the root, size
+            // and offset it claims before it can occupy a pending-cache slot.
+            // A drain owns bodies that passed this check before they parked.
+            if role == PendingDrainRole::External {
+                verify_anchored_chunk(&geometry, data_commitment, chunk.data_size, chunk.as_ref())?;
+            }
 
             // A sent chunk that this node already stored from its placement
             // and parked. A replay of it changes nothing, so it skips the
-            // index reads and the proof check. The replay cache outlives the
+            // index reads. The replay cache outlives the
             // parked chunk (a header drains it, or the pending map evicts it).
             // Only a replay of the chunk that is still parked skips: otherwise
             // this is new work for a later upload of the same data, which must
-            // park. A different chunk parked at the same offset (a pre-header
-            // park is not checked) does not make the incoming chunk a replay.
+            // park. A different chunk parked at the same offset does not make
+            // the incoming chunk a replay.
             if source == ChunkIngressSource::Sent
                 && self.recent_placed_chunks.read().await.contains(&chunk_key)
                 && self
@@ -2791,11 +2797,11 @@ mod tests {
         // Other uploads that wait for their headers fill the pending-entry
         // cap. Each holds two chunks, so the one-chunk entry is evicted first.
         for other_upload in 1..=PENDING_ENTRY_CAP as u8 {
-            let other_root = H256([other_upload; 32]);
-            for chunk_index in 0..2_u32 {
+            let (_, other_chunks) = valid_chunks(other_upload, 2);
+            for chunk in other_chunks {
                 inner
                     .handle_chunk_ingress_message(
-                        chunk_with(other_root, chunk_index, other_upload, CLAIMED_DATA_SIZE),
+                        chunk,
                         ChunkIngressSource::Sent,
                         ChunkBroadcastMode::Push,
                         ModuleWritePolicy::Await,
@@ -3474,11 +3480,9 @@ mod tests {
         Ok(())
     }
 
-    /// A different chunk is parked at the offset of a sent placed chunk (a
-    /// pre-header park is not checked). A send of the placed chunk is not a
-    /// replay: it parks and replaces the other chunk.
+    /// A replay of a placed chunk keeps the first pending body at its offset.
     #[tokio::test]
-    async fn placed_chunk_is_not_a_replay_of_a_different_parked_chunk() -> eyre::Result<()> {
+    async fn placed_chunk_replay_keeps_first_parked_body() -> eyre::Result<()> {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-placement-replace")
             .build();
@@ -3517,7 +3521,7 @@ mod tests {
             bytes: vec![0xEE].into(),
             ..chunk.clone()
         });
-        assert_eq!(parked_bytes(&inner).await, Some(vec![0xEE]));
+        assert_eq!(parked_bytes(&inner).await, Some(chunk.bytes.0.clone()));
 
         inner
             .handle_chunk_ingress_message(
@@ -3530,7 +3534,7 @@ mod tests {
         assert_eq!(
             parked_bytes(&inner).await,
             Some(chunk.bytes.0.clone()),
-            "the placed chunk replaces the other parked chunk"
+            "the placed chunk remains the pending body"
         );
         Ok(())
     }
@@ -3752,9 +3756,7 @@ mod tests {
         Ok(())
     }
 
-    /// A placement for one size does not cover a chunk that claims another
-    /// size. With no placement and no cache row for its own commitment, the
-    /// chunk parks.
+    /// A chunk with no matching placement and no cache row parks.
     #[tokio::test]
     async fn chunk_with_no_placement_and_no_cache_row_parks() -> eyre::Result<()> {
         use irys_types::PartitionChunkOffset;
@@ -3763,15 +3765,12 @@ mod tests {
             .prefix("ingress-no-placement-no-row")
             .build();
         let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
-        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
-        let other_size_commitment = size_key(data_root, 96);
-        let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
-            data_size: 96,
-            data_path: proofs[1].clone().into(),
-            bytes: data[32..64].to_vec().into(),
-            tx_offset: TxChunkOffset::from(1),
-        };
+        let (storage_module, _data, _data_root, _proofs) =
+            place_upload_without_cache_row(&mut inner)?;
+        let (_, chunks) = valid_chunks(0x39, 3);
+        let chunk = chunks[1].clone();
+        let other_size_commitment =
+            chunk.data_commitment(&irys_types::data_tree::Geometry::TESTING);
 
         inner
             .handle_chunk_ingress_message(
@@ -4226,10 +4225,14 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x55; 32]);
-        park_offsets(&inner, data_root, 0..cap as u32).await;
+        let (data_root, chunks) = valid_chunks(0x55, 3);
+        {
+            let mut pending = inner.pending_chunks.write().await;
+            pending.park(chunks[0].clone());
+            pending.park(chunks[1].clone());
+        }
         let (popped, _ticket) = pop_for_drain(&inner, data_root).await;
-        let incoming = chunk_with(data_root, cap as u32, 0xAB, CLAIMED_DATA_SIZE);
+        let incoming = chunks[2].clone();
 
         let err = inner
             .handle_chunk_ingress_message(
@@ -4273,7 +4276,7 @@ mod tests {
                     .expect("popped offset 0")
                     .bytes
                     .0,
-                vec![0]
+                chunks[0].bytes.0.clone()
             );
             assert!(parked.peek(&TxChunkOffset::from(1)).is_some());
             assert!(
@@ -4320,12 +4323,12 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0x5A; 32]);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        let (data_root, chunks) = valid_chunks(0x5A, 3);
+        inner.pending_chunks.write().await.park(chunks[0].clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
         inner
             .handle_chunk_ingress_message(
-                chunk_with(data_root, 0, 0xAB, CLAIMED_DATA_SIZE),
+                chunks[0].clone(),
                 ChunkIngressSource::Sent,
                 ChunkBroadcastMode::Push,
                 ModuleWritePolicy::Await,
@@ -4350,7 +4353,7 @@ mod tests {
                     .expect("popped bytes replace the arrival")
                     .bytes
                     .0,
-                vec![0]
+                chunks[0].bytes.0.clone()
             );
         }
         expect_delayed_redrain(&mut receivers, data_root).await;
@@ -4369,12 +4372,12 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xC1; 32]);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        let (data_root, chunks) = valid_chunks(0xC1, 3);
+        inner.pending_chunks.write().await.park(chunks[0].clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
         inner
             .handle_chunk_ingress_message(
-                chunk_with(data_root, 1, 1, CLAIMED_DATA_SIZE),
+                chunks[1].clone(),
                 ChunkIngressSource::Sent,
                 ChunkBroadcastMode::Push,
                 ModuleWritePolicy::Await,
@@ -4413,14 +4416,14 @@ mod tests {
             .build();
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xA7; 32]);
-        park_offsets(&inner, data_root, [0_u32]).await;
+        let (data_root, chunks) = valid_chunks(0xA7, 3);
+        inner.pending_chunks.write().await.park(chunks[0].clone());
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
 
         for offset in [1_u32, 2] {
             inner
                 .handle_chunk_ingress_message(
-                    chunk_with(data_root, offset, offset as u8, CLAIMED_DATA_SIZE),
+                    chunks[offset as usize].clone(),
                     ChunkIngressSource::Sent,
                     ChunkBroadcastMode::Push,
                     ModuleWritePolicy::Await,
@@ -4463,7 +4466,7 @@ mod tests {
                     .expect("popped offset")
                     .bytes
                     .0,
-                vec![0]
+                chunks[0].bytes.0.clone()
             );
             assert!(parked.peek(&TxChunkOffset::from(1)).is_some());
             assert!(parked.peek(&TxChunkOffset::from(2)).is_some());
@@ -4479,35 +4482,6 @@ mod tests {
                 .get(&claim_key(data_root))
                 .expect("follow-up with no header leaves the chunks parked");
             assert_eq!(parked.len(), 3);
-        }
-        expect_no_redrain(&mut receivers).await;
-
-        inner
-            .handle_chunk_ingress_message(
-                chunk_with(data_root, 3, 3, 128),
-                ChunkIngressSource::Sent,
-                ChunkBroadcastMode::Push,
-                ModuleWritePolicy::Await,
-            )
-            .await
-            .expect("after the drain, a chunk of another size parks");
-        {
-            let pending = inner.pending_chunks.read().await;
-            assert_eq!(
-                pending
-                    .get(&claim_key(data_root))
-                    .expect("root parked")
-                    .len(),
-                3,
-                "another size does not join this commitment"
-            );
-            assert_eq!(
-                pending
-                    .get(&size_key(data_root, 128))
-                    .expect("the other size parks under its own commitment")
-                    .len(),
-                1
-            );
         }
         expect_no_redrain(&mut receivers).await;
     }
@@ -4929,9 +4903,13 @@ mod tests {
             .build();
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = H256([0xBB; 32]);
-        park_offsets(&inner, data_root, 0..cap as u32).await;
-        let incoming = chunk_with(data_root, 2, 0xAB, CLAIMED_DATA_SIZE);
+        let (data_root, chunks) = valid_chunks(0xBB, 3);
+        {
+            let mut pending = inner.pending_chunks.write().await;
+            pending.park(chunks[0].clone());
+            pending.park(chunks[1].clone());
+        }
+        let incoming = chunks[2].clone();
 
         let err = inner
             .handle_chunk_ingress_message(
@@ -4961,7 +4939,7 @@ mod tests {
                 .expect("offset 0")
                 .bytes
                 .0,
-            vec![0]
+            chunks[0].bytes.0.clone()
         );
         assert_eq!(
             parked
@@ -4969,7 +4947,7 @@ mod tests {
                 .expect("offset 1")
                 .bytes
                 .0,
-            vec![1]
+            chunks[1].bytes.0.clone()
         );
         drop(pending);
         expect_no_redrain(&mut receivers).await;
@@ -5003,6 +4981,28 @@ mod tests {
             bytes: vec![byte].into(),
             tx_offset: TxChunkOffset::from(offset),
         }
+    }
+
+    fn valid_chunks(seed: u8, chunk_count: usize) -> (H256, Vec<UnpackedChunk>) {
+        let data: Vec<u8> = (0..chunk_count)
+            .flat_map(|offset| vec![seed.wrapping_add(offset as u8); 32])
+            .collect();
+        let data_size = u64::try_from(data.len()).expect("test data length fits u64");
+        let (data_root, proofs) = data_tree_with_proofs(&data).expect("valid test data tree");
+        let chunks = proofs
+            .into_iter()
+            .enumerate()
+            .map(|(offset, data_path)| UnpackedChunk {
+                data_tree_root: DataTreeRoot(data_root),
+                data_size,
+                data_path: data_path.into(),
+                bytes: data[offset * 32..(offset + 1) * 32].to_vec().into(),
+                tx_offset: TxChunkOffset::from(
+                    u32::try_from(offset).expect("test offset fits u32"),
+                ),
+            })
+            .collect();
+        (data_root, chunks)
     }
 
     async fn park_offsets(
@@ -5112,7 +5112,8 @@ mod tests {
             .prefix("ingress-claim-cap")
             .build();
         let (inner, _receivers) = test_ingress_inner(&tmp, 2, 2);
-        let data_root = H256([0x22; 32]);
+        let data: Vec<u8> = (0..96_u8).collect();
+        let (data_root, proofs) = data_tree_with_proofs(&data).expect("valid data tree");
         insert_cached_data_root(&inner.irys_db, data_root, 10);
         {
             let mut pending = inner.pending_chunks.write().await;
@@ -5130,8 +5131,8 @@ mod tests {
         let incoming = UnpackedChunk {
             data_tree_root: DataTreeRoot(data_root),
             data_size: CLAIMED_DATA_SIZE,
-            data_path: Default::default(),
-            bytes: vec![9_u8].into(),
+            data_path: proofs[2].clone().into(),
+            bytes: data[64..96].to_vec().into(),
             tx_offset: TxChunkOffset::from(2),
         };
         inner
@@ -5194,6 +5195,145 @@ mod tests {
             "a rejected chunk must not be parked"
         );
         assert!(receivers.chunk_ingress.try_recv().is_err());
+    }
+
+    /// A chunk with no cached header must prove its claimed root before it can
+    /// consume a pending-cache slot.
+    #[tokio::test]
+    async fn preheader_chunk_rejects_invalid_proof_before_parking() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-preheader-invalid-proof")
+            .build();
+        let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
+        let mut incoming = valid_single_chunk(vec![0xA5; 32]);
+        incoming.data_path.0[0] ^= 1;
+        let commitment = incoming.data_commitment(&irys_types::data_tree::Geometry::TESTING);
+
+        let error = inner
+            .handle_chunk_ingress_message(
+                incoming,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("an invalid proof must be rejected before parking");
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Critical(CriticalChunkIngressError::InvalidProof)
+            ),
+            "{error:?}"
+        );
+        assert!(inner.pending_chunks.read().await.get(&commitment).is_none());
+        assert!(receivers.chunk_ingress.try_recv().is_err());
+    }
+
+    /// A cached header for a smaller claim does not validate a larger claim;
+    /// the larger claim must still prove itself before parking.
+    #[tokio::test]
+    async fn unconfirmed_size_chunk_rejects_invalid_proof_before_parking() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-unconfirmed-size-invalid-proof")
+            .build();
+        let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
+        let data: Vec<u8> = (0..96_u8).collect();
+        let (data_root, proofs) = data_tree_with_proofs(&data).expect("valid data tree");
+        insert_cached_data_root(&inner.irys_db, data_root, 64);
+        let mut incoming = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 96,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        incoming.data_path.0[0] ^= 1;
+        let commitment = incoming.data_commitment(&irys_types::data_tree::Geometry::TESTING);
+
+        let error = inner
+            .handle_chunk_ingress_message(
+                incoming,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("an invalid proof must not park under an unconfirmed size");
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Critical(CriticalChunkIngressError::InvalidProof)
+            ),
+            "{error:?}"
+        );
+        assert!(inner.pending_chunks.read().await.get(&commitment).is_none());
+        assert!(receivers.chunk_ingress.try_recv().is_err());
+    }
+
+    /// Once a valid body is parked, another body at the same offset cannot
+    /// replace it. The original body drains when its header arrives.
+    #[tokio::test]
+    async fn parked_valid_chunk_survives_replacement_and_drains() -> eyre::Result<()> {
+        use irys_database::cached_chunk_by_chunk_offset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-parked-body-retained")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        inner.chunk_data_writer = super::super::chunk_data_writer::ChunkDataWriter::spawn(
+            inner.irys_db.clone(),
+            inner.config.irys_signer().address(),
+            inner.config.data_tree_geometry(),
+            8,
+            &tokio::runtime::Handle::current(),
+        );
+        let honest = valid_single_chunk(vec![0x5A; 32]);
+        let commitment = honest.data_commitment(&irys_types::data_tree::Geometry::TESTING);
+        inner
+            .handle_chunk_ingress_message(
+                honest.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("valid chunk parks");
+
+        let mut replacement = honest.clone();
+        replacement.bytes.0[0] ^= 1;
+        let error = inner
+            .handle_chunk_ingress_message(
+                replacement,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("a different body must not replace the parked body");
+        assert!(matches!(
+            error,
+            ChunkIngressError::Critical(CriticalChunkIngressError::InvalidProof)
+        ));
+        assert_eq!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&commitment)
+                .and_then(|chunks| chunks.peek(&honest.tx_offset)),
+            Some(&honest)
+        );
+
+        insert_cached_data_root(&inner.irys_db, honest.data_tree_root.0, honest.data_size);
+        inner.process_pending_chunks_for_root(commitment).await;
+        assert!(inner.pending_chunks.read().await.get(&commitment).is_none());
+        inner.irys_db.view_cache_eyre(|tx| {
+            let (_, cached) = cached_chunk_by_chunk_offset(tx, commitment, honest.tx_offset)?
+                .expect("honest parked body drains into the cache");
+            assert_eq!(cached.chunk, Some(honest.bytes.clone()));
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// A chunk that waits for its header, with a proof longer than the pre-header max.
@@ -5274,20 +5414,22 @@ mod tests {
         assert!(receivers.chunk_ingress.try_recv().is_err());
     }
 
-    /// A chunk inside the body, proof, and offset bounds is parked.
-    /// Bytes equal `chunk_size` and the proof equals the configured max.
+    /// A self-consistent chunk inside the body, proof, and offset bounds is parked.
     #[tokio::test]
     async fn preheader_chunk_parks_when_body_path_and_offset_fit() {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-claim-bounded")
             .build();
         let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
-        let data_root = H256([0xC5; 32]);
-        // 64 bytes is two chunks of 32, so offset 1 is the last valid offset.
-        let mut incoming = chunk_with(data_root, 1, 0xAB, 64);
-        incoming.bytes = vec![1_u8; 32].into();
-        let max_path = inner.config.mempool.max_preheader_data_path_bytes;
-        incoming.data_path = vec![0_u8; max_path].into();
+        let data: Vec<u8> = (0..64_u8).collect();
+        let (data_root, proofs) = data_tree_with_proofs(&data).expect("valid data tree");
+        let incoming = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
 
         inner
             .handle_chunk_ingress_message(
