@@ -23,7 +23,8 @@ irys_utils::define_metrics! {
     gauge CACHE_PRUNE_PASS_BODIES("irys.cache.prune_pass_bodies", "Cached bodies the last chunk-pruning pass deleted or kept, by outcome");
     counter CACHE_INGRESS_PROOFS_KEPT_STORED_COPY("irys.cache.ingress_proofs_kept_stored_copy_total", "Expired local ingress proofs kept at cache capacity because live Submit modules store the proof range");
     counter INGRESS_PROOF_SWEEP_TICKS("irys.ingress_proof_sweep.ticks_total", "Ingress-proof sweep ticks");
-    counter INGRESS_PROOF_SWEEP_COMMITMENTS("irys.ingress_proof_sweep.commitments_checked_total", "Cached commitments checked by the ingress-proof sweep");
+    counter INGRESS_PROOF_SWEEP_TXS("irys.ingress_proof_sweep.txs_checked_total", "Transactions checked by the ingress-proof sweep");
+    counter INGRESS_PROOF_SWEEP_COMMITMENTS_PAGED("irys.ingress_proof_sweep.commitments_paged_total", "Cached commitments paged by the ingress-proof sweep");
     counter INGRESS_PROOF_SWEEP_WRAPS("irys.ingress_proof_sweep.wraps_total", "Ingress-proof sweep cursor wraps");
     counter INGRESS_PROOF_SWEEP_OUTCOMES("irys.ingress_proof_sweep.outcomes_total", "Ingress-proof sweep results by outcome");
     counter INGRESS_PROOF_SWEEP_BODY_CHUNKS("irys.ingress_proof_sweep.body_chunks_read_total", "Module body chunks read by the ingress-proof sweep");
@@ -248,7 +249,8 @@ pub(crate) fn record_ingress_proof_kept_stored_copy() {
 }
 
 pub(crate) fn record_ingress_proof_sweep(
-    commitments_checked: u64,
+    txs_checked: u64,
+    commitments_paged: u64,
     wraps: u64,
     outcomes: &[(&'static str, u64)],
     body_chunks_read: u64,
@@ -258,7 +260,8 @@ pub(crate) fn record_ingress_proof_sweep(
     last_tick_age_secs: u64,
 ) {
     INGRESS_PROOF_SWEEP_TICKS.add(1, &[]);
-    INGRESS_PROOF_SWEEP_COMMITMENTS.add(commitments_checked, &[]);
+    INGRESS_PROOF_SWEEP_TXS.add(txs_checked, &[]);
+    INGRESS_PROOF_SWEEP_COMMITMENTS_PAGED.add(commitments_paged, &[]);
     INGRESS_PROOF_SWEEP_WRAPS.add(wraps, &[]);
     for (outcome, count) in outcomes {
         INGRESS_PROOF_SWEEP_OUTCOMES.add(*count, &[KeyValue::new("outcome", *outcome)]);

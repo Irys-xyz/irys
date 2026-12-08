@@ -219,14 +219,14 @@ pub struct CachedChunkIndexMetadata {
 /// count prefilter before the required gap-free verification walk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct CachedIngressLeafKey {
+pub struct CachedIngressChunkRootKey {
     pub data_commitment: DataCommitment,
     pub address: IrysAddress,
 }
 
 const CACHED_INGRESS_LEAF_KEY_BYTES: usize = 32 + 20;
 
-impl Encode for CachedIngressLeafKey {
+impl Encode for CachedIngressChunkRootKey {
     type Encoded = [u8; CACHED_INGRESS_LEAF_KEY_BYTES];
 
     fn encode(self) -> Self::Encoded {
@@ -237,7 +237,7 @@ impl Encode for CachedIngressLeafKey {
     }
 }
 
-impl Decode for CachedIngressLeafKey {
+impl Decode for CachedIngressChunkRootKey {
     fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
         if value.len() != CACHED_INGRESS_LEAF_KEY_BYTES {
             return Err(DatabaseError::Decode);
@@ -258,9 +258,9 @@ impl Decode for CachedIngressLeafKey {
 /// durably stored; reclamation is gated separately on storage-module state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct CachedIngressLeaf {
+pub struct CachedIngressChunkRoot {
     pub tx_offset: TxChunkOffset,
-    pub ingress_data_hash: H256,
+    pub signer_chunk_root: H256,
 }
 
 const CACHED_INGRESS_LEAF_OFFSET_BYTES: usize = std::mem::size_of::<TxChunkOffset>();
@@ -268,13 +268,13 @@ const CACHED_INGRESS_DATA_HASH_BYTES: usize = 32;
 
 // The uncompressed big-endian tx offset must lead the dupsort value so MDBX
 // subkey seeks and ordered walks follow transaction-relative chunk order.
-impl Compact for CachedIngressLeaf {
+impl Compact for CachedIngressChunkRoot {
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
         B: bytes::BufMut + AsMut<[u8]>,
     {
         buf.put_slice(&self.tx_offset.to_be_bytes());
-        buf.put_slice(&self.ingress_data_hash.0);
+        buf.put_slice(&self.signer_chunk_root.0);
         CACHED_INGRESS_LEAF_OFFSET_BYTES + CACHED_INGRESS_DATA_HASH_BYTES
     }
 
@@ -282,18 +282,18 @@ impl Compact for CachedIngressLeaf {
         let offset_end = CACHED_INGRESS_LEAF_OFFSET_BYTES;
         let hash_end = offset_end + CACHED_INGRESS_DATA_HASH_BYTES;
         let tx_offset = TxChunkOffset::from_be_bytes(buf[..offset_end].try_into().unwrap());
-        let ingress_data_hash = H256::from_slice(&buf[offset_end..hash_end]);
+        let signer_chunk_root = H256::from_slice(&buf[offset_end..hash_end]);
         (
             Self {
                 tx_offset,
-                ingress_data_hash,
+                signer_chunk_root,
             },
             &buf[hash_end..],
         )
     }
 }
 
-impl CompactRowCheck for CachedIngressLeaf {
+impl CompactRowCheck for CachedIngressChunkRoot {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         require_min_compact_row_len(
             buf,

@@ -3,20 +3,19 @@ use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
 use irys_database::{StoreOutcome, store_ingress_proof};
-use irys_database::{cached_data_root_by_commitment, complete_ingress_leaves_in_range};
-use irys_domain::BlockTreeReadGuard;
+use irys_database::{cached_data_root_by_commitment, complete_ingress_chunk_roots_in_range};
+use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    BlockHash, Config, DataCommitment, DataLedger, H256, IngressMerkleLeaf, IngressProof,
-    SendTraced as _, Traced,
+    BlockHash, Config, DataCommitment, DataLedger, H256, IngressProof, SendTraced as _, Traced,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::{debug, error, warn};
 
-/// Shared, process-local exclusion so one task generates a commitment range's proof.
+/// Shared, process-local exclusion so one task generates a transaction range's proof.
 ///
 /// Cache eviction does not take this lock.
 #[derive(Clone, Debug, Default)]
@@ -26,11 +25,11 @@ pub struct IngressProofGenerationState {
 
 #[derive(Debug, Default)]
 struct IngressProofGenerationStateInner {
-    active: HashMap<DataCommitment, Vec<(u32, u32)>>,
-    pending_checks: HashMap<DataCommitment, BTreeSet<(u32, u32)>>,
+    active: BTreeMap<H256, Vec<(u32, u32)>>,
+    pending_checks: BTreeMap<H256, BTreeSet<(u32, u32)>>,
     chunk_ingress_sender: Option<tokio::sync::mpsc::UnboundedSender<Traced<ChunkIngressMessage>>>,
-    retry_attempts: HashMap<DataCommitment, u8>,
-    retry_scheduled: HashSet<DataCommitment>,
+    retry_attempts: BTreeMap<H256, u8>,
+    retry_scheduled: BTreeSet<H256>,
 }
 
 impl IngressProofGenerationState {
@@ -47,6 +46,7 @@ impl IngressProofGenerationState {
 
     pub fn try_acquire(
         &self,
+        tx_id: H256,
         data_commitment: DataCommitment,
         chunk_start: u32,
         chunk_end: u32,
@@ -58,7 +58,7 @@ impl IngressProofGenerationState {
             .inner
             .write()
             .expect("proof generation state lock poisoned");
-        let active = inner.active.entry(data_commitment).or_default();
+        let active = inner.active.entry(tx_id).or_default();
         if active
             .iter()
             .any(|&(start, end)| chunk_start < end && start < chunk_end)
@@ -68,6 +68,7 @@ impl IngressProofGenerationState {
         active.push((chunk_start, chunk_end));
         Some(IngressProofGenerationLease {
             state: self.clone(),
+            tx_id,
             data_commitment,
             chunk_start,
             chunk_end,
@@ -79,6 +80,7 @@ impl IngressProofGenerationState {
     /// cannot pass between the failed acquisition and the recheck record.
     pub(crate) fn try_acquire_or_record_pending_check(
         &self,
+        tx_id: H256,
         data_commitment: DataCommitment,
         chunk_start: u32,
         chunk_end: u32,
@@ -90,14 +92,14 @@ impl IngressProofGenerationState {
             .inner
             .write()
             .expect("proof generation state lock poisoned");
-        let active = inner.active.entry(data_commitment).or_default();
+        let active = inner.active.entry(tx_id).or_default();
         if active
             .iter()
             .any(|&(start, end)| chunk_start < end && start < chunk_end)
         {
             inner
                 .pending_checks
-                .entry(data_commitment)
+                .entry(tx_id)
                 .or_default()
                 .insert((chunk_start, chunk_end));
             return None;
@@ -105,6 +107,7 @@ impl IngressProofGenerationState {
         active.push((chunk_start, chunk_end));
         Some(IngressProofGenerationLease {
             state: self.clone(),
+            tx_id,
             data_commitment,
             chunk_start,
             chunk_end,
@@ -112,17 +115,12 @@ impl IngressProofGenerationState {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_generating(
-        &self,
-        data_commitment: DataCommitment,
-        chunk_start: u32,
-        chunk_end: u32,
-    ) -> bool {
+    pub(crate) fn is_generating(&self, tx_id: H256, chunk_start: u32, chunk_end: u32) -> bool {
         self.inner
             .read()
             .expect("proof generation state lock poisoned")
             .active
-            .get(&data_commitment)
+            .get(&tx_id)
             .is_some_and(|ranges| {
                 ranges
                     .iter()
@@ -133,44 +131,45 @@ impl IngressProofGenerationState {
     /// Reserves one bounded, monotonic retry for a failed generation attempt.
     /// Concurrent failures coalesce, and persistent failures stop after the
     /// capped sequence instead of creating an unbounded retry loop.
-    pub(crate) fn reserve_retry(&self, data_commitment: DataCommitment) -> Option<Duration> {
+    pub(crate) fn reserve_retry(&self, tx_id: H256) -> Option<Duration> {
         const MAX_RETRIES: u8 = 6;
         let mut inner = self
             .inner
             .write()
             .expect("proof generation state lock poisoned");
-        if inner.retry_scheduled.contains(&data_commitment) {
+        if inner.retry_scheduled.contains(&tx_id) {
             return None;
         }
-        let attempt = *inner.retry_attempts.get(&data_commitment).unwrap_or(&0);
+        let attempt = *inner.retry_attempts.get(&tx_id).unwrap_or(&0);
         if attempt >= MAX_RETRIES {
             return None;
         }
-        inner.retry_attempts.insert(data_commitment, attempt + 1);
-        inner.retry_scheduled.insert(data_commitment);
+        inner.retry_attempts.insert(tx_id, attempt + 1);
+        inner.retry_scheduled.insert(tx_id);
         Some(Duration::from_secs(1_u64 << attempt))
     }
 
-    pub(crate) fn mark_retry_dispatched(&self, data_commitment: DataCommitment) {
+    pub(crate) fn mark_retry_dispatched(&self, tx_id: H256) {
         self.inner
             .write()
             .expect("proof generation state lock poisoned")
             .retry_scheduled
-            .remove(&data_commitment);
+            .remove(&tx_id);
     }
 
-    pub(crate) fn clear_retries(&self, data_commitment: DataCommitment) {
+    pub(crate) fn clear_retries(&self, tx_id: H256) {
         let mut inner = self
             .inner
             .write()
             .expect("proof generation state lock poisoned");
-        inner.retry_attempts.remove(&data_commitment);
-        inner.retry_scheduled.remove(&data_commitment);
+        inner.retry_attempts.remove(&tx_id);
+        inner.retry_scheduled.remove(&tx_id);
     }
 }
 
 pub struct IngressProofGenerationLease {
     state: IngressProofGenerationState,
+    tx_id: H256,
     data_commitment: DataCommitment,
     chunk_start: u32,
     chunk_end: u32,
@@ -184,15 +183,15 @@ impl Drop for IngressProofGenerationLease {
                 .inner
                 .write()
                 .expect("proof generation state lock poisoned");
-            if let Some(active) = inner.active.get_mut(&self.data_commitment) {
+            if let Some(active) = inner.active.get_mut(&self.tx_id) {
                 active.retain(|range| *range != (self.chunk_start, self.chunk_end));
                 if active.is_empty() {
-                    inner.active.remove(&self.data_commitment);
+                    inner.active.remove(&self.tx_id);
                 }
             }
             let pending_check = inner
                 .pending_checks
-                .get_mut(&self.data_commitment)
+                .get_mut(&self.tx_id)
                 .is_some_and(|ranges| {
                     let before = ranges.len();
                     ranges.retain(|&(start, end)| {
@@ -202,10 +201,10 @@ impl Drop for IngressProofGenerationLease {
                 });
             if inner
                 .pending_checks
-                .get(&self.data_commitment)
+                .get(&self.tx_id)
                 .is_some_and(BTreeSet::is_empty)
             {
-                inner.pending_checks.remove(&self.data_commitment);
+                inner.pending_checks.remove(&self.tx_id);
             }
             (pending_check, inner.chunk_ingress_sender.clone())
         };
@@ -219,9 +218,12 @@ impl Drop for IngressProofGenerationLease {
             );
             return;
         };
-        if let Err(error) = sender.send_traced(
-            ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(vec![self.data_commitment]),
-        ) {
+        if let Err(error) =
+            sender.send_traced(ChunkIngressMessage::TryGenerateProofsForTxs(vec![(
+                self.tx_id,
+                self.data_commitment,
+            )]))
+        {
             warn!(
                 proof.data_commitment = ?self.data_commitment,
                 ?error,
@@ -303,12 +305,13 @@ impl ChunkIngressServiceInner {
         &self,
         ingress_proof: IngressProof,
     ) -> Result<bool, IngressProofError> {
-        self.handle_ingest_ingress_proof_with_before_park(ingress_proof, || {})
+        self.handle_ingest_ingress_proof_with_before_park(ingress_proof, None, || {})
     }
 
     fn handle_ingest_ingress_proof_with_before_park(
         &self,
         ingress_proof: IngressProof,
+        original_parked_at_height: Option<u64>,
         before_park: impl FnOnce(),
     ) -> Result<bool, IngressProofError> {
         // A foreign signed payload is invalid independently of whether its
@@ -320,20 +323,16 @@ impl ChunkIngressServiceInner {
         let data_commitment = ingress_proof
             .data_commitment(&geometry)
             .map_err(|_| IngressProofError::InvalidSignature)?;
-        let cached_data_root_exists = self
-            .irys_db
-            .view_cache_eyre(|tx| {
-                cached_data_root_by_commitment(tx, data_commitment).map(|row| row.is_some())
-            })
-            .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
-        if !cached_data_root_exists {
-            return Err(IngressProofError::DatabaseError(format!(
-                "Data root {data_commitment} is not known locally"
-            )));
+        let chunk_count = geometry
+            .chunk_count(ingress_proof.data_size)
+            .map_err(|_| IngressProofError::InvalidSignature)?;
+        if ingress_proof.chunk_start >= ingress_proof.chunk_end
+            || ingress_proof.chunk_end > chunk_count
+        {
+            return Err(IngressProofError::InvalidSignature);
         }
-
         let address = ingress_proof
-            .pre_validate(&data_commitment, &geometry)
+            .recover_signer()
             .map_err(|_| IngressProofError::InvalidSignature)?;
 
         // Reject proofs from addresses not staked or pending stake (spam protection)
@@ -364,12 +363,72 @@ impl ChunkIngressServiceInner {
             Err(IngressProofError::UnknownAnchor(_)) => None,
             Err(error) => return Err(error),
         };
-        let parked_at_height = self
-            .block_tree_read_guard
-            .latest_canonical_block_height()
-            .ok_or_else(|| {
-                IngressProofError::Other("unable to get canonical chain from block tree".to_owned())
-            })?;
+        let parked_at_height = match original_parked_at_height {
+            Some(height) => height,
+            None => self
+                .block_tree_read_guard
+                .latest_canonical_block_height()
+                .ok_or_else(|| {
+                    IngressProofError::Other(
+                        "unable to get canonical chain from block tree".to_owned(),
+                    )
+                })?,
+        };
+
+        let cached_data_root = self
+            .irys_db
+            .view_cache_eyre(|tx| cached_data_root_by_commitment(tx, data_commitment))
+            .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
+        if cached_data_root.as_ref().is_some_and(|cached| {
+            cached.data_tree_root != ingress_proof.data_tree_root
+                || cached.data_size != ingress_proof.data_size
+        }) {
+            return Err(IngressProofError::InvalidSignature);
+        }
+        if cached_data_root
+            .as_ref()
+            .is_none_or(|cached| !cached.txid_set.contains(&ingress_proof.tx_id))
+        {
+            let tx_id = ingress_proof.tx_id;
+            let proof_id = ingress_proof.id();
+            let proof_data_tree_root = ingress_proof.data_tree_root;
+            let proof_data_size = ingress_proof.data_size;
+            before_park();
+            let queued = self
+                .pending_ingress_proofs
+                .lock()
+                .expect("pending ingress proofs lock poisoned")
+                .put(
+                    ingress_proof,
+                    address,
+                    signer_cap,
+                    anchor_height,
+                    parked_at_height,
+                );
+            if !queued {
+                return Ok(false);
+            }
+            let known_after_park = self
+                .irys_db
+                .view_cache_eyre(|tx| {
+                    Ok(
+                        cached_data_root_by_commitment(tx, data_commitment)?.is_some_and(
+                            |cached| {
+                                cached.txid_set.contains(&tx_id)
+                                    && cached.data_tree_root == proof_data_tree_root
+                                    && cached.data_size == proof_data_size
+                            },
+                        ),
+                    )
+                })
+                .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
+            if known_after_park {
+                return self
+                    .process_pending_ingress_proofs_for_tx_result(tx_id, Some(proof_id))
+                    .unwrap_or(Ok(false));
+            }
+            return Ok(false);
+        }
 
         let canonical_anchor_height = crate::anchor_validation::get_anchor_height(
             &self.block_tree_read_guard,
@@ -538,16 +597,63 @@ impl ChunkIngressServiceInner {
             .expect("pending ingress proofs lock poisoned")
             .take_for_anchor(anchor, latest_height, anchor_expiry_depth);
         let mut requested_result = None;
-        for proof in pending {
+        for pending in pending {
+            let proof = pending.proof;
             let proof_id = proof.id();
             let proof_anchor = proof.anchor;
-            let result = self.handle_ingest_ingress_proof(proof);
+            let result = self.handle_ingest_ingress_proof_with_before_park(
+                proof,
+                Some(pending.parked_at_height),
+                || {},
+            );
             if result_for == Some(proof_id) {
                 requested_result = Some(result);
             } else if let Err(error) = result {
                 warn!(
                     proof.anchor = ?proof_anchor,
                     "Failed to ingest parked ingress proof after its anchor became known: {error:?}"
+                );
+            }
+        }
+        requested_result
+    }
+
+    pub(crate) fn process_pending_ingress_proofs_for_tx(&self, tx_id: H256) {
+        let _ = self.process_pending_ingress_proofs_for_tx_result(tx_id, None);
+    }
+
+    fn process_pending_ingress_proofs_for_tx_result(
+        &self,
+        tx_id: H256,
+        result_for: Option<H256>,
+    ) -> Option<Result<bool, IngressProofError>> {
+        let latest_height = self.block_tree_read_guard.latest_canonical_block_height()?;
+        let anchor_expiry_depth = u64::from(
+            self.config
+                .consensus
+                .mempool
+                .ingress_proof_anchor_expiry_depth,
+        );
+        let pending = self
+            .pending_ingress_proofs
+            .lock()
+            .expect("pending ingress proofs lock poisoned")
+            .take_for_tx(tx_id, latest_height, anchor_expiry_depth);
+        let mut requested_result = None;
+        for pending in pending {
+            let proof_id = pending.proof.id();
+            let result = self.handle_ingest_ingress_proof_with_before_park(
+                pending.proof,
+                Some(pending.parked_at_height),
+                || {},
+            );
+            if result_for == Some(proof_id) {
+                requested_result = Some(result);
+            } else if let Err(error) = result {
+                warn!(
+                    ?tx_id,
+                    ?error,
+                    "Failed to ingest parked ingress proof after tx arrival"
                 );
             }
         }
@@ -723,6 +829,7 @@ pub fn generate_and_store_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     config: &Config,
+    tx_id: H256,
     data_commitment: DataCommitment,
     chunk_start: u32,
     chunk_end: u32,
@@ -733,7 +840,7 @@ pub fn generate_and_store_ingress_proof(
     // Resolve readiness before taking the exclusion lease. A caller holding
     // the lease with an incomplete snapshot could otherwise race the final
     // leaf writer, causing that writer to drop its only generation wake-up.
-    let leaves = load_complete_ingress_leaves(
+    let leaves = load_complete_ingress_chunk_roots(
         db,
         data_commitment,
         config.irys_signer().address(),
@@ -742,36 +849,48 @@ pub fn generate_and_store_ingress_proof(
         config.consensus.chunk_size,
     )?;
     let generation_lease = generation_state
-        .try_acquire(data_commitment, chunk_start, chunk_end)
+        .try_acquire(tx_id, data_commitment, chunk_start, chunk_end)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
-    generate_and_store_ingress_proof_from_leaves(
+    generate_and_store_ingress_proof_from_chunk_roots(
         block_tree_guard,
         db,
         config,
+        tx_id,
         data_commitment,
         chunk_start,
         chunk_end,
         anchor_hint,
+        None,
         leaves,
         gossip_sender,
         generation_lease,
+        || {},
+        || {
+            let tree = block_tree_guard.read();
+            let latest = tree.get_latest_canonical_entry();
+            Ok((latest.block_hash(), latest.height()))
+        },
     )
 }
 
 /// Generates a proof from a leaf sequence already verified by the readiness
 /// check while holding the range's generation lease. This keeps the hot ingress
 /// path to one ordered leaf walk.
-pub(crate) fn generate_and_store_ingress_proof_from_leaves(
+pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     config: &Config,
+    tx_id: H256,
     data_commitment: DataCommitment,
     chunk_start: u32,
     chunk_end: u32,
     anchor_hint: Option<H256>,
-    leaves: Vec<IngressMerkleLeaf>,
+    copied_root: Option<irys_types::IngressRoot>,
+    chunk_roots: Vec<H256>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_lease: IngressProofGenerationLease,
+    after_fold: impl FnOnce(),
+    signing_snapshot: impl FnOnce() -> Result<(H256, u64), IngressProofGenerationError>,
 ) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
     let _generation_lease = generation_lease;
     let signer: IrysSigner = config.irys_signer();
@@ -784,42 +903,32 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
 
     let chain_id = config.consensus.chain_id;
 
-    // Pick anchor: hint or latest canonical block
-    let (latest_anchor, latest_height) = {
-        let block_tree = block_tree_guard.read();
-        let latest_entry = block_tree.get_latest_canonical_entry();
-        (latest_entry.block_hash(), latest_entry.height())
-    };
     let anchor_expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
-    let anchor = anchor_hint.unwrap_or(latest_anchor);
-    crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, false)
-        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
-        .ok_or_else(|| {
-            IngressProofGenerationError::GenerationFailed(format!(
-                "unable to resolve ingress proof anchor {anchor}"
-            ))
-        })?;
-    let new_anchor_height =
-        crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true)
-            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
     let (proof, store_outcome) = super::chunks::generate_ingress_proof(
         db.clone(),
+        tx_id,
         data_commitment,
-        leaves,
+        chunk_roots,
+        copied_root,
         chunk_start,
         chunk_end,
         signer,
         chain_id,
-        anchor,
-        new_anchor_height,
-        latest_height.saturating_sub(anchor_expiry_depth),
-        anchor_expiry_depth / 2,
+        anchor_hint,
+        anchor_expiry_depth,
         |stored_anchor| {
             crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
         },
+        after_fold,
+        || signing_snapshot().map_err(eyre::Report::new),
     )
-    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+    .map_err(
+        |error| match error.downcast::<IngressProofGenerationError>() {
+            Ok(error) => error,
+            Err(error) => IngressProofGenerationError::GenerationFailed(error.to_string()),
+        },
+    )?;
 
     if matches!(store_outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
         gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
@@ -831,40 +940,42 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     config: &Config,
+    storage_modules: &StorageModulesReadGuard,
     proof: &IngressProof,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
 ) -> Result<Option<(IngressProof, StoreOutcome)>, IngressProofGenerationError> {
     let signer = config.irys_signer();
-    if !block_tree_guard
-        .read()
-        .canonical_epoch_snapshot()
-        .is_staked(signer.address())
-    {
-        return Err(IngressProofGenerationError::NodeNotStaked);
-    }
     let geometry = config.data_tree_geometry();
     let data_commitment = proof
         .data_commitment(&geometry)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     let _lease = generation_state
-        .try_acquire(data_commitment, proof.chunk_start, proof.chunk_end)
+        .try_acquire(
+            proof.tx_id,
+            data_commitment,
+            proof.chunk_start,
+            proof.chunk_end,
+        )
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
-    let (latest_anchor, latest_height) = {
-        let tree = block_tree_guard.read();
-        let latest = tree.get_latest_canonical_entry();
-        (latest.block_hash(), latest.height())
-    };
+    let (_, _, latest_anchor, latest_height) = super::chunks::revalidate_upload_range(
+        block_tree_guard,
+        db,
+        config,
+        storage_modules,
+        proof.tx_id,
+        data_commitment,
+        proof.data_tree_root,
+        proof.data_size,
+        proof.chunk_start,
+        proof.chunk_end,
+    )?;
     let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
     let minimum = latest_height.saturating_sub(expiry);
     let margin = expiry / 2;
     let own = db
         .view_cache_eyre(|tx| {
-            irys_database::ingress_proofs_by_commitment_signer(
-                tx,
-                data_commitment,
-                signer.address(),
-            )
+            irys_database::ingress_proofs_by_tx_signer(tx, proof.tx_id, signer.address())
         })
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     for compact in own {
@@ -937,17 +1048,17 @@ pub fn gossip_ingress_proof(
 
 /// Loads the exact gap-free compact leaf sequence for a confirmed data root.
 /// This is the sole database scan used by proof generation.
-pub fn load_complete_ingress_leaves(
+pub fn load_complete_ingress_chunk_roots(
     db: &DatabaseProvider,
     data_commitment: DataCommitment,
     address: irys_types::IrysAddress,
     chunk_start: u32,
     chunk_end: u32,
     chunk_size: u64,
-) -> Result<Vec<IngressMerkleLeaf>, IngressProofGenerationError> {
+) -> Result<Vec<H256>, IngressProofGenerationError> {
     let data_size = cached_data_size(db, data_commitment, chunk_size)?;
     db.view_cache_eyre(|tx| {
-        complete_ingress_leaves_in_range(
+        complete_ingress_chunk_roots_in_range(
             tx.inner(),
             data_commitment,
             address,
@@ -959,6 +1070,12 @@ pub fn load_complete_ingress_leaves(
     })
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
     .ok_or(IngressProofGenerationError::IncompleteLeaves)
+    .map(|roots| {
+        roots
+            .into_iter()
+            .map(|root| root.signer_chunk_root)
+            .collect()
+    })
 }
 
 /// The cached commitment's `data_size`, checked for a valid chunk count.
@@ -984,28 +1101,33 @@ mod generation_state_tests {
     fn generation_lease_is_atomic_and_released_on_drop() {
         let state = IngressProofGenerationState::default();
         let data_commitment = H256::random();
+        let tx_id = H256::random();
 
         let lease = state
-            .try_acquire(DataCommitment(data_commitment), 0, 8)
+            .try_acquire(tx_id, DataCommitment(data_commitment), 0, 8)
             .expect("first acquisition");
-        assert!(state.is_generating(DataCommitment(data_commitment), 0, 8));
+        assert!(state.is_generating(tx_id, 0, 8));
         assert!(
             state
-                .try_acquire(DataCommitment(data_commitment), 4, 8)
+                .try_acquire(tx_id, DataCommitment(data_commitment), 4, 8)
                 .is_none()
         );
         let second_range = state
-            .try_acquire(DataCommitment(data_commitment), 8, 12)
+            .try_acquire(tx_id, DataCommitment(data_commitment), 8, 12)
             .expect("an adjacent range has a distinct lease");
+        let other_tx = state
+            .try_acquire(H256::random(), DataCommitment(data_commitment), 4, 8)
+            .expect("another transaction has an independent lease");
 
         drop(lease);
-        assert!(!state.is_generating(DataCommitment(data_commitment), 0, 8));
+        assert!(!state.is_generating(tx_id, 0, 8));
         assert!(
             state
-                .try_acquire(DataCommitment(data_commitment), 4, 8)
+                .try_acquire(tx_id, DataCommitment(data_commitment), 4, 8)
                 .is_some()
         );
         drop(second_range);
+        drop(other_tx);
     }
 
     #[test]
@@ -1013,13 +1135,14 @@ mod generation_state_tests {
         let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
         let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
         let data_commitment = DataCommitment(H256::random());
+        let tx_id = H256::random();
 
         let lease = state
-            .try_acquire(data_commitment, 0, 8)
+            .try_acquire(tx_id, data_commitment, 0, 8)
             .expect("first acquisition");
         assert!(
             state
-                .try_acquire_or_record_pending_check(data_commitment, 4, 8)
+                .try_acquire_or_record_pending_check(tx_id, data_commitment, 4, 8)
                 .is_none()
         );
         drop(lease);
@@ -1031,8 +1154,8 @@ mod generation_state_tests {
             .into_parts();
         assert!(matches!(
             message,
-            ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(commitments)
-                if commitments == vec![data_commitment]
+            ChunkIngressMessage::TryGenerateProofsForTxs(transactions)
+                if transactions == vec![(tx_id, data_commitment)]
         ));
         assert!(
             receivers.chunk_ingress.try_recv().is_err(),
@@ -1045,18 +1168,19 @@ mod generation_state_tests {
         let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
         let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
         let data_commitment = DataCommitment(H256::random());
+        let tx_id = H256::random();
         let lease = state
-            .try_acquire(data_commitment, 0, 8)
+            .try_acquire(tx_id, data_commitment, 0, 8)
             .expect("first acquisition");
         for _ in 0..3 {
             assert!(
                 state
-                    .try_acquire_or_record_pending_check(data_commitment, 2, 6)
+                    .try_acquire_or_record_pending_check(tx_id, data_commitment, 2, 6)
                     .is_none()
             );
         }
         assert_eq!(
-            state.inner.read().expect("state lock").pending_checks[&data_commitment].len(),
+            state.inner.read().expect("state lock").pending_checks[&tx_id].len(),
             1
         );
         drop(lease);
@@ -1072,10 +1196,11 @@ mod generation_state_tests {
         let (senders, mut receivers) = crate::test_helpers::build_test_service_senders();
         let state = IngressProofGenerationState::new(senders.chunk_ingress.clone());
         let data_commitment = DataCommitment(H256::random());
+        let tx_id = H256::random();
 
         drop(
             state
-                .try_acquire_or_record_pending_check(data_commitment, 0, 8)
+                .try_acquire_or_record_pending_check(tx_id, data_commitment, 0, 8)
                 .expect("uncontended acquisition"),
         );
 
@@ -1085,37 +1210,23 @@ mod generation_state_tests {
     #[test]
     fn generation_retries_are_bounded_and_coalesced() {
         let state = IngressProofGenerationState::default();
-        let data_commitment = H256::random();
+        let tx_id = H256::random();
 
-        assert_eq!(
-            state.reserve_retry(DataCommitment(data_commitment)),
-            Some(Duration::from_secs(1))
-        );
-        assert_eq!(
-            state.reserve_retry(DataCommitment(data_commitment)),
-            None,
-            "one retry at a time"
-        );
+        assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(1)));
+        assert_eq!(state.reserve_retry(tx_id), None, "one retry at a time");
 
         for expected_secs in [2, 4, 8, 16, 32] {
-            state.mark_retry_dispatched(DataCommitment(data_commitment));
+            state.mark_retry_dispatched(tx_id);
             assert_eq!(
-                state.reserve_retry(DataCommitment(data_commitment)),
+                state.reserve_retry(tx_id),
                 Some(Duration::from_secs(expected_secs))
             );
         }
-        state.mark_retry_dispatched(DataCommitment(data_commitment));
-        assert_eq!(
-            state.reserve_retry(DataCommitment(data_commitment)),
-            None,
-            "retry cap"
-        );
+        state.mark_retry_dispatched(tx_id);
+        assert_eq!(state.reserve_retry(tx_id), None, "retry cap");
 
-        state.clear_retries(DataCommitment(data_commitment));
-        assert_eq!(
-            state.reserve_retry(DataCommitment(data_commitment)),
-            Some(Duration::from_secs(1))
-        );
+        state.clear_retries(tx_id);
+        assert_eq!(state.reserve_retry(tx_id), Some(Duration::from_secs(1)));
     }
 }
 
@@ -1144,11 +1255,12 @@ mod unknown_anchor_tests {
     fn dummy_proof(anchor: H256) -> IngressProof {
         IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::default(),
+            tx_id: H256::zero(),
             data_tree_root: irys_types::DataTreeRoot(H256::zero()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::zero(),
+            ingress_root: irys_types::IngressRoot(H256::zero()),
             chain_id: 0,
             anchor,
         })
@@ -1193,11 +1305,12 @@ mod unknown_anchor_tests {
     ) -> IngressProof {
         let mut proof = IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::default(),
+            tx_id: data_tree_root.0,
             data_tree_root,
             data_size,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::random(),
+            ingress_root: irys_types::IngressRoot(H256::random()),
             chain_id,
             anchor,
         });
@@ -1207,7 +1320,7 @@ mod unknown_anchor_tests {
 
     #[test]
     fn ingest_rejects_foreign_chain_ingress_proof_without_storage_or_gossip() {
-        use irys_database::{cache_data_root, ingress_proofs_by_commitment};
+        use irys_database::{cache_data_root, ingress_proofs_by_tx};
         use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
 
         let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
@@ -1238,22 +1351,17 @@ mod unknown_anchor_tests {
         let same_chain_root = H256::repeat_byte(2);
         // The cache row and the proof share the commitment of (tree root, size).
         // A raw tree-root hash is not that key.
-        let mut commitments = Vec::new();
         db.update_cache_eyre(|tx| {
             for data_root in [foreign_root, same_chain_root] {
                 let mut header = DataTransactionHeader::new(&config.consensus);
+                header.id = data_root;
                 header.data_tree_root = DataTreeRoot(data_root);
                 header.data_size = 1;
-                commitments.push(header.data_commitment(&geometry));
                 cache_data_root(tx, &header, None, &geometry)?;
             }
             Ok(())
         })
         .unwrap();
-        let [foreign_commitment, same_chain_commitment] = commitments[..] else {
-            panic!("two cached commitments");
-        };
-
         let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
         let inner = ChunkIngressServiceInner {
             block_tree_read_guard,
@@ -1298,7 +1406,7 @@ mod unknown_anchor_tests {
             Err(IngressProofError::InvalidSignature)
         );
         let stored_foreign = db
-            .view_cache_eyre(|tx| ingress_proofs_by_commitment(tx, foreign_commitment))
+            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, foreign_root))
             .unwrap();
         assert!(stored_foreign.is_empty());
         assert!(receivers.gossip_broadcast.try_recv().is_err());
@@ -1314,7 +1422,7 @@ mod unknown_anchor_tests {
             .handle_ingest_ingress_proof(same_chain.clone())
             .expect("same-chain proof keeps the existing ingest behavior");
         let stored_same_chain = db
-            .view_cache_eyre(|tx| ingress_proofs_by_commitment(tx, same_chain_commitment))
+            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, same_chain_root))
             .unwrap();
         assert_eq!(stored_same_chain.len(), 1);
         assert_eq!(stored_same_chain[0].1.proof, same_chain);
@@ -1510,11 +1618,12 @@ mod ingest_tests {
     ) -> IngressProof {
         generate_ingress_proof_from_root(
             signer,
+            data_tree_root.0,
             data_tree_root,
             data_size,
             chunk_start,
             chunk_end,
-            ingress_root,
+            irys_types::IngressRoot(ingress_root),
             chain_id,
             anchor,
         )
@@ -1533,6 +1642,7 @@ mod ingest_tests {
                     CachedDataRoot {
                         data_size: proof.data_size,
                         data_tree_root: proof.data_tree_root,
+                        txid_set: vec![proof.tx_id],
                         ..Default::default()
                     },
                 )?;
@@ -1547,20 +1657,26 @@ mod ingest_tests {
         data_commitment: DataCommitment,
         signer: &IrysSigner,
     ) -> Vec<IngressProof> {
+        let tx_id = inner
+            .irys_db
+            .view_cache_eyre(|tx| {
+                Ok(tx
+                    .get::<CachedDataRoots>(data_commitment)?
+                    .expect("cached data root")
+                    .txid_set[0])
+            })
+            .expect("read cached tx id");
         inner
             .irys_db
             .view_cache_eyre(|tx| {
-                irys_database::ingress_proofs_by_commitment_signer(
-                    tx,
-                    data_commitment,
-                    signer.address(),
+                irys_database::ingress_proofs_by_tx_signer(tx, tx_id, signer.address()).map(
+                    |proofs| {
+                        proofs
+                            .into_iter()
+                            .map(|proof| proof.proof.clone())
+                            .collect()
+                    },
                 )
-                .map(|proofs| {
-                    proofs
-                        .into_iter()
-                        .map(|proof| proof.proof.clone())
-                        .collect()
-                })
             })
             .expect("read stored ingress proofs")
     }
@@ -1887,7 +2003,7 @@ mod ingest_tests {
         let data_commitment = cache_data_root(&inner, &proof);
 
         assert_eq!(
-            inner.handle_ingest_ingress_proof_with_before_park(proof.clone(), || {
+            inner.handle_ingest_ingress_proof_with_before_park(proof.clone(), None, || {
                 reorg_to_side_chain(&inner, &side_chain_block);
             }),
             Ok(true)
@@ -1942,7 +2058,7 @@ mod ingest_tests {
             64,
             0,
             2,
-            old_proof.proof,
+            old_proof.ingress_root.0,
             inner.config.consensus.chain_id,
             side_chain_block.block_hash,
         );
@@ -2034,7 +2150,7 @@ mod ingest_tests {
             64,
             0,
             2,
-            first.proof,
+            first.ingress_root.0,
             inner.config.consensus.chain_id,
             tip.block_hash,
         );
@@ -2257,7 +2373,7 @@ mod ingest_tests {
     }
 
     #[test]
-    fn ingest_requires_a_cached_data_root_before_signature_validation() {
+    fn ingest_validates_the_signature_before_parking_for_a_cached_data_root() {
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("ingress-proof-cache-row")
             .build();
@@ -2275,14 +2391,9 @@ mod ingest_tests {
         );
         proof.signature = Default::default();
 
-        let data_commitment = proof
-            .data_commitment(&inner.config.data_tree_geometry())
-            .expect("derive unknown data commitment");
         assert_eq!(
             inner.handle_ingest_ingress_proof(proof),
-            Err(IngressProofError::DatabaseError(format!(
-                "Data root {data_commitment} is not known locally"
-            )))
+            Err(IngressProofError::InvalidSignature)
         );
         assert!(receivers.gossip_broadcast.try_recv().is_err());
     }

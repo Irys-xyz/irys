@@ -311,6 +311,7 @@ pub async fn heavy_block_perm_fee_refund_for_promoted_tx_gets_rejected() -> eyre
                         txs: vec![],
                         proofs: None,
                         submit_start_offsets: vec![],
+                        recovered_signers: vec![],
                     },
                     aggregated_miner_fees: LedgerExpiryBalanceDelta {
                         reward_balance_increment: BTreeMap::new(),

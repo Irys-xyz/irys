@@ -4,6 +4,8 @@
 
 use crate::utils::{BlockValidationOutcome, IrysNodeTest, solution_context};
 use crate::validation::send_block_and_read_state;
+use irys_actors::block_validation::{PreValidationError, ValidationError};
+use irys_actors::ingress_proof_coverage::CoverageRuleError;
 use irys_actors::{
     BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
     block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
@@ -53,6 +55,13 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
                     txs: vec![self.data_tx.clone()],
                     proofs: Some(self.proofs.clone()),
                     submit_start_offsets: vec![0],
+                    recovered_signers: vec![
+                        self.proofs
+                            .0
+                            .iter()
+                            .map(|proof| proof.recover_signer().expect("valid test proof"))
+                            .collect(),
+                    ],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -134,6 +143,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     let anchor = genesis_node.get_anchor().await?;
     let manual_proof = generate_ingress_proof(
         &genesis_signer,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,
@@ -146,6 +156,23 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
         anchor,
     )?;
     let proofs_list = IngressProofsList(vec![manual_proof]);
+    let mut older_tx = tx.clone();
+    older_tx.header.prefix_hash = irys_types::H256::repeat_byte(0xa5);
+    let older_tx = test_signer.sign_transaction(older_tx)?;
+    let older_proof = generate_ingress_proof(
+        &genesis_signer,
+        older_tx.header.id,
+        older_tx.header.data_tree_root,
+        older_tx.header.data_size,
+        0,
+        genesis_config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(older_tx.header.data_size)?,
+        chunks.iter().map(|c| Ok(c.as_slice())),
+        genesis_config.consensus_config().chain_id,
+        anchor,
+    )?;
 
     // 6. Build the same-block promotion strategy
     let strategy = SameBlockPromotionStrategy {
@@ -177,6 +204,26 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
             .contains(&tx.header.id),
         "Block publish ledger should contain the transaction"
     );
+
+    let mut wrong_header = (**block.header()).clone();
+    wrong_header.data_ledgers[DataLedger::Publish].proofs =
+        Some(IngressProofsList(vec![older_proof]));
+    genesis_config
+        .signer()
+        .sign_block_header(&mut wrong_header)?;
+    let mut wrong_body = block.to_block_body();
+    wrong_body.block_hash = wrong_header.block_hash;
+    let wrong_block = std::sync::Arc::new(irys_types::SealedBlock::new(wrong_header, wrong_body)?);
+    let wrong_outcome = send_block_and_read_state(&peer_node.node_ctx, wrong_block, false).await?;
+    assert!(matches!(
+        wrong_outcome,
+        BlockValidationOutcome::Discarded(ValidationError::PreValidation(
+            PreValidationError::IngressProofCoverageRule {
+                rule: CoverageRuleError::ProofForAnotherTransaction { .. },
+                ..
+            }
+        ))
+    ));
 
     // 8. Send block to peer node for full validation — this is the core assertion.
     //    The peer has never seen this tx before; it validates entirely from the block.
@@ -304,10 +351,10 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         .await?;
 
     let proof_anchor = genesis_node.get_anchor().await?;
-    let geometry = config.consensus_config().data_tree_geometry()?;
     let chain_id = config.consensus_config().chain_id;
     let first_proof = generate_ingress_proof(
         &signer,
+        target_tx.header.id,
         target_tx.header.data_tree_root,
         target_tx.header.data_size,
         0,
@@ -318,6 +365,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
     )?;
     let second_proof = generate_ingress_proof(
         &signer,
+        target_tx.header.id,
         target_tx.header.data_tree_root,
         target_tx.header.data_size,
         6,
@@ -329,7 +377,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
     genesis_node.node_ctx.db.update_cache_eyre(|tx| {
         for proof in [&first_proof, &second_proof] {
             tx.put::<IngressProofs>(
-                proof.data_commitment(&geometry)?,
+                proof.tx_id,
                 CompactCachedIngressProof(CachedIngressProof {
                     address: signer.address(),
                     proof: proof.clone(),

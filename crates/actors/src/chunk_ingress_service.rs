@@ -25,8 +25,8 @@ use irys_database::{db::DatabaseProviderCacheExt as _, get_cache_size, tables::C
 use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::ingress::IngressProof;
 use irys_types::{
-    BlockHash, ChunkKey, Config, DataCommitment, IrysAddress, SendTraced as _, TokioServiceHandle,
-    Traced, TxChunkOffset, chunk::UnpackedChunk,
+    BlockHash, ChunkKey, Config, DataCommitment, H256, IrysAddress, SendTraced as _,
+    TokioServiceHandle, Traced, TxChunkOffset, chunk::UnpackedChunk,
 };
 use lru::LruCache;
 use pending_ingress_proofs::PendingIngressProofs;
@@ -104,12 +104,13 @@ pub enum ChunkIngressMessage {
     /// Process pending chunks for a data root after its TX header was ingested.
     /// Sent by the mempool when a data TX is successfully validated.
     ProcessPendingChunks(DataCommitment),
-    /// Try to generate ingress proofs for data roots just confirmed in a block's
-    /// submit ledger. Sent by the mempool service after block confirmation.
-    TryGenerateProofsForConfirmedRoots(Vec<DataCommitment>),
+    /// Try to generate ingress proofs for transactions whose data is cached.
+    TryGenerateProofsForTxs(Vec<(H256, DataCommitment)>),
     /// Retry ingress proofs parked because their anchor was not canonical.
     /// Sent after prevalidation, confirmation, and canonical reorg events.
     ProcessPendingIngressProofs(BlockHash),
+    /// Retry ingress proofs parked before their named transaction was cached.
+    ProcessPendingIngressProofsForTx(H256),
 }
 
 impl ChunkIngressMessage {
@@ -119,8 +120,9 @@ impl ChunkIngressMessage {
             Self::IngestChunk(..) => "IngestChunk",
             Self::IngestIngressProof(_, _) => "IngestIngressProof",
             Self::ProcessPendingChunks(_) => "ProcessPendingChunks",
-            Self::TryGenerateProofsForConfirmedRoots(_) => "TryGenerateProofsForConfirmedRoots",
+            Self::TryGenerateProofsForTxs(_) => "TryGenerateProofsForTxs",
             Self::ProcessPendingIngressProofs(_) => "ProcessPendingIngressProofs",
+            Self::ProcessPendingIngressProofsForTx(_) => "ProcessPendingIngressProofsForTx",
         }
     }
 
@@ -130,7 +132,7 @@ impl ChunkIngressMessage {
     /// instead. Their emit sites
     /// (`mempool_service::data_txs::postprocess_data_ingress` for
     /// `ProcessPendingChunks`, `mempool_service::lifecycle::handle_block_confirmed`
-    /// for `TryGenerateProofsForConfirmedRoots` /
+    /// for `TryGenerateProofsForTxs` /
     /// `ProcessPendingIngressProofs`, and `block_tree_service::on_block_prevalidated`
     /// for `ProcessPendingIngressProofs`) send each message once, without
     /// retry, so dropping one strands that work. Data sync and gossip send
@@ -141,8 +143,9 @@ impl ChunkIngressMessage {
             Self::IngestChunk(_, reply, ..) => reply.is_some(),
             Self::IngestIngressProof(_, _) => true,
             Self::ProcessPendingChunks(_)
-            | Self::TryGenerateProofsForConfirmedRoots(_)
-            | Self::ProcessPendingIngressProofs(_) => false,
+            | Self::TryGenerateProofsForTxs(_)
+            | Self::ProcessPendingIngressProofs(_)
+            | Self::ProcessPendingIngressProofsForTx(_) => false,
         }
     }
 }
@@ -209,7 +212,7 @@ pub(crate) struct ChunkIngressServiceInner {
     pub(crate) irys_db: DatabaseProvider,
     pub(crate) message_handler_semaphore: Arc<Semaphore>,
     /// Reserved lane for control-plane messages (`IngestIngressProof`,
-    /// `ProcessPendingChunks`, `TryGenerateProofsForConfirmedRoots`,
+    /// `ProcessPendingChunks`, `TryGenerateProofsForTxs`,
     /// `ProcessPendingIngressProofs`). Chunk floods saturate
     /// `message_handler_semaphore` but cannot starve the control plane.
     pub(crate) control_plane_semaphore: Arc<Semaphore>,
@@ -252,8 +255,9 @@ impl ChunkIngressServiceInner {
             ChunkIngressMessage::IngestChunk(..) => self.message_handler_semaphore.clone(),
             ChunkIngressMessage::IngestIngressProof(..)
             | ChunkIngressMessage::ProcessPendingChunks(..)
-            | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(..)
-            | ChunkIngressMessage::ProcessPendingIngressProofs(..) => {
+            | ChunkIngressMessage::TryGenerateProofsForTxs(..)
+            | ChunkIngressMessage::ProcessPendingIngressProofs(..)
+            | ChunkIngressMessage::ProcessPendingIngressProofsForTx(..) => {
                 self.control_plane_semaphore.clone()
             }
         }
@@ -308,11 +312,10 @@ impl ChunkIngressServiceInner {
             ChunkIngressMessage::ProcessPendingChunks(data_commitment) => {
                 self.process_pending_chunks_for_root(data_commitment).await;
             }
-            ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(data_commitments) => {
-                let chunk_size = self.config.consensus.chunk_size;
-                for data_commitment in data_commitments {
+            ChunkIngressMessage::TryGenerateProofsForTxs(transactions) => {
+                for (tx_id, data_commitment) in transactions {
                     if let Err(e) =
-                        self.try_generate_ingress_proof_for_root(data_commitment, chunk_size, None)
+                        self.try_generate_ingress_proof_for_root(data_commitment, None, Some(tx_id))
                     {
                         warn!(
                             ?data_commitment,
@@ -323,6 +326,9 @@ impl ChunkIngressServiceInner {
             }
             ChunkIngressMessage::ProcessPendingIngressProofs(anchor) => {
                 self.process_pending_ingress_proofs(anchor);
+            }
+            ChunkIngressMessage::ProcessPendingIngressProofsForTx(tx_id) => {
+                self.process_pending_ingress_proofs_for_tx(tx_id);
             }
         }
     }
@@ -457,7 +463,7 @@ impl ChunkIngressService {
                 let backfill_db = irys_db.clone();
                 let retry_roots = match handle_for_inner
                     .spawn_blocking(move || {
-                        irys_database::backfill_cached_ingress_data_hashes(
+                        irys_database::backfill_cached_ingress_chunk_roots(
                             &backfill_db,
                             ingress_address,
                             &ingress_geometry,
@@ -518,11 +524,10 @@ impl ChunkIngressService {
                 let retry_inner = Arc::clone(&service.inner);
                 if let Err(error) = handle_for_inner
                     .spawn_blocking(move || {
-                        let chunk_size = retry_inner.config.consensus.chunk_size;
                         for data_commitment in retry_roots {
                             if let Err(error) = retry_inner.try_generate_ingress_proof_for_root(
                                 data_commitment,
-                                chunk_size,
+                                None,
                                 None,
                             ) {
                                 warn!(
@@ -663,7 +668,7 @@ impl ChunkIngressService {
                                         NoPermitAction::Park => {
                                             // Control-plane fire-and-forget
                                             // (`ProcessPendingChunks`,
-                                            // `TryGenerateProofsForConfirmedRoots`,
+                                            // `TryGenerateProofsForTxs`,
                                             // `ProcessPendingIngressProofs`)
                                             // has no upstream re-fire. Park
                                             // rather than drop.
@@ -850,8 +855,9 @@ impl ChunkIngressService {
             // No response channel — nothing to notify.
             ChunkIngressMessage::IngestChunk(_, None, ..)
             | ChunkIngressMessage::ProcessPendingChunks(_)
-            | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(_)
-            | ChunkIngressMessage::ProcessPendingIngressProofs(_) => {}
+            | ChunkIngressMessage::TryGenerateProofsForTxs(_)
+            | ChunkIngressMessage::ProcessPendingIngressProofs(_)
+            | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
         }
     }
 
@@ -881,8 +887,9 @@ impl ChunkIngressService {
             // production (the recv loop parks for them instead), but the
             // helper must remain total for tests and future callers.
             ChunkIngressMessage::ProcessPendingChunks(_)
-            | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(_)
-            | ChunkIngressMessage::ProcessPendingIngressProofs(_) => {}
+            | ChunkIngressMessage::TryGenerateProofsForTxs(_)
+            | ChunkIngressMessage::ProcessPendingIngressProofs(_)
+            | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
         }
     }
 }
@@ -906,11 +913,12 @@ mod overload_helpers_tests {
     fn dummy_ingress_proof() -> IngressProof {
         IngressProof::V2(irys_types::ingress::IngressProofV2 {
             signature: IrysSignature::default(),
+            tx_id: H256::zero(),
             data_tree_root: DataTreeRoot(H256::zero()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::zero(),
+            ingress_root: irys_types::IngressRoot(H256::zero()),
             chain_id: 0,
             anchor: H256::zero(),
         })
@@ -1003,8 +1011,9 @@ mod overload_helpers_tests {
         );
 
         assert!(
-            !ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(vec![DataCommitment(
-                H256::from([2_u8; 32])
+            !ChunkIngressMessage::TryGenerateProofsForTxs(vec![(
+                H256::from([3_u8; 32]),
+                DataCommitment(H256::from([2_u8; 32])),
             )])
             .has_reply_channel()
         );

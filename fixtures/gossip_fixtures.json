@@ -713,8 +713,9 @@
       "chunkStart": 1,
       "dataSize": 262145,
       "dataTreeRoot": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
-      "proof": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
+      "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
       "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
+      "txId": "FsA2VFTF6cLqgv2exim91anphwHHAz3PvmdMpcroNHxX",
       "version": 2
     }
   },
@@ -1120,8 +1121,9 @@
       "chunkStart": 1,
       "dataSize": 262145,
       "dataTreeRoot": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
-      "proof": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
+      "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
       "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
+      "txId": "FsA2VFTF6cLqgv2exim91anphwHHAz3PvmdMpcroNHxX",
       "version": 2
     }
   },

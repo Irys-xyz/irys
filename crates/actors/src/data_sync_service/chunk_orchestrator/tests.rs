@@ -3065,11 +3065,12 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
         )?;
         let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
             signature: Default::default(),
+            tx_id: data_transaction.header.id,
             data_tree_root: data_transaction.header.data_tree_root,
             data_size: data_transaction.header.data_size,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::random(),
+            ingress_root: irys_types::IngressRoot(H256::random()),
             chain_id: config.consensus.chain_id,
             anchor: H256::zero(),
         });

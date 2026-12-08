@@ -37,12 +37,14 @@ use tracing::{Instrument as _, debug, info, trace, warn};
 fn decode_discovered_publish_groups<'a>(
     publish_ledger: &'a irys_types::DataTransactionLedger,
     publish_txs: &'a [DataTransactionHeader],
-    max_ingress_proofs_per_commitment: u16,
+    max_ingress_proofs_per_tx: u16,
+    geometry: &irys_data_tree::Geometry,
 ) -> Result<Vec<crate::ingress_proof_coverage::IngressProofGroup<'a>>, BlockDiscoveryError> {
     decode_publish_ingress_proof_groups(
         publish_ledger,
         publish_txs,
-        max_ingress_proofs_per_commitment,
+        geometry,
+        max_ingress_proofs_per_tx,
     )
     .map_err(BlockDiscoveryError::BlockValidationError)
 }
@@ -446,14 +448,36 @@ impl BlockDiscoveryServiceInner {
             return Err(BlockDiscoveryError::MissingTransactions(missing_txs));
         }
 
-        let max_ingress_proofs_per_commitment = config
+        let max_ingress_proofs_per_tx = config
             .consensus
             .hardforks
-            .max_ingress_proofs_per_commitment_at(new_block_header.timestamp_secs());
+            .max_ingress_proofs_per_tx_at(new_block_header.timestamp_secs());
+        let max_ingress_proofs_per_block = config
+            .consensus
+            .hardforks
+            .max_ingress_proofs_per_block_at(new_block_header.timestamp_secs());
+        let proof_count = publish_ledger
+            .proofs
+            .as_ref()
+            .map_or(0, |proofs| proofs.len());
+        if proof_count > usize::from(max_ingress_proofs_per_block) {
+            return Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::TooManyIngressProofs {
+                    max: max_ingress_proofs_per_block,
+                    got: proof_count,
+                },
+            ));
+        }
+        #[cfg(feature = "test-utils")]
+        DISCOVERY_POST_INGRESS_CAP_BLOCKS
+            .lock()
+            .unwrap()
+            .insert(block_hash);
         let decoded_ingress_proofs = decode_discovered_publish_groups(
             publish_ledger,
             publish_txs,
-            max_ingress_proofs_per_commitment,
+            max_ingress_proofs_per_tx,
+            &config.data_tree_geometry(),
         )?;
 
         let binding = new_block_header.get_data_ledger_tx_ids().map_err(|e| {
@@ -754,7 +778,7 @@ impl BlockDiscoveryServiceInner {
 
         // and for ingress proofs
         for group in &decoded_ingress_proofs {
-            let promotion_target_id = publish_txs[group.tx_indices[0]].id;
+            let promotion_target_id = publish_txs[group.tx_index].id;
             // Validate the anchors (bounded by the ingress-proof window)
             for proof in group.proofs {
                 if !anchor_valid_for(&proof.anchor, min_ingress_proof_anchor_height)? {
@@ -790,7 +814,13 @@ impl BlockDiscoveryServiceInner {
         .await;
 
         match validation_result {
-            Ok(()) => {
+            Ok(validated_ingress_signers) => {
+                let _ = self
+                    .service_senders
+                    .validation_service
+                    .send_traced(crate::validation_service::ValidationServiceMessage::StoreValidatedIngressSigners(
+                        validated_ingress_signers,
+                    ));
                 // Check if we've reached the end of an epoch and should finalize commitments
 
                 let (epoch_snapshot, mut parent_commitment_snapshot) = {
@@ -966,6 +996,19 @@ impl BlockDiscoveryServiceInner {
             }
         }
     }
+}
+
+#[cfg(feature = "test-utils")]
+static DISCOVERY_POST_INGRESS_CAP_BLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeSet<BlockHash>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(feature = "test-utils")]
+pub fn discovery_post_ingress_cap_work_seen(block_hash: BlockHash) -> bool {
+    DISCOVERY_POST_INGRESS_CAP_BLOCKS
+        .lock()
+        .unwrap()
+        .contains(&block_hash)
 }
 
 /// Query database for commitment transactions by IDs
@@ -1250,8 +1293,9 @@ mod data_tx_lookup_tests {
         tx
     }
 
-    fn discovery_test_proof(root: u8) -> IngressProof {
+    fn discovery_test_proof(tx_id: H256, root: u8) -> IngressProof {
         IngressProof::V2(IngressProofV2 {
+            tx_id,
             data_tree_root: DataTreeRoot(H256::repeat_byte(root)),
             data_size: 10,
             chunk_start: 0,
@@ -1269,11 +1313,17 @@ mod data_tx_lookup_tests {
             required_proof_count: Some(1),
             ..Default::default()
         };
-        let proof_a = discovery_test_proof(11);
-        let proof_b = discovery_test_proof(12);
+        let proof_a = discovery_test_proof(txs[0].id, 11);
+        let proof_b = discovery_test_proof(txs[1].id, 12);
+        let geometry = irys_types::data_tree::Geometry::TESTING;
 
         assert!(matches!(
-            decode_discovered_publish_groups(&ledger(vec![proof_a.clone(); 81]), &txs, 80),
+            decode_discovered_publish_groups(
+                &ledger(vec![proof_a.clone(); 81]),
+                &txs,
+                80,
+                &geometry
+            ),
             Err(BlockDiscoveryError::BlockValidationError(
                 PreValidationError::IngressProofCoverageRule {
                     rule: CoverageRuleError::GroupTooLarge { actual: 81, .. },
@@ -1286,6 +1336,7 @@ mod data_tx_lookup_tests {
                 &ledger(vec![proof_a.clone(), proof_b, proof_a]),
                 &txs,
                 80,
+                &geometry,
             ),
             Err(BlockDiscoveryError::BlockValidationError(
                 PreValidationError::IngressProofCoverageRule {
@@ -1296,9 +1347,10 @@ mod data_tx_lookup_tests {
         ));
         assert!(matches!(
             decode_discovered_publish_groups(
-                &ledger(vec![discovery_test_proof(13)]),
+                &ledger(vec![discovery_test_proof(txs[0].id, 13)]),
                 std::slice::from_ref(&txs[0]),
                 80,
+                &geometry,
             ),
             Err(BlockDiscoveryError::BlockValidationError(
                 PreValidationError::IngressProofCoverageRule {
@@ -1380,6 +1432,7 @@ mod data_tx_lookup_tests {
         let chunk_size = usize::try_from(config.consensus.chunk_size)?;
         let proof = generate_ingress_proof(
             &signer,
+            publish_tx.id,
             publish_tx.data_tree_root,
             publish_tx.data_size,
             0,

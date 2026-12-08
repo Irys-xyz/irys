@@ -1202,8 +1202,9 @@ fn spawn_test_chunk_ingress_consumer(
                     send_test_reply(Some(reply), Ok(true));
                 }
                 ChunkIngressMessage::ProcessPendingChunks(_)
-                | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(_)
-                | ChunkIngressMessage::ProcessPendingIngressProofs(_) => {}
+                | ChunkIngressMessage::TryGenerateProofsForTxs(_)
+                | ChunkIngressMessage::ProcessPendingIngressProofs(_)
+                | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
             }
         }
         drop(stalled);

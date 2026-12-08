@@ -78,6 +78,7 @@ async fn block_insufficient_fees_get_rejected() -> eyre::Result<()> {
                     txs: vec![],
                     proofs: None,
                     submit_start_offsets: vec![],
+                    recovered_signers: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -237,6 +238,7 @@ async fn block_insufficient_perm_fee_pre_validation_only() -> eyre::Result<()> {
                     txs: vec![],
                     proofs: None,
                     submit_start_offsets: vec![],
+                    recovered_signers: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -466,6 +468,13 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
                         txs: vec![self.data_tx.clone()],
                         proofs: Some(self.proofs.clone()),
                         submit_start_offsets: vec![0],
+                        recovered_signers: vec![
+                            self.proofs
+                                .0
+                                .iter()
+                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .collect(),
+                        ],
                     },
                     aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                     commitment_refund_events: vec![],
@@ -532,6 +541,7 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
             data_for_proof.chunks(chunk_size).map(Vec::from).collect();
         let manual_proof = irys_types::ingress::generate_ingress_proof(
             &genesis_signer,
+            tx.header.id,
             tx.header.data_tree_root,
             tx.header.data_size,
             0,

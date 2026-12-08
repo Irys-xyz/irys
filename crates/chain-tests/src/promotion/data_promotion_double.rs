@@ -360,11 +360,11 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         .unwrap()
         .unwrap()
         .into_iter()
-        .filter(|(commitment, _)| *commitment == shared_data_commitment)
+        .filter(|(tx_id, _)| *tx_id == txs[0].header.id)
         .count();
     assert!(
         reusable_proofs > 0,
-        "a stored proof for the shared commitment must be reusable by the later transaction"
+        "the later transaction must have its own stored proof"
     );
 
     // Mine a block to promote from submit to publish ledger

@@ -118,6 +118,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
     let proof_1a1 = generate_ingress_proof(
         &signer_a,
+        data_tx_1.id,
         data_tx_1.data_tree_root,
         data_tx_1.data_size,
         0,
@@ -128,6 +129,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     )?;
     let proof_1a2 = generate_ingress_proof(
         &signer_a,
+        data_tx_1.id,
         data_tx_1.data_tree_root,
         data_tx_1.data_size,
         0,
@@ -138,6 +140,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     )?;
     let proof_1b = generate_ingress_proof(
         &signer_b,
+        data_tx_1.id,
         data_tx_1.data_tree_root,
         data_tx_1.data_size,
         0,
@@ -175,10 +178,10 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         metadata: irys_types::DataTransactionMetadata::new(),
     })
     .sign(&signer_a)?;
-    let data_commitment_2 = data_tx_2.data_commitment(&geometry);
 
     let proof_2a = generate_ingress_proof(
         &signer_a,
+        data_tx_2.id,
         data_tx_2.data_tree_root,
         data_tx_2.data_size,
         0,
@@ -189,6 +192,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     )?;
     let proof_2b = generate_ingress_proof(
         &signer_b,
+        data_tx_2.id,
         data_tx_2.data_tree_root,
         data_tx_2.data_size,
         0,
@@ -235,7 +239,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 (&proof_1b, signer_b.address()),
             ] {
                 tx.put::<IngressProofs>(
-                    proof.data_commitment(&geometry)?,
+                    proof.tx_id,
                     CompactCachedIngressProof(CachedIngressProof {
                         address,
                         proof: proof.clone(),
@@ -261,13 +265,13 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             Ok(())
         })?;
         genesis_node.node_ctx.db.view_cache_eyre(|tx| {
-            let stored_1 = irys_database::ingress_proofs_by_commitment(tx, data_commitment_1)?;
+            let stored_1 = irys_database::ingress_proofs_by_tx(tx, data_tx_1.id)?;
             assert_eq!(
                 stored_1.len(),
                 3,
                 "expected 3 ingress proofs for data_root_1"
             );
-            let stored_2 = irys_database::ingress_proofs_by_commitment(tx, data_commitment_2)?;
+            let stored_2 = irys_database::ingress_proofs_by_tx(tx, data_tx_2.id)?;
             assert_eq!(
                 stored_2.len(),
                 2,
@@ -364,6 +368,13 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                     thirty_day_txs: vec![],
                     publish_txs: PublishLedgerWithTxs {
                         txs: vec![self.data_tx.clone()],
+                        recovered_signers: vec![
+                            proofs
+                                .0
+                                .iter()
+                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .collect(),
+                        ],
                         proofs: Some(proofs),
                         submit_start_offsets: vec![0],
                     },
@@ -434,6 +445,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         let overlapping_proofs = IngressProofsList(vec![
             generate_ingress_proof(
                 &signer_a,
+                data_tx_1.id,
                 data_tx_1.data_tree_root,
                 data_tx_1.data_size,
                 0,
@@ -444,6 +456,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             )?,
             generate_ingress_proof(
                 &signer_a,
+                data_tx_1.id,
                 data_tx_1.data_tree_root,
                 data_tx_1.data_size,
                 1,

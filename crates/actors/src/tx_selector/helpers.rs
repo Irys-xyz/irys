@@ -214,7 +214,8 @@ fn candidate_available(
 }
 
 fn candidate_valid_for_tx(proof: &IngressProof, tx: &CoverageTx, chunk_count: u32) -> bool {
-    proof.data_size == tx.data_size
+    proof.tx_id == tx.tx_id
+        && proof.data_size == tx.data_size
         && proof.chunk_start < proof.chunk_end
         && proof.chunk_end <= chunk_count
 }
@@ -243,15 +244,16 @@ fn selected_group(
     (indices, proofs, signers)
 }
 
-fn group_for<'a>(proofs: &'a [IngressProof], tx_indices: &[usize]) -> IngressProofGroup<'a> {
+fn group_for<'a>(proofs: &'a [IngressProof], tx_index: usize) -> IngressProofGroup<'a> {
     let first = proofs
         .first()
         .expect("a selected coverage group has at least one proof");
     IngressProofGroup {
+        tx_id: first.tx_id,
+        tx_index,
         data_tree_root: first.data_tree_root,
         data_size: first.data_size,
         proofs,
-        tx_indices: tx_indices.to_vec(),
     }
 }
 
@@ -262,55 +264,14 @@ fn group_for<'a>(proofs: &'a [IngressProof], tx_indices: &[usize]) -> IngressPro
 /// its partial choices cannot affect another transaction.
 pub(crate) fn select_coverage(
     candidates: &[(IngressProof, IrysAddress)],
-    txs: &[CoverageTx],
+    tx: &CoverageTx,
     chunk_size: u64,
-    max_proofs_per_commitment: usize,
+    max_proofs_per_tx: usize,
     max_proofs_per_signer: usize,
-) -> Option<(Vec<IngressProof>, Vec<usize>)> {
-    if max_proofs_per_commitment == 0 {
+) -> Option<Vec<IngressProof>> {
+    if max_proofs_per_tx == 0 {
         return None;
     }
-
-    let selection =
-        select_coverage_without_group_cap(candidates, txs, chunk_size, max_proofs_per_signer)?;
-    if selection.0.len() <= max_proofs_per_commitment {
-        return Some(selection);
-    }
-
-    let mut greedy_tx_indices = Vec::new();
-    let mut greedy_proofs = None;
-    for tx_index in 0..txs.len() {
-        let mut proposed_indices = greedy_tx_indices.clone();
-        proposed_indices.push(tx_index);
-        let proposed_txs = proposed_indices
-            .iter()
-            .map(|&index| txs[index].clone())
-            .collect::<Vec<_>>();
-        let Some((proposed_proofs, local_tx_indices)) = select_coverage_without_group_cap(
-            candidates,
-            &proposed_txs,
-            chunk_size,
-            max_proofs_per_signer,
-        ) else {
-            continue;
-        };
-        if !local_tx_indices.iter().copied().eq(0..proposed_txs.len())
-            || proposed_proofs.len() > max_proofs_per_commitment
-        {
-            continue;
-        }
-        greedy_tx_indices = proposed_indices;
-        greedy_proofs = Some(proposed_proofs);
-    }
-    greedy_proofs.map(|proofs| (proofs, greedy_tx_indices))
-}
-
-fn select_coverage_without_group_cap(
-    candidates: &[(IngressProof, IrysAddress)],
-    txs: &[CoverageTx],
-    chunk_size: u64,
-    max_proofs_per_signer: usize,
-) -> Option<(Vec<IngressProof>, Vec<usize>)> {
     if chunk_size == 0 || max_proofs_per_signer == 0 || candidates.is_empty() {
         return None;
     }
@@ -318,7 +279,13 @@ fn select_coverage_without_group_cap(
     let mut candidate_order = (0..candidates.len()).collect::<Vec<_>>();
     candidate_order.sort_unstable_by_key(|&index| {
         let (proof, signer) = &candidates[index];
-        (*signer, proof.chunk_start, proof.chunk_end, proof.id())
+        (
+            *signer,
+            Reverse(proof.chunk_end - proof.chunk_start),
+            proof.chunk_start,
+            proof.chunk_end,
+            proof.id(),
+        )
     });
     candidate_order.dedup_by_key(|&mut index| {
         let (proof, signer) = &candidates[index];
@@ -337,211 +304,138 @@ fn select_coverage_without_group_cap(
         }
     });
 
-    let mut active_tx_indices = (0..txs.len()).collect::<Vec<_>>();
+    let chunk_count = u32::try_from(tx.data_size.div_ceil(chunk_size)).ok()?;
+    if chunk_count == 0
+        || tx.requirement.required_count == 0
+        || tx.slot_ranges.len() != tx.slot_assignees.len()
+        || tx.slot_ranges.len() != tx.requirement.required_assignee_counts.len()
+        || tx
+            .requirement
+            .required_assignee_counts
+            .iter()
+            .any(|&required| required > tx.requirement.required_count)
+    {
+        return None;
+    }
+
+    let mut selected = vec![false; candidates.len()];
+    for (slot_offset, (slot_range, assignees)) in
+        tx.slot_ranges.iter().zip(&tx.slot_assignees).enumerate()
+    {
+        let required = tx.requirement.required_assignee_counts[slot_offset];
+        while candidate_order
+            .iter()
+            .copied()
+            .filter(|&candidate_index| {
+                let (proof, signer) = &candidates[candidate_index];
+                selected[candidate_index]
+                    && assignees.contains(signer)
+                    && proof.chunk_start <= slot_range.chunk_start
+                    && proof.chunk_end >= slot_range.chunk_end
+            })
+            .count()
+            < required
+        {
+            let candidate_index = candidate_order
+                .iter()
+                .copied()
+                .filter(|&candidate_index| {
+                    let (proof, signer) = &candidates[candidate_index];
+                    !selected[candidate_index]
+                        && candidate_available(candidate_index, candidates, &selected)
+                        && candidate_valid_for_tx(proof, tx, chunk_count)
+                        && assignees.contains(signer)
+                        && proof.chunk_start <= slot_range.chunk_start
+                        && proof.chunk_end >= slot_range.chunk_end
+                })
+                .min_by_key(|&candidate_index| {
+                    let (proof, signer) = &candidates[candidate_index];
+                    (
+                        Reverse(proof.chunk_end - proof.chunk_start),
+                        ingress_proof_credit_order_key(*signer, tx.tx_id),
+                        *signer,
+                        proof.chunk_start,
+                        proof.chunk_end,
+                        proof.id(),
+                    )
+                })?;
+            selected[candidate_index] = true;
+        }
+    }
+
+    let mut chunk_start = 0_u32;
+    while chunk_start < chunk_count {
+        let mut covering = candidate_order
+            .iter()
+            .copied()
+            .filter(|&candidate_index| {
+                let proof = &candidates[candidate_index].0;
+                selected[candidate_index]
+                    && candidate_valid_for_tx(proof, tx, chunk_count)
+                    && proof.chunk_start <= chunk_start
+                    && chunk_start < proof.chunk_end
+            })
+            .collect::<Vec<_>>();
+        while covering.len() < tx.requirement.required_count {
+            let candidate_index = candidate_order
+                .iter()
+                .copied()
+                .filter(|&candidate_index| {
+                    let proof = &candidates[candidate_index].0;
+                    !selected[candidate_index]
+                        && candidate_available(candidate_index, candidates, &selected)
+                        && candidate_valid_for_tx(proof, tx, chunk_count)
+                        && proof.chunk_start <= chunk_start
+                        && chunk_start < proof.chunk_end
+                })
+                .min_by_key(|&candidate_index| {
+                    let (proof, signer) = &candidates[candidate_index];
+                    (
+                        Reverse(proof.chunk_end),
+                        Reverse(proof.chunk_end - proof.chunk_start),
+                        ingress_proof_credit_order_key(*signer, tx.tx_id),
+                        *signer,
+                        proof.chunk_start,
+                        proof.id(),
+                    )
+                })?;
+            selected[candidate_index] = true;
+            covering.push(candidate_index);
+        }
+        chunk_start = covering
+            .iter()
+            .map(|&candidate_index| candidates[candidate_index].0.chunk_end)
+            .min()
+            .expect("required coverage selects at least one proof");
+    }
+
     loop {
-        if active_tx_indices.is_empty() {
+        let (selected_indices, proofs, signers) = selected_group(candidates, &selected);
+        if proofs.is_empty() || proofs.len() > max_proofs_per_tx {
             return None;
         }
-
-        let mut selected = vec![false; candidates.len()];
-        let mut failed_tx_indices = Vec::new();
-
-        for &tx_index in &active_tx_indices {
-            let tx = &txs[tx_index];
-            let Ok(chunk_count) = u32::try_from(tx.data_size.div_ceil(chunk_size)) else {
-                failed_tx_indices.push(tx_index);
-                continue;
-            };
-            if chunk_count == 0
-                || tx.requirement.required_count == 0
-                || tx.slot_ranges.len() != tx.slot_assignees.len()
-                || tx.slot_ranges.len() != tx.requirement.required_assignee_counts.len()
-                || tx
-                    .requirement
-                    .required_assignee_counts
-                    .iter()
-                    .any(|&required| required > tx.requirement.required_count)
-            {
-                failed_tx_indices.push(tx_index);
-                continue;
-            }
-
-            let mut tx_selected = selected.clone();
-            let mut failed = false;
-            for (slot_offset, (slot_range, assignees)) in
-                tx.slot_ranges.iter().zip(&tx.slot_assignees).enumerate()
-            {
-                let required = tx.requirement.required_assignee_counts[slot_offset];
-                while candidate_order
-                    .iter()
-                    .copied()
-                    .filter(|&candidate_index| {
-                        let (proof, signer) = &candidates[candidate_index];
-                        tx_selected[candidate_index]
-                            && assignees.contains(signer)
-                            && proof.chunk_start <= slot_range.chunk_start
-                            && proof.chunk_end >= slot_range.chunk_end
-                    })
-                    .count()
-                    < required
-                {
-                    let next = candidate_order
-                        .iter()
-                        .copied()
-                        .filter(|&candidate_index| {
-                            let (proof, signer) = &candidates[candidate_index];
-                            !tx_selected[candidate_index]
-                                && candidate_available(candidate_index, candidates, &tx_selected)
-                                && candidate_valid_for_tx(proof, tx, chunk_count)
-                                && assignees.contains(signer)
-                                && proof.chunk_start <= slot_range.chunk_start
-                                && proof.chunk_end >= slot_range.chunk_end
-                        })
-                        .min_by_key(|&candidate_index| {
-                            let (proof, signer) = &candidates[candidate_index];
-                            (
-                                Reverse(proof.chunk_end - proof.chunk_start),
-                                ingress_proof_credit_order_key(*signer, tx.tx_id),
-                                *signer,
-                                proof.chunk_start,
-                                proof.chunk_end,
-                                proof.id(),
-                            )
-                        });
-                    let Some(candidate_index) = next else {
-                        failed = true;
-                        break;
-                    };
-                    tx_selected[candidate_index] = true;
-                }
-                if failed {
-                    break;
-                }
-            }
-            if failed {
-                failed_tx_indices.push(tx_index);
-            } else {
-                selected = tx_selected;
-            }
+        let group = group_for(&proofs, 0);
+        check_group_order(0, &group, &signers, max_proofs_per_signer).ok()?;
+        let credited_bytes = credit_tx(
+            tx.tx_id,
+            tx.data_size,
+            chunk_size,
+            &group,
+            &signers,
+            &tx.slot_ranges,
+            &tx.slot_assignees,
+            &tx.requirement,
+        )
+        .ok()?;
+        let idle_group_indices = (0..proofs.len())
+            .filter(|&proof_index| credited_bytes[proof_index] == 0)
+            .collect::<Vec<_>>();
+        if idle_group_indices.is_empty() {
+            check_no_idle_proofs(0, &credited_bytes).ok()?;
+            return Some(proofs);
         }
-
-        for &tx_index in &active_tx_indices {
-            if failed_tx_indices.contains(&tx_index) {
-                continue;
-            }
-            let tx = &txs[tx_index];
-            let chunk_count = u32::try_from(tx.data_size.div_ceil(chunk_size)).ok()?;
-            let mut tx_selected = selected.clone();
-            let mut chunk_start = 0_u32;
-            let mut failed = false;
-            while chunk_start < chunk_count {
-                let mut covering = candidate_order
-                    .iter()
-                    .copied()
-                    .filter(|&candidate_index| {
-                        let proof = &candidates[candidate_index].0;
-                        tx_selected[candidate_index]
-                            && candidate_valid_for_tx(proof, tx, chunk_count)
-                            && proof.chunk_start <= chunk_start
-                            && chunk_start < proof.chunk_end
-                    })
-                    .collect::<Vec<_>>();
-                while covering.len() < tx.requirement.required_count {
-                    let next = candidate_order
-                        .iter()
-                        .copied()
-                        .filter(|&candidate_index| {
-                            let proof = &candidates[candidate_index].0;
-                            !tx_selected[candidate_index]
-                                && candidate_available(candidate_index, candidates, &tx_selected)
-                                && candidate_valid_for_tx(proof, tx, chunk_count)
-                                && proof.chunk_start <= chunk_start
-                                && chunk_start < proof.chunk_end
-                        })
-                        .min_by_key(|&candidate_index| {
-                            let (proof, signer) = &candidates[candidate_index];
-                            (
-                                Reverse(proof.chunk_end),
-                                ingress_proof_credit_order_key(*signer, tx.tx_id),
-                                *signer,
-                                proof.chunk_start,
-                                proof.id(),
-                            )
-                        });
-                    let Some(candidate_index) = next else {
-                        failed = true;
-                        break;
-                    };
-                    tx_selected[candidate_index] = true;
-                    covering.push(candidate_index);
-                }
-                if failed {
-                    break;
-                }
-                chunk_start = covering
-                    .iter()
-                    .map(|&candidate_index| candidates[candidate_index].0.chunk_end)
-                    .min()
-                    .expect("required coverage selects at least one proof");
-            }
-            if failed {
-                failed_tx_indices.push(tx_index);
-            } else {
-                selected = tx_selected;
-            }
-        }
-
-        if !failed_tx_indices.is_empty() {
-            active_tx_indices.retain(|index| !failed_tx_indices.contains(index));
-            continue;
-        }
-
-        loop {
-            let (selected_indices, proofs, signers) = selected_group(candidates, &selected);
-            if proofs.is_empty() {
-                return None;
-            }
-            let group = group_for(&proofs, &active_tx_indices);
-            if check_group_order(0, &group, &signers, max_proofs_per_signer).is_err() {
-                return None;
-            }
-            let mut credited_bytes_per_tx = Vec::with_capacity(active_tx_indices.len());
-            let mut credit_failed = Vec::new();
-            for &tx_index in &active_tx_indices {
-                let tx = &txs[tx_index];
-                match credit_tx(
-                    tx.tx_id,
-                    tx.data_size,
-                    chunk_size,
-                    &group,
-                    &signers,
-                    &tx.slot_ranges,
-                    &tx.slot_assignees,
-                    &tx.requirement,
-                ) {
-                    Ok(credited) => credited_bytes_per_tx.push(credited),
-                    Err(_) => credit_failed.push(tx_index),
-                }
-            }
-            if !credit_failed.is_empty() {
-                active_tx_indices.retain(|index| !credit_failed.contains(index));
-                break;
-            }
-
-            let idle_group_indices = (0..proofs.len())
-                .filter(|&proof_index| {
-                    credited_bytes_per_tx
-                        .iter()
-                        .all(|credited| credited[proof_index] == 0)
-                })
-                .collect::<Vec<_>>();
-            if idle_group_indices.is_empty() {
-                check_no_idle_proofs(0, &credited_bytes_per_tx).ok()?;
-                return Some((proofs, active_tx_indices));
-            }
-            for proof_index in idle_group_indices {
-                selected[selected_indices[proof_index]] = false;
-            }
+        for proof_index in idle_group_indices {
+            selected[selected_indices[proof_index]] = false;
         }
     }
 }
@@ -550,38 +444,73 @@ fn select_coverage_without_group_cap(
 mod tests {
     use std::collections::BTreeSet;
 
-    use irys_types::{DataTreeRoot, H256, IngressProof, IrysAddress, ingress::IngressProofV2};
+    use irys_types::{
+        DataTransactionHeader, DataTreeRoot, H256, IngressProof, IrysAddress,
+        ingress::IngressProofV2,
+    };
     use proptest::prelude::*;
 
+    use super::{
+        CachedIngressProof, CompactCachedIngressProof, CoverageTx, ingress_proof_credit_order_key,
+        same_chain_ingress_proofs, select_coverage as select_single_coverage,
+    };
     use crate::ingress_proof_coverage::{
         CoverageRequirement, IngressProofGroup, check_group_order, check_no_idle_proofs, credit_tx,
         split_into_groups, touched_slot_ranges,
     };
-    use crate::tx_selector::select_coverage_with_capacity;
-
-    use super::{
-        CachedIngressProof, CompactCachedIngressProof, CoverageTx, same_chain_ingress_proofs,
-        select_coverage,
-    };
+    use crate::tx_selector::{PublishCoverageGroup, select_publish_coverage_groups};
 
     const CHUNK_COUNT: u32 = 10;
     const CHUNK_SIZE: u64 = 1;
+
+    fn select_coverage(
+        candidates: &[(IngressProof, IrysAddress)],
+        txs: &[CoverageTx],
+        chunk_size: u64,
+        max_proofs: usize,
+        max_proofs_per_signer: usize,
+    ) -> Option<(Vec<IngressProof>, Vec<usize>)> {
+        let mut selected = Vec::new();
+        let mut tx_indices = Vec::new();
+        for (tx_index, tx) in txs.iter().enumerate() {
+            let Some(proofs) = select_single_coverage(
+                candidates,
+                tx,
+                chunk_size,
+                max_proofs,
+                max_proofs_per_signer,
+            ) else {
+                continue;
+            };
+            if selected.len() + proofs.len() > max_proofs {
+                continue;
+            }
+            selected.extend(proofs);
+            tx_indices.push(tx_index);
+        }
+        (!selected.is_empty()).then_some((selected, tx_indices))
+    }
 
     fn address(value: u8) -> IrysAddress {
         IrysAddress::from([value; 20])
     }
 
-    fn proof(chunk_start: u32, chunk_end: u32, marker: u8) -> IngressProof {
+    fn proof_for_tx(tx_marker: u8, chunk_start: u32, chunk_end: u32, marker: u8) -> IngressProof {
         IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
+            tx_id: H256::repeat_byte(tx_marker),
             data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
             data_size: u64::from(CHUNK_COUNT) * CHUNK_SIZE,
             chunk_start,
             chunk_end,
-            proof: H256::repeat_byte(marker),
+            ingress_root: irys_types::IngressRoot(H256::repeat_byte(marker)),
             chain_id: 1,
             anchor: H256::repeat_byte(2),
         })
+    }
+
+    fn proof(chunk_start: u32, chunk_end: u32, marker: u8) -> IngressProof {
+        proof_for_tx(1, chunk_start, chunk_end, marker)
     }
 
     fn candidate(
@@ -591,6 +520,19 @@ mod tests {
         marker: u8,
     ) -> (IngressProof, IrysAddress) {
         (proof(chunk_start, chunk_end, marker), address(signer))
+    }
+
+    fn candidate_for_tx(
+        tx_marker: u8,
+        signer: u8,
+        chunk_start: u32,
+        chunk_end: u32,
+        marker: u8,
+    ) -> (IngressProof, IrysAddress) {
+        (
+            proof_for_tx(tx_marker, chunk_start, chunk_end, marker),
+            address(signer),
+        )
     }
 
     fn assignees(values: &[u8]) -> BTreeSet<IrysAddress> {
@@ -646,34 +588,39 @@ mod tests {
                 (tx.tx_id, DataTreeRoot(H256::repeat_byte(1)), tx.data_size)
             })
             .collect::<Vec<_>>();
-        let groups = split_into_groups(selected, &emitted_txs, 80).unwrap();
-        let [group] = groups.as_slice() else {
-            panic!("selection must emit exactly one proof group");
-        };
-        check_group_order(0, group, &signers, 8).unwrap();
-        let credits = selected_tx_indices
-            .iter()
-            .map(|&tx_index| {
-                let tx = &txs[tx_index];
-                credit_tx(
-                    tx.tx_id,
-                    tx.data_size,
-                    CHUNK_SIZE,
-                    group,
-                    &signers,
-                    &tx.slot_ranges,
-                    &tx.slot_assignees,
-                    &tx.requirement,
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
-        check_no_idle_proofs(0, &credits).unwrap();
+        let groups = split_into_groups(
+            selected,
+            &emitted_txs,
+            &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+            80,
+        )
+        .unwrap();
+        let mut signer_start = 0;
+        for (group_index, (group, &tx_index)) in groups.iter().zip(selected_tx_indices).enumerate()
+        {
+            let signer_end = signer_start + group.proofs.len();
+            let group_signers = &signers[signer_start..signer_end];
+            check_group_order(group_index, group, group_signers, 8).unwrap();
+            let tx = &txs[tx_index];
+            let credits = credit_tx(
+                tx.tx_id,
+                tx.data_size,
+                CHUNK_SIZE,
+                group,
+                group_signers,
+                &tx.slot_ranges,
+                &tx.slot_assignees,
+                &tx.requirement,
+            )
+            .unwrap();
+            check_no_idle_proofs(group_index, &credits).unwrap();
+            signer_start = signer_end;
+        }
     }
 
     #[test]
     fn selects_one_wide_assignee_proof_for_two_placements() {
-        let candidates = vec![candidate(3, 0, 10, 1)];
+        let candidates = vec![candidate_for_tx(2, 3, 0, 10, 1)];
         let txs = vec![
             coverage_tx(1, 25, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
             coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
@@ -681,7 +628,7 @@ mod tests {
 
         let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
-        assert_eq!(selected, vec![proof(0, 10, 1)]);
+        assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
@@ -704,11 +651,181 @@ mod tests {
     }
 
     #[test]
+    fn per_signer_cap_keeps_the_widest_range_first() {
+        let candidates = vec![candidate(1, 0, 1, 1), candidate(1, 0, 10, 2)];
+        let txs = vec![coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()])];
+        let (selected, tx_indices) =
+            select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 1).expect("coverage");
+        assert_eq!(selected, vec![proof(0, 10, 2)]);
+        assert_eq!(tx_indices, vec![0]);
+    }
+
+    fn two_segment_priority_tx(assignee: u8) -> CoverageTx {
+        CoverageTx {
+            tx_id: H256::repeat_byte(1),
+            data_size: u64::from(CHUNK_COUNT) * CHUNK_SIZE,
+            slot_ranges: vec![
+                crate::ingress_proof_coverage::SlotRange {
+                    slot_index: 0,
+                    chunk_start: 0,
+                    chunk_end: 4,
+                },
+                crate::ingress_proof_coverage::SlotRange {
+                    slot_index: 1,
+                    chunk_start: 4,
+                    chunk_end: 10,
+                },
+            ],
+            slot_assignees: vec![assignees(&[assignee]), BTreeSet::new()],
+            requirement: CoverageRequirement {
+                required_count: 1,
+                required_assignee_counts: vec![1, 0],
+            },
+        }
+    }
+
+    #[test]
+    fn greedy_cover_prefers_the_largest_end_before_width() {
+        let candidates = vec![
+            candidate(3, 0, 4, 1),
+            candidate(1, 0, 7, 2),
+            candidate(2, 4, 10, 3),
+        ];
+        let txs = vec![two_segment_priority_tx(3)];
+        let (selected, _) =
+            select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).expect("coverage");
+        assert!(selected.contains(&proof(4, 10, 3)));
+        assert!(!selected.contains(&proof(0, 7, 2)));
+    }
+
+    #[test]
+    fn greedy_cover_prefers_width_when_ends_match() {
+        let tx = two_segment_priority_tx(3);
+        let mut signers = [address(1), address(2)];
+        signers.sort_by_key(|signer| ingress_proof_credit_order_key(*signer, tx.tx_id));
+        let candidates = vec![
+            candidate(3, 0, 4, 1),
+            (proof(4, 10, 2), signers[0]),
+            (proof(0, 10, 3), signers[1]),
+        ];
+        let (selected, _) =
+            select_coverage(&candidates, std::slice::from_ref(&tx), CHUNK_SIZE, 80, 8)
+                .expect("coverage");
+        assert!(selected.contains(&proof(0, 10, 3)));
+        assert!(!selected.contains(&proof(4, 10, 2)));
+    }
+
+    #[test]
+    fn greedy_cover_uses_the_credit_key_after_range_priority() {
+        let tx = coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()]);
+        let mut signers = [address(1), address(2)];
+        signers.sort_by_key(|signer| ingress_proof_credit_order_key(*signer, tx.tx_id));
+        let candidates = vec![(proof(0, 10, 1), signers[1]), (proof(0, 10, 2), signers[0])];
+        let (selected, _) =
+            select_coverage(&candidates, std::slice::from_ref(&tx), CHUNK_SIZE, 80, 8)
+                .expect("coverage");
+        assert_eq!(selected_signers(&selected, &candidates), vec![signers[0]]);
+    }
+
+    fn n10_slot_local_coverage(
+        tx_marker: u8,
+        slots: u32,
+    ) -> (CoverageTx, Vec<(IngressProof, IrysAddress)>) {
+        let chunk_count = slots * CHUNK_COUNT;
+        let tx = CoverageTx {
+            tx_id: H256::repeat_byte(tx_marker),
+            data_size: u64::from(chunk_count) * CHUNK_SIZE,
+            slot_ranges: touched_slot_ranges(0, chunk_count, CHUNK_COUNT as u64),
+            slot_assignees: vec![BTreeSet::new(); slots as usize],
+            requirement: CoverageRequirement {
+                required_count: 10,
+                required_assignee_counts: vec![0; slots as usize],
+            },
+        };
+        let mut candidates = Vec::new();
+        for slot in 0..slots {
+            let start = slot * CHUNK_COUNT;
+            let end = start + CHUNK_COUNT;
+            for signer in 1..=10 {
+                let mut candidate = candidate_for_tx(
+                    tx_marker,
+                    signer,
+                    start,
+                    end,
+                    u8::try_from(slot * 10 + u32::from(signer)).expect("proof marker"),
+                );
+                candidate.0.data_size = tx.data_size;
+                candidates.push(candidate);
+            }
+        }
+        (tx, candidates)
+    }
+
+    fn n10_publish_group(tx_marker: u8, slots: u32) -> PublishCoverageGroup {
+        let (coverage_tx, candidates) = n10_slot_local_coverage(tx_marker, slots);
+        let mut tx_header = DataTransactionHeader::default();
+        tx_header.id = coverage_tx.tx_id;
+        tx_header.data_tree_root = DataTreeRoot(H256::repeat_byte(1));
+        tx_header.data_size = coverage_tx.data_size;
+        PublishCoverageGroup {
+            candidates,
+            tx_header,
+            coverage_tx,
+            submit_start_offset: 0,
+        }
+    }
+
+    #[test]
+    fn block_proof_budget_defers_whole_n10_groups() {
+        let two_slot = select_publish_coverage_groups(
+            (1..=110)
+                .map(|marker| n10_publish_group(marker, 2))
+                .collect(),
+            CHUNK_SIZE,
+            usize::MAX,
+            80,
+            8,
+            2_200,
+        )
+        .expect("two-slot publish selection");
+        assert_eq!((two_slot.txs.len(), two_slot.proofs.len()), (110, 2_200));
+
+        let mut groups = (1..=74)
+            .map(|marker| n10_publish_group(marker, 3))
+            .collect::<Vec<_>>();
+        groups.push(n10_publish_group(100, 1));
+        let three_slot =
+            select_publish_coverage_groups(groups, CHUNK_SIZE, usize::MAX, 80, 8, 2_200)
+                .expect("three-slot publish selection");
+        assert_eq!((three_slot.txs.len(), three_slot.proofs.len()), (74, 2_200));
+        assert!(
+            !three_slot
+                .txs
+                .iter()
+                .any(|tx| tx.id == H256::repeat_byte(74))
+        );
+        assert!(
+            three_slot
+                .txs
+                .iter()
+                .any(|tx| tx.id == H256::repeat_byte(100))
+        );
+        assert_eq!(
+            three_slot
+                .proofs
+                .iter()
+                .filter(|proof| proof.tx_id == H256::repeat_byte(100))
+                .count(),
+            10
+        );
+    }
+
+    #[test]
     fn keeps_proofs_credited_by_different_txs() {
         let candidates = vec![
             candidate(1, 0, 10, 1),
-            candidate(2, 0, 5, 2),
-            candidate(3, 5, 10, 3),
+            candidate_for_tx(2, 2, 0, 5, 2),
+            candidate_for_tx(2, 3, 5, 10, 3),
         ];
         let txs = vec![
             coverage_tx(
@@ -725,7 +842,11 @@ mod tests {
 
         assert_eq!(
             selected,
-            vec![proof(0, 10, 1), proof(0, 5, 2), proof(5, 10, 3)]
+            vec![
+                proof(0, 10, 1),
+                proof_for_tx(2, 0, 5, 2),
+                proof_for_tx(2, 5, 10, 3),
+            ]
         );
         assert_eq!(tx_indices, vec![0, 1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
@@ -733,7 +854,7 @@ mod tests {
 
     #[test]
     fn skips_tx_that_cannot_be_covered_and_keeps_the_other() {
-        let candidates = vec![candidate(1, 0, 10, 1)];
+        let candidates = vec![candidate_for_tx(2, 1, 0, 10, 1)];
         let txs = vec![
             coverage_tx(1, 0, 2, vec![0], vec![BTreeSet::new()]),
             coverage_tx(2, 0, 1, vec![0], vec![BTreeSet::new()]),
@@ -747,7 +868,7 @@ mod tests {
 
     #[test]
     fn drops_tx_failing_the_assignee_rule_and_keeps_the_other() {
-        let candidates = vec![candidate(3, 0, 10, 1)];
+        let candidates = vec![candidate_for_tx(2, 3, 0, 10, 1)];
         let txs = vec![
             coverage_tx(1, 25, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
             coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
@@ -755,13 +876,13 @@ mod tests {
 
         let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
 
-        assert_eq!(selected, vec![proof(0, 10, 1)]);
+        assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
     }
 
     #[test]
     fn group_is_not_split_across_the_publish_limit() {
-        let candidates = vec![candidate(1, 0, 10, 1), candidate(2, 0, 10, 2)];
+        let candidates = vec![candidate(1, 0, 10, 1), candidate_for_tx(2, 2, 0, 10, 2)];
         let txs = vec![
             coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
@@ -773,7 +894,7 @@ mod tests {
         assert_eq!(all_proofs.len(), 2);
 
         let (limited_proofs, limited_tx_indices) =
-            select_coverage_with_capacity(&candidates, &txs, CHUNK_SIZE, 80, 8, 1).unwrap();
+            select_coverage(&candidates, &txs[..1], CHUNK_SIZE, 80, 8).unwrap();
         assert_eq!(limited_tx_indices, vec![0]);
         assert_eq!(limited_proofs, vec![proof(0, 10, 1)]);
         assert_valid_selection(&limited_proofs, &limited_tx_indices, &candidates, &txs);
@@ -785,6 +906,7 @@ mod tests {
             candidate(1, 0, 10, 1),
             candidate(2, 0, 10, 2),
             candidate(3, 0, 10, 3),
+            candidate_for_tx(2, 4, 0, 10, 4),
         ];
         let txs = vec![
             coverage_tx(1, 0, 3, vec![0], vec![BTreeSet::new()]),
@@ -793,14 +915,14 @@ mod tests {
 
         let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 2, 8).unwrap();
 
-        assert_eq!(selected, vec![proof(0, 10, 3)]);
+        assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 4)]);
         assert_eq!(tx_indices, vec![1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 
     #[test]
     fn keeps_the_existing_result_when_all_txs_fit_the_group_cap() {
-        let candidates = vec![candidate(1, 0, 10, 1), candidate(2, 0, 10, 2)];
+        let candidates = vec![candidate(1, 0, 10, 1), candidate_for_tx(2, 2, 0, 10, 2)];
         let txs = vec![
             coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
@@ -808,14 +930,14 @@ mod tests {
 
         let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 2, 8).unwrap();
 
-        assert_eq!(selected, vec![proof(0, 10, 1), proof(0, 10, 2)]);
+        assert_eq!(selected, vec![proof(0, 10, 1), proof_for_tx(2, 0, 10, 2)]);
         assert_eq!(tx_indices, vec![0, 1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 
     #[test]
     fn keeps_the_first_tx_when_the_next_tx_exceeds_the_group_cap() {
-        let candidates = vec![candidate(1, 0, 10, 1), candidate(2, 0, 10, 2)];
+        let candidates = vec![candidate(1, 0, 10, 1), candidate_for_tx(2, 2, 0, 10, 2)];
         let txs = vec![
             coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]),
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
@@ -835,7 +957,7 @@ mod tests {
             candidate(1, 2, 4, 2),
             candidate(1, 4, 6, 3),
             candidate(1, 6, 10, 4),
-            candidate(2, 6, 9, 5),
+            candidate(2, 4, 9, 5),
             candidate(3, 9, 10, 6),
         ];
         let txs = vec![coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()])];
@@ -850,13 +972,14 @@ mod tests {
                 .count(),
             3
         );
-        assert_eq!(selected.len(), 5);
+        assert_eq!(selected.len(), 4);
         assert_eq!(tx_indices, vec![0]);
         let group = IngressProofGroup {
+            tx_id: txs[0].tx_id,
+            tx_index: 0,
             data_tree_root: selected[0].data_tree_root,
             data_size: selected[0].data_size,
             proofs: &selected,
-            tx_indices: tx_indices.clone(),
         };
         let credited = credit_tx(
             txs[0].tx_id,
@@ -869,7 +992,7 @@ mod tests {
             &txs[0].requirement,
         )
         .unwrap();
-        assert_eq!(credited, vec![2, 2, 2, 3, 1]);
+        assert_eq!(credited, vec![2, 2, 5, 1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
     }
 

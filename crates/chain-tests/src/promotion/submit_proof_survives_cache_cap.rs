@@ -4,10 +4,10 @@ use alloy_genesis::GenesisAccount;
 use irys_chain::IrysNodeCtx;
 use irys_database::DatabaseProvider;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDupCursorExt as _};
-use irys_database::db_cache::CachedIngressLeafKey;
+use irys_database::db_cache::CachedIngressChunkRootKey;
 use irys_database::metadata::MetadataKey;
 use irys_database::tables::{
-    CacheMetadata, CachedChunksIndex, CachedIngressLeaves, CompactCachedIngressProof,
+    CacheMetadata, CachedChunksIndex, CachedIngressChunkRoots, CompactCachedIngressProof,
 };
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
@@ -26,12 +26,12 @@ fn cached_chunk_count(db: &DatabaseProvider, data_commitment: DataCommitment) ->
 
 fn local_proof(
     db: &DatabaseProvider,
-    data_commitment: DataCommitment,
+    tx_id: H256,
     address: IrysAddress,
 ) -> eyre::Result<Option<CompactCachedIngressProof>> {
     db.view_cache_eyre(|tx| {
         Ok(
-            irys_database::ingress_proofs_by_commitment_signer(tx, data_commitment, address)?
+            irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)?
                 .into_iter()
                 .next(),
         )
@@ -40,19 +40,22 @@ fn local_proof(
 
 fn local_anchor(
     db: &DatabaseProvider,
-    data_commitment: DataCommitment,
+    tx_id: H256,
     address: IrysAddress,
 ) -> eyre::Result<Option<H256>> {
-    Ok(local_proof(db, data_commitment, address)?.map(|compact| compact.0.proof.anchor))
+    Ok(local_proof(db, tx_id, address)?.map(|compact| compact.0.proof.anchor))
 }
 
-fn sweep_cursor(db: &DatabaseProvider) -> eyre::Result<Option<DataCommitment>> {
+fn sweep_cursor(db: &DatabaseProvider) -> eyre::Result<Option<(DataCommitment, H256)>> {
     db.view_cache_eyre(|tx| {
         let Some(bytes) = tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)? else {
             return Ok(None);
         };
-        let bytes = <[u8; 32]>::try_from(bytes.as_slice())?;
-        Ok(Some(DataCommitment(H256(bytes))))
+        let bytes = <[u8; 64]>::try_from(bytes.as_slice())?;
+        Ok(Some((
+            DataCommitment(H256::from_slice(&bytes[..32])),
+            H256::from_slice(&bytes[32..]),
+        )))
     })
 }
 
@@ -184,7 +187,7 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     node.mine_blocks(2).await?;
     node.wait_for_ingress_proofs_no_mining(vec![tx.header.id], 20)
         .await?;
-    assert!(local_proof(&db, data_commitment, local_address)?.is_some());
+    assert!(local_proof(&db, tx.header.id, local_address)?.is_some());
 
     // Age the bodies, then mine until the capacity prune has reclaimed every
     // one. It reclaims only bodies the Submit module reports as persisted.
@@ -198,12 +201,12 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     // Mine past the anchor expiry. With no cached body left, the stored
     // Submit copy is what keeps the proof; it must be reanchored, not deleted.
     let first_anchor =
-        local_anchor(&db, data_commitment, local_address)?.expect("local proof before expiry");
+        local_anchor(&db, tx.header.id, local_address)?.expect("local proof before expiry");
     let blocks = usize::from(anchor_expiry_depth) * 3;
     // A reanchor replaces the row in one write transaction, so a missing row
     // means the prune deleted it.
     let reanchored = mine_until(&node, blocks, || {
-        let anchor = local_anchor(&db, data_commitment, local_address)?;
+        let anchor = local_anchor(&db, tx.header.id, local_address)?;
         eyre::ensure!(
             anchor.is_some(),
             "the local proof was deleted after expiry at cache capacity"
@@ -222,28 +225,28 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     assert_eq!(cached_chunk_count(&db, data_commitment)?, 0);
 
     // The module-backed sweep must not depend on either cache representation.
-    let current = local_proof(&db, data_commitment, local_address)?.expect("reanchored proof");
+    let current = local_proof(&db, tx.header.id, local_address)?.expect("reanchored proof");
     node.stop_mining();
     let stopped = node.stop().await;
     let deleted = db.update_cache_eyre(|cache_tx| {
         let deleted =
-            irys_database::delete_ingress_proof_if_unchanged(cache_tx, data_commitment, current)?;
-        cache_tx.delete::<CachedIngressLeaves>(
-            CachedIngressLeafKey {
+            irys_database::delete_ingress_proof_if_unchanged(cache_tx, tx.header.id, current)?;
+        cache_tx.delete::<CachedIngressChunkRoots>(
+            CachedIngressChunkRootKey {
                 data_commitment,
                 address: local_address,
             },
             None,
         )?;
-        cache_tx.put::<CacheMetadata>(
-            MetadataKey::IngressProofSweepCursor,
-            H256::repeat_byte(0xff).0.to_vec(),
-        )?;
+        cache_tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0xff; 64])?;
         Ok(deleted)
     })?;
     assert!(deleted);
-    assert!(local_proof(&db, data_commitment, local_address)?.is_none());
-    let sentinel_cursor = DataCommitment(H256::repeat_byte(0xff));
+    assert!(local_proof(&db, tx.header.id, local_address)?.is_none());
+    let sentinel_cursor = (
+        DataCommitment(H256::repeat_byte(0xff)),
+        H256::repeat_byte(0xff),
+    );
     assert_eq!(sweep_cursor(&db)?, Some(sentinel_cursor));
     drop(db);
     let node = stopped.start().await;
@@ -252,7 +255,7 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     // The proof is committed before the tick persists its cursor, so wait for both.
     let restored = loop {
-        if local_proof(&db, data_commitment, local_address)?.is_some()
+        if local_proof(&db, tx.header.id, local_address)?.is_some()
             && sweep_cursor(&db)?.is_some_and(|cursor| cursor != sentinel_cursor)
         {
             break true;
@@ -271,7 +274,7 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
         wrapped_cursor, sentinel_cursor,
         "the restarted sweep must consume the persisted cursor and wrap"
     );
-    let restored_proof = local_proof(&db, data_commitment, local_address)?
+    let restored_proof = local_proof(&db, tx.header.id, local_address)?
         .expect("restored local proof")
         .proof
         .clone();
@@ -306,6 +309,7 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
 
     let remote_proof = generate_ingress_proof(
         &bystander,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,

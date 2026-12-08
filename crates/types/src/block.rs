@@ -1664,12 +1664,13 @@ mod tests {
             total_chunks: 55,
             expires: None,
             proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
-                proof: H256::random(),
                 signature: Default::default(), // signature is ignored by RLP & substituted with the default value
+                tx_id: H256::random(),
                 data_tree_root: DataTreeRoot(H256::random()),
                 data_size: 1,
                 chunk_start: 0,
                 chunk_end: 1,
+                ingress_root: crate::IngressRoot(H256::random()),
                 chain_id: 1,
                 anchor: H256::from([10_u8; 32]),
             })])),

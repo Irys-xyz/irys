@@ -264,6 +264,13 @@ impl BlockProdStrategy for EvilPublishStrategy {
                 txs: vec![self.publish_tx.clone()],
                 proofs: Some(self.proofs.clone()),
                 submit_start_offsets: vec![0],
+                recovered_signers: vec![
+                    self.proofs
+                        .0
+                        .iter()
+                        .map(|proof| proof.recover_signer().expect("valid test proof"))
+                        .collect(),
+                ],
             },
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
@@ -304,6 +311,7 @@ impl BlockProdStrategy for EvilCommitmentsStrategy {
                 txs: vec![],
                 proofs: None,
                 submit_start_offsets: vec![],
+                recovered_signers: vec![],
             },
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
@@ -919,6 +927,13 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
                         txs: vec![self.publish_tx.clone()],
                         proofs: Some(self.proofs.clone()),
                         submit_start_offsets: vec![0],
+                        recovered_signers: vec![
+                            self.proofs
+                                .0
+                                .iter()
+                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .collect(),
+                        ],
                     },
                     aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                     commitment_refund_events: vec![],
@@ -953,6 +968,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         let fake_tx_id = fake_tx.id();
         let proof = irys_types::ingress::generate_ingress_proof(
             &genesis_signer,
+            fake_tx.id,
             fake_tx.data_tree_root,
             fake_tx.data_size,
             0,

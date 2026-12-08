@@ -914,6 +914,11 @@ mod tests {
         assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
         assert_eq!(range.end(), LedgerChunkOffset::from(11_u64));
 
+        let header = submit_tx_header(tx_id, 7 * ConsensusConfig::testing().chunk_size);
+        db.update(|tx| -> eyre::Result<()> {
+            insert_tx_header(tx, &header)?;
+            Ok(())
+        })??;
         let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
         let latest = guard.read().get_latest_canonical_entry().clone();
         let snapshot = guard.read().canonical_epoch_snapshot();
@@ -1740,6 +1745,21 @@ mod tests {
         )?;
 
         assert_eq!(offsets.get(&target_tx), Some(&15));
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let placements = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+            &[target_tx],
+            10 * chunk_size,
+            candidate_parent.block_hash,
+            candidate_parent.height,
+            &config,
+            &guard,
+            &db,
+            &snapshot,
+        )?;
+        assert_eq!(placements, vec![(15, 10)]);
         Ok(())
     }
 

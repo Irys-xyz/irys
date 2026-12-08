@@ -96,11 +96,12 @@ pub(crate) fn canonical_unpacked_chunk() -> UnpackedChunk {
 pub(crate) fn canonical_ingress_proof() -> IngressProof {
     IngressProof::V2(IngressProofV2 {
         signature: test_signature(),
+        tx_id: test_h256(0xDC),
         data_tree_root: DataTreeRoot(test_h256(0xDD)),
         data_size: 262_145,
         chunk_start: 1,
         chunk_end: 2,
-        proof: test_h256(0xDE),
+        ingress_root: irys_types::IngressRoot(test_h256(0xDE)),
         chain_id: 1270,
         anchor: test_h256(0xDF),
     })

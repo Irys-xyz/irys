@@ -16,22 +16,36 @@ fn best_effort_reorg_tx_proof_count(
     proofs: &[IngressProof],
     tx_headers: &[(H256, DataTreeRoot, u64)],
     txid: H256,
-    max_ingress_proofs_per_commitment: u16,
+    geometry: &irys_data_tree::Geometry,
+    max_ingress_proofs_per_tx: u16,
 ) -> usize {
     split_into_groups(
         proofs,
         tx_headers,
-        usize::from(max_ingress_proofs_per_commitment),
+        geometry,
+        usize::from(max_ingress_proofs_per_tx),
     )
     .ok()
     .and_then(|groups| {
         let tx_index = tx_headers.iter().position(|(id, _, _)| *id == txid)?;
         groups
             .into_iter()
-            .find(|group| group.tx_indices.contains(&tx_index))
+            .find(|group| group.tx_index == tx_index)
             .map(|group| group.proofs.len())
     })
     .unwrap_or(proofs.len())
+}
+
+fn wake_confirmed_submit_pending_proofs(
+    service_senders: &crate::services::ServiceSenders,
+    tx_id: H256,
+) {
+    if let Err(error) = service_senders
+        .chunk_ingress
+        .send_traced(ChunkIngressMessage::ProcessPendingIngressProofsForTx(tx_id))
+    {
+        warn!(tx.id = %tx_id, ?error, "Failed to wake pending ingress proofs");
+    }
 }
 
 impl Inner {
@@ -130,7 +144,8 @@ impl Inner {
                         incoming_block.height = block.height,
                         "cached_data_root.write"
                     );
-                    confirmed_data_roots.push(submit_tx.data_commitment(&geometry));
+                    confirmed_data_roots.push((submit_tx.id, submit_tx.data_commitment(&geometry)));
+                    wake_confirmed_submit_pending_proofs(&self.service_senders, submit_tx.id);
                 }
                 Err(db_error) => {
                     error!(
@@ -152,10 +167,10 @@ impl Inner {
         // validation/promotion paths still re-verify canonicality.
         if !confirmed_data_roots.is_empty()
             && let Err(e) = self.service_senders.chunk_ingress.send_traced(
-                ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(confirmed_data_roots),
+                ChunkIngressMessage::TryGenerateProofsForTxs(confirmed_data_roots),
             )
         {
-            warn!("Failed to send TryGenerateProofsForConfirmedRoots: {:?}", e);
+            warn!("Failed to send TryGenerateProofsForTxs: {:?}", e);
         }
 
         if let Err(e) = self.service_senders.chunk_ingress.send_traced(
@@ -809,16 +824,17 @@ impl Inner {
                     .proofs
                     .as_ref()
                     .map_or(&[][..], |proofs| proofs.0.as_slice());
-                let max_ingress_proofs_per_commitment = self
+                let max_ingress_proofs_per_tx = self
                     .config
                     .consensus
                     .hardforks
-                    .max_ingress_proofs_per_commitment_at(header.timestamp_secs());
+                    .max_ingress_proofs_per_tx_at(header.timestamp_secs());
                 let tx_proof_count = best_effort_reorg_tx_proof_count(
                     proofs,
                     &tx_headers,
                     *txid,
-                    max_ingress_proofs_per_commitment,
+                    &self.config.data_tree_geometry(),
+                    max_ingress_proofs_per_tx,
                 );
 
                 // Set promoted_height in metadata (in-memory only)
@@ -862,51 +878,75 @@ mod tests {
         let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
         let proofs = vec![IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
+            tx_id: txid,
             data_tree_root: DataTreeRoot(H256::repeat_byte(7)),
             data_size: 10,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::repeat_byte(5),
+            ingress_root: irys_types::IngressRoot(H256::repeat_byte(5)),
             chain_id: 1,
             anchor: H256::repeat_byte(6),
         })];
 
         assert_eq!(
-            best_effort_reorg_tx_proof_count(&proofs, &[(txid, data_tree_root, 10)], txid, 80,),
+            best_effort_reorg_tx_proof_count(
+                &proofs,
+                &[(txid, data_tree_root, 10)],
+                txid,
+                &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+                80,
+            ),
             proofs.len()
         );
     }
 
     #[test]
-    fn reorg_proof_count_is_the_shared_group_length() {
+    fn reorg_proof_count_is_tx_specific() {
         let first_txid = H256::repeat_byte(8);
         let second_txid = H256::repeat_byte(9);
         let data_tree_root = DataTreeRoot(H256::repeat_byte(10));
-        let proof = |chunk_start, chunk_end| {
+        let proof = |tx_id, chunk_start, chunk_end| {
             IngressProof::V2(IngressProofV2 {
                 signature: Default::default(),
+                tx_id,
                 data_tree_root,
                 data_size: 10,
                 chunk_start,
                 chunk_end,
-                proof: H256::repeat_byte(11),
+                ingress_root: irys_types::IngressRoot(H256::repeat_byte(11)),
                 chain_id: 1,
                 anchor: H256::repeat_byte(12),
             })
         };
-        let proofs = vec![proof(0, 5), proof(5, 10)];
+        let proofs = vec![
+            proof(first_txid, 0, 5),
+            proof(first_txid, 5, 10),
+            proof(second_txid, 0, 10),
+        ];
         let tx_headers = vec![
             (first_txid, data_tree_root, 10),
             (second_txid, data_tree_root, 10),
         ];
 
         assert_eq!(
-            best_effort_reorg_tx_proof_count(&proofs, &tx_headers, first_txid, 80),
+            best_effort_reorg_tx_proof_count(
+                &proofs,
+                &tx_headers,
+                first_txid,
+                &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+                80
+            ),
             2
         );
         assert_eq!(
-            best_effort_reorg_tx_proof_count(&proofs, &tx_headers, second_txid, 80),
-            2
+            best_effort_reorg_tx_proof_count(
+                &proofs,
+                &tx_headers,
+                second_txid,
+                &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+                80
+            ),
+            1
         );
     }
 }

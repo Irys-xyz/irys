@@ -712,7 +712,9 @@ where
         let source_miner_address = proof_request.miner_address;
         debug!(
             "Node {}: Gossip ingress_proof received from peer {}: {:?}",
-            self.gossip_client.mining_address, source_miner_address, proof_request.data.proof
+            self.gossip_client.mining_address,
+            source_miner_address,
+            proof_request.data.ingress_root
         );
 
         let proof = proof_request.data;
@@ -3891,11 +3893,12 @@ mod ingress_tests {
                 &signature_bytes,
                 false,
             )),
+            tx_id: H256::random(),
             data_tree_root: DataTreeRoot(H256::random()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::random(),
+            ingress_root: irys_types::IngressRoot(H256::random()),
             chain_id: config.consensus.chain_id,
             anchor: H256::random(),
         });

@@ -12,7 +12,9 @@
 //!     results of a child block.
 use crate::{
     block_tree_service::{BlockStateUpdated, ReorgEvent, ValidationResult},
-    block_validation::{RecallWindowCache, ValidationCancelReason, ValidationError},
+    block_validation::{
+        RecallWindowCache, ValidatedIngressSigners, ValidationCancelReason, ValidationError,
+    },
     mempool_guard::MempoolReadGuard,
     metrics,
     services::ServiceSenders,
@@ -25,7 +27,8 @@ use irys_domain::{
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reward_curve::HalvingCurve;
 use irys_types::{
-    BlockHash, Config, IrysBlockHeader, SealedBlock, SendTraced as _, TokioServiceHandle, Traced,
+    BlockHash, Config, H256, IrysBlockHeader, SealedBlock, SendTraced as _, TokioServiceHandle,
+    Traced,
 };
 use irys_vdf::ReanchorSignals;
 use irys_vdf::state::{
@@ -33,6 +36,7 @@ use irys_vdf::state::{
 };
 use irys_vdf::verify::is_seed_data_valid;
 use reth::tasks::shutdown::Shutdown;
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -376,6 +380,7 @@ pub enum ValidationServiceMessage {
         block: Arc<SealedBlock>,
         skip_vdf_validation: bool,
     },
+    StoreValidatedIngressSigners(Arc<ValidatedIngressSigners>),
 }
 
 /// Main validation service structure
@@ -432,6 +437,34 @@ pub(crate) struct ValidationServiceInner {
     /// Bounded hash-keyed cache of fork-local VDF recall windows so consecutive
     /// blocks on any branch extend their parent's prefix in O(1) without MDBX.
     pub(crate) recall_window_cache: Arc<RecallWindowCache>,
+    pub(crate) ingress_signer_cache: Mutex<IngressSignerCache>,
+}
+
+pub(crate) type IngressSignerCache =
+    VecDeque<((BlockHash, Vec<H256>), Arc<ValidatedIngressSigners>)>;
+
+pub(crate) fn cached_ingress_signers(
+    cache: &IngressSignerCache,
+    key: &(BlockHash, Vec<H256>),
+) -> Option<Arc<ValidatedIngressSigners>> {
+    cache
+        .iter()
+        .find(|(cached_key, _)| cached_key == key)
+        .map(|(_, artifact)| Arc::clone(artifact))
+}
+
+pub(crate) fn store_ingress_signers(
+    cache: &mut IngressSignerCache,
+    artifact: Arc<ValidatedIngressSigners>,
+) {
+    let key = (artifact.block_hash, artifact.proof_ids.clone());
+    if let Some(index) = cache.iter().position(|(cached_key, _)| cached_key == &key) {
+        cache.remove(index);
+    }
+    cache.push_back((key, artifact));
+    if cache.len() > 128 {
+        cache.pop_front();
+    }
 }
 
 impl ValidationService {
@@ -488,6 +521,7 @@ impl ValidationService {
                         chain_sync_state,
                         reward_curve,
                         recall_window_cache: Arc::new(RecallWindowCache::new()),
+                        ingress_signer_cache: Mutex::new(VecDeque::new()),
                     }),
                 };
 
@@ -541,10 +575,18 @@ impl ValidationService {
                 traced = self.msg_rx.recv() => {
                     match traced {
                         Some(traced) => {
-                            let (ValidationServiceMessage::ValidateBlock {
-                                block,
-                                skip_vdf_validation,
-                            }, parent_span) = traced.into_parts();
+                            let (message, parent_span) = traced.into_parts();
+                            let (block, skip_vdf_validation) = match message {
+                                ValidationServiceMessage::ValidateBlock {
+                                    block,
+                                    skip_vdf_validation,
+                                } => (block, skip_vdf_validation),
+                                ValidationServiceMessage::StoreValidatedIngressSigners(artifact) => {
+                                    let mut cache = self.inner.ingress_signer_cache.lock().unwrap();
+                                    store_ingress_signers(&mut cache, artifact);
+                                    continue;
+                                }
+                            };
 
                             let task = block_validation_task::BlockValidationTask::new(
                                 block.clone(),
@@ -1487,6 +1529,46 @@ mod tests {
     use irys_types::{H256, H256List, NodeConfig, VDFLimiterInfo};
     use irys_vdf::VdfStep;
     use irys_vdf::state::{CancelEnum, test_helpers::mocked_vdf_service};
+
+    fn ingress_signer_artifact(
+        block_hash: H256,
+        proof_ids: Vec<H256>,
+    ) -> Arc<ValidatedIngressSigners> {
+        Arc::new(ValidatedIngressSigners {
+            block_hash,
+            proof_ids,
+            signers: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn ingress_signer_cache_keys_the_exact_proof_set() {
+        let block_hash = H256::repeat_byte(1);
+        let first_ids = vec![H256::repeat_byte(2)];
+        let second_ids = vec![H256::repeat_byte(3), H256::repeat_byte(4)];
+        let missing_ids = vec![H256::repeat_byte(5)];
+        let first = ingress_signer_artifact(block_hash, first_ids.clone());
+        let second = ingress_signer_artifact(block_hash, second_ids.clone());
+        let mut cache = IngressSignerCache::new();
+
+        assert!(cached_ingress_signers(&cache, &(block_hash, first_ids.clone())).is_none());
+        store_ingress_signers(&mut cache, Arc::clone(&first));
+        assert!(Arc::ptr_eq(
+            &cached_ingress_signers(&cache, &(block_hash, first_ids.clone())).expect("cache hit"),
+            &first,
+        ));
+
+        store_ingress_signers(&mut cache, Arc::clone(&second));
+        assert!(Arc::ptr_eq(
+            &cached_ingress_signers(&cache, &(block_hash, first_ids)).expect("first set remains"),
+            &first,
+        ));
+        assert!(Arc::ptr_eq(
+            &cached_ingress_signers(&cache, &(block_hash, second_ids)).expect("second set hit"),
+            &second,
+        ));
+        assert!(cached_ingress_signers(&cache, &(block_hash, missing_ids)).is_none());
+    }
 
     /// `ValidateSeeds` and `ValidateBatch` are watched by the 15s stage clock.
     /// That clock must measure the check, so neither stage may wait on the

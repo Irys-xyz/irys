@@ -107,6 +107,7 @@ async fn make_publish_candidate(
     let anchor = node.get_anchor().await?;
     let ingress_proof = generate_ingress_proof(
         signer,
+        data_tx.header.id,
         data_tx.header.data_tree_root,
         data_tx.header.data_size,
         0,

@@ -1768,7 +1768,7 @@ impl IrysNodeTest<IrysNodeCtx> {
             // Snapshot ingress proofs from the cache DB into a map by data_commitment.
             // IngressProofs lives in the cache env after the V3->V4 split, so
             // we open a read transaction against the cache env explicitly.
-            let ingress_proofs_by_commitment = self
+            let ingress_proofs_by_tx = self
                 .node_ctx
                 .db
                 .view_cache(|tx| walk_all::<IngressProofs, _>(tx.inner()))
@@ -1816,7 +1816,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                     .unwrap_or(0);
                 last_have = n;
                 if ingress_status_satisfies_wait(status.as_ref(), num_proofs) {
-                    if let Some(tx_proofs) = ingress_proofs_by_commitment.get(&data_commitment) {
+                    if let Some(tx_proofs) = ingress_proofs_by_tx.get(&tx_header.id) {
                         for ingress_proof in tx_proofs.iter() {
                             assert_eq!(
                                 ingress_proof

@@ -365,7 +365,11 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
         setup_start.elapsed().as_secs_f64()
     );
     let body = vec![42; body_bytes];
-    let ingress_hash = irys_types::generate_ingress_data_hash(&body, local_address);
+    let ingress_hash = irys_types::generate_signer_chunk_root(
+        &irys_types::data_tree::Geometry::TESTING,
+        &body,
+        local_address,
+    )?;
     // Every fixture tx is resolved. Cached, each block is walked once to its
     // end; uncached, each tx walks its block's prefix up to itself.
     let (expected_prefix_reads, expected_canonical_lookups) = if span_cache {
@@ -411,7 +415,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                             },
                         },
                     )?;
-                    irys_database::store_ingress_data_hash(
+                    irys_database::store_signer_chunk_root(
                         tx,
                         data_commitment,
                         local_address,

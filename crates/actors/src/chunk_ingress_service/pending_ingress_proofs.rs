@@ -1,6 +1,12 @@
 use irys_types::ingress::IngressProof;
 use irys_types::{BlockHash, H256, IrysAddress};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug)]
+pub(crate) struct PendingIngressProof {
+    pub(crate) proof: IngressProof,
+    pub(crate) parked_at_height: u64,
+}
 
 /// Ingress proofs parked because their anchor is unknown or not canonical.
 ///
@@ -8,18 +14,20 @@ use std::collections::{HashMap, HashSet};
 /// newly imported block can drain only the proofs waiting on it.
 #[derive(Debug)]
 pub(crate) struct PendingIngressProofs {
-    by_id: HashMap<H256, (IngressProof, IrysAddress, Option<u64>, u64)>,
-    by_anchor: HashMap<BlockHash, HashSet<H256>>,
-    by_signer_count: HashMap<IrysAddress, usize>,
+    by_id: BTreeMap<H256, (IngressProof, IrysAddress, Option<u64>, u64)>,
+    by_anchor: BTreeMap<BlockHash, BTreeSet<H256>>,
+    by_tx: BTreeMap<H256, BTreeSet<H256>>,
+    by_signer_count: BTreeMap<IrysAddress, usize>,
     max_entries: usize,
 }
 
 impl PendingIngressProofs {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {
-            by_id: HashMap::new(),
-            by_anchor: HashMap::new(),
-            by_signer_count: HashMap::new(),
+            by_id: BTreeMap::new(),
+            by_anchor: BTreeMap::new(),
+            by_tx: BTreeMap::new(),
+            by_signer_count: BTreeMap::new(),
             max_entries: max_entries.max(1),
         }
     }
@@ -68,7 +76,7 @@ impl PendingIngressProofs {
         {
             return false;
         }
-        self.index(id, new_anchor);
+        self.index(id, new_anchor, proof.tx_id);
         self.by_id
             .insert(id, (proof, signer, anchor_height, parked_at_height));
         *self.by_signer_count.entry(signer).or_default() += 1;
@@ -81,22 +89,8 @@ impl PendingIngressProofs {
         anchor: BlockHash,
         canonical_tip_height: u64,
         anchor_expiry_depth: u64,
-    ) -> Vec<IngressProof> {
-        let minimum_anchor_height = canonical_tip_height.saturating_sub(anchor_expiry_depth);
-        let expired: Vec<_> = self
-            .by_id
-            .iter()
-            .filter_map(
-                |(id, (_, _, anchor_height, parked_at_height))| match anchor_height {
-                    Some(height) if *height < minimum_anchor_height => Some(*id),
-                    None if *parked_at_height < minimum_anchor_height => Some(*id),
-                    _ => None,
-                },
-            )
-            .collect();
-        for id in expired {
-            self.remove(id);
-        }
+    ) -> Vec<PendingIngressProof> {
+        self.discard_expired(canonical_tip_height, anchor_expiry_depth);
 
         let ids: Vec<_> = self
             .by_anchor
@@ -108,29 +102,74 @@ impl PendingIngressProofs {
         ids.into_iter().filter_map(|id| self.remove(id)).collect()
     }
 
-    fn index(&mut self, id: H256, anchor: BlockHash) {
-        self.by_anchor.entry(anchor).or_default().insert(id);
+    pub(crate) fn take_for_tx(
+        &mut self,
+        tx_id: H256,
+        canonical_tip_height: u64,
+        anchor_expiry_depth: u64,
+    ) -> Vec<PendingIngressProof> {
+        self.discard_expired(canonical_tip_height, anchor_expiry_depth);
+        let ids = self
+            .by_tx
+            .get(&tx_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        ids.into_iter().filter_map(|id| self.remove(id)).collect()
     }
 
-    fn unindex(&mut self, id: H256, anchor: BlockHash) {
+    fn discard_expired(&mut self, canonical_tip_height: u64, anchor_expiry_depth: u64) {
+        let minimum_anchor_height = canonical_tip_height.saturating_sub(anchor_expiry_depth);
+        let expired = self
+            .by_id
+            .iter()
+            .filter_map(
+                |(id, (_, _, anchor_height, parked_at_height))| match anchor_height {
+                    Some(height) if *height < minimum_anchor_height => Some(*id),
+                    None if *parked_at_height < minimum_anchor_height => Some(*id),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        for id in expired {
+            self.remove(id);
+        }
+    }
+
+    fn index(&mut self, id: H256, anchor: BlockHash, tx_id: H256) {
+        self.by_anchor.entry(anchor).or_default().insert(id);
+        self.by_tx.entry(tx_id).or_default().insert(id);
+    }
+
+    fn unindex(&mut self, id: H256, anchor: BlockHash, tx_id: H256) {
         if let Some(ids) = self.by_anchor.get_mut(&anchor) {
             ids.remove(&id);
             if ids.is_empty() {
                 self.by_anchor.remove(&anchor);
             }
         }
+        if let Some(ids) = self.by_tx.get_mut(&tx_id) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.by_tx.remove(&tx_id);
+            }
+        }
     }
 
-    fn remove(&mut self, id: H256) -> Option<IngressProof> {
-        let (proof, signer, _, _) = self.by_id.remove(&id)?;
-        self.unindex(id, proof.anchor);
+    fn remove(&mut self, id: H256) -> Option<PendingIngressProof> {
+        let (proof, signer, _, parked_at_height) = self.by_id.remove(&id)?;
+        self.unindex(id, proof.anchor, proof.tx_id);
         if let Some(count) = self.by_signer_count.get_mut(&signer) {
             *count -= 1;
             if *count == 0 {
                 self.by_signer_count.remove(&signer);
             }
         }
-        Some(proof)
+        Some(PendingIngressProof {
+            proof,
+            parked_at_height,
+        })
     }
 }
 
@@ -147,11 +186,12 @@ mod tests {
         r_s[32] = (sig_seed >> 8) as u8;
         IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::new(Signature::from_bytes_and_parity(&r_s, false)),
+            tx_id: H256::zero(),
             data_tree_root: irys_types::DataTreeRoot(H256::zero()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
-            proof: H256::zero(),
+            ingress_root: irys_types::IngressRoot(H256::zero()),
             chain_id: 0,
             anchor,
         })

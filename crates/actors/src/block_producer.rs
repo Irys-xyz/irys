@@ -368,6 +368,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TooManyCommitmentTxs { .. }
         | PreValidationError::TooManyDataTxs { .. }
         | PreValidationError::TooManyPublishTxs { .. }
+        | PreValidationError::TooManyIngressProofs { .. }
         | PreValidationError::TxFoundInMultipleBlocks { .. }
         | PreValidationError::TxInMultipleLedgers { .. }
         | PreValidationError::UnstakedIngressProofSigner { .. }

@@ -1,5 +1,6 @@
 use crate::utils::{
-    IrysNodeTest, assert_validation_error, read_block_from_state, solution_context,
+    IrysNodeTest, assert_validation_error, build_sealed_block, read_block_from_state,
+    solution_context,
 };
 use irys_actors::{
     BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
@@ -19,11 +20,103 @@ use irys_types::{
     IrysBlockHeader, NodeConfig, SealedBlock, irys::IrysSigner,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 struct ForgedIngressProofStrategy {
     prod: ProductionStrategy,
     data_tx: DataTransactionHeader,
     proofs: IngressProofsList,
+}
+
+#[test_log::test(tokio::test)]
+async fn block_confirmed_submit_wakes_a_parked_ingress_proof() -> eyre::Result<()> {
+    let mut config = NodeConfig::testing();
+    config.consensus.get_mut().chunk_size = 32;
+    let signer = config.signer();
+    let peer_signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&peer_signer]);
+    let producer = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("PARKED_PROOF_PRODUCER", 20)
+        .await;
+    let peer_config = producer.testing_peer_with_signer(&peer_signer);
+    let peer = IrysNodeTest::new(peer_config)
+        .start_with_name("PARKED_PROOF_PEER")
+        .await;
+    producer.gossip_disable();
+    peer.gossip_disable();
+
+    let anchor = producer.get_anchor().await?;
+    let data = vec![0x5a; 64];
+    let price = producer
+        .get_data_price(DataLedger::Publish, data.len() as u64)
+        .await?;
+    let tx = signer.sign_transaction(signer.create_publish_transaction(
+        data.clone(),
+        anchor,
+        price.perm_fee.into(),
+        price.term_fee.into(),
+    )?)?;
+    let proof = generate_ingress_proof(
+        &signer,
+        tx.header.id,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        2,
+        data.chunks(32).map(Ok::<_, eyre::Report>),
+        config.consensus_config().chain_id,
+        anchor,
+    )?;
+
+    peer.ingest_ingress_proof(proof.clone()).await?;
+    let stored_before = peer
+        .node_ctx
+        .db
+        .view_cache_eyre(|tx| Ok(irys_database::ingress_proofs_by_tx(tx, proof.tx_id)?.len()))?;
+    assert_eq!(stored_before, 0, "proof waits for its Submit transaction");
+    assert!(peer.node_ctx.db.view_cache_eyre(|cache_tx| {
+        Ok(cache_tx
+            .get::<irys_database::tables::CachedDataRoots>(
+                tx.header
+                    .data_commitment(&peer.node_ctx.config.data_tree_geometry()),
+            )?
+            .is_none())
+    })?);
+
+    producer.post_data_tx_raw(&tx.header).await;
+    let (header, payload, block_txs) = producer.mine_block_without_gossip().await?;
+    peer.node_ctx
+        .block_pool
+        .add_execution_payload_to_cache(payload.block().clone())
+        .await
+        .expect("payload body matches its header");
+    let sealed = build_sealed_block(header.as_ref().clone(), &block_txs)?;
+    let submit_txs = sealed.transactions().get_ledger_txs(DataLedger::Submit);
+    assert_eq!(submit_txs.len(), 1);
+    assert_eq!(
+        submit_txs[0].id, tx.header.id,
+        "the peer must learn the transaction from the confirmed block"
+    );
+    producer.send_block_to_peer(&peer, sealed).await?;
+    peer.wait_for_block_at_height(header.height, 20).await?;
+    let stored = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let stored = peer.node_ctx.db.view_cache_eyre(|tx| {
+                Ok(irys_database::ingress_proofs_by_tx(tx, proof.tx_id)?
+                    .into_iter()
+                    .any(|(_, cached)| cached.proof.id() == proof.id()))
+            })?;
+            if stored {
+                return Ok::<_, eyre::Report>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    peer.stop().await;
+    producer.stop().await;
+    stored??;
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -56,6 +149,13 @@ impl BlockProdStrategy for ForgedIngressProofStrategy {
                 txs: vec![self.data_tx.clone()],
                 proofs: Some(self.proofs.clone()),
                 submit_start_offsets: vec![0],
+                recovered_signers: vec![
+                    self.proofs
+                        .0
+                        .iter()
+                        .map(|proof| proof.recover_signer().expect("valid test proof"))
+                        .collect(),
+                ],
             },
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
@@ -110,6 +210,13 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
                     txs: vec![self.data_tx.clone()],
                     proofs: Some(self.evil_proofs.clone()),
                     submit_start_offsets: vec![0],
+                    recovered_signers: vec![
+                        self.evil_proofs
+                            .0
+                            .iter()
+                            .map(|proof| proof.recover_signer().expect("valid test proof"))
+                            .collect(),
+                    ],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -150,6 +257,7 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
     let make_proof = |signer: &IrysSigner, anchor| {
         generate_ingress_proof(
             signer,
+            tx.header.id,
             tx.header.data_tree_root,
             tx.header.data_size,
             0,
@@ -172,12 +280,9 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
     // 2. Block carrying proof signed by unstaked signer fails prevalidation
     let valid_proof = genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
         let mut found_proof = None;
-        let data_commitment = tx
-            .header
-            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
         for (root, cached) in walk_all::<IngressProofsTable, _>(db_tx.inner()).expect("walk proofs")
         {
-            if root == data_commitment {
+            if root == tx.header.id {
                 found_proof = Some(cached.proof.clone());
                 break;
             }
@@ -187,11 +292,12 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
 
     let mut evil_proof = IngressProof::V2(IngressProofV2 {
         signature: Default::default(),
+        tx_id: valid_proof.tx_id,
         data_tree_root: valid_proof.data_tree_root,
         data_size: valid_proof.data_size,
         chunk_start: valid_proof.chunk_start,
         chunk_end: valid_proof.chunk_end,
-        proof: valid_proof.proof,
+        ingress_root: valid_proof.ingress_root,
         chain_id: valid_proof.chain_id,
         anchor: valid_proof.anchor,
     });
@@ -274,6 +380,7 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
     node.mine_block().await?;
     let forged_proof = generate_ingress_proof(
         &signer,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,
@@ -284,6 +391,7 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
     )?;
     let honest_proof = generate_ingress_proof(
         &signer,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,
@@ -393,6 +501,7 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
     let mut proofs = vec![
         generate_ingress_proof(
             &signer,
+            tx.header.id,
             tx.header.data_tree_root,
             tx.header.data_size,
             0,
@@ -403,6 +512,7 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
         )?,
         generate_ingress_proof(
             &second_proof_signer,
+            tx.header.id,
             tx.header.data_tree_root,
             tx.header.data_size,
             0,
@@ -489,6 +599,7 @@ async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Res
     node.mine_block().await?;
     let proof = generate_ingress_proof(
         &signer,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,
@@ -566,6 +677,7 @@ async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<(
         .chunk_count(tx.header.data_size)?;
     let valid_proof = generate_ingress_proof(
         &genesis_signer,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,
@@ -576,6 +688,7 @@ async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<(
     )?;
     let non_assignee_proof = generate_ingress_proof(
         &non_assignee,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,
@@ -753,6 +866,7 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
     // Generate proof from signer B (currently unstaked, but proof is still valid structurally)
     let signer_b_proof = generate_ingress_proof(
         &signer_b,
+        tx.header.id,
         tx.header.data_tree_root,
         tx.header.data_size,
         0,

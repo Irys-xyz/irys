@@ -214,7 +214,7 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
     node.wait_for_chunk_cache_count(1, 10).await?;
     node.node_ctx.db.view_cache_eyre(|rtx| {
         assert!(rtx.get::<CachedDataRoots>(published_commitment)?.is_some());
-        assert!(rtx.get::<IngressProofs>(published_commitment)?.is_none());
+        assert!(rtx.get::<IngressProofs>(tx.header.id)?.is_none());
         Ok(())
     })?;
 

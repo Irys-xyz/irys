@@ -456,32 +456,35 @@ impl Config {
             "consensus.hardforks.frontier.number_of_ingress_proofs_total must be > 0"
         );
         ensure!(
-            self.consensus
-                .hardforks
-                .frontier
-                .max_ingress_proofs_per_commitment
-                > 0,
-            "consensus.hardforks.frontier.max_ingress_proofs_per_commitment must be > 0"
+            self.consensus.hardforks.frontier.max_ingress_proofs_per_tx > 0,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_tx must be > 0"
         );
-        let max_proofs_per_commitment = self
-            .consensus
-            .hardforks
-            .frontier
-            .max_ingress_proofs_per_commitment;
+        let max_proofs_per_tx = self.consensus.hardforks.frontier.max_ingress_proofs_per_tx;
         let max_proofs_per_signer = self
             .consensus
             .hardforks
             .frontier
-            .max_ingress_proofs_per_signer_per_commitment;
+            .max_ingress_proofs_per_signer_per_tx;
         ensure!(
             max_proofs_per_signer > 0,
-            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_commitment must be > 0"
+            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx must be > 0"
         );
         ensure!(
-            max_proofs_per_signer <= max_proofs_per_commitment,
-            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_commitment \
-             ({max_proofs_per_signer}) must be <= max_ingress_proofs_per_commitment \
-             ({max_proofs_per_commitment})"
+            max_proofs_per_signer <= max_proofs_per_tx,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx \
+             ({max_proofs_per_signer}) must be <= max_ingress_proofs_per_tx \
+             ({max_proofs_per_tx})"
+        );
+        let max_proofs_per_block = self
+            .consensus
+            .hardforks
+            .frontier
+            .max_ingress_proofs_per_block;
+        ensure!(
+            max_proofs_per_block >= max_proofs_per_tx,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_block \
+             ({max_proofs_per_block}) must be >= max_ingress_proofs_per_tx \
+             ({max_proofs_per_tx})"
         );
         // Assignee proofs are a subset of the total proofs.
         ensure!(
@@ -2673,33 +2676,30 @@ mod validate_tests {
     }
 
     #[test]
-    fn validate_rejects_zero_max_ingress_proofs_per_commitment() {
+    fn validate_rejects_zero_max_ingress_proofs_per_tx() {
         let cfg = config_with_consensus(|consensus| {
-            consensus
-                .hardforks
-                .frontier
-                .max_ingress_proofs_per_commitment = 0;
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 0;
         });
 
         let error = cfg.validate().unwrap_err().to_string();
         assert!(
-            error.contains("max_ingress_proofs_per_commitment must be > 0"),
+            error.contains("max_ingress_proofs_per_tx must be > 0"),
             "unexpected validation error: {error}"
         );
     }
 
     #[test]
-    fn validate_rejects_zero_max_ingress_proofs_per_signer_per_commitment() {
+    fn validate_rejects_zero_max_ingress_proofs_per_signer_per_tx() {
         let cfg = config_with_consensus(|consensus| {
             consensus
                 .hardforks
                 .frontier
-                .max_ingress_proofs_per_signer_per_commitment = 0;
+                .max_ingress_proofs_per_signer_per_tx = 0;
         });
 
         let error = cfg.validate().unwrap_err().to_string();
         assert!(
-            error.contains("max_ingress_proofs_per_signer_per_commitment must be > 0"),
+            error.contains("max_ingress_proofs_per_signer_per_tx must be > 0"),
             "unexpected validation error: {error}"
         );
     }
@@ -2707,23 +2707,46 @@ mod validate_tests {
     #[test]
     fn validate_rejects_per_signer_ingress_proof_cap_above_group_cap() {
         let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 7;
             consensus
                 .hardforks
                 .frontier
-                .max_ingress_proofs_per_commitment = 7;
-            consensus
-                .hardforks
-                .frontier
-                .max_ingress_proofs_per_signer_per_commitment = 8;
+                .max_ingress_proofs_per_signer_per_tx = 8;
         });
 
         let error = cfg.validate().unwrap_err().to_string();
         assert!(
             error.contains(
-                "max_ingress_proofs_per_signer_per_commitment (8) must be <= max_ingress_proofs_per_commitment (7)"
+                "max_ingress_proofs_per_signer_per_tx (8) must be <= max_ingress_proofs_per_tx (7)"
             ),
             "unexpected validation error: {error}"
         );
+    }
+
+    #[test]
+    fn validate_rejects_ingress_proof_block_cap_below_tx_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 81;
+            consensus.hardforks.frontier.max_ingress_proofs_per_block = 80;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "max_ingress_proofs_per_block (80) must be >= max_ingress_proofs_per_tx (81)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_ingress_proof_block_cap_equal_to_tx_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 80;
+            consensus.hardforks.frontier.max_ingress_proofs_per_block = 80;
+        });
+
+        cfg.validate().unwrap();
     }
 
     /// Runtime panic / freeze configs that used to pass validate() — message substring match.

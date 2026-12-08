@@ -197,24 +197,27 @@ mod tests {
     fn reanchored_proof_is_not_deduplicated_as_seen() {
         let config = ConsensusConfig::testing();
         let signer = IrysSigner::random_signer(&config);
+        let tx_id = H256::random();
         let first = generate_ingress_proof_from_root(
             &signer,
+            tx_id,
             DataTreeRoot(H256::random()),
             config.chunk_size,
             0,
             1,
-            H256::random(),
+            irys_types::IngressRoot(H256::random()),
             config.chain_id,
             H256::random(),
         )
         .expect("sign first proof");
         let reanchored = generate_ingress_proof_from_root(
             &signer,
+            tx_id,
             first.data_tree_root,
             first.data_size,
             first.chunk_start,
             first.chunk_end,
-            first.proof,
+            first.ingress_root,
             first.chain_id,
             H256::random(),
         )

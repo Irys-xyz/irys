@@ -18,12 +18,12 @@ use crate::tx_selector::helpers::{
 use eyre::eyre;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::tables::CompactCachedIngressProof;
-use irys_database::{DatabaseProvider, ingress_proofs_by_commitment};
+use irys_database::{DatabaseProvider, ingress_proofs_by_tx};
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot};
 use irys_types::{Config, DataTransactionHeader, H256, IngressProof, IrysAddress, UnixTimestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Chain and epoch inputs for one assessment.
 ///
@@ -168,10 +168,9 @@ pub fn load_submit_ingress_assessment(
     tx_header: &DataTransactionHeader,
     query: &IngressStatusQuery<'_>,
 ) -> eyre::Result<IngressProofAssessment> {
-    let data_commitment = tx_header.data_commitment(&query.config.data_tree_geometry());
     let stored = query
         .db
-        .view_cache_eyre(|read_tx| ingress_proofs_by_commitment(read_tx, data_commitment))?;
+        .view_cache_eyre(|read_tx| ingress_proofs_by_tx(read_tx, tx_header.id))?;
     let proofs = stored.into_iter().map(|(_, proof)| proof).collect();
     assess_submit_ingress_proofs(tx_header, proofs, query)
 }
@@ -186,14 +185,20 @@ pub fn load_submit_ingress_assessment(
 /// assigned, and the assignee gate clamps to 0. The range is read even when
 /// `stored_proofs` is empty.
 ///
-/// A stored proof that fails `pre_validate` stays observed and is not eligible.
-/// The selector still aborts that transaction when any candidate fails
-/// `pre_validate`.
+/// A stored proof that fails transaction-bound prevalidation is not observed.
 pub(crate) fn assess_submit_ingress_proofs(
     tx_header: &DataTransactionHeader,
-    stored_proofs: Vec<CompactCachedIngressProof>,
+    mut stored_proofs: Vec<CompactCachedIngressProof>,
     query: &IngressStatusQuery<'_>,
 ) -> eyre::Result<IngressProofAssessment> {
+    let geometry = query.config.data_tree_geometry();
+    stored_proofs.retain(|cached| {
+        cached.proof.chain_id == query.config.consensus.chain_id
+            && cached
+                .proof
+                .pre_validate(tx_header, &geometry)
+                .is_ok_and(|signer| signer == cached.address)
+    });
     let (observed, _) = keep_first_per_address(
         stored_proofs.iter().map(|proof| proof.address).collect(),
         |address| *address,
@@ -223,9 +228,8 @@ pub(crate) fn assess_submit_ingress_proofs(
     let signers = observed
         .into_iter()
         .map(|address| {
-            // A stored proof that is not a candidate (expired, bad anchor, or
-            // failed `pre_validate`) has no recovered signer, so its stored
-            // address is checked directly.
+            // A stored proof that is not a candidate (expired or bad anchor)
+            // has no recovered signer, so its stored address is checked directly.
             let (assigned, eligible) = match candidate_assigned.get(&address) {
                 Some(&assigned) => (
                     assigned,
@@ -319,10 +323,11 @@ fn assess_coverage(
         .map(|(proof, _)| proof.clone())
         .collect::<Vec<_>>();
     let group = IngressProofGroup {
+        tx_id: tx_header.id,
+        tx_index: 0,
         data_tree_root: tx_header.data_tree_root,
         data_size: tx_header.data_size,
         proofs: &proofs,
-        tx_indices: vec![0],
     };
     let lowest_chunk_coverage = coverage_segments(chunk_count, &group, &slot_ranges)
         .into_iter()
@@ -393,19 +398,18 @@ fn coverage_candidates(
     Ok(anchor_valid
         .into_iter()
         .filter_map(|cached| {
-            if cached.proof.chain_id != query.config.consensus.chain_id {
+            if cached.proof.chain_id != query.config.consensus.chain_id
+                || cached.proof.tx_id != tx_header.id
+                || cached
+                    .proof
+                    .pre_validate_fields(tx_header, &geometry)
+                    .is_err()
+                || !query.epoch_snapshot.is_staked(cached.address)
+            {
                 return None;
             }
-            let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
-                && geometry
-                    .chunk_count(cached.proof.data_size)
-                    .is_ok_and(|chunk_count| cached.proof.chunk_end <= chunk_count);
             match cached.proof.data_commitment(&geometry) {
-                Ok(proof_commitment)
-                    if proof_commitment == data_commitment
-                        && valid_range
-                        && query.epoch_snapshot.is_staked(cached.address) =>
-                {
+                Ok(proof_commitment) if proof_commitment == data_commitment => {
                     Some((cached.proof, cached.address))
                 }
                 Ok(_) => None,
@@ -434,33 +438,25 @@ fn selector_candidates(
     let min_anchor_height = min_ingress_proof_anchor_height(query.parent_height + 1, query.config);
     let mut anchor_valid =
         anchor_valid_ingress_proofs(non_expired, query.block_tree, query.db, min_anchor_height)?;
-    anchor_valid.retain(|cached| cached.proof.chain_id == query.config.consensus.chain_id);
-    let (deduped, _) = dedup_ingress_proofs_by_signer(anchor_valid);
-    let data_commitment = tx_header.data_commitment(&query.config.data_tree_geometry());
-
     let geometry = query.config.data_tree_geometry();
+    let data_commitment = tx_header.data_commitment(&geometry);
+    anchor_valid.retain(|cached| {
+        cached.proof.chain_id == query.config.consensus.chain_id
+            && cached.proof.tx_id == tx_header.id
+            && cached
+                .proof
+                .pre_validate_fields(tx_header, &geometry)
+                .is_ok()
+            && cached
+                .proof
+                .data_commitment(&geometry)
+                .is_ok_and(|proof_commitment| proof_commitment == data_commitment)
+    });
+    let (deduped, _) = dedup_ingress_proofs_by_signer(anchor_valid);
+
     Ok(deduped
         .into_iter()
-        .filter_map(|cached| {
-            let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
-                && geometry
-                    .chunk_count(cached.proof.data_size)
-                    .is_ok_and(|chunk_count| cached.proof.chunk_end <= chunk_count);
-            match cached.proof.data_commitment(&geometry) {
-                Ok(proof_commitment) if proof_commitment == data_commitment && valid_range => {
-                    Some((cached.address, cached.address))
-                }
-                Ok(_) => None,
-                Err(e) => {
-                    debug!(
-                        signer = %cached.address,
-                        error = %e,
-                        "ingress status: proof failed validation; counted as observed but not eligible"
-                    );
-                    None
-                }
-            }
-        })
+        .map(|cached| (cached.address, cached.address))
         .collect())
 }
 
@@ -510,9 +506,9 @@ mod tests {
     use irys_types::irys::IrysSigner;
     use irys_types::partition::PartitionAssignment;
     use irys_types::{
-        CommitmentStatus, Config, ConsensusConfig, DataCommitment, DataLedger,
-        DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-        DataTransactionMetadata, DataTreeRoot, H256, H256List, IrysBlockHeader, NodeConfig, U256,
+        CommitmentStatus, Config, ConsensusConfig, DataLedger, DataTransactionHeader,
+        DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
+        DataTreeRoot, H256, H256List, IrysBlockHeader, NodeConfig, U256,
     };
     use reth_db::transaction::DbTxMut as _;
 
@@ -620,6 +616,7 @@ mod tests {
             let chunk = [marker; 32];
             let proof = generate_ingress_proof(
                 signer,
+                data_root,
                 DataTreeRoot(data_root),
                 32,
                 0,
@@ -646,11 +643,12 @@ mod tests {
         ) -> eyre::Result<CompactCachedIngressProof> {
             let proof = generate_ingress_proof_from_root(
                 signer,
+                data_root,
                 DataTreeRoot(data_root),
                 data_size,
                 chunk_start,
                 chunk_end,
-                H256::repeat_byte(marker),
+                irys_types::IngressRoot(H256::repeat_byte(marker)),
                 self.config.consensus.chain_id,
                 anchor,
             )?;
@@ -658,11 +656,6 @@ mod tests {
                 address: signer.address(),
                 proof,
             }))
-        }
-
-        /// The commitment of a [`data_header`] built with `data_root`.
-        fn commitment(&self, data_root: H256) -> DataCommitment {
-            data_header(H256::zero(), data_root).data_commitment(&self.config.data_tree_geometry())
         }
 
         fn query(&self, secs: u64) -> IngressStatusQuery<'_> {
@@ -697,18 +690,14 @@ mod tests {
         Config::new_with_random_peer_id(node)
     }
 
-    fn data_header(tx_id: H256, data_root: H256) -> DataTransactionHeader {
-        data_header_with_size(tx_id, data_root, 32)
+    fn data_header(data_root: H256) -> DataTransactionHeader {
+        data_header_with_size(data_root, 32)
     }
 
-    fn data_header_with_size(
-        tx_id: H256,
-        data_root: H256,
-        data_size: u64,
-    ) -> DataTransactionHeader {
+    fn data_header_with_size(data_root: H256, data_size: u64) -> DataTransactionHeader {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                id: tx_id,
+                id: data_root,
                 data_tree_root: DataTreeRoot(data_root),
                 data_size,
                 ledger_id: u32::from(DataLedger::Submit),
@@ -798,7 +787,7 @@ mod tests {
     #[test]
     fn ingress_status_zero_proofs_is_confirmed_empty() -> eyre::Result<()> {
         let harness = Harness::testing()?;
-        let header = data_header(H256::random(), H256::random());
+        let header = data_header(H256::random());
 
         let empty = harness.assess(&header, &[], TS)?;
         assert_eq!(empty.observed(), 0);
@@ -835,7 +824,7 @@ mod tests {
         });
         let mut harness = Harness::open(Config::new_with_random_peer_id(node), 0, 5)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         write_submit_range(&harness.db, &header, 10, 25)?;
         let anchor = harness.anchor_at(0);
         let mut proofs = Vec::new();
@@ -856,7 +845,7 @@ mod tests {
     fn ingress_status_partial_eligible_proofs() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(6, 2), 0, 5)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         write_submit_range(&harness.db, &header, 10, 25)?;
         let anchor = harness.anchor_at(0);
 
@@ -951,7 +940,7 @@ mod tests {
     fn ingress_status_sufficient_eligible_proofs() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let anchor = harness.anchor_at(0);
         let signer = harness.signer();
         harness.stake(signer.address());
@@ -982,7 +971,7 @@ mod tests {
     fn ingress_status_duplicate_signers_count_once() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let anchor = harness.anchor_at(0);
         let signer = harness.signer();
         harness.stake(signer.address());
@@ -1016,7 +1005,7 @@ mod tests {
     fn ingress_status_later_valid_proof_replaces_an_expired_duplicate() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let signer = harness.signer();
         harness.stake(signer.address());
         let expired = harness.proof(&signer, data_root, H256::random(), 1)?;
@@ -1033,7 +1022,7 @@ mod tests {
         let mut harness = Harness::open(config_with(1, 0), 201, 201)?;
         let data_root = H256::random();
         let data_size = 2 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(H256::random(), data_root, data_size);
+        let header = data_header_with_size(data_root, data_size);
         let signer = harness.signer();
         harness.stake(signer.address());
         // Height 1 is inside the expiry window (min 1) and outside the inclusion
@@ -1067,17 +1056,17 @@ mod tests {
     }
 
     #[test]
-    fn ingress_status_foreign_chain_proof_is_not_eligible() -> eyre::Result<()> {
+    fn ingress_status_foreign_chain_proof_is_not_observed() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let signer = harness.signer();
         harness.stake(signer.address());
         let mut proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
         proof.0.proof.chain_id += 1;
 
         let got = harness.assess(&header, &[proof], TS)?;
-        assert_eq!(got.observed(), 1);
+        assert_eq!(got.observed(), 0);
         assert_eq!(got.eligible(), 0);
         Ok(())
     }
@@ -1086,7 +1075,7 @@ mod tests {
     fn ingress_status_unknown_anchor_is_observed_not_eligible() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let signer = harness.signer();
         harness.stake(signer.address());
         let proof = harness.proof(&signer, data_root, H256::random(), 1)?;
@@ -1103,7 +1092,7 @@ mod tests {
     fn ingress_status_expired_assigned_signer_still_owes_the_assignee_proof() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(1, 2), 201, 201)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         write_submit_range(&harness.db, &header, 10, 25)?;
         let signer = harness.signer();
         harness.stake(signer.address());
@@ -1133,7 +1122,7 @@ mod tests {
     fn ingress_status_assigned_deficit_with_enough_total_proofs() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(6, 2), 0, 5)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         write_submit_range(&harness.db, &header, 10, 25)?;
         let anchor = harness.anchor_at(0);
 
@@ -1169,7 +1158,7 @@ mod tests {
     fn ingress_status_multi_slot_assignment_and_clamp() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(2, 2), 0, 5)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         // [5, 24] intersects slots 0, 1, and 2 when a partition is 10 chunks.
         write_submit_range(&harness.db, &header, 5, 25)?;
         let anchor = harness.anchor_at(0);
@@ -1216,7 +1205,7 @@ mod tests {
     fn ingress_status_no_canonical_range_keeps_assignee_readiness_unmet() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(1, 2), 0, 5)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let signer = harness.signer();
         harness.stake(signer.address());
         let proof = harness.proof(&signer, data_root, harness.anchor_at(0), 1)?;
@@ -1236,7 +1225,7 @@ mod tests {
     fn ingress_status_reorg_drops_assignment() -> eyre::Result<()> {
         let mut harness = Harness::open(config_with(1, 2), 0, 5)?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let inclusion = write_submit_range(&harness.db, &header, 10, 25)?;
         let signer = harness.signer();
         harness.stake(signer.address());
@@ -1270,7 +1259,7 @@ mod tests {
     fn ingress_status_corrupt_submit_range_is_an_error() -> eyre::Result<()> {
         let harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         write_submit_range(&harness.db, &header, 10, 5)?;
 
         let empty = harness.assess(&header, &[], TS);
@@ -1293,7 +1282,7 @@ mod tests {
         let mut harness = Harness::open(config_with(2, 0), 0, 5)?;
         let data_root = H256::random();
         let data_size = 10 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(H256::random(), data_root, data_size);
+        let header = data_header_with_size(data_root, data_size);
         write_submit_range(&harness.db, &header, 0, 10)?;
         let anchor = harness.anchor_at(0);
 
@@ -1327,7 +1316,7 @@ mod tests {
         let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
         let data_root = H256::random();
         let data_size = 12 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(H256::random(), data_root, data_size);
+        let header = data_header_with_size(data_root, data_size);
         write_submit_range(&harness.db, &header, 8, 20)?;
         let anchor = harness.anchor_at(0);
 
@@ -1379,7 +1368,7 @@ mod tests {
         let mut harness = Harness::open(config_with(2, 1), 0, 5)?;
         let data_root = H256::random();
         let data_size = 12 * harness.config.consensus.chunk_size;
-        let header = data_header_with_size(H256::random(), data_root, data_size);
+        let header = data_header_with_size(data_root, data_size);
         write_submit_range(&harness.db, &header, 8, 20)?;
         let anchor = harness.anchor_at(0);
 
@@ -1414,45 +1403,37 @@ mod tests {
     }
 
     #[test]
-    fn ingress_status_pre_validate_failure_is_observed_not_fatal() -> eyre::Result<()> {
+    fn ingress_status_pre_validate_failure_is_filtered_before_dedup() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let anchor = harness.anchor_at(0);
-        let good_signer = harness.signer();
-        harness.stake(good_signer.address());
-        let good = harness.proof(&good_signer, data_root, anchor, 1)?;
-        let bad_signer = harness.signer();
-        harness.stake(bad_signer.address());
-        let bad = harness.proof(&bad_signer, H256::random(), anchor, 2)?;
+        let signer = harness.signer();
+        harness.stake(signer.address());
+        let good = harness.proof(&signer, data_root, anchor, 1)?;
+        let mut bad = harness.proof(&signer, data_root, anchor, 2)?;
+        bad.0.proof.data_tree_root = DataTreeRoot(H256::random());
 
-        let got = harness.assess(&header, &[good, bad], TS)?;
-        assert_eq!(got.observed(), 2);
+        let got = harness.assess(&header, &[bad, good], TS)?;
+        assert_eq!(got.observed(), 1);
         assert_eq!(got.eligible(), 1);
-        assert_eq!(got.unassigned(), 2);
+        assert_eq!(got.unassigned(), 1);
         assert_eq!(
             got.signers,
-            vec![
-                IngressProofSigner {
-                    address: good_signer.address(),
-                    assigned: false,
-                    eligible: true,
-                },
-                IngressProofSigner {
-                    address: bad_signer.address(),
-                    assigned: false,
-                    eligible: false,
-                },
-            ]
+            vec![IngressProofSigner {
+                address: signer.address(),
+                assigned: false,
+                eligible: true,
+            }]
         );
         Ok(())
     }
 
     #[test]
-    fn ingress_status_load_reads_only_the_data_commitment() -> eyre::Result<()> {
+    fn ingress_status_load_reads_only_the_transaction() -> eyre::Result<()> {
         let mut harness = Harness::testing()?;
         let data_root = H256::random();
-        let header = data_header(H256::random(), data_root);
+        let header = data_header(data_root);
         let anchor = harness.anchor_at(0);
         let signer = harness.signer();
         harness.stake(signer.address());
@@ -1462,8 +1443,8 @@ mod tests {
         let other = harness.proof(&other_signer, other_root, anchor, 2)?;
 
         harness.db.update_cache_eyre(|tx| {
-            tx.put::<IngressProofs>(harness.commitment(data_root), proof.clone())?;
-            tx.put::<IngressProofs>(harness.commitment(other_root), other)?;
+            tx.put::<IngressProofs>(proof.proof.tx_id, proof.clone())?;
+            tx.put::<IngressProofs>(other.proof.tx_id, other)?;
             Ok(())
         })?;
 

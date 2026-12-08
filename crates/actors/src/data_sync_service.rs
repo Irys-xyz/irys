@@ -18,7 +18,7 @@ use chunk_orchestrator::{ChunkBlockReason, ChunkOrchestrator, ChunkRequestState}
 use futures::FutureExt as _;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::ingress_proofs_by_commitment;
+use irys_database::ingress_proofs_by_tx;
 use irys_domain::{BatchEnqueueItem, BlockTreeReadGuard, ChunkType, PeerList, StorageModule};
 use irys_packing::unpack;
 use irys_types::DataTreeRoot;
@@ -1869,10 +1869,20 @@ impl DataSyncServiceInner {
         let mut seen = HashSet::new();
 
         for (data_root, tx_offset) in data_roots {
-            let proofs = match self
-                .db
-                .view_cache_eyre(|tx| ingress_proofs_by_commitment(tx, data_root))
-            {
+            let proofs = match self.db.view_cache_eyre(|tx| {
+                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_root)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut tx_ids = cdr.txid_set;
+                tx_ids.sort_unstable();
+                tx_ids.dedup();
+                let mut proofs = Vec::new();
+                for tx_id in tx_ids {
+                    proofs.extend(ingress_proofs_by_tx(tx, tx_id)?);
+                }
+                Ok(proofs)
+            }) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(
@@ -2816,11 +2826,12 @@ mod ingress_proof_peer_tests {
             cache_data_root(wtx, &tx.header, None, &config.data_tree_geometry())?;
             let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                 signature: Default::default(),
+                tx_id: tx.header.id,
                 data_tree_root: tx.header.data_tree_root,
                 data_size: tx.header.data_size,
                 chunk_start: 1,
                 chunk_end: 2,
-                proof: H256::random(),
+                ingress_root: irys_types::IngressRoot(H256::random()),
                 chain_id: config.consensus.chain_id,
                 anchor: H256::zero(),
             });
@@ -2944,11 +2955,12 @@ mod ingress_proof_peer_tests {
             .update_cache_eyre(|wtx| {
                 let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                     signature: Default::default(),
+                    tx_id: tx.header.id,
                     data_tree_root: tx.header.data_tree_root,
                     data_size: tx.header.data_size,
                     chunk_start: 0,
                     chunk_end: 1,
-                    proof: H256::random(),
+                    ingress_root: irys_types::IngressRoot(H256::random()),
                     chain_id: inner.config.consensus.chain_id,
                     anchor: H256::zero(),
                 });

@@ -9,6 +9,24 @@ use crate::reth_db::{
 use std::fmt::Debug;
 use tracing::debug;
 
+mod legacy_cache_tables {
+    use crate::db_cache::{CachedIngressChunkRoot, CachedIngressChunkRootKey};
+    use paste::paste;
+    use reth_db::table::{DupSort, TableInfo};
+    use reth_db::{TableSet, TableType, TableViewer, tables};
+    use std::fmt;
+
+    tables! {
+    LegacyCacheTables;
+
+    table CachedIngressLeaves {
+        type Key = CachedIngressChunkRootKey;
+        type Value = CachedIngressChunkRoot;
+        type SubKey = u32;
+    }
+    }
+}
+
 // Old DataTransactionHeaderV1 structure used in migration modules
 // This is kept for historical migration purposes only
 mod old_structures {
@@ -612,6 +630,9 @@ fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
             .iter()
             .map(ConsensusTables::name)
             .chain(CacheTables::ALL.iter().map(CacheTables::name))
+            .chain(std::iter::once(
+                <legacy_cache_tables::CachedIngressLeaves as reth_db::table::Table>::NAME,
+            ))
         {
             let table_db = match tx.inner().open_db(Some(name)) {
                 Ok(db) => db,
@@ -745,6 +766,11 @@ pub fn ensure_db_version_compatible(
                 v4_to_v5::migrate(consensus, cache)?;
                 version = DatabaseVersion::V5;
             }
+            DatabaseVersion::V5 => {
+                debug!("Applying migration from V5 to V6: tx-bound ingress proofs");
+                v5_to_v6::migrate(consensus, cache)?;
+                version = DatabaseVersion::V6;
+            }
             DatabaseVersion::CURRENT => {
                 debug!(
                     "Consensus database schema is up-to-date (V{})",
@@ -790,6 +816,14 @@ pub fn ensure_db_version_compatible(
                 );
                 cache.update_eyre(|tx| {
                     v4_to_v5::clear_data_cache_tables(tx)?;
+                    v5_to_v6::clear_ingress_cache_tables(tx)?;
+                    crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                    Ok(())
+                })?;
+            }
+            Some(DatabaseVersion::V5) => {
+                cache.update_eyre(|tx| {
+                    v5_to_v6::clear_ingress_cache_tables(tx)?;
                     crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                     Ok(())
                 })?;
@@ -820,7 +854,7 @@ mod v3_to_v4 {
     use super::*;
     use crate::db::sync_mdbx_env;
     use crate::tables::{
-        CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressLeaves, IngressProofs,
+        CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots, IngressProofs,
     };
     use reth_db::cursor::DbCursorRO as _;
     use reth_db::mdbx::Error as MdbxError;
@@ -848,7 +882,8 @@ mod v3_to_v4 {
         copy_and_clear_table::<CachedDataRoots, _>(consensus, cache, raw_row_bytes)?;
         copy_and_clear_dup::<CachedChunksIndex>(consensus, cache)?;
         copy_and_clear_table::<CachedChunks, _>(consensus, cache, raw_row_bytes)?;
-        copy_and_clear_dup::<CachedIngressLeaves>(consensus, cache)?;
+        clear_optional_dup::<legacy_cache_tables::CachedIngressLeaves>(consensus)?;
+        clear_optional_dup::<CachedIngressChunkRoots>(consensus)?;
         copy_and_clear_dup::<IngressProofs>(consensus, cache)?;
 
         // Stamp both sides V4. The consensus stamp is also written here so that
@@ -865,6 +900,19 @@ mod v3_to_v4 {
         })?;
         debug!("V3 → V4 migration complete");
         Ok(())
+    }
+
+    fn clear_optional_dup<T>(env: &DatabaseEnv) -> eyre::Result<()>
+    where
+        T: reth_db_api::table::Table,
+    {
+        match env.update_eyre(|tx| {
+            tx.clear::<T>()?;
+            Ok(())
+        }) {
+            Err(error) if is_table_open_error(&error) => Ok(()),
+            other => other,
+        }
     }
 
     fn copy_and_clear_table<T, F>(
@@ -1002,7 +1050,7 @@ mod v3_to_v4 {
     ///
     /// Reads all rows in a single pass rather than paginating:
     ///   1. The cache size is bounded by the operator's config (typically
-    ///      single-digit GBs at most). CachedChunksIndex, CachedIngressLeaves
+    ///      single-digit GBs at most). CachedChunksIndex, CachedIngressChunkRoots
     ///      and IngressProofs are small relative to the cache itself.
     ///   2. The migration runs at startup before any service starts, so
     ///      memory pressure is bounded to this one task. A future refactor
@@ -1085,7 +1133,7 @@ mod v3_to_v4 {
 mod v4_to_v5 {
     use super::*;
     use crate::tables::{
-        CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressLeaves, IngressProofs,
+        CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots, IngressProofs,
     };
 
     /// Clears the five data cache tables of a cache env transaction.
@@ -1093,7 +1141,7 @@ mod v4_to_v5 {
         tx.clear::<CachedDataRoots>()?;
         tx.clear::<CachedChunksIndex>()?;
         tx.clear::<CachedChunks>()?;
-        tx.clear::<CachedIngressLeaves>()?;
+        tx.clear::<CachedIngressChunkRoots>()?;
         tx.clear::<IngressProofs>()?;
         Ok(())
     }
@@ -1112,6 +1160,38 @@ mod v4_to_v5 {
             Ok(())
         })?;
         debug!("V4 → V5 migration complete");
+        Ok(())
+    }
+}
+
+/// V5 → V6: transaction-bound proofs and signer-bound compact chunk roots.
+mod v5_to_v6 {
+    use super::*;
+    use crate::tables::{CachedIngressChunkRoots, IngressProofs};
+    use reth_db::mdbx::Error as MdbxError;
+
+    pub(super) fn clear_ingress_cache_tables<TX: DbTxMut>(tx: &TX) -> Result<(), DatabaseError> {
+        tx.clear::<CachedIngressChunkRoots>()?;
+        tx.clear::<IngressProofs>()?;
+        match tx.clear::<legacy_cache_tables::CachedIngressLeaves>() {
+            Ok(()) => {}
+            Err(DatabaseError::Open(info)) if info == MdbxError::NotFound.into() => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
+        cache.update_eyre(|tx| {
+            clear_ingress_cache_tables(tx)?;
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+            Ok(())
+        })?;
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
+            Ok(())
+        })?;
+        debug!("V5 → V6 migration complete");
         Ok(())
     }
 }
@@ -1583,11 +1663,11 @@ mod tests {
     #[test]
     fn v4_to_v5_clears_only_the_data_cache_tables() -> eyre::Result<()> {
         use crate::db_cache::{
-            CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressLeaf,
-            CachedIngressLeafKey,
+            CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
+            CachedIngressChunkRootKey,
         };
         use crate::tables::{
-            CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressLeaves,
+            CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
             CompactCachedIngressProof, IngressProofs, IrysBlockIndexItems, IrysCommitments,
             MigratedBlockHashes,
         };
@@ -1635,18 +1715,18 @@ mod tests {
             write_tx.put::<CachedDataRoots>(cache_key, CachedDataRoot::default())?;
             write_tx.put::<CachedChunksIndex>(cache_key, CachedChunkIndexEntry::default())?;
             write_tx.put::<CachedChunks>(chunk_key, CachedChunk::default())?;
-            write_tx.put::<CachedIngressLeaves>(
-                CachedIngressLeafKey {
+            write_tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
                     data_commitment: cache_key,
                     address,
                 },
-                CachedIngressLeaf {
+                CachedIngressChunkRoot {
                     tx_offset: TxChunkOffset(0),
-                    ingress_data_hash: H256::from([8_u8; 32]),
+                    signer_chunk_root: H256::from([8_u8; 32]),
                 },
             )?;
             write_tx.put::<IngressProofs>(
-                cache_key,
+                cache_key.0,
                 CompactCachedIngressProof(CachedIngressProof {
                     address,
                     ..Default::default()
@@ -1659,17 +1739,17 @@ mod tests {
 
         assert_eq!(
             crate::database_schema_version(&mut consensus.tx()?)?,
-            Some(DatabaseVersion::V5 as u32)
+            Some(DatabaseVersion::V6 as u32)
         );
         assert_eq!(
             crate::cache_database_schema_version(&mut cache.tx()?)?,
-            Some(DatabaseVersion::V5 as u32)
+            Some(DatabaseVersion::V6 as u32)
         );
         let cache_tx = cache.tx()?;
         assert_eq!(cache_tx.entries::<CachedDataRoots>()?, 0);
         assert_eq!(cache_tx.entries::<CachedChunksIndex>()?, 0);
         assert_eq!(cache_tx.entries::<CachedChunks>()?, 0);
-        assert_eq!(cache_tx.entries::<CachedIngressLeaves>()?, 0);
+        assert_eq!(cache_tx.entries::<CachedIngressChunkRoots>()?, 0);
         assert_eq!(cache_tx.entries::<IngressProofs>()?, 0);
 
         let read_tx = consensus.tx()?;
@@ -1957,6 +2037,11 @@ mod tests {
             consensus
                 .create_and_track_tables_for::<CacheTables>()
                 .unwrap();
+            consensus
+                .create_and_track_tables_for::<
+                    crate::migration::legacy_cache_tables::LegacyCacheTables,
+                >()
+                .unwrap();
             let cache = open_or_create_db(
                 k_dir.path(),
                 CacheTables::ALL,
@@ -1973,11 +2058,11 @@ mod tests {
         #[test]
         fn v3_rows_in_the_old_layout_are_dropped_without_decoding() -> eyre::Result<()> {
             use crate::db_cache::{
-                CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressLeaf,
+                CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
             };
             use crate::tables::{
-                CachedChunks, CachedChunksIndex, CachedIngressLeaves, CompactCachedIngressProof,
-                IngressProofs, IrysCommitments,
+                CachedChunks, CachedChunksIndex, CachedIngressChunkRoots,
+                CompactCachedIngressProof, IngressProofs, IrysCommitments,
             };
             use irys_types::{CommitmentTransaction, ConsensusConfig, DataTransactionHeader};
             use reth_db_api::table::Decompress;
@@ -1994,7 +2079,7 @@ mod tests {
             assert!(!decodes::<CachedDataRoot>(&old_value));
             assert!(!decodes::<CachedChunkIndexEntry>(&old_value));
             assert!(!decodes::<CachedChunk>(&old_value));
-            assert!(!decodes::<CachedIngressLeaf>(&old_value));
+            assert!(!decodes::<CachedIngressChunkRoot>(&old_value));
             assert!(!decodes::<CompactCachedIngressProof>(&old_value));
             // A V3 row is keyed by the data root: 32 bytes. The leaf key adds the
             // 20-byte address.
@@ -2023,7 +2108,7 @@ mod tests {
                     RawKey::from_vec(data_root_key.clone()),
                     RawValue::from_vec(old_value.clone()),
                 )?;
-                write_tx.put::<RawDupSort<CachedIngressLeaves>>(
+                write_tx.put::<RawDupSort<CachedIngressChunkRoots>>(
                     RawKey::from_vec(leaf_key),
                     RawValue::from_vec(old_value.clone()),
                 )?;
@@ -2038,17 +2123,17 @@ mod tests {
 
             assert_eq!(
                 crate::database_schema_version(&mut consensus.tx()?)?,
-                Some(DatabaseVersion::V5 as u32)
+                Some(DatabaseVersion::V6 as u32)
             );
             assert_eq!(
                 crate::cache_database_schema_version(&mut cache.tx()?)?,
-                Some(DatabaseVersion::V5 as u32)
+                Some(DatabaseVersion::V6 as u32)
             );
             for tx in [consensus.tx()?, cache.tx()?] {
                 assert_eq!(tx.entries::<CachedDataRoots>()?, 0);
                 assert_eq!(tx.entries::<CachedChunksIndex>()?, 0);
                 assert_eq!(tx.entries::<CachedChunks>()?, 0);
-                assert_eq!(tx.entries::<CachedIngressLeaves>()?, 0);
+                assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 0);
                 assert_eq!(tx.entries::<IngressProofs>()?, 0);
             }
             let read_tx = consensus.tx()?;
@@ -2143,25 +2228,25 @@ mod tests {
         }
 
         #[test]
-        fn v3_ingress_leaves_migrate_to_cache() {
-            use crate::db_cache::{CachedIngressLeaf, CachedIngressLeafKey};
-            use crate::tables::CachedIngressLeaves;
+        fn v3_ingress_leaves_are_cleared() {
+            use crate::db_cache::{CachedIngressChunkRoot, CachedIngressChunkRootKey};
+            use crate::tables::CachedIngressChunkRoots;
             use reth_db::cursor::DbDupCursorRO as _;
 
             let (consensus, cache, _c, _k) = open_v3_pair();
-            let key = CachedIngressLeafKey {
+            let key = CachedIngressChunkRootKey {
                 data_commitment: irys_types::DataCommitment(irys_types::H256::from([2_u8; 32])),
                 address: irys_types::IrysAddress::from([3_u8; 20]),
             };
             // Two dup values under one key, so the DupSort copy path is exercised.
             let leaves = [
-                CachedIngressLeaf {
+                CachedIngressChunkRoot {
                     tx_offset: 0.into(),
-                    ingress_data_hash: irys_types::H256::from([4_u8; 32]),
+                    signer_chunk_root: irys_types::H256::from([4_u8; 32]),
                 },
-                CachedIngressLeaf {
+                CachedIngressChunkRoot {
                     tx_offset: 1.into(),
-                    ingress_data_hash: irys_types::H256::from([5_u8; 32]),
+                    signer_chunk_root: irys_types::H256::from([5_u8; 32]),
                 },
             ];
 
@@ -2169,7 +2254,7 @@ mod tests {
                 .update_eyre(|tx| {
                     crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
                     for leaf in leaves {
-                        tx.put::<CachedIngressLeaves>(key, leaf)?;
+                        tx.put::<CachedIngressChunkRoots>(key, leaf)?;
                     }
                     Ok(())
                 })
@@ -2179,25 +2264,22 @@ mod tests {
 
             let migrated = cache
                 .view(|tx| {
-                    tx.cursor_dup_read::<CachedIngressLeaves>()?
+                    tx.cursor_dup_read::<CachedIngressChunkRoots>()?
                         .walk_dup(Some(key), None)?
                         .map(|row| row.map(|(_, leaf)| leaf))
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                migrated, leaves,
-                "every leaf should have been copied to cache"
-            );
+            assert!(migrated.is_empty(), "legacy ingress leaves must be cleared");
 
             let consensus_count = consensus
-                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .view(|tx| tx.entries::<CachedIngressChunkRoots>())
                 .unwrap()
                 .unwrap();
             assert_eq!(
                 consensus_count, 0,
-                "consensus CachedIngressLeaves must be empty after migration"
+                "consensus CachedIngressChunkRoots must be empty after migration"
             );
         }
 
@@ -2327,30 +2409,30 @@ mod tests {
         }
 
         #[test]
-        fn dupsort_migration_is_idempotent() {
-            use crate::db_cache::{CachedIngressLeaf, CachedIngressLeafKey};
-            use crate::tables::CachedIngressLeaves;
+        fn legacy_ingress_roots_are_cleared_idempotently() {
+            use crate::db_cache::{CachedIngressChunkRoot, CachedIngressChunkRootKey};
+            use crate::tables::CachedIngressChunkRoots;
 
             let (consensus, cache, _c, _k) = open_v3_pair();
-            let key = CachedIngressLeafKey {
+            let key = CachedIngressChunkRootKey {
                 data_commitment: irys_types::DataCommitment(irys_types::H256::from([2_u8; 32])),
                 address: irys_types::IrysAddress::from([3_u8; 20]),
             };
             let leaves = [
-                CachedIngressLeaf {
+                CachedIngressChunkRoot {
                     tx_offset: 0.into(),
-                    ingress_data_hash: irys_types::H256::from([4_u8; 32]),
+                    signer_chunk_root: irys_types::H256::from([4_u8; 32]),
                 },
-                CachedIngressLeaf {
+                CachedIngressChunkRoot {
                     tx_offset: 1.into(),
-                    ingress_data_hash: irys_types::H256::from([5_u8; 32]),
+                    signer_chunk_root: irys_types::H256::from([5_u8; 32]),
                 },
             ];
             consensus
                 .update_eyre(|tx| {
                     crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
                     for leaf in leaves {
-                        tx.put::<CachedIngressLeaves>(key, leaf)?;
+                        tx.put::<CachedIngressChunkRoots>(key, leaf)?;
                     }
                     Ok(())
                 })
@@ -2360,13 +2442,10 @@ mod tests {
             super::super::v3_to_v4::migrate(&consensus, &cache).unwrap();
 
             let cache_count = cache
-                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .view(|tx| tx.entries::<CachedIngressChunkRoots>())
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                cache_count, 2,
-                "idempotent re-run must not duplicate DupSort rows"
-            );
+            assert_eq!(cache_count, 0);
         }
 
         #[test]
@@ -2385,17 +2464,17 @@ mod tests {
 
         #[test]
         fn unstamped_consensus_with_legacy_cache_rows_migrates_before_v5_clear() {
-            use crate::db_cache::{CachedIngressLeaf, CachedIngressLeafKey};
-            use crate::tables::CachedIngressLeaves;
+            use crate::db_cache::{CachedIngressChunkRoot, CachedIngressChunkRootKey};
+            use crate::migration::legacy_cache_tables::CachedIngressLeaves;
 
             let (consensus, cache, _c, _k) = open_v3_pair();
-            let key = CachedIngressLeafKey {
+            let key = CachedIngressChunkRootKey {
                 data_commitment: irys_types::DataCommitment(irys_types::H256::from([9_u8; 32])),
                 address: irys_types::IrysAddress::from([8_u8; 20]),
             };
-            let leaf = CachedIngressLeaf {
+            let leaf = CachedIngressChunkRoot {
                 tx_offset: 0.into(),
-                ingress_data_hash: irys_types::H256::from([7_u8; 32]),
+                signer_chunk_root: irys_types::H256::from([7_u8; 32]),
             };
             // Leave consensus unstamped with empty consensus tables, but seed one
             // legacy cache row in the consensus env.
@@ -2414,12 +2493,12 @@ mod tests {
             ensure_db_version_compatible(&consensus, &cache).unwrap();
 
             let cache_count = cache
-                .view(|tx| tx.entries::<CachedIngressLeaves>())
+                .view(|tx| tx.entries::<crate::tables::CachedIngressChunkRoots>())
                 .unwrap()
                 .unwrap();
             assert_eq!(
                 cache_count, 0,
-                "V5 must clear the legacy row after V3 to V4 migrates it into the cache DB"
+                "the removed legacy leaf table must not populate the compact-root cache"
             );
             let remaining = consensus
                 .view(|tx| tx.entries::<CachedIngressLeaves>())

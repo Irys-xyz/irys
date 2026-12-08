@@ -137,14 +137,12 @@ async fn spiky_heavy3_reanchor_duplicate_ingress_proof_signers() -> eyre::Result
     peer_node
         .wait_for_block_at_height(restore_block.height, seconds_to_wait)
         .await?;
-    let data_commitment = data_tx
-        .header
-        .data_commitment(&peer_node.node_ctx.config.data_tree_geometry());
     let deadline = Instant::now() + Duration::from_secs(seconds_to_wait as u64);
     loop {
-        let proofs = peer_node.node_ctx.db.view_cache_eyre(|tx| {
-            irys_database::ingress_proofs_by_commitment(tx, data_commitment)
-        })?;
+        let proofs = peer_node
+            .node_ctx
+            .db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_tx(tx, data_tx.header.id))?;
         let signers = proofs
             .iter()
             .map(|(_, proof)| proof.address)

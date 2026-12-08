@@ -3,14 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use irys_database::{
-    DatabaseProvider, db::DatabaseProviderCacheExt as _, db_cache::CachedIngressLeafKey,
-    tables::CachedIngressLeaves,
+    DatabaseProvider,
+    db::DatabaseProviderCacheExt as _,
+    db_cache::CachedIngressChunkRootKey,
+    tables::{CachedChunksIndex, CachedIngressChunkRoots},
 };
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard};
+use irys_types::data_tree::Geometry;
 use irys_types::{
-    Config, DataCommitment, DataLedger, DataTreeRoot, H256, IngressMerkleLeaf, IngressProof,
-    IrysAddress, PartitionChunkOffset, TxChunkOffset, U256, UnixTimestamp,
-    expected_chunk_byte_range, generate_ingress_data_hash, generate_ingress_leaf_from_data_hash,
+    Config, DataCommitment, DataLedger, DataTreeRoot, H256, IngressProof, IrysAddress,
+    PartitionChunkOffset, U256, UnixTimestamp,
 };
 use nodit::interval::ii;
 use reth_db::cursor::DbDupCursorRO as _;
@@ -147,23 +149,22 @@ pub(crate) fn resolve_live_canonical_submit_placements(
         block_tree,
         db,
     )?;
+    let submit_starts = crate::tx_inclusion::submit_start_offsets_on_branch(
+        txids,
+        latest_hash,
+        &[],
+        block_tree,
+        db,
+        config,
+    )?;
     let mut placements = BTreeSet::new();
     for txid in txids {
         if promoted.contains_key(txid) {
             continue;
         }
-        let Some(range) = crate::tx_inclusion::find_canonical_ledger_range(
-            txid,
-            latest_height,
-            config.consensus.block_migration_depth,
-            config.consensus.chunk_size,
-            block_tree,
-            db,
-        )?
-        else {
+        let Some(&submit_start) = submit_starts.get(txid) else {
             continue;
         };
-        let submit_start = u64::from(range.start());
         let all_slots_live =
             touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks())
                 .into_iter()
@@ -314,27 +315,55 @@ pub(crate) fn live_submit_modules_hold_proof_range(
         .iter()
         .any(|&(start, end)| start <= chunk_start && end >= chunk_end))
 }
-pub(super) fn held_ingress_leaves(
+pub(super) fn held_ingress_chunk_roots(
     db: &DatabaseProvider,
     modules: &[Arc<StorageModule>],
     data_commitment: DataCommitment,
     data_size: u64,
     local_address: IrysAddress,
     canonical_placements: &[(u64, u32)],
-    chunk_size: u64,
+    geometry: &Geometry,
     load_ranges: &[(u32, u32)],
-) -> eyre::Result<BTreeMap<u32, IngressMerkleLeaf>> {
+) -> eyre::Result<BTreeMap<u32, H256>> {
+    let chunk_size = geometry.chunk_size();
     eyre::ensure!(
         data_size > 0 && chunk_size > 0,
         "invalid ingress-proof geometry"
     );
     let chunk_count = u32::try_from(data_size.div_ceil(chunk_size))?;
-    let mut leaves = db.view_cache_eyre(|tx| {
-        let key = CachedIngressLeafKey {
+    let mut persisted = BTreeSet::new();
+    for &(start, end) in load_ranges {
+        eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
+        for (held_start, held_end) in live_submit_module_intervals(
+            modules,
+            data_commitment,
+            canonical_placements,
+            start,
+            end,
+            None,
+        )? {
+            persisted.extend(held_start..held_end);
+        }
+    }
+    let leaves = db.view_cache_eyre(|tx| {
+        let mut held = persisted;
+        let mut index_cursor = tx.inner().cursor_dup_read::<CachedChunksIndex>()?;
+        for &(start, end) in load_ranges {
+            eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
+            let mut walker = index_cursor.walk_dup(Some(data_commitment), Some(start))?;
+            while let Some((walked_key, entry)) = walker.next().transpose()? {
+                let offset = u32::from(entry.index);
+                if walked_key != data_commitment || offset >= end {
+                    break;
+                }
+                held.insert(offset);
+            }
+        }
+        let key = CachedIngressChunkRootKey {
             data_commitment,
             address: local_address,
         };
-        let mut cursor = tx.inner().cursor_dup_read::<CachedIngressLeaves>()?;
+        let mut cursor = tx.inner().cursor_dup_read::<CachedIngressChunkRoots>()?;
         let mut leaves = BTreeMap::new();
         for &(start, end) in load_ranges {
             eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
@@ -344,141 +373,23 @@ pub(super) fn held_ingress_leaves(
                 if walked_key != key || offset >= end {
                     break;
                 }
-                let (_, max_byte_range) =
-                    expected_chunk_byte_range(cached_leaf.tx_offset, data_size, chunk_size)?;
-                leaves.insert(
-                    offset,
-                    generate_ingress_leaf_from_data_hash(
-                        cached_leaf.ingress_data_hash,
-                        max_byte_range,
-                    )?,
-                );
+                if held.contains(&offset) {
+                    leaves.insert(offset, cached_leaf.signer_chunk_root);
+                }
             }
         }
         Ok(leaves)
     })?;
-    if leaves.len() == usize::try_from(chunk_count)? || canonical_placements.is_empty() {
-        return Ok(leaves);
-    }
-
-    for module in modules {
-        let Some(assignment) = module.partition_assignment() else {
-            continue;
-        };
-        if assignment.ledger_id != Some(u32::from(DataLedger::Submit)) {
-            continue;
-        }
-        let Some(module_slot) = assignment
-            .slot_index
-            .and_then(|slot| u64::try_from(slot).ok())
-        else {
-            continue;
-        };
-        let partition_chunks = module.partition_chunks();
-        let Some(slot_start) = module_slot.checked_mul(partition_chunks) else {
-            continue;
-        };
-        let Some(slot_end) = slot_start.checked_add(partition_chunks) else {
-            continue;
-        };
-        for &(submit_start, placement_chunks) in canonical_placements {
-            let Some(placement_end) = submit_start.checked_add(u64::from(placement_chunks)) else {
-                continue;
-            };
-            let overlap_start = submit_start.max(slot_start);
-            let overlap_end = placement_end.min(slot_end);
-            if overlap_start >= overlap_end {
-                continue;
-            }
-            let ledger_ranges = load_ranges
-                .iter()
-                .filter_map(|&(range_start, range_end)| {
-                    let range_start = submit_start.checked_add(u64::from(range_start))?;
-                    let range_end = submit_start.checked_add(u64::from(range_end))?;
-                    let start = overlap_start.max(range_start);
-                    let end = overlap_end.min(range_end);
-                    (start < end).then_some((start, end))
-                })
-                .collect::<Vec<_>>();
-            for ledger_offset in ledger_ranges
-                .into_iter()
-                .flat_map(|(start, end)| start..end)
-            {
-                let raw_tx_offset = u32::try_from(ledger_offset - submit_start)?;
-                if leaves.contains_key(&raw_tx_offset) {
-                    continue;
-                }
-                let tx_offset = TxChunkOffset::from(raw_tx_offset);
-                let expected_offset =
-                    PartitionChunkOffset::from(u32::try_from(ledger_offset - slot_start)?);
-                let indexed_offsets = match module
-                    .partition_offsets_for_commitment_chunk(data_commitment, tx_offset)
-                {
-                    Ok(Some(offsets)) => offsets,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        tracing::warn!(
-                            ingress_proof.data_commitment = ?data_commitment,
-                            storage_module = %module.id,
-                            ?error,
-                            "Skipping unreadable Submit module while building an ingress proof"
-                        );
-                        continue;
-                    }
-                };
-                if !indexed_offsets.contains(&expected_offset)
-                    || !module.is_data_chunk_durable_at(expected_offset)
-                {
-                    continue;
-                }
-                let loaded = match module.read_durable_bodies(expected_offset, expected_offset) {
-                    Ok(loaded) => loaded,
-                    Err(error) => {
-                        tracing::warn!(
-                            ingress_proof.data_commitment = ?data_commitment,
-                            storage_module = %module.id,
-                            partition.offset = %expected_offset,
-                            ?error,
-                            "Skipping unreadable Submit chunk while building an ingress proof"
-                        );
-                        continue;
-                    }
-                };
-                let Some(body) = loaded.into_iter().next().flatten() else {
-                    continue;
-                };
-                if body.data_commitment(&module.config.data_tree_geometry()) != data_commitment
-                    || body.tx_offset != tx_offset
-                {
-                    tracing::warn!(
-                        ingress_proof.data_commitment = ?data_commitment,
-                        storage_module = %module.id,
-                        partition.offset = %expected_offset,
-                        "Durable Submit chunk identity mismatch while building an ingress proof"
-                    );
-                    continue;
-                }
-                let (_, max_byte_range) =
-                    expected_chunk_byte_range(tx_offset, data_size, chunk_size)?;
-                leaves.insert(
-                    raw_tx_offset,
-                    generate_ingress_leaf_from_data_hash(
-                        generate_ingress_data_hash(&body.bytes.0, local_address),
-                        max_byte_range,
-                    )?,
-                );
-            }
-        }
-    }
     Ok(leaves)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressProofGroup<'a> {
+    pub tx_id: H256,
+    pub tx_index: usize,
     pub data_tree_root: DataTreeRoot,
     pub data_size: u64,
     pub proofs: &'a [IngressProof],
-    pub tx_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -489,6 +400,12 @@ pub enum CoverageRuleError {
     ChunkCountTooLarge { tx_id: H256 },
     #[error("proof {proof_index} is for another data commitment")]
     ProofForAnotherCommitment { proof_index: usize },
+    #[error("proof {proof_index} names another transaction")]
+    ProofForAnotherTransaction { proof_index: usize },
+    #[error("transaction {tx_id:?} has invalid data size {data_size}")]
+    InvalidDataSize { tx_id: H256, data_size: u64 },
+    #[error("proof {proof_index} has an invalid chunk range")]
+    InvalidProofRange { proof_index: usize },
     #[error("transaction {tx_id:?}'s data commitment has no proof group")]
     MissingGroup { tx_id: H256 },
     #[error("{count} proofs remain after the last proof group")]
@@ -546,30 +463,23 @@ pub enum CoverageRuleError {
 pub fn split_into_groups<'a>(
     proofs: &'a [IngressProof],
     txs: &[(H256, DataTreeRoot, u64)],
-    max_proofs_per_commitment: usize,
+    geometry: &Geometry,
+    max_proofs_per_tx: usize,
 ) -> Result<Vec<IngressProofGroup<'a>>, CoverageRuleError> {
-    let mut expected_groups = Vec::<(DataTreeRoot, u64, Vec<usize>)>::new();
-    for (tx_index, &(_, data_tree_root, data_size)) in txs.iter().enumerate() {
-        if let Some((_, _, tx_indices)) = expected_groups
-            .iter_mut()
-            .find(|(root, size, _)| *root == data_tree_root && *size == data_size)
-        {
-            tx_indices.push(tx_index);
-        } else {
-            expected_groups.push((data_tree_root, data_size, vec![tx_index]));
-        }
-    }
-
     let mut proof_cursor = 0_usize;
-    let mut groups = Vec::with_capacity(expected_groups.len());
-    for (group_index, (data_tree_root, data_size, tx_indices)) in
-        expected_groups.into_iter().enumerate()
-    {
+    let mut groups = Vec::with_capacity(txs.len());
+    for (group_index, &(tx_id, data_tree_root, data_size)) in txs.iter().enumerate() {
+        let chunk_count = geometry
+            .chunk_count(data_size)
+            .map_err(|_| CoverageRuleError::InvalidDataSize { tx_id, data_size })?;
         let Some(first_proof) = proofs.get(proof_cursor) else {
-            return Err(CoverageRuleError::MissingGroup {
-                tx_id: txs[tx_indices[0]].0,
-            });
+            return Err(CoverageRuleError::MissingGroup { tx_id });
         };
+        if first_proof.tx_id != tx_id {
+            return Err(CoverageRuleError::ProofForAnotherTransaction {
+                proof_index: proof_cursor,
+            });
+        }
         if first_proof.data_tree_root != data_tree_root || first_proof.data_size != data_size {
             return Err(CoverageRuleError::ProofForAnotherCommitment {
                 proof_index: proof_cursor,
@@ -578,24 +488,35 @@ pub fn split_into_groups<'a>(
 
         let group_start = proof_cursor;
         while let Some(proof) = proofs.get(proof_cursor) {
-            if proof.data_tree_root != data_tree_root || proof.data_size != data_size {
+            if proof.tx_id != tx_id {
                 break;
+            }
+            if proof.data_tree_root != data_tree_root || proof.data_size != data_size {
+                return Err(CoverageRuleError::ProofForAnotherCommitment {
+                    proof_index: proof_cursor,
+                });
+            }
+            if proof.chunk_start >= proof.chunk_end || proof.chunk_end > chunk_count {
+                return Err(CoverageRuleError::InvalidProofRange {
+                    proof_index: proof_cursor,
+                });
             }
             proof_cursor += 1;
         }
         let actual = proof_cursor - group_start;
-        if actual > max_proofs_per_commitment {
+        if actual > max_proofs_per_tx {
             return Err(CoverageRuleError::GroupTooLarge {
                 group_index,
                 actual,
-                limit: max_proofs_per_commitment,
+                limit: max_proofs_per_tx,
             });
         }
         groups.push(IngressProofGroup {
+            tx_id,
+            tx_index: group_index,
             data_tree_root,
             data_size,
             proofs: &proofs[group_start..proof_cursor],
-            tx_indices,
         });
     }
 
@@ -849,18 +770,10 @@ pub fn credit_tx(
 
 pub fn check_no_idle_proofs(
     group_index: usize,
-    credited_bytes_per_tx: &[Vec<u64>],
+    credited_bytes: &[u64],
 ) -> Result<(), CoverageRuleError> {
-    let proof_count = credited_bytes_per_tx
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(0);
-    for proof_index in 0..proof_count {
-        if credited_bytes_per_tx
-            .iter()
-            .all(|credited| credited.get(proof_index).copied().unwrap_or(0) == 0)
-        {
+    for (proof_index, &credited) in credited_bytes.iter().enumerate() {
+        if credited == 0 {
             return Err(CoverageRuleError::IdleProof {
                 group_index,
                 proof_index,
@@ -944,9 +857,22 @@ mod tests {
     use super::{
         CoverageRequirement, CoverageRuleError, IngressProofGroup, SlotRange, check_group_order,
         check_no_idle_proofs, coverage_rewards, coverage_segments, credit_tx,
-        ingress_proof_credit_order_key, live_submit_modules, required_coverage, split_into_groups,
+        ingress_proof_credit_order_key, live_submit_modules, required_coverage,
         touched_slot_ranges,
     };
+
+    fn split_test_groups<'a>(
+        proofs: &'a [IngressProof],
+        txs: &[(H256, DataTreeRoot, u64)],
+        max: usize,
+    ) -> Result<Vec<IngressProofGroup<'a>>, CoverageRuleError> {
+        super::split_into_groups(
+            proofs,
+            txs,
+            &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+            max,
+        )
+    }
 
     fn data_tree_root(value: u8) -> DataTreeRoot {
         DataTreeRoot(H256::repeat_byte(value))
@@ -960,14 +886,27 @@ mod tests {
     ) -> IngressProof {
         IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
+            tx_id: H256::zero(),
             data_tree_root,
             data_size,
             chunk_start,
             chunk_end,
-            proof: H256::repeat_byte(17),
+            ingress_root: irys_types::IngressRoot(H256::repeat_byte(17)),
             chain_id: 1,
             anchor: H256::repeat_byte(18),
         })
+    }
+
+    fn proof_for_tx(
+        tx_id: H256,
+        data_tree_root: DataTreeRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> IngressProof {
+        let mut proof = proof(data_tree_root, data_size, chunk_start, chunk_end);
+        proof.tx_id = tx_id;
+        proof
     }
 
     fn address(value: u8) -> IrysAddress {
@@ -980,10 +919,11 @@ mod tests {
 
     fn group(proofs: &[IngressProof]) -> IngressProofGroup<'_> {
         IngressProofGroup {
+            tx_id: H256::zero(),
+            tx_index: 0,
             data_tree_root: data_tree_root(1),
             data_size: 10,
             proofs,
-            tx_indices: vec![0],
         }
     }
 
@@ -1376,7 +1316,7 @@ mod tests {
 
         assert_eq!(credited, vec![10, 0]);
         assert_eq!(
-            check_no_idle_proofs(0, &[credited]),
+            check_no_idle_proofs(0, &credited),
             Err(CoverageRuleError::IdleProof {
                 group_index: 0,
                 proof_index: 1,
@@ -1566,23 +1506,26 @@ mod tests {
         assert_eq!(second_ranges.len(), 2);
         assert_eq!(first, vec![10, 0]);
         assert_eq!(second, vec![5, 5]);
-        check_no_idle_proofs(0, &[first.clone(), second]).unwrap();
-
         assert_eq!(
-            check_no_idle_proofs(0, &[first.clone(), first]),
+            check_no_idle_proofs(0, &first),
             Err(CoverageRuleError::IdleProof {
                 group_index: 0,
                 proof_index: 1,
             })
         );
+        check_no_idle_proofs(0, &second).unwrap();
     }
 
     #[test]
     fn groups_follow_first_tx_order() {
         let first_root = data_tree_root(2);
         let second_root = data_tree_root(1);
-        let proofs = vec![proof(first_root, 10, 0, 10), proof(second_root, 20, 0, 10)];
-        let groups = split_into_groups(
+        let proofs = vec![
+            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(2), second_root, 20, 0, 10),
+            proof_for_tx(H256::repeat_byte(3), first_root, 10, 0, 10),
+        ];
+        let groups = split_test_groups(
             &proofs,
             &[
                 (H256::repeat_byte(1), first_root, 10),
@@ -1592,11 +1535,12 @@ mod tests {
             80,
         )
         .unwrap();
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].data_tree_root, first_root);
-        assert_eq!(groups[0].tx_indices, vec![0, 2]);
+        assert_eq!(groups[0].tx_index, 0);
         assert_eq!(groups[1].data_tree_root, second_root);
-        assert_eq!(groups[1].tx_indices, vec![1]);
+        assert_eq!(groups[1].tx_index, 1);
+        assert_eq!(groups[2].tx_index, 2);
     }
 
     #[test]
@@ -1604,12 +1548,12 @@ mod tests {
         let first_root = data_tree_root(1);
         let second_root = data_tree_root(2);
         let proofs = vec![
-            proof(first_root, 10, 0, 10),
-            proof(second_root, 10, 0, 10),
-            proof(first_root, 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
         ];
         assert_eq!(
-            split_into_groups(
+            split_test_groups(
                 &proofs,
                 &[
                     (H256::repeat_byte(1), first_root, 10),
@@ -1625,9 +1569,9 @@ mod tests {
     fn missing_group_is_rejected() {
         let first_root = data_tree_root(1);
         let second_root = data_tree_root(2);
-        let proofs = vec![proof(first_root, 10, 0, 10)];
+        let proofs = vec![proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10)];
         assert_eq!(
-            split_into_groups(
+            split_test_groups(
                 &proofs,
                 &[
                     (H256::repeat_byte(1), first_root, 10),
@@ -1643,9 +1587,15 @@ mod tests {
 
     #[test]
     fn proof_of_another_commitment_is_rejected() {
-        let proofs = vec![proof(data_tree_root(2), 10, 0, 10)];
+        let proofs = vec![proof_for_tx(
+            H256::repeat_byte(1),
+            data_tree_root(2),
+            10,
+            0,
+            10,
+        )];
         assert_eq!(
-            split_into_groups(
+            split_test_groups(
                 &proofs,
                 &[(H256::repeat_byte(1), data_tree_root(1), 10)],
                 80,
@@ -1657,9 +1607,12 @@ mod tests {
     #[test]
     fn proofs_after_last_group_are_rejected() {
         let root = data_tree_root(1);
-        let proofs = vec![proof(root, 10, 0, 10), proof(data_tree_root(2), 10, 0, 10)];
+        let proofs = vec![
+            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(2), data_tree_root(2), 10, 0, 10),
+        ];
         assert_eq!(
-            split_into_groups(&proofs, &[(H256::repeat_byte(1), root, 10)], 80,),
+            split_test_groups(&proofs, &[(H256::repeat_byte(1), root, 10)], 80,),
             Err(CoverageRuleError::ProofsAfterLastGroup { count: 1 })
         );
     }
@@ -1667,16 +1620,20 @@ mod tests {
     #[test]
     fn group_of_limit_accepted_one_more_rejected() {
         let root = data_tree_root(1);
-        let at_limit = (0..80).map(|_| proof(root, 10, 0, 10)).collect::<Vec<_>>();
+        let at_limit = (0..80)
+            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
+            .collect::<Vec<_>>();
         assert_eq!(
-            split_into_groups(&at_limit, &[(H256::repeat_byte(1), root, 10)], 80,).unwrap()[0]
+            split_test_groups(&at_limit, &[(H256::repeat_byte(1), root, 10)], 80,).unwrap()[0]
                 .proofs
                 .len(),
             80
         );
-        let over_limit = (0..81).map(|_| proof(root, 10, 0, 10)).collect::<Vec<_>>();
+        let over_limit = (0..81)
+            .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
+            .collect::<Vec<_>>();
         assert_eq!(
-            split_into_groups(&over_limit, &[(H256::repeat_byte(1), root, 10)], 80,),
+            split_test_groups(&over_limit, &[(H256::repeat_byte(1), root, 10)], 80,),
             Err(CoverageRuleError::GroupTooLarge {
                 group_index: 0,
                 actual: 81,
@@ -1686,10 +1643,13 @@ mod tests {
     }
 
     #[test]
-    fn two_txs_with_one_commitment_share_one_group() {
+    fn two_txs_with_one_commitment_have_independent_groups() {
         let root = data_tree_root(1);
-        let proofs = vec![proof(root, 10, 0, 10)];
-        let groups = split_into_groups(
+        let proofs = vec![
+            proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(2), root, 10, 0, 10),
+        ];
+        let groups = split_test_groups(
             &proofs,
             &[
                 (H256::repeat_byte(1), root, 10),
@@ -1698,8 +1658,9 @@ mod tests {
             80,
         )
         .unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].tx_indices, vec![0, 1]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].tx_index, 0);
+        assert_eq!(groups[1].tx_index, 1);
     }
 
     #[test]
@@ -1817,10 +1778,11 @@ mod tests {
         }
         let signers = (1..=80).map(address).collect::<Vec<_>>();
         let group = IngressProofGroup {
+            tx_id: H256::repeat_byte(1),
+            tx_index: 0,
             data_tree_root: data_tree_root(1),
             data_size,
             proofs: &proofs,
-            tx_indices: vec![0],
         };
         let ranges = touched_slot_ranges(0, chunk_count, 14_500_000);
         let requirement = CoverageRequirement {
@@ -1883,10 +1845,11 @@ mod tests {
             entries.sort_by_key(|(proof, signer)| (proof.chunk_start, *signer));
             let (proofs, signers): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
             let group = IngressProofGroup {
+                tx_id: H256::repeat_byte(1),
+                tx_index: 0,
                 data_tree_root: data_tree_root(1),
                 data_size,
                 proofs: &proofs,
-                tx_indices: vec![0],
             };
             let ranges = touched_slot_ranges(0, chunk_count, 10);
             let slot_assignees = ranges.iter().enumerate()

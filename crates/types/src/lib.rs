@@ -96,7 +96,9 @@ pub use arbiter_handle::*;
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
 pub use conversions::{AddressParseError, parse_address, u256_from_le_bytes};
-pub use data_tree::{ChunkKey, DataCommitment, DataTreeRoot};
+pub use data_tree::{
+    ChunkKey, DataCommitment, DataTreeRoot, IngressRoot, generate_signer_chunk_root,
+};
 pub use merkle::*;
 pub use node_version::*;
 pub use nodit::Interval;

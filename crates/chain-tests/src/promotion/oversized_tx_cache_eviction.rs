@@ -26,7 +26,7 @@ fn ingress_leaf_count(
         (0..expected_chunks).try_fold(0_usize, |count, offset| {
             Ok(count
                 + usize::from(
-                    irys_database::cached_ingress_leaf(
+                    irys_database::cached_ingress_chunk_root(
                         tx.inner(),
                         data_commitment,
                         address,

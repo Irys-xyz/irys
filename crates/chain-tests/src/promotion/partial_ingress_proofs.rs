@@ -2,8 +2,8 @@ use crate::utils::IrysNodeTest;
 use irys_actors::{
     block_validation::submit_slot_assignees,
     ingress_proof_coverage::{
-        SlotRange, check_group_order, credit_tx, required_coverage, split_into_groups,
-        touched_slot_ranges,
+        CoverageRuleError, SlotRange, check_group_order, credit_tx, required_coverage,
+        split_into_groups, touched_slot_ranges,
     },
 };
 use irys_api_client::ApiClientExt as _;
@@ -378,12 +378,10 @@ async fn wait_for_required_coverage(
         )
         .await
     {
-        let data_commitment = target
-            .header
-            .data_commitment(&node.node_ctx.config.data_tree_geometry());
-        let proofs = node.node_ctx.db.view_cache_eyre(|tx| {
-            irys_database::ingress_proofs_by_commitment(tx, data_commitment)
-        })?;
+        let proofs = node
+            .node_ctx
+            .db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_tx(tx, target.header.id))?;
         eyre::bail!(
             "{error}; cached proofs: {:?}",
             proofs
@@ -453,12 +451,13 @@ fn assert_promoted_tx_proofs(
             target.header.data_tree_root,
             target.header.data_size,
         )],
+        &network.config.consensus_config().data_tree_geometry()?,
         usize::from(
             network
                 .config
                 .consensus_config()
                 .hardforks
-                .max_ingress_proofs_per_commitment_at(promotion_block.timestamp_secs()),
+                .max_ingress_proofs_per_tx_at(promotion_block.timestamp_secs()),
         ),
     )?;
     assert_eq!(groups.len(), 1);
@@ -477,7 +476,7 @@ fn assert_promoted_tx_proofs(
                 .config
                 .consensus_config()
                 .hardforks
-                .max_ingress_proofs_per_signer_per_commitment_at(promotion_block.timestamp_secs()),
+                .max_ingress_proofs_per_signer_per_tx_at(promotion_block.timestamp_secs()),
         ),
     )?;
 
@@ -575,15 +574,12 @@ async fn wait_for_cached_containing_assignee_proofs(
         chunk_count,
         epoch_snapshot.partition_chunks(),
     );
-    let data_commitment = target
-        .header
-        .data_commitment(&network.config.consensus_config().data_tree_geometry()?);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut cached = Vec::new();
         for node in nodes {
             cached.extend(node.node_ctx.db.view_cache_eyre(|read_tx| {
-                irys_database::ingress_proofs_by_commitment(read_tx, data_commitment)
+                irys_database::ingress_proofs_by_tx(read_tx, target.header.id)
             })?);
         }
         let cached = cached
@@ -632,7 +628,7 @@ async fn wait_for_cached_containing_assignee_proofs(
             ] {
                 let address = node.node_ctx.config.irys_signer().address();
                 let proofs = node.node_ctx.db.view_cache_eyre(|read_tx| {
-                    irys_database::ingress_proofs_by_commitment(read_tx, data_commitment)
+                    irys_database::ingress_proofs_by_tx(read_tx, target.header.id)
                 })?;
                 node_proofs.push((
                     address,
@@ -841,6 +837,7 @@ async fn heavy_two_placements_promote_with_one_assignee_proof() -> eyre::Result<
         .chunk_count(second.header.data_size)?;
     let proof = generate_ingress_proof(
         &proof_signer,
+        second.header.id,
         second.header.data_tree_root,
         second.header.data_size,
         0,
@@ -849,6 +846,21 @@ async fn heavy_two_placements_promote_with_one_assignee_proof() -> eyre::Result<
         network.config.consensus_config().chain_id,
         network.genesis_node.get_anchor().await?,
     )?;
+    let geometry = network.config.consensus_config().data_tree_geometry()?;
+    assert!(matches!(
+        split_into_groups(
+            std::slice::from_ref(&proof),
+            &[(
+                first.header.id,
+                first.header.data_tree_root,
+                first.header.data_size
+            )],
+            &geometry,
+            80,
+        ),
+        Err(CoverageRuleError::ProofsAfterLastGroup { .. }
+            | CoverageRuleError::ProofForAnotherTransaction { .. })
+    ));
     network.genesis_node.ingest_ingress_proof(proof).await?;
 
     let parent = network.genesis_node.get_max_difficulty_block();
@@ -1041,6 +1053,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
         .chunk_count(target.header.data_size)?;
     let proof = generate_ingress_proof(
         &proof_signer,
+        target.header.id,
         target.header.data_tree_root,
         target.header.data_size,
         0,
@@ -1080,12 +1093,13 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
             target.header.data_tree_root,
             target.header.data_size,
         )],
+        &network.config.consensus_config().data_tree_geometry()?,
         usize::from(
             network
                 .config
                 .consensus_config()
                 .hardforks
-                .max_ingress_proofs_per_commitment_at(promotion_block.timestamp_secs()),
+                .max_ingress_proofs_per_tx_at(promotion_block.timestamp_secs()),
         ),
     )?;
     let group = &groups[0];
@@ -1223,6 +1237,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     ] {
         let proof = generate_ingress_proof(
             &proof_signer,
+            target.header.id,
             target.header.data_tree_root,
             target.header.data_size,
             0,

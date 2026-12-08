@@ -608,7 +608,7 @@ mod tests {
             .sign_ingress_proof(&mut second)
             .expect("sign second ingress proof");
 
-        assert_eq!(first.proof, second.proof);
+        assert_eq!(first.ingress_root, second.ingress_root);
         assert_eq!(
             GossipCacheKey::ingress_proof(&first),
             GossipCacheKey::IngressProof(first.id())

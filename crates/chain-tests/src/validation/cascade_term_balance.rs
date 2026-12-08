@@ -48,6 +48,7 @@ async fn term_ledger_balance_decrement_and_perm_fee_rejection() -> eyre::Result<
                     txs: vec![],
                     proofs: None,
                     submit_start_offsets: vec![],
+                    recovered_signers: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
