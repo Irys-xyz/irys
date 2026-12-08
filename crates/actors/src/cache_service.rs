@@ -1,4 +1,4 @@
-use crate::anchor_validation::validate_ingress_proof_anchor_for_inclusion;
+use crate::anchor_validation::get_anchor_height;
 use crate::chunk_ingress_service::ChunkIngressServiceInner;
 use crate::chunk_ingress_service::ingress_proofs::{
     IngressProofGenerationState, RegenAction, generate_and_store_ingress_proof,
@@ -2058,19 +2058,9 @@ impl InnerCacheTask {
         let mut to_reanchor: Vec<IngressProof> = Vec::new();
         let mut to_regen: Vec<IngressProof> = Vec::new();
         let mut processed = 0_usize;
-        // Local unpromoted proofs whose cached bodies are already persisted
-        // (or gone). Stored-copy IO runs after `tx` is dropped so a module
-        // scan cannot pin MDBX free-page reclamation. The bool is true when
-        // the anchor is expired: only then does a missing stored copy delete
-        // the proof.
-        let mut stored_copy_candidates: Vec<(
-            DataRoot,
-            CompactCachedIngressProof,
-            IngressProof,
-            RegenAction,
-            u64,
-            bool,
-        )> = Vec::new();
+        // Stored-copy IO runs after `tx` is dropped so a module scan cannot
+        // pin MDBX free-page reclamation.
+        let mut stored_copy_candidates: Vec<StoredCopyCandidate> = Vec::new();
         let max_cache_size_bytes = &self.config.node_config.cache.max_cache_size_bytes;
 
         // Determine if cache is at capacity based on the CachedChunks table
@@ -2115,9 +2105,8 @@ impl InnerCacheTask {
                 // that fork can still become canonical, so the proof is not
                 // deleted. But a producer includes only a proof with a
                 // canonical anchor, so this node reanchors its own proof.
-                let local_anchor_off_canonical_chain = !anchor_expired
-                    && is_locally_produced
-                    && !self.anchor_is_canonical_in_window(&proof);
+                let local_anchor_off_canonical_chain =
+                    !anchor_expired && is_locally_produced && !self.anchor_is_canonical(&proof);
                 if !anchor_expired && !local_anchor_off_canonical_chain {
                     continue;
                 }
@@ -2136,88 +2125,58 @@ impl InnerCacheTask {
                     }
                 }
 
-                if local_anchor_off_canonical_chain {
-                    // This node's proof, anchored inside the window but off
-                    // the canonical chain. Reanchor it only where an expired
-                    // proof would be reanchored; never delete it.
-                    if !any_unpromoted {
-                        continue;
-                    }
-                    if !at_capacity || self.cached_body_still_unpersisted(tx.inner(), data_root)? {
-                        to_reanchor.push(proof);
-                        debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = at_capacity, "Marking local proof for reanchoring; its anchor is not on the canonical chain");
-                    } else {
-                        stored_copy_candidates.push((
-                            data_root,
-                            compact,
-                            proof,
-                            RegenAction::Reanchor,
-                            cached_data_root.data_size,
-                            false,
-                        ));
+                if !(is_locally_produced && any_unpromoted) {
+                    // A fork anchor is still inside the window and that fork
+                    // can still become canonical, so only an expired proof
+                    // is deleted here.
+                    if !local_anchor_off_canonical_chain {
+                        to_delete.push((data_root, compact, false));
+                        debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = at_capacity, "Marking expired proof for deletion (remote or fully promoted)");
                     }
                     continue;
                 }
 
-                if at_capacity {
-                    // The cap is for chunk bytes. A local unpromoted proof
-                    // stays while it fences cached bodies no module has
-                    // persisted (deleting it would leave those bytes
-                    // unprotected), or while a live Submit module here holds
-                    // a full durable copy and this node is staked: that miner
-                    // can still serve the chunks and re-signs from the
-                    // compact leaves.
-                    if !(is_locally_produced && any_unpromoted) {
-                        to_delete.push((data_root, compact, false));
-                        debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired proof for deletion (at capacity)");
-                    } else if self.cached_body_still_unpersisted(tx.inner(), data_root)? {
-                        match check_result.regeneration_action {
-                            RegenAction::Reanchor => {
-                                to_reanchor.push(proof);
-                                debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired local proof for reanchoring; cached bodies are unpersisted");
-                            }
-                            RegenAction::Regenerate => {
-                                to_regen.push(proof);
-                                debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired local proof for full regeneration; cached bodies are unpersisted");
-                            }
-                            RegenAction::DoNotRegenerate => {
-                                error!(
-                                    "Cache is at capacity and the local proof for data root {} is expired with unpromoted txs (cached bodies are unpersisted), but it does not meet reanchoring or regeneration criteria. Leaving the proof in place.",
-                                    &data_root
-                                );
-                            }
-                        }
-                    } else {
-                        stored_copy_candidates.push((
-                            data_root,
-                            compact,
-                            proof,
-                            check_result.regeneration_action,
-                            cached_data_root.data_size,
-                            true,
-                        ));
-                    }
-                } else if is_locally_produced && any_unpromoted {
-                    match check_result.regeneration_action {
-                        RegenAction::Reanchor => {
-                            to_reanchor.push(proof);
-                            debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = false, "Marking expired local proof for reanchoring");
-                        }
-                        RegenAction::Regenerate => {
-                            to_regen.push(proof);
-                            debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = false, "Marking expired local proof for full regeneration");
-                        }
-                        RegenAction::DoNotRegenerate => {
-                            error!(
-                                "We're under capacity, and the proof is expired and local with unpromoted txs, but proof with data root {} does not meet reanchoring or regeneration criteria. This should not happen.",
-                                &data_root
-                            );
-                        }
-                    }
+                // From here the proof is this node's, for an unpromoted tx: it
+                // expired, or it is anchored off the canonical chain (arm d),
+                // which only a reanchor repairs.
+                let action = if local_anchor_off_canonical_chain {
+                    RegenAction::Reanchor
                 } else {
-                    // Not local + expired: delete
-                    to_delete.push((data_root, compact, false));
-                    debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = false, "Marking expired proof for deletion (remote or fully-promoted)");
+                    check_result.regeneration_action
+                };
+                // The cap is for chunk bytes. Under it, repair now. At it, the
+                // proof stays while it fences cached bodies no module has
+                // persisted (deleting it would leave those bytes unprotected),
+                // or while a live Submit module here holds a full durable copy
+                // and this node is staked: that miner can still serve the
+                // chunks and re-signs from the compact leaves. The stored-copy
+                // check runs after the scan.
+                if !at_capacity || self.cached_body_still_unpersisted(tx.inner(), data_root)? {
+                    queue_repair(
+                        action,
+                        proof,
+                        if at_capacity {
+                            "cached bodies are unpersisted"
+                        } else {
+                            "cache is under capacity"
+                        },
+                        &mut to_reanchor,
+                        &mut to_regen,
+                    );
+                } else if local_anchor_off_canonical_chain {
+                    stored_copy_candidates.push(StoredCopyCandidate::OffCanonical {
+                        data_root,
+                        proof,
+                        data_size: cached_data_root.data_size,
+                    });
+                } else {
+                    stored_copy_candidates.push(StoredCopyCandidate::Expired {
+                        data_root,
+                        compact,
+                        proof,
+                        regen: action,
+                        data_size: cached_data_root.data_size,
+                    });
                 }
             }
             if wrapped || processed >= max_checks {
@@ -2240,56 +2199,51 @@ impl InnerCacheTask {
 
         if !stored_copy_candidates.is_empty() {
             let modules = self.proof_submit_modules();
-            for (data_root, compact, proof, regen, data_size, anchor_expired) in
-                stored_copy_candidates
-            {
-                if !anchor_expired {
-                    // A reanchor signs a new proof, so it needs a confirmed
-                    // stored copy. Unreadable metadata keeps the proof as it is.
-                    let stored = modules.iter().any(|storage_module| {
-                        storage_module
-                            .holds_full_persisted_data_root(data_root, data_size)
-                            .unwrap_or_else(|error| {
-                                warn!(
-                                    ingress_proof.data_root = ?data_root,
-                                    storage_module = %storage_module.id,
-                                    ?error,
-                                    "Not reanchoring local ingress proof: storage metadata is unreadable"
-                                );
-                                false
-                            })
-                    });
-                    if stored {
-                        to_reanchor.push(proof);
-                        debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking local proof for reanchoring; its anchor is not on the canonical chain and a live Submit module stores the full data root");
-                    }
-                    continue;
-                }
-                if self.live_submit_module_holds_full_copy(&modules, data_root, data_size) {
-                    info!(
-                        ingress_proof.data_root = ?data_root,
-                        "Keeping expired local ingress proof at cache capacity: a live Submit module stores the full data root"
-                    );
-                    metrics::record_ingress_proof_kept_stored_copy();
-                    match regen {
-                        RegenAction::Reanchor => {
-                            to_reanchor.push(proof);
-                            debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired local proof for reanchoring; a live Submit module stores the full data root");
-                        }
-                        RegenAction::Regenerate => {
-                            to_regen.push(proof);
-                            debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired local proof for full regeneration; a live Submit module stores the full data root");
-                        }
-                        RegenAction::DoNotRegenerate => {
-                            error!(
-                                "Cache is at capacity and the local proof for data root {} is expired with unpromoted txs (a live Submit module stores the full data root), but it does not meet reanchoring or regeneration criteria. Leaving the proof in place.",
-                                &data_root
+            for candidate in stored_copy_candidates {
+                match candidate {
+                    StoredCopyCandidate::OffCanonical {
+                        data_root,
+                        proof,
+                        data_size,
+                    } => {
+                        // A reanchor signs a new proof, so it needs a
+                        // confirmed stored copy; without one the proof stays
+                        // as it is.
+                        if live_submit_module_confirms_full_copy(&modules, data_root, data_size) {
+                            queue_repair(
+                                RegenAction::Reanchor,
+                                proof,
+                                "a live Submit module stores the full data root",
+                                &mut to_reanchor,
+                                &mut to_regen,
                             );
                         }
                     }
-                } else {
-                    to_delete.push((data_root, compact, false));
-                    debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired proof for deletion (at capacity)");
+                    StoredCopyCandidate::Expired {
+                        data_root,
+                        compact,
+                        proof,
+                        regen,
+                        data_size,
+                    } => {
+                        if self.live_submit_module_holds_full_copy(&modules, data_root, data_size) {
+                            info!(
+                                ingress_proof.data_root = ?data_root,
+                                "Keeping expired local ingress proof at cache capacity: a live Submit module stores the full data root"
+                            );
+                            metrics::record_ingress_proof_kept_stored_copy();
+                            queue_repair(
+                                regen,
+                                proof,
+                                "a live Submit module stores the full data root",
+                                &mut to_reanchor,
+                                &mut to_regen,
+                            );
+                        } else {
+                            to_delete.push((data_root, compact, false));
+                            debug!(ingress_proof.data_root = ?data_root, cache.at_capacity = true, "Marking expired proof for deletion (at capacity)");
+                        }
+                    }
                 }
             }
         }
@@ -2329,7 +2283,8 @@ impl InnerCacheTask {
             }
         }
 
-        // Regenerate local expired proofs (only when under capacity)
+        // Reanchor local proofs: expired ones, and unexpired ones anchored off
+        // the canonical chain.
         for proof in to_reanchor.iter() {
             if let Err(error) = reanchor_and_store_ingress_proof(
                 &self.block_tree_guard,
@@ -2356,7 +2311,6 @@ impl InnerCacheTask {
                 &self.db,
                 &self.config,
                 proof.data_root,
-                None,
                 &self.gossip_broadcast,
                 &self.ingress_proof_generation_state,
             ) {
@@ -2371,37 +2325,24 @@ impl InnerCacheTask {
         if !to_reanchor.is_empty() {
             info!(
                 proofs.regenerated = to_reanchor.len(),
-                "Reanchored expired local ingress proofs"
+                "Reanchored local ingress proofs"
             );
         }
 
         Ok(())
     }
 
-    /// True when `proof`'s anchor is a canonical block inside the anchor
-    /// window that [`ChunkIngressServiceInner::is_ingress_proof_expired_static`]
-    /// uses. A producer includes only such a proof. A failed lookup counts as
-    /// canonical, so it changes nothing.
-    fn anchor_is_canonical_in_window(&self, proof: &IngressProof) -> bool {
-        let Some(latest_height) = self.block_tree_guard.latest_canonical_block_height() else {
-            return true;
-        };
-        let min_anchor_height = latest_height.saturating_sub(
-            self.config
-                .consensus
-                .mempool
-                .ingress_proof_anchor_expiry_depth as u64,
-        );
-        validate_ingress_proof_anchor_for_inclusion(
-            &self.block_tree_guard,
-            &self.db,
-            min_anchor_height,
-            proof,
-        )
-        .unwrap_or_else(|error| {
-            warn!(ingress_proof.data_root = ?proof.data_root, "Failed to check the ingress proof anchor against the canonical chain: {error}");
-            true
-        })
+    /// True when `proof`'s anchor is a canonical block. The caller has already
+    /// found the anchor inside the expiry window, so canonical membership is
+    /// the one question left. A failed lookup counts as canonical, so it
+    /// changes nothing.
+    fn anchor_is_canonical(&self, proof: &IngressProof) -> bool {
+        get_anchor_height(&self.block_tree_guard, &self.db, proof.anchor, true)
+            .map(|height| height.is_some())
+            .unwrap_or_else(|error| {
+                warn!(ingress_proof.data_root = ?proof.data_root, "Failed to check the ingress proof anchor against the canonical chain: {error}");
+                true
+            })
     }
 
     /// Local modules whose stored copy keeps or restores this node's proof:
@@ -2575,20 +2516,7 @@ impl InnerCacheTask {
             if attempted >= max_restores {
                 break;
             }
-            let stored = modules.iter().any(|storage_module| {
-                storage_module
-                    .holds_full_persisted_data_root(data_root, data_size)
-                    .unwrap_or_else(|error| {
-                        warn!(
-                            ingress_proof.data_root = ?data_root,
-                            storage_module = %storage_module.id,
-                            ?error,
-                            "Skipping module for ingress proof restore: storage metadata is unreadable"
-                        );
-                        false
-                    })
-            });
-            if !stored {
+            if !live_submit_module_confirms_full_copy(&modules, data_root, data_size) {
                 continue;
             }
             attempted += 1;
@@ -2598,7 +2526,6 @@ impl InnerCacheTask {
                 &self.db,
                 &self.config,
                 data_root,
-                None,
                 &self.gossip_broadcast,
                 &self.ingress_proof_generation_state,
             ) {
@@ -2736,6 +2663,98 @@ impl InnerCacheTask {
             }
         });
     }
+}
+
+/// A local proof of an unpromoted tx, at cache capacity, whose cached
+/// bodies are already persisted (or gone). Whether a live Submit module holds
+/// a stored copy decides its fate, after the scan's read transaction closes.
+enum StoredCopyCandidate {
+    /// Expired: a stored copy keeps and repairs it, and an unreadable module
+    /// counts as one; without one the proof is deleted.
+    Expired {
+        data_root: DataRoot,
+        compact: CompactCachedIngressProof,
+        proof: IngressProof,
+        regen: RegenAction,
+        data_size: u64,
+    },
+    /// Unexpired but anchored off the canonical chain: a reanchor signs a new
+    /// proof, so it needs a confirmed stored copy. The proof is never deleted.
+    OffCanonical {
+        data_root: DataRoot,
+        proof: IngressProof,
+        data_size: u64,
+    },
+}
+
+/// Queues `proof` for the repair `action` names. `reason` says why the proof
+/// is kept. The scan only asks for a local proof of an unpromoted tx, so
+/// `DoNotRegenerate` here leaves the proof in place and logs an error.
+fn queue_repair(
+    action: RegenAction,
+    proof: IngressProof,
+    reason: &str,
+    to_reanchor: &mut Vec<IngressProof>,
+    to_regen: &mut Vec<IngressProof>,
+) {
+    match action {
+        RegenAction::Reanchor => {
+            debug!(ingress_proof.data_root = ?proof.data_root, reason, "Marking local ingress proof for reanchoring");
+            to_reanchor.push(proof);
+        }
+        RegenAction::Regenerate => {
+            debug!(ingress_proof.data_root = ?proof.data_root, reason, "Marking local ingress proof for full regeneration");
+            to_regen.push(proof);
+        }
+        RegenAction::DoNotRegenerate => {
+            error!(
+                ingress_proof.data_root = ?proof.data_root,
+                reason,
+                "Local ingress proof of an unpromoted tx needs repair but meets neither the reanchoring nor the regeneration criteria; leaving it in place"
+            );
+        }
+    }
+}
+
+/// True when one of `modules` confirms a full persisted placement of
+/// `data_root` that is `data_size` bytes. Signing a new proof needs that
+/// confirmation, so an unreadable module confirms nothing; compare
+/// `live_submit_module_holds_full_copy`, which keeps an existing proof on a
+/// read error.
+fn live_submit_module_confirms_full_copy(
+    modules: &[Arc<StorageModule>],
+    data_root: DataRoot,
+    data_size: u64,
+) -> bool {
+    any_placement_confirmed(
+        data_root,
+        modules.iter().map(|storage_module| {
+            (
+                storage_module.id,
+                storage_module.holds_full_persisted_data_root(data_root, data_size),
+            )
+        }),
+    )
+}
+
+/// Fail-closed fold over per-module placement reads, keyed by module id. The
+/// first confirmed copy wins and stops the reads; a read error counts as no
+/// copy.
+fn any_placement_confirmed(
+    data_root: DataRoot,
+    reads: impl IntoIterator<Item = (usize, eyre::Result<bool>)>,
+) -> bool {
+    reads.into_iter().any(|(storage_module, read)| {
+        read.unwrap_or_else(|error| {
+            warn!(
+                ingress_proof.data_root = ?data_root,
+                storage_module,
+                ?error,
+                "Not signing an ingress proof from this module's copy: storage metadata is unreadable"
+            );
+            false
+        })
+    })
 }
 
 /// `slot_live[i]` is `!is_expired` for Submit slot `i`. An empty list is
@@ -6935,7 +6954,7 @@ mod tests {
     /// - sibling (valid anchor) proof is preserved
     #[tokio::test]
     async fn prune_ingress_proofs_at_capacity_deletes_local_proof() -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase::default())?;
+        let pass = run_proof_prune_pass(AtCapacityCase::default())?;
         assert_eq!(
             pass.remaining,
             vec![pass.sibling_addr],
@@ -6950,7 +6969,7 @@ mod tests {
     #[tokio::test]
     async fn prune_ingress_proofs_at_capacity_keeps_local_proof_for_stored_submit_copy()
     -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase {
+        let pass = run_proof_prune_pass(AtCapacityCase {
             module: Some(StoredCopy::FULL_SUBMIT),
             ..AtCapacityCase::default()
         })?;
@@ -6973,7 +6992,7 @@ mod tests {
     /// pass.
     #[tokio::test]
     async fn prune_ingress_proofs_at_capacity_reanchor_needs_every_leaf() -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase {
+        let pass = run_proof_prune_pass(AtCapacityCase {
             module: Some(StoredCopy::FULL_SUBMIT),
             missing_leaf: true,
             ..AtCapacityCase::default()
@@ -7028,7 +7047,7 @@ mod tests {
     async fn prune_ingress_proofs_at_capacity_deletes_proof_without_a_live_full_copy(
         #[case] case: AtCapacityCase,
     ) -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(case)?;
+        let pass = run_proof_prune_pass(case)?;
         assert_eq!(
             pass.remaining,
             vec![pass.sibling_addr],
@@ -7039,12 +7058,26 @@ mod tests {
 
     /// After a reorg, this node's proof can keep an anchor on a fork block
     /// inside the window. Producers skip it, so the pass reanchors it to the
-    /// latest migrated block while its tx is unpromoted. At capacity the existing
-    /// keep rules still apply: with no cached body and no stored copy, the
-    /// proof stays as it is until it expires.
+    /// latest migrated block while its tx is unpromoted. A tx whose header's
+    /// block has not migrated is still pending, so it counts as unpromoted. At
+    /// capacity the existing keep rules still apply: an unpersisted cached
+    /// body or a stored copy allows the reanchor, and with neither the proof
+    /// stays as it is until it expires.
     #[rstest::rstest]
     #[case::under_capacity(
         AtCapacityCase { under_capacity: true, ..AtCapacityCase::default() },
+        true
+    )]
+    #[case::under_capacity_with_tx_header_not_migrated(
+        AtCapacityCase {
+            under_capacity: true,
+            tx_header_not_migrated: true,
+            ..AtCapacityCase::default()
+        },
+        true
+    )]
+    #[case::at_capacity_with_unpersisted_cached_body(
+        AtCapacityCase { unpersisted_cached_body: true, ..AtCapacityCase::default() },
         true
     )]
     #[case::at_capacity_with_stored_submit_copy(
@@ -7057,7 +7090,7 @@ mod tests {
         #[case] case: AtCapacityCase,
         #[case] expect_reanchor: bool,
     ) -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase {
+        let pass = run_proof_prune_pass(AtCapacityCase {
             author_anchor: AuthorProofAnchor::ForkBlock,
             ..case
         })?;
@@ -7073,30 +7106,16 @@ mod tests {
         Ok(())
     }
 
-    /// A tx in the cached root remains pending before its header's block
-    /// migrates. A local proof on a fork is reanchored without that header.
-    #[tokio::test]
-    async fn prune_ingress_proofs_reanchors_fork_proof_when_tx_header_has_not_migrated()
-    -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase {
-            tx_header_not_migrated: true,
-            author_anchor: AuthorProofAnchor::ForkBlock,
-            under_capacity: true,
-            ..AtCapacityCase::default()
-        })?;
-        let mut expected = vec![pass.author_addr, pass.sibling_addr];
-        expected.sort();
-        assert_eq!(pass.remaining, expected, "no proof is deleted");
-        assert_eq!(pass.author_anchor, Some(pass.migrated_anchor));
-        Ok(())
-    }
-
     /// A missing consensus header does not make an expired proof eligible for
-    /// reanchoring. The expired-proof path keeps its prior behavior.
+    /// reanchoring. The signing floor and the config bound keep a fresh proof
+    /// inside its window until its tx migrates, so a tx that still has no
+    /// header at expiry lost its confirming block to a reorg. A new
+    /// confirmation generates a fresh proof; keeping this one would pin the
+    /// cached root, which eviction skips while a local proof exists.
     #[tokio::test]
     async fn prune_ingress_proofs_does_not_reanchor_expired_proof_with_missing_tx_header()
     -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase {
+        let pass = run_proof_prune_pass(AtCapacityCase {
             tx_header_not_migrated: true,
             under_capacity: true,
             ..AtCapacityCase::default()
@@ -7115,8 +7134,8 @@ mod tests {
         author_anchor: AuthorProofAnchor::ForkBlock,
         ..AtCapacityCase::default()
     })]
-    #[case::local_author_on_canonical_genesis(AtCapacityCase {
-        author_anchor: AuthorProofAnchor::CanonicalGenesis,
+    #[case::local_author_on_canonical_tip(AtCapacityCase {
+        author_anchor: AuthorProofAnchor::CanonicalTip,
         ..AtCapacityCase::default()
     })]
     #[case::local_author_on_fork_block_every_tx_promoted(AtCapacityCase {
@@ -7129,7 +7148,7 @@ mod tests {
         #[case] case: AtCapacityCase,
         #[values(false, true)] under_capacity: bool,
     ) -> eyre::Result<()> {
-        let pass = at_capacity_expired_proof_pass(AtCapacityCase {
+        let pass = run_proof_prune_pass(AtCapacityCase {
             under_capacity,
             ..case
         })?;
@@ -7137,6 +7156,71 @@ mod tests {
         expected.sort();
         assert_eq!(pass.remaining, expected, "no proof is deleted");
         assert_eq!(pass.author_anchor, Some(pass.author_anchor_before_pass));
+        Ok(())
+    }
+
+    /// A reanchor signs the latest migrated block only while that block keeps
+    /// the proof inside the anchor window until a tx confirmed at the tip
+    /// migrates. With migration depth 1 and window 3, the block may sit two
+    /// blocks below the tip (the lag before the tip's own migration) but not
+    /// three. A refused proof stays as it was for a later pass.
+    #[rstest::rstest]
+    #[case::index_two_blocks_below_tip(1, true)]
+    #[case::index_three_blocks_below_tip(2, false)]
+    #[tokio::test]
+    async fn prune_ingress_proofs_reanchors_only_to_an_anchor_above_the_signing_floor(
+        #[case] extra_canonical_blocks: u64,
+        #[case] expect_reanchor: bool,
+    ) -> eyre::Result<()> {
+        let pass = run_proof_prune_pass(AtCapacityCase {
+            under_capacity: true,
+            narrow_anchor_window: true,
+            extra_canonical_blocks,
+            ..AtCapacityCase::default()
+        })?;
+        let mut expected = vec![pass.author_addr, pass.sibling_addr];
+        expected.sort();
+        assert_eq!(pass.remaining, expected, "no proof is deleted");
+        let expected_anchor = if expect_reanchor {
+            pass.migrated_anchor
+        } else {
+            pass.author_anchor_before_pass
+        };
+        assert_eq!(pass.author_anchor, Some(expected_anchor));
+        Ok(())
+    }
+
+    /// The restore sweep generates under the same signing floor as the
+    /// reanchor: it signs the latest migrated block two blocks below the tip,
+    /// and signs nothing three blocks below it.
+    #[rstest::rstest]
+    #[case::index_two_blocks_below_tip(1, true)]
+    #[case::index_three_blocks_below_tip(2, false)]
+    #[tokio::test]
+    async fn restore_generates_only_with_an_anchor_above_the_signing_floor(
+        #[case] extra_canonical_blocks: u64,
+        #[case] expect_restore: bool,
+    ) -> eyre::Result<()> {
+        let fixture = proof_fixture(AtCapacityCase {
+            module: Some(StoredCopy::FULL_SUBMIT),
+            narrow_anchor_window: true,
+            extra_canonical_blocks,
+            ..AtCapacityCase::RESTORE
+        })?;
+        fixture.task.restore_submit_ingress_proofs()?;
+        let local_address = fixture.task.config.irys_signer().address();
+        let local_anchor = fixture.db.view_cache_eyre(|rtx| {
+            Ok(irys_database::ingress_proof_by_data_root_address(
+                rtx,
+                fixture.data_root,
+                local_address,
+            )?
+            .map(|compact| compact.0.proof.anchor))
+        })?;
+        assert_eq!(
+            local_anchor,
+            expect_restore.then_some(fixture.migrated_anchor)
+        );
         Ok(())
     }
 
@@ -7303,6 +7387,27 @@ mod tests {
         Ok(())
     }
 
+    /// The fold that lets a stored copy authorise signing fails closed. An
+    /// unreadable module confirms nothing, so the at-capacity fork repair and
+    /// the restore sweep sign nothing from it; another module that confirms a
+    /// copy still authorises the signature. `None` stands for a read error.
+    #[rstest::rstest]
+    #[case::unreadable_module(vec![None], false)]
+    #[case::unreadable_module_then_a_confirmed_copy(vec![None, Some(true)], true)]
+    #[case::readable_module_without_a_copy(vec![Some(false)], false)]
+    fn any_placement_confirmed_counts_an_unreadable_module_as_no_copy(
+        #[case] reads: Vec<Option<bool>>,
+        #[case] expected: bool,
+    ) {
+        let reads = reads.into_iter().enumerate().map(|(storage_module, read)| {
+            (
+                storage_module,
+                read.ok_or_else(|| eyre::eyre!("storage metadata is unreadable")),
+            )
+        });
+        assert_eq!(any_placement_confirmed(H256::random(), reads), expected);
+    }
+
     #[test]
     fn submit_slot_is_live_reads_the_expiry_flags() {
         assert!(submit_slot_is_live(&[], 0), "no slots is live");
@@ -7354,6 +7459,15 @@ mod tests {
         author_anchor: AuthorProofAnchor,
         /// The cache has room, so the pass runs under capacity.
         under_capacity: bool,
+        /// Migration depth 1 and anchor window 3, the smallest valid pair, so
+        /// a short canonical chain reaches the signing floor.
+        narrow_anchor_window: bool,
+        /// Canonical blocks above the default tip. The block index stays at
+        /// genesis, as when migration lags a tip move.
+        extra_canonical_blocks: u64,
+        /// One cached chunk index row with no persisted placement, so the
+        /// proof fences an unpersisted cached body.
+        unpersisted_cached_body: bool,
     }
 
     /// The block tree is genesis with two children: the canonical tip and a
@@ -7365,8 +7479,9 @@ mod tests {
         Unknown,
         /// The fork block, inside the anchor window.
         ForkBlock,
-        /// Genesis: canonical, inside the anchor window, and not the tip.
-        CanonicalGenesis,
+        /// The canonical tip: inside the anchor window, and not the latest
+        /// migrated block, so a reanchor would change it.
+        CanonicalTip,
     }
 
     impl AtCapacityCase {
@@ -7384,10 +7499,13 @@ mod tests {
             empty_block_set: false,
             author_anchor: AuthorProofAnchor::Unknown,
             under_capacity: false,
+            narrow_anchor_window: false,
+            extra_canonical_blocks: 0,
+            unpersisted_cached_body: false,
         };
     }
 
-    struct AtCapacityProofPass {
+    struct ProofPrunePass {
         /// Signer addresses still holding a proof for the root, sorted.
         remaining: Vec<IrysAddress>,
         author_addr: IrysAddress,
@@ -7400,8 +7518,9 @@ mod tests {
         migrated_anchor: H256,
     }
 
-    /// One `prune_ingress_proofs` pass at capacity with no cached body.
-    fn at_capacity_expired_proof_pass(case: AtCapacityCase) -> eyre::Result<AtCapacityProofPass> {
+    /// One `prune_ingress_proofs` pass over a `proof_fixture`: at capacity
+    /// unless the case sets `under_capacity`.
+    fn run_proof_prune_pass(case: AtCapacityCase) -> eyre::Result<ProofPrunePass> {
         let fixture = proof_fixture(case)?;
         fixture.task.prune_ingress_proofs()?;
         let rows = fixture.db.view_cache_eyre(|rtx| {
@@ -7414,7 +7533,7 @@ mod tests {
         let mut remaining: Vec<IrysAddress> =
             rows.into_iter().map(|(_, proof)| proof.address).collect();
         remaining.sort();
-        Ok(AtCapacityProofPass {
+        Ok(ProofPrunePass {
             remaining,
             author_addr: fixture.author_addr,
             author_anchor,
@@ -7450,6 +7569,11 @@ mod tests {
             // Force at_capacity = true: chunk_cache_size (0) >= 0.
             node_config.cache.max_cache_size_bytes = 0;
         }
+        if case.narrow_anchor_window {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 3;
+        }
         let config = Config::new_with_random_peer_id(node_config);
         let _temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
@@ -7471,24 +7595,32 @@ mod tests {
         // Build the genesis block; its hash is a valid anchor (not expired).
         let genesis_block = new_mock_signed_header();
         let valid_anchor = genesis_block.block_hash;
-        // Two children of genesis: the canonical tip, and a fork block that is
-        // in the tree but not on the canonical chain.
-        let child_block = |cumulative_diff: u64| {
+        // Two children of genesis: the canonical tip (or, with
+        // `extra_canonical_blocks`, the first block of a longer canonical
+        // chain), and a fork block that is in the tree but not on the
+        // canonical chain.
+        let child_block = |parent: &IrysBlockHeader, cumulative_diff: u64| {
             let mut header = new_mock_signed_header();
-            header.height = genesis_block.height + 1;
-            header.previous_block_hash = genesis_block.block_hash;
+            header.height = parent.height + 1;
+            header.previous_block_hash = parent.block_hash;
             header.cumulative_diff =
-                genesis_block.cumulative_diff + irys_types::U256::from(cumulative_diff);
+                parent.cumulative_diff + irys_types::U256::from(cumulative_diff);
             header.test_sign();
             header
         };
-        let fork_block = child_block(1);
-        let tip_block = child_block(2);
+        let fork_block = child_block(&genesis_block, 1);
+        let mut canonical_blocks = vec![child_block(&genesis_block, 2)];
+        for _ in 0..case.extra_canonical_blocks {
+            let parent = canonical_blocks.last().expect("the chain starts at a tip");
+            let block = child_block(parent, 1);
+            canonical_blocks.push(block);
+        }
+        let tip_block = canonical_blocks.last().expect("the chain starts at a tip");
         let author_anchor = match case.author_anchor {
             // Unknown anchor → expired.
             AuthorProofAnchor::Unknown => H256::random(),
             AuthorProofAnchor::ForkBlock => fork_block.block_hash,
-            AuthorProofAnchor::CanonicalGenesis => valid_anchor,
+            AuthorProofAnchor::CanonicalTip => tip_block.block_hash,
         };
 
         db.update(|wtx| -> eyre::Result<()> {
@@ -7550,6 +7682,19 @@ mod tests {
                     &sibling_proof,
                     sibling_addr,
                 )?;
+
+                if case.unpersisted_cached_body {
+                    cache_tx.put::<CachedChunksIndex>(
+                        data_root,
+                        irys_database::db_cache::CachedChunkIndexEntry {
+                            index: TxChunkOffset::from(0_u32),
+                            meta: irys_database::db_cache::CachedChunkIndexMetadata {
+                                chunk_path_hash: H256::random(),
+                                updated_at: irys_types::UnixTimestamp::now()?,
+                            },
+                        },
+                    )?;
+                }
 
                 // This node's compact leaves for the two chunks.
                 let leaf_count: u32 = if case.missing_leaf { 1 } else { 2 };
@@ -7615,13 +7760,14 @@ mod tests {
             .get_mut(&genesis_block.block_hash)
             .expect("genesis entry")
             .epoch_snapshot = Arc::clone(&snapshot);
-        for (child, chain_state) in [
-            (
-                &fork_block,
-                irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock),
-            ),
-            (&tip_block, irys_domain::ChainState::Onchain),
-        ] {
+        let fork_entry = (
+            &fork_block,
+            irys_domain::ChainState::Validated(irys_domain::BlockState::ValidBlock),
+        );
+        let canonical_entries = canonical_blocks
+            .iter()
+            .map(|block| (block, irys_domain::ChainState::Onchain));
+        for (child, chain_state) in std::iter::once(fork_entry).chain(canonical_entries) {
             let sealed = Arc::new(irys_types::SealedBlock::new_unchecked(
                 Arc::new(child.clone()),
                 irys_types::BlockTransactions::default(),

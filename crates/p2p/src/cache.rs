@@ -63,9 +63,9 @@ impl GossipCache {
 
     pub(crate) fn seen_ingress_proof_from_any_peer(
         &self,
-        ingress_proof_hash: &H256,
+        ingress_proof_id: &H256,
     ) -> GossipResult<bool> {
-        Ok(self.ingress_proofs.contains_key(ingress_proof_hash))
+        Ok(self.ingress_proofs.contains_key(ingress_proof_id))
     }
 
     /// Record that a peer has seen some data

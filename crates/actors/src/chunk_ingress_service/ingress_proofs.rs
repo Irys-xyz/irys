@@ -1,4 +1,5 @@
 use super::ChunkIngressServiceInner;
+use crate::tx_selector::helpers::min_ingress_proof_anchor_height;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
@@ -165,6 +166,16 @@ pub enum IngressProofGenerationError {
     /// Failed to generate the proof.
     #[error("Proof generation failed: {0}")]
     GenerationFailed(String),
+    /// The latest migrated block is below the signing floor because the block
+    /// index lags the canonical tip. The migration that follows a tip move
+    /// clears it, so a retry succeeds.
+    #[error(
+        "latest migrated block at height {anchor_height} is below the ingress proof signing floor {min_anchor_height}: migration lags the canonical tip"
+    )]
+    MigratedAnchorTooOld {
+        anchor_height: u64,
+        min_anchor_height: u64,
+    },
 }
 
 impl IngressProofGenerationError {
@@ -459,8 +470,11 @@ impl ProofCheckResult {
 
 /// Generates and stores an ingress proof once every expected validated compact
 /// leaf is present for the local signer.
-/// Uses `anchor_hint` when present. Otherwise, it anchors to the latest
-/// migrated block, which cannot be reorged out, so producers keep accepting it.
+/// It anchors to the latest migrated block, which a tip reorg cannot orphan;
+/// only a reorg that forks below the block index tip can, after a restart or
+/// in partition recovery. While migration lags the tip too far for that block
+/// to stay in the anchor window, it returns
+/// [`IngressProofGenerationError::MigratedAnchorTooOld`].
 /// Validates the generated proof's anchor against the canonical chain and gossips it if valid.
 /// Returns the generated proof on success.
 pub fn generate_and_store_ingress_proof(
@@ -469,7 +483,6 @@ pub fn generate_and_store_ingress_proof(
     db: &DatabaseProvider,
     config: &Config,
     data_root: DataRoot,
-    anchor_hint: Option<H256>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
 ) -> Result<IngressProof, IngressProofGenerationError> {
@@ -491,7 +504,6 @@ pub fn generate_and_store_ingress_proof(
         db,
         config,
         data_root,
-        anchor_hint,
         leaves,
         gossip_sender,
         generation_lease,
@@ -501,15 +513,17 @@ pub fn generate_and_store_ingress_proof(
 /// Generates a proof from a leaf sequence already verified by the readiness
 /// check while holding the root's generation lease. This keeps the hot ingress
 /// path to one ordered leaf walk.
-/// Uses `anchor_hint` when present. Otherwise, it anchors to the latest
-/// migrated block, which cannot be reorged out, so producers keep accepting it.
+/// It anchors to the latest migrated block, which a tip reorg cannot orphan;
+/// only a reorg that forks below the block index tip can, after a restart or
+/// in partition recovery. While migration lags the tip too far for that block
+/// to stay in the anchor window, it returns
+/// [`IngressProofGenerationError::MigratedAnchorTooOld`].
 pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     block_tree_guard: &BlockTreeReadGuard,
     block_index_guard: &BlockIndexReadGuard,
     db: &DatabaseProvider,
     config: &Config,
     data_root: DataRoot,
-    anchor_hint: Option<H256>,
     leaves: Vec<IngressMerkleLeaf>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_lease: IngressProofGenerationLease,
@@ -525,10 +539,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
 
     let chain_id = config.consensus.chain_id;
 
-    let anchor = match anchor_hint {
-        Some(anchor) => anchor,
-        None => latest_migrated_anchor(block_index_guard)?,
-    };
+    let anchor = latest_migrated_anchor(block_tree_guard, block_index_guard, config)?;
 
     let proof = super::chunks::generate_ingress_proof(
         db.clone(),
@@ -544,8 +555,11 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     Ok(proof)
 }
 
-/// Reanchors a proof to the latest migrated block, which cannot be reorged
-/// out, so producers keep accepting the anchor.
+/// Reanchors a proof to the latest migrated block, which a tip reorg cannot
+/// orphan; only a reorg that forks below the block index tip can, after a
+/// restart or in partition recovery. While migration lags the tip too far for
+/// that block to stay in the anchor window, it returns
+/// [`IngressProofGenerationError::MigratedAnchorTooOld`].
 pub fn reanchor_and_store_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
     block_index_guard: &BlockIndexReadGuard,
@@ -575,7 +589,7 @@ pub fn reanchor_and_store_ingress_proof(
         .try_acquire(proof.data_root)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
 
-    let latest_anchor = latest_migrated_anchor(block_index_guard)?;
+    let latest_anchor = latest_migrated_anchor(block_tree_guard, block_index_guard, config)?;
 
     let mut proof = proof.clone();
     // Re-anchor and re-sign
@@ -591,18 +605,67 @@ pub fn reanchor_and_store_ingress_proof(
     Ok(proof)
 }
 
+/// The latest migrated block, as the anchor of a new or reanchored proof.
+///
+/// # Errors
+///
+/// Returns [`IngressProofGenerationError::MigratedAnchorTooOld`] when that
+/// block is below [`min_signing_anchor_height`]. Generation for a tip's roots
+/// can run before the tip's own migration, and a tip move of several blocks
+/// widens that lag; a proof signed then would expire before its tx migrates.
 fn latest_migrated_anchor(
+    block_tree_guard: &BlockTreeReadGuard,
     block_index_guard: &BlockIndexReadGuard,
+    config: &Config,
 ) -> Result<H256, IngressProofGenerationError> {
-    block_index_guard
+    // Read the tip before the index, so a tip move between the two reads
+    // raises the anchor rather than the floor.
+    let tip_height = block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block tree has no canonical tip; cannot check the ingress proof anchor"
+                    .to_string(),
+            )
+        })?;
+    let (anchor_height, anchor) = block_index_guard
         .read()
-        .get_latest_item()
-        .map(|item| item.block_hash)
+        .try_latest_item()
+        .map_err(|error| {
+            IngressProofGenerationError::GenerationFailed(format!(
+                "cannot read the block index to select an ingress proof anchor: {error}"
+            ))
+        })?
+        .map(|(height, item)| (height, item.block_hash))
         .ok_or_else(|| {
             IngressProofGenerationError::GenerationFailed(
                 "block index is empty; cannot select a migrated ingress proof anchor".to_string(),
             )
-        })
+        })?;
+    let min_anchor_height = min_signing_anchor_height(tip_height, config);
+    if anchor_height < min_anchor_height {
+        return Err(IngressProofGenerationError::MigratedAnchorTooOld {
+            anchor_height,
+            min_anchor_height,
+        });
+    }
+    Ok(anchor)
+}
+
+/// Lowest anchor height for a proof signed while the canonical tip is at
+/// `tip_height`.
+///
+/// A tx confirmed at the tip migrates, and its header reaches the consensus
+/// database, `block_migration_depth` blocks later. The prune pass deletes an
+/// expired proof whose tx has no header, so the proof must stay inside the
+/// anchor window until then: this is the floor a producer applies to the block
+/// at that height. It is no lower than the next block's floor, because the
+/// migration depth is at least one.
+fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64 {
+    min_ingress_proof_anchor_height(
+        tip_height.saturating_add(u64::from(config.consensus.block_migration_depth)),
+        config,
+    )
 }
 
 pub fn gossip_ingress_proof(
@@ -909,5 +972,39 @@ mod unknown_anchor_tests {
             .gossip_broadcast
             .try_recv()
             .expect("same-chain proof is gossiped");
+    }
+}
+
+#[cfg(test)]
+mod latest_migrated_anchor_tests {
+    use super::*;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::{BlockIndex, BlockTree};
+    use irys_testing_utils::new_mock_signed_header;
+    use irys_types::NodeConfig;
+    use std::sync::RwLock as StdRwLock;
+
+    /// With nothing migrated there is no anchor to sign. The error names the
+    /// empty index, distinct from a read failure.
+    #[test]
+    fn empty_block_index_fails_generation_with_its_own_message() -> eyre::Result<()> {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let tree = BlockTree::new(&new_mock_signed_header(), config.consensus.clone());
+        let block_tree = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
+        let block_index = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db));
+
+        let error = latest_migrated_anchor(&block_tree, &block_index, &config)
+            .expect_err("an empty block index has no anchor");
+        assert!(
+            matches!(
+                &error,
+                IngressProofGenerationError::GenerationFailed(message)
+                    if message.starts_with("block index is empty")
+            ),
+            "unexpected error: {error:?}"
+        );
+        Ok(())
     }
 }

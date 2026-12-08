@@ -1232,7 +1232,6 @@ impl ChunkIngressServiceInner {
                     &db,
                     &config,
                     data_root,
-                    None,
                     leaves,
                     &gossip_sender,
                     generation_lease,
