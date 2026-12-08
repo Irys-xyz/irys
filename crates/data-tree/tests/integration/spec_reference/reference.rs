@@ -373,6 +373,61 @@ pub(crate) fn segment_proof(
     proof
 }
 
+/// Segment range proof in boundary order (spec §5).
+pub(crate) fn segment_range_proof(
+    geometry: &Geometry,
+    data_size: u64,
+    chunk_leaves: &[Hash],
+    first_segment: u64,
+    segment_count: u64,
+    data: &[u8],
+) -> Vec<u8> {
+    let per_chunk = u64::from(geometry.segments_per_chunk);
+    let end_segment = first_segment + segment_count;
+    let first_chunk = u32::try_from(first_segment / per_chunk).expect("chunk index fits");
+    let last_chunk = u32::try_from((end_segment - 1) / per_chunk).expect("chunk index fits");
+    let mut hashes = Vec::new();
+    for chunk_index in first_chunk..=last_chunk {
+        let chunk_start = usize::try_from(u64::from(chunk_index) * geometry.chunk_size).unwrap();
+        let chunk_length = usize::try_from(geometry.chunk_len(data_size, chunk_index)).unwrap();
+        let leaves = segment_leaves(geometry, &data[chunk_start..chunk_start + chunk_length]);
+        let global_start = u64::from(chunk_index) * per_chunk;
+        let local_start = u32::try_from(first_segment.max(global_start) - global_start).unwrap();
+        let local_end =
+            u32::try_from(end_segment.min(global_start + per_chunk) - global_start).unwrap();
+        hashes.extend(boundary_hashes(&leaves, local_start, local_end));
+    }
+    hashes.extend(boundary_hashes(chunk_leaves, first_chunk, last_chunk + 1));
+    hashes.push(size_witness(geometry, data_size));
+    concatenate(&hashes)
+}
+
+fn boundary_hashes(leaves: &[Hash], mut start: u32, mut end: u32) -> Vec<Hash> {
+    let mut layer = leaves.to_vec();
+    let mut hashes = Vec::new();
+    while layer.len() > 1 {
+        let width = u32::try_from(layer.len()).expect("layer width fits u32");
+        if start % 2 == 1 {
+            hashes.push(layer[usize::try_from(start - 1).unwrap()]);
+        }
+        if end % 2 == 1 && end < width {
+            hashes.push(layer[usize::try_from(end).unwrap()]);
+        }
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        let mut pairs = layer.chunks_exact(2);
+        for pair in &mut pairs {
+            next.push(node(&pair[0], &pair[1]));
+        }
+        if let Some(tail) = pairs.remainder().first() {
+            next.push(*tail);
+        }
+        layer = next;
+        start /= 2;
+        end = end.div_ceil(2);
+    }
+    hashes
+}
+
 /// Split a proof of `32 × k` bytes into its `k` hashes. The caller checked the length.
 fn proof_hashes(proof: &[u8]) -> Vec<Hash> {
     proof

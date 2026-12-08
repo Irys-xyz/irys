@@ -20,6 +20,8 @@ pub mod shape;
 pub mod types;
 pub mod verify;
 
+mod range;
+
 pub use builder::{DataTree, DataTreeBuilder};
 pub use chunk::chunk_root;
 pub use error::{BuildError, ChunkLengthError, GeometryError, ProofError, SizeError, VerifyError};
@@ -29,7 +31,7 @@ pub use hash::{
 };
 pub use shape::depth;
 pub use types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
-pub use verify::{verify_chunk, verify_segment, verify_size};
+pub use verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};
 
 #[cfg(test)]
 mod tests;

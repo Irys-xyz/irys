@@ -10,7 +10,7 @@ use super::strategies;
 use crate::chunk_key;
 use crate::depth;
 use crate::geometry::Geometry;
-use crate::verify::{verify_chunk, verify_segment, verify_size};
+use crate::verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -123,6 +123,22 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     assert!(
         segment.is_err(),
         "verify_segment accepted a commitment that was not built from these bytes (spec §6, §9)"
+    );
+    let first_segment = u64::from(input.chunk_index)
+        .checked_mul(u64::from(geometry.segments_per_chunk()))
+        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
+        .unwrap_or(u64::MAX);
+    let range = verify_segment_range(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        first_segment,
+        &input.bytes,
+        &input.proof,
+    );
+    assert!(
+        range.is_err(),
+        "verify_segment_range accepted a commitment that was not built from these bytes"
     );
     let size = verify_size(
         &geometry,

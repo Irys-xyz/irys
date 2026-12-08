@@ -25,6 +25,19 @@ pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLe
     Ok(subtree(geometry, bytes, 0, geometry.height()))
 }
 
+/// One aligned boundary subtree from a validated chunk.
+pub(crate) fn chunk_boundary_hash(
+    geometry: &Geometry,
+    bytes: &[u8],
+    level: u32,
+    node_index: u32,
+) -> NodeHash {
+    let start_leaf = node_index
+        .checked_shl(level)
+        .expect("a chunk boundary index fits u32");
+    subtree(geometry, bytes, start_leaf, level)
+}
+
 /// `h` in-chunk siblings for segment `j`, level 0 first (spec §4, §5).
 ///
 /// The caller guarantees `j < segments_per_chunk` and that `bytes` is a legal chunk.

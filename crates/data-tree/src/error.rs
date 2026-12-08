@@ -63,6 +63,19 @@ pub enum SizeError {
         /// Segments per chunk.
         segments_per_chunk: u32,
     },
+    /// A global segment range is empty, overflows, or reaches past the last
+    /// segment that holds data.
+    #[error(
+        "segment range ({first_segment}, {segment_count}) is outside the {data_segment_count} data segments"
+    )]
+    SegmentRangeOutOfRange {
+        /// First global segment index.
+        first_segment: u64,
+        /// Number of consecutive segments.
+        segment_count: u64,
+        /// Number of segments that hold at least one data byte.
+        data_segment_count: u64,
+    },
 }
 
 /// `chunk_root` rejected the byte length (spec §4).
@@ -139,6 +152,14 @@ pub enum VerifyError {
     #[error("segment length {actual} does not match {expected}")]
     InvalidSegmentLength {
         /// Length required by `(data_size, c, j)`.
+        expected: u64,
+        /// Length of the supplied slice.
+        actual: u64,
+    },
+    /// `bytes` does not end on the boundary of the derived segment range.
+    #[error("segment range length {actual} does not match {expected}")]
+    InvalidSegmentRangeLength {
+        /// Byte length required by the derived range.
         expected: u64,
         /// Length of the supplied slice.
         actual: u64,

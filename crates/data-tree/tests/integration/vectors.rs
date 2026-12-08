@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash,
     SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
-    depth, empty, leaf, node, size_witness, verify_chunk, verify_segment,
+    depth, empty, leaf, node, size_witness, verify_chunk, verify_segment, verify_segment_range,
 };
 use serde::Deserialize;
 
@@ -34,6 +34,8 @@ const CHUNK_PROOF_CASES: usize = 160;
 /// Mainnet segments for chunk counts 1 and 2, four boundary segments, one partial, one printed,
 /// plus segments 0 and 1 of the spec §5 mixed leaf.
 const SEGMENT_PROOF_CASES: usize = 200;
+/// spec §10 consecutive range cases.
+const SEGMENT_RANGE_PROOF_CASES: usize = 7;
 /// spec §10 multi-segment group: m = 1, 2, 4, 64, one adjacent pair, one two-chunk pair.
 const MULTI_SEGMENT_CASES: usize = 6;
 /// spec §10 negative list, with one case per sibling bit of the printed segment proof,
@@ -130,7 +132,7 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 7] = [
+const FILE_NAMES: [&str; 8] = [
     "chunk_proofs.json",
     "multi_segment.json",
     "negative.json",
@@ -138,6 +140,7 @@ const FILE_NAMES: [&str; 7] = [
     "roots_mainnet.json",
     "roots_testing.json",
     "segment_proofs.json",
+    "segment_range_proofs.json",
 ];
 
 #[test]
@@ -148,6 +151,8 @@ fn shared_vectors_match_the_crate_and_spec() {
     let roots_mainnet: VectorFile<RootCase> = read_json("roots_mainnet.json");
     let chunk_proofs: VectorFile<ChunkProofCase> = read_json("chunk_proofs.json");
     let segment_proofs: VectorFile<SegmentProofCase> = read_json("segment_proofs.json");
+    let segment_range_proofs: VectorFile<SegmentRangeProofCase> =
+        read_json("segment_range_proofs.json");
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
 
@@ -156,6 +161,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(roots_mainnet.cases.len(), MAINNET_ROOT_CASES);
     assert_eq!(chunk_proofs.cases.len(), CHUNK_PROOF_CASES);
     assert_eq!(segment_proofs.cases.len(), SEGMENT_PROOF_CASES);
+    assert_eq!(segment_range_proofs.cases.len(), SEGMENT_RANGE_PROOF_CASES);
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
     assert_descriptions(
@@ -164,12 +170,17 @@ fn shared_vectors_match_the_crate_and_spec() {
         &roots_mainnet.description,
         &chunk_proofs.description,
         &segment_proofs.description,
+        &segment_range_proofs.description,
         &multi_segment.description,
         &negative.description,
     );
     assert!(primitives.geometry.is_none(), "primitives have no geometry");
     assert!(chunk_proofs.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
+    assert_same_geometry(
+        segment_range_proofs.geometry.as_ref().unwrap(),
+        Geometry::TESTING,
+    );
     assert_same_geometry(roots_testing.geometry.as_ref().unwrap(), Geometry::TESTING);
     assert_same_geometry(roots_mainnet.geometry.as_ref().unwrap(), Geometry::MAINNET);
     assert_same_geometry(multi_segment.geometry.as_ref().unwrap(), Geometry::MAINNET);
@@ -194,6 +205,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_roots(&roots_mainnet);
     check_chunk_proofs(&chunk_proofs);
     check_segment_proofs(&segment_proofs);
+    check_segment_range_proofs(&segment_range_proofs);
     check_multi_segment(&multi_segment);
     check_negative(&negative);
 }
@@ -206,10 +218,21 @@ fn assert_descriptions(
     roots_mainnet: &str,
     chunk_proofs: &str,
     segment_proofs: &str,
+    segment_range_proofs: &str,
     multi_segment: &str,
     negative: &str,
 ) {
     assert_eq!(primitives, primitives_description());
+    assert_eq!(
+        segment_range_proofs,
+        concat!(
+            "Segment range proofs (spec §5, §10). Testing geometry, mod251, data_size 117. ",
+            "Proof hashes are in-chunk boundary siblings for each covered chunk, then chunk-tree ",
+            "boundary siblings, then size_witness. At each level, the left boundary is first. ",
+            "Cases cover one segment, one chunk, multiple chunks, a chunk boundary, the first and ",
+            "last segments, a partial last segment, and the whole data."
+        )
+    );
     assert_eq!(
         roots_testing,
         concat!(
@@ -948,6 +971,64 @@ fn check_segment_proofs(file: &VectorFile<SegmentProofCase>) {
     }
 }
 
+fn check_segment_range_proofs(file: &VectorFile<SegmentRangeProofCase>) {
+    let geometry = geometry_of(file.geometry.as_ref().expect("range vectors have geometry"));
+    for case in &file.cases {
+        let label = format!(
+            "segment range {} first {} count {}",
+            case.data_size, case.first_segment, case.segment_count
+        );
+        assert_eq!(case.pattern, MOD251, "{label}");
+        let data = data_bytes(&case.pattern, case.data_size);
+        let tree = DataTree::from_bytes(geometry, &data).unwrap();
+        assert_eq!(
+            hex_of(tree.data_commitment().as_bytes()),
+            case.data_commitment,
+            "{label}"
+        );
+        let proof = tree
+            .segment_range_proof(
+                case.first_segment,
+                case.segment_count,
+                chunk_slice(
+                    &geometry,
+                    &data,
+                    case.data_size,
+                    u32::try_from(case.first_segment / u64::from(geometry.segments_per_chunk()))
+                        .unwrap(),
+                ),
+                chunk_slice(
+                    &geometry,
+                    &data,
+                    case.data_size,
+                    u32::try_from(
+                        (case.first_segment + case.segment_count - 1)
+                            / u64::from(geometry.segments_per_chunk()),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(hex_of(&proof), case.proof, "{label}");
+        let start = usize::try_from(case.first_segment * geometry.segment_size()).unwrap();
+        let end =
+            usize::try_from((case.first_segment + case.segment_count) * geometry.segment_size())
+                .unwrap()
+                .min(data.len());
+        let bytes = &data[start..end];
+        assert_eq!(u64::try_from(bytes.len()).unwrap(), case.byte_length);
+        verify_segment_range(
+            &geometry,
+            &tree.data_commitment(),
+            case.data_size,
+            case.first_segment,
+            bytes,
+            &proof,
+        )
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+    }
+}
+
 fn check_multi_segment(file: &VectorFile<MultiSegmentCase>) {
     let geometry_json = file
         .geometry
@@ -1646,8 +1727,10 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::Size(SizeError::DataSizeOutOfRange { .. }) => "DataSizeOutOfRange",
         VerifyError::Size(SizeError::ChunkIndexOutOfRange { .. }) => "ChunkIndexOutOfRange",
         VerifyError::Size(SizeError::SegmentIndexOutOfRange { .. }) => "SegmentIndexOutOfRange",
+        VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }) => "SegmentRangeOutOfRange",
         VerifyError::InvalidChunkLength { .. } => "InvalidChunkLength",
         VerifyError::InvalidSegmentLength { .. } => "InvalidSegmentLength",
+        VerifyError::InvalidSegmentRangeLength { .. } => "InvalidSegmentRangeLength",
         VerifyError::InvalidProofLength { .. } => "InvalidProofLength",
         VerifyError::SizeWitnessMismatch => "SizeWitnessMismatch",
         VerifyError::CommitmentMismatch => "CommitmentMismatch",
@@ -1787,6 +1870,18 @@ struct SegmentProofCase {
     /// Honest segment proofs omit it (spec §5).
     #[serde(default)]
     replaced_leaf: Option<ReplacedLeaf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentRangeProofCase {
+    pattern: String,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    byte_length: u64,
+    data_commitment: String,
+    proof: String,
 }
 
 #[derive(Debug, Deserialize)]
