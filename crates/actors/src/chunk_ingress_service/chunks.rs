@@ -30,6 +30,33 @@ use std::time::Instant;
 use tokio::sync::RwLock;
 use tracing::{Instrument as _, debug, error, info, info_span, instrument, warn};
 
+#[derive(Clone)]
+struct IngressProofReadinessContext {
+    block_tree_read_guard: irys_domain::BlockTreeReadGuard,
+    config: irys_types::Config,
+    exec: reth::tasks::TaskExecutor,
+    irys_db: DatabaseProvider,
+    service_senders: crate::services::ServiceSenders,
+    storage_modules_guard: StorageModulesReadGuard,
+    ingress_proof_generation_state: super::ingress_proofs::IngressProofGenerationState,
+    generate_inline: bool,
+}
+
+impl From<&ChunkIngressServiceInner> for IngressProofReadinessContext {
+    fn from(inner: &ChunkIngressServiceInner) -> Self {
+        Self {
+            block_tree_read_guard: inner.block_tree_read_guard.clone(),
+            config: inner.config.clone(),
+            exec: inner.exec.clone(),
+            irys_db: inner.irys_db.clone(),
+            service_senders: inner.service_senders.clone(),
+            storage_modules_guard: inner.storage_modules_guard.clone(),
+            ingress_proof_generation_state: inner.ingress_proof_generation_state.clone(),
+            generate_inline: false,
+        }
+    }
+}
+
 /// CDR-only ingress-proof eligibility gate, factored out so the contract is
 /// unit-testable without standing up the full service.  Returns `true` iff
 /// the caller should short-circuit `try_generate_ingress_proof_for_root`.
@@ -917,15 +944,7 @@ impl ChunkIngressServiceInner {
         // validates every chunk can produce the same proof it could before the
         // compact-leaf refactor. Storage-module durability separately authorizes
         // body reclamation; leaf presence alone is never an eviction fence.
-        self.try_generate_ingress_proof_for_root(
-            data_commitment,
-            Some(u32::from(chunk_tx_offset)),
-            None,
-        )
-        .map_err(|error| IngressFailure {
-            error,
-            body_committed: true,
-        })?;
+        self.schedule_ingress_proof_readiness_check(data_commitment);
 
         // Storage-module writes retain their normal batching/striping policy.
         Ok(())
@@ -1105,13 +1124,53 @@ impl ChunkIngressServiceInner {
         self.recent_placed_chunks.write().await.put(chunk_key, ());
         Ok(())
     }
+}
 
+impl ChunkIngressServiceInner {
+    pub(crate) fn try_generate_ingress_proof_for_root(
+        &self,
+        data_commitment: DataCommitment,
+        arriving_tx_offset: Option<u32>,
+        only_tx_id: Option<H256>,
+    ) -> Result<(), ChunkIngressError> {
+        IngressProofReadinessContext::from(self).try_generate_ingress_proof_for_root(
+            data_commitment,
+            arriving_tx_offset,
+            only_tx_id,
+        )
+    }
+
+    fn schedule_ingress_proof_readiness_check(&self, data_commitment: DataCommitment) {
+        let Some(mut check_lease) = self
+            .ingress_proof_generation_state
+            .try_acquire_root_check(data_commitment)
+        else {
+            return;
+        };
+        let mut context = IngressProofReadinessContext::from(self);
+        context.generate_inline = true;
+        let executor = context.exec.clone();
+        let check = move || loop {
+            if let Err(error) =
+                context.try_generate_ingress_proof_for_root(data_commitment, None, None)
+            {
+                warn!(%data_commitment, ?error, "Failed upload ingress-proof readiness check");
+            }
+            if !check_lease.take_pending_or_release() {
+                break;
+            }
+        };
+        let _fut = executor.spawn_blocking(check).in_current_span();
+    }
+}
+
+impl IngressProofReadinessContext {
     /// Checks whether an ingress proof should be generated for the given `data_commitment`
     /// and spawns proof generation if all prerequisites are met:
     /// - the CDR-only prerequisites in [`should_skip_ingress_proof_generation`]
     /// - no fresh covering local proof already exists for a complete unit
     /// - the whole transaction, or an assigned slot range, is held
-    pub(crate) fn try_generate_ingress_proof_for_root(
+    fn try_generate_ingress_proof_for_root(
         &self,
         data_commitment: DataCommitment,
         arriving_tx_offset: Option<u32>,
@@ -1156,6 +1215,9 @@ impl ChunkIngressServiceInner {
                 block_tree.canonical_epoch_snapshot(),
             )
         };
+        if !epoch_snapshot.is_staked(local_address) {
+            return Ok(());
+        }
         let mut tx_ids = cdr.txid_set.clone();
         tx_ids.sort_unstable();
         tx_ids.dedup();
@@ -1280,22 +1342,40 @@ impl ChunkIngressServiceInner {
                 .any(|proof| proof.chunk_start == 0 && proof.chunk_end >= chunk_count);
             let assigned_unit_is_whole = assigned_units.contains(&whole_unit);
             if !own_proof_covers_whole && !assigned_unit_is_whole {
-                let held = match held_upload_intervals(
+                let may_be_complete = match whole_upload_may_be_held(
                     &self.irys_db,
                     &live_submit_modules,
                     data_commitment,
                     &canonical_placements,
-                    0,
                     chunk_count,
                 ) {
-                    Ok(held) => held,
+                    Ok(may_be_complete) => may_be_complete,
                     Err(error) => {
-                        warn!(%tx_id, ?error, "Skipped unreadable whole-transaction range");
+                        warn!(%tx_id, ?error, "Skipped unreadable whole-transaction prefilter");
                         continue;
                     }
                 };
-                if range_is_held(&held, 0, chunk_count) {
-                    complete_units.push((0, chunk_count));
+                if may_be_complete {
+                    #[cfg(test)]
+                    self.ingress_proof_generation_state
+                        .record_whole_range_check();
+                    let held = match held_upload_intervals(
+                        &self.irys_db,
+                        &live_submit_modules,
+                        data_commitment,
+                        &canonical_placements,
+                        0,
+                        chunk_count,
+                    ) {
+                        Ok(held) => held,
+                        Err(error) => {
+                            warn!(%tx_id, ?error, "Skipped unreadable whole-transaction range");
+                            continue;
+                        }
+                    };
+                    if range_is_held(&held, 0, chunk_count) {
+                        complete_units.push((0, chunk_count));
+                    }
                 }
             }
 
@@ -1381,11 +1461,49 @@ impl ChunkIngressServiceInner {
                         }
                     }
                 };
-                let _fut = self.exec.clone().spawn_blocking(generate).in_current_span();
+                if self.generate_inline {
+                    generate();
+                } else {
+                    let _fut = self.exec.clone().spawn_blocking(generate).in_current_span();
+                }
             }
         }
         Ok(())
     }
+}
+
+fn whole_upload_may_be_held(
+    db: &DatabaseProvider,
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    placements: &[(u64, u32)],
+    chunk_count: u32,
+) -> eyre::Result<bool> {
+    use irys_database::db::IrysDupCursorExt as _;
+    use reth_db::transaction::DbTx as _;
+    let cached_count = db.view_cache_eyre(|tx| {
+        let mut cursor = tx.inner().cursor_dup_read::<CachedChunksIndex>()?;
+        Ok(cursor.dup_count(data_commitment)?.unwrap_or(0))
+    })?;
+    if cached_count >= chunk_count {
+        return Ok(true);
+    }
+    let module_intervals = crate::ingress_proof_coverage::live_submit_module_intervals(
+        modules,
+        data_commitment,
+        placements,
+        0,
+        chunk_count,
+        None,
+    )?;
+    let module_count = module_intervals
+        .iter()
+        .try_fold(0_u32, |count, (start, end)| {
+            count.checked_add(end - start).ok_or_else(|| {
+                eyre::eyre!("held Submit-module chunk count overflow for {data_commitment}")
+            })
+        })?;
+    Ok(cached_count.saturating_add(module_count) >= chunk_count)
 }
 
 /// Ingress failure, and whether the chunk body is already in the cache.
@@ -5516,7 +5634,7 @@ mod tests {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("hot-generation-complete-upload")
             .build();
-        let data: Vec<u8> = (0..96_u8).collect();
+        let data: Vec<u8> = (0..256_u16).map(|byte| byte as u8).collect();
         let (data_tree_root, proofs) = data_tree_with_proofs(&data)?;
         let (mut inner, mut receivers, _data_commitment) = hot_generation_promotion_fixture(
             &tmp,
@@ -5537,7 +5655,7 @@ mod tests {
         );
 
         let mut generated_proofs = Vec::new();
-        for chunk_index in 0..3_u32 {
+        for chunk_index in 0..8_u32 {
             let start = chunk_index as usize * 32;
             inner
                 .handle_chunk_ingress_message(
@@ -5561,7 +5679,7 @@ mod tests {
                     generated_proofs.push(proof);
                 }
             }
-            if chunk_index < 2 {
+            if chunk_index < 7 {
                 assert!(
                     generated_proofs.is_empty(),
                     "an incomplete upload must not generate a partial proof"
@@ -5588,7 +5706,7 @@ mod tests {
                 generated_proofs[0].chunk_start,
                 generated_proofs[0].chunk_end
             ),
-            (0, 3)
+            (0, 8)
         );
         let stored = inner.irys_db.view_cache_eyre(|tx| {
             irys_database::ingress_proofs_by_tx_signer(
@@ -5600,7 +5718,14 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(
             (stored[0].proof.chunk_start, stored[0].proof.chunk_end),
-            (0, 3)
+            (0, 8)
+        );
+        assert!(
+            inner
+                .ingress_proof_generation_state
+                .whole_range_check_count()
+                <= 2,
+            "sequential arrivals must not repeatedly scan the whole upload"
         );
         assert!(
             receivers.chunk_ingress.try_recv().is_err(),
@@ -5773,17 +5898,28 @@ mod tests {
                 ModuleWritePolicy::Await,
             )
             .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !inner
+                .ingress_proof_generation_state
+                .has_pending_check(tx_id, 0, 3)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
         assert!(
             receivers.chunk_ingress.try_recv().is_err(),
             "the pending check waits for the blocking lease"
         );
 
         drop(lease);
-        let (message, _) = receivers
-            .chunk_ingress
-            .try_recv()
-            .expect("lease release schedules the lost check")
-            .into_parts();
+        let (message, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receivers.chunk_ingress.recv(),
+        )
+        .await?
+        .expect("lease release schedules the lost check")
+        .into_parts();
         assert!(matches!(
             message,
             ChunkIngressMessage::TryGenerateProofsForTxs(transactions)

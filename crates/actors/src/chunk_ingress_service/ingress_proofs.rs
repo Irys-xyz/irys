@@ -27,9 +27,13 @@ pub struct IngressProofGenerationState {
 struct IngressProofGenerationStateInner {
     active: BTreeMap<H256, Vec<(u32, u32)>>,
     pending_checks: BTreeMap<H256, BTreeSet<(u32, u32)>>,
+    active_root_checks: BTreeSet<DataCommitment>,
+    pending_root_checks: BTreeSet<DataCommitment>,
     chunk_ingress_sender: Option<tokio::sync::mpsc::UnboundedSender<Traced<ChunkIngressMessage>>>,
     retry_attempts: BTreeMap<H256, u8>,
     retry_scheduled: BTreeSet<H256>,
+    #[cfg(test)]
+    whole_range_checks: usize,
 }
 
 impl IngressProofGenerationState {
@@ -114,6 +118,41 @@ impl IngressProofGenerationState {
         })
     }
 
+    pub(crate) fn try_acquire_root_check(
+        &self,
+        data_commitment: DataCommitment,
+    ) -> Option<IngressProofRootCheckLease> {
+        let mut inner = self
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        if !inner.active_root_checks.insert(data_commitment) {
+            inner.pending_root_checks.insert(data_commitment);
+            return None;
+        }
+        Some(IngressProofRootCheckLease {
+            state: self.clone(),
+            data_commitment,
+            released: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn whole_range_check_count(&self) -> usize {
+        self.inner
+            .read()
+            .expect("proof generation state lock poisoned")
+            .whole_range_checks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_whole_range_check(&self) {
+        self.inner
+            .write()
+            .expect("proof generation state lock poisoned")
+            .whole_range_checks += 1;
+    }
+
     #[cfg(test)]
     pub(crate) fn is_generating(&self, tx_id: H256, chunk_start: u32, chunk_end: u32) -> bool {
         self.inner
@@ -126,6 +165,16 @@ impl IngressProofGenerationState {
                     .iter()
                     .any(|&(start, end)| chunk_start < end && start < chunk_end)
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_check(&self, tx_id: H256, chunk_start: u32, chunk_end: u32) -> bool {
+        self.inner
+            .read()
+            .expect("proof generation state lock poisoned")
+            .pending_checks
+            .get(&tx_id)
+            .is_some_and(|ranges| ranges.contains(&(chunk_start, chunk_end)))
     }
 
     /// Reserves one bounded, monotonic retry for a failed generation attempt.
@@ -164,6 +213,46 @@ impl IngressProofGenerationState {
             .expect("proof generation state lock poisoned");
         inner.retry_attempts.remove(&tx_id);
         inner.retry_scheduled.remove(&tx_id);
+    }
+}
+
+pub(crate) struct IngressProofRootCheckLease {
+    state: IngressProofGenerationState,
+    data_commitment: DataCommitment,
+    released: bool,
+}
+
+impl IngressProofRootCheckLease {
+    /// Returns `true` when a chunk arrived during the last check, so the caller
+    /// must check again. Otherwise releases the lease under the same lock, so a
+    /// later arrival takes a new lease and its check is not lost.
+    pub(crate) fn take_pending_or_release(&mut self) -> bool {
+        let mut inner = self
+            .state
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        if inner.pending_root_checks.remove(&self.data_commitment) {
+            return true;
+        }
+        inner.active_root_checks.remove(&self.data_commitment);
+        self.released = true;
+        false
+    }
+}
+
+impl Drop for IngressProofRootCheckLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut inner = self
+            .state
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        inner.active_root_checks.remove(&self.data_commitment);
+        inner.pending_root_checks.remove(&self.data_commitment);
     }
 }
 
@@ -1096,6 +1185,32 @@ fn cached_data_size(
 #[cfg(test)]
 mod generation_state_tests {
     use super::*;
+
+    #[test]
+    fn root_check_lease_keeps_an_arrival_after_the_last_pending_check() {
+        let state = IngressProofGenerationState::default();
+        let data_commitment = DataCommitment(H256::random());
+
+        let mut lease = state
+            .try_acquire_root_check(data_commitment)
+            .expect("first check takes the lease");
+        assert!(state.try_acquire_root_check(data_commitment).is_none());
+        assert!(lease.take_pending_or_release(), "the arrival needs a recheck");
+
+        assert!(!lease.take_pending_or_release(), "no arrival: release");
+        // An arrival after the release, before the lease is dropped, must
+        // take a new lease and run its own check.
+        let next = state
+            .try_acquire_root_check(data_commitment)
+            .expect("an arrival after the release takes a new lease");
+        drop(lease);
+        assert!(
+            state.try_acquire_root_check(data_commitment).is_none(),
+            "dropping the released lease must not free the new one"
+        );
+        drop(next);
+        assert!(state.try_acquire_root_check(data_commitment).is_some());
+    }
 
     #[test]
     fn generation_lease_is_atomic_and_released_on_drop() {
