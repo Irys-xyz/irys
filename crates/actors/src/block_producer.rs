@@ -1938,6 +1938,14 @@ pub trait BlockProdStrategy {
             treasury: final_treasury,
         });
 
+        // Validators reject a header whose signed bytes fit more than one value;
+        // the producer must emit the one form they accept.
+        debug_assert!(
+            crate::block_validation::block_header_fields_are_canonical(&irys_block).is_ok(),
+            "produced block header is not canonical: {:?}",
+            crate::block_validation::block_header_fields_are_canonical(&irys_block)
+        );
+
         // Now that all fields are initialized, Sign the block and initialize its block_hash
         let block_signer = self.inner().config.irys_signer();
         block_signer
