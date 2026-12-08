@@ -79,7 +79,11 @@ impl alloy_rlp::Decodable for IngressProof {
 
 impl Signable for IngressProof {
     fn encode_for_signing(&self, out: &mut dyn BufMut) {
-        self.encode(out);
+        let mut buf = Vec::new();
+        match self {
+            Self::V2(inner) => inner.encode_for_signing(&mut buf),
+        }
+        encode_rlp_version(buf, self.version(), out);
     }
 }
 
@@ -193,8 +197,6 @@ impl Compact for CachedIngressProof {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IngressProofV2 {
-    #[rlp(skip)]
-    #[rlp(default)]
     pub signature: IrysSignature,
     pub tx_id: H256,
     pub data_tree_root: DataTreeRoot,
@@ -204,6 +206,34 @@ pub struct IngressProofV2 {
     pub ingress_root: IngressRoot,
     pub chain_id: ChainId,
     pub anchor: H256,
+}
+
+#[derive(alloy_rlp::RlpEncodable)]
+struct IngressProofV2SigningPayload {
+    tx_id: H256,
+    data_tree_root: DataTreeRoot,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    ingress_root: IngressRoot,
+    chain_id: ChainId,
+    anchor: H256,
+}
+
+impl IngressProofV2 {
+    fn encode_for_signing(&self, out: &mut dyn BufMut) {
+        IngressProofV2SigningPayload {
+            tx_id: self.tx_id,
+            data_tree_root: self.data_tree_root,
+            data_size: self.data_size,
+            chunk_start: self.chunk_start,
+            chunk_end: self.chunk_end,
+            ingress_root: self.ingress_root,
+            chain_id: self.chain_id,
+            anchor: self.anchor,
+        }
+        .encode(out);
+    }
 }
 
 impl Versioned for IngressProofV2 {
@@ -649,7 +679,7 @@ mod prop_ingress_tests {
         }
 
         #[test]
-        fn prop_ingress_proof_rlp_strips_signature(
+        fn prop_ingress_proof_rlp_includes_signature_but_signing_hash_does_not(
             tx_id in proptest::array::uniform32(any::<u8>()),
             data_tree_root in proptest::array::uniform32(any::<u8>()),
             data_size in any::<u64>(),
@@ -688,17 +718,21 @@ mod prop_ingress_tests {
             prop_assert_ne!(with_sig.signature, without_sig.signature,
                 "precondition: signatures must differ");
 
+            prop_assert_eq!(with_sig.signature_hash(), without_sig.signature_hash());
+            prop_assert_ne!(with_sig.id(), without_sig.id(),
+                "proof identity includes the signature bytes");
+
             let mut buf1 = bytes::BytesMut::new();
             let mut buf2 = bytes::BytesMut::new();
             with_sig.encode(&mut buf1);
             without_sig.encode(&mut buf2);
 
-            prop_assert_eq!(buf1.as_ref(), buf2.as_ref(),
-                "encoding should be identical regardless of signature");
+            prop_assert_ne!(buf1.as_ref(), buf2.as_ref(),
+                "wire encoding must include the proof signature");
 
             let mut slice = buf1.as_ref();
             let decoded = IngressProof::decode(&mut slice).unwrap();
-            prop_assert_eq!(decoded.signature, IrysSignature::default());
+            prop_assert_eq!(decoded.signature, non_default_sig);
         }
 
         #[test]

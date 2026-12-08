@@ -1664,7 +1664,7 @@ mod tests {
             total_chunks: 55,
             expires: None,
             proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
-                signature: Default::default(), // signature is ignored by RLP & substituted with the default value
+                signature: IrysSignature::new(Signature::test_signature()),
                 tx_id: H256::random(),
                 data_tree_root: DataTreeRoot(H256::random()),
                 data_size: 1,
@@ -1720,6 +1720,9 @@ mod tests {
     fn test_irys_block_header_rlp_round_trip() {
         // setup
         let mut data = mock_header();
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        data.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
 
         // action
         let mut buffer = vec![];
@@ -1820,6 +1823,26 @@ mod tests {
 
         // assert that changing the block hash changes the validation result to invalid
         header.block_hash = H256::random();
+        assert!(!header.is_signature_valid());
+    }
+
+    #[test]
+    fn block_signature_covers_ingress_proof_signatures() {
+        let mut header = IrysBlockHeader::V1(mock_header());
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+        assert!(header.is_signature_valid());
+
+        header.data_ledgers[DataLedger::Publish]
+            .proofs
+            .as_mut()
+            .unwrap()
+            .0[0]
+            .signature = IrysSignature::default();
+
         assert!(!header.is_signature_valid());
     }
 
