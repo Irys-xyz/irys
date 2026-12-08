@@ -747,7 +747,6 @@ impl IngressProofSweepService {
                 proof.chunk_start < end
                     && start < proof.chunk_end
                     && !(start <= proof.chunk_start && end >= proof.chunk_end)
-                    && !(proof.chunk_start <= start && proof.chunk_end >= end)
             }) {
                 stats.duplicate += 1;
                 continue;
@@ -2900,6 +2899,124 @@ mod tests {
             .collect::<Vec<_>>())
         })?;
         assert_eq!(ranges, vec![(0, 2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrower_held_run_inside_live_stale_proof_skips_build() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(4, 1, 3)?;
+        fixture.tip_advance_hook(cached.txid_set[0], 4, false)(0, 4);
+        {
+            let mut tree = fixture.service.block_tree.write();
+            let tip = tree.tip;
+            let metadata = tree.blocks.get_mut(&tip).expect("advanced tip");
+            let mut header = (**metadata.block.header()).clone();
+            header.height = 5;
+            metadata.block = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(header),
+                (**metadata.block.transactions()).clone(),
+            ));
+            tree.mark_tip(&tip)?;
+        }
+        fixture.store_local_proof(&cached, 0, 4, fixture.anchor)?;
+        let build_batches = Arc::new(AtomicU64::new(0));
+        let observed_batches = Arc::clone(&build_batches);
+        fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+            observed_batches.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(0, 4)],
+                5,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(signatures, 4);
+        assert_eq!(build_batches.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.duplicate, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_live_stale_held_run_reanchors() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(4, 0, 4)?;
+        fixture.tip_advance_hook(cached.txid_set[0], 4, false)(0, 4);
+        {
+            let mut tree = fixture.service.block_tree.write();
+            let tip = tree.tip;
+            let metadata = tree.blocks.get_mut(&tip).expect("advanced tip");
+            let mut header = (**metadata.block.header()).clone();
+            header.height = 5;
+            metadata.block = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(header),
+                (**metadata.block.transactions()).clone(),
+            ));
+            tree.mark_tip(&tip)?;
+        }
+        fixture.store_local_proof(&cached, 0, 4, fixture.anchor)?;
+        let latest = fixture
+            .service
+            .block_tree
+            .read()
+            .get_latest_canonical_entry()
+            .clone();
+        let latest_hash = latest.block_hash();
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+
+        let result = fixture
+            .service
+            .process_tx(
+                cached.txid_set[0],
+                commitment,
+                &cached,
+                &[(0, 4)],
+                latest_hash,
+                5,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(signatures, 3);
+        assert_eq!(stats.reanchored, 1);
+        let anchors = fixture.service.db.view_cache_eyre(|tx| {
+            Ok(ingress_proofs_by_tx_signer(
+                tx,
+                cached.txid_set[0],
+                fixture.service.config.irys_signer().address(),
+            )?
+            .into_iter()
+            .map(|compact| compact.proof.anchor)
+            .collect::<Vec<_>>())
+        })?;
+        assert_eq!(anchors, vec![latest_hash]);
         Ok(())
     }
 
