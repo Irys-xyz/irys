@@ -10271,13 +10271,19 @@ mod tests {
     #[test]
     fn signer_validation_rejects_too_many_proofs_from_one_signer() {
         let consensus = ConsensusConfig::testing();
+        let max_proofs_per_tx = consensus.hardforks.frontier.max_ingress_proofs_per_tx;
+        let max_proofs_per_signer = consensus
+            .hardforks
+            .frontier
+            .max_ingress_proofs_per_signer_per_tx;
         let signer = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer]);
         let tx_id = H256::repeat_byte(5);
         let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
-        let data_size = consensus.chunk_size * 9;
+        let proof_count = usize::from(max_proofs_per_signer) + 1;
+        let data_size = consensus.chunk_size * u64::try_from(proof_count).unwrap();
         let tx = publish_tx_header(tx_id, data_tree_root, data_size);
-        let proofs = (0..9)
+        let proofs = (0..u32::try_from(proof_count).unwrap())
             .map(|chunk_start| {
                 signed_range_proof(
                     &signer,
@@ -10303,8 +10309,8 @@ mod tests {
             &publish_ledger,
             std::slice::from_ref(&tx),
             &snapshot,
-            80,
-            8,
+            max_proofs_per_tx,
+            max_proofs_per_signer,
         );
 
         assert!(matches!(
@@ -10314,10 +10320,13 @@ mod tests {
                 rule: CoverageRuleError::TooManyProofsForSigner {
                     group_index: 0,
                     signer: rejected_signer,
-                    count: 9,
-                    limit: 8,
+                    count,
+                    limit,
                 },
-            }) if rejected_tx_id == tx_id && rejected_signer == signer.address()
+            }) if rejected_tx_id == tx_id
+                && rejected_signer == signer.address()
+                && count == proof_count
+                && limit == usize::from(max_proofs_per_signer)
         ));
     }
 
@@ -12847,7 +12856,7 @@ mod ingress_proof_local_bytes_tests {
         local: LocalBytes,
         peer: bool,
     ) -> Result<(), PreValidationError> {
-        validate_full_ingress_options(local, peer, true, false).await
+        validate_full_ingress_options(local, peer, true, false, None).await
     }
 
     async fn validate_full_ingress_options(
@@ -12855,6 +12864,7 @@ mod ingress_proof_local_bytes_tests {
         peer: bool,
         full_validation: bool,
         check_consumers: bool,
+        root_mutation: Option<ProofRootMutation>,
     ) -> Result<(), PreValidationError> {
         let tmp = TempDirBuilder::new()
             .prefix("ingress-full-validation")
@@ -12919,6 +12929,35 @@ mod ingress_proof_local_bytes_tests {
             tx.header.anchor,
         )
         .unwrap();
+        match root_mutation {
+            Some(ProofRootMutation::OtherSigner) => {
+                let other_signer = IrysSigner::random_signer(&config.consensus);
+                let other_proof = irys_types::ingress::generate_ingress_proof(
+                    &other_signer,
+                    tx.header.id,
+                    tx.header.data_tree_root,
+                    tx.header.data_size,
+                    0,
+                    config
+                        .data_tree_geometry()
+                        .chunk_count(tx.header.data_size)
+                        .unwrap(),
+                    std::iter::once(Ok(data.as_slice())),
+                    config.consensus.chain_id,
+                    tx.header.anchor,
+                )
+                .unwrap();
+                proof.ingress_root = other_proof.ingress_root;
+            }
+            Some(ProofRootMutation::Changed) => {
+                proof.ingress_root = irys_types::IngressRoot(H256::repeat_byte(0xa5));
+            }
+            None => {}
+        }
+        if root_mutation.is_some() {
+            proof.signature = Default::default();
+            signer.sign_ingress_proof(&mut proof).unwrap();
+        }
         let signed_proof = proof.clone();
         if check_consumers {
             proof.signature = Default::default();
@@ -12960,7 +12999,7 @@ mod ingress_proof_local_bytes_tests {
         })
         .unwrap();
         cache_body(&db, &tx, &data);
-        if !check_consumers {
+        if !check_consumers && root_mutation.is_none() {
             strip_body(&db, &tx);
         }
         let modules = match local {
@@ -13374,6 +13413,12 @@ mod ingress_proof_local_bytes_tests {
         NoModule,
     }
 
+    #[derive(Clone, Copy)]
+    enum ProofRootMutation {
+        OtherSigner,
+        Changed,
+    }
+
     /// Name the chunk in the offset index without writing its bytes.
     fn remember_data_path(sm: &StorageModule, tx: &DataTransaction) {
         use irys_database::submodule::SubmoduleStore as _;
@@ -13402,11 +13447,37 @@ mod ingress_proof_local_bytes_tests {
     #[tokio::test]
     async fn signer_recovery_runs_once_on_cache_miss_for_both_validation_consumers() {
         for full_validation in [false, true] {
-            validate_full_ingress_options(LocalBytes::IndexedNoBody, false, full_validation, true)
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("full_validation={full_validation} recovered a signer twice: {error:?}")
-                });
+            validate_full_ingress_options(
+                LocalBytes::IndexedNoBody,
+                false,
+                full_validation,
+                true,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("full_validation={full_validation} recovered a signer twice: {error:?}")
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn full_validation_rejects_copied_and_changed_ingress_roots() {
+        for mutation in [ProofRootMutation::OtherSigner, ProofRootMutation::Changed] {
+            let error = validate_full_ingress_options(
+                LocalBytes::NoModule,
+                false,
+                true,
+                false,
+                Some(mutation),
+            )
+            .await
+            .expect_err("the ingress root must bind the chunks and recovered signer");
+            assert!(matches!(
+                error,
+                PreValidationError::InvalidIngressProof { reason, .. }
+                    if reason == "Ingress proof root mismatch"
+            ));
         }
     }
 

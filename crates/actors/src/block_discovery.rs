@@ -1306,6 +1306,9 @@ mod data_tx_lookup_tests {
 
     #[test]
     fn hostile_groups_fail_in_discovery_before_signature_recovery() {
+        let consensus = ConsensusConfig::testing();
+        let max_proofs_per_tx = consensus.hardforks.frontier.max_ingress_proofs_per_tx;
+        let over_limit = usize::from(max_proofs_per_tx) + 1;
         let txs = vec![discovery_test_tx(1, 11), discovery_test_tx(2, 12)];
         let ledger = |proofs| DataTransactionLedger {
             tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
@@ -1319,23 +1322,23 @@ mod data_tx_lookup_tests {
 
         assert!(matches!(
             decode_discovered_publish_groups(
-                &ledger(vec![proof_a.clone(); 81]),
+                &ledger(vec![proof_a.clone(); over_limit]),
                 &txs,
-                80,
+                max_proofs_per_tx,
                 &geometry
             ),
             Err(BlockDiscoveryError::BlockValidationError(
                 PreValidationError::IngressProofCoverageRule {
-                    rule: CoverageRuleError::GroupTooLarge { actual: 81, .. },
+                    rule: CoverageRuleError::GroupTooLarge { actual, limit, .. },
                     ..
                 }
-            ))
+            )) if actual == over_limit && limit == usize::from(max_proofs_per_tx)
         ));
         assert!(matches!(
             decode_discovered_publish_groups(
                 &ledger(vec![proof_a.clone(), proof_b, proof_a]),
                 &txs,
-                80,
+                max_proofs_per_tx,
                 &geometry,
             ),
             Err(BlockDiscoveryError::BlockValidationError(
@@ -1349,7 +1352,7 @@ mod data_tx_lookup_tests {
             decode_discovered_publish_groups(
                 &ledger(vec![discovery_test_proof(txs[0].id, 13)]),
                 std::slice::from_ref(&txs[0]),
-                80,
+                max_proofs_per_tx,
                 &geometry,
             ),
             Err(BlockDiscoveryError::BlockValidationError(

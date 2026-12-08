@@ -1777,6 +1777,119 @@ mod tests {
     }
 
     #[test]
+    fn v5_to_v6_preserves_data_cache_and_clears_ingress_rows() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::db_cache::{
+            CachedChunk, CachedChunkIndexEntry, CachedChunkIndexMetadata, CachedDataRoot,
+            CachedIngressChunkRoot, CachedIngressChunkRootKey,
+        };
+        use crate::tables::{
+            CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
+            CompactCachedIngressProof, IngressProofs,
+        };
+        use irys_types::ingress::CachedIngressProof;
+        use irys_types::{
+            Base64, DataCommitment, DataTreeRoot, IrysAddress, TxChunkOffset, UnixTimestamp,
+        };
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+
+        let data_commitment = DataCommitment(H256::repeat_byte(1));
+        let tx_offset = TxChunkOffset::from(3_u32);
+        let chunk_key = irys_types::data_tree::chunk_key(data_commitment, tx_offset);
+        let cached_data_root = CachedDataRoot {
+            data_size: 35,
+            data_tree_root: DataTreeRoot(H256::repeat_byte(2)),
+            txid_set: vec![H256::repeat_byte(3)],
+            block_set: vec![H256::repeat_byte(4)],
+            expiry_height: Some(99),
+            cached_at: UnixTimestamp::from_secs(7),
+        };
+        let cached_index = CachedChunkIndexEntry {
+            index: tx_offset,
+            meta: CachedChunkIndexMetadata {
+                chunk_key,
+                updated_at: UnixTimestamp::from_secs(8),
+            },
+        };
+        let cached_chunk = CachedChunk {
+            data_commitment,
+            tx_offset,
+            chunk: Some(Base64(vec![5_u8; 35])),
+            data_path: Base64(vec![6_u8; 64]),
+        };
+        let address = IrysAddress::from([7_u8; 20]);
+
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V5)?;
+            tx.put::<CachedDataRoots>(data_commitment, cached_data_root.clone())?;
+            tx.put::<CachedChunksIndex>(data_commitment, cached_index.clone())?;
+            tx.put::<CachedChunks>(chunk_key, cached_chunk.clone())?;
+            tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
+                    data_commitment,
+                    address,
+                },
+                CachedIngressChunkRoot {
+                    tx_offset,
+                    signer_chunk_root: H256::repeat_byte(8),
+                },
+            )?;
+            tx.put::<IngressProofs>(
+                H256::repeat_byte(9),
+                CompactCachedIngressProof(CachedIngressProof {
+                    address,
+                    ..Default::default()
+                }),
+            )?;
+            Ok(())
+        })?;
+
+        let assert_migrated_state = || -> eyre::Result<()> {
+            assert_eq!(
+                crate::database_schema_version(&mut consensus.tx()?)?,
+                Some(DatabaseVersion::V6 as u32)
+            );
+            assert_eq!(
+                crate::cache_database_schema_version(&mut cache.tx()?)?,
+                Some(DatabaseVersion::V6 as u32)
+            );
+            let tx = cache.tx()?;
+            assert_eq!(
+                tx.get::<CachedDataRoots>(data_commitment)?,
+                Some(cached_data_root.clone())
+            );
+            assert_eq!(
+                tx.get::<CachedChunksIndex>(data_commitment)?,
+                Some(cached_index.clone())
+            );
+            assert_eq!(
+                tx.get::<CachedChunks>(chunk_key)?,
+                Some(cached_chunk.clone())
+            );
+            assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 0);
+            assert_eq!(tx.entries::<IngressProofs>()?, 0);
+            Ok(())
+        };
+
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+        assert_migrated_state()?;
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+        assert_migrated_state()?;
+        Ok(())
+    }
+
+    #[test]
     fn test_fresh_db_gets_current_version_stamped() {
         use crate::migration::ensure_db_version_compatible;
         let dir = TempDirBuilder::new().build();

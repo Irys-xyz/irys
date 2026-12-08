@@ -607,6 +607,49 @@ mod tests {
     }
 
     #[test]
+    fn verify_range_rejects_copied_and_changed_ingress_roots() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let other_signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![2_u8; config.chunk_size as usize], vec![3_u8; 11]];
+        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_size = config.chunk_size + 11;
+        let proof = proof_for_range(&signer, data_tree_root, data_size, 0, 2, &chunks)?;
+        let other_proof = proof_for_range(&other_signer, data_tree_root, data_size, 0, 2, &chunks)?;
+        let geometry = config.data_tree_geometry()?;
+        let chain_id = proof.chain_id;
+
+        let mut copied_root = proof.clone();
+        copied_root.ingress_root = other_proof.ingress_root;
+        copied_root.signature = Default::default();
+        signer.sign_ingress_proof(&mut copied_root)?;
+        let copied_error = super::verify_ingress_proof_range(
+            &copied_root,
+            &chunks,
+            chain_id,
+            &geometry,
+            signer.address(),
+        )
+        .unwrap_err();
+        assert_eq!(copied_error.to_string(), "Ingress proof root mismatch");
+
+        let mut changed_root = proof;
+        changed_root.ingress_root = crate::IngressRoot(H256::repeat_byte(0xa5));
+        changed_root.signature = Default::default();
+        signer.sign_ingress_proof(&mut changed_root)?;
+        let changed_error = super::verify_ingress_proof_range(
+            &changed_root,
+            &chunks,
+            chain_id,
+            &geometry,
+            signer.address(),
+        )
+        .unwrap_err();
+        assert_eq!(changed_error.to_string(), "Ingress proof root mismatch");
+        Ok(())
+    }
+
+    #[test]
     fn rlp_decode_rejects_the_v1_tag() {
         let inner = IngressProofV2::default();
         let mut inner_encoded = Vec::new();

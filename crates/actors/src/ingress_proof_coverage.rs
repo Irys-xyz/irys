@@ -1271,16 +1271,19 @@ mod tests {
             },
         )
         .unwrap();
-        let expected_winner = if ingress_proof_credit_order_key(x, tx_id)
-            < ingress_proof_credit_order_key(y, tx_id)
-        {
-            1
-        } else {
-            2
-        };
-        assert_eq!(credited[0], 10);
-        assert_eq!(credited[expected_winner], 10);
-        assert_eq!(credited[3 - expected_winner], 0);
+        assert_eq!(credited, vec![10, 10, 0]);
+    }
+
+    #[test]
+    fn credit_order_key_is_consensus_pinned() {
+        assert_eq!(
+            ingress_proof_credit_order_key(address(42), H256::repeat_byte(99)),
+            [
+                0xae, 0x7c, 0x40, 0x05, 0x78, 0x67, 0x74, 0x08, 0xb1, 0x28, 0x96, 0x3a, 0x0b, 0x6a,
+                0xd9, 0x10, 0x6a, 0xe9, 0x70, 0x62, 0xa1, 0x00, 0xb2, 0x8c, 0xba, 0xa2, 0xad, 0x8f,
+                0x84, 0x84, 0x2f, 0x7f,
+            ]
+        );
     }
 
     #[test]

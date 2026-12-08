@@ -107,9 +107,126 @@ impl PrevalidationTestContext {
         .map(|_| ())
     }
 
+    fn reseal_header(&self, mut header: IrysBlockHeader) -> Result<Arc<SealedBlock>> {
+        self.config.signer().sign_block_header(&mut header)?;
+        let mut body = self.block.to_block_body();
+        body.block_hash = header.block_hash;
+        Ok(Arc::new(SealedBlock::new(header, body)?))
+    }
+
     async fn stop(self) {
         self.node.stop().await;
     }
+}
+
+#[test_log::test(tokio::test)]
+async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
+    let ctx = PrevalidationTestContext::new().await?;
+
+    let mut header = (**ctx.block.header()).clone();
+    header.data_ledgers[DataLedger::Submit].proofs = Some(IngressProofsList(vec![]));
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+            ledger_id: DataLedger::Submit.into(),
+        })
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.vdf_limiter_info.vdf_difficulty = Some(0);
+    header.vdf_limiter_info.next_vdf_difficulty = Some(7);
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::VDFCheckpointsInvalid(
+            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+        ))
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.data_ledgers[DataLedger::Publish].expires = Some(0);
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::TermLedgerExpiryMismatch {
+            ledger_id: DataLedger::Publish.into(),
+            expected: None,
+            actual: Some(0),
+        })
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.poa.ledger_id = None;
+    header.poa.tx_path = Some(Base64(vec![1, 2, 3]));
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::PoALedgerIdMissing)
+    );
+
+    ctx.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
+    let ctx = PrevalidationTestContext::new().await?;
+    let honest_publish = &ctx.block.header().data_ledgers[DataLedger::Publish];
+    assert!(honest_publish.tx_ids.is_empty());
+    assert!(honest_publish.proofs.is_none());
+    let required_proof_count = honest_publish
+        .required_proof_count
+        .expect("the producer writes N on an empty Publish ledger");
+    ctx.prevalidate(&ctx.block).await?;
+
+    // An empty Publish ledger does not pin the count: released producers wrote
+    // the configured N there without the stake clamp.
+    for count in [None, Some(required_proof_count + 1)] {
+        let mut header = (**ctx.block.header()).clone();
+        header.data_ledgers[DataLedger::Publish].required_proof_count = count;
+        let block = ctx.reseal_header(header)?;
+        ctx.prevalidate(&block).await?;
+    }
+
+    let mut header = (**ctx.block.header()).clone();
+    header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![]));
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::PublishLedgerProofCountMismatch {
+            proof_count: 0,
+            tx_count: 0,
+        })
+    );
+
+    let consensus = ctx.config.consensus_config();
+    let mut tx = DataTransactionHeader::new(&consensus);
+    tx.data_tree_root = DataTreeRoot(H256::repeat_byte(0x51));
+    tx.data_size = 1;
+    tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
+    tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
+    tx.ledger_id = DataLedger::Publish.into();
+    let tx = tx.sign(&ctx.config.signer())?;
+    let mut header = (**ctx.block.header()).clone();
+    let publish = &mut header.data_ledgers[DataLedger::Publish];
+    publish.tx_ids = H256List(vec![tx.id]);
+    publish.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&tx));
+    publish.proofs = None;
+    publish.required_proof_count = Some(required_proof_count);
+    header.poa.chunk = None;
+    ctx.config.signer().sign_block_header(&mut header)?;
+    let mut body = ctx.block.to_block_body();
+    body.data_transactions = vec![tx];
+    body.block_hash = header.block_hash;
+    let block = Arc::new(SealedBlock::new(header, body)?);
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::IngressProofsMissing)
+    );
+
+    ctx.stop().await;
+    Ok(())
 }
 
 fn mock_data_txs(count: usize) -> Vec<DataTransactionHeader> {
