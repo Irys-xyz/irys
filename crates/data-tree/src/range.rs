@@ -1,7 +1,10 @@
 //! Checked arithmetic for consecutive segment ranges (spec §2, §5).
 
-use crate::error::SizeError;
+use crate::chunk::chunk_boundary_hash;
+use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
+use crate::types::{DataCommitment, HASH_SIZE};
+use crate::verify::verify_chunk;
 
 /// A validated non-empty range of global segment indexes.
 #[derive(Debug, Clone, Copy)]
@@ -119,4 +122,183 @@ pub(crate) fn range_proof_hash_count(
     let first_chunk = range.first_chunk(geometry);
     let chunk_end = range.last_chunk(geometry).checked_add(1)?;
     count.checked_add(boundary_hash_count(first_chunk, chunk_end, chunk_count))
+}
+
+/// Build a segment range proof from the chunk proofs at the two range edges.
+///
+/// The caller supplies the complete bytes and the chunk proof for the first and
+/// last covered chunks. The function checks both chunk proofs against
+/// `commitment` before it uses a sibling. It does not need the complete data
+/// tree. The output has the same bytes as
+/// [`crate::DataTree::segment_range_proof`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the helper needs both endpoint bytes and endpoint proofs"
+)]
+pub fn segment_range_proof_from_chunk_proofs(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    first_chunk_bytes: &[u8],
+    first_chunk_proof: &[u8],
+    last_chunk_bytes: &[u8],
+    last_chunk_proof: &[u8],
+) -> Result<Vec<u8>, VerifyError> {
+    let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
+    let first_chunk = range.first_chunk(geometry);
+    let last_chunk = range.last_chunk(geometry);
+
+    verify_chunk(
+        geometry,
+        commitment,
+        data_size,
+        first_chunk,
+        first_chunk_bytes,
+        first_chunk_proof,
+    )?;
+    verify_chunk(
+        geometry,
+        commitment,
+        data_size,
+        last_chunk,
+        last_chunk_bytes,
+        last_chunk_proof,
+    )?;
+
+    let chunk_count = geometry.chunk_count(data_size)?;
+    let hash_count = range_proof_hash_count(geometry, chunk_count, range)
+        .ok_or(VerifyError::CommitmentMismatch)?;
+    let capacity = hash_count
+        .checked_mul(HASH_SIZE)
+        .ok_or(VerifyError::CommitmentMismatch)?;
+    let mut proof = Vec::with_capacity(capacity);
+
+    let (first_start, first_end) = range.in_chunk(geometry, first_chunk);
+    append_in_chunk_boundaries(
+        geometry,
+        first_chunk_bytes,
+        first_start,
+        first_end,
+        &mut proof,
+    );
+    if last_chunk != first_chunk {
+        let (last_start, last_end) = range.in_chunk(geometry, last_chunk);
+        append_in_chunk_boundaries(geometry, last_chunk_bytes, last_start, last_end, &mut proof);
+    }
+
+    append_chunk_boundaries_from_paths(
+        first_chunk,
+        last_chunk,
+        chunk_count,
+        first_chunk_proof,
+        last_chunk_proof,
+        &mut proof,
+    )?;
+    // Both verified paths have the required witness. Use one copy as the last
+    // hash, as §5 requires.
+    proof.extend_from_slice(&first_chunk_proof[first_chunk_proof.len() - HASH_SIZE..]);
+    debug_assert_eq!(proof.len(), capacity);
+    Ok(proof)
+}
+
+fn append_in_chunk_boundaries(
+    geometry: &Geometry,
+    chunk_bytes: &[u8],
+    mut start: u32,
+    mut end: u32,
+    proof: &mut Vec<u8>,
+) {
+    let mut width = geometry.segments_per_chunk();
+    let mut level = 0_u32;
+    while width > 1 {
+        if start & 1 == 1 {
+            proof.extend_from_slice(
+                chunk_boundary_hash(geometry, chunk_bytes, level, start - 1).as_bytes(),
+            );
+        }
+        if end & 1 == 1 && end < width {
+            proof.extend_from_slice(
+                chunk_boundary_hash(geometry, chunk_bytes, level, end).as_bytes(),
+            );
+        }
+        start >>= 1;
+        end = end.div_ceil(2);
+        width /= 2;
+        level += 1;
+    }
+}
+
+fn append_chunk_boundaries_from_paths(
+    first_chunk: u32,
+    last_chunk: u32,
+    chunk_count: u32,
+    first_proof: &[u8],
+    last_proof: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<(), VerifyError> {
+    let first_by_level = proof_siblings_by_level(first_chunk, chunk_count, first_proof)?;
+    let last_by_level = proof_siblings_by_level(last_chunk, chunk_count, last_proof)?;
+    let mut start = first_chunk;
+    let mut end = last_chunk
+        .checked_add(1)
+        .ok_or(VerifyError::CommitmentMismatch)?;
+    let mut width = chunk_count;
+    let mut level = 0_usize;
+    while width > 1 {
+        if start & 1 == 1 {
+            output.extend_from_slice(
+                first_by_level
+                    .get(level)
+                    .and_then(|hash| *hash)
+                    .ok_or(VerifyError::CommitmentMismatch)?,
+            );
+        }
+        if end & 1 == 1 && end < width {
+            output.extend_from_slice(
+                last_by_level
+                    .get(level)
+                    .and_then(|hash| *hash)
+                    .ok_or(VerifyError::CommitmentMismatch)?,
+            );
+        }
+        start >>= 1;
+        end = end.div_ceil(2);
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    Ok(())
+}
+
+fn proof_siblings_by_level(
+    chunk_index: u32,
+    chunk_count: u32,
+    proof: &[u8],
+) -> Result<Vec<Option<&[u8]>>, VerifyError> {
+    let sibling_bytes = proof
+        .get(..proof.len().saturating_sub(HASH_SIZE))
+        .ok_or(VerifyError::CommitmentMismatch)?;
+    let mut siblings = sibling_bytes.chunks_exact(HASH_SIZE);
+    if !siblings.remainder().is_empty() {
+        return Err(VerifyError::CommitmentMismatch);
+    }
+
+    let mut by_level = Vec::new();
+    let mut node = chunk_index;
+    let mut width = chunk_count;
+    while width > 1 {
+        let sibling = if (node ^ 1) < width {
+            Some(siblings.next().ok_or(VerifyError::CommitmentMismatch)?)
+        } else {
+            None
+        };
+        by_level.push(sibling);
+        node >>= 1;
+        width = width.div_ceil(2);
+    }
+    if siblings.next().is_some() {
+        return Err(VerifyError::CommitmentMismatch);
+    }
+    Ok(by_level)
 }

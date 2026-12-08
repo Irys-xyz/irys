@@ -36,6 +36,7 @@ pub use hash::{
     TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty, leaf, node, size_witness,
 };
 pub use noted::{NotedPath, NotedTree, validate_noted_path};
+pub use range::segment_range_proof_from_chunk_proofs;
 pub use shape::depth;
 pub use types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
 pub use verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};

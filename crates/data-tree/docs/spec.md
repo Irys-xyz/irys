@@ -678,7 +678,21 @@ The caller applies three rules that are not part of the verifier:
 - If the caller knows the total and `leaf_index == leaf_count - 1`, require `end == total`.
 - Apply the width rule for the leaf. For example, the node will require `end - start == data_size`.
 
-### 12.4 Cost
+### 12.4 Range proof from stored chunk proofs
+
+`segment_range_proof_from_chunk_proofs` builds a segment range proof without a
+materialized data tree. The caller supplies the complete bytes and the chunk
+proofs for the first and last covered chunks. The helper verifies both chunk
+proofs against the data commitment before it uses a sibling.
+
+For each endpoint proof, the helper maps each sibling to its chunk-tree level.
+It takes the left outside siblings from the first proof. It takes the right
+outside siblings from the last proof. It writes them in the boundary order in
+section 5. It builds in-chunk boundary hashes from the endpoint chunk bytes.
+It writes one checked size witness last. The result is byte-for-byte equal to
+`DataTree::segment_range_proof` for the same range.
+
+### 12.5 Cost
 
 For `n` leaves, the builder hashes `n` leaves and `n - 1` nodes. It uses `O(n)` memory. A proof has `depth + 1` steps and uses `40 × (depth + 1)` bytes. Verification hashes one leaf and one node for each path step. It uses `O(depth)` proof bytes and constant working memory.
 
