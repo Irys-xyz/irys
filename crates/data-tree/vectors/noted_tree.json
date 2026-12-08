@@ -1,0 +1,526 @@
+{
+  "description": "Noted trees and leaf-to-root proofs (spec §10, §12). Positive trees have 1, 2, 3, 5, and 8 leaves. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant.",
+  "cases": [
+    {
+      "kind": "positive",
+      "name": "1_leaves",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        }
+      ],
+      "root": "b3a9f44a94000440088537c70609eef96656fc4cedea08f344916c4542cda246",
+      "proofs": [
+        {
+          "leaf_index": 0,
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "start": 0,
+          "end": 1,
+          "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000000000001"
+        }
+      ]
+    },
+    {
+      "kind": "positive",
+      "name": "2_leaves",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        }
+      ],
+      "root": "ae550445cabd781fc3425a102dbc8911bcaa1999c90a74edb2b21c2e88190897",
+      "proofs": [
+        {
+          "leaf_index": 0,
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "start": 0,
+          "end": 1,
+          "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001"
+        },
+        {
+          "leaf_index": 1,
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "start": 1,
+          "end": 3,
+          "proof": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000003b3a9f44a94000440088537c70609eef96656fc4cedea08f344916c4542cda2460000000000000001"
+        }
+      ]
+    },
+    {
+      "kind": "positive",
+      "name": "3_leaves",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        }
+      ],
+      "root": "a650ef1f8bdd22e54b6619c81522418da7ca31882b97a1a7c7a26dbd4f958cdd",
+      "proofs": [
+        {
+          "leaf_index": 0,
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "start": 0,
+          "end": 1,
+          "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001607529d144e993d85d9e42c099ecc67b500b8871b2e44792c6a76ff6f3a0123a0000000000000003"
+        },
+        {
+          "leaf_index": 1,
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "start": 1,
+          "end": 3,
+          "proof": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f0000000000000003b3a9f44a94000440088537c70609eef96656fc4cedea08f344916c4542cda2460000000000000001607529d144e993d85d9e42c099ecc67b500b8871b2e44792c6a76ff6f3a0123a0000000000000003"
+        },
+        {
+          "leaf_index": 2,
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "start": 3,
+          "end": 6,
+          "proof": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f0000000000000006ae550445cabd781fc3425a102dbc8911bcaa1999c90a74edb2b21c2e881908970000000000000003"
+        }
+      ]
+    },
+    {
+      "kind": "positive",
+      "name": "5_leaves",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        }
+      ],
+      "root": "c106dedf760e52530696f9cbace92008030b0ce007307b9052e17955167f9f0d",
+      "proofs": [
+        {
+          "leaf_index": 0,
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "start": 0,
+          "end": 1,
+          "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003d82b07d66ad4b674967302dd961c6aa7265aa1054d7e45d2325c2da256feedcc000000000000000a"
+        },
+        {
+          "leaf_index": 2,
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "start": 3,
+          "end": 6,
+          "proof": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f000000000000000671b9a4d1913185223a58ed855ecfbecb8e7aa73517bed26405c28ea9e8d290220000000000000006ae550445cabd781fc3425a102dbc8911bcaa1999c90a74edb2b21c2e881908970000000000000003d82b07d66ad4b674967302dd961c6aa7265aa1054d7e45d2325c2da256feedcc000000000000000a"
+        },
+        {
+          "leaf_index": 4,
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "start": 10,
+          "end": 15,
+          "proof": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f000000000000000fb082fd092675bf5c5c9d98e6f6f52cd33ff71e5544228bfd1ddaf5e7e5c82466000000000000000a"
+        }
+      ]
+    },
+    {
+      "kind": "positive",
+      "name": "8_leaves",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "proofs": [
+        {
+          "leaf_index": 0,
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "start": 0,
+          "end": 1,
+          "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003c4905bf9fce88f7adc0f842483db461d283ce48c73ae611e659224382e0668aa000000000000000a"
+        },
+        {
+          "leaf_index": 4,
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "start": 10,
+          "end": 15,
+          "proof": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f000000000000000fd3fa520fe53064936b0db3c626b45af1a3f951a4a2d6d6493bbeac770fa591cf000000000000000f801ea2424b4d9cb7e7bbb434c9b71e0e1a79a45dc7233706c123914c1a3142b70000000000000015b082fd092675bf5c5c9d98e6f6f52cd33ff71e5544228bfd1ddaf5e7e5c82466000000000000000a"
+        },
+        {
+          "leaf_index": 7,
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "start": 28,
+          "end": 29,
+          "proof": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304000000000000001d1dde0e05bd855103306a69562c32bc972b642cfd7de29f3246527537b63e21e1000000000000001c7a34c09f4a5c8346fc0547b85b911d46085d67501e6e485422f3f63c053d3f860000000000000015b082fd092675bf5c5c9d98e6f6f52cd33ff71e5544228bfd1ddaf5e7e5c82466000000000000000a"
+        }
+      ]
+    },
+    {
+      "kind": "negative",
+      "name": "wrong_leaf_index",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 1,
+      "leaf_count": 8,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003c4905bf9fce88f7adc0f842483db461d283ce48c73ae611e659224382e0668aa000000000000000a",
+      "expected_error": "InvalidLeftPivot"
+    },
+    {
+      "kind": "negative",
+      "name": "wrong_leaf_count",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 0,
+      "leaf_count": 16,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003c4905bf9fce88f7adc0f842483db461d283ce48c73ae611e659224382e0668aa000000000000000a",
+      "expected_error": "InvalidProofLength"
+    },
+    {
+      "kind": "negative",
+      "name": "rule_a_leaf_note",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        }
+      ],
+      "root": "b3a9f44a94000440088537c70609eef96656fc4cedea08f344916c4542cda246",
+      "leaf_index": 0,
+      "leaf_count": 1,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000000000000",
+      "expected_error": "InvalidLeafNote"
+    },
+    {
+      "kind": "negative",
+      "name": "rule_b_right_pivot",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 6,
+      "leaf_count": 8,
+      "proof": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf000000000000001c9686d30b88ed5f3329eb4d0e8563b18d763253c30c1f75109d291cc022eb78f6000000000000001c7a34c09f4a5c8346fc0547b85b911d46085d67501e6e485422f3f63c053d3f860000000000000015b082fd092675bf5c5c9d98e6f6f52cd33ff71e5544228bfd1ddaf5e7e5c824660000000000000015",
+      "expected_error": "InvalidRightPivot"
+    },
+    {
+      "kind": "negative",
+      "name": "rule_c_left_pivot",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 0,
+      "leaf_count": 8,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000001c4905bf9fce88f7adc0f842483db461d283ce48c73ae611e659224382e0668aa000000000000000a",
+      "expected_error": "InvalidLeftPivot"
+    },
+    {
+      "kind": "negative",
+      "name": "extra_step",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 0,
+      "leaf_count": 8,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003c4905bf9fce88f7adc0f842483db461d283ce48c73ae611e659224382e0668aa000000000000000a00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expected_error": "InvalidProofLength"
+    },
+    {
+      "kind": "negative",
+      "name": "missing_step",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 0,
+      "leaf_count": 8,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003",
+      "expected_error": "InvalidProofLength"
+    },
+    {
+      "kind": "negative",
+      "name": "leaf_index_at_leaf_count",
+      "leaves": [
+        {
+          "value": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "size": 1
+        },
+        {
+          "value": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+          "size": 2
+        },
+        {
+          "value": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+          "size": 3
+        },
+        {
+          "value": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+          "size": 4
+        },
+        {
+          "value": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+          "size": 5
+        },
+        {
+          "value": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "size": 6
+        },
+        {
+          "value": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+          "size": 7
+        },
+        {
+          "value": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa0001020304",
+          "size": 1
+        }
+      ],
+      "root": "639a2cc493ceede002d25a109af2c8f1ddaa89be0285cd52a087fdc48d403e5c",
+      "leaf_index": 8,
+      "leaf_count": 8,
+      "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000142747195a0d9611372f126f920f2171dfeababafeba4db23440f598ffc13ec1d0000000000000001a395ee2062e5d351c0f18720f5793b22e4ce8f8c6e052d06a5ff719e87a4a83e0000000000000003c4905bf9fce88f7adc0f842483db461d283ce48c73ae611e659224382e0668aa000000000000000a",
+      "expected_error": "LeafIndexOutOfRange"
+    }
+  ]
+}

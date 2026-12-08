@@ -1,8 +1,9 @@
-//! Data tree v2.
+//! Data tree v2 and the offset-annotated noted tree.
 //!
 //! One tree commits to uploaded bytes, to `data_size`, and to the geometry:
 //! chunk proofs, segment proofs, and the size witness (spec §1–§5). This crate
-//! has no L1 types.
+//! also provides the noted tree for indexes whose leaves have no fixed position
+//! (spec §12). This crate has no L1 types.
 //! Only `docs/spec.md` binds this crate. Everything in that file is implemented
 //! here.
 //!
@@ -16,6 +17,7 @@ pub mod chunk;
 pub mod error;
 pub mod geometry;
 pub mod hash;
+pub mod noted;
 pub mod shape;
 pub mod types;
 pub mod verify;
@@ -24,13 +26,16 @@ mod range;
 
 pub use builder::{DataTree, DataTreeBuilder};
 pub use chunk::chunk_root;
-pub use error::{BuildError, ChunkLengthError, GeometryError, ProofError, SizeError, VerifyError};
+pub use error::{
+    BuildError, ChunkLengthError, GeometryError, NotedError, ProofError, SizeError, VerifyError,
+};
 pub use geometry::{
     Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight,
 };
 pub use hash::{
     TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty, leaf, node, size_witness,
 };
+pub use noted::{NotedPath, NotedTree, validate_noted_path};
 pub use shape::depth;
 pub use types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
 pub use verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};

@@ -17,7 +17,8 @@ const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
 ///
 /// Every data-tree preimage starts with one of these bytes. Tags `0x05` to
 /// `0x07` are reserved for proposed designs. Do not assign them. `0x08` is the
-/// chunk leaf. The next free tag is `0x09`.
+/// chunk leaf. `0x09` and `0x0A` are the noted-tree tags. Tags `0x0B` through
+/// `0x0E` are reserved (spec §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TreeDomainTag {
@@ -34,6 +35,10 @@ pub enum TreeDomainTag {
     /// `0x08 ‖ be32(c) ‖ R_c` (37 B): the chunk-level leaf, the chunk index and
     /// the chunk root (spec §3).
     ChunkIndex = 0x08,
+    /// `0x09 ‖ value ‖ be64(end)` (41 B): a noted-tree leaf (spec §12).
+    NotedLeaf = 0x09,
+    /// `0x0A ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §12).
+    NotedNode = 0x0A,
 }
 
 impl TreeDomainTag {
@@ -104,6 +109,22 @@ pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
     NodeHash::from(digest(
         TreeDomainTag::ChunkIndex.as_byte(),
         &[&chunk_index.to_be_bytes(), chunk_root.as_bytes()],
+    ))
+}
+
+/// `H(0x09 ‖ value ‖ be64(end))`: a noted-tree leaf (spec §12).
+pub(crate) fn noted_leaf(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::NotedLeaf.as_byte(),
+        &[value, &end.to_be_bytes()],
+    ))
+}
+
+/// `H(0x0A ‖ left ‖ right ‖ be64(pivot))`: a noted-tree node (spec §12).
+pub(crate) fn noted_node(left: &NodeHash, right: &NodeHash, pivot: u64) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::NotedNode.as_byte(),
+        &[left.as_bytes(), right.as_bytes(), &pivot.to_be_bytes()],
     ))
 }
 

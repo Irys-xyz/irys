@@ -10,6 +10,8 @@ use super::strategies;
 use crate::chunk_key;
 use crate::depth;
 use crate::geometry::Geometry;
+use crate::noted::validate_noted_path;
+use crate::types::NodeHash;
 use crate::verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
@@ -33,6 +35,20 @@ proptest! {
         input in strategies::untrusted_verifier_input()
     ) {
         check_untrusted(&input);
+    }
+}
+
+proptest! {
+    #![proptest_config(strategies::case_config(UNTRUSTED_CASES))]
+
+    #[test]
+    fn noted_verifier_never_panics(
+        root in any::<[u8; 32]>(),
+        leaf_index in any::<usize>(),
+        leaf_count in any::<usize>(),
+        proof in prop::collection::vec(any::<u8>(), 0..2048),
+    ) {
+        let _ = validate_noted_path(&NodeHash::from(root), leaf_index, leaf_count, &proof);
     }
 }
 

@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash,
-    SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
-    depth, empty, leaf, node, size_witness, verify_chunk, verify_segment, verify_segment_range,
+    NotedError, NotedPath, NotedTree, SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf,
+    chunk_root, data_commitment, depth, empty, leaf, node, size_witness, validate_noted_path,
+    verify_chunk, verify_segment, verify_segment_range,
 };
 use serde::Deserialize;
 
@@ -43,6 +44,9 @@ const MULTI_SEGMENT_CASES: usize = 6;
 /// spec §10 negative list, with one case per sibling bit of the printed segment proof,
 /// plus the spec §5 verifier-rule cases.
 const FIXED_NEGATIVE_CASES: usize = 23;
+
+/// Five positive shapes and eight required negative noted-tree cases (spec §10).
+const NOTED_TREE_CASES: usize = 13;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -128,10 +132,11 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 9] = [
+const FILE_NAMES: [&str; 10] = [
     "chunk_proofs.json",
     "multi_segment.json",
     "negative.json",
+    "noted_tree.json",
     "primitives.json",
     "roots_mainnet.json",
     "roots_testing.json",
@@ -154,6 +159,7 @@ fn shared_vectors_match_the_crate_and_spec() {
         read_json("segment_range_negative.json");
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
+    let noted: VectorFile<NotedTreeCase> = read_json("noted_tree.json");
 
     assert_eq!(primitives.cases.len(), PRIMITIVE_CASES);
     assert_eq!(roots_testing.cases.len(), TESTING_ROOT_CASES);
@@ -167,6 +173,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     );
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
+    assert_eq!(noted.cases.len(), NOTED_TREE_CASES);
     assert_descriptions(
         &primitives.description,
         &roots_testing.description,
@@ -189,6 +196,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert!(primitives.geometry.is_none(), "primitives have no geometry");
     assert!(chunk_proofs.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
+    assert!(noted.geometry.is_none());
     assert_same_geometry(
         segment_range_proofs.geometry.as_ref().unwrap(),
         Geometry::TESTING,
@@ -220,6 +228,94 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_segment_range_negative(&segment_range_negative);
     check_multi_segment(&multi_segment);
     check_negative(&negative);
+    check_noted(&noted);
+}
+
+fn check_noted(file: &VectorFile<NotedTreeCase>) {
+    assert_eq!(
+        file.description,
+        "Noted trees and leaf-to-root proofs (spec §10, §12). Positive trees have 1, 2, 3, 5, and 8 leaves. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant."
+    );
+    for case in &file.cases {
+        match case {
+            NotedTreeCase::Positive {
+                name,
+                leaves,
+                root,
+                proofs,
+            } => {
+                let leaves = decode_noted_leaves(leaves);
+                let tree = NotedTree::from_leaves(&leaves).unwrap();
+                assert_eq!(tree.leaf_count(), leaves.len(), "{name}");
+                assert_eq!(hex_of(tree.root()), *root, "{name}");
+                for vector in proofs {
+                    let proof = decode_hex(&vector.proof, name);
+                    assert_eq!(
+                        hex_of(tree.proof(vector.leaf_index).unwrap()),
+                        vector.proof,
+                        "{name} leaf {}",
+                        vector.leaf_index
+                    );
+                    assert_eq!(
+                        validate_noted_path(
+                            &NodeHash::from(decode_hash(root)),
+                            vector.leaf_index,
+                            leaves.len(),
+                            &proof,
+                        ),
+                        Ok(NotedPath {
+                            value: decode_hash(&vector.value),
+                            start: vector.start,
+                            end: vector.end,
+                        }),
+                        "{name} leaf {}",
+                        vector.leaf_index
+                    );
+                }
+            }
+            NotedTreeCase::Negative {
+                name,
+                leaves,
+                root,
+                leaf_index,
+                leaf_count,
+                proof,
+                expected_error,
+            } => {
+                let tree = NotedTree::from_leaves(&decode_noted_leaves(leaves)).unwrap();
+                assert_eq!(hex_of(tree.root()), *root, "{name}");
+                let result = validate_noted_path(
+                    &NodeHash::from(decode_hash(root)),
+                    *leaf_index,
+                    *leaf_count,
+                    &decode_hex(proof, name),
+                );
+                let error = result.expect_err("negative noted vector must fail");
+                assert_eq!(noted_error_kind(&error), *expected_error, "{name}");
+            }
+        }
+    }
+}
+
+fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)> {
+    leaves
+        .iter()
+        .map(|leaf| (decode_hash(&leaf.value), leaf.size))
+        .collect()
+}
+
+fn noted_error_kind(error: &NotedError) -> &'static str {
+    match error {
+        NotedError::Empty => "Empty",
+        NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
+        NotedError::OffsetOverflow { .. } => "OffsetOverflow",
+        NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
+        NotedError::InvalidProofLength { .. } => "InvalidProofLength",
+        NotedError::InvalidLeafNote => "InvalidLeafNote",
+        NotedError::InvalidRightPivot => "InvalidRightPivot",
+        NotedError::InvalidLeftPivot => "InvalidLeftPivot",
+        NotedError::RootMismatch => "RootMismatch",
+    }
 }
 
 /// Generator description text (`examples/gen_vectors.rs`). A wording change
@@ -1824,6 +1920,43 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotedLeafVector {
+    value: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum NotedTreeCase {
+    Positive {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        proofs: Vec<NotedProofVector>,
+    },
+    Negative {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        leaf_index: usize,
+        leaf_count: usize,
+        proof: String,
+        expected_error: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotedProofVector {
+    leaf_index: usize,
+    value: String,
+    start: u64,
+    end: u64,
+    proof: String,
 }
 
 #[derive(Debug, Deserialize)]

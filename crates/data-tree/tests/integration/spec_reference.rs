@@ -24,10 +24,11 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 9] = [
+const VECTOR_FILE_NAMES: [&str; 10] = [
     "chunk_proofs.json",
     "multi_segment.json",
     "negative.json",
+    "noted_tree.json",
     "primitives.json",
     "roots_mainnet.json",
     "roots_testing.json",
@@ -97,6 +98,41 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
+}
+
+#[derive(Deserialize)]
+struct NotedLeafVector {
+    value: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum NotedTreeCase {
+    Positive {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        proofs: Vec<NotedProofVector>,
+    },
+    Negative {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        leaf_index: usize,
+        leaf_count: usize,
+        proof: String,
+        expected_error: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct NotedProofVector {
+    leaf_index: usize,
+    value: String,
+    start: u64,
+    end: u64,
+    proof: String,
 }
 
 impl GeometryJson {
@@ -537,6 +573,68 @@ fn reference_matches_primitive_vectors() {
             }
         }
     }
+}
+
+#[test]
+fn reference_matches_noted_tree_vectors() {
+    let file = read_vector_file::<NotedTreeCase>("noted_tree.json");
+    for case in file.cases {
+        match case {
+            NotedTreeCase::Positive {
+                name,
+                leaves,
+                root,
+                proofs,
+            } => {
+                let leaves = reference_noted_leaves(&leaves);
+                let expected_root = reference::noted_root(&leaves);
+                assert_eq!(hex_of(&expected_root), root, "{name}");
+                for vector in proofs {
+                    let proof = reference::noted_proof(&leaves, vector.leaf_index);
+                    assert_eq!(hex_of(&proof), vector.proof, "{name}");
+                    assert_eq!(
+                        reference::validate_noted(
+                            &expected_root,
+                            vector.leaf_index,
+                            leaves.len(),
+                            &proof,
+                        ),
+                        Ok((hash_of(&vector.value), vector.start, vector.end)),
+                        "{name}"
+                    );
+                }
+            }
+            NotedTreeCase::Negative {
+                name,
+                leaves,
+                root,
+                leaf_index,
+                leaf_count,
+                proof,
+                expected_error,
+            } => {
+                let leaves = reference_noted_leaves(&leaves);
+                assert_eq!(hex_of(&reference::noted_root(&leaves)), root, "{name}");
+                assert_eq!(
+                    reference::validate_noted(
+                        &hash_of(&root),
+                        leaf_index,
+                        leaf_count,
+                        &hex::decode(proof).expect("proof hex"),
+                    ),
+                    Err(expected_error.as_str()),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+fn reference_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<(Hash, u64)> {
+    leaves
+        .iter()
+        .map(|leaf| (hash_of(&leaf.value), leaf.size))
+        .collect()
 }
 
 fn check_root_file(file_name: &str) {

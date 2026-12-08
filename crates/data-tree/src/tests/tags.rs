@@ -9,4 +9,6 @@ fn domain_tags_match_the_spec_bytes() {
     assert_eq!(TreeDomainTag::ChunkKey.as_byte(), 0x03);
     assert_eq!(TreeDomainTag::Ticket.as_byte(), 0x04);
     assert_eq!(TreeDomainTag::ChunkIndex.as_byte(), 0x08);
+    assert_eq!(TreeDomainTag::NotedLeaf.as_byte(), 0x09);
+    assert_eq!(TreeDomainTag::NotedNode.as_byte(), 0x0A);
 }

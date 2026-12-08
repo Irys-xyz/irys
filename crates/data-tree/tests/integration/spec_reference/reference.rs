@@ -24,6 +24,10 @@ const SIZE_TAG: u8 = 0x02;
 const CHUNK_KEY_TAG: u8 = 0x03;
 /// Tag of a chunk leaf (spec §3).
 const CHUNK_LEAF_TAG: u8 = 0x08;
+/// Tag of a noted-tree leaf (spec §12).
+const NOTED_LEAF_TAG: u8 = 0x09;
+/// Tag of a noted-tree node (spec §12).
+const NOTED_NODE_TAG: u8 = 0x0A;
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
@@ -167,6 +171,163 @@ pub(crate) fn chunk_leaf(chunk_index: u32, chunk_root: &Hash) -> Hash {
     preimage.extend_from_slice(&chunk_index.to_be_bytes());
     preimage.extend_from_slice(chunk_root);
     sha256(&preimage)
+}
+
+/// `noted_leaf(value, end) = H(0x09 ‖ value ‖ be64(end))` (spec §12).
+pub(crate) fn noted_leaf(value: &Hash, end: u64) -> Hash {
+    let mut preimage = vec![NOTED_LEAF_TAG];
+    preimage.extend_from_slice(value);
+    preimage.extend_from_slice(&end.to_be_bytes());
+    sha256(&preimage)
+}
+
+/// `noted_node(left, right, pivot) = H(0x0A ‖ left ‖ right ‖ be64(pivot))` (spec §12).
+pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
+    let mut preimage = vec![NOTED_NODE_TAG];
+    preimage.extend_from_slice(left);
+    preimage.extend_from_slice(right);
+    preimage.extend_from_slice(&pivot.to_be_bytes());
+    sha256(&preimage)
+}
+
+/// Build the noted-tree root from `(value, size)` leaves (spec §12).
+pub(crate) fn noted_root(leaves: &[(Hash, u64)]) -> Hash {
+    let noted = noted_leaves(leaves);
+    noted_subtree(&noted)
+}
+
+/// Build one leaf-to-root noted proof (spec §12).
+pub(crate) fn noted_proof(leaves: &[(Hash, u64)], leaf_index: usize) -> Vec<u8> {
+    let noted = noted_leaves(leaves);
+    assert!(leaf_index < noted.len());
+    let mut proof = Vec::new();
+    append_noted_proof(&noted, leaf_index, &mut proof);
+    proof
+}
+
+/// Check a noted proof with the rules in spec §12.
+pub(crate) fn validate_noted(
+    root: &Hash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+) -> Result<(Hash, u64, u64), &'static str> {
+    if leaf_count == 0 || leaf_index >= leaf_count {
+        return Err("LeafIndexOutOfRange");
+    }
+    let mut directions = Vec::new();
+    noted_directions(leaf_index, leaf_count, &mut directions);
+    let expected = 40 * (directions.len() + 1);
+    if proof.len() != expected {
+        return Err("InvalidProofLength");
+    }
+    let value = Hash::try_from(&proof[..HASH_SIZE]).expect("leaf value is one hash");
+    let end = u64::from_be_bytes(proof[HASH_SIZE..40].try_into().expect("leaf end is u64"));
+    if end == 0 {
+        return Err("InvalidLeafNote");
+    }
+    let mut running = noted_leaf(&value, end);
+    let mut start = None;
+    let mut last_right = None;
+    let mut last_left = None;
+    for (step, direction) in proof[40..].chunks_exact(40).zip(directions) {
+        let sibling = Hash::try_from(&step[..HASH_SIZE]).expect("sibling is one hash");
+        let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("pivot is u64"));
+        match direction {
+            NotedDirection::CurrentRight => {
+                if pivot == 0 || last_right.is_some_and(|previous| pivot >= previous) {
+                    return Err("InvalidRightPivot");
+                }
+                start.get_or_insert(pivot);
+                last_right = Some(pivot);
+                running = noted_node(&sibling, &running, pivot);
+            }
+            NotedDirection::CurrentLeft => {
+                if last_left.map_or(pivot != end, |previous| pivot <= previous) || pivot == u64::MAX
+                {
+                    return Err("InvalidLeftPivot");
+                }
+                last_left = Some(pivot);
+                running = noted_node(&running, &sibling, pivot);
+            }
+        }
+    }
+    let start = start.unwrap_or(0);
+    if start >= end {
+        return Err("InvalidLeafNote");
+    }
+    if running != *root {
+        return Err("RootMismatch");
+    }
+    Ok((value, start, end))
+}
+
+#[derive(Clone, Copy)]
+struct NotedLeaf {
+    value: Hash,
+    end: u64,
+}
+
+fn noted_leaves(leaves: &[(Hash, u64)]) -> Vec<NotedLeaf> {
+    assert!(!leaves.is_empty());
+    let mut end = 0_u64;
+    leaves
+        .iter()
+        .map(|(value, size)| {
+            assert!(*size > 0);
+            end = end.checked_add(*size).expect("vector end fits u64");
+            NotedLeaf { value: *value, end }
+        })
+        .collect()
+}
+
+fn noted_subtree(leaves: &[NotedLeaf]) -> Hash {
+    if leaves.len() == 1 {
+        return noted_leaf(&leaves[0].value, leaves[0].end);
+    }
+    let split = largest_power_of_two_below(leaves.len());
+    noted_node(
+        &noted_subtree(&leaves[..split]),
+        &noted_subtree(&leaves[split..]),
+        leaves[split - 1].end,
+    )
+}
+
+fn append_noted_proof(leaves: &[NotedLeaf], leaf_index: usize, proof: &mut Vec<u8>) {
+    if leaves.len() == 1 {
+        proof.extend_from_slice(&leaves[0].value);
+        proof.extend_from_slice(&leaves[0].end.to_be_bytes());
+        return;
+    }
+    let split = largest_power_of_two_below(leaves.len());
+    if leaf_index < split {
+        append_noted_proof(&leaves[..split], leaf_index, proof);
+        proof.extend_from_slice(&noted_subtree(&leaves[split..]));
+    } else {
+        append_noted_proof(&leaves[split..], leaf_index - split, proof);
+        proof.extend_from_slice(&noted_subtree(&leaves[..split]));
+    }
+    proof.extend_from_slice(&leaves[split - 1].end.to_be_bytes());
+}
+
+#[derive(Clone, Copy)]
+enum NotedDirection {
+    CurrentLeft,
+    CurrentRight,
+}
+
+fn noted_directions(leaf_index: usize, leaf_count: usize, out: &mut Vec<NotedDirection>) {
+    if leaf_count == 1 {
+        return;
+    }
+    let split = largest_power_of_two_below(leaf_count);
+    if leaf_index < split {
+        noted_directions(leaf_index, split, out);
+        out.push(NotedDirection::CurrentLeft);
+    } else {
+        noted_directions(leaf_index - split, leaf_count - split, out);
+        out.push(NotedDirection::CurrentRight);
+    }
 }
 
 /// `L_c = chunk_leaf(c, R_c)` for every chunk root, `c` its position from 0 (spec §4).

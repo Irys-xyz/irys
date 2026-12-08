@@ -7,6 +7,7 @@ mod geometry;
 mod geometry_binding;
 mod geometry_props;
 mod negative;
+mod noted;
 mod panic_freedom;
 mod props;
 mod range;

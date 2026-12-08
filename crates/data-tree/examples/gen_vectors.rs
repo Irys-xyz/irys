@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use irys_data_tree::{
-    DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash, SizeError,
-    SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
-    leaf, node, size_witness, verify_chunk, verify_segment, verify_segment_range,
+    DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash, NotedError,
+    NotedTree, SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root,
+    data_commitment, depth, empty, leaf, node, size_witness, validate_noted_path, verify_chunk,
+    verify_segment, verify_segment_range,
 };
 use serde::Serialize;
 
@@ -180,6 +181,14 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
     "rightmost data segment of n' = 25 against the commitment re-derived for 25."
 );
 
+const NOTED_TREE_DESCRIPTION: &str = concat!(
+    "Noted trees and leaf-to-root proofs (spec §10, §12). ",
+    "Positive trees have 1, 2, 3, 5, and 8 leaves. ",
+    "Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. ",
+    "Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. ",
+    "Negative cases record the exact NotedError variant."
+);
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -200,6 +209,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         &out_dir,
         "primitives.json",
         &group(PRIMITIVES_DESCRIPTION, None, primitives),
+    )?;
+    write_group(
+        &out_dir,
+        "noted_tree.json",
+        &group(NOTED_TREE_DESCRIPTION, None, noted_tree_cases()),
     )?;
     let testing_roots = testing_root_cases();
     write_group(
@@ -425,6 +439,191 @@ fn primitive_cases() -> Vec<PrimitiveCase> {
         "spec §10: the printed chunk leaf is the stored chunk leaf"
     );
     cases
+}
+
+fn noted_tree_cases() -> Vec<NotedTreeCase> {
+    let mut cases = Vec::new();
+    for leaf_count in [1_usize, 2, 3, 5, 8] {
+        let leaves = noted_leaves(leaf_count);
+        let input: Vec<([u8; HASH_SIZE], u64)> =
+            leaves.iter().map(|leaf| (leaf.value, leaf.size)).collect();
+        let tree = NotedTree::from_leaves(&input).expect("vector leaves are valid");
+        let mut indexes = vec![0, leaf_count / 2, leaf_count - 1];
+        indexes.sort_unstable();
+        indexes.dedup();
+        let mut start = 0_u64;
+        let ranges: Vec<(u64, u64)> = leaves
+            .iter()
+            .map(|leaf| {
+                let leaf_start = start;
+                start += leaf.size;
+                (leaf_start, start)
+            })
+            .collect();
+        let proofs = indexes
+            .into_iter()
+            .map(|leaf_index| {
+                let (start, end) = ranges[leaf_index];
+                NotedProofVector {
+                    leaf_index,
+                    value: hex_of(leaves[leaf_index].value),
+                    start,
+                    end,
+                    proof: hex_of(tree.proof(leaf_index).expect("index is in range")),
+                }
+            })
+            .collect();
+        cases.push(NotedTreeCase::Positive {
+            name: format!("{leaf_count}_leaves"),
+            leaves,
+            root: hex_of(tree.root()),
+            proofs,
+        });
+    }
+
+    let leaves = noted_leaves(8);
+    let input: Vec<([u8; HASH_SIZE], u64)> =
+        leaves.iter().map(|leaf| (leaf.value, leaf.size)).collect();
+    let tree = NotedTree::from_leaves(&input).expect("vector leaves are valid");
+    let root = tree.root();
+    let valid = tree.proof(0).unwrap();
+    push_noted_negative(
+        &mut cases,
+        "wrong_leaf_index",
+        &leaves,
+        root,
+        1,
+        8,
+        valid.clone(),
+    );
+    push_noted_negative(
+        &mut cases,
+        "wrong_leaf_count",
+        &leaves,
+        root,
+        0,
+        16,
+        valid.clone(),
+    );
+
+    let one_leaf = noted_leaves(1);
+    let one_input = [(one_leaf[0].value, one_leaf[0].size)];
+    let one_tree = NotedTree::from_leaves(&one_input).unwrap();
+    let mut bad_leaf_note = one_tree.proof(0).unwrap();
+    set_noted_note(&mut bad_leaf_note, 0, 0);
+    push_noted_negative(
+        &mut cases,
+        "rule_a_leaf_note",
+        &one_leaf,
+        one_tree.root(),
+        0,
+        1,
+        bad_leaf_note,
+    );
+
+    let mut bad_right_pivot = tree.proof(6).unwrap();
+    let previous = noted_note(&bad_right_pivot, 2);
+    set_noted_note(&mut bad_right_pivot, 3, previous);
+    push_noted_negative(
+        &mut cases,
+        "rule_b_right_pivot",
+        &leaves,
+        root,
+        6,
+        8,
+        bad_right_pivot,
+    );
+
+    let mut bad_left_pivot = valid.clone();
+    let previous = noted_note(&bad_left_pivot, 1);
+    set_noted_note(&mut bad_left_pivot, 2, previous);
+    push_noted_negative(
+        &mut cases,
+        "rule_c_left_pivot",
+        &leaves,
+        root,
+        0,
+        8,
+        bad_left_pivot,
+    );
+
+    let mut extra = valid.clone();
+    extra.extend_from_slice(&[0_u8; 40]);
+    push_noted_negative(&mut cases, "extra_step", &leaves, root, 0, 8, extra);
+    let missing = valid[..valid.len() - 40].to_vec();
+    push_noted_negative(&mut cases, "missing_step", &leaves, root, 0, 8, missing);
+    push_noted_negative(
+        &mut cases,
+        "leaf_index_at_leaf_count",
+        &leaves,
+        root,
+        8,
+        8,
+        valid,
+    );
+    cases
+}
+
+fn noted_leaves(leaf_count: usize) -> Vec<NotedLeafVector> {
+    (0..leaf_count)
+        .map(|leaf_index| {
+            let mut value = [0_u8; HASH_SIZE];
+            for (byte_index, byte) in value.iter_mut().enumerate() {
+                *byte = u8::try_from((leaf_index * HASH_SIZE + byte_index) % 251)
+                    .expect("the modulus fits u8");
+            }
+            NotedLeafVector {
+                value,
+                size: u64::try_from(leaf_index % 7 + 1).expect("small size fits"),
+            }
+        })
+        .collect()
+}
+
+fn push_noted_negative(
+    cases: &mut Vec<NotedTreeCase>,
+    name: &'static str,
+    leaves: &[NotedLeafVector],
+    root: NodeHash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: Vec<u8>,
+) {
+    let error = validate_noted_path(&root, leaf_index, leaf_count, &proof)
+        .expect_err("a negative vector must fail");
+    cases.push(NotedTreeCase::Negative {
+        name,
+        leaves: leaves.to_vec(),
+        root: hex_of(root),
+        leaf_index,
+        leaf_count,
+        proof: hex_of(proof),
+        expected_error: noted_error_kind(&error),
+    });
+}
+
+fn noted_note(proof: &[u8], step: usize) -> u64 {
+    let start = step * 40 + HASH_SIZE;
+    u64::from_be_bytes(proof[start..start + 8].try_into().unwrap())
+}
+
+fn set_noted_note(proof: &mut [u8], step: usize, note: u64) {
+    let start = step * 40 + HASH_SIZE;
+    proof[start..start + 8].copy_from_slice(&note.to_be_bytes());
+}
+
+fn noted_error_kind(error: &NotedError) -> &'static str {
+    match error {
+        NotedError::Empty => "Empty",
+        NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
+        NotedError::OffsetOverflow { .. } => "OffsetOverflow",
+        NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
+        NotedError::InvalidProofLength { .. } => "InvalidProofLength",
+        NotedError::InvalidLeafNote => "InvalidLeafNote",
+        NotedError::InvalidRightPivot => "InvalidRightPivot",
+        NotedError::InvalidLeftPivot => "InvalidLeftPivot",
+        NotedError::RootMismatch => "RootMismatch",
+    }
 }
 
 fn leaf_lengths() -> [u64; 4] {
@@ -2902,6 +3101,49 @@ struct VectorFile<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     geometry: Option<GeometryJson>,
     cases: Vec<T>,
+}
+
+#[derive(Serialize, Clone)]
+struct NotedLeafVector {
+    #[serde(serialize_with = "serialize_hash")]
+    value: [u8; HASH_SIZE],
+    size: u64,
+}
+
+fn serialize_hash<S>(hash: &[u8; HASH_SIZE], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&hex_of(hash))
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum NotedTreeCase {
+    Positive {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        proofs: Vec<NotedProofVector>,
+    },
+    Negative {
+        name: &'static str,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        leaf_index: usize,
+        leaf_count: usize,
+        proof: String,
+        expected_error: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+struct NotedProofVector {
+    leaf_index: usize,
+    value: String,
+    start: u64,
+    end: u64,
+    proof: String,
 }
 
 #[derive(Serialize, Clone, Copy)]

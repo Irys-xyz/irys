@@ -1,0 +1,242 @@
+//! Offset-annotated Merkle tree (spec §12).
+//!
+//! Each leaf has a positive size and a cumulative exclusive end. A proof opens
+//! the leaf value and proves the half-open byte range that the leaf covers.
+
+use crate::error::NotedError;
+use crate::hash::{noted_leaf, noted_node};
+use crate::shape::{SiblingSide, path_steps};
+use crate::types::{HASH_SIZE, NodeHash};
+
+/// One proof step: a 32-byte value or sibling and one big-endian `u64` note.
+const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
+
+/// A built noted tree. A one-leaf tree has the noted leaf hash as its root.
+#[derive(Debug)]
+pub struct NotedTree {
+    root: TreeNode,
+}
+
+/// The leaf and half-open byte range opened by a noted proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotedPath {
+    /// The 32-byte leaf value.
+    pub value: [u8; HASH_SIZE],
+    /// The first byte offset of the leaf.
+    pub start: u64,
+    /// The cumulative exclusive end of the leaf.
+    pub end: u64,
+}
+
+#[derive(Debug)]
+struct TreeNode {
+    hash: NodeHash,
+    end: u64,
+    leaf_count: usize,
+    kind: TreeNodeKind,
+}
+
+#[derive(Debug)]
+enum TreeNodeKind {
+    Leaf {
+        value: [u8; HASH_SIZE],
+    },
+    Branch {
+        left: Box<TreeNode>,
+        right: Box<TreeNode>,
+    },
+}
+
+impl NotedTree {
+    /// Build a tree from `(value, size)` leaves in order.
+    ///
+    /// The builder rejects an empty list, a size of 0 at any position, and a
+    /// cumulative end that does not fit in `u64` (spec §12).
+    pub fn from_leaves(leaves: &[([u8; HASH_SIZE], u64)]) -> Result<Self, NotedError> {
+        if leaves.is_empty() {
+            return Err(NotedError::Empty);
+        }
+        let mut end = 0_u64;
+        let mut nodes = Vec::with_capacity(leaves.len());
+        for (leaf_index, (value, size)) in leaves.iter().enumerate() {
+            if *size == 0 {
+                return Err(NotedError::ZeroSizeLeaf { leaf_index });
+            }
+            end = end
+                .checked_add(*size)
+                .ok_or(NotedError::OffsetOverflow { leaf_index })?;
+            nodes.push(TreeNode {
+                hash: noted_leaf(value, end),
+                end,
+                leaf_count: 1,
+                kind: TreeNodeKind::Leaf { value: *value },
+            });
+        }
+        while nodes.len() > 1 {
+            nodes = build_layer(nodes);
+        }
+        Ok(Self {
+            root: nodes.pop().expect("the input has at least one leaf"),
+        })
+    }
+
+    /// Return the tree root.
+    pub fn root(&self) -> NodeHash {
+        self.root.hash
+    }
+
+    /// Return the number of leaves.
+    pub fn leaf_count(&self) -> usize {
+        self.root.leaf_count
+    }
+
+    /// Return the leaf-to-root proof for `leaf_index` (spec §12).
+    pub fn proof(&self, leaf_index: usize) -> Result<Vec<u8>, NotedError> {
+        if leaf_index >= self.leaf_count() {
+            return Err(NotedError::LeafIndexOutOfRange {
+                leaf_index,
+                leaf_count: self.leaf_count(),
+            });
+        }
+        let depth = path_steps(leaf_index, self.leaf_count())
+            .expect("the index is below the non-zero leaf count")
+            .count();
+        let capacity = (depth + 1)
+            .checked_mul(STEP_SIZE)
+            .expect("a proof for a materialized tree fits usize");
+        let mut proof = Vec::with_capacity(capacity);
+        append_proof(&self.root, leaf_index, &mut proof);
+        debug_assert_eq!(proof.len(), capacity);
+        Ok(proof)
+    }
+}
+
+/// Check a leaf-to-root noted proof against `root` (spec §12).
+///
+/// Directions come only from `leaf_index` and `leaf_count`. Pivots are checked
+/// as range notes. They never select a direction.
+pub fn validate_noted_path(
+    root: &NodeHash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+) -> Result<NotedPath, NotedError> {
+    let mut steps = path_steps(leaf_index, leaf_count).ok_or(NotedError::LeafIndexOutOfRange {
+        leaf_index,
+        leaf_count,
+    })?;
+    let depth = steps.clone().count();
+    let expected = depth
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(STEP_SIZE))
+        .unwrap_or(usize::MAX);
+    if proof.len() != expected {
+        return Err(NotedError::InvalidProofLength {
+            expected,
+            actual: proof.len(),
+        });
+    }
+
+    let (leaf, siblings) = proof.split_at(STEP_SIZE);
+    let (value, end) = decode_step(leaf);
+    if end == 0 {
+        return Err(NotedError::InvalidLeafNote);
+    }
+    let mut running_hash = noted_leaf(&value, end);
+    let mut start = None;
+    let mut previous_right_pivot = None;
+    let mut previous_left_pivot = None;
+
+    for (step, side) in siblings.chunks_exact(STEP_SIZE).zip(&mut steps) {
+        let (sibling, pivot) = decode_step(step);
+        let sibling = NodeHash::from(sibling);
+        match side {
+            SiblingSide::Left => {
+                if pivot == 0 || previous_right_pivot.is_some_and(|previous| pivot >= previous) {
+                    return Err(NotedError::InvalidRightPivot);
+                }
+                start.get_or_insert(pivot);
+                previous_right_pivot = Some(pivot);
+                running_hash = noted_node(&sibling, &running_hash, pivot);
+            }
+            SiblingSide::Right => {
+                let valid = match previous_left_pivot {
+                    None => pivot == end,
+                    Some(previous) => pivot > previous,
+                };
+                if !valid || pivot == u64::MAX {
+                    return Err(NotedError::InvalidLeftPivot);
+                }
+                previous_left_pivot = Some(pivot);
+                running_hash = noted_node(&running_hash, &sibling, pivot);
+            }
+        }
+    }
+
+    let start = start.unwrap_or(0);
+    if start >= end {
+        return Err(NotedError::InvalidLeafNote);
+    }
+    if running_hash != *root {
+        return Err(NotedError::RootMismatch);
+    }
+    Ok(NotedPath { value, start, end })
+}
+
+fn build_layer(nodes: Vec<TreeNode>) -> Vec<TreeNode> {
+    let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
+    let mut nodes = nodes.into_iter();
+    while let Some(left) = nodes.next() {
+        if let Some(right) = nodes.next() {
+            next.push(branch(left, right));
+        } else {
+            next.push(left);
+        }
+    }
+    next
+}
+
+fn branch(left: TreeNode, right: TreeNode) -> TreeNode {
+    let hash = noted_node(&left.hash, &right.hash, left.end);
+    let end = right.end;
+    let leaf_count = left
+        .leaf_count
+        .checked_add(right.leaf_count)
+        .expect("the leaf count is the input slice length");
+    TreeNode {
+        hash,
+        end,
+        leaf_count,
+        kind: TreeNodeKind::Branch {
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    }
+}
+
+fn append_proof(node: &TreeNode, leaf_index: usize, proof: &mut Vec<u8>) {
+    match &node.kind {
+        TreeNodeKind::Leaf { value } => {
+            proof.extend_from_slice(value);
+            proof.extend_from_slice(&node.end.to_be_bytes());
+        }
+        TreeNodeKind::Branch { left, right } => {
+            if leaf_index < left.leaf_count {
+                append_proof(left, leaf_index, proof);
+                proof.extend_from_slice(right.hash.as_bytes());
+            } else {
+                append_proof(right, leaf_index - left.leaf_count, proof);
+                proof.extend_from_slice(left.hash.as_bytes());
+            }
+            proof.extend_from_slice(&left.end.to_be_bytes());
+        }
+    }
+}
+
+fn decode_step(step: &[u8]) -> ([u8; HASH_SIZE], u64) {
+    let (hash, note) = step.split_at(HASH_SIZE);
+    (
+        hash.try_into().expect("a checked proof step has one hash"),
+        u64::from_be_bytes(note.try_into().expect("a checked proof step has one u64")),
+    )
+}
