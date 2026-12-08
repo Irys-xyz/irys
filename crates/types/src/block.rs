@@ -686,16 +686,36 @@ impl DataTransactionLedger {
     /// transaction-signature check. Submit inclusion and Publish promotion use different
     /// leaves for the same transaction.
     pub fn tx_root_leaf(ledger_id: u32, tx: &DataTransactionHeader) -> H256 {
+        Self::tx_root_leaf_fields(
+            ledger_id,
+            tx.id,
+            tx.data_tree_root,
+            tx.data_size,
+            tx.prefix_hash,
+            tx.prefix_size,
+            tx.metadata_format,
+        )
+    }
+
+    pub(crate) fn tx_root_leaf_fields(
+        ledger_id: u32,
+        tx_id: H256,
+        data_tree_root: crate::DataTreeRoot,
+        data_size: u64,
+        prefix_hash: H256,
+        prefix_size: u64,
+        metadata_format: u8,
+    ) -> H256 {
         let mut preimage = [0_u8; 118];
         preimage[0] = TX_ROOT_LEAF_TAG;
         preimage[1..5].copy_from_slice(&ledger_id.to_be_bytes());
-        preimage[5..37].copy_from_slice(tx.id.as_bytes());
-        preimage[37..69].copy_from_slice(tx.data_tree_root.0.as_bytes());
-        preimage[69..77].copy_from_slice(&tx.data_size.to_be_bytes());
+        preimage[5..37].copy_from_slice(tx_id.as_bytes());
+        preimage[37..69].copy_from_slice(data_tree_root.0.as_bytes());
+        preimage[69..77].copy_from_slice(&data_size.to_be_bytes());
         // This is the only use of prefix_hash in the tx_root leaf.
-        preimage[77..109].copy_from_slice(tx.prefix_hash.as_bytes());
-        preimage[109..117].copy_from_slice(&tx.prefix_size.to_be_bytes());
-        preimage[117] = tx.metadata_format;
+        preimage[77..109].copy_from_slice(prefix_hash.as_bytes());
+        preimage[109..117].copy_from_slice(&prefix_size.to_be_bytes());
+        preimage[117] = metadata_format;
         H256(hash_sha256(&preimage))
     }
 

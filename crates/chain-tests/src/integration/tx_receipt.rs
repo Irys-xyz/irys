@@ -1,0 +1,147 @@
+//! End-to-end transaction inclusion receipts.
+
+use crate::utils::{IrysNodeTest, TimeMode};
+use irys_api_client::{ApiClient as _, ApiClientExt as _, IrysApiClient};
+use irys_chain::IrysNodeCtx;
+use irys_testing_utils::initialize_tracing;
+use irys_types::{
+    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxReceiptError, hash_sha256, irys::IrysSigner,
+    verify_tx_receipt,
+};
+use std::time::Duration;
+
+const WAIT_SECONDS: usize = 30;
+
+fn receipt_config() -> NodeConfig {
+    NodeConfig::testing()
+        .with_consensus(|consensus| {
+            consensus.chunk_size = TX_RECEIPT_GEOMETRY.chunk_size();
+            consensus.segments_per_chunk = TX_RECEIPT_GEOMETRY.segments_per_chunk();
+            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
+            consensus.num_chunks_in_partition = 8;
+            consensus.num_chunks_in_recall_range = 2;
+            consensus.entropy_packing_iterations = 1;
+            consensus.block_migration_depth = 1;
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+            consensus.hardforks.cascade = None;
+        })
+        .with_genesis_peer_discovery_timeout(1000)
+}
+
+async fn wait_for_ledger_block(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    tx_id: irys_types::H256,
+    ledger: DataLedger,
+) -> eyre::Result<irys_types::IrysBlockHeader> {
+    node.future_or_mine_on_timeout(
+        node.wait_for_block_containing_tx(tx_id, ledger, WAIT_SECONDS),
+        Duration::from_secs(5),
+    )
+    .await?
+}
+
+#[test_log::test(tokio::test)]
+async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
+    initialize_tracing();
+    let mut config = receipt_config();
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let genesis = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+    let peer = IrysNodeTest::new(genesis.testing_peer())
+        .start_with_name("PEER")
+        .await;
+
+    let chunk_size = usize::try_from(TX_RECEIPT_GEOMETRY.chunk_size())?;
+    let segment_size = usize::try_from(TX_RECEIPT_GEOMETRY.segment_size())?;
+    let data: Vec<u8> = (0..(2 * chunk_size + 13))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let mut tx = genesis.create_signed_data_tx(&user, data.clone()).await?;
+    tx.header.prefix_size = 32;
+    tx.header.prefix_hash = irys_types::H256(hash_sha256(&data[..32]));
+    tx.header.metadata_format = 1;
+    tx = user.sign_transaction(tx)?;
+    genesis.post_data_tx_raw(&tx.header).await;
+
+    let submit_block = wait_for_ledger_block(&genesis, tx.header.id, DataLedger::Submit).await?;
+    peer.wait_until_height(submit_block.height, WAIT_SECONDS)
+        .await?;
+
+    let client = IrysApiClient::default();
+    client.upload_chunks(genesis.get_peer_addr(), &tx).await?;
+    genesis
+        .wait_for_ingress_proofs(vec![tx.header.id], WAIT_SECONDS)
+        .await?;
+    let publish_block = wait_for_ledger_block(&genesis, tx.header.id, DataLedger::Publish).await?;
+    peer.wait_until_height(publish_block.height, WAIT_SECONDS)
+        .await?;
+
+    let submit = client
+        .get_tx_receipt(
+            genesis.get_peer_addr(),
+            tx.header.id,
+            DataLedger::Submit,
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre::eyre!("Submit receipt is missing"))?;
+    let publish = client
+        .get_tx_receipt(
+            genesis.get_peer_addr(),
+            tx.header.id,
+            DataLedger::Publish,
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre::eyre!("Publish receipt is missing"))?;
+    let across_chunk = client
+        .get_tx_receipt(
+            genesis.get_peer_addr(),
+            tx.header.id,
+            DataLedger::Submit,
+            Some(u64::try_from(chunk_size + segment_size)?),
+        )
+        .await?
+        .ok_or_else(|| eyre::eyre!("extended Submit receipt is missing"))?;
+
+    let submit_header = client
+        .get_block_by_hash(peer.get_peer_addr(), submit.block_hash, true)
+        .await?
+        .ok_or_else(|| eyre::eyre!("peer has no Submit block header"))?
+        .irys;
+    let publish_header = client
+        .get_block_by_hash(peer.get_peer_addr(), publish.block_hash, true)
+        .await?
+        .ok_or_else(|| eyre::eyre!("peer has no Publish block header"))?
+        .irys;
+
+    let submit_verified = verify_tx_receipt(&submit, &submit_header)?;
+    let publish_verified = verify_tx_receipt(&publish, &publish_header)?;
+    let extended_verified = verify_tx_receipt(&across_chunk, &submit_header)?;
+    assert_eq!(submit_verified.prefix_bytes, data[..32]);
+    assert_eq!(publish_verified.prefix_bytes, data[..32]);
+    assert_eq!(
+        extended_verified.covered_bytes,
+        data[..chunk_size + segment_size]
+    );
+    assert_ne!(
+        &submit.tx_path.as_ref()[..32],
+        &publish.tx_path.as_ref()[..32],
+        "Submit and Publish receipts open different leaves"
+    );
+
+    let mut tampered = submit.clone();
+    tampered.bytes.as_mut().expect("receipt bytes").0[0] ^= 1;
+    assert!(matches!(
+        verify_tx_receipt(&tampered, &submit_header),
+        Err(TxReceiptError::InvalidDataProof(_))
+    ));
+
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}

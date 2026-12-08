@@ -439,6 +439,25 @@ impl ChunkProvider {
         })
     }
 
+    /// Unpacked chunk of the data with `data_commitment` at a tx-relative offset.
+    ///
+    /// This uses the same storage-module and cache lookup as
+    /// [`Self::get_chunk_by_commitment`]. A packed storage-module hit is
+    /// unpacked before it is returned.
+    pub fn get_unpacked_chunk_by_commitment(
+        &self,
+        ledger: DataLedger,
+        data_commitment: DataCommitment,
+        data_tx_offset: TxChunkOffset,
+    ) -> eyre::Result<Option<UnpackedChunk>> {
+        self.get_chunk_by_commitment(ledger, data_commitment, data_tx_offset)?
+            .map(|chunk| match chunk {
+                ChunkFormat::Unpacked(chunk) => Ok(chunk),
+                ChunkFormat::Packed(chunk) => unpack_packed(&self.config, &chunk),
+            })
+            .transpose()
+    }
+
     fn commitment_in_caller(
         &self,
         ledger: DataLedger,

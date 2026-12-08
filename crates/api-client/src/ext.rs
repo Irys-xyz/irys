@@ -9,7 +9,7 @@ use irys_api_server::routes::{
 pub use irys_types::CombinedBlockHeader;
 use irys_types::{
     Base64, BlockHash, ChunkFormat, DataCommitment, DataLedger, DataTransaction, H256,
-    TxChunkOffset, UnpackedChunk,
+    TxChunkOffset, TxReceipt, UnpackedChunk,
 };
 use std::{
     net::SocketAddr,
@@ -49,6 +49,16 @@ pub trait ApiClientExt: ApiClient {
         peer: SocketAddr,
         tx_id: H256,
     ) -> eyre::Result<Option<IngressStatus>>;
+
+    /// Fetch a Submit or Publish transaction receipt. `length` is a minimum
+    /// covered byte length. The server can round it up to a segment boundary.
+    async fn get_tx_receipt(
+        &self,
+        peer: SocketAddr,
+        tx_id: H256,
+        ledger: DataLedger,
+        length: Option<u64>,
+    ) -> eyre::Result<Option<TxReceipt>>;
 
     async fn get_data_price(
         &self,
@@ -165,6 +175,32 @@ impl ApiClientExt for IrysApiClient {
             None::<&()>,
         )
         .await
+    }
+
+    async fn get_tx_receipt(
+        &self,
+        peer: SocketAddr,
+        tx_id: H256,
+        ledger: DataLedger,
+        length: Option<u64>,
+    ) -> eyre::Result<Option<TxReceipt>> {
+        let ledger = match ledger {
+            DataLedger::Submit => "submit",
+            DataLedger::Publish => "publish",
+            _ => eyre::bail!("transaction receipts support only Submit and Publish"),
+        };
+        let mut url = crate::peer_base_url(peer)?;
+        url.path_segments_mut()
+            .map_err(|()| eyre::eyre!("peer URL cannot be a base"))?
+            .pop_if_empty()
+            .extend(["tx", &tx_id.to_string(), "receipt"]);
+        url.query_pairs_mut().append_pair("ledger", ledger);
+        if let Some(length) = length {
+            url.query_pairs_mut()
+                .append_pair("length", &length.to_string());
+        }
+        self.make_request_url(url.as_str(), Method::GET, None::<&()>)
+            .await
     }
 
     async fn get_data_price(

@@ -1,0 +1,501 @@
+//! Transaction inclusion receipts.
+//!
+//! A receipt binds one data transaction to one block data ledger. Verification
+//! uses only the receipt and the signed block header. The caller must also make
+//! sure that the header is on a chain that the caller trusts.
+
+use crate::{
+    Base64, DataTransactionLedger, DataTreeRoot, H256, IrysBlockHeader, hash_sha256, string_u64,
+};
+use irys_data_tree::{
+    DataCommitment, Geometry, NodeHash, NotedError, VerifyError, data_commitment,
+    validate_noted_path, verify_segment_range,
+};
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use thiserror::Error;
+
+/// The protocol geometry for transaction receipts.
+///
+/// Mainnet and testnet use this geometry. Test-only geometries are not receipt
+/// protocol geometries.
+pub const TX_RECEIPT_GEOMETRY: Geometry = Geometry::MAINNET;
+
+/// Proof that one data transaction is in one block data ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxReceipt {
+    pub block_hash: H256,
+    pub ledger_id: u32,
+    pub tx_id: H256,
+    #[serde(rename = "dataRoot")]
+    pub data_tree_root: DataTreeRoot,
+    #[serde(with = "string_u64")]
+    pub data_size: u64,
+    pub prefix_hash: H256,
+    #[serde(with = "string_u64")]
+    pub prefix_size: u64,
+    pub metadata_format: u8,
+    pub tx_path: Base64,
+    /// Complete segments from data offset 0. This is absent for an empty request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<Base64>,
+    /// Segment range proof for `bytes`. This is absent for an empty request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_proof: Option<Base64>,
+}
+
+/// Receipt values that were bound to a signed block header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedTxReceipt {
+    pub block_hash: H256,
+    pub ledger_id: u32,
+    pub tx_id: H256,
+    pub data_tree_root: DataTreeRoot,
+    pub data_size: u64,
+    pub prefix_hash: H256,
+    pub prefix_size: u64,
+    pub metadata_format: u8,
+    pub ledger_range: Range<u64>,
+    pub prefix_bytes: Vec<u8>,
+    pub covered_bytes: Vec<u8>,
+}
+
+/// A receipt did not bind to the supplied block header.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum TxReceiptError {
+    #[error("block header signature is invalid")]
+    InvalidBlockSignature,
+    #[error("receipt block hash does not match the block header")]
+    BlockHashMismatch,
+    #[error("block header has no data ledger {ledger_id}")]
+    LedgerNotFound { ledger_id: u32 },
+    #[error("transaction {tx_id} is not in data ledger {ledger_id}")]
+    TransactionNotFound { ledger_id: u32, tx_id: H256 },
+    #[error("transaction path is invalid: {0}")]
+    InvalidTransactionPath(#[from] NotedError),
+    #[error("transaction path opens a different leaf")]
+    LeafMismatch,
+    #[error("transaction path range width {actual} does not match data_size {expected}")]
+    RangeWidthMismatch { expected: u64, actual: u64 },
+    #[error("receipt bytes and range proof must both be present or both be absent")]
+    IncompleteDataProof,
+    #[error("receipt has no data proof but prefix_size is {prefix_size}")]
+    MissingPrefixBytes { prefix_size: u64 },
+    #[error("data range proof is invalid: {0}")]
+    InvalidDataProof(#[from] VerifyError),
+    #[error("covered byte length {covered} is less than prefix_size {prefix_size}")]
+    PrefixTooShort { prefix_size: u64, covered: u64 },
+    #[error("prefix_size does not fit this verifier")]
+    PrefixSizeTooLarge,
+    #[error("prefix hash does not match the proved prefix bytes")]
+    PrefixHashMismatch,
+}
+
+/// Verify a transaction receipt against a signed block header.
+///
+/// This function does no I/O. The caller must make sure that `block_header` is
+/// on a chain that the caller trusts. Signature verification does not prove
+/// chain membership.
+pub fn verify_tx_receipt(
+    receipt: &TxReceipt,
+    block_header: &IrysBlockHeader,
+) -> Result<VerifiedTxReceipt, TxReceiptError> {
+    // 1. Authenticate the supplied header before any receipt field is trusted.
+    if !block_header.is_signature_valid() {
+        return Err(TxReceiptError::InvalidBlockSignature);
+    }
+    if receipt.block_hash != block_header.block_hash() {
+        return Err(TxReceiptError::BlockHashMismatch);
+    }
+
+    // 2. The signed transaction list supplies the proof position and count.
+    let ledger = block_header
+        .data_ledgers
+        .iter()
+        .find(|ledger| ledger.ledger_id == receipt.ledger_id)
+        .ok_or(TxReceiptError::LedgerNotFound {
+            ledger_id: receipt.ledger_id,
+        })?;
+    let leaf_index = ledger
+        .tx_ids
+        .iter()
+        .position(|tx_id| *tx_id == receipt.tx_id)
+        .ok_or(TxReceiptError::TransactionNotFound {
+            ledger_id: receipt.ledger_id,
+            tx_id: receipt.tx_id,
+        })?;
+    let leaf_count = ledger.tx_ids.len();
+
+    // 3. Open the noted leaf and bind every receipt field to it.
+    let opened = validate_noted_path(
+        &NodeHash::from(ledger.tx_root.0),
+        leaf_index,
+        leaf_count,
+        receipt.tx_path.as_ref(),
+    )?;
+    let expected_leaf = DataTransactionLedger::tx_root_leaf_fields(
+        receipt.ledger_id,
+        receipt.tx_id,
+        receipt.data_tree_root,
+        receipt.data_size,
+        receipt.prefix_hash,
+        receipt.prefix_size,
+        receipt.metadata_format,
+    );
+    if opened.value != expected_leaf.0 {
+        return Err(TxReceiptError::LeafMismatch);
+    }
+    let width = opened
+        .end
+        .checked_sub(opened.start)
+        .ok_or(TxReceiptError::RangeWidthMismatch {
+            expected: receipt.data_size,
+            actual: 0,
+        })?;
+    if width != receipt.data_size {
+        return Err(TxReceiptError::RangeWidthMismatch {
+            expected: receipt.data_size,
+            actual: width,
+        });
+    }
+
+    // 4. The receipt proves complete segments from offset 0. A requested byte
+    // length can therefore make the covered length round up to a segment end.
+    let covered_bytes = match (&receipt.bytes, &receipt.range_proof) {
+        (Some(bytes), Some(proof)) => {
+            let commitment: DataCommitment = data_commitment(
+                &TX_RECEIPT_GEOMETRY,
+                &receipt.data_tree_root.into(),
+                receipt.data_size,
+            );
+            verify_segment_range(
+                &TX_RECEIPT_GEOMETRY,
+                &commitment,
+                receipt.data_size,
+                0,
+                bytes.as_ref(),
+                proof.as_ref(),
+            )?;
+            bytes.0.clone()
+        }
+        (None, None) => {
+            if receipt.prefix_size > 0 {
+                return Err(TxReceiptError::MissingPrefixBytes {
+                    prefix_size: receipt.prefix_size,
+                });
+            }
+            Vec::new()
+        }
+        _ => return Err(TxReceiptError::IncompleteDataProof),
+    };
+    let covered = u64::try_from(covered_bytes.len()).expect("a slice length fits u64");
+    if covered < receipt.prefix_size {
+        return Err(TxReceiptError::PrefixTooShort {
+            prefix_size: receipt.prefix_size,
+            covered,
+        });
+    }
+    let prefix_size =
+        usize::try_from(receipt.prefix_size).map_err(|_| TxReceiptError::PrefixSizeTooLarge)?;
+    let prefix_bytes = covered_bytes[..prefix_size].to_vec();
+
+    // 5. PREFIX_HASH COMPATIBILITY RULE. Keep all prefix_hash handling here so
+    // the protocol field can be removed without changing the data proof logic.
+    if receipt.prefix_size > 0 && H256(hash_sha256(&prefix_bytes)) != receipt.prefix_hash {
+        return Err(TxReceiptError::PrefixHashMismatch);
+    }
+
+    Ok(VerifiedTxReceipt {
+        block_hash: receipt.block_hash,
+        ledger_id: receipt.ledger_id,
+        tx_id: receipt.tx_id,
+        data_tree_root: receipt.data_tree_root,
+        data_size: receipt.data_size,
+        prefix_hash: receipt.prefix_hash,
+        prefix_size: receipt.prefix_size,
+        metadata_format: receipt.metadata_format,
+        ledger_range: opened.start..opened.end,
+        prefix_bytes,
+        covered_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConsensusConfig, DataLedger, DataTransactionHeader, H256List, irys::IrysSigner};
+    use irys_data_tree::{DataTree, NotedTree};
+
+    struct Fixture {
+        receipt: TxReceipt,
+        header: IrysBlockHeader,
+        signer: IrysSigner,
+        txs: Vec<DataTransactionHeader>,
+        paths: Vec<Vec<u8>>,
+        data: Vec<u8>,
+    }
+
+    fn fixture(prefix_size: u64, prefix_hash: Option<H256>) -> Fixture {
+        let data: Vec<u8> = (0..8_193).map(|index| (index % 251) as u8).collect();
+        let tree = DataTree::from_bytes(TX_RECEIPT_GEOMETRY, &data).unwrap();
+        let mut tx = DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(1);
+        tx.data_tree_root = tree.data_tree_root().into();
+        tx.data_size = u64::try_from(data.len()).unwrap();
+        tx.prefix_size = prefix_size;
+        tx.prefix_hash = prefix_hash
+            .unwrap_or_else(|| H256(hash_sha256(&data[..usize::try_from(prefix_size).unwrap()])));
+        tx.metadata_format = 1;
+
+        let mut other = DataTransactionHeader::default();
+        other.id = H256::repeat_byte(2);
+        other.data_tree_root = DataTreeRoot(H256::repeat_byte(3));
+        other.data_size = 7;
+        let txs = vec![tx, other];
+        let ledger_id = u32::from(DataLedger::Submit);
+        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(ledger_id, &txs).unwrap();
+        let paths = proofs
+            .iter()
+            .map(|proof| proof.proof.clone())
+            .collect::<Vec<_>>();
+
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.data_ledgers = vec![DataTransactionLedger {
+            ledger_id,
+            tx_root,
+            tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
+            ..Default::default()
+        }];
+        let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        signer.sign_block_header(&mut header).unwrap();
+
+        let covered = TX_RECEIPT_GEOMETRY.segment_size();
+        let chunk = &data[..];
+        let range_proof = tree.segment_range_proof(0, 1, chunk, chunk).unwrap();
+        let receipt = TxReceipt {
+            block_hash: header.block_hash(),
+            ledger_id,
+            tx_id: txs[0].id,
+            data_tree_root: txs[0].data_tree_root,
+            data_size: txs[0].data_size,
+            prefix_hash: txs[0].prefix_hash,
+            prefix_size: txs[0].prefix_size,
+            metadata_format: txs[0].metadata_format,
+            tx_path: Base64(paths[0].clone()),
+            bytes: Some(Base64(data[..usize::try_from(covered).unwrap()].to_vec())),
+            range_proof: Some(Base64(range_proof)),
+        };
+        Fixture {
+            receipt,
+            header,
+            signer,
+            txs,
+            paths,
+            data,
+        }
+    }
+
+    fn resign(fixture: &Fixture, header: &mut IrysBlockHeader) {
+        fixture.signer.sign_block_header(header).unwrap();
+    }
+
+    #[test]
+    fn honest_receipt_verifies() {
+        let fixture = fixture(32, None);
+        let verified = verify_tx_receipt(&fixture.receipt, &fixture.header).unwrap();
+        assert_eq!(verified.ledger_range, 0..fixture.receipt.data_size);
+        assert_eq!(verified.prefix_bytes, fixture.data[..32]);
+        assert_eq!(
+            verified.covered_bytes,
+            fixture.data[..TX_RECEIPT_GEOMETRY.segment_size() as usize]
+        );
+        assert_eq!(verified.metadata_format, 1);
+    }
+
+    #[test]
+    fn every_changed_leaf_field_fails() {
+        let fixture = fixture(32, None);
+        let mut changed = fixture.receipt.clone();
+        changed.data_tree_root = DataTreeRoot(H256::repeat_byte(9));
+        assert_eq!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::LeafMismatch)
+        );
+        changed = fixture.receipt.clone();
+        changed.data_size += 1;
+        assert_eq!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::LeafMismatch)
+        );
+        changed = fixture.receipt.clone();
+        changed.prefix_hash = H256::repeat_byte(9);
+        assert_eq!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::LeafMismatch)
+        );
+        changed = fixture.receipt.clone();
+        changed.prefix_size += 1;
+        assert_eq!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::LeafMismatch)
+        );
+        changed = fixture.receipt.clone();
+        changed.metadata_format += 1;
+        assert_eq!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::LeafMismatch)
+        );
+        changed = fixture.receipt.clone();
+        changed.tx_id = H256::repeat_byte(9);
+        assert!(matches!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::TransactionNotFound { .. })
+        ));
+        changed = fixture.receipt.clone();
+        changed.ledger_id = u32::from(DataLedger::Publish);
+        assert!(matches!(
+            verify_tx_receipt(&changed, &fixture.header),
+            Err(TxReceiptError::LedgerNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn wrong_header_and_bad_signature_fail() {
+        let fixture = fixture(32, None);
+        let mut wrong = fixture.header.clone();
+        wrong.height += 1;
+        resign(&fixture, &mut wrong);
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &wrong),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        let mut bad_signature = fixture.header.clone();
+        bad_signature.height += 1;
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &bad_signature),
+            Err(TxReceiptError::InvalidBlockSignature)
+        );
+    }
+
+    #[test]
+    fn another_transaction_path_fails() {
+        let fixture = fixture(32, None);
+        let mut receipt = fixture.receipt.clone();
+        receipt.tx_path = Base64(fixture.paths[1].clone());
+        assert!(matches!(
+            verify_tx_receipt(&receipt, &fixture.header),
+            Err(TxReceiptError::InvalidTransactionPath(_))
+        ));
+    }
+
+    #[test]
+    fn noted_range_must_have_data_size_width() {
+        let fixture = fixture(32, None);
+        let leaves = [
+            (
+                DataTransactionLedger::tx_root_leaf(fixture.receipt.ledger_id, &fixture.txs[0]).0,
+                fixture.receipt.data_size + 1,
+            ),
+            (
+                DataTransactionLedger::tx_root_leaf(fixture.receipt.ledger_id, &fixture.txs[1]).0,
+                fixture.txs[1].data_size,
+            ),
+        ];
+        let noted = NotedTree::from_leaves(&leaves).unwrap();
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].tx_root = H256(*noted.root().as_bytes());
+        resign(&fixture, &mut header);
+        let mut receipt = fixture.receipt.clone();
+        receipt.block_hash = header.block_hash();
+        receipt.tx_path = Base64(noted.proof(0).unwrap());
+        assert_eq!(
+            verify_tx_receipt(&receipt, &header),
+            Err(TxReceiptError::RangeWidthMismatch {
+                expected: fixture.receipt.data_size,
+                actual: fixture.receipt.data_size + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn changed_bytes_and_wrong_range_proof_fail() {
+        let fixture = fixture(32, None);
+        let mut changed_bytes = fixture.receipt.clone();
+        changed_bytes.bytes.as_mut().unwrap().0[0] ^= 1;
+        assert!(matches!(
+            verify_tx_receipt(&changed_bytes, &fixture.header),
+            Err(TxReceiptError::InvalidDataProof(_))
+        ));
+
+        let mut changed_proof = fixture.receipt.clone();
+        changed_proof.range_proof.as_mut().unwrap().0[0] ^= 1;
+        assert!(matches!(
+            verify_tx_receipt(&changed_proof, &fixture.header),
+            Err(TxReceiptError::InvalidDataProof(_))
+        ));
+    }
+
+    #[test]
+    fn proved_bytes_must_cover_prefix() {
+        let fixture = fixture(5_000, None);
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &fixture.header),
+            Err(TxReceiptError::PrefixTooShort {
+                prefix_size: 5_000,
+                covered: TX_RECEIPT_GEOMETRY.segment_size(),
+            })
+        );
+    }
+
+    #[test]
+    fn prefix_hash_must_match_when_prefix_is_not_empty() {
+        let fixture = fixture(32, Some(H256::repeat_byte(9)));
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &fixture.header),
+            Err(TxReceiptError::PrefixHashMismatch)
+        );
+    }
+
+    #[test]
+    fn empty_prefix_skips_prefix_hash_and_data_proof() {
+        let mut fixture = fixture(0, Some(H256::repeat_byte(9)));
+        fixture.receipt.bytes = None;
+        fixture.receipt.range_proof = None;
+        let verified = verify_tx_receipt(&fixture.receipt, &fixture.header).unwrap();
+        assert!(verified.prefix_bytes.is_empty());
+        assert!(verified.covered_bytes.is_empty());
+    }
+
+    #[test]
+    fn missing_or_unpaired_data_proof_fails() {
+        let fixture = fixture(32, None);
+        let mut missing = fixture.receipt.clone();
+        missing.bytes = None;
+        missing.range_proof = None;
+        assert_eq!(
+            verify_tx_receipt(&missing, &fixture.header),
+            Err(TxReceiptError::MissingPrefixBytes { prefix_size: 32 })
+        );
+        let mut unpaired = fixture.receipt.clone();
+        unpaired.range_proof = None;
+        assert_eq!(
+            verify_tx_receipt(&unpaired, &fixture.header),
+            Err(TxReceiptError::IncompleteDataProof)
+        );
+    }
+
+    #[test]
+    fn receipt_json_uses_base58_hashes_base64_bytes_and_string_sizes() {
+        let fixture = fixture(32, None);
+        let json = serde_json::to_value(&fixture.receipt).unwrap();
+        assert!(json["blockHash"].is_string());
+        assert!(json["dataRoot"].is_string());
+        assert!(json["txPath"].is_string());
+        assert!(json["bytes"].is_string());
+        assert!(json["rangeProof"].is_string());
+        assert_eq!(json["dataSize"], fixture.receipt.data_size.to_string());
+        assert_eq!(json["prefixSize"], "32");
+    }
+}

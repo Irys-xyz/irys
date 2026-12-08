@@ -23,7 +23,8 @@ use irys_data_tree::VerifyError;
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
 pub use irys_data_tree::{
-    Geometry, NodeHash, NotedError, NotedPath, NotedTree, validate_noted_path,
+    DataCommitment as RawDataCommitment, Geometry, NodeHash, NotedError, NotedPath, NotedTree,
+    segment_range_proof_from_chunk_proofs, validate_noted_path,
 };
 use reth_codecs::Compact;
 #[cfg(feature = "db")]

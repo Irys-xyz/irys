@@ -78,3 +78,62 @@ against its claimed ledger root before the node serves its data-tree root.
 The gateway vectors are in
 `crates/types/vectors/tx_root_noted.json`. A unit test generates the same JSON
 values and compares them with the file.
+
+## Transaction receipt
+
+A `TxReceipt` proves that one data transaction is in one data ledger of one
+block. The verifier needs the receipt and the block header. It does not need a
+transaction header. It does not check a transaction signature.
+
+The receipt has these fields:
+
+- `blockHash`: The base58 block hash.
+- `ledgerId`: The numeric data ledger ID.
+- `txId`: The base58 transaction ID.
+- `dataRoot`: The base58 data-tree root.
+- `dataSize`: The raw data size as a decimal JSON string.
+- `prefixHash`: The base58 SHA-256 prefix hash.
+- `prefixSize`: The prefix size as a decimal JSON string.
+- `metadataFormat`: The metadata format as a JSON number.
+- `txPath`: The base64url noted-tree proof.
+- `bytes`: The optional base64url bytes from data offset 0.
+- `rangeProof`: The optional base64url segment range proof for `bytes`.
+
+`bytes` and `rangeProof` are both present or both absent. They are absent when
+the requested length and `prefixSize` are both 0. The proof format proves
+complete segments. Thus, the covered byte count can be larger than the
+requested minimum. It is smaller than the requested minimum plus one segment.
+The last data segment can be short.
+
+The verifier does these steps in this order:
+
+1. Check the block-header signature. Check that `blockHash` equals the header
+   block hash. The caller must also check that the header is on a chain that
+   the caller trusts. Receipt verification does not check chain membership.
+2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
+   `txIds`. The position is `leaf_index`. The list length is `leaf_count`.
+3. Call `validate_noted_path(tx_root, leaf_index, leaf_count, txPath)`. Require
+   the opened value to equal the transaction-root leaf from the receipt fields.
+   Require `end - start == dataSize`. Keep the proved ledger range
+   `[start, end)`.
+4. If `bytes` is present, compute
+   `data_commitment(Geometry::MAINNET, dataRoot, dataSize)`. Mainnet and testnet
+   use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
+   `verify_segment_range` with `first_segment = 0`. Require the covered byte
+   count to be at least `prefixSize`.
+5. If `prefixSize > 0`, require
+   `SHA-256(bytes[0..prefixSize]) == prefixHash`. If `prefixSize == 0`, do not
+   check `prefixHash`.
+
+The result contains all bound leaf fields, the proved ledger range, the prefix
+bytes, and all covered bytes.
+
+The node builds `txPath` again from the transaction headers in the selected
+block ledger. It checks the new root against the signed block header. For the
+data proof, it reads the unpacked covered chunks from storage modules or the
+chunk cache. It uses each stored chunk proof. The
+`segment_range_proof_from_chunk_proofs` helper selects the outside siblings
+from the first and last chunk proofs. It builds the in-chunk boundary hashes
+from the first and last chunk bytes. The helper output is byte-for-byte equal
+to `DataTree::segment_range_proof`. The node returns `404` if a required chunk
+is not stored.
