@@ -1117,8 +1117,10 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
             // Expect txs that were mined in both c2 (non canonical) and c4 (now canonical)
             // The reason for them being in the 4th block, is that peer C sees them as non canon when it re-orgs after receiving B2 and B3. Therefore then returns as eligible txs
             // To reiterate. These were previously mined in non canon block C2. They were then mined again in canon block C4
-            // The tx appears in the Submit ledger of block 4 and already has valid
-            // ingress proofs, so the producer promotes it in the same block.
+            // The tx appears in the Submit ledger of block 4 but is not promoted
+            // there. An ingress proof is bound to one tx, and a node signs one only
+            // for a tx in a Submit block of its canonical chain; C2 left that chain,
+            // so node C signs after block 4 and promotes in block 5.
             assert_eq!(
                 sorted_data_txs_at(node, block4_height, DataLedger::Submit).await?,
                 peer_c_submit_txs
@@ -1126,7 +1128,7 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
 
             assert_eq!(
                 sorted_data_txs_at(node, block4_height, DataLedger::Publish).await?,
-                peer_c_submit_txs
+                vec![]
             );
         }
 
@@ -1182,8 +1184,50 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
                 .await,
             signer_c_starting_balance + c_block4.reward_amount
                 - peer_c_b2_submit_tx.header.total_cost()
+                + peer_c_block_producer_reward,
+        );
+
+        // Block 5 promotes peer C's tx with node C's own proof.
+        node_c
+            .wait_for_ingress_proofs_no_mining(vec![peer_c_b2_submit_tx.header.id], seconds_to_wait)
+            .await?;
+        let c_block5 = node_c.mine_block().await?;
+        for node in [&node_a, &node_b, &node_c] {
+            node.wait_for_block_at_height(c_block5.height, seconds_to_wait)
+                .await?;
+            assert_eq!(
+                sorted_data_txs_at(node, c_block5.height, DataLedger::Publish).await?,
+                peer_c_submit_txs
+            );
+        }
+        node_a
+            .wait_for_evm_block(c_block5.evm_block_hash, seconds_to_wait)
+            .await?;
+        // Node B holds the same bytes and can sign a proof for this tx too; the
+        // credited proof's signer gets the ingress proof reward.
+        let c_block5_proofs = c_block5.data_ledgers[DataLedger::Publish]
+            .proofs
+            .as_ref()
+            .expect("block 5 carries the promotion proof");
+        assert_eq!(c_block5_proofs.len(), 1);
+        let proof_signer = c_block5_proofs[0].recover_signer()?;
+        assert!(
+            [b_signer.address(), c_signer.address()].contains(&proof_signer),
+            "unexpected proof signer {proof_signer}"
+        );
+        let c_proof_reward = if proof_signer == c_signer.address() {
+            peer_c_publish_charges.ingress_proof_reward
+        } else {
+            U256::zero()
+        };
+        assert_eq!(
+            node_a
+                .get_balance(c_signer.address(), c_block5.evm_block_hash)
+                .await,
+            signer_c_starting_balance + c_block4.reward_amount + c_block5.reward_amount
+                - peer_c_b2_submit_tx.header.total_cost()
                 + peer_c_block_producer_reward
-                + peer_c_publish_charges.ingress_proof_reward,
+                + c_proof_reward,
         );
     }
 
