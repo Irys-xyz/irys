@@ -862,8 +862,8 @@ impl ChunkIngressServiceInner {
                 CriticalChunkIngressError::DatabaseError
             })?;
 
-        let (data_size, data_size_confirmed) = match cached_data_root {
-            Some(cdr) => (Some(cdr.data_size), cdr.data_size_confirmed),
+        let (data_size, data_size_confirmed, storage_module_placement) = match cached_data_root {
+            Some(cdr) => (Some(cdr.data_size), cdr.data_size_confirmed, false),
             None => {
                 debug!(
                     chunk.data_root = ?chunk.data_root,
@@ -907,7 +907,7 @@ impl ChunkIngressServiceInner {
 
                 match select_data_size_from_storage_modules(sm_data_sizes) {
                     Some(selected) if selected.is_from_publish_ledger => {
-                        (Some(selected.data_size), true)
+                        (Some(selected.data_size), true, true)
                     }
                     Some(selected) => {
                         // Submit ledger data needs verification
@@ -916,9 +916,13 @@ impl ChunkIngressServiceInner {
                             chunk.data_root,
                             selected.data_size,
                         );
-                        (Some(selected.data_size), confirmed)
+                        (Some(selected.data_size), confirmed, true)
                     }
-                    None => self.cached_data_size_after_scan(chunk.as_ref())?,
+                    None => {
+                        let (data_size, confirmed) =
+                            self.cached_data_size_after_scan(chunk.as_ref())?;
+                        (data_size, confirmed, false)
+                    }
                 }
             }
         };
@@ -1121,6 +1125,10 @@ impl ChunkIngressServiceInner {
                 );
                 record_flush_failure();
                 return Err(CriticalChunkIngressError::DatabaseError.into());
+            }
+            Ok(CacheChunkOutcome::DataRootGone) if storage_module_placement => {
+                // The module index supplied the placement and data size, so
+                // this body can still be written without a cache root.
             }
             Ok(CacheChunkOutcome::DataRootGone) => {
                 // The cache transaction observed the same state as a chunk
@@ -2808,6 +2816,51 @@ mod tests {
                 Ok(())
             })
             .expect("read cache");
+    }
+
+    #[tokio::test]
+    async fn chunk_indexed_only_in_a_storage_module_is_written_without_parking() {
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-module-only-root")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![7_u8; 32]);
+        let module = indexed_module(&inner.config, &[&chunk]);
+        inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
+            std::sync::RwLock::new(vec![Arc::clone(&module)]),
+        ));
+        inner.chunk_data_writer = super::super::chunk_data_writer::ChunkDataWriter::spawn(
+            inner.irys_db.clone(),
+            inner.config.irys_signer().address(),
+            8,
+            &tokio::runtime::Handle::current(),
+        );
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("the storage-module placement remains writable without a cache root");
+
+        module
+            .force_sync_pending_chunks()
+            .expect("sync module write");
+        assert!(module.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        assert!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&chunk.data_root)
+                .is_none(),
+            "a known storage-module placement must not be parked"
+        );
     }
 
     #[tokio::test]
