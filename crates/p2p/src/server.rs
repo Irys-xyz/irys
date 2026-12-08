@@ -296,6 +296,20 @@ where
                 )));
             }
 
+            if peer.mining_address != miner_address {
+                warn!(
+                    peer_id = %peer_id,
+                    stored_miner_address = %peer.mining_address,
+                    received_miner_address = %miner_address,
+                    "Miner address mismatch - peer may have changed their mining address, requires handshake"
+                );
+                return Err(HttpResponse::Ok().json(rejected_v2_json(
+                    RejectionReason::HandshakeRequired(Some(
+                        HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
+                    )),
+                )));
+            }
+
             Ok(peer)
         } else {
             debug!(
@@ -2403,6 +2417,68 @@ mod tests {
         };
         peer_list.add_or_update_peer(test_peer, true);
         (miner, peer_list, temp_dir, cache_dir)
+    }
+
+    #[actix_web::test]
+    async fn check_peer_v2_rejects_a_mismatched_miner_without_mutating_that_peer() {
+        let (miner_a, peer_list, _dir, _cache_dir) = setup_peer_list();
+        let peer_a = peer_list.peer_by_mining_address(&miner_a).expect("peer A");
+        let miner_b = IrysAddress::new([2_u8; 20]);
+        let score_b = PeerScore::INITIAL - 7;
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: IrysPeerId::from([3_u8; 20]),
+                mining_address: miner_b,
+                address: PeerAddress {
+                    gossip: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9010)),
+                    api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9011)),
+                    execution: RethPeerInfo::default(),
+                },
+                reputation_score: PeerScore::new(score_b),
+                is_online: false,
+                protocol_version: ProtocolVersion::V2,
+                ..Default::default()
+            },
+            true,
+        );
+        let request = actix_web::test::TestRequest::default()
+            .peer_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9020)))
+            .to_http_request();
+
+        let rejection = GossipServer::<MempoolStub, BlockDiscoveryStub>::check_peer_v2(
+            &peer_list,
+            &request,
+            peer_a.peer_id,
+            miner_b,
+        )
+        .expect_err("peer A cannot authenticate peer B's mining address");
+        let body = actix_web::body::to_bytes(rejection.into_body())
+            .await
+            .expect("rejection body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("rejection json"),
+            serde_json::json!({
+                "Rejected": {
+                    "HandshakeRequired": "RequestOriginDoesNotMatchExpected"
+                }
+            })
+        );
+        let peer_b = peer_list
+            .peer_by_mining_address(&miner_b)
+            .expect("peer B remains registered");
+        assert_eq!(peer_b.reputation_score.get(), score_b);
+        assert!(!peer_b.is_online);
+
+        assert!(
+            GossipServer::<MempoolStub, BlockDiscoveryStub>::check_peer_v2(
+                &peer_list,
+                &request,
+                peer_a.peer_id,
+                miner_a,
+            )
+            .is_ok(),
+            "matching peer and mining identities remain accepted"
+        );
     }
 
     #[test]
