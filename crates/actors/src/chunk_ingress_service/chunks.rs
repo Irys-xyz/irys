@@ -166,8 +166,8 @@ pub fn select_data_size_from_storage_modules(
 enum ModuleWrites {
     /// Written, skipped, or not assigned to any module.
     Settled,
-    /// Not fully settled: another write still occupies every placement, or a
-    /// module could not be checked. A later sender retry must reach placement.
+    /// Another write still occupies every placement. A later sender retry
+    /// must reach placement if that write fails.
     InFlight,
 }
 
@@ -325,7 +325,9 @@ async fn write_chunk_to_assigned_modules(
         ));
     }
     if skipped_any {
-        return Ok(ModuleWrites::InFlight);
+        // Keep healthy writes, but use the established local-retry signal so
+        // the skipped placement is checked again without penalizing a peer.
+        return Err(AdvisoryChunkIngressError::Overloaded.into());
     }
     if !wrote_any && in_flight {
         // Another write already queued this placement, and the body is in
@@ -420,7 +422,9 @@ fn enqueue_chunk_to_assigned_modules(
         ));
     }
     if skipped_any {
-        return Ok(ModuleWrites::InFlight);
+        // Keep healthy enqueues, but do not let the skipped placement look
+        // settled to the sender.
+        return Err(AdvisoryChunkIngressError::Overloaded.into());
     }
     if !queued_any && in_flight {
         debug!(
@@ -4230,11 +4234,16 @@ mod tests {
         let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
         failed.fail_data_root_index_reads(true);
 
-        let writes =
+        let result =
             write_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk)
-                .await?;
+                .await;
 
-        assert_eq!(writes, ModuleWrites::InFlight);
+        assert!(matches!(
+            result,
+            Err(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::Overloaded
+            ))
+        ));
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
@@ -4262,10 +4271,63 @@ mod tests {
         let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
         failed.fail_data_root_index_reads(true);
 
-        let writes = enqueue_chunk_to_assigned_modules(&[failed, Arc::clone(&healthy)], &chunk)?;
+        let result = enqueue_chunk_to_assigned_modules(&[failed, Arc::clone(&healthy)], &chunk);
 
-        assert_eq!(writes, ModuleWrites::InFlight);
+        assert!(matches!(
+            result,
+            Err(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::Overloaded
+            ))
+        ));
         assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingress_retries_a_skipped_module_after_writing_a_healthy_module() -> eyre::Result<()> {
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-partial-module-lookup")
+            .build();
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-partial-module-lookup-failed")
+            .build();
+        let chunk = valid_single_chunk(vec![8_u8; 32]);
+        let (mut inner, _receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
+        let (failed_inner, _receivers) = test_ingress_inner(&failed_tmp, 8, 8);
+        let failed = indexed_module(&failed_inner.config, &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
+                failed,
+                Arc::clone(&healthy),
+            ])));
+
+        let result = inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::Overloaded
+            ))
+        ));
+        healthy.force_sync_pending_chunks()?;
+        assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![healthy])));
+        inner
+            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
+            .await
+            .expect("a normal settled module write remains successful");
         Ok(())
     }
 
