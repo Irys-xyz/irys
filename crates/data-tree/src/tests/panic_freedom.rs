@@ -14,7 +14,8 @@ use crate::geometry::Geometry;
 use crate::hash::ingress_range_witness;
 use crate::types::IngressRoot;
 use crate::verify::{
-    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment, verify_size,
+    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
+    verify_segment_range, verify_size,
 };
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
@@ -181,6 +182,22 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     assert!(
         ingress_segment.is_err(),
         "verify_ingress_segment accepted an unrelated commitment and ingress root"
+    );
+    let first_segment = u64::from(input.chunk_index)
+        .checked_mul(u64::from(geometry.segments_per_chunk()))
+        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
+        .unwrap_or(u64::MAX);
+    let range = verify_segment_range(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        first_segment,
+        &input.bytes,
+        &input.proof,
+    );
+    assert!(
+        range.is_err(),
+        "verify_segment_range accepted a commitment that was not built from these bytes"
     );
     let size = verify_size(
         &geometry,

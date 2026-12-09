@@ -232,7 +232,8 @@ pub(crate) struct ChunkIngressServiceInner {
     /// It still verifies the body before it replaces a missing parked copy.
     /// The key can outlive the parked chunk.
     /// A header can drain the copy, or the pending map can remove it.
-    /// Fetched chunks do not read or write this cache.
+    /// Fetched chunks do not read this cache. They can add a key after a
+    /// placement write succeeds.
     /// This cache is separate from `recent_valid_chunks`.
     /// Therefore, a later cache row still sends the chunk through the cached path.
     pub(crate) recent_placed_chunks: tokio::sync::RwLock<LruCache<ChunkKey, ()>>,

@@ -17,6 +17,7 @@ use crate::hash::{
     node, size_witness,
 };
 use crate::ingress::{signer_chunk_root, signer_empty_table};
+use crate::range::{range_proof_hash_count, segment_range_byte_len, validate_segment_range};
 use crate::shape::{climb, depth};
 use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
 
@@ -329,6 +330,105 @@ pub fn verify_ingress_segment(
     )
 }
 
+/// Check a non-empty run of global segment indexes (spec §5, §6).
+///
+/// `bytes` is the concatenation of the covered segments at their exact lengths.
+/// The verifier derives `segment_count` from `bytes.len()`: it rounds that
+/// length up by `segment_size`, then requires the exact byte length of the
+/// derived range. Thus, `bytes` must end exactly at that range boundary.
+///
+/// Proof hashes are the in-chunk boundary siblings for each covered chunk in
+/// chunk order, then the chunk-tree boundary siblings, then the size witness.
+/// At each level the left boundary comes before the right boundary. For one
+/// segment these are exactly the hashes in [`verify_segment`]'s proof.
+pub fn verify_segment_range(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    first_segment: u64,
+    bytes: &[u8],
+    proof: &[u8],
+) -> Result<(), VerifyError> {
+    let actual = u64::try_from(bytes.len()).expect("byte length fits u64");
+    let segment_count = if actual == 0 {
+        0
+    } else {
+        actual.div_ceil(geometry.segment_size())
+    };
+    let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
+    let expected_bytes = segment_range_byte_len(geometry, data_size, range);
+    if actual != expected_bytes {
+        return Err(VerifyError::InvalidSegmentRangeLength {
+            expected: expected_bytes,
+            actual,
+        });
+    }
+    let chunk_count = geometry.chunk_count(data_size)?;
+    let hash_count = range_proof_hash_count(geometry, chunk_count, range).unwrap_or(usize::MAX);
+    let expected_proof = hash_count.saturating_mul(HASH_SIZE);
+    if proof.len() != expected_proof {
+        return Err(VerifyError::InvalidProofLength {
+            expected: expected_proof,
+            actual: proof.len(),
+        });
+    }
+    let siblings = require_size_witness(geometry, proof, data_size)?;
+    let mut cursor = ProofCursor::new(siblings);
+    let mut byte_offset = 0_usize;
+    let mut chunk_roots = Vec::new();
+
+    for chunk_index in range.first_chunk(geometry)..=range.last_chunk(geometry) {
+        let (local_start, local_end) = range.in_chunk(geometry, chunk_index);
+        let segment_capacity = usize::try_from(local_end - local_start)
+            .expect("covered segments in one chunk fit usize");
+        let mut nodes = Vec::with_capacity(segment_capacity);
+        for segment_index in local_start..local_end {
+            let length = geometry.segment_len(data_size, chunk_index, segment_index)?;
+            debug_assert!(length >= 1, "range validation excludes empty segments");
+            let length = usize::try_from(length).expect("a segment slice length fits usize");
+            let end = byte_offset
+                .checked_add(length)
+                .expect("validated range byte offset fits usize");
+            let segment = bytes
+                .get(byte_offset..end)
+                .expect("validated bytes contain every derived segment");
+            nodes.push(leaf(segment));
+            byte_offset = end;
+        }
+        let chunk_length = geometry.chunk_len(data_size, chunk_index)?;
+        let data_segments = u32::try_from(chunk_length.div_ceil(geometry.segment_size()))
+            .expect("data segments are at most segments_per_chunk");
+        let root = climb_interval(
+            nodes,
+            local_start,
+            local_end,
+            geometry.segments_per_chunk(),
+            Some(data_segments),
+            &mut cursor,
+        )?;
+        chunk_roots.push(chunk_leaf(chunk_index, &root));
+    }
+    debug_assert_eq!(byte_offset, bytes.len());
+
+    let first_chunk = range.first_chunk(geometry);
+    let chunk_end = range
+        .last_chunk(geometry)
+        .checked_add(1)
+        .ok_or(VerifyError::CommitmentMismatch)?;
+    let root = climb_interval(
+        chunk_roots,
+        first_chunk,
+        chunk_end,
+        chunk_count,
+        None,
+        &mut cursor,
+    )?;
+    if !cursor.is_empty() {
+        return Err(VerifyError::CommitmentMismatch);
+    }
+    commitment_matches(geometry, commitment, root, data_size)
+}
+
 /// `node(data_tree_root, size_witness(G, n)) == commitment` (spec §5).
 ///
 /// `n` is `data_size`. The geometry is the one the caller is checking under.
@@ -485,4 +585,106 @@ fn verify_ingress_climb(
 fn proof_byte_length(hash_count: u32) -> usize {
     // `32 × (depth(c, C) + 1)` or `32 × (h + depth(c, C) + 1)` (spec §5).
     usize::try_from(hash_count).expect("hash count fits usize") * HASH_SIZE
+}
+
+struct ProofCursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> ProofCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn next_hash(&mut self) -> Result<NodeHash, VerifyError> {
+        let end = self
+            .offset
+            .checked_add(HASH_SIZE)
+            .ok_or(VerifyError::CommitmentMismatch)?;
+        let hash = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or(VerifyError::CommitmentMismatch)?;
+        self.offset = end;
+        let hash =
+            <[u8; HASH_SIZE]>::try_from(hash).map_err(|_| VerifyError::CommitmentMismatch)?;
+        Ok(NodeHash::from(hash))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.offset == self.bytes.len()
+    }
+}
+
+/// Rebuild one consecutive interval in a pair-and-carry tree.
+///
+/// When `data_segments` is set, the tree is an in-chunk perfect tree and a
+/// supplied boundary subtree that is fully past the data is pinned to
+/// `empty(level)` (spec §5).
+fn climb_interval(
+    mut nodes: Vec<NodeHash>,
+    mut start: u32,
+    mut end: u32,
+    mut width: u32,
+    data_segments: Option<u32>,
+    proof: &mut ProofCursor<'_>,
+) -> Result<NodeHash, VerifyError> {
+    let mut level = 0_u32;
+    while width > 1 {
+        if start & 1 == 1 {
+            let sibling_index = start - 1;
+            let sibling = checked_boundary_hash(proof, sibling_index, level, data_segments)?;
+            let mut expanded = Vec::with_capacity(nodes.len() + 1);
+            expanded.push(sibling);
+            expanded.extend(nodes);
+            nodes = expanded;
+            start -= 1;
+        }
+        if end & 1 == 1 && end < width {
+            let sibling = checked_boundary_hash(proof, end, level, data_segments)?;
+            nodes.push(sibling);
+            end += 1;
+        }
+
+        let mut parents = Vec::with_capacity(nodes.len().div_ceil(2));
+        let mut pairs = nodes.chunks_exact(2);
+        for pair in &mut pairs {
+            parents.push(node(&pair[0], &pair[1]));
+        }
+        if let Some(carried) = pairs.remainder().first() {
+            parents.push(*carried);
+        }
+        nodes = parents;
+        start >>= 1;
+        end = end.div_ceil(2);
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    if nodes.len() == 1 {
+        Ok(nodes[0])
+    } else {
+        Err(VerifyError::CommitmentMismatch)
+    }
+}
+
+fn checked_boundary_hash(
+    proof: &mut ProofCursor<'_>,
+    node_index: u32,
+    level: u32,
+    data_segments: Option<u32>,
+) -> Result<NodeHash, VerifyError> {
+    let sibling = proof.next_hash()?;
+    if let Some(data_segments) = data_segments {
+        let subtree_start = node_index
+            .checked_shl(level)
+            .ok_or(VerifyError::CommitmentMismatch)?;
+        if subtree_start >= data_segments {
+            let height = SubtreeHeight::new(level).ok_or(VerifyError::CommitmentMismatch)?;
+            if sibling != empty(height) {
+                return Err(VerifyError::CommitmentMismatch);
+            }
+        }
+    }
+    Ok(sibling)
 }

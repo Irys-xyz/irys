@@ -1,0 +1,73 @@
+{
+  "description": "Segment range proofs (spec §5, §10). Testing geometry, mod251, data_size 117. Proof hashes are in-chunk boundary siblings for each covered chunk, then chunk-tree boundary siblings, then size_witness. At each level, the left boundary is first. Cases cover one segment, one chunk, multiple chunks, a chunk boundary, the first and last segments, a partial last segment, and the whole data.",
+  "geometry": {
+    "chunk_size": 32,
+    "segments_per_chunk": 4,
+    "max_data_tx_chunks": 20971520
+  },
+  "cases": [
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 0,
+      "segment_count": 1,
+      "byte_length": 8,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "3682213b734464998683960f225fe5985a0feef2f693f0f507168debb9d9d6b889aad7f309adaea2836641a96e1c9f0049d9a7967c30a6efc7e1a05d67f587f53aa18a228d2f3451956e247241308405d67fb04d8c590970eee71a6b0c7f9e9848af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 1,
+      "segment_count": 2,
+      "byte_length": 16,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "26d7dcdb54e4b5b32f7ea3bbe360927b0776ca475389591a8d5a47f4a4abdedabb0b582d2d0d1ba44b54d04436c4fdc72ac54ca9f9e72f66888c223cd3bd8e973aa18a228d2f3451956e247241308405d67fb04d8c590970eee71a6b0c7f9e9848af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 3,
+      "segment_count": 2,
+      "byte_length": 16,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "43f8fbb97a739fb6a6ac7d43602980e8e97ffeaefea8a32798c61bfc80c41e30da755e2df013ea7fb7f25d69fdbaa23944aee2693ef562df59196dcb4a1159ea37264afcdf562040c974eb8bb4d434c1ec19545e664edac438de4276123735cc6414474e4bb7a4a38fdef0c6fbc15528e4624d788df3d85594cef173f093943448af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 4,
+      "segment_count": 4,
+      "byte_length": 32,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0d48af54da8e6fe70021c7818d5e2f51233b23ba7eae84e63f695caa07d0f93957fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 2,
+      "segment_count": 10,
+      "byte_length": 80,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "da755e2df013ea7fb7f25d69fdbaa23944aee2693ef562df59196dcb4a1159eaf0907263dcdf844fcfe712c83780772926f1ab2663de0879b180d2ef492bdbf7fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 14,
+      "segment_count": 1,
+      "byte_length": 5,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dae5f5ffeeff9ea1c5559a6a40967f1536de441cd79f2f2bd5c3475d4a2ad2796fbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e399fa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 117,
+      "first_segment": 0,
+      "segment_count": 15,
+      "byte_length": 117,
+      "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
+      "proof": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dfa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    }
+  ]
+}

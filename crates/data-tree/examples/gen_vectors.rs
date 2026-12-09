@@ -4,7 +4,7 @@
 //! names `mod251` (`b[i] = i mod 251`) or `zeros`, and the byte length.
 //!
 //! Groups: primitives, ingress roots, mainnet roots, testing roots, chunk
-//! proofs, segment proofs, multi-segment proofs (option B, spec §5 and §11 Q2),
+//! proofs, segment proofs, segment range proofs, multi-segment proofs (option B, spec §5 and §11 Q2),
 //! and negative cases.
 //!
 //! Run: `cargo run -p irys-data-tree --example gen_vectors -- <out_dir>`.
@@ -18,6 +18,7 @@ use irys_data_tree::{
     DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash,
     SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
     depth, empty, ingress_range_witness, leaf, node, size_witness, verify_chunk, verify_segment,
+    verify_segment_range,
 };
 use serde::Serialize;
 
@@ -132,6 +133,14 @@ const SEGMENT_PROOFS_DESCRIPTION: &str = concat!(
     "computed from data_size (spec §5, §9). Every honest upload here has that case."
 );
 
+const SEGMENT_RANGE_PROOFS_DESCRIPTION: &str = concat!(
+    "Segment range proofs (spec §5, §10). Testing geometry, mod251, data_size 117. ",
+    "Proof hashes are in-chunk boundary siblings for each covered chunk, then chunk-tree ",
+    "boundary siblings, then size_witness. At each level, the left boundary is first. ",
+    "Cases cover one segment, one chunk, multiple chunks, a chunk boundary, the first and ",
+    "last segments, a partial last segment, and the whole data."
+);
+
 const MULTI_SEGMENT_DESCRIPTION: &str = concat!(
     "Multi-segment proofs, option B (spec §5, §10, §11 Q2). ",
     "Each segment stores its h in-chunk siblings, level 0 first. ",
@@ -234,6 +243,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         &out_dir,
         "segment_proofs.json",
         &group(SEGMENT_PROOFS_DESCRIPTION, None, segment_proofs),
+    )?;
+    write_group(
+        &out_dir,
+        "segment_range_proofs.json",
+        &group(
+            SEGMENT_RANGE_PROOFS_DESCRIPTION,
+            Some(Geometry::TESTING.into()),
+            segment_range_proof_cases(),
+        ),
     )?;
     let multi_segment = multi_segment_cases();
     write_group(
@@ -705,6 +723,55 @@ fn segment_proof_cases() -> Vec<SegmentProofCase> {
     // spec §5: segments 0 and 1 verify under the malicious commitment.
     cases.extend(mixed_leaf_accept_cases());
     cases
+}
+
+fn segment_range_proof_cases() -> Vec<SegmentRangeProofCase> {
+    let geometry = Geometry::TESTING;
+    let data_size = 117_u64;
+    let (data, tree) = build_upload(geometry, MOD251, data_size);
+    let commitment = tree.data_commitment();
+    [(0, 1), (1, 2), (3, 2), (4, 4), (2, 10), (14, 1), (0, 15)]
+        .into_iter()
+        .map(|(first_segment, segment_count)| {
+            let start = usize::try_from(first_segment * geometry.segment_size()).unwrap();
+            let end = usize::try_from((first_segment + segment_count) * geometry.segment_size())
+                .unwrap()
+                .min(data.len());
+            let bytes = &data[start..end];
+            let per_chunk = u64::from(geometry.segments_per_chunk());
+            let first_chunk = u32::try_from(first_segment / per_chunk).unwrap();
+            let last_chunk =
+                u32::try_from((first_segment + segment_count - 1) / per_chunk).unwrap();
+            let first_chunk_bytes = chunk_slice(&geometry, &data, data_size, first_chunk);
+            let last_chunk_bytes = chunk_slice(&geometry, &data, data_size, last_chunk);
+            let proof = tree
+                .segment_range_proof(
+                    first_segment,
+                    segment_count,
+                    first_chunk_bytes,
+                    last_chunk_bytes,
+                )
+                .unwrap();
+            verify_segment_range(
+                &geometry,
+                &commitment,
+                data_size,
+                first_segment,
+                bytes,
+                &proof,
+            )
+            .unwrap();
+            SegmentRangeProofCase {
+                pattern: MOD251,
+                data_size,
+                first_segment,
+                segment_count,
+                byte_length: u64::try_from(bytes.len()).unwrap(),
+                data_commitment: hex_of(commitment.as_bytes()),
+                proof: hex_of(&proof),
+            }
+        })
+        .collect()
 }
 
 fn push_every_segment(cases: &mut Vec<SegmentProofCase>, geometry: Geometry, chunk_count: u32) {
@@ -2729,8 +2796,10 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::Size(SizeError::ChunkIndexOutOfRange { .. }) => "ChunkIndexOutOfRange",
         VerifyError::Size(SizeError::SegmentIndexOutOfRange { .. }) => "SegmentIndexOutOfRange",
         VerifyError::Size(SizeError::ChunkRangeOutOfRange { .. }) => "ChunkRangeOutOfRange",
+        VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }) => "SegmentRangeOutOfRange",
         VerifyError::InvalidChunkLength { .. } => "InvalidChunkLength",
         VerifyError::InvalidSegmentLength { .. } => "InvalidSegmentLength",
+        VerifyError::InvalidSegmentRangeLength { .. } => "InvalidSegmentRangeLength",
         VerifyError::InvalidProofLength { .. } => "InvalidProofLength",
         VerifyError::SizeWitnessMismatch => "SizeWitnessMismatch",
         VerifyError::CommitmentMismatch => "CommitmentMismatch",
@@ -2862,6 +2931,17 @@ struct SegmentProofCase {
     /// Honest segment proofs omit it (spec §5).
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced_leaf: Option<ReplacedLeaf>,
+}
+
+#[derive(Serialize)]
+struct SegmentRangeProofCase {
+    pattern: &'static str,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    byte_length: u64,
+    data_commitment: String,
+    proof: String,
 }
 
 #[derive(Serialize)]

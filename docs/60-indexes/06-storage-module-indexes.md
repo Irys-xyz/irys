@@ -504,37 +504,12 @@ A 4.1.x node reads `rocks/` when its config sets
 `database.submodule_index = "rocksdb"`. Add that key and start the 4.1.x
 node. Leave `db.migrated/` in place: 4.1.x does not read it.
 
-To roll back to the MDBX engine of 4.1.x instead, build a new MDBX index
-from `rocks/` as below.
+## Rollback to MDBX schema v2 is unavailable
 
-## Rollback to MDBX schema v2
-
-This rolls a node back to the MDBX engine of a 4.1.x release.
-Release 4.0.x cannot read it. Stop the node. `rocks-to-mdbx` rebuilds the
-tx paths by derivation. `db.migrated/` does not have the writes made
-after the move, so do not use it as the rollback index.
-
-```sh
-submodule-index-convert rocks-to-mdbx \
-  --consensus-db <node>/.irys/irys_consensus_data \
-  --ledger <id> --slot <slot> \
-  --config <node>/config.toml \
-  <submodule>/rocks <new-db-dir>
-submodule-index-convert verify --rollback \
-  --consensus-db <node>/.irys/irys_consensus_data \
-  --ledger <id> --slot <slot> \
-  --config <node>/config.toml \
-  <new-db-dir> <submodule>/rocks
-```
-
-`--rollback` is required here: MDBX has no checksum column, so the
-checksums the node wrote on RocksDB are reported as `dropped_checksums`,
-not as mismatches. After verify passes, put `<new-db-dir>` at `db/`. Move
-`rocks/` and `db.migrated/` out of the submodule directory (for example,
-rename `rocks/` to `rocks.retired`). The 4.1.x open refuses MDBX when
-`rocks/SCHEMA` or `rocks/CURRENT` is a file. Set
-`database.submodule_index` to `mdbx` or delete the key, then start the
-4.1.x node.
+You cannot use `rocks-to-mdbx` to roll back to the MDBX engine of 4.1.x.
+The converter writes MDBX schema v3. A 4.1.x node reads MDBX schema v2 only
+and cannot read the converter output. Use the RocksDB rollback procedure
+above.
 
 ## Corrupt intervals.json
 
