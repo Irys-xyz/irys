@@ -1182,13 +1182,22 @@ impl ChunkIngressServiceInner {
             })?;
 
         // Early return if we have a valid existing local proof
-        if existing_local_proof.is_some() {
-            self.ingress_proof_generation_state.clear_retries(data_root);
-            info!(
-                "Local ingress proof already exists and is valid for data root {}",
-                &data_root
+        if let Some(existing) = existing_local_proof {
+            if !self
+                .ingress_proof_generation_state
+                .is_stale_proof(data_root, existing.proof.id())
+            {
+                self.ingress_proof_generation_state.clear_retries(data_root);
+                info!(
+                    "Local ingress proof already exists and is valid for data root {}",
+                    &data_root
+                );
+                return Ok(());
+            }
+            debug!(
+                proof.data_root = ?data_root,
+                "Existing local ingress proof failed rollback after tip advance; regenerating"
             );
-            return Ok(());
         }
 
         // `complete_ingress_leaves` uses a dup-count only as a cheap prefilter,
