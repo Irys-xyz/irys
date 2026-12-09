@@ -355,6 +355,9 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         shared_data_commitment,
         "the later transaction must share the earlier transaction's commitment"
     );
+    // Proof generation runs after the last chunk is stored, off the upload path.
+    node.wait_for_ingress_proofs_no_mining(vec![txs[0].header.id], 20)
+        .await?;
     let reusable_proofs = db
         .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
         .unwrap()
