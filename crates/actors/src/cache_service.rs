@@ -2964,13 +2964,13 @@ mod tests {
     /// module's own interval state, so an empty guard can never evict.
     fn storage_modules_guard_with_durable(
         base_directory: std::path::PathBuf,
-        data_root: DataCommitment,
+        data_tree_root: DataTreeRoot,
         data_size: u64,
         offsets: &[u32],
     ) -> eyre::Result<StorageModulesReadGuard> {
         storage_modules_guard_with_durable_on(
             base_directory,
-            data_root,
+            data_tree_root,
             data_size,
             offsets,
             DataLedger::Submit,
@@ -2981,7 +2981,7 @@ mod tests {
     /// 0 of `ledger`.
     fn storage_modules_guard_with_durable_on(
         base_directory: std::path::PathBuf,
-        data_root: DataCommitment,
+        data_tree_root: DataTreeRoot,
         data_size: u64,
         offsets: &[u32],
         ledger: DataLedger,
@@ -3031,22 +3031,20 @@ mod tests {
                 .saturating_sub(1),
         )?;
         let tx_path_hash = H256::random();
-        // Callers look this placement up by the commitment they pass. The
-        // tree root is a different value, so a check that mixes the two fails.
-        let data_commitment = data_root;
-        let mut root_bytes = data_commitment.0.0;
-        root_bytes[0] ^= 0xff;
-        let data_tree_root = H256(root_bytes);
+        let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_path_hash,
+                data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let binding = TxLeafBinding::from_header(0, &header);
+        let data_commitment = binding.data_commitment(&sm_config.data_tree_geometry());
         let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0_u32))?;
         submodule.db.update(|tx| {
-            tx.add_tx_leaf_binding(
-                tx_path_hash,
-                &TxLeafBinding {
-                    data_tree_root,
-                    data_commitment,
-                    ..Default::default()
-                },
-            )?;
+            tx.add_tx_leaf_binding(tx_path_hash, &binding, &sm_config.data_tree_geometry())?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0_u32),
                 PartitionChunkOffset::from(placement_end),
@@ -3057,7 +3055,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset::from(0_i32),
                     data_size,
-                    data_tree_root: DataTreeRoot(data_tree_root),
+                    data_tree_root,
                 },
             )
         })?;
@@ -3835,7 +3833,7 @@ mod tests {
             let durable_offsets: &[u32] = if durable { &[0] } else { &[] };
             storage_modules_guard_with_durable(
                 _temp_dir.path().join("sm"),
-                tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+                tx_header.data_tree_root,
                 tx_header.data_size,
                 durable_offsets,
             )?
@@ -4988,7 +4986,7 @@ mod tests {
         let storage_modules_guard = match persisted_offsets {
             Some(offsets) => storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                data_key,
+                data_root,
                 data_size,
                 offsets,
             )?,
@@ -5145,7 +5143,7 @@ mod tests {
         let storage_modules_guard = if persist_data {
             let guard = storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                data_key,
+                data_root,
                 chunk_size,
                 &[0],
             )?;
@@ -5356,7 +5354,7 @@ mod tests {
         let storage_modules_guard = if case.persisted_own {
             storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                data_key,
+                cached.data_tree_root,
                 chunk_size,
                 &[0],
             )?
@@ -6041,7 +6039,7 @@ mod tests {
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let storage_modules_guard = storage_modules_guard_with_durable(
             sm_dir.path().to_path_buf(),
-            tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+            tx_header.data_tree_root,
             32,
             &[0],
         )?;
@@ -6470,7 +6468,7 @@ mod tests {
             cache_sender: tx,
             storage_modules_guard: storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+                tx_header.data_tree_root,
                 tx_header.data_size,
                 &[0, 1],
             )?,
@@ -7475,7 +7473,12 @@ mod tests {
         let _temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
-        let data_root = DataCommitment(H256::random());
+        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            data_tree_root,
+            64,
+        );
         let txid = H256::random();
 
         // The local signer (derived from NodeConfig::testing()'s fixed key).
@@ -7508,7 +7511,7 @@ mod tests {
                     },
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root: DataTreeRoot(data_root.0),
+                    data_tree_root,
                 };
                 cache_tx.put::<CachedDataRoots>(data_root, cdr)?;
 
@@ -7516,7 +7519,7 @@ mod tests {
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root: DataTreeRoot(data_root.0),
+                        data_tree_root,
                         data_size: 64,
                         ..Default::default()
                     },
@@ -7625,7 +7628,7 @@ mod tests {
         let storage_modules_guard = match case.module {
             Some(copy) => storage_modules_guard_with_durable_on(
                 sm_dir.path().to_path_buf(),
-                data_root,
+                data_tree_root,
                 copy.placement_size,
                 copy.offsets,
                 copy.ledger,

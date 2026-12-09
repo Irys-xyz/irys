@@ -632,20 +632,23 @@ impl PartitionMiningServiceInner {
             return Some(DerivePlacement::Skip);
         }
         use irys_database::submodule::SubmoduleStore as _;
-        Some(match submodule.db.view(|tx| tx.placement_at(offset)) {
-            Ok(Some(placement)) => {
-                DerivePlacement::Check(irys_database::tx_path_derive::PlacementCheck {
-                    data_commitment: placement.data_commitment,
-                    ledger: placement.ledger,
-                    block_height: placement.block_height,
-                    tx_index: placement.tx_index,
-                })
-            }
-            Ok(None) => DerivePlacement::Missing(
-                "placement mismatch: no placement covers the winning offset".to_owned(),
-            ),
-            Err(error) => DerivePlacement::Missing(format!("placement mismatch: {error}")),
-        })
+        let geometry = self.storage_module.config.data_tree_geometry();
+        Some(
+            match submodule.db.view(|tx| tx.placement_at(offset, &geometry)) {
+                Ok(Some(placement)) => {
+                    DerivePlacement::Check(irys_database::tx_path_derive::PlacementCheck {
+                        data_commitment: placement.data_commitment,
+                        ledger: placement.ledger,
+                        block_height: placement.block_height,
+                        tx_index: placement.tx_index,
+                    })
+                }
+                Ok(None) => DerivePlacement::Missing(
+                    "placement mismatch: no placement covers the winning offset".to_owned(),
+                ),
+                Err(error) => DerivePlacement::Missing(format!("placement mismatch: {error}")),
+            },
+        )
     }
 
     /// Derive one stored data offset once the module is first assigned.
@@ -1532,7 +1535,7 @@ mod tests {
                 )
                 .expect("signed transaction");
             let unpacked = tx.data_chunks().expect("data chunks");
-            let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
                 DataLedger::Submit.get_id(),
                 std::slice::from_ref(&tx.header),
             )
@@ -1547,8 +1550,6 @@ mod tests {
                     1,
                     Some(DataLedger::Submit),
                     Some(0),
-                    Some(tx_root),
-                    Some(1),
                 )
                 .expect("index transaction");
             for chunk in &unpacked {
@@ -1616,6 +1617,7 @@ mod tests {
         let first = PartitionChunkOffset::from(0);
         let second = PartitionChunkOffset::from(1);
         let submodule = storage.get_submodule(first).expect("submodule");
+        let geometry = storage.config.data_tree_geometry();
         assert!(
             !submodule.db.stores_tx_paths(),
             "RocksDB v1 stores no tx path, so a data win derives"
@@ -1623,7 +1625,7 @@ mod tests {
         assert!(
             submodule
                 .db
-                .view(|tx| tx.placement_at(first))
+                .view(|tx| tx.placement_at(first, &geometry))
                 .expect("placement read")
                 .is_some(),
             "the indexed offset starts with a placement"
@@ -1635,14 +1637,14 @@ mod tests {
         assert!(
             submodule
                 .db
-                .view(|tx| tx.placement_at(first))
+                .view(|tx| tx.placement_at(first, &geometry))
                 .expect("placement read")
                 .is_none()
         );
         assert!(
             submodule
                 .db
-                .view(|tx| tx.placement_at(second))
+                .view(|tx| tx.placement_at(second, &geometry))
                 .expect("placement read")
                 .is_some(),
             "only the first offset loses its placement"

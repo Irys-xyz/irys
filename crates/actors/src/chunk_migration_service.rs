@@ -383,9 +383,6 @@ pub fn process_ledger_transactions(
     let path_pairs = get_tx_path_pairs(block, ledger, txs).map_err(|e| {
         MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
     })?;
-    let tx_root = block.data_ledgers[ledger].tx_root;
-    let tx_count = u32::try_from(txs.len())
-        .map_err(|_| MigrationError::Other("ledger tx count does not fit u32".to_owned()))?;
     let mut prev_chunk_offset = ledger_start_offset(block, ledger, block_index)?;
 
     for (tx_index, ((_txid, tx_path), tx)) in path_pairs.into_iter().enumerate() {
@@ -442,8 +439,6 @@ pub fn process_ledger_transactions(
             storage_modules_guard,
             block.height,
             tx_index,
-            tx_root,
-            tx_count,
             touched,
         )?;
 
@@ -757,8 +752,6 @@ fn update_storage_module_indexes(
     storage_modules_guard: &StorageModulesReadGuard,
     block_height: u64,
     tx_index: u32,
-    tx_root: H256,
-    tx_count: u32,
     touched: &mut Vec<Arc<StorageModule>>,
 ) -> Result<(), MigrationError> {
     let overlapped_modules =
@@ -773,8 +766,6 @@ fn update_storage_module_indexes(
                 block_height,
                 Some(ledger),
                 Some(tx_index),
-                Some(tx_root),
-                Some(tx_count),
             )
             .map_err(|e| {
                 error!(
@@ -1206,14 +1197,20 @@ mod tests {
     ) -> eyre::Result<()> {
         let (_, submodule) = storage.get_submodule_for_offset(offset)?;
         let tx_path_hash = H256::random();
+        let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_path_hash,
+                data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
-                &TxLeafBinding {
-                    data_tree_root: data_tree_root.0,
-                    data_commitment,
-                    ..Default::default()
-                },
+                &TxLeafBinding::from_header(0, &header),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(tx_path_hash))?;
             tx.add_data_root_info(
@@ -1896,7 +1893,7 @@ mod tests {
             let (_, submodule) = f.sm.get_submodule_for_offset(sibling)?;
             submodule
                 .db
-                .view(|tx| tx.placement_at(sibling))?
+                .view(|tx| tx.placement_at(sibling, &f.config.data_tree_geometry()))?
                 .expect("sibling placement")
         };
         assert_eq!(stored.data_size, f.tx.header.data_size);

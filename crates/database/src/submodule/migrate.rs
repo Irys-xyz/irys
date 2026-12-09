@@ -1464,9 +1464,10 @@ mod tests {
             binding: Some((
                 tx_a,
                 TxLeafBinding {
+                    ledger_id: 1,
+                    tx_id: h(41),
                     data_tree_root: h(40),
-                    data_commitment: DataCommitment(h(40)),
-                    leaf_value: h(41),
+                    data_size: 64,
                     ..Default::default()
                 },
             )),
@@ -1572,9 +1573,10 @@ mod tests {
         assert_eq!(
             get_tx_leaf_binding(&tx, tx_a)?,
             Some(TxLeafBinding {
+                ledger_id: 1,
+                tx_id: h(41),
                 data_tree_root: h(40),
-                data_commitment: DataCommitment(h(40)),
-                leaf_value: h(41),
+                data_size: 64,
                 ..Default::default()
             })
         );

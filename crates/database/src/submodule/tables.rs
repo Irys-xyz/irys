@@ -197,9 +197,10 @@ pub struct PackedOffsetRow {
 /// One tx placement as a reader sees it.
 ///
 /// MDBX leaves `ledger`, `block_height`, and `tx_index` empty. The data
-/// tree root and commitment come from the tx-path leaf binding, and the
-/// unclipped start and `data_size` come from [`DataRootInfo`]. `start` and `end` are the clipped
-/// interval stored for this submodule.
+/// tree root comes from the tx-path leaf binding. The reader derives the
+/// commitment from that root and its size. The unclipped start and `data_size`
+/// come from [`DataRootInfo`]. `start` and `end` are the clipped interval for
+/// this submodule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub data_tree_root: DataTreeRoot,
@@ -244,29 +245,90 @@ pub struct DataRootInfo {
     pub data_tree_root: DataTreeRoot,
 }
 
-/// The identity and trusted position of a stored noted `tx_path`.
+/// The inputs for the leaf in a stored noted `tx_path`.
 ///
-/// The leaf value is stored instead of all fields in its 118-byte preimage. This is the
-/// smallest form that can bind the path to the value that the block header commits to.
-/// The index and count give the proof directions. The root, size, and returned range
-/// check bind the path to its claimed ledger tree and raw transaction byte range.
+/// These fields are 117 bytes. The record does not store the leaf tag. A read adds
+/// the tag and uses the node leaf function to build the 32-byte leaf value. It then
+/// compares that value with the leaf step in the stored path. This check binds the
+/// returned data-tree root to the path. It does not prove that the path opens against
+/// a block `tx_root`. PoA validation does that check with trusted block data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct TxLeafBinding {
-    /// Root of the transaction data tree. Serving needs this value.
+    /// ID of the ledger that includes the transaction.
+    pub ledger_id: u32,
+    /// ID of the transaction that owns the data.
+    pub tx_id: H256,
+    /// Root of the transaction data tree.
     pub data_tree_root: H256,
-    /// Commitment of the tx's data: `data_root` and the tx's `data_size`
-    /// under the consensus geometry. It keys the tx's [`DataRootInfos`] row.
-    pub data_commitment: DataCommitment,
-    /// Ledger `tx_root` that this path must open against.
-    pub tx_root: H256,
-    /// Leaf value computed from the owning header and inclusion ledger.
-    pub leaf_value: H256,
-    /// Raw transaction size. The proved range must have this width.
+    /// Raw transaction size.
     pub data_size: u64,
-    /// Trusted position in the ledger entry's transaction list.
-    pub leaf_index: u32,
-    /// Trusted transaction count in that ledger entry.
-    pub leaf_count: u32,
+    /// Hash of the transaction prefix bytes.
+    pub prefix_hash: H256,
+    /// Size of the transaction prefix bytes.
+    pub prefix_size: u64,
+    /// Format of the transaction metadata.
+    pub metadata_format: u8,
+}
+
+impl TxLeafBinding {
+    /// Build a binding from a trusted header and its inclusion ledger.
+    pub fn from_header(ledger_id: u32, header: &irys_types::DataTransactionHeader) -> Self {
+        Self {
+            ledger_id,
+            tx_id: header.id,
+            data_tree_root: header.data_tree_root.0,
+            data_size: header.data_size,
+            prefix_hash: header.prefix_hash,
+            prefix_size: header.prefix_size,
+            metadata_format: header.metadata_format,
+        }
+    }
+
+    /// Build the leaf value that the stored path must contain.
+    pub fn tx_root_leaf(&self) -> H256 {
+        irys_types::DataTransactionLedger::tx_root_leaf_fields(
+            self.ledger_id,
+            self.tx_id,
+            DataTreeRoot(self.data_tree_root),
+            self.data_size,
+            self.prefix_hash,
+            self.prefix_size,
+            self.metadata_format,
+        )
+    }
+
+    /// Derive the data commitment under the active consensus geometry.
+    pub fn data_commitment(&self, geometry: &irys_types::data_tree::Geometry) -> DataCommitment {
+        irys_types::data_tree::data_commitment(
+            geometry,
+            DataTreeRoot(self.data_tree_root),
+            self.data_size,
+        )
+    }
+
+    /// Check that a stored noted path contains the leaf from this binding.
+    ///
+    /// This check does not walk the path to a root. The path does not contain
+    /// trusted directions. PoA validation gets the directions and the root from the
+    /// block data.
+    pub fn check_stored_path(&self, tx_path: &[u8]) -> eyre::Result<()> {
+        const NOTED_STEP_SIZE: usize = size_of::<H256>() + size_of::<u64>();
+
+        let mut steps = tx_path.chunks_exact(NOTED_STEP_SIZE);
+        let leaf = steps
+            .next()
+            .ok_or_else(|| eyre::eyre!("stored tx_path length is not a positive multiple of 40"))?;
+        eyre::ensure!(
+            steps.remainder().is_empty(),
+            "stored tx_path length is not a positive multiple of 40"
+        );
+        let stored_leaf = H256::from_slice(&leaf[..size_of::<H256>()]);
+        eyre::ensure!(
+            stored_leaf == self.tx_root_leaf(),
+            "stored tx_path leaf does not match its binding"
+        );
+        Ok(())
+    }
 }
 
 /// One outstanding body-migration job: the chunk bodies a data_root placement
@@ -343,13 +405,13 @@ mod tests {
     #[test]
     fn tx_leaf_binding_compact_round_trip() {
         let binding = TxLeafBinding {
-            data_tree_root: H256::repeat_byte(1),
-            data_commitment: DataCommitment(H256::repeat_byte(2)),
-            tx_root: H256::repeat_byte(3),
-            leaf_value: H256::repeat_byte(4),
-            data_size: 5,
-            leaf_index: 6,
-            leaf_count: 7,
+            ledger_id: 1,
+            tx_id: H256::repeat_byte(2),
+            data_tree_root: H256::repeat_byte(3),
+            data_size: 4,
+            prefix_hash: H256::repeat_byte(5),
+            prefix_size: 6,
+            metadata_format: 7,
         };
         let mut bytes = Vec::new();
         let len = binding.to_compact(&mut bytes);
@@ -357,6 +419,16 @@ mod tests {
         let (decoded, rest) = TxLeafBinding::from_compact(&bytes, len);
         assert_eq!(decoded, binding);
         assert!(rest.is_empty());
+
+        let tree = irys_types::data_tree::NotedTree::from_leaves(&[(
+            decoded.tx_root_leaf().0,
+            decoded.data_size,
+        )])
+        .expect("positive data size");
+        decoded
+            .check_stored_path(&tree.proof(0).expect("one-leaf proof"))
+            .expect("decoded binding matches its path");
+        assert_eq!(4 + 32 + 32 + 8 + 32 + 8 + 1, 117);
     }
 
     /// Ansible greps the irys binary for this sentence. The formatted error

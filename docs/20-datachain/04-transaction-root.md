@@ -66,12 +66,33 @@ from padded chunks to raw transaction bytes.
 
 ## Stored path binding
 
-The V5 submodule record stores the data-tree root, the data commitment, the
-claimed ledger root, the leaf value, `data_size`, `leaf_index`, and
-`leaf_count`. It stores the 32-byte leaf value instead of the 118-byte leaf
-input. This is the smaller form. It still lets the serve path check the root,
-the position, the leaf value, and the range width. Every stored path is checked
-against its claimed ledger root before the node serves its data-tree root.
+The V5 submodule record stores the inputs of one transaction-root leaf:
+
+- `ledger_id`
+- `tx_id`
+- `data_tree_root`
+- `data_size`
+- `prefix_hash`
+- `prefix_size`
+- `metadata_format`
+
+These fields use 117 bytes. The record does not store `data_commitment`,
+`tx_root`, the leaf value, `leaf_index`, or `leaf_count`. The node keeps
+`prefix_hash` in this record in one place. A later protocol change can remove
+it from the leaf and from this record.
+
+When the node reads a stored `tx_path`, it first checks the path format. The
+path length must be more than zero and must be a multiple of 40 bytes. The
+first 40-byte step contains the 32-byte leaf value and its 8-byte note. The
+node builds the leaf value from all fields in the record. It requires this
+value to equal the value in the first step. Thus, the check binds
+`data_tree_root` and all other leaf inputs to the stored path.
+
+This local check does not walk the path to a `tx_root`. It does not prove the
+leaf position or the leaf count. PoA validation gets these values and the
+`tx_root` from trusted block data. It checks the full path against that root.
+The node derives `data_commitment` from `data_tree_root` and `data_size` with
+the active consensus geometry.
 
 ## Shared vectors
 

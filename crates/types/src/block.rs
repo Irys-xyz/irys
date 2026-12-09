@@ -697,7 +697,11 @@ impl DataTransactionLedger {
         )
     }
 
-    pub(crate) fn tx_root_leaf_fields(
+    /// Return the transaction leaf value from its complete field set.
+    ///
+    /// Stored indexes use this function to rebuild a leaf without a transaction
+    /// header. Keep this function equivalent to [`Self::tx_root_leaf`].
+    pub fn tx_root_leaf_fields(
         ledger_id: u32,
         tx_id: H256,
         data_tree_root: crate::DataTreeRoot,

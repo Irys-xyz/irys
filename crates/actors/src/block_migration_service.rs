@@ -3115,11 +3115,8 @@ mod tests {
             submodule.db.update(|tx| {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
-                    &TxLeafBinding {
-                        data_tree_root: shared_data_root,
-                        data_commitment: shared_commitment,
-                        ..Default::default()
-                    },
+                    &TxLeafBinding::from_header(DataLedger::Submit.get_id(), &orphan_tx),
+                    &config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(start),

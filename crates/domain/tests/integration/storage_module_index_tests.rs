@@ -143,9 +143,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let tx_headers: Vec<DataTransactionHeader> = txs.iter().map(|tx| tx.header.clone()).collect();
 
     // Create a tx_root (and paths) from the tx
-    let (tx_root, proofs) =
+    let (_, proofs) =
         DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &tx_headers)?;
-    let tx_count = u32::try_from(tx_headers.len())?;
 
     // Assume this is the first block in the blockchain
     let proof = &proofs[0];
@@ -170,8 +169,6 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         0,
         Some(DataLedger::Publish),
         Some(0),
-        Some(tx_root),
-        Some(tx_count),
     )?;
 
     // Get the submodule reference
@@ -208,8 +205,6 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         0,
         Some(DataLedger::Publish),
         Some(1),
-        Some(tx_root),
-        Some(tx_count),
     )?;
 
     // Get the both submodule references
@@ -256,8 +251,6 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         0,
         Some(DataLedger::Publish),
         Some(2),
-        Some(tx_root),
-        Some(tx_count),
     )?;
 
     let submodule3 = storage_modules[0]
@@ -310,8 +303,6 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
             0,
             Some(DataLedger::Publish),
             Some(3),
-            Some(tx_root),
-            Some(tx_count),
         )?;
     }
 
@@ -364,8 +355,6 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         0,
         Some(DataLedger::Publish),
         Some(4),
-        Some(tx_root),
-        Some(tx_count),
     )?;
 
     verify_placement_offsets(submodule4, placement_root, tx_partition_range, &[]);
