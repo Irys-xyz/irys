@@ -759,11 +759,6 @@ fn analyze_reclassifications(
                     allocation_threshold as u32,
                     time_above_ms as f64 / 1000.0,
                 ));
-                } else if suggested.threads_required > current.effective_threads {
-                    // Keep the tier, so that another issue (e.g. the timeout) does not
-                    // make `apply` upgrade the threads.
-                    suggested = config
-                        .suggested_with_threads(current.effective_threads, suggested.timeout_ms);
                 }
             } else if suggested.threads_required < current.effective_threads
                 && current.effective_threads > config.default_threads
@@ -874,6 +869,13 @@ fn analyze_reclassifications(
                     ));
                 }
             }
+        }
+
+        // On an idle host, keep the tier: else another issue (e.g. the timeout) makes
+        // `apply` upgrade the threads, also when only the average CPU raised them.
+        if host_saturated == Some(false) && suggested.threads_required > current.effective_threads {
+            suggested =
+                config.suggested_with_threads(current.effective_threads, suggested.timeout_ms);
         }
 
         // Check timeout classification
@@ -3590,6 +3592,31 @@ mod tests {
         );
         let expect_threads = if expect_upgrade { 2 } else { 1 };
         assert_eq!(result[0].suggested.threads_required, expect_threads);
+    }
+
+    #[test]
+    fn idle_host_keeps_the_tier_when_only_the_average_cpu_is_above_it() {
+        let cfg = ClassificationConfig::from_toml_str(
+            "
+            [[profile.default.overrides]]
+            filter = 'test(/.*heavy_.*/)'
+            threads-required = 2
+
+            [[profile.default.overrides]]
+            filter = 'test(/(^|::)slow_/)'
+            slow-timeout = { period = \"90s\", terminate-after = 2 }
+            ",
+        )
+        .expect("config parses");
+        // Above 1T for only 10% of the run, but 1.5T on average.
+        let cpu = serde_json::json!({
+            "peak_cpu": 15.0, "avg_cpu": 1.5, "p50_cpu": 1.0, "p90_cpu": 2.0,
+            "time_above_1t_ms": 1_000, "time_above_2t_ms": 1_000,
+            "time_above_3t_ms": 1_000, "time_above_4t_ms": 1_000,
+        });
+        let result = analyze_reclassifications(&one_run("a::slow_foo", cpu, Some(0)), &cfg);
+        assert!(result[0].is_auto_applicable(), "{:?}", result[0].issues);
+        assert_eq!(result[0].suggested.threads_required, 1);
     }
 
     #[test]
