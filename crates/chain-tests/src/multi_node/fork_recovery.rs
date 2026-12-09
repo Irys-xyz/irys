@@ -1187,7 +1187,7 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
                 + peer_c_block_producer_reward,
         );
 
-        // Block 5 promotes peer C's tx with node C's own proof.
+        // Block 5 promotes peer C's tx with one proof from node B or node C.
         node_c
             .wait_for_ingress_proofs_no_mining(vec![peer_c_b2_submit_tx.header.id], seconds_to_wait)
             .await?;

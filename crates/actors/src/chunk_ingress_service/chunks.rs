@@ -1241,11 +1241,7 @@ impl ChunkIngressServiceInner {
         }
     }
 
-    /// Checks whether an ingress proof should be generated for the given `data_commitment`
-    /// and spawns proof generation if all prerequisites are met:
-    /// - the CDR-only prerequisites in [`should_skip_ingress_proof_generation`]
-    /// - no local proof already exists
-    /// - every expected validated compact leaf is present with no gaps
+    /// See [`IngressProofReadinessContext::try_generate_ingress_proof_for_root`].
     pub(crate) fn try_generate_ingress_proof_for_root(
         &self,
         data_commitment: DataCommitment,
