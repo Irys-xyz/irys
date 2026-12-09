@@ -6,11 +6,11 @@ use std::{
 
 use crate::{ConsensusConfig, RelativeChunkOffset};
 use derive_more::{Add, Div, From, Into, Mul, Sub};
+use irys_macros_compact::IrysCompact;
 pub use nodit::{
     DiscreteFinite, InclusiveInterval, Interval,
     interval::{ie, ii},
 };
-use reth_codecs::Compact;
 #[cfg(feature = "db")]
 use reth_db::table::{Decode, Encode};
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ pub const TEST_DB_GEOMETRY_MAX_SIZE: usize = 4 * GIGABYTE;
     From,
     Into,
     Hash,
-    Compact,
+    IrysCompact,
 )]
 pub struct PartitionChunkOffset(pub u32);
 
@@ -107,13 +107,17 @@ impl Encode for PartitionChunkOffset {
 }
 
 impl DiscreteFinite for PartitionChunkOffset {
-    const MIN: Self = Self(0);
-    const MAX: Self = Self(u32::MAX);
-    fn up(self) -> Option<Self> {
-        self.0.checked_add(1).map(PartitionChunkOffset)
+    fn min_value() -> Self {
+        Self(0)
     }
-    fn down(self) -> Option<Self> {
-        self.0.checked_sub(1).map(PartitionChunkOffset)
+    fn max_value() -> Self {
+        Self(u32::MAX)
+    }
+    fn up(&self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+    fn down(&self) -> Option<Self> {
+        self.0.checked_sub(1).map(Self)
     }
 }
 impl PartitionChunkOffset {
@@ -209,25 +213,28 @@ impl From<Interval<PartitionChunkOffset>> for PartitionChunkRange {
     }
 }
 impl InclusiveInterval<PartitionChunkOffset> for PartitionChunkRange {
-    fn start(&self) -> PartitionChunkOffset {
+    fn start(&self) -> &PartitionChunkOffset {
         self.0.start()
     }
-    fn end(&self) -> PartitionChunkOffset {
+    fn end(&self) -> &PartitionChunkOffset {
         self.0.end()
     }
 }
 impl InclusiveInterval<u32> for PartitionChunkRange {
-    fn start(&self) -> u32 {
-        self.0.start().0 // Extracts u32 from PartitionChunkOffset
+    fn start(&self) -> &u32 {
+        &self.0.start().0 // Extracts u32 from PartitionChunkOffset
     }
 
-    fn end(&self) -> u32 {
-        self.0.end().0 // Extracts u32 from PartitionChunkOffset
+    fn end(&self) -> &u32 {
+        &self.0.end().0 // Extracts u32 from PartitionChunkOffset
     }
 }
 impl From<Interval<u32>> for PartitionChunkRange {
     fn from(interval: Interval<u32>) -> Self {
-        Self(partition_chunk_offset_ii!(interval.start(), interval.end()))
+        Self(partition_chunk_offset_ii!(
+            *interval.start(),
+            *interval.end()
+        ))
     }
 }
 
@@ -251,18 +258,22 @@ impl From<Interval<u32>> for PartitionChunkRange {
     From,
     Into,
     Hash,
-    Compact,
+    IrysCompact,
 )]
 pub struct LedgerChunkOffset(u64);
 
 impl DiscreteFinite for LedgerChunkOffset {
-    const MIN: Self = Self(0);
-    const MAX: Self = Self(u64::MAX);
-    fn up(self) -> Option<Self> {
-        self.0.checked_add(1).map(LedgerChunkOffset)
+    fn min_value() -> Self {
+        Self(0)
     }
-    fn down(self) -> Option<Self> {
-        self.0.checked_sub(1).map(LedgerChunkOffset)
+    fn max_value() -> Self {
+        Self(u64::MAX)
+    }
+    fn up(&self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+    fn down(&self) -> Option<Self> {
+        self.0.checked_sub(1).map(Self)
     }
 }
 impl Deref for LedgerChunkOffset {
@@ -401,11 +412,11 @@ impl AsRef<Interval<LedgerChunkOffset>> for LedgerChunkRange {
 }
 
 impl InclusiveInterval<LedgerChunkOffset> for LedgerChunkRange {
-    fn start(&self) -> LedgerChunkOffset {
+    fn start(&self) -> &LedgerChunkOffset {
         self.0.start()
     }
 
-    fn end(&self) -> LedgerChunkOffset {
+    fn end(&self) -> &LedgerChunkOffset {
         self.0.end()
     }
 }
@@ -522,8 +533,8 @@ pub fn split_interval(
         return Err(eyre::eyre!("Invalid zero step for split interval"));
     }
 
-    let start = interval.start();
-    let end = interval.end();
+    let start = *interval.start();
+    let end = *interval.end();
 
     if start > end {
         return Err(eyre::eyre!("Invalid interval bounds: [{}, {}]", start, end));
@@ -695,8 +706,8 @@ mod tests {
             LedgerChunkOffset::from(10_u64),
         );
         assert_eq!(interval, expected);
-        assert!(interval.contains_point(LedgerChunkOffset::from(0_u64)));
-        assert!(!interval.contains_point(LedgerChunkOffset::from(10_u64)));
+        assert!(interval.contains_point(&LedgerChunkOffset::from(0_u64)));
+        assert!(!interval.contains_point(&LedgerChunkOffset::from(10_u64)));
     }
 
     #[test]
@@ -708,7 +719,7 @@ mod tests {
             LedgerChunkOffset::from(10_u64),
         );
         assert_eq!(interval, expected);
-        assert!(interval.contains_point(LedgerChunkOffset::from(0_u64)));
-        assert!(interval.contains_point(LedgerChunkOffset::from(10_u64)));
+        assert!(interval.contains_point(&LedgerChunkOffset::from(0_u64)));
+        assert!(interval.contains_point(&LedgerChunkOffset::from(10_u64)));
     }
 }

@@ -13,12 +13,12 @@
 
 use std::sync::OnceLock;
 
+use alloy_primitives::B256;
 use irys_types::{
     IrysPeerId, U256,
     block::{BlockIndexQuery, DataLedger},
     version::{PeerAddress, ProtocolVersion},
 };
-use reth::revm::primitives::B256;
 use reth_ethereum_primitives::Block as RethBlock;
 use semver::Version;
 use serde::{Serialize, de::DeserializeOwned};
@@ -157,7 +157,7 @@ fn fixture_block_header_none() -> wire::IrysBlockHeader {
             proofs: None,
             required_proof_count: None,
         }],
-        evm_block_hash: reth::revm::primitives::B256::from([0xF3; 32]),
+        evm_block_hash: alloy_primitives::B256::from([0xF3; 32]),
         vdf_limiter_info: VDFLimiterInfo {
             output: test_h256(0xA0),
             global_step_number: 1000,

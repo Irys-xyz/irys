@@ -66,8 +66,8 @@ impl PackingWorkerState {
             entropy_packing_iterations,
         } = job;
 
-        let start_value = *chunk_range.0.start();
-        let end_value = *chunk_range.0.end();
+        let start_value = **chunk_range.0.start();
+        let end_value = **chunk_range.0.end();
         let runtime_handle = self.0.runtime_handle.clone();
         let semaphore = self.0.packing_semaphore.clone();
 

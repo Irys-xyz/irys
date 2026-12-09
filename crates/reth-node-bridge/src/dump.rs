@@ -94,9 +94,12 @@ where
 
     while let Some((address, account)) = walker.next().transpose()? {
         // bytecode
-        let bytecode = account
-            .bytecode_hash
-            .and_then(|bch| read_tx.get::<Bytecodes>(bch).unwrap().map(|bc| bc.bytes()));
+        let bytecode = account.bytecode_hash.and_then(|bch| {
+            read_tx
+                .get::<Bytecodes>(bch)
+                .unwrap()
+                .map(|bc| bc.bytes().clone())
+        });
 
         // storage
         let mut dup_read_cursor = read_tx.cursor_dup_read::<PlainStorageState>()?;

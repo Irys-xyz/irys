@@ -2185,13 +2185,10 @@ impl IrysNodeTest<IrysNodeCtx> {
             .rpc_server_handle()
             .http_client()
             .ok_or_eyre("Unable to get RPC client")?;
-        use alloy_primitives::Bytes;
-        use alloy_rpc_types_eth::{Block, Header, Receipt, Transaction, TransactionRequest};
-        reth::rpc::api::EthApiClient::<TransactionRequest, Transaction, Block, Receipt, Header, Bytes>::block_by_hash(
-            &client, hash, true,
-        )
-        .await?
-        .ok_or_eyre("Got None")
+        client
+            .request::<_, Option<alloy_rpc_types_eth::Block>>("eth_getBlockByHash", (hash, true))
+            .await?
+            .ok_or_eyre("Got None")
     }
 
     #[diag_slow(state = self.diag_wait_state().await)]
@@ -2260,8 +2257,6 @@ impl IrysNodeTest<IrysNodeCtx> {
     ) -> eyre::Result<alloy_rpc_types_eth::Transaction> {
         self.ensure_vdf_running_for_sync("wait_for_evm_tx");
         let seconds_to_wait = coverage_adjusted_timeout(seconds_to_wait);
-        use alloy_primitives::Bytes;
-        use alloy_rpc_types_eth::{Block, Header, Receipt, Transaction, TransactionRequest};
         let retries_per_second = 50;
         let max_retries = seconds_to_wait * retries_per_second;
 
@@ -2275,15 +2270,12 @@ impl IrysNodeTest<IrysNodeCtx> {
         let mut last_rpc_error: Option<String> = None;
 
         for retry in 0..max_retries {
-            match reth::rpc::api::EthApiClient::<
-                TransactionRequest,
-                Transaction,
-                Block,
-                Receipt,
-                Header,
-                Bytes,
-            >::transaction_by_hash(&rpc, *hash)
-            .await
+            match rpc
+                .request::<_, Option<alloy_rpc_types_eth::Transaction>>(
+                    "eth_getTransactionByHash",
+                    (*hash,),
+                )
+                .await
             {
                 Ok(Some(tx)) => {
                     info!(

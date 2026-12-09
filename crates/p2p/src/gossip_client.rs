@@ -6,6 +6,7 @@ use crate::GossipCache;
 use crate::metrics::record_gossip_outbound_error;
 use crate::types::{GossipError, GossipResult, GossipRoutes};
 use crate::wire_types::{self, GossipResponse, RejectionReason};
+use alloy_primitives::B256;
 use core::time::Duration;
 use dashmap::DashMap;
 use futures::StreamExt as _;
@@ -23,7 +24,6 @@ use opentelemetry::propagation::Injector;
 use rand::prelude::SliceRandom as _;
 use reqwest::{Client, StatusCode};
 use reth::consensus_common::validation::validate_body_against_header;
-use reth::revm::primitives::B256;
 use reth_ethereum_primitives::Block;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -5650,9 +5650,9 @@ mod tests {
 
         #[test]
         fn pull_kind_label_covers_all_variants() {
+            use alloy_primitives::B256;
             use irys_types::v2::GossipDataRequestV2;
             use irys_types::{BlockHash, ChunkPathHash, H256};
-            use reth::revm::primitives::B256;
 
             assert_eq!(
                 pull_kind_label(&GossipDataRequestV2::BlockHeader(BlockHash::zero())),

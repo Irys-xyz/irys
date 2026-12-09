@@ -695,7 +695,7 @@ impl PartitionMiningServiceInner {
             .get_intervals(ChunkType::Data)
             .into_iter()
             .next()
-            .map(|interval| interval.start())
+            .map(|interval| *interval.start())
     }
 
     fn assigned_ledger_offset(&self, offset: PartitionChunkOffset) -> Option<(DataLedger, u64)> {

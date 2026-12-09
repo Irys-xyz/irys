@@ -185,7 +185,10 @@ impl HandshakeRequestV1 {
     {
         let mut size = 0;
         size += encode_version_for_signing(&self.version, buf);
-        size += (self.protocol_version as u32).to_compact(buf);
+        let protocol_version = self.protocol_version as u32;
+        let leading = usize::try_from(protocol_version.leading_zeros()).unwrap_or(0) / 8;
+        buf.put_slice(&protocol_version.to_be_bytes()[leading..]);
+        size += 4 - leading;
         size += self.mining_address.to_compact(buf);
         size += self.chain_id.to_compact(buf);
         size += self.address.to_compact(buf);

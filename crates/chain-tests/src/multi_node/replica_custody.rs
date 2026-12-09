@@ -17,8 +17,8 @@ fn data_chunks(node: &IrysNodeTest<IrysNodeCtx>) -> u64 {
     node.get_storage_module_intervals(DataLedger::Submit, 0, ChunkType::Data)
         .iter()
         .map(|interval| {
-            let start: u32 = interval.start().into();
-            let end: u32 = interval.end().into();
+            let start: u32 = (*interval.start()).into();
+            let end: u32 = (*interval.end()).into();
             u64::from(end - start + 1)
         })
         .sum()

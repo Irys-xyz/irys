@@ -192,16 +192,20 @@ pub(crate) fn cli_init_reth_provider() -> eyre::Result<(
     )?;
 
     let static_files_path = node_config.reth_data_dir().join("static_files");
-    let static_file_provider = StaticFileProvider::read_only(static_files_path, false)?;
+    let static_file_provider = StaticFileProvider::read_only(static_files_path)?;
 
-    // RocksDB is disabled in this build (the `rocksdb` feature is off).
-    // The stub must be zero-sized so ProviderFactory accepts it without
-    // actually initializing a RocksDB instance.
-    const _: () = assert!(
-        std::mem::size_of::<reth_provider::providers::RocksDBProvider>() == 0,
-        "RocksDBProvider must be the zero-sized stub (rocksdb feature must be disabled)"
-    );
-    let rocksdb_provider = reth_provider::providers::RocksDBProvider::new(&db_path)?;
+    let rocksdb_path = node_config.reth_data_dir().join("rocksdb");
+    let rocksdb_provider = if !reth_provider::providers::RocksDBProvider::exists(&rocksdb_path) {
+        std::fs::create_dir_all(&rocksdb_path)?;
+        reth_provider::providers::RocksDBProvider::builder(&rocksdb_path)
+            .with_default_tables()
+            .build()?
+    } else {
+        reth_provider::providers::RocksDBProvider::builder(&rocksdb_path)
+            .with_default_tables()
+            .with_read_only(true)
+            .build()?
+    };
     let runtime = reth_tasks::RuntimeBuilder::new(reth_tasks::RuntimeConfig::default().with_tokio(
         reth_tasks::TokioConfig::existing_handle(tokio::runtime::Handle::current()),
     ))
@@ -211,6 +215,7 @@ pub(crate) fn cli_init_reth_provider() -> eyre::Result<(
         chain_spec,
         static_file_provider,
         rocksdb_provider,
+        Default::default(),
         runtime,
     )?;
 

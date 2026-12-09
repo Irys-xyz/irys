@@ -17,7 +17,6 @@ use crate::tables::{
 use crate::DatabaseProvider;
 use crate::db::{IrysDatabaseExt as _, IrysDupCursorExt};
 use crate::metadata::MetadataKey;
-use crate::reth_ext::IrysRethDatabaseEnvMetricsExt as _;
 use crate::scoped_tx::{Cache, ScopedTxMut};
 use irys_types::ingress::CachedIngressProof;
 use irys_types::irys::IrysSigner;
@@ -567,7 +566,6 @@ impl IrysDatabaseArgs for DatabaseArguments {
             .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             // see https://github.com/isar/libmdbx/blob/0e8cb90d0622076ce8862e5ffbe4f5fcaa579006/mdbx.h#L3608
             .with_growth_step((10 * MEGABYTE).into())
-            .with_shrink_threshold((20 * MEGABYTE).try_into()?)
             .with_sync_mode(Some(sync_mode.into())))
     }
 
@@ -584,10 +582,8 @@ impl IrysDatabaseArgs for DatabaseArguments {
             .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             // see https://github.com/isar/libmdbx/blob/0e8cb90d0622076ce8862e5ffbe4f5fcaa579006/mdbx.h#L3608
             .with_growth_step((50 * MEGABYTE).into())
-            .with_shrink_threshold((100 * MEGABYTE).try_into()?)
-            // Cache preset adjusts geometry for larger write batches (bigger growth
-            // step / shrink threshold). Durability semantics are determined by the
-            // caller-provided sync_mode, not by this preset.
+            // Cache preset adjusts geometry for larger write batches.
+            // Durability semantics are determined by the caller-provided sync_mode.
             .with_sync_mode(Some(sync_mode.into())))
     }
 }
@@ -638,13 +634,10 @@ pub fn submodule_db_args(
 /// necessary. Read/Write mode.
 pub fn open_or_create_db<P: AsRef<Path>, T: TableSet + TableInfo>(
     path: P,
-    tables: &[T],
+    _tables: &[T],
     args: DatabaseArguments,
 ) -> eyre::Result<DatabaseEnv> {
-    // `with_metrics_and_tables` registers per-table counter/histogram handles
-    // eagerly. A metrics recorder must be installed first; handles bound while
-    // the no-op recorder is active stay no-op for the process lifetime.
-    let db = init_db_for::<P, T>(path, args)?.with_metrics_and_tables(tables);
+    let db = init_db_for::<P, T>(path, args)?;
 
     Ok(db)
 }

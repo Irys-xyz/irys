@@ -29,6 +29,7 @@ members = [
   "crates/tui",
   "crates/macros/integer-tagged",
   "crates/macros/diag-slow",
+  "crates/macros/compact",
   "crates/chain-tests",
   "crates/tooling/multiversion-tests",
   "crates/tooling/sm-bench",
@@ -67,6 +68,7 @@ default-members = [
   "crates/tui",
   "crates/macros/integer-tagged",
   "crates/macros/diag-slow",
+  "crates/macros/compact",
   "crates/chain-tests",
   "crates/tooling/multiversion-tests",
   "crates/tooling/sm-bench",
@@ -75,7 +77,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.93.0"
+rust-version = "1.100.1"
 homepage = "http://irys.xyz/"
 license = "MIT/Apache-2.0"
 repository = "https://github.com/Irys-xyz/irys"
@@ -110,6 +112,7 @@ irys-packing-worker = { path = "./crates/packing-worker" }
 irys-tui = { path = "./crates/tui" }
 irys-macros-integer-tagged = { path = "./crates/macros/integer-tagged" }
 irys-macros-diag-slow = { path = "./crates/macros/diag-slow" }
+irys-macros-compact = { path = "./crates/macros/compact" }
 ruint = { version = "1.12.3", features = ["alloc"] }
 actix-web = "4.9.0"
 actix-http = "3.9.0"
@@ -144,15 +147,13 @@ bytemuck = "1"
 test-log = { version = "0.2", features = ["trace"] }
 tracing-test = "0.2"
 pretty_assertions = "1"
-nodit = { version = "0.9", features = ["serde"] }
+nodit = { version = "0.10.2", features = ["serde"] }
 modular-bitfield = "0.13"
 proptest = "1.6"
 rust_decimal = "1"
 rust_decimal_macros = "1"
 serde = { version = "1", default-features = false }
 serde_json = "1"
-jsonrpsee-core = { version = "0.26", default-features = false, features = ["client"] }
-jsonrpsee-http-client = { version = "0.26", default-features = false }
 tar = "0.4"
 test-fuzz = "6"
 thiserror = "1"
@@ -208,81 +209,80 @@ nix = { version = "0.29", features = ["signal", "process", "feature"] }
 
 # Reth & Alloy deps
 # These should be kept in lockstep with the Reth dependencies - for compatability and build times
-revm = { version = "34.0.0", default-features = false }
-revm-primitives = "22"
+evm2 = { version = "1.0.0", default-features = false, features = ["block", "std"] }
 
-alloy-dyn-abi = "1.5.6"
+alloy-dyn-abi = "1.6.1"
 # On upgrade: compare `EthBlockExecutor` pre- and post-block steps with
 # `IrysBlockExecutor` (crates/irys-reth/src/evm.rs). See its doc comment.
-alloy-evm = { version = "0.27.2", default-features = false }
-alloy-primitives = { version = "1.5.6", default-features = false, features = [
+alloy-primitives = { version = "1.6.1", default-features = false, features = [
   "map-foldhash",
   "rlp",
   "getrandom",
 ] }
-alloy-rlp = { version = "0.3.13", default-features = false, features = [
+alloy-rlp = { version = "0.3.16", default-features = false, features = [
   "core-net",
 ] }
-alloy-sol-macro = { version = "1.5.6", default-features = false }
-alloy-sol-types = { version = "1.5.6", default-features = false }
-alloy-consensus = { version = "1.7.3", default-features = false }
-alloy-contract = { version = "1.7.3", default-features = false }
-alloy-core = { version = "1.5.6", default-features = false }
-alloy-eips = { version = "1.7.3", default-features = false }
-alloy-genesis = { version = "1.7.3", default-features = false }
-alloy-network = { version = "1.7.3", default-features = false }
-alloy-provider = { version = "1.7.3", default-features = false }
-alloy-rpc-types = { version = "1.7.3", features = [
+alloy-sol-macro = { version = "1.6.1", default-features = false }
+alloy-sol-types = { version = "1.6.1", default-features = false }
+alloy-consensus = { version = "2.7.0", default-features = false }
+alloy-contract = { version = "2.7.0", default-features = false }
+alloy-core = { version = "1.6.1", default-features = false }
+alloy-eips = { version = "2.7.0", default-features = false }
+alloy-genesis = { version = "2.7.0", default-features = false }
+alloy-network = { version = "2.7.0", default-features = false }
+alloy-provider = { version = "2.7.0", default-features = false }
+alloy-rpc-types = { version = "2.7.0", features = [
   "eth",
 ], default-features = false }
-alloy-rpc-types-eth = { version = "1.7.3", default-features = false }
-alloy-rpc-types-engine = { version = "1.7.3", default-features = false }
-alloy-rpc-types-trace = { version = "1.7.3", default-features = false }
-alloy-signer = { version = "1.7.3", default-features = false }
-alloy-signer-local = { version = "1.7.3", default-features = false }
-alloy-trie = { version = "0.9.5", default-features = false }
+alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
+alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
+alloy-rpc-types-trace = { version = "2.7.0", default-features = false }
+alloy-signer = { version = "2.7.0", default-features = false }
+alloy-signer-local = { version = "2.7.0", default-features = false }
+alloy-trie = { version = "0.9.9", default-features = false }
 
 # Same version as Reth, so tests can build Reth RPC modules
-jsonrpsee = { version = "0.26.0", default-features = false }
+jsonrpsee = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 
-# Reth crates
-# These point to a fork of reth with Irys-specific changes (branch: irys-changes)
+# Reth core crates (published separately from paradigmxyz/reth-core)
+reth-codecs = "0.9.0"
+reth-primitives-traits = "0.9.0"
+
+# Reth crates (upstream paradigmxyz/reth)
 # On upgrade: compare `EthBlockExecutor` pre- and post-block steps with
 # `IrysBlockExecutor` (crates/irys-reth/src/evm.rs). See its doc comment.
-reth = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false }
-reth-chainspec = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-e2e-test-utils = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-engine-local = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-ethereum-engine-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-evm-ethereum = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-node-ethereum = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-ethereum-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-evm = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-node-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-node-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-node-core = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-node-metrics = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-node-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-payload-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-primitives-traits = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-rpc-eth-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-codecs = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-db-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-provider = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-tasks = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-tracing = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-transaction-pool = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-cli-commands = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-storage-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-basic-payload-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-payload-builder-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-payload-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-chain-state = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-ethereum-payload-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-cli-util = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-stages-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
+reth = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-e2e-test-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-engine-local = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-metrics = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-commands = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-basic-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-util = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
 
 # Local Reth checkout (gitignored `ext/reth`): `git clone` irys-xyz/reth-irys into `ext/reth`,
@@ -506,19 +506,19 @@ nursery = { priority = -9, level = "allow" }          # cherry pick
 float_arithmetic = { priority = -10, level = "deny" }
 
 module_inception = "allow"
-doc-overindented-list-items = "allow"
-unused-async = "deny"
-large-enum-variant = "allow"
-doc-lazy-continuation = "allow"
-result-large-err = "allow"
-uninlined-format-args = "allow"
+doc_overindented_list_items = "allow"
+unused_async = "deny"
+large_enum_variant = "allow"
+doc_lazy_continuation = "allow"
+result_large_err = "allow"
+uninlined_format_args = "allow"
 # `sort_by(|a, b| b.x.cmp(&a.x))` reads more clearly than the suggested
 # `sort_by_key(|b| Reverse(b.x))` rewrite.
-unnecessary-sort-by = "allow"
+unnecessary_sort_by = "allow"
 # to enable in the future
-type-complexity = "allow"
-needless-range-loop = "allow"
-too-many-arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
 # map_unwrap_or = "deny"
 # missing_asserts_for_indexing = "deny"
 
@@ -526,7 +526,6 @@ too-many-arguments = "allow"
 # doc_comment_double_space_linebreaks = "deny"
 # elidable_lifetime_names = "deny"
 
-redundant-clone = "deny"
 allow_attributes = "deny"
 bind_instead_of_map = "deny"
 bool_assert_comparison = "deny"

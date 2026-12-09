@@ -4,10 +4,10 @@
     reason = "I have no idea how to name this module to satisfy this lint"
 )]
 use crate::types::GossipResult;
+use alloy_primitives::B256;
 use core::time::Duration;
 use irys_types::{BlockHash, ChunkPathHash, GossipCacheKey, H256, IrysPeerId, IrysTransactionId};
 use moka::sync::Cache;
-use reth::revm::primitives::B256;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 

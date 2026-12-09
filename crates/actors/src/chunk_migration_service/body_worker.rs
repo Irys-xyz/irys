@@ -664,7 +664,7 @@ impl SubmoduleDrain {
         }
         let first = i64::from(*key);
         let tx_start = i64::from(*job.start_offset);
-        let last = (tx_start + num_chunks - 1).min(i64::from(*self.interval.end()));
+        let last = (tx_start + num_chunks - 1).min(i64::from(**self.interval.end()));
         if last < first {
             return Vec::new();
         }
@@ -708,8 +708,8 @@ impl SubmoduleDrain {
         let intervals = self.sm.label_runs();
         let mut runs = Vec::new();
         for (interval, kind) in intervals.overlapping(ii(start, end)) {
-            let run_start = i64::from(*interval.start()).max(first);
-            let run_end = i64::from(*interval.end()).min(last);
+            let run_start = i64::from(**interval.start()).max(first);
+            let run_end = i64::from(**interval.end()).min(last);
             if run_start <= run_end {
                 runs.push((run_start, run_end, *kind));
             }
@@ -854,7 +854,7 @@ impl SubmoduleDrain {
         })?;
         let tx_start = i64::from(*job.start_offset);
         let first = i64::from(*key);
-        let last = (tx_start + num_chunks - 1).min(i64::from(*self.interval.end()));
+        let last = (tx_start + num_chunks - 1).min(i64::from(**self.interval.end()));
         if last < first {
             return Ok(JobOutcome::Settled);
         }

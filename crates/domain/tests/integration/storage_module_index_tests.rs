@@ -197,7 +197,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         .unwrap();
 
     let submodule2 = storage_modules[0]
-        .get_submodule(tx_partition_range.end())
+        .get_submodule(*tx_partition_range.end())
         .ok_or(eyre::eyre!("Storage module not found"))
         .unwrap();
 
@@ -216,10 +216,10 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let data_root = tx_headers[2].data_root;
     let last_byte_index = proofs[2].last_byte_index as u64;
     let bytes_in_tx =
-        (last_byte_index + 1) - (*(tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
+        (last_byte_index + 1) - (*(*tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
     let data_size = tx_headers[2].data_size;
     assert_eq!(bytes_in_tx, data_size);
-    let start_chunk_offset = tx_ledger_range.end() + 1_u64;
+    let start_chunk_offset = *tx_ledger_range.end() + 1_u64;
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
         start_chunk_offset,
         &partition_0_range,
@@ -229,7 +229,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let _ = storage_modules[0].index_transaction_data(&tx_headers[2], tx_path, tx_ledger_range, 0);
 
     let submodule3 = storage_modules[0]
-        .get_submodule(tx_partition_range.end())
+        .get_submodule(*tx_partition_range.end())
         .ok_or(eyre::eyre!("Storage module not found"))
         .unwrap();
 
@@ -254,9 +254,9 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let data_size = tx_headers[3].data_size;
     let last_byte_index = proofs[3].last_byte_index as u64;
     let bytes_in_tx =
-        (last_byte_index + 1) - (*(tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
+        (last_byte_index + 1) - (*(*tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
     assert_eq!(bytes_in_tx, data_size);
-    let start_chunk_offset = tx_ledger_range.end() + 1_u64;
+    let start_chunk_offset = *tx_ledger_range.end() + 1_u64;
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
         start_chunk_offset,
         &partition_0_range,
@@ -298,9 +298,9 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let data_size = tx_headers[4].data_size;
     let last_byte_index = proofs[4].last_byte_index as u64;
     let bytes_in_tx =
-        (last_byte_index + 1) - ((*tx_ledger_range.end() + 1) * config.consensus.chunk_size);
+        (last_byte_index + 1) - ((**tx_ledger_range.end() + 1) * config.consensus.chunk_size);
     assert_eq!(bytes_in_tx, data_size);
-    let start_chunk_offset = tx_ledger_range.end() + 1_u64;
+    let start_chunk_offset = *tx_ledger_range.end() + 1_u64;
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
         start_chunk_offset,
         &partition_1_range,
@@ -484,7 +484,7 @@ fn verify_placement_offsets(
     submodule
         .db
         .view(|tx| {
-            for offset in *chunk_range.0.start()..=*chunk_range.0.end() {
+            for offset in **chunk_range.0.start()..=**chunk_range.0.end() {
                 match tx.get_path_hashes_by_offset(PartitionChunkOffset::from(offset))? {
                     Some(paths) => {
                         let tx_ph = paths
@@ -521,7 +521,7 @@ fn calculate_tx_ranges(
         start_chunk_offset + num_chunks_in_tx,
     ));
 
-    let partition_start = *start_chunk_offset as i64 - *partition_range.start() as i64;
+    let partition_start = *start_chunk_offset as i64 - **partition_range.start() as i64;
     if partition_start < 0 {
         num_chunks_in_tx = (num_chunks_in_tx as i64 + partition_start) as u64;
     }

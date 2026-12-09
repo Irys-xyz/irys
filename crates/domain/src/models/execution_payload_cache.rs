@@ -389,7 +389,7 @@ impl ExecutionPayloadCache {
         evm_block_hash: &B256,
     ) -> Result<ExecutionData, ExecutionPayloadWaitError> {
         let sealed_block = self.wait_for_sealed_block(evm_block_hash, false).await?;
-        Ok(<<irys_reth_node_bridge::irys_reth::IrysEthereumNode as reth::api::NodeTypes>::Payload as reth::api::PayloadTypes>::block_to_payload(sealed_block))
+        Ok(<<irys_reth_node_bridge::irys_reth::IrysEthereumNode as reth::api::NodeTypes>::Payload as reth::api::PayloadTypes>::block_to_payload(sealed_block, None))
     }
 
     /// Same as [ExecutionPayloadCache::wait_for_payload], but returns the sealed block instead

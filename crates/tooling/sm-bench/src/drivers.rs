@@ -185,7 +185,7 @@ mod span_view {
                 (&'a nodit::Interval<PartitionChunkOffset>, &'a ChunkType),
                 nodit::Interval<PartitionChunkOffset>,
             > {
-                self.inner.get_key_value_at_point(point)
+                self.inner.get_key_value_at_point(&point)
             }
 
             /// Every stored run. Each item is noted. This is the only iterator.

@@ -1449,15 +1449,15 @@ fn find_block_range(
             max_chunk_offset_across_all_partitions,
         );
         global_start =
-            Some(global_start.map_or(*chunk_range.start(), |s| s.min(*chunk_range.start())));
-        global_end = Some(global_end.map_or(*chunk_range.end(), |e| e.max(*chunk_range.end())));
+            Some(global_start.map_or(**chunk_range.start(), |s| s.min(**chunk_range.start())));
+        global_end = Some(global_end.map_or(**chunk_range.end(), |e| e.max(**chunk_range.end())));
 
         let mut chunk_offset = *chunk_range.start();
         while chunk_offset < *chunk_range.end() {
             // Branch-correct: resolve the offset against the parent's own ancestry
             // (tree-then-index, C1-gated), not the migrated-only index.
             let (height, block_hash, block_base, block_total) = resolve_ledger_offset_to_block(
-                chunk_offset,
+                *chunk_offset,
                 parent_block_hash,
                 ledger_type,
                 block_tree_guard,
@@ -1494,7 +1494,7 @@ fn find_block_range(
             // fail loud on a corrupted index instead of spinning forever on a
             // non-advancing probe.
             ensure!(
-                block_total > chunk_offset,
+                block_total > *chunk_offset,
                 "non-advancing block-index probe in {:?} ledger: block at height {} \
                  resolved for chunk offset {} has cumulative total {} (must exceed \
                  the probed offset) — corrupted ledger index",
@@ -1503,7 +1503,7 @@ fn find_block_range(
                 chunk_offset,
                 block_total,
             );
-            chunk_offset = block_total.min(*chunk_range.end());
+            chunk_offset = LedgerChunkOffset::from(block_total.min(**chunk_range.end()));
         }
     }
 
@@ -1703,7 +1703,7 @@ fn filter_transactions_by_chunk_range(
 
         // Start trim (earliest boundary): skip transactions that start before
         // the partition; we only include transactions starting within it.
-        if is_earliest && tx_start < partition_range.start() {
+        if is_earliest && tx_start < *partition_range.start() {
             tracing::debug!("  Skipping (starts before partition)");
             current_offset = tx_end;
             continue;
@@ -1712,7 +1712,7 @@ fn filter_transactions_by_chunk_range(
         // at or after the partition end (one starting exactly at the end belongs
         // to the next partition). Independent of the start trim so a sole block
         // (min == max) applies both.
-        if is_latest && tx_start >= partition_range.end() {
+        if is_latest && tx_start >= *partition_range.end() {
             tracing::debug!("  Breaking (starts at or after partition end)");
             break;
         }

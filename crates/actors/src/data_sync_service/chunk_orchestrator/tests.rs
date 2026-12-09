@@ -2838,7 +2838,7 @@ async fn fragmented_entropy_tick_does_not_rebuild_every_interval() {
         let mut intervals = sm.intervals().write().unwrap();
         let covered: Vec<_> = intervals.iter().map(|(interval, _)| *interval).collect();
         for interval in covered {
-            let _ = intervals.cut(interval);
+            let _ = intervals.cut(&interval);
         }
         for index in 0..FRAGMENTS {
             let offset = PartitionChunkOffset::from(index * 2);

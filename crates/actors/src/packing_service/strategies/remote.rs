@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
 use irys_types::{
@@ -10,7 +11,6 @@ use irys_types::{
     partition_chunk_offset_ii,
     remote_packing::{REMOTE_PACK_WINDOW_CHUNKS, RemotePackingRequest},
 };
-use reth::revm::primitives::bytes::{Bytes, BytesMut};
 use tokio::sync::Notify;
 use tracing::{debug, error};
 
@@ -75,7 +75,7 @@ impl RemotePackingStrategy {
             if u64::from(range_start) >= storage_module.partition_chunks() {
                 return Ok(false);
             }
-            if range_start > range_end {
+            if range_start > *range_end {
                 return Err(format!(
                     "remote packing produced a chunk past inclusive end {range_end}"
                 ));
@@ -278,7 +278,7 @@ async fn wait_for_stream_room(
 
 #[async_trait]
 impl super::PackingStrategy for RemotePackingStrategy {
-    #[tracing::instrument(level = "trace", skip_all, fields(storage_module.id = storage_module_id, chunk.range_start = *chunk_range.0.start(), chunk.range_end = *chunk_range.0.end(), partition.hash = %partition_hash))]
+    #[tracing::instrument(level = "trace", skip_all, fields(storage_module.id = storage_module_id, chunk.range_start = **chunk_range.0.start(), chunk.range_end = **chunk_range.0.end(), partition.hash = %partition_hash))]
     async fn pack(
         &self,
         storage_module: &Arc<StorageModule>,
@@ -288,8 +288,8 @@ impl super::PackingStrategy for RemotePackingStrategy {
         storage_module_id: usize,
         short_writes_before_sync: u32,
     ) -> Result<(), String> {
-        let range_start = *chunk_range.0.start();
-        let range_end = *chunk_range.0.end();
+        let range_start = **chunk_range.0.start();
+        let range_end = **chunk_range.0.end();
         let mut window_start = range_start;
 
         // One request per window. A window that misses its budget returns Err
@@ -390,13 +390,13 @@ mod short_stream_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use bytes::Bytes;
     use irys_domain::{ChunkType, StorageModule, StorageModuleInfo};
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
         ConsensusConfig, NodeConfig, PartitionChunkOffset, PartitionChunkRange, ii,
         partition::PartitionHash, partition_chunk_offset_ii,
     };
-    use reth::revm::primitives::bytes::Bytes;
     use tokio::sync::Notify;
 
     use super::super::PackingStrategy as _;

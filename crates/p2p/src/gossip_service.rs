@@ -599,64 +599,67 @@ pub fn spawn_p2p_server_watcher_task(
         move |mut task_shutdown_signal| async move {
             debug!("Starting gossip service watch thread");
 
-            let tasks_shutdown_handle = task_executor_clone.spawn_critical_with_shutdown_signal(
-                "server shutdown task",
-                |_| async move {
-                    let mut early_exit_result: Option<TaskExecutionResult> = None;
-                    tokio::select! {
-                        _ = task_shutdown_signal.recv() => {
-                            debug!("Gossip service shutdown signal received");
+            let tasks_shutdown_handle = task_executor_clone
+                .spawn_critical_with_graceful_shutdown_signal(
+                    "server shutdown task",
+                    |_| async move {
+                        let mut early_exit_result: Option<TaskExecutionResult> = None;
+                        tokio::select! {
+                            _ = task_shutdown_signal.recv() => {
+                                debug!("Gossip service shutdown signal received");
+                            }
+                            broadcast_res = broadcast_task_handle.wait_for_exit() => {
+                                warn!("Gossip broadcast exited because: {:?}", broadcast_res);
+                                early_exit_result = Some(broadcast_res);
+                            }
                         }
-                        broadcast_res = broadcast_task_handle.wait_for_exit() => {
-                            warn!("Gossip broadcast exited because: {:?}", broadcast_res);
-                            early_exit_result = Some(broadcast_res);
+
+                        // Before the HTTP drain: the graceful stop can take
+                        // the node's whole gossip stop budget.
+                        info!(shutdown.phase = "chunk_fetch_stop", "Gossip shutdown phase");
+                        chunk_announce.stop_fetches().await;
+
+                        info!(
+                            shutdown.phase = "server_stop_graceful",
+                            "Gossip shutdown phase"
+                        );
+                        debug!("Sending stop signal to server handle...");
+                        server_handle.stop(true).await;
+                        debug!(
+                            "Server handle stop signal sent, waiting for server to shut down..."
+                        );
+
+                        debug!("Shutting down gossip service tasks");
+                        let mut errors: Vec<GossipError> = vec![];
+
+                        debug!("Gossip listener stopped");
+
+                        let mut handle_result = |res: TaskExecutionResult| match res {
+                            Ok(()) => {}
+                            Err(error) => errors.push(GossipError::Internal(
+                                InternalGossipError::Unknown(error.to_string()),
+                            )),
+                        };
+
+                        if let Some(res) = early_exit_result {
+                            info!("Gossip broadcast already exited");
+                            handle_result(res);
+                        } else {
+                            info!(shutdown.phase = "broadcast_stop", "Gossip shutdown phase");
+                            info!("Stopping gossip broadcast");
+                            handle_result(broadcast_task_handle.stop().await);
                         }
-                    }
 
-                    // Before the HTTP drain: the graceful stop can take
-                    // the node's whole gossip stop budget.
-                    info!(shutdown.phase = "chunk_fetch_stop", "Gossip shutdown phase");
-                    chunk_announce.stop_fetches().await;
-
-                    info!(
-                        shutdown.phase = "server_stop_graceful",
-                        "Gossip shutdown phase"
-                    );
-                    debug!("Sending stop signal to server handle...");
-                    server_handle.stop(true).await;
-                    debug!("Server handle stop signal sent, waiting for server to shut down...");
-
-                    debug!("Shutting down gossip service tasks");
-                    let mut errors: Vec<GossipError> = vec![];
-
-                    debug!("Gossip listener stopped");
-
-                    let mut handle_result = |res: TaskExecutionResult| match res {
-                        Ok(()) => {}
-                        Err(error) => errors.push(GossipError::Internal(
-                            InternalGossipError::Unknown(error.to_string()),
-                        )),
-                    };
-
-                    if let Some(res) = early_exit_result {
-                        info!("Gossip broadcast already exited");
-                        handle_result(res);
-                    } else {
-                        info!(shutdown.phase = "broadcast_stop", "Gossip shutdown phase");
-                        info!("Stopping gossip broadcast");
-                        handle_result(broadcast_task_handle.stop().await);
-                    }
-
-                    if errors.is_empty() {
-                        info!("Gossip main task finished without errors");
-                    } else {
-                        warn!("Gossip main task finished with errors:");
-                        for error in errors {
-                            warn!("Error: {}", error);
-                        }
-                    };
-                },
-            );
+                        if errors.is_empty() {
+                            info!("Gossip main task finished without errors");
+                        } else {
+                            warn!("Gossip main task finished with errors:");
+                            for error in errors {
+                                warn!("Error: {}", error);
+                            }
+                        };
+                    },
+                );
 
             info!(shutdown.phase = "server_join", "Gossip shutdown phase");
             match server.await {

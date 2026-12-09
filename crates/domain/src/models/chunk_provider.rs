@@ -266,8 +266,8 @@ impl ChunkProvider {
                     continue;
                 }
             };
-            let start = partition_range.start();
-            let end = partition_range.end();
+            let start = *partition_range.start();
+            let end = *partition_range.end();
             // A one-offset overlap errors when the index names a chunk the disk
             // does not hold. Read that module offset by offset and keep the rest.
             let mut batch = match module.generate_full_chunks(start, end) {
@@ -280,7 +280,7 @@ impl ChunkProvider {
                     None
                 }
             };
-            let ledger_start = *module_range.start();
+            let ledger_start = **module_range.start();
             let mut cursor = start.0;
             loop {
                 let partition_offset = PartitionChunkOffset(cursor);
@@ -586,7 +586,7 @@ impl ChunkProvider {
         // find a SM that contains this data root, return the start_offsets once we find it
         for sm in sms {
             let sm_range_start = match sm.get_storage_module_ledger_offsets() {
-                Ok(range) => range.start(),
+                Ok(range) => *range.start(),
                 Err(error) => {
                     debug!(
                         error = %error,

@@ -1172,7 +1172,7 @@ mod tests {
         let start = std::time::Instant::now();
         loop {
             let entropy = storage_module.get_intervals(ChunkType::Entropy);
-            if entropy.len() == 1 && *entropy[0].start() == 0 && *entropy[0].end() == SPAN_END {
+            if entropy.len() == 1 && **entropy[0].start() == 0 && **entropy[0].end() == SPAN_END {
                 break;
             }
             if start.elapsed() > Duration::from_secs(30) {

@@ -1,13 +1,12 @@
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::PayloadAttributes;
 use clap::{CommandFactory as _, FromArgMatches as _, parser::ValueSource};
 use irys_database::db::RethDbWrapper;
-use irys_reth::{IrysEngineValidatorBuilder, IrysEthereumNode, IrysPayloadBuilderAttributes};
+use irys_reth::{IrysEngineValidatorBuilder, IrysEthereumNode, IrysPayloadAttributes};
 use irys_types::NetworkConfigWithDefaults as _;
 use reth::{
     args::{DatabaseArgs, MetricArgs, RpcServerArgs},
-    revm::primitives::B256,
     rpc::builder::{RethRpcModule, RpcModuleSelection, TransportRpcModules},
     tasks::TaskExecutor,
 };
@@ -49,23 +48,19 @@ pub type RethNodeAddOns = RpcAddOns<
 
 pub type RethNode = FullNode<RethNodeAdapter, RethNodeAddOns>;
 
-pub fn eth_payload_attributes(timestamp: u64) -> IrysPayloadBuilderAttributes {
-    use irys_reth::IrysPayloadAttributes;
-    use reth_node_api::PayloadBuilderAttributes as _;
-
-    let rpc_attributes = IrysPayloadAttributes {
+pub fn eth_payload_attributes(timestamp: u64) -> IrysPayloadAttributes {
+    IrysPayloadAttributes {
         inner: PayloadAttributes {
             timestamp,
             prev_randao: B256::ZERO,
             suggested_fee_recipient: Address::ZERO,
             withdrawals: Some(vec![]),
             parent_beacon_block_root: Some(B256::ZERO),
+            slot_number: None,
+            target_gas_limit: None,
         },
         shadow_txs: vec![],
-    };
-
-    IrysPayloadBuilderAttributes::try_new(B256::ZERO, rpc_attributes, 0)
-        .expect("IrysPayloadBuilderAttributes::try_new is infallible")
+    }
 }
 
 #[derive(Clone)]
@@ -270,7 +265,7 @@ pub async fn run_node(
     reth_config.datadir.datadir = node_config.reth_data_dir().into();
     reth_config.rpc.http_corsdomain = Some("*".to_string());
     reth_config.engine.persistence_threshold = 0;
-    reth_config.engine.memory_block_buffer_target = 0;
+    reth_config.engine.memory_block_buffer_target = Some(0);
 
     let subpool_max_tx_count = 1_000_000;
     let subpool_max_size_mb = 1000;
@@ -306,7 +301,6 @@ pub async fn run_node(
     let db_arguments = db_args
         .database_args()
         .with_growth_step((10 * MEGABYTE).into())
-        .with_shrink_threshold((20 * MEGABYTE).try_into()?)
         .with_sync_mode(Some(node_config.reth.db_sync_mode.into()));
 
     let data_dir = reth_config.datadir();
@@ -338,7 +332,7 @@ pub async fn run_node(
         .in_current_span()
         .await?;
 
-    let context = IrysRethNodeAdapter::new(handle.node.clone());
+    let context = IrysRethNodeAdapter::new(handle.node.clone(), database);
     // check that the latest height lines up with the expected latest height from irys
 
     let latest = context
@@ -363,7 +357,7 @@ pub async fn run_node(
             &latest.header.number,
             &latest_evm_block_hash,
             &irys_tip.header.number
-        )
+        );
     }
 
     Ok((handle, context))
@@ -478,7 +472,7 @@ mod tests {
             "eth_chainId",
         ] {
             module
-                .register_method(name, |_, _, _| "")
+                .register_method(name, |_, _| "")
                 .expect("unique method name");
         }
         let mut modules = TransportRpcModules::default()

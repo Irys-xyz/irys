@@ -1,0 +1,26 @@
+[package]
+name = "irys-macros-compact"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+proc-macro = true
+# No tests: without this, `cargo test` would build and link a test binary for it that runs
+# nothing.
+test = false
+
+[dependencies]
+proc-macro2 = "1"
+quote.workspace = true
+syn = { workspace = true, features = ["full", "derive", "extra-traits"] }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

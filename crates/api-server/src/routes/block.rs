@@ -4,10 +4,11 @@ use actix_web::{
     Result,
     web::{self, Json},
 };
+use alloy_primitives::TxHash;
 use irys_actors::block_tree_service;
 use irys_types::ToBase58 as _;
 use irys_types::{CombinedBlockHeader, ExecutionHeader, H256};
-use reth::{providers::BlockReader as _, revm::primitives::alloy_primitives::TxHash};
+use reth::providers::BlockReader as _;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, str::FromStr};
 

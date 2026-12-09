@@ -23,7 +23,8 @@ use reth::payload::EthBuiltPayload;
 use reth::rpc::types::TransactionTrait as _;
 use reth::{
     providers::{
-        AccountReader as _, BlockReader as _, ReceiptProvider as _, TransactionsProvider as _,
+        AccountReader as _, BlockReader as _, ReceiptProvider as _, StateProviderFactory as _,
+        TransactionsProvider as _,
     },
     rpc::types::TransactionRequest,
 };
@@ -136,7 +137,8 @@ async fn test_blockprod() -> eyre::Result<()> {
     // ensure that the balance for the storage user has decreased
     let signer_balance = context
         .provider
-        .basic_account(&user_account.alloy_address())
+        .latest()
+        .and_then(|state| state.basic_account(&user_account.alloy_address()))
         .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
         .unwrap_or_else(|err| {
             tracing::warn!("Failed to get signer_b balance: {}", err);
@@ -158,7 +160,8 @@ async fn test_blockprod() -> eyre::Result<()> {
     let block_reward_address = node.cfg.signer().alloy_address();
     let block_reward_balance = context
         .provider
-        .basic_account(&block_reward_address)
+        .latest()
+        .and_then(|state| state.basic_account(&block_reward_address))
         .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
         .unwrap_or_else(|err| {
             tracing::warn!("Failed to get block reward address balance: {}", err);
@@ -288,7 +291,8 @@ async fn test_blockprod() -> eyre::Result<()> {
     );
     let exact_user_balance = context
         .provider
-        .basic_account(&exact_user.alloy_address())
+        .latest()
+        .and_then(|state| state.basic_account(&exact_user.alloy_address()))
         .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
         .unwrap_or_else(|err| {
             tracing::warn!("Failed to get user balance: {}", err);
@@ -595,7 +599,8 @@ async fn heavy_staking_pledging_txs_included() -> eyre::Result<()> {
     let reth_context = genesis_node.node_ctx.reth_node_adapter.clone();
     let initial_balance = reth_context
         .provider
-        .basic_account(&peer_signer.alloy_address())
+        .latest()
+        .and_then(|state| state.basic_account(&peer_signer.alloy_address()))
         .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
         .unwrap_or_else(|err| {
             tracing::warn!("Failed to get peer balance: {}", err);
@@ -689,7 +694,8 @@ async fn heavy_staking_pledging_txs_included() -> eyre::Result<()> {
     // Get balance after both stake and pledge transactions
     let balance_after_block1 = reth_context
         .provider
-        .basic_account(&peer_signer.alloy_address())
+        .latest()
+        .and_then(|state| state.basic_account(&peer_signer.alloy_address()))
         .map(|account_info| account_info.map_or(ZERO_BALANCE, |acc| acc.balance))
         .unwrap_or_else(|err| {
             tracing::warn!("Failed to get peer balance: {}", err);

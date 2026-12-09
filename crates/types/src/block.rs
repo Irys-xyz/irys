@@ -26,6 +26,7 @@ use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
 use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
 use derive_more::Display;
+use irys_macros_compact::IrysCompact;
 use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
@@ -58,7 +59,7 @@ pub type EvmBlockHash = B256;
     PartialEq,
     RlpEncodable,
     RlpDecodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
@@ -433,7 +434,7 @@ impl Versioned for IrysBlockHeaderV1 {
     PartialEq,
     RlpEncodable,
     RlpDecodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
@@ -595,7 +596,7 @@ impl IrysBlockHeaderV1 {
     Deserialize,
     RlpDecodable,
     RlpEncodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
@@ -629,7 +630,7 @@ pub type TxRoot = H256;
     Deserialize,
     RlpDecodable,
     RlpEncodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
@@ -810,7 +811,7 @@ pub fn get_ingress_proofs(
     Deserialize,
     RlpDecodable,
     RlpEncodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
@@ -985,7 +986,7 @@ pub struct CombinedBlockHeader {
     PartialOrd,
     Ord,
     Hash,
-    Compact,
+    IrysCompact,
     strum::VariantArray,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
@@ -1176,7 +1177,7 @@ pub struct BlockIndexItem {
 
 /// A [`BlockIndexItem`] contains a vec of [`LedgerIndexItem`]s which store the size
 /// and and the `tx_root` of the ledger in that block.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, Compact)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LedgerIndexItem {
     /// The total number of chunks in this ledger since genesis

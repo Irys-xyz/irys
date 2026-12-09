@@ -1,6 +1,5 @@
-use alloy_core::primitives::{B256, U256};
+use alloy_core::primitives::{B256, Bytes, U256};
 use alloy_genesis::GenesisAccount;
-use reth::revm::state::Bytecode;
 use std::{collections::BTreeMap, fs::remove_dir_all};
 
 use irys_reth_node_bridge::{dump::dump_state, genesis::init_state};
@@ -45,7 +44,7 @@ async fn test_genesis_state_dump_and_restore() -> eyre::Result<()> {
                     (B256::random(), B256::ZERO),
                     (B256::ZERO, B256::random()),
                 ])),
-                code: Some(Bytecode::default().bytes()),
+                code: Some(Bytes::new()),
                 ..Default::default()
             },
         ),

@@ -12,13 +12,14 @@ use tracing::debug;
 // Old DataTransactionHeaderV1 structure used in migration modules
 // This is kept for historical migration purposes only
 mod old_structures {
+    use irys_macros_compact::IrysCompact;
     use irys_types::{H256, IrysAddress, IrysSignature, transaction::BoundedFee};
-    use reth_codecs::Compact;
+    use reth_codecs::{Compact, DecompressError};
     use serde::{Deserialize, Serialize};
 
     /// Old DataTransactionHeaderV1 WITH promoted_height field
     /// Used for v1_to_v2 migration - mirrors the structure before promoted_height was removed
-    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Compact)]
+    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IrysCompact)]
     #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) struct DataTransactionHeaderV1WithPromotedHeight {
         pub id: H256,
@@ -122,7 +123,7 @@ mod old_structures {
     }
 
     impl reth_db_api::table::Decompress for CompactTxHeaderOld {
-        fn decompress(value: &[u8]) -> Result<Self, super::DatabaseError> {
+        fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
             let (obj, _) = Compact::from_compact(value, value.len());
             Ok(obj)
         }
@@ -147,11 +148,12 @@ mod old_structures {
 // At V2 the inline header still carries `bundle_format: Option<u64>`; the
 // rename to `metadata_format: u8` is what V2 → V3 performs.
 mod v2_structures {
+    use irys_macros_compact::IrysCompact;
     use irys_types::{H256, IrysAddress, IrysSignature, transaction::BoundedFee};
-    use reth_codecs::Compact;
+    use reth_codecs::{Compact, DecompressError};
     use serde::{Deserialize, Serialize};
 
-    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Compact)]
+    #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IrysCompact)]
     #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub(super) struct DataTransactionHeaderV1WithBundleFormat {
         pub id: H256,
@@ -251,7 +253,7 @@ mod v2_structures {
     }
 
     impl reth_db_api::table::Decompress for CompactTxHeaderV2 {
-        fn decompress(value: &[u8]) -> Result<Self, super::DatabaseError> {
+        fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
             let (obj, _) = Compact::from_compact(value, value.len());
             Ok(obj)
         }

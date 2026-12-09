@@ -1244,7 +1244,7 @@ mod tests {
         let span = ii(free_offset, free_offset);
         {
             let mut intervals = fixture.sm.intervals().write().unwrap();
-            let _ = intervals.cut(span);
+            let _ = intervals.cut(&span);
             intervals
                 .insert_merge_touching_if_values_equal(span, ChunkType::Uninitialized)
                 .expect("free test offset should accept Uninitialized");
@@ -1268,7 +1268,7 @@ mod tests {
         );
         {
             let mut intervals = fixture.sm.intervals().write().unwrap();
-            let _ = intervals.cut(span);
+            let _ = intervals.cut(&span);
             intervals
                 .insert_merge_touching_if_values_equal(span, ChunkType::Entropy)
                 .expect("free test offset should accept Entropy");

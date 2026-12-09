@@ -12,7 +12,7 @@ use reth_node_builder::{
 };
 use reth_transaction_pool::{EthPooledTransaction, TransactionPool};
 
-use crate::{IrysPayloadAttributes, IrysPayloadBuilderAttributes};
+use crate::IrysPayloadAttributes;
 
 /// A basic ethereum payload service.
 #[derive(Clone, Debug, Default)]
@@ -27,11 +27,8 @@ where
             Primitives = PrimitivesTy<Types>,
             NextBlockEnvCtx = reth_evm::NextBlockEnvAttributes,
         > + 'static,
-    Types::Payload: PayloadTypes<
-            BuiltPayload = EthBuiltPayload,
-            PayloadAttributes = IrysPayloadAttributes,
-            PayloadBuilderAttributes = IrysPayloadBuilderAttributes,
-        >,
+    Types::Payload:
+        PayloadTypes<BuiltPayload = EthBuiltPayload, PayloadAttributes = IrysPayloadAttributes>,
 {
     type PayloadBuilder = crate::payload::IrysPayloadBuilder<Pool, Node::Provider, Evm>;
 

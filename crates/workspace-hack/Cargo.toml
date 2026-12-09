@@ -21,81 +21,86 @@ test = false
 ### BEGIN HAKARI SECTION
 [dependencies]
 actix-router = { version = "0.5", default-features = false, features = ["http", "unicode"] }
-ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
-alloy-consensus = { version = "1", default-features = false, features = ["arbitrary", "k256", "kzg", "serde", "serde-bincode-compat"] }
-alloy-consensus-any = { version = "1", default-features = false, features = ["arbitrary", "serde"] }
+alloy-consensus = { version = "2", default-features = false, features = ["arbitrary", "k256", "kzg", "secp256k1", "serde", "serde-bincode-compat"] }
+alloy-consensus-any = { version = "2", default-features = false, features = ["arbitrary", "serde"] }
 alloy-eip2124 = { version = "0.2", default-features = false, features = ["arbitrary", "serde"] }
 alloy-eip2930 = { version = "0.2", default-features = false, features = ["arbitrary", "serde"] }
 alloy-eip7702 = { version = "0.6", default-features = false, features = ["arbitrary", "k256", "serde", "serde-bincode-compat"] }
-alloy-eip7928 = { version = "0.3", default-features = false, features = ["arbitrary", "serde"] }
-alloy-eips = { version = "1", default-features = false, features = ["arbitrary", "k256", "kzg", "serde", "serde-bincode-compat", "ssz"] }
-alloy-evm = { version = "0.27", default-features = false, features = ["call-util", "rpc", "std"] }
-alloy-genesis = { version = "1", default-features = false, features = ["serde-bincode-compat", "std"] }
-alloy-hardforks = { version = "0.4", default-features = false, features = ["serde"] }
+alloy-eip7928 = { version = "0.4", default-features = false, features = ["arbitrary", "rlp", "serde"] }
+alloy-eip8141 = { version = "0.2", default-features = false, features = ["arbitrary", "serde"] }
+alloy-eips = { version = "2", default-features = false, features = ["arbitrary", "k256", "kzg", "serde", "serde-bincode-compat", "ssz"] }
 alloy-json-abi = { version = "1", default-features = false, features = ["serde_json", "std"] }
-alloy-primitives = { version = "1", features = ["arbitrary", "k256", "map-indexmap", "rand", "rlp", "serde"] }
+alloy-primitives = { version = "1", features = ["arbitrary", "k256", "rand", "rlp", "secp256k1", "serde"] }
 alloy-rlp = { version = "0.3", features = ["arrayvec", "core-error", "core-net", "derive"] }
-alloy-rpc-client = { version = "1", default-features = false, features = ["ipc", "reqwest", "ws"] }
-alloy-rpc-types-engine = { version = "1", default-features = false, features = ["jwt", "kzg", "serde", "ssz"] }
-alloy-rpc-types-eth = { version = "1", default-features = false, features = ["arbitrary", "serde-bincode-compat"] }
-alloy-serde = { version = "1", default-features = false, features = ["arbitrary"] }
-alloy-signer-local = { version = "1", default-features = false, features = ["mnemonic"] }
+alloy-rpc-client = { version = "2", default-features = false, features = ["ipc", "reqwest", "ws"] }
+alloy-rpc-types-engine = { version = "2", default-features = false, features = ["jwt-aws-lc-rs", "kzg", "serde", "ssz"] }
+alloy-rpc-types-eth = { version = "2", default-features = false, features = ["arbitrary", "serde-bincode-compat"] }
+alloy-serde = { version = "2", default-features = false, features = ["arbitrary"] }
+alloy-signer-local = { version = "2", default-features = false, features = ["mnemonic"] }
 alloy-sol-type-parser = { version = "1", default-features = false, features = ["eip712", "serde", "std"] }
 alloy-sol-types = { version = "1", default-features = false, features = ["arbitrary", "eip712-serde", "std"] }
 alloy-trie = { version = "0.9", default-features = false, features = ["arbitrary", "ethereum", "serde"] }
+anstream = { version = "1" }
+ark-serialize = { version = "0.6", default-features = false, features = ["derive", "serde", "std"] }
 arrayvec = { version = "0.7", features = ["serde"] }
+async-compression = { version = "0.4", default-features = false, features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
 backon = { version = "1" }
 base64-3c51e837cfc5589a = { package = "base64", version = "0.22" }
 base64-647d43efb71741da = { package = "base64", version = "0.21" }
 bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
-bitvec = { version = "1", features = ["serde"] }
-blst = { version = "0.3" }
-bs58 = { version = "0.5", features = ["check"] }
+block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
+blst = { version = "0.3", features = ["serde"] }
 byteorder = { version = "1" }
 bytes = { version = "1", features = ["serde"] }
 c-kzg = { version = "2", default-features = false, features = ["arbitrary", "ethereum_kzg_settings", "serde", "std"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env", "string"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "env", "help", "std", "string", "suggestions", "usage"] }
+compression-codecs = { version = "0.4", default-features = false, features = ["brotli", "gzip", "zlib", "zstd"] }
 const-hex = { version = "1", features = ["core-error", "serde"] }
 crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crunchy = { version = "0.2", features = ["std"] }
-crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
+ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 dashmap = { version = "6", default-features = false, features = ["arbitrary", "inline", "serde"] }
 data-encoding = { version = "2" }
 derive_more = { version = "2", features = ["full"] }
-digest = { version = "0.10", features = ["mac", "oid", "std"] }
-ecdsa = { version = "0.16", default-features = false, features = ["pkcs8", "serde", "signing", "std", "verifying"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
+ecdsa-9067fe90e8c1f593 = { package = "ecdsa", version = "0.17", default-features = false, features = ["algorithm", "getrandom", "serde", "std"] }
+ecdsa-986da7b5efc2b80e = { package = "ecdsa", version = "0.16", default-features = false, features = ["der", "serde", "signing", "std", "verifying"] }
 either = { version = "1", features = ["serde", "use_std"] }
-elliptic-curve = { version = "0.13", default-features = false, features = ["arithmetic", "digest", "hazmat", "serde", "std"] }
+elliptic-curve-582f2526e08bb6a0 = { package = "elliptic-curve", version = "0.14", default-features = false, features = ["digest", "getrandom", "serde", "std"] }
+elliptic-curve-594e8ee84c453af0 = { package = "elliptic-curve", version = "0.13", default-features = false, features = ["arithmetic", "digest", "hazmat", "serde", "std"] }
+evm2 = { version = "1", default-features = false, features = ["arbitrary", "block", "blst", "c-kzg", "p256-aws-lc-rs", "secp256k1", "serde", "std"] }
 fastrand = { version = "2" }
 fixed-map = { version = "0.9", default-features = false, features = ["std"] }
 foldhash = { version = "0.1" }
 form_urlencoded = { version = "1" }
-futures = { version = "0.3", features = ["bilock", "unstable"] }
-futures-channel = { version = "0.3", features = ["sink", "unstable"] }
-futures-core = { version = "0.3", features = ["unstable"] }
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-core = { version = "0.3" }
 futures-executor = { version = "0.3" }
-futures-io = { version = "0.3", features = ["unstable"] }
+futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std", "unstable"] }
-futures-timer = { version = "3", default-features = false, features = ["wasm-bindgen"] }
-futures-util = { version = "0.3", features = ["bilock", "channel", "io", "sink", "unstable"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 generic-array = { version = "0.14", default-features = false, features = ["more_lengths", "zeroize"] }
-getrandom = { version = "0.2", default-features = false, features = ["std"] }
-hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
-hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", features = ["serde"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["allocator-api2", "default-hasher", "inline-more", "serde"] }
+hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "subtle", "zeroize"] }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service"] }
-indexmap = { version = "2", features = ["arbitrary", "serde"] }
 itertools-582f2526e08bb6a0 = { package = "itertools", version = "0.14" }
 itertools-594e8ee84c453af0 = { package = "itertools", version = "0.13" }
-jsonrpsee-core = { version = "0.26", features = ["async-client", "async-wasm-client", "http-helpers", "server"] }
-k256 = { version = "0.13", features = ["serde"] }
+jiff = { version = "0.2", default-features = false, features = ["serde", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+k256-582f2526e08bb6a0 = { package = "k256", version = "0.14", features = ["serde"] }
+k256-594e8ee84c453af0 = { package = "k256", version = "0.13", default-features = false, features = ["ecdsa", "serde", "std"] }
 libc = { version = "0.2", features = ["extra_traits"] }
-libz-sys = { version = "1", default-features = false, features = ["libc", "static"] }
+librocksdb-sys = { version = "0.17", default-features = false, features = ["bindgen-runtime", "bzip2", "lz4", "snappy", "static", "zlib", "zstd"] }
 lock_api = { version = "0.4", features = ["arc_lock", "serde"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
@@ -108,11 +113,12 @@ nybbles = { version = "0.4", default-features = false, features = ["arbitrary", 
 once_cell = { version = "1", features = ["critical-section"] }
 opentelemetry = { version = "0.31", features = ["testing"] }
 opentelemetry_sdk = { version = "0.31", features = ["testing"] }
-parity-scale-codec = { version = "3", features = ["arbitrary", "bytes"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "serde", "std"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard", "serde"] }
 percent-encoding = { version = "2" }
 portable-atomic = { version = "1" }
 ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "std"] }
+primeorder = { version = "0.14", default-features = false, features = ["basepoint-table", "serde", "std"] }
 proc-macro2 = { version = "1" }
 proptest = { version = "1", features = ["alloc", "no_std"] }
 quote = { version = "1" }
@@ -123,145 +129,148 @@ rand_core = { version = "0.9", default-features = false, features = ["os_rng", "
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "charset", "http2", "json", "macos-system-configuration", "rustls-tls", "rustls-tls-native-roots", "stream"] }
-reth-chain-state = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["rayon", "serde", "test-utils"] }
-reth-chainspec = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-codecs = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["serde", "test-utils"] }
-reth-consensus = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["std", "test-utils"] }
-reth-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-db-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-db-models = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["reth-codec", "serde", "test-utils"] }
-reth-discv4 = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-downloaders = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["file-client", "test-utils"] }
-reth-engine-tree = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-ethereum-engine-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-ethereum-forks = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde", "std"] }
-reth-ethereum-primitives = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["arbitrary", "reth-codec", "rpc", "serde", "serde-bincode-compat", "test-utils"] }
-reth-evm = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["metrics", "test-utils"] }
-reth-evm-ethereum = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-execution-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde-bincode-compat", "std"] }
-reth-metrics = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["common"] }
-reth-network = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde", "test-utils"] }
-reth-network-p2p = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-network-peers = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["net", "secp256k1"] }
-reth-network-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["serde", "test-utils"] }
-reth-nippy-jar = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-node-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-payload-builder = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-primitives-traits = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["dashmap", "rayon", "reth-codec", "rpc-compat", "secp256k1", "serde-bincode-compat", "test-utils"] }
-reth-provider = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-prune-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["arbitrary", "reth-codec", "serde", "test-utils"] }
-reth-revm = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["optional-balance-check", "serde", "std", "test-utils", "witness"] }
-reth-stages = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-stages-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-stages-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["reth-codec", "serde", "test-utils"] }
-reth-static-file-types = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["clap", "std"] }
-reth-storage-api = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["db-api", "serde"] }
-reth-storage-errors = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["std"] }
-reth-tasks = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["rayon", "test-utils"] }
-reth-tracing = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c" }
-reth-transaction-pool = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["test-utils"] }
-reth-trie = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["metrics", "serde", "test-utils"] }
-reth-trie-common = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["eip1186", "rayon", "reth-codec", "serde-bincode-compat", "test-utils"] }
-reth-trie-db = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["metrics", "test-utils"] }
-reth-trie-parallel = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", features = ["test-utils"] }
-reth-trie-sparse = { git = "https://github.com/irys-xyz/reth-irys", rev = "324bfb8f99a969a66c2ff6f11cfed974c265ee6c", default-features = false, features = ["metrics", "test-utils"] }
-revm = { version = "34", default-features = false, features = ["blst", "c-kzg", "memory_limit", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_fee_charge", "optional_no_base_fee", "secp256k1", "serde", "std"] }
-revm-bytecode = { version = "8", default-features = false, features = ["serde", "std"] }
-revm-context = { version = "13", default-features = false, features = ["memory_limit", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_fee_charge", "optional_no_base_fee", "serde", "std"] }
-revm-context-interface = { version = "14", default-features = false, features = ["serde", "std"] }
-revm-handler = { version = "15", default-features = false, features = ["serde", "std"] }
-revm-inspector = { version = "15", default-features = false, features = ["serde", "std"] }
-revm-interpreter = { version = "32", default-features = false, features = ["memory_limit", "serde", "std"] }
-revm-precompile = { version = "32", default-features = false, features = ["blst", "c-kzg", "secp256k1", "std"] }
-revm-primitives = { version = "22", features = ["arbitrary", "serde"] }
-revm-state = { version = "9", default-features = false, features = ["serde", "std"] }
-ripemd = { version = "0.1" }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["blocking", "query", "rustls", "stream"] }
+reqwest-5ef9efb8ec2df382 = { package = "reqwest", version = "0.12", default-features = false, features = ["blocking", "charset", "http2", "json", "macos-system-configuration", "rustls-tls", "stream"] }
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["serde", "test-utils"] }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-codecs = { version = "0.9", features = ["serde", "test-utils"] }
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["std", "test-utils"] }
+reth-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["std", "test-utils"] }
+reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-db-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-db-models = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["reth-codec", "serde", "test-utils"] }
+reth-discv4 = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-downloaders = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["file-client", "test-utils"] }
+reth-engine-tree = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["serde", "std"] }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["arbitrary", "reth-codec", "rpc", "serde", "test-utils"] }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["blst", "c-kzg", "metrics", "p256-aws-lc-rs", "test-utils", "witness"] }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["blst", "c-kzg", "p256-aws-lc-rs", "test-utils"] }
+reth-execution-cache = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["serde-bincode-compat", "std"] }
+reth-metrics = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["common"] }
+reth-network = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["serde", "test-utils"] }
+reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["net", "secp256k1"] }
+reth-network-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["serde", "test-utils"] }
+reth-nippy-jar = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-node-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-primitives-traits = { version = "0.9", features = ["dashmap", "eip7928", "rayon", "reth-codec", "rpc-compat", "secp256k1", "serde", "test-utils"] }
+reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-prune-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["arbitrary", "reth-codec", "serde", "test-utils"] }
+reth-stages = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-stages-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["reth-codec", "serde", "test-utils"] }
+reth-static-file-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["clap", "std"] }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["chain-state", "db-api", "serde"] }
+reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["std"] }
+reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["rayon"] }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["rayon", "test-utils"] }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["test-utils"] }
+reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["metrics", "serde", "test-utils"] }
+reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["eip1186", "rayon", "reth-codec", "serde-bincode-compat", "test-utils"] }
+reth-trie-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["metrics", "test-utils"] }
+reth-trie-parallel = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", features = ["test-utils"] }
+reth-trie-sparse = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false, features = ["metrics", "test-utils"] }
+ripemd = { version = "0.2" }
+rocksdb = { version = "0.24" }
 ruint = { version = "1", features = ["alloy-rlp", "arbitrary", "proptest", "rand-09", "serde"] }
 rust_decimal = { version = "1", features = ["serde-with-float"] }
-rustc-hash = { version = "2", features = ["rand"] }
-sec1 = { version = "0.7", features = ["serde", "std", "subtle"] }
+rustc-hash = { version = "2" }
+sec1-c38e5c1d305a1b54 = { package = "sec1", version = "0.8", features = ["ctutils", "serde", "std", "subtle"] }
+sec1-ca01ad9e24f5d932 = { package = "sec1", version = "0.7", features = ["serde", "std", "subtle"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "raw_value", "unbounded_depth"] }
 serde_with = { version = "3", default-features = false, features = ["base64", "macros", "std"] }
-sha1 = { version = "0.10" }
-sha2 = { version = "0.10", features = ["compress"] }
-sha3 = { version = "0.10", features = ["asm"] }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["compress"] }
+sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11", features = ["zeroize"] }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["arbitrary", "const_new", "serde", "union"] }
 socket2-3b31131e45eafb45 = { package = "socket2", version = "0.6", default-features = false, features = ["all"] }
-spki = { version = "0.7", default-features = false, features = ["std"] }
+spki-c38e5c1d305a1b54 = { package = "spki", version = "0.8", default-features = false, features = ["std"] }
+spki-ca01ad9e24f5d932 = { package = "spki", version = "0.7", default-features = false, features = ["std"] }
 sqlx-core = { version = "0.8", features = ["_rt-tokio", "any", "chrono", "json", "migrate", "offline"] }
 sqlx-sqlite = { version = "0.8", default-features = false, features = ["any", "bundled", "chrono", "json", "migrate", "offline"] }
 strum = { version = "0.27", features = ["derive"] }
-syn = { version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+subtle = { version = "2", features = ["const-generics"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 thiserror = { version = "2" }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-stream = { version = "0.1", features = ["fs", "sync"] }
-tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt", "time"] }
 toml_parser = { version = "1" }
-tower = { version = "0.5", default-features = false, features = ["full"] }
+tower = { version = "0.5", default-features = false, features = ["balance", "buffer", "limit", "load-shed"] }
+tower-http = { version = "0.6", features = ["compression-br", "compression-deflate", "compression-gzip", "compression-zstd", "cors", "decompression-br", "decompression-deflate", "decompression-gzip", "decompression-zstd", "validate-request"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tungstenite = { version = "0.29", default-features = false, features = ["__rustls-tls", "handshake"] }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 winnow-ca01ad9e24f5d932 = { package = "winnow", version = "0.7" }
 winnow-dff4ba8e3ae991db = { package = "winnow", version = "1" }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
-zeroize = { version = "1", features = ["zeroize_derive"] }
+zeroize = { version = "1", features = ["derive"] }
+zstd = { version = "0.13" }
+zstd-safe = { version = "7", default-features = false, features = ["arrays", "legacy", "std", "zdict_builder"] }
 
 [build-dependencies]
 actix-router = { version = "0.5", default-features = false, features = ["http", "unicode"] }
 alloy-json-abi = { version = "1", default-features = false, features = ["serde_json", "std"] }
-alloy-primitives = { version = "1", features = ["arbitrary", "k256", "map-indexmap", "rand", "rlp", "serde"] }
+alloy-primitives = { version = "1", features = ["arbitrary", "k256", "rand", "rlp", "secp256k1", "serde"] }
 alloy-rlp = { version = "0.3", features = ["arrayvec", "core-error", "core-net", "derive"] }
 alloy-sol-macro = { version = "1", default-features = false, features = ["json"] }
 alloy-sol-macro-expander = { version = "1", default-features = false, features = ["json"] }
 alloy-sol-macro-input = { version = "1", default-features = false, features = ["json"] }
 alloy-sol-type-parser = { version = "1", default-features = false, features = ["eip712", "serde", "std"] }
-alloy-tx-macros = { version = "1", default-features = false, features = ["arbitrary", "serde"] }
+alloy-tx-macros = { version = "2", default-features = false, features = ["arbitrary", "serde"] }
 arrayvec = { version = "0.7", features = ["serde"] }
 base64-3c51e837cfc5589a = { package = "base64", version = "0.22" }
 bindgen = { version = "0.72" }
 bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
+block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 bytes = { version = "1", features = ["serde"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
 const-hex = { version = "1", features = ["core-error", "serde"] }
 crossbeam-utils = { version = "0.8" }
 crunchy = { version = "0.2", features = ["std"] }
-crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
+ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 data-encoding = { version = "2" }
 derive-where = { version = "1", default-features = false, features = ["serde"] }
 derive_more = { version = "2", features = ["full"] }
-digest = { version = "0.10", features = ["mac", "oid", "std"] }
-ecdsa = { version = "0.16", default-features = false, features = ["pkcs8", "serde", "signing", "std", "verifying"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
+ecdsa-986da7b5efc2b80e = { package = "ecdsa", version = "0.16", default-features = false, features = ["der", "serde", "signing", "std", "verifying"] }
 either = { version = "1", features = ["serde", "use_std"] }
-elliptic-curve = { version = "0.13", default-features = false, features = ["arithmetic", "digest", "hazmat", "serde", "std"] }
+elliptic-curve-594e8ee84c453af0 = { package = "elliptic-curve", version = "0.13", default-features = false, features = ["arithmetic", "digest", "hazmat", "serde", "std"] }
 fastrand = { version = "2" }
 foldhash = { version = "0.1" }
 form_urlencoded = { version = "1" }
-futures-channel = { version = "0.3", features = ["sink", "unstable"] }
-futures-core = { version = "0.3", features = ["unstable"] }
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-core = { version = "0.3" }
 futures-executor = { version = "0.3" }
-futures-io = { version = "0.3", features = ["unstable"] }
+futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std", "unstable"] }
-futures-util = { version = "0.3", features = ["bilock", "channel", "io", "sink", "unstable"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 generic-array = { version = "0.14", default-features = false, features = ["more_lengths", "zeroize"] }
-getrandom = { version = "0.2", default-features = false, features = ["std"] }
-hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
-hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", features = ["serde"] }
-indexmap = { version = "2", features = ["arbitrary", "serde"] }
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["allocator-api2", "default-hasher", "inline-more", "serde"] }
+hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
+hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "subtle", "zeroize"] }
 itertools-582f2526e08bb6a0 = { package = "itertools", version = "0.14" }
 itertools-594e8ee84c453af0 = { package = "itertools", version = "0.13" }
-k256 = { version = "0.13", features = ["serde"] }
+k256-594e8ee84c453af0 = { package = "k256", version = "0.13", default-features = false, features = ["ecdsa", "serde", "std"] }
 libc = { version = "0.2", features = ["extra_traits"] }
-libz-sys = { version = "1", default-features = false, features = ["libc", "static"] }
 lock_api = { version = "0.4", features = ["arc_lock", "serde"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
@@ -280,117 +289,130 @@ proc-macro2 = { version = "1" }
 proptest = { version = "1", features = ["alloc", "no_std"] }
 quote = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9", features = ["serde"] }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["serde", "small_rng"] }
 rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rand_core = { version = "0.9", default-features = false, features = ["os_rng", "serde", "std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 ruint = { version = "1", features = ["alloy-rlp", "arbitrary", "proptest", "rand-09", "serde"] }
-rustc-hash = { version = "2", features = ["rand"] }
-sec1 = { version = "0.7", features = ["serde", "std", "subtle"] }
+rustc-hash = { version = "2" }
+sec1-ca01ad9e24f5d932 = { package = "sec1", version = "0.7", features = ["serde", "std", "subtle"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "raw_value", "unbounded_depth"] }
-sha2 = { version = "0.10", features = ["compress"] }
-sha3 = { version = "0.10", features = ["asm"] }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["compress"] }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["arbitrary", "const_new", "serde", "union"] }
-spki = { version = "0.7", default-features = false, features = ["std"] }
+spki-ca01ad9e24f5d932 = { package = "spki", version = "0.7", default-features = false, features = ["std"] }
 sqlx-core = { version = "0.8", features = ["_rt-tokio", "any", "chrono", "json", "migrate", "offline"] }
 sqlx-sqlite = { version = "0.8", default-features = false, features = ["any", "bundled", "chrono", "json", "migrate", "offline"] }
-syn = { version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+subtle = { version = "2", features = ["const-generics"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "full", "visit-mut"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 thiserror = { version = "2" }
-time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-stream = { version = "0.1", features = ["fs", "sync"] }
-tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt", "time"] }
 toml_parser = { version = "1" }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
-winnow-ca01ad9e24f5d932 = { package = "winnow", version = "0.7" }
 winnow-dff4ba8e3ae991db = { package = "winnow", version = "1" }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
-zeroize = { version = "1", features = ["zeroize_derive"] }
+zeroize = { version = "1", features = ["derive"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+ipnet = { version = "2", features = ["serde"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl", "system"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["simd", "with-alloc"] }
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
-ring = { version = "0.17", features = ["std"] }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["json"] }
 rustix = { version = "1", features = ["fs", "param", "process", "stdio", "system", "termios", "thread"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 socket2-d8f496e17d97b5cb = { package = "socket2", version = "0.5", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
-tower-http = { version = "0.6", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
+tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl", "system"] }
 rustix = { version = "1", features = ["fs", "param", "process", "stdio", "system", "termios", "thread"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+ipnet = { version = "2", features = ["serde"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl", "system"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["simd", "with-alloc"] }
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
-ring = { version = "0.17", features = ["std"] }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["json"] }
 rustix = { version = "1", features = ["fs", "param", "process", "stdio", "system", "termios", "thread"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
-sha2 = { version = "0.10", default-features = false, features = ["asm"] }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", default-features = false, features = ["asm"] }
 socket2-d8f496e17d97b5cb = { package = "socket2", version = "0.5", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
-tower-http = { version = "0.6", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
+tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl", "system"] }
 rustix = { version = "1", features = ["fs", "param", "process", "stdio", "system", "termios", "thread"] }
-sha2 = { version = "0.10", default-features = false, features = ["asm"] }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", default-features = false, features = ["asm"] }
 
 [target.x86_64-apple-darwin.dependencies]
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 errno = { version = "0.3" }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+ipnet = { version = "2", features = ["serde"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["simd", "with-alloc"] }
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
-ring = { version = "0.17", features = ["std"] }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["json"] }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
-security-framework-sys = { version = "2", features = ["OSX_10_14"] }
 socket2-d8f496e17d97b5cb = { package = "socket2", version = "0.5", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
-tower-http = { version = "0.6", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
+tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
 
 [target.aarch64-apple-darwin.dependencies]
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 errno = { version = "0.3" }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+ipnet = { version = "2", features = ["serde"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["simd", "with-alloc"] }
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
-ring = { version = "0.17", features = ["std"] }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["json"] }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
-security-framework-sys = { version = "2", features = ["OSX_10_14"] }
-sha2 = { version = "0.10", default-features = false, features = ["asm"] }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", default-features = false, features = ["asm"] }
 socket2-d8f496e17d97b5cb = { package = "socket2", version = "0.5", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
-tower-http = { version = "0.6", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
+tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
-sha2 = { version = "0.10", default-features = false, features = ["asm"] }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", default-features = false, features = ["asm"] }
 
 ### END HAKARI SECTION

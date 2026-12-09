@@ -78,6 +78,7 @@ futures.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 irys-macros-integer-tagged.workspace = true
+irys-macros-compact.workspace = true
 proptest = { workspace = true, optional = true }
 chrono.workspace = true
 

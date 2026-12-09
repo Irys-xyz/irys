@@ -32,9 +32,9 @@ impl PackingRequest {
         // reject: the logical size can shrink between a caller's own clamp
         // (e.g. `StorageModule::reset`) and this check when the tip moves onto E.
         let max_chunks = storage_module.partition_chunks();
-        let start = chunk_range.0.start();
-        let end = chunk_range.0.end().min(PartitionChunkOffset::from(
-            max_chunks.saturating_sub(1) as u32
+        let start = *chunk_range.0.start();
+        let end = (*chunk_range.0.end()).min(PartitionChunkOffset::from(
+            max_chunks.saturating_sub(1) as u32,
         ));
         if start > end {
             return Err(PackingError::InvalidRange {

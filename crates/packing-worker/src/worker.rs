@@ -125,8 +125,8 @@ mod tests {
             let request = moved_req;
             let chunk_count: u32 = request.chunk_range.0.width().0;
             let mut out = Vec::with_capacity(request.chunk_size as usize * chunk_count as usize);
-            let start: u32 = request.chunk_range.start();
-            let end: u32 = request.chunk_range.end();
+            let start: u32 = *request.chunk_range.start();
+            let end: u32 = *request.chunk_range.end();
 
             let mut inner_out = Vec::with_capacity(request.chunk_size as usize);
             for i in start..=end {

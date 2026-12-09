@@ -3,13 +3,13 @@
 //! Wraps [`U256`] to ensure `term_fee + perm_fee` saturates at MAX instead
 //! of wrapping to zero, which would bypass balance checks.
 
-use crate::{Compact, H256, U256};
+use crate::{H256, IrysCompact, U256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, AddAssign};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Compact)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(transparent)]
 pub struct BoundedFee(U256);

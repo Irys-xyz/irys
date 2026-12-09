@@ -1,3 +1,4 @@
+use alloy_primitives::ruint::Uint;
 use irys_domain::EpochSnapshot;
 use irys_reth::shadow_tx::{
     BalanceDecrement, BalanceIncrement, BlockRewardIncrement, ShadowTransaction, TransactionPacket,
@@ -9,7 +10,6 @@ use irys_types::{
     hardfork_config::Activation,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
 };
-use reth::revm::primitives::ruint::Uint;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::block_producer::ledger_expiry::LedgerExpiryBalanceDelta;
@@ -2759,8 +2759,8 @@ mod tests {
             })
             .collect();
         assert_eq!(rewarded.len(), 1);
-        let target: reth::revm::primitives::Address = proof_signer.address().into();
-        let amount: reth::revm::primitives::U256 = pool.into();
+        let target: alloy_primitives::Address = proof_signer.address().into();
+        let amount: alloy_primitives::U256 = pool.into();
         assert_eq!(rewarded[0].target, target);
         assert_eq!(rewarded[0].amount, amount);
     }
@@ -2882,9 +2882,9 @@ mod tests {
         );
 
         assert_eq!(increments.len(), 2);
-        let shared_target: reth::revm::primitives::Address = shared_reward_address.into();
-        let ind_target: reth::revm::primitives::Address = independent_reward_address.into();
-        let tx_id_ref: reth::revm::primitives::B256 = publish_tx.id.into();
+        let shared_target: alloy_primitives::Address = shared_reward_address.into();
+        let ind_target: alloy_primitives::Address = independent_reward_address.into();
+        let tx_id_ref: alloy_primitives::B256 = publish_tx.id.into();
 
         let shared_inc = increments
             .iter()
@@ -2897,7 +2897,7 @@ mod tests {
         assert_eq!(shared_inc.irys_ref, tx_id_ref);
         assert_eq!(ind_inc.irys_ref, tx_id_ref);
 
-        let total: reth::revm::primitives::U256 = reward_pool.into();
+        let total: alloy_primitives::U256 = reward_pool.into();
         assert_eq!(shared_inc.amount + ind_inc.amount, total);
         assert!(shared_inc.amount > ind_inc.amount);
     }
@@ -2941,9 +2941,9 @@ mod tests {
         );
 
         assert_eq!(increments.len(), 1);
-        let amount: reth::revm::primitives::U256 = reward_pool.into();
+        let amount: alloy_primitives::U256 = reward_pool.into();
         assert_eq!(increments[0].amount, amount);
-        assert_eq!(increments[0].irys_ref, reth::revm::primitives::B256::ZERO);
+        assert_eq!(increments[0].irys_ref, alloy_primitives::B256::ZERO);
     }
 
     /// One signer paid once for one tx: Fission does not change the packet.
@@ -2965,7 +2965,7 @@ mod tests {
         );
 
         assert_eq!(before_fission.len(), 1);
-        let tx_id_ref: reth::revm::primitives::B256 = publish_tx.id.into();
+        let tx_id_ref: alloy_primitives::B256 = publish_tx.id.into();
         assert_eq!(before_fission[0].irys_ref, tx_id_ref);
         assert_eq!(after_fission, before_fission);
     }
@@ -2995,7 +2995,7 @@ mod tests {
 
         assert_eq!(increments.len(), 1);
         let expected_hash = U256::from_be_bytes(txs[0].id.0) ^ U256::from_be_bytes(txs[1].id.0);
-        let expected_ref: reth::revm::primitives::B256 = H256(expected_hash.to_be_bytes()).into();
+        let expected_ref: alloy_primitives::B256 = H256(expected_hash.to_be_bytes()).into();
         assert_eq!(increments[0].irys_ref, expected_ref);
     }
 

@@ -153,6 +153,7 @@ pub fn irys_chain_spec(
         blob_gas_used: None,
         number: None,
         parent_hash: None,
+        slot_number: None,
     };
 
     let mut genesis_header = make_genesis_header(&genesis, &chain_hardforks.inner);

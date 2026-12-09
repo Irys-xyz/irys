@@ -1,11 +1,11 @@
-use crate::{Compact, SystemTransactionLedger};
+use crate::{IrysCompact, SystemTransactionLedger};
 use eyre::eyre;
 use serde::{Deserialize, Serialize};
 use std::ops::{Index, IndexMut};
 
 /// Names for each of the system ledgers as well as their `ledger_id` discriminant
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash, Compact,
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash, IrysCompact,
 )]
 #[repr(u32)]
 #[derive(Default)]

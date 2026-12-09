@@ -421,9 +421,9 @@ async fn start_reth_node(
     config: Config,
     latest_evm_block_hash: irys_types::EvmBlockHash,
     index_tip_height: u64,
-) -> eyre::Result<(RethNodeHandle, RethNode)> {
+) -> eyre::Result<(RethNodeHandle, IrysRethNodeAdapter)> {
     let random_ports = config.node_config.reth.network.use_random_ports;
-    let (node_handle, _reth_node_adapter) = irys_reth_node_bridge::node::run_node(
+    let (node_handle, reth_node_adapter) = irys_reth_node_bridge::node::run_node(
         chainspec.clone(),
         task_executor.clone(),
         config.node_config.clone(),
@@ -436,8 +436,7 @@ async fn start_reth_node(
 
     debug!("Reth node started");
 
-    let reth_node = node_handle.node.clone();
-    Ok((node_handle, reth_node))
+    Ok((node_handle, reth_node_adapter))
 }
 
 /// Builder pattern for configuring and bootstrapping an Irys blockchain node.
@@ -1440,7 +1439,7 @@ impl IrysNode {
 
         // Phase 1: Start reth (sequential)
         let exec = reth_runtime.clone();
-        let (node_handle, reth_node) = match start_reth_node(
+        let (node_handle, reth_node_adapter) = match start_reth_node(
             exec,
             reth_chainspec,
             config.clone(),
@@ -1461,13 +1460,14 @@ impl IrysNode {
                 return ShutdownReason::FatalError(reason);
             }
         };
+        let reth_db_for_close = reth_node_adapter.reth_db.clone();
 
-        // Phase 2: Init services (sequential, receives reth_node directly)
+        // Phase 2: Init services (sequential, receives reth_node_adapter directly)
         let (irys_node_ctx, actix_server, vdf_exit_token, gossip_service_handle, service_set) =
             match Self::init_services(
                 &config,
                 genesis_hash,
-                reth_node,
+                reth_node_adapter,
                 block_index,
                 latest_block,
                 irys_provider.clone(),
@@ -1655,9 +1655,9 @@ impl IrysNode {
 
         // Close reth DB (MDBX close is sync, use spawn_blocking)
         info!(shutdown.phase = "db_close", "Lifecycle shutdown phase");
-        let reth_node_for_close = node_handle.node;
+        drop(node_handle.node);
         if let Err(e) = tokio::task::spawn_blocking(move || {
-            reth_node_for_close.provider.database.db.close();
+            reth_db_for_close.close();
             reth_provider::cleanup_provider(&irys_provider);
         })
         .await
@@ -1673,7 +1673,7 @@ impl IrysNode {
     async fn init_services(
         config: &Config,
         genesis_hash: H256,
-        reth_node: RethNode,
+        reth_node_adapter: IrysRethNodeAdapter,
         block_index: BlockIndex,
         latest_block: Arc<IrysBlockHeader>,
         irys_provider: IrysRethProvider,
@@ -1691,10 +1691,9 @@ impl IrysNode {
         ServiceHandleWithShutdownSignal,
         ServiceSet,
     )> {
-        // initialize the databases
-        let (reth_node, reth_db) = init_reth_db(reth_node)?;
+        let reth_node = RethNodeProvider(reth_node_adapter.reth_node.clone());
+        let reth_db = reth_node_adapter.reth_db.clone();
         debug!("Reth DB initialized");
-        let reth_node_adapter = IrysRethNodeAdapter::new(reth_node.clone().into());
 
         // initialize packing service early
         let packing_service =
@@ -2992,14 +2991,6 @@ fn init_reth_service(
         reth_rx,
         runtime_handle,
     )
-}
-
-fn init_reth_db(
-    reth_node: RethNode,
-) -> Result<(RethNodeProvider, irys_database::db::RethDbWrapper), eyre::Error> {
-    let reth_node = RethNodeProvider(Arc::new(reth_node));
-    let reth_db = reth_node.provider.database.db.clone();
-    Ok((reth_node, reth_db))
 }
 
 #[tracing::instrument(level = "trace", skip_all)]

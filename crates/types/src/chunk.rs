@@ -6,7 +6,7 @@ use crate::{
 use core::fmt;
 use derive_more::{Add, From, Into};
 use eyre::eyre;
-use reth_codecs::Compact;
+use irys_macros_compact::IrysCompact;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, Deref, DerefMut};
@@ -354,7 +354,7 @@ pub struct BlockChunkOffset(u64);
     Add,
     From,
     Into,
-    Compact,
+    IrysCompact,
 )]
 pub struct RelativeChunkOffset(pub i32);
 

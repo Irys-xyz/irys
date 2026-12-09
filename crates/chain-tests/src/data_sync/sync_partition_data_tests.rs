@@ -415,8 +415,8 @@ fn check_storage_module_chunks(
     // Extract the offsets
     let mut data_chunks = Vec::new();
     for int in data_intervals {
-        let start: u32 = int.start().into();
-        let end: u32 = int.end().into();
+        let start: u32 = (*int.start()).into();
+        let end: u32 = (*int.end()).into();
         for offset in start..=end {
             data_chunks.push(offset);
         }
@@ -424,8 +424,8 @@ fn check_storage_module_chunks(
 
     let mut packed_chunks = Vec::new();
     for int in packed_intervals {
-        let start: u32 = int.start().into();
-        let end: u32 = int.end().into();
+        let start: u32 = (*int.start()).into();
+        let end: u32 = (*int.end()).into();
         for offset in start..=end {
             packed_chunks.push(offset);
         }

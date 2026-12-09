@@ -1,3 +1,4 @@
+use alloy_primitives::B256;
 use irys_types::RethPeerInfo;
 use irys_types::{
     BlockBody, CommitmentTransactionMetadata, DataTransactionLedger, H256, HandshakeRequestV1,
@@ -19,7 +20,6 @@ use irys_types::{
         DataTransactionMetadata,
     },
 };
-use reth::revm::primitives::B256;
 use reth_ethereum_primitives::Block as RethBlock;
 use semver::Version;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -38,8 +38,8 @@ pub(crate) fn test_address(byte: u8) -> IrysAddress {
 
 pub(crate) fn test_signature() -> IrysSignature {
     IrysSignature::new(Signature::new(
-        reth::revm::primitives::U256::from(1_u64),
-        reth::revm::primitives::U256::from(2_u64),
+        alloy_primitives::U256::from(1_u64),
+        alloy_primitives::U256::from(2_u64),
         false,
     ))
 }
@@ -471,8 +471,8 @@ pub(crate) fn canonical_irys_tx_response_commitment() -> irys_types::IrysTransac
 /// Uses a subset of header fields to create a recognizable fixture
 /// without depending on transaction types (which are complex to construct).
 pub(crate) fn canonical_execution_payload() -> RethBlock {
+    use alloy_primitives::Address;
     use reth::primitives::Header;
-    use reth::revm::primitives::Address;
 
     let header = Header {
         parent_hash: B256::from([0xAA; 32]),

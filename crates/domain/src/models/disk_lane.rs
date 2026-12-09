@@ -1606,7 +1606,7 @@ impl StorageModule {
                 .copied()
                 .filter(|offset| {
                     intervals
-                        .get_at_point(*offset)
+                        .get_at_point(offset)
                         .is_some_and(|ty| *ty == ChunkType::Entropy)
                 })
                 .collect()
@@ -2601,7 +2601,7 @@ impl StorageModule {
                 continue;
             }
             if !intervals
-                .get_at_point(offset)
+                .get_at_point(&offset)
                 .is_some_and(|kind| *kind == ChunkType::Entropy)
             {
                 continue;
@@ -2754,7 +2754,7 @@ impl StorageModule {
     /// Submodule that owns `offset`, or a key unique to this offset when no
     /// submodule does. Unassigned offsets do not coalesce with each other.
     fn disk_span_group(&self, offset: PartitionChunkOffset) -> SpanGroup {
-        match self.submodules.get_key_value_at_point(offset) {
+        match self.submodules.get_key_value_at_point(&offset) {
             Ok((interval, _)) => SpanGroup::Submodule(interval.start().0),
             Err(_) => SpanGroup::Lone(offset.0),
         }
@@ -2880,7 +2880,7 @@ impl StorageModule {
         }
         let offset = slot.offset;
         let copied_pad = slot.pending_entropy.is_none();
-        if self.submodules.get_key_value_at_point(offset).is_err() {
+        if self.submodules.get_key_value_at_point(&offset).is_err() {
             self.fail_slot(
                 slot,
                 WriteDataChunkError::Other(eyre::eyre!(
@@ -3013,7 +3013,7 @@ impl StorageModule {
         }
         let intervals = self.intervals.read().unwrap();
         if intervals
-            .get_at_point(slot.offset)
+            .get_at_point(&slot.offset)
             .is_some_and(|ty| *ty == ChunkType::Entropy)
         {
             Ok(())
@@ -4858,7 +4858,7 @@ mod tests {
                     .intervals
                     .read()
                     .unwrap()
-                    .get_at_point(offset)
+                    .get_at_point(&offset)
                     .copied(),
                 Some(super::super::ChunkType::Entropy)
             );

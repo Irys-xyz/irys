@@ -323,8 +323,8 @@ fn tx_range_within(
         block.height,
         submit_txs.len()
     );
-    let block_end = u64::from(block_range.end());
-    let mut start = u64::from(block_range.start());
+    let block_end = u64::from(*block_range.end());
+    let mut start = u64::from(*block_range.start());
     for (id, data_size) in &sizes {
         let chunks = data_size.div_ceil(chunk_size);
         if id != tx_id {
@@ -545,8 +545,8 @@ mod tests {
         .ok_or_else(|| eyre::eyre!("expected Some(range)"))?;
 
         // [10, 24] inclusive — the 15 chunks added in h1.
-        assert_eq!(range.start(), LedgerChunkOffset::from(10_u64));
-        assert_eq!(range.end(), LedgerChunkOffset::from(24_u64));
+        assert_eq!(*range.start(), LedgerChunkOffset::from(10_u64));
+        assert_eq!(*range.end(), LedgerChunkOffset::from(24_u64));
         Ok(())
     }
 
@@ -682,8 +682,8 @@ mod tests {
         );
         let range = compute_submit_range(&block, None)?
             .ok_or_else(|| eyre::eyre!("expected Some(range) for non-empty genesis"))?;
-        assert_eq!(u64::from(range.start()), 0);
-        assert_eq!(u64::from(range.end()), 9);
+        assert_eq!(u64::from(*range.start()), 0);
+        assert_eq!(u64::from(*range.end()), 9);
         Ok(())
     }
 
@@ -695,8 +695,8 @@ mod tests {
         let block = make_signed_header(1, prev.block_hash, 1, 250, vec![]);
         let range = compute_submit_range(&block, Some(&prev))?
             .ok_or_else(|| eyre::eyre!("expected Some(range) for non-zero delta"))?;
-        assert_eq!(u64::from(range.start()), 100);
-        assert_eq!(u64::from(range.end()), 249);
+        assert_eq!(u64::from(*range.start()), 100);
+        assert_eq!(u64::from(*range.end()), 249);
         Ok(())
     }
 
@@ -746,8 +746,8 @@ mod tests {
         .ok_or_else(|| eyre::eyre!("expected Some(range) via block_tree fallback"))?;
 
         // [5, 11] inclusive.
-        assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
-        assert_eq!(range.end(), LedgerChunkOffset::from(11_u64));
+        assert_eq!(*range.start(), LedgerChunkOffset::from(5_u64));
+        assert_eq!(*range.end(), LedgerChunkOffset::from(11_u64));
         Ok(())
     }
 
@@ -799,8 +799,8 @@ mod tests {
         })?;
 
         // h2 added chunks 5..=11 (h1.total=5, h2.total=12).
-        assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
-        assert_eq!(range.end(), LedgerChunkOffset::from(11_u64));
+        assert_eq!(*range.start(), LedgerChunkOffset::from(5_u64));
+        assert_eq!(*range.end(), LedgerChunkOffset::from(11_u64));
         Ok(())
     }
 
@@ -916,12 +916,12 @@ mod tests {
 
         // Tree path gives [10, 24]; corrupt DB path would give [10, 998].
         assert_eq!(
-            u64::from(range.start()),
+            u64::from(*range.start()),
             10,
             "start should come from tree, not corrupt DB"
         );
         assert_eq!(
-            u64::from(range.end()),
+            u64::from(*range.end()),
             24,
             "end should come from tree (total=25), not corrupt DB (total=999)"
         );
@@ -1000,8 +1000,8 @@ mod tests {
         .ok_or_else(|| eyre::eyre!("expected Some(range) for Submit tx"))?;
 
         // [10, 24] — Submit guard must not block a legitimate Submit tx.
-        assert_eq!(u64::from(range.start()), 10);
-        assert_eq!(u64::from(range.end()), 24);
+        assert_eq!(u64::from(*range.start()), 10);
+        assert_eq!(u64::from(*range.end()), 24);
         Ok(())
     }
 
@@ -1068,8 +1068,8 @@ mod tests {
         .ok_or_else(|| eyre::eyre!("expected Some(range) — corrupt CDR must not interfere"))?;
 
         // Identical to the baseline `migrated_tx_returns_canonical_range`.
-        assert_eq!(range.start(), LedgerChunkOffset::from(10_u64));
-        assert_eq!(range.end(), LedgerChunkOffset::from(24_u64));
+        assert_eq!(*range.start(), LedgerChunkOffset::from(10_u64));
+        assert_eq!(*range.end(), LedgerChunkOffset::from(24_u64));
         Ok(())
     }
 
@@ -1144,8 +1144,8 @@ mod tests {
             )
         })?;
 
-        assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
-        assert_eq!(range.end(), LedgerChunkOffset::from(11_u64));
+        assert_eq!(*range.start(), LedgerChunkOffset::from(5_u64));
+        assert_eq!(*range.end(), LedgerChunkOffset::from(11_u64));
         Ok(())
     }
 
@@ -1226,8 +1226,8 @@ mod tests {
         // Range is derived from the DB chain (genesis_db total = 10,
         // h_tx_db total = 25), so [10, 24].  The tree's [5, 8] would have
         // surfaced only if the orchestrator returned the tree-path result.
-        assert_eq!(u64::from(range.start()), 10);
-        assert_eq!(u64::from(range.end()), 24);
+        assert_eq!(u64::from(*range.start()), 10);
+        assert_eq!(u64::from(*range.end()), 24);
         Ok(())
     }
 
@@ -1272,7 +1272,7 @@ mod tests {
             guard,
             db,
         )?
-        .map(|range| (u64::from(range.start()), u64::from(range.end()))))
+        .map(|range| (u64::from(*range.start()), u64::from(*range.end()))))
     }
 
     /// Two Submit txs in one block: [10, 24] splits into a's 5 chunks and b's

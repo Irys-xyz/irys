@@ -15,6 +15,7 @@ use alloy_consensus::{
 };
 use alloy_eips::BlockHashOrNumber;
 use alloy_network::TxSignerSync as _;
+use alloy_primitives::B256;
 use alloy_rpc_types_engine::{
     ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, PayloadAttributes, PayloadStatusEnum,
 };
@@ -27,8 +28,7 @@ use irys_domain::{
 };
 use irys_price_oracle::IrysPriceOracle;
 use irys_reth::{
-    IrysEthereumNode, IrysPayloadAttributes, IrysPayloadBuilderAttributes, IrysPayloadTypes,
-    reth_node_ethereum::EthEngineTypes,
+    IrysEthereumNode, IrysPayloadAttributes, IrysPayloadTypes, reth_node_ethereum::EthEngineTypes,
 };
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reth_node_bridge::node::NodeProvider;
@@ -48,11 +48,10 @@ use nodit::interval::ii;
 use reth::{
     api::{ConsensusEngineHandle, NodeTypes, PayloadKind},
     core::primitives::SealedBlock,
-    payload::{EthBuiltPayload, PayloadBuilderHandle},
-    revm::primitives::B256,
+    payload::{BuildNewPayload, EthBuiltPayload, PayloadBuilderHandle},
     tasks::shutdown::Shutdown,
 };
-use reth_payload_primitives::{PayloadBuilderAttributes as _, PayloadBuilderError};
+use reth_payload_primitives::{PayloadAttributes as _, PayloadBuilderError};
 use reth_transaction_pool::EthPooledTransaction;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -1542,7 +1541,7 @@ pub trait BlockProdStrategy {
         debug!("Building Reth payload attributes");
 
         // generate payload attributes with shadow transactions
-        let rpc_attributes = IrysPayloadAttributes {
+        let attributes = IrysPayloadAttributes {
             inner: PayloadAttributes {
                 timestamp: timestamp_ms.to_secs().as_secs(), // **THIS HAS TO BE SECONDS**
                 prev_randao: parent_mix_hash,
@@ -1550,31 +1549,25 @@ pub trait BlockProdStrategy {
                 suggested_fee_recipient: reward_address.into(),
                 withdrawals: None, // these should ALWAYS be none
                 parent_beacon_block_root: Some(prev_block_header.block_hash.into()),
+                slot_number: None,
+                target_gas_limit: None,
             },
             shadow_txs,
         };
 
         debug!(
-            payload.timestamp_sec = rpc_attributes.inner.timestamp,
-            payload.fee_recipient = %rpc_attributes.inner.suggested_fee_recipient,
-            payload.parent_beacon_root = ?rpc_attributes.inner.parent_beacon_block_root,
-            payload.shadow_tx_count = rpc_attributes.shadow_txs.len(),
+            payload.timestamp_sec = attributes.inner.timestamp,
+            payload.fee_recipient = %attributes.inner.suggested_fee_recipient,
+            payload.parent_beacon_root = ?attributes.inner.parent_beacon_block_root,
+            payload.shadow_tx_count = attributes.shadow_txs.len(),
             "Payload attributes created"
         );
-
-        // Convert to builder attributes - this computes the payload ID including shadow txs
-        let attributes = IrysPayloadBuilderAttributes::try_new(
-            prev_block_header.evm_block_hash,
-            rpc_attributes,
-            0, // version
-        )
-        .expect("IrysPayloadBuilderAttributes::try_new is infallible");
 
         let payload_builder = &self.inner().reth_payload_builder;
         let consensus_engine_handle = &self.inner().consensus_engine_handle;
 
         tracing::debug!(
-            payload.id = %attributes.payload_id(),
+            payload.id = %attributes.payload_id(&prev_block_header.evm_block_hash),
             prev_height = prev_block_header.height,
             "Built payload attributes with shadow transactions"
         );
@@ -1589,7 +1582,11 @@ pub trait BlockProdStrategy {
             .collect::<Vec<_>>();
 
         let payload_id = payload_builder
-            .send_new_payload(attributes.clone())
+            .send_new_payload(BuildNewPayload {
+                attributes,
+                parent_hash: prev_block_header.evm_block_hash,
+                resources: Default::default(),
+            })
             .await
             .map_err(|e| eyre!("Failed to send payload to builder: {}", e))
             .map_err(BlockProductionError::recoverable("payload_builder"))?
@@ -3285,9 +3282,9 @@ mod error_classification_tests {
     use crate::block_validation::PreValidationError;
     use crate::shadow_tx_generator::ShadowTxGenError;
     use crate::tx_selector::TxSelectorError;
+    use alloy_primitives::B256;
     use alloy_rpc_types_engine::PayloadStatusEnum;
     use irys_types::{DataLedger, H256, IrysBlockHeader, U256};
-    use reth::revm::primitives::B256;
     use reth_payload_primitives::PayloadBuilderError;
     use rstest::rstest;
 

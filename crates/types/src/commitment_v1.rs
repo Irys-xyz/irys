@@ -7,7 +7,7 @@ pub use crate::{
 use alloy_rlp::{Decodable, Encodable, Error as RlpError};
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use bytes::Buf as _;
-use reth_codecs::Compact;
+use irys_macros_compact::IrysCompact;
 use serde::{Deserialize, Serialize};
 
 #[derive(
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
     RlpEncodable,
     RlpDecodable,
     Hash,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
@@ -531,6 +531,7 @@ impl reth_codecs::Compact for CommitmentTypeV1 {
 mod tests {
     use super::*;
     use bytes::BytesMut;
+    use reth_codecs::Compact as _;
     use rstest::rstest;
 
     #[rstest]

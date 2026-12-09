@@ -1,6 +1,7 @@
 use crate::tables::{CompactRowCheck, require_min_compact_row_len};
 use alloy_primitives::aliases::U232;
 use bytes::Buf as _;
+use irys_macros_compact::IrysCompact;
 use irys_types::{
     Base64, ChunkPathHash, Compact, H256, IrysAddress, TxChunkOffset, UnixTimestamp, UnpackedChunk,
     partition::PartitionHash,
@@ -11,12 +12,12 @@ use serde::{Deserialize, Serialize};
 
 // TODO: move all of these into types
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 /// partition hashes
 /// TODO: use a custom Compact as the default for `Vec<T>` sucks (make a custom one using const generics so we can optimize for fixed-size types?)
 pub struct PartitionHashes(pub Vec<PartitionHash>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 pub struct DataRootLRUEntry {
     /// The last block height this data_root was used
     pub last_height: u64,
@@ -86,7 +87,7 @@ mod global_chunk_offset_tests {
     }
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedDataRoot {
     /// Total size (in bytes) of the data represented by the `data_root`
@@ -157,7 +158,7 @@ pub struct CachedDataRoot {
     pub cached_at: UnixTimestamp,
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedChunk {
     // optional as the chunk's data can be in a partition
@@ -192,7 +193,7 @@ pub struct CachedChunkIndexEntry {
     pub meta: CachedChunkIndexMetadata,
 }
 
-#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
+#[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// structure containing any chunk cache index metadata, like the `chunk_path_hash` for chunk data lookups
 pub struct CachedChunkIndexMetadata {

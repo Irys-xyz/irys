@@ -11,6 +11,7 @@ use crate::{
 use alloy_consensus::Transaction as _;
 use alloy_consensus::transaction::SignerRecoverable as _;
 use alloy_eips::eip7685::{EMPTY_REQUESTS_HASH, Requests, RequestsOrHash};
+use alloy_primitives::{Address, FixedBytes};
 use alloy_rpc_types_engine::ExecutionData;
 use eyre::ensure;
 use irys_database::DatabaseProvider;
@@ -58,8 +59,6 @@ use irys_vdf::state::VdfStateReadonly;
 use itertools::*;
 use nodit::InclusiveInterval as _;
 use rayon::prelude::*;
-use reth::revm::primitives::{Address, FixedBytes};
-use reth::rpc::api::EngineApiClient as _;
 use reth::rpc::types::engine::ExecutionPayload;
 use reth_db::Database as _;
 use reth_db::transaction::DbTx as _;
@@ -5442,20 +5441,26 @@ pub enum SubmitPayloadError {
     PayloadRejected(String),
 }
 
-/// Maps an engine-client error to a validation outcome. A request that exceeds
-/// the client's size limit fails locally before any byte is sent; its size is
-/// fixed by the block's payload, so the block is rejected. Every other client
-/// error (connection, IO, timeout, server-side failure) is a local fault.
-fn classify_engine_client_error(error: &jsonrpsee_core::client::Error) -> SubmitPayloadError {
-    use jsonrpsee_http_client::transport::Error as HttpTransportError;
-    if let jsonrpsee_core::client::Error::Transport(source) = error
-        && matches!(
-            source.downcast_ref::<HttpTransportError>(),
-            Some(HttpTransportError::RequestTooLarge)
-        )
+/// Maps an engine-client error to a validation outcome. An HTTP 413 Payload Too
+/// Large response means the serialized request exceeded the engine server's
+/// size limit; its size is fixed by the block's payload, so the block is
+/// rejected. Every other client error (connection, IO, timeout, server-side
+/// failure) is a local fault.
+fn classify_engine_client_error(
+    error: &alloy_provider::transport::TransportError,
+) -> SubmitPayloadError {
+    use alloy_provider::transport::{RpcError, TransportErrorKind};
+    const PAYLOAD_TOO_LARGE_STATUS: u16 = 413;
+    if let RpcError::Transport(
+        TransportErrorKind::HttpError(http_err)
+        | TransportErrorKind::HttpErrorWithRetryAfter {
+            error: http_err, ..
+        },
+    ) = error
+        && http_err.status == PAYLOAD_TOO_LARGE_STATUS
     {
         return SubmitPayloadError::PayloadRejected(
-            "engine request exceeded the engine client's size limit".to_string(),
+            "engine request exceeded the engine server's size limit".to_string(),
         );
     }
     SubmitPayloadError::LocalTransport(error.to_string())
@@ -5501,12 +5506,15 @@ pub async fn submit_payload_to_reth(
     const SYNCING_WARN_REPEAT_EVERY: u32 = 300;
     let mut syncing_iters: u32 = 0;
     loop {
-        let payload_status = engine_api_client
-            .new_payload_v4(
-                payload_v3.clone(),
-                versioned_hashes.clone(),
-                block.previous_block_hash.into(),
-                RequestsOrHash::Requests(Requests::new(vec![])),
+        let payload_status: alloy_rpc_types_engine::PayloadStatus = engine_api_client
+            .request(
+                "engine_newPayloadV4",
+                (
+                    payload_v3.clone(),
+                    versioned_hashes.clone(),
+                    alloy_primitives::B256::from(block.previous_block_hash),
+                    RequestsOrHash::Requests(Requests::new(vec![])),
+                ),
             )
             .await
             .map_err(|e| classify_engine_client_error(&e))?;
@@ -6052,8 +6060,8 @@ fn validate_shadow_transactions_match(
 #[cfg(test)]
 mod shadow_tx_priority_fee_match_tests {
     use super::*;
+    use alloy_primitives::U256 as AlloyU256;
     use irys_reth::shadow_tx::{BalanceDecrement, TransactionPacket};
-    use reth::revm::primitives::U256 as AlloyU256;
 
     fn solution_hash() -> H256 {
         H256::repeat_byte(0xAB)
@@ -6146,11 +6154,11 @@ mod shadow_tx_priority_fee_match_tests {
         use alloy_consensus::{
             EthereumTxEnvelope, SignableTransaction as _, TxEip4844, TxLegacy, TxType,
         };
+        use alloy_primitives::TxKind;
         use irys_reth::shadow_tx::{
             SHADOW_TX_DESTINATION_ADDR, detect_and_decode, encode_prefixed_input,
         };
         use reth::primitives::transaction::signature::Signature;
-        use reth::revm::primitives::TxKind;
         use reth_ethereum_primitives::TransactionSigned;
 
         let packet = stake_packet(0);
@@ -6228,10 +6236,10 @@ mod shadow_tx_priority_fee_match_tests {
     fn shadow_tx_high_s_signature_is_rejected() -> eyre::Result<()> {
         use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip4844, TxLegacy};
         use alloy_network::TxSignerSync as _;
+        use alloy_primitives::TxKind;
         use alloy_signer_local::PrivateKeySigner;
         use irys_reth::shadow_tx::{SHADOW_TX_DESTINATION_ADDR, encode_prefixed_input};
         use reth::primitives::transaction::signature::Signature;
-        use reth::revm::primitives::TxKind;
 
         let secp256k1n = AlloyU256::from_str_radix(
             "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
@@ -11235,8 +11243,8 @@ mod tests {
             &db,
         )?
         .ok_or_else(|| eyre::eyre!("test setup error: range should resolve"))?;
-        assert_eq!(u64::from(resolved.start()), 10);
-        assert_eq!(u64::from(resolved.end()), 24);
+        assert_eq!(u64::from(*resolved.start()), 10);
+        assert_eq!(u64::from(*resolved.end()), 24);
 
         // Register one signer to Submit slot 1 = chunks [10, 20).  That
         // overlaps the block range [10, 24], so the proof must classify.
@@ -12887,12 +12895,14 @@ mod canonical_header_field_tests {
 #[cfg(test)]
 mod engine_client_error_tests {
     use super::*;
-    use jsonrpsee_http_client::transport::Error as HttpTransportError;
+    use alloy_provider::transport::{HttpError, RpcError, TransportErrorKind};
 
     #[test]
     fn oversized_request_is_a_rejected_payload() {
-        let error =
-            jsonrpsee_core::client::Error::Transport(HttpTransportError::RequestTooLarge.into());
+        let error = RpcError::Transport(TransportErrorKind::HttpError(HttpError {
+            status: 413,
+            body: String::new(),
+        }));
         assert!(matches!(
             classify_engine_client_error(&error),
             SubmitPayloadError::PayloadRejected(_)
@@ -12901,27 +12911,18 @@ mod engine_client_error_tests {
 
     #[test]
     fn connection_failure_is_a_local_transport_failure() {
-        let error = jsonrpsee_core::client::Error::Transport(
-            HttpTransportError::Rejected { status_code: 503 }.into(),
-        );
+        let error = RpcError::Transport(TransportErrorKind::HttpError(HttpError {
+            status: 503,
+            body: String::new(),
+        }));
         assert!(matches!(
             classify_engine_client_error(&error),
             SubmitPayloadError::LocalTransport(_)
         ));
         assert!(matches!(
-            classify_engine_client_error(&jsonrpsee_core::client::Error::RequestTimeout),
+            classify_engine_client_error(&RpcError::Transport(TransportErrorKind::BackendGone)),
             SubmitPayloadError::LocalTransport(_)
         ));
-    }
-
-    /// The startup gas-limit check uses a copy of the engine client's request
-    /// limit; it must match the jsonrpsee default the client uses.
-    #[test]
-    fn engine_client_request_limit_copy_matches_jsonrpsee_default() {
-        assert_eq!(
-            irys_types::config::ENGINE_CLIENT_MAX_REQUEST_BYTES,
-            u64::from(jsonrpsee_core::TEN_MB_SIZE_BYTES),
-        );
     }
 }
 

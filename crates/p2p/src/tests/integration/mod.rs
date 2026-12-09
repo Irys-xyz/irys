@@ -423,7 +423,7 @@ async fn should_gossip_execution_payloads() -> eyre::Result<()> {
         .sign_block_header(&mut block)
         .expect("to sign block header");
 
-    let block_execution_data = <<irys_reth_node_bridge::irys_reth::IrysEthereumNode as reth::api::NodeTypes>::Payload as reth::api::PayloadTypes>::block_to_payload(sealed_block.clone());
+    let block_execution_data = <<irys_reth_node_bridge::irys_reth::IrysEthereumNode as reth::api::NodeTypes>::Payload as reth::api::PayloadTypes>::block_to_payload(sealed_block.clone(), None);
     fixture1
         .execution_payload_provider
         .add_payload_to_cache(sealed_block.clone())

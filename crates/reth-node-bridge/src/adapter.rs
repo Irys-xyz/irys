@@ -9,14 +9,13 @@ use crate::node::{RethNode, eth_payload_attributes};
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, B256, BlockNumber, Bytes};
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadAttributes, PayloadStatusEnum};
-use irys_reth::{IrysEthereumNode, IrysPayloadAttributes, IrysPayloadBuilderAttributes};
+use irys_database::db::RethDbWrapper;
+use irys_reth::{IrysEthereumNode, IrysPayloadAttributes};
 use irys_types::IrysAddress;
 use reth::transaction_pool::EthPooledTransaction;
 use reth_ethereum_primitives::Block;
-use reth_node_api::{
-    EngineApiMessageVersion, NodeTypes, PayloadBuilderAttributes as _, PayloadTypes,
-};
-use reth_payload_builder::PayloadKind;
+use reth_node_api::{BuiltPayload as _, NodeTypes, PayloadTypes};
+use reth_payload_builder::{BuildNewPayload, PayloadKind};
 use reth_provider::{
     BlockReader as _, BlockReaderIdExt as _, BlockSource, StateProviderFactory as _,
 };
@@ -32,6 +31,7 @@ use reth_storage_api::StateProvider as _;
 #[derive(Clone)]
 pub struct IrysRethNodeAdapter {
     pub reth_node: Arc<RethNode>,
+    pub reth_db: RethDbWrapper,
 }
 
 impl std::fmt::Debug for IrysRethNodeAdapter {
@@ -41,9 +41,10 @@ impl std::fmt::Debug for IrysRethNodeAdapter {
 }
 
 impl IrysRethNodeAdapter {
-    pub fn new(node: RethNode) -> Self {
+    pub fn new(node: RethNode, reth_db: RethDbWrapper) -> Self {
         Self {
             reth_node: Arc::new(node),
+            reth_db,
         }
     }
 }
@@ -116,7 +117,9 @@ impl IrysRethNodeAdapter {
                     .state_by_block_hash(rpc_block_hash.block_hash)?,
                 BlockId::Number(block_number_or_tag) => match block_number_or_tag {
                     BlockNumberOrTag::Latest => self.provider.latest()?,
-                    other => eyre::bail!("unsupported BlockNumberOrTag variant: {other:?}"),
+                    other => {
+                        eyre::bail!("unsupported BlockNumberOrTag variant: {other:?}");
+                    }
                 },
             }
         };
@@ -172,6 +175,8 @@ impl IrysRethNodeAdapter {
                 suggested_fee_recipient: Address::ZERO,
                 withdrawals: None,
                 parent_beacon_block_root: Some(B256::ZERO),
+                slot_number: None,
+                target_gas_limit: None,
             },
             shadow_txs: vec![],
         };
@@ -222,16 +227,13 @@ impl IrysRethNodeAdapter {
             shadow_txs,
         };
 
-        let builder_attributes = IrysPayloadBuilderAttributes::try_new(
-            parent,
-            rpc_attributes,
-            0, // version
-        )
-        .expect("IrysPayloadBuilderAttributes::try_new is infallible");
-
         let payload_id = self
             .payload_builder_handle
-            .send_new_payload(builder_attributes)
+            .send_new_payload(BuildNewPayload {
+                attributes: rpc_attributes,
+                parent_hash: parent,
+                resources: Default::default(),
+            })
             .await??;
 
         let payload = self
@@ -260,7 +262,6 @@ impl IrysRethNodeAdapter {
                     finalized_block_hash: current_head,
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
@@ -268,7 +269,9 @@ impl IrysRethNodeAdapter {
             PayloadStatusEnum::Valid | PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => {
                 Ok(())
             }
-            other => eyre::bail!("Reth has gone out of sync: {other:?}"),
+            other => {
+                eyre::bail!("Reth has gone out of sync: {other:?}");
+            }
         }
     }
 
@@ -292,7 +295,6 @@ impl IrysRethNodeAdapter {
                     finalized_block_hash: finalized_block_hash.unwrap_or(B256::ZERO),
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
@@ -328,6 +330,7 @@ impl IrysRethNodeAdapter {
             .beacon_engine_handle
             .new_payload(<IrysEthereumNode as NodeTypes>::Payload::block_to_payload(
                 payload.block().clone(),
+                payload.block_access_list().cloned(),
             ))
             .await?;
         Ok(block_hash)

@@ -8,16 +8,17 @@ use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
 use bytes::BufMut;
 use eyre::OptionExt as _;
+use irys_macros_compact::IrysCompact;
 use irys_macros_integer_tagged::IntegerTagged;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
-use reth_db::DatabaseError;
+use reth_codecs::DecompressError;
 #[cfg(feature = "db")]
 use reth_db_api::table::{Compress, Decompress};
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 
-#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, Compact)]
+#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 #[integer_tagged(tag = "version")]
@@ -114,7 +115,7 @@ impl IngressProof {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Compact)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressProof {
     pub address: IrysAddress, // subkey
@@ -131,7 +132,7 @@ pub struct CachedIngressProof {
     Eq,
     alloy_rlp::RlpEncodable,
     alloy_rlp::RlpDecodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IngressProofV1 {
@@ -157,7 +158,7 @@ impl Compress for IngressProofV1 {
 }
 #[cfg(feature = "db")]
 impl Decompress for IngressProofV1 {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+    fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
         let (obj, _) = Compact::from_compact(value, value.len());
         Ok(obj)
     }

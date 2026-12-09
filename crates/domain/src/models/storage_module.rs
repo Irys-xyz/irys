@@ -87,12 +87,12 @@ type SubmodulePath = PathBuf;
 
 /// `true` when `Data` runs in `map` cover every offset of `span`.
 fn data_runs_cover(map: &StorageIntervals, span: Interval<PartitionChunkOffset>) -> bool {
-    let mut cursor = span.start();
-    for (run, chunk_type) in map.overlapping(span) {
-        if *chunk_type != ChunkType::Data || run.start() > cursor {
+    let mut cursor = *span.start();
+    for (run, chunk_type) in map.overlapping(&span) {
+        if *chunk_type != ChunkType::Data || *run.start() > cursor {
             return false;
         }
-        if run.end() >= span.end() {
+        if *run.end() >= *span.end() {
             return true;
         }
         let Some(next) = run.end().up() else {
@@ -472,7 +472,7 @@ impl LabelRuns<'_> {
     ) -> impl DoubleEndedIterator<Item = (&Interval<PartitionChunkOffset>, &ChunkType)> + '_ {
         #[cfg(any(test, feature = "test-utils"))]
         let visits = self.visits;
-        self.guard.overlapping(range).inspect(move |_| {
+        self.guard.overlapping(&range).inspect(move |_| {
             #[cfg(any(test, feature = "test-utils"))]
             visits.fetch_add(1, Ordering::SeqCst);
         })
@@ -2493,7 +2493,7 @@ impl StorageModule {
         num_chunks: u64,
     ) -> eyre::Result<()> {
         let gaps = intervals
-            .gaps_untrimmed(partition_chunk_offset_ii!(0, u32::MAX))
+            .gaps_untrimmed(&partition_chunk_offset_ii!(0, u32::MAX))
             .collect::<Vec<_>>();
         let expected = vec![partition_chunk_offset_ii!(
             u32::try_from(num_chunks).expect("Value exceeds u32::MAX"),
@@ -2573,7 +2573,7 @@ impl StorageModule {
             );
             let (interval, _) = &storage_module_info.submodules[0];
             ensure!(
-                *interval.start() == 0,
+                **interval.start() == 0,
                 "split backing requires the submodule interval to start at partition offset 0"
             );
         }
@@ -2823,7 +2823,7 @@ impl StorageModule {
         // the old suffix in the files; the resume below rewrites them.
         if retained.is_some() {
             let _ = loaded_intervals
-                .cut(partition_chunk_offset_ii!(
+                .cut(&partition_chunk_offset_ii!(
                     u32::try_from(retained_chunks).expect("Value exceeds u32::MAX"),
                     u32::MAX
                 ))
@@ -3132,7 +3132,7 @@ impl StorageModule {
         mapped: bool,
     ) -> eyre::Result<(Arc<SharedChunkFile>, u64, PartitionChunkOffset)> {
         let (interval, submodule) = self.get_submodule_for_offset(offset)?;
-        let submodule_offset = offset - interval.start();
+        let submodule_offset = offset - *interval.start();
         let chunk_size = self.config.consensus.chunk_size;
         #[cfg(feature = "bench")]
         if let Some(split) = submodule.split.as_ref() {
@@ -3944,7 +3944,7 @@ impl StorageModule {
             .intervals
             .read()
             .unwrap()
-            .get_at_point(offset)
+            .get_at_point(&offset)
             .is_some_and(|chunk_type| *chunk_type == ChunkType::Data);
         if !labeled_data {
             return false;
@@ -3994,7 +3994,7 @@ impl StorageModule {
         let disk = self.lock_interval_disk();
         let stored_data = disk
             .written
-            .get_at_point(offset)
+            .get_at_point(&offset)
             .is_some_and(|chunk_type| *chunk_type == ChunkType::Data);
         stored_data
             && !disk
@@ -4093,12 +4093,12 @@ impl StorageModule {
         );
         // Labels alone cannot prove ownership, and holes still need index heal.
         let mut covered_until = u64::from(start);
-        for (range, submodule) in self.submodules.overlapping(span) {
+        for (range, submodule) in self.submodules.overlapping(&span) {
             let owned = submodule.db.view(|tx| {
                 let mut next = covered_until;
                 for row in tx.tx_intervals_in_range(
-                    range.start().max(span.start()),
-                    range.end().min(span.end()),
+                    *range.start().max(span.start()),
+                    *range.end().min(span.end()),
                 )? {
                     if u64::from(row.start.0) > next || tx.interval_data_root(&row)? != data_root {
                         return Ok(None);
@@ -4154,14 +4154,17 @@ impl StorageModule {
         if !stored {
             return Ok(false);
         }
-        for (range, submodule) in self.submodules.overlapping(span) {
+        for (range, submodule) in self.submodules.overlapping(&span) {
             // MDBX-SUBMODULE-INDEX: delete this check. MDBX stores no presence row; the label is enough.
             if !submodule.db.stores_offset_crc() {
                 continue;
             }
             let start = range.start().max(span.start());
             let end = range.end().min(span.end());
-            if submodule.db.view(|tx| tx.offset_row_missing(start, end))? {
+            if submodule
+                .db
+                .view(|tx| tx.offset_row_missing(*start, *end))?
+            {
                 return Ok(false);
             }
         }
@@ -4214,14 +4217,14 @@ impl StorageModule {
                         PartitionChunkOffset(u32::try_from(start)?),
                         PartitionChunkOffset(u32::try_from(end)?),
                     );
-                    for (range, submodule) in self.submodules.overlapping(span) {
+                    for (range, submodule) in self.submodules.overlapping(&span) {
                         let start = range.start().max(span.start());
                         let end = range.end().min(span.end());
                         submodule.db.view(|tx| {
-                            for row in tx.tx_intervals_in_range(start, end)? {
+                            for row in tx.tx_intervals_in_range(*start, *end)? {
                                 owners.insert(
-                                    row.start.max(start),
-                                    (row.end.min(end), tx.interval_data_root(&row)?),
+                                    row.start.max(*start),
+                                    (row.end.min(*end), tx.interval_data_root(&row)?),
                                 );
                             }
                             Ok(())
@@ -4409,8 +4412,8 @@ impl StorageModule {
 
         let storage_interval = {
             let mut intervals = self.intervals.write().unwrap();
-            let start = intervals.first_key_value().unwrap().0.start();
-            let end = intervals.last_key_value().unwrap().0.end();
+            let start = *intervals.first_key_value().unwrap().0.start();
+            let end = *intervals.last_key_value().unwrap().0.end();
             let storage_interval = ii(start, end);
             *intervals = StorageIntervals::new();
             intervals
@@ -4451,8 +4454,8 @@ impl StorageModule {
         // Before finality the physical suffix remains available for a reorg,
         // but a new packing job must use the current logical partition size.
         Ok(ii(
-            storage_interval.start(),
-            storage_interval.end().min(PartitionChunkOffset::from(
+            *storage_interval.start(),
+            (*storage_interval.end()).min(PartitionChunkOffset::from(
                 self.partition_chunks() as u32 - 1,
             )),
         ))
@@ -4865,7 +4868,7 @@ impl StorageModule {
         self.inject_sync_failure(SyncFailurePoint::AfterKeepEntropyImage)?;
 
         for span in &spans {
-            self.clear_offset_index_in_range(span.start(), span.end())?;
+            self.clear_offset_index_in_range(*span.start(), *span.end())?;
         }
         // Drop any presence row an earlier failed exit left under a `stale`
         // label. The spans just cleared are not scanned again. A span with
@@ -4883,7 +4886,7 @@ impl StorageModule {
             // old slot's bytes over the kept entropy. The method is
             // span-generic; it does not touch offset (checksum) rows.
             submodule.db.drop_uninitialized_coverage(
-                &[(submodule_interval.start(), submodule_interval.end())],
+                &[(*submodule_interval.start(), *submodule_interval.end())],
                 chunk_size,
             )?;
         }
@@ -4896,12 +4899,12 @@ impl StorageModule {
     /// Returns whether the given chunk offset falls within this StorageModules assigned range
     pub fn contains_offset(&self, chunk_offset: LedgerChunkOffset) -> bool {
         self.get_storage_module_ledger_offsets()
-            .is_ok_and(|range| range.contains_point(chunk_offset))
+            .is_ok_and(|range| range.contains_point(&chunk_offset))
     }
 
     /// One submodule for tests and sm-bench. Production code stays inside the module.
     pub fn get_submodule(&self, local_offset: PartitionChunkOffset) -> Option<&StorageSubmodule> {
-        if let Some(submodule) = self.submodules.get_at_point(local_offset) {
+        if let Some(submodule) = self.submodules.get_at_point(&local_offset) {
             Some(submodule)
         } else {
             None
@@ -5286,7 +5289,7 @@ impl StorageModule {
         let mut touched = touched_starts.clone();
         for (offset, _, _) in &ahead {
             let (interval, _) = self.get_submodule_for_offset(*offset)?;
-            touched.insert(interval.start());
+            touched.insert(*interval.start());
         }
 
         // fdatasync this write batch before any row that says the chunk is
@@ -5458,7 +5461,7 @@ impl StorageModule {
                     .flat_map(|(interval, _submodule)| {
                         let submodule_writes: Vec<_> = pending
                             .iter()
-                            .filter(|(offset, _)| interval.contains_point(**offset))
+                            .filter(|(offset, _)| interval.contains_point(offset))
                             .map(|(offset, state)| {
                                 let priority = pending.priorities.get(offset).copied().unwrap_or(
                                     match state.1 {
@@ -5518,7 +5521,7 @@ impl StorageModule {
         let mut touched_starts = BTreeSet::new();
         for run in &runs {
             let (interval, _) = self.get_submodule_for_offset(run.start)?;
-            touched_starts.insert(interval.start());
+            touched_starts.insert(*interval.start());
         }
 
         #[cfg(test)]
@@ -5647,7 +5650,7 @@ impl StorageModule {
                     entropy_offsets.insert(*offset);
                 }
                 by_start
-                    .entry(PartitionChunkOffset(*interval.start()))
+                    .entry(PartitionChunkOffset(**interval.start()))
                     .or_default()
                     .push(PackedOffsetRow {
                         offset: *offset,
@@ -5972,8 +5975,8 @@ impl StorageModule {
             run_spans
                 .iter()
                 .filter_map(|(submodule, span)| {
-                    let next = span.end().up().filter(|next| *next <= submodule.end())?;
-                    Some((next, memory.get_at_point(next).copied()))
+                    let next = span.end().up().filter(|next| *next <= *submodule.end())?;
+                    Some((next, memory.get_at_point(&next).copied()))
                 })
                 .collect()
         };
@@ -5983,10 +5986,10 @@ impl StorageModule {
                 return Ok(true);
             }
             let covered = run_spans.iter().all(|(submodule, span)| {
-                disk.mask.contains_interval(*span)
+                disk.mask.contains_interval(span)
                     || disk
                         .mid_write
-                        .get(&submodule.start())
+                        .get(submodule.start())
                         .is_some_and(|log| log.covers(*span))
             });
             // The stop rules of `extend_write_ahead`'s first step: a masked
@@ -5994,8 +5997,8 @@ impl StorageModule {
             // ends the walk before it marks anything.
             let extends = !covered
                 && next_points.iter().any(|(next, label)| {
-                    !disk.mask.contains_point(*next)
-                        && !run_spans.iter().any(|(_, span)| span.contains_point(*next))
+                    !disk.mask.contains_point(next)
+                        && !run_spans.iter().any(|(_, span)| span.contains_point(next))
                         && label.is_some_and(|label| {
                             !matches!(label, ChunkType::Data | ChunkType::Entropy)
                         })
@@ -6008,7 +6011,7 @@ impl StorageModule {
             BTreeMap::new();
         for (submodule, span) in run_spans {
             by_submodule
-                .entry(submodule.start())
+                .entry(*submodule.start())
                 .or_default()
                 .push(span);
         }
@@ -6031,7 +6034,7 @@ impl StorageModule {
                 let mut needed = Vec::new();
                 let mut rearmed = Vec::new();
                 for span in &spans {
-                    if disk.mask.contains_interval(*span) {
+                    if disk.mask.contains_interval(span) {
                         continue;
                     }
                     let logged = disk
@@ -6153,7 +6156,7 @@ impl StorageModule {
     /// [`Self::compact_mid_write`] for every submodule.
     fn compact_all_mid_write(&self, snapshot_mid_seq: u64) {
         for (interval, submodule) in self.submodules.iter() {
-            self.compact_mid_write(interval.start(), submodule, snapshot_mid_seq);
+            self.compact_mid_write(*interval.start(), submodule, snapshot_mid_seq);
         }
     }
 
@@ -6171,8 +6174,8 @@ impl StorageModule {
         }
         let mut disk = self.lock_interval_disk();
         for (start, end, submodule_start) in cuts {
-            let _ = disk.mask.cut(ii(start, end));
-            disk.dirty.insert(submodule_start);
+            let _ = disk.mask.cut(&ii(start, end));
+            disk.dirty.insert(*submodule_start);
         }
         Ok(())
     }
@@ -6267,7 +6270,7 @@ impl StorageModule {
                 .get(&start)
                 .is_none_or(|then| then.elapsed() >= period);
             if force || due {
-                touched.insert(start);
+                touched.insert(*start);
             }
         }
         touched
@@ -6511,7 +6514,7 @@ impl StorageModule {
                 }
                 disk.dirty.remove(&start);
                 drop(disk);
-                self.compact_mid_write(start, submodule, snapshot_mid_seq);
+                self.compact_mid_write(*start, submodule, snapshot_mid_seq);
                 continue;
             }
             let path = recover_mutex(&submodule.intervals_file);
@@ -6538,11 +6541,11 @@ impl StorageModule {
             }
             Self::splice_interval_slice(&mut disk.written, *submodule_interval, slice.as_ref());
             disk.dirty.remove(&start);
-            disk.last_completion.insert(start, Instant::now());
+            disk.last_completion.insert(*start, Instant::now());
             drop(disk);
             #[cfg(test)]
             self.interval_image_commits.fetch_add(1, Ordering::SeqCst);
-            self.compact_mid_write(start, submodule, snapshot_mid_seq);
+            self.compact_mid_write(*start, submodule, snapshot_mid_seq);
         }
         Ok(())
     }
@@ -6577,7 +6580,7 @@ impl StorageModule {
         }
         let mut projected = memory.clone();
         for interval in mask.iter().copied() {
-            let _ = projected.cut(interval);
+            let _ = projected.cut(&interval);
             projected
                 .insert_merge_touching_if_values_equal(interval, ChunkType::Interrupted)
                 .map_err(|error| eyre!("failed to overlay interrupted interval: {error:?}"))?;
@@ -6607,11 +6610,11 @@ impl StorageModule {
             return;
         };
         let mut remaining = budget_chunks;
-        while remaining > 0 && cursor <= submodule.end() {
-            if mask.contains_point(cursor) {
+        while remaining > 0 && cursor <= *submodule.end() {
+            if mask.contains_point(&cursor) {
                 break;
             }
-            let Ok((interval, chunk_type)) = memory.get_key_value_at_point(cursor) else {
+            let Ok((interval, chunk_type)) = memory.get_key_value_at_point(&cursor) else {
                 break;
             };
             // Data and Entropy stay labelled. Marking them Interrupted would
@@ -6621,9 +6624,9 @@ impl StorageModule {
             if matches!(*chunk_type, ChunkType::Data | ChunkType::Entropy) {
                 break;
             }
-            let mut span_end = interval.end().min(submodule.end());
-            if let Some(hit) = mask.overlapping(ii(cursor, span_end)).next().copied() {
-                if hit.start() <= cursor {
+            let mut span_end = (*interval.end()).min(*submodule.end());
+            if let Some(hit) = mask.overlapping(&ii(cursor, span_end)).next().copied() {
+                if *hit.start() <= cursor {
                     break;
                 }
                 let Some(before) = hit.start().down() else {
@@ -6651,7 +6654,7 @@ impl StorageModule {
     fn runs_covered(mask: &IntervalMask, runs: &[WriteRun]) -> bool {
         runs.iter().all(|run| {
             let (start, end) = Self::run_bounds(run);
-            mask.contains_interval(ii(start, end))
+            mask.contains_interval(&ii(start, end))
         })
     }
 
@@ -6700,10 +6703,10 @@ impl StorageModule {
         }
 
         let mut slice = StorageIntervals::new();
-        for (interval, chunk_type) in image.overlapping(range) {
+        for (interval, chunk_type) in image.overlapping(&range) {
             let start = interval.start().max(range.start());
             let end = interval.end().min(range.end());
-            slice.insert_strict(ii(start, end), *chunk_type).ok()?;
+            slice.insert_strict(ii(*start, *end), *chunk_type).ok()?;
         }
         if slice.is_empty() {
             slice
@@ -6718,7 +6721,7 @@ impl StorageModule {
         range: Interval<PartitionChunkOffset>,
         slice: &StorageIntervals,
     ) {
-        let _ = written.cut(range);
+        let _ = written.cut(&range);
         for (interval, chunk_type) in slice.iter() {
             let _ = written.insert_merge_touching_if_values_equal(*interval, *chunk_type);
         }
@@ -6742,7 +6745,7 @@ impl StorageModule {
         let mut last_completion = BTreeMap::new();
         let now = Instant::now();
         for (submodule_interval, submodule) in submodules.iter() {
-            last_completion.insert(submodule_interval.start(), now);
+            last_completion.insert(*submodule_interval.start(), now);
             let path = recover_mutex(&submodule.intervals_file);
             let Ok(raw) = read_intervals_file(&path) else {
                 continue;
@@ -6789,13 +6792,13 @@ impl StorageModule {
             let spans: Vec<_> = mid_write_intervals::read_mid_write_file(&path)?
                 .into_iter()
                 .filter_map(|span| {
-                    let start = span.start().max(submodule_interval.start());
-                    let end = span.end().min(submodule_interval.end());
+                    let start = (*span.start()).max(*submodule_interval.start());
+                    let end = (*span.end()).min(*submodule_interval.end());
                     (start <= end).then(|| ii(start, end))
                 })
                 .collect();
             if !spans.is_empty() {
-                logs.insert(submodule_interval.start(), spans);
+                logs.insert(*submodule_interval.start(), spans);
             }
         }
         Ok(logs)
@@ -6810,7 +6813,7 @@ impl StorageModule {
     ) {
         let mut applied = 0_usize;
         for span in mid_writes.values().flatten() {
-            let _ = intervals.cut(*span);
+            let _ = intervals.cut(span);
             let _ =
                 intervals.insert_merge_touching_if_values_equal(*span, ChunkType::Uninitialized);
             applied += 1;
@@ -6893,7 +6896,7 @@ impl StorageModule {
                 let mut entropy = Vec::new();
                 let mut dropped = Vec::new();
                 for span in spans {
-                    if intervals.get_at_point(span.0).copied() == Some(ChunkType::Entropy) {
+                    if intervals.get_at_point(&span.0).copied() == Some(ChunkType::Entropy) {
                         entropy.push(span);
                     } else {
                         dropped.push(span);
@@ -6992,12 +6995,12 @@ impl StorageModule {
         submodule: Interval<PartitionChunkOffset>,
     ) -> Vec<(PartitionChunkOffset, PartitionChunkOffset)> {
         let mut spans = Vec::new();
-        for (interval, kind) in intervals.overlapping(submodule) {
+        for (interval, kind) in intervals.overlapping(&submodule) {
             if *kind != ChunkType::Uninitialized {
                 continue;
             }
-            let start = interval.start().max(submodule.start());
-            let end = interval.end().min(submodule.end());
+            let start = (*interval.start()).max(*submodule.start());
+            let end = (*interval.end()).min(*submodule.end());
             if start <= end {
                 spans.push((start, end));
             }
@@ -7011,12 +7014,12 @@ impl StorageModule {
         submodule: Interval<PartitionChunkOffset>,
     ) -> Vec<(PartitionChunkOffset, PartitionChunkOffset)> {
         let mut spans = Vec::new();
-        for (interval, kind) in intervals.overlapping(submodule) {
+        for (interval, kind) in intervals.overlapping(&submodule) {
             if *kind == ChunkType::Data {
                 continue;
             }
-            let start = interval.start().max(submodule.start());
-            let end = interval.end().min(submodule.end());
+            let start = (*interval.start()).max(*submodule.start());
+            let end = (*interval.end()).min(*submodule.end());
             if start <= end {
                 spans.push((start, end));
             }
@@ -7034,7 +7037,7 @@ impl StorageModule {
         self.intervals
             .read()
             .unwrap()
-            .get_at_point(*chunk_offset)
+            .get_at_point(chunk_offset)
             .copied()
     }
 
@@ -7108,7 +7111,7 @@ impl StorageModule {
             .intervals
             .read()
             .unwrap()
-            .overlapping(chunk_range)
+            .overlapping(&chunk_range)
             .map(|(interval, chunk_type)| (*interval, *chunk_type))
             .collect::<Vec<_>>();
 
@@ -7120,8 +7123,8 @@ impl StorageModule {
         let mut visited: Vec<PartitionChunkOffset> = Vec::new();
 
         for (interval, interval_chunk_type) in overlapping {
-            let start = *chunk_range.start().max(interval.start());
-            let end = *chunk_range.end().min(interval.end());
+            let start = (*chunk_range.start()).max(*interval.start()).0;
+            let end = (*chunk_range.end()).min(*interval.end()).0;
 
             let mut run_start: Option<PartitionChunkOffset> = None;
             let mut run_len = 0_u64;
@@ -7210,10 +7213,10 @@ impl StorageModule {
 
     /// True when both offsets live in the same `chunks.dat`.
     fn same_chunks_file(&self, left: PartitionChunkOffset, right: PartitionChunkOffset) -> bool {
-        let Ok((left_span, _)) = self.submodules.get_key_value_at_point(left) else {
+        let Ok((left_span, _)) = self.submodules.get_key_value_at_point(&left) else {
             return false;
         };
-        let Ok((right_span, _)) = self.submodules.get_key_value_at_point(right) else {
+        let Ok((right_span, _)) = self.submodules.get_key_value_at_point(&right) else {
             return false;
         };
         left_span.start() == right_span.start()
@@ -7239,7 +7242,7 @@ impl StorageModule {
         while index < runs.len() {
             let (origin_interval, submodule) = self
                 .submodules
-                .get_key_value_at_point(runs[index].0)
+                .get_key_value_at_point(&runs[index].0)
                 .expect("disk run starts at a mapped offset");
             let origin = *origin_interval.start();
             let fallback = Arc::clone(&submodule.file);
@@ -7295,7 +7298,7 @@ impl StorageModule {
                     let (start, len, chunk_type) = runs[index];
                     let (run_interval, _) = self
                         .submodules
-                        .get_key_value_at_point(start)
+                        .get_key_value_at_point(&start)
                         .expect("disk run starts at a mapped offset");
                     if *run_interval.start() != origin {
                         break;
@@ -7307,7 +7310,7 @@ impl StorageModule {
                         start,
                         len,
                         chunk_type,
-                        run_interval.start(),
+                        *run_interval.start(),
                         origin_chunks,
                         chunk_size,
                         chunk_len,
@@ -7324,7 +7327,7 @@ impl StorageModule {
                     let (start, len, chunk_type) = runs[index];
                     let (run_interval, _) = self
                         .submodules
-                        .get_key_value_at_point(start)
+                        .get_key_value_at_point(&start)
                         .expect("disk run starts at a mapped offset");
                     if *run_interval.start() != origin {
                         break;
@@ -7342,7 +7345,7 @@ impl StorageModule {
                     while done < len {
                         let n = (len - done).min(max_chunks);
                         let piece = PartitionChunkOffset(start.0 + done as u32);
-                        let relative = *(piece - run_interval.start());
+                        let relative = *(piece - *run_interval.start());
                         let file_offset = u64::from(relative) * chunk_size;
                         #[cfg(feature = "bench")]
                         let file_offset = if chunk_type == ChunkType::Data
@@ -7640,7 +7643,7 @@ impl StorageModule {
                 .intervals
                 .read()
                 .unwrap()
-                .get_at_point(offset)
+                .get_at_point(&offset)
                 .copied()
                 .unwrap_or(ChunkType::Uninitialized);
             match self.confirm_crc_mismatch(offset, kind, index_read_metrics::RECALL) {
@@ -7700,7 +7703,7 @@ impl StorageModule {
             for (step, flag) in settled.iter_mut().enumerate() {
                 let off = PartitionChunkOffset(start.0 + step as u32);
                 *flag = matches!(
-                    intervals.get_at_point(off).copied(),
+                    intervals.get_at_point(&off).copied(),
                     Some(ChunkType::Data | ChunkType::Entropy)
                 );
             }
@@ -7719,7 +7722,7 @@ impl StorageModule {
         while cursor <= end_off {
             let off = PartitionChunkOffset(cursor);
             let (interval, submodule) = self.get_submodule_for_offset(off)?;
-            let slice_end = (*interval.end()).min(end_off);
+            let slice_end = interval.end().0.min(end_off);
             let base = (cursor - start.0) as usize;
             let steps = (slice_end - cursor) as usize + 1;
             if submodule.db.stores_offset_crc() {
@@ -7762,7 +7765,12 @@ impl StorageModule {
                 return Ok(chunk_crc::CrcVerdict::Skip);
             }
         }
-        let kind = self.intervals.read().unwrap().get_at_point(offset).copied();
+        let kind = self
+            .intervals
+            .read()
+            .unwrap()
+            .get_at_point(&offset)
+            .copied();
         if !matches!(kind, Some(ChunkType::Data | ChunkType::Entropy)) {
             return Ok(chunk_crc::CrcVerdict::Skip);
         }
@@ -7809,7 +7817,7 @@ impl StorageModule {
         chunk_crc::warn_mismatch(self.id, offset.0);
         let previous = {
             let intervals = self.intervals.read().unwrap();
-            intervals.get_at_point(offset).copied()
+            intervals.get_at_point(&offset).copied()
         };
         {
             let mut intervals = self.intervals.write().unwrap();
@@ -7828,7 +7836,7 @@ impl StorageModule {
             // label update also needs.
             if let Some(previous) = previous {
                 let mut intervals = self.intervals.write().unwrap();
-                if intervals.get_at_point(offset).copied() == Some(ChunkType::Uninitialized) {
+                if intervals.get_at_point(&offset).copied() == Some(ChunkType::Uninitialized) {
                     Self::cut_then_insert_interval_if_touching(&mut intervals, offset, previous);
                 }
             }
@@ -7855,7 +7863,7 @@ impl StorageModule {
         let mask = self.lock_interval_disk().mask.clone();
         let projection = Self::project_interval_file(&memory, &mask)?;
         let (interval, _) = self.get_submodule_for_offset(offset)?;
-        let touched = BTreeSet::from([interval.start()]);
+        let touched = BTreeSet::from([*interval.start()]);
         let _publish = self.lock_interval_publish();
         // The bump is under the same lock as the replace. A completion that
         // cloned before this point fails its epoch check and does not commit.
@@ -8004,8 +8012,8 @@ impl StorageModule {
                     .ok()
                     .map(PartitionChunkOffset)
                     .filter(|offset| offset.0 >= interval.start().0 && offset.0 <= interval.end().0)
-                    .unwrap_or(interval.start()),
-                _ => interval.start(),
+                    .unwrap_or(*interval.start()),
+                _ => *interval.start(),
             };
             #[cfg(test)]
             {
@@ -8015,11 +8023,11 @@ impl StorageModule {
             }
             match submodule
                 .db
-                .view(|tx| tx.offset_crc_missing(scan_start, interval.end()))
+                .view(|tx| tx.offset_crc_missing(scan_start, *interval.end()))
             {
                 Ok(true) => {
                     if let Some(gap) =
-                        Self::first_missing_checksum(&submodule.db, scan_start, interval.end())
+                        Self::first_missing_checksum(&submodule.db, scan_start, *interval.end())
                     {
                         self.store_crc_gap(sub_start, u64::from(gap.0));
                     }
@@ -8247,7 +8255,7 @@ impl StorageModule {
                     .intervals
                     .read()
                     .unwrap()
-                    .get_at_point(chunk_offset)
+                    .get_at_point(&chunk_offset)
                     .copied()
                     .unwrap_or(ChunkType::Uninitialized);
                 match self.confirm_crc_mismatch(chunk_offset, kind, caller)? {
@@ -8327,7 +8335,7 @@ impl StorageModule {
     ) -> Vec<Interval<PartitionChunkOffset>> {
         let intervals = self.intervals.read().unwrap();
         let mut spans: Vec<Interval<PartitionChunkOffset>> = Vec::new();
-        for (interval, stored) in intervals.overlapping(range) {
+        for (interval, stored) in intervals.overlapping(&range) {
             self.note_interval_visit();
             if *stored != ChunkType::Uninitialized {
                 continue;
@@ -8338,11 +8346,11 @@ impl StorageModule {
                 continue;
             }
             if let Some(last) = spans.last_mut()
-                && Self::spans_touch(last.end(), start)
+                && Self::spans_touch(*last.end(), start)
             {
                 let merged_start = last.start();
                 let merged_end = PartitionChunkOffset(last.end().0.max(end.0));
-                *last = ii(merged_start, merged_end);
+                *last = ii(*merged_start, merged_end);
             } else {
                 spans.push(ii(start, end));
             }
@@ -8398,11 +8406,11 @@ impl StorageModule {
                 continue;
             }
             if let Some(last) = spans.last_mut()
-                && Self::spans_touch(last.end(), interval.start())
+                && Self::spans_touch(*last.end(), *interval.start())
             {
                 let start = last.start();
                 let end = last.end().max(interval.end());
-                *last = ii(start, end);
+                *last = ii(*start, *end);
             } else {
                 spans.push(*interval);
             }
@@ -8437,15 +8445,15 @@ impl StorageModule {
             spans.insert(idx, ii(point, point));
             return;
         }
-        let start = current.start().min(point);
-        let mut end = current.end().max(point);
+        let start = current.start().min(&point);
+        let mut end = current.end().max(&point);
         let absorb_next = spans
             .get(idx + 1)
-            .is_some_and(|next| Self::spans_touch(end, next.start()));
+            .is_some_and(|next| Self::spans_touch(*end, *next.start()));
         if absorb_next {
             end = end.max(spans[idx + 1].end());
         }
-        spans[idx] = ii(start, end);
+        spans[idx] = ii(*start, *end);
         if absorb_next {
             spans.remove(idx + 1);
         }
@@ -8471,17 +8479,17 @@ impl StorageModule {
             return;
         }
         if start == point.0 {
-            spans[idx] = ii(PartitionChunkOffset(point.0 + 1), interval.end());
+            spans[idx] = ii(PartitionChunkOffset(point.0 + 1), *interval.end());
             return;
         }
         if end == point.0 {
-            spans[idx] = ii(interval.start(), PartitionChunkOffset(point.0 - 1));
+            spans[idx] = ii(*interval.start(), PartitionChunkOffset(point.0 - 1));
             return;
         }
-        spans[idx] = ii(interval.start(), PartitionChunkOffset(point.0 - 1));
+        spans[idx] = ii(*interval.start(), PartitionChunkOffset(point.0 - 1));
         spans.insert(
             idx + 1,
-            ii(PartitionChunkOffset(point.0 + 1), interval.end()),
+            ii(PartitionChunkOffset(point.0 + 1), *interval.end()),
         );
     }
 
@@ -8498,7 +8506,7 @@ impl StorageModule {
 
     /// The live interval label. Pending is not this map.
     fn live_label(intervals: &StorageIntervals, offset: PartitionChunkOffset) -> Option<ChunkType> {
-        intervals.get_at_point(offset).copied()
+        intervals.get_at_point(&offset).copied()
     }
 
     /// Entropy packed for `packed_for`.
@@ -8744,8 +8752,8 @@ impl StorageModule {
         let Some(overlap) = nodit::InclusiveInterval::intersection(&module_range, range) else {
             return Ok(None);
         };
-        let start = *(overlap.start() - module_range.start());
-        let end = *(overlap.end() - module_range.start());
+        let start = *(*overlap.start() - *module_range.start());
+        let end = *(*overlap.end() - *module_range.start());
         let start = PartitionChunkOffset(
             u32::try_from(start).wrap_err("partition start does not fit in u32")?,
         );
@@ -8963,7 +8971,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
+            let submodule_end = interval.end().0;
             let slice_end = submodule_end.min(range_end);
             let mut piece = cursor;
             while piece <= slice_end {
@@ -9017,7 +9025,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
+            let submodule_end = interval.end().0;
             submodule.db.update(|tx| {
                 // RocksDB v1 data-root rows belong to their intervals. Clearing
                 // the interval removes the row. Trimming the info list here
@@ -9178,7 +9186,7 @@ impl StorageModule {
         #[cfg(test)]
         self.wait_if_registration_paused(RegistrationPausePoint::DuringCommit);
 
-        for (interval, submodule) in self.submodules.overlapping(partition_overlap) {
+        for (interval, submodule) in self.submodules.overlapping(&partition_overlap) {
             submodule.db.update_registration(|tx| -> eyre::Result<()> {
                 if let (Some(ledger), Some(tx_index)) = (ledger, tx_index) {
                     tx.note_placement_origin(ledger.get_id(), block_height, tx_index)?;
@@ -9199,8 +9207,8 @@ impl StorageModule {
                 if let Some(range) = interval.intersection(&partition_overlap) {
                     // Only the same root may replay live coverage. Data paths stay.
                     tx.add_tx_path_hash_to_offset_range(
-                        range.start(),
-                        range.end(),
+                        *range.start(),
+                        *range.end(),
                         Some(tx_path_hash),
                     )?;
                     // Add the DataRootInfo to the Infos for this data_root
@@ -9215,7 +9223,7 @@ impl StorageModule {
                     // clipped to this submodule (the DataRootInfo above keeps the
                     // unclipped tx start).
                     tx.add_pending_body_migration(
-                        range.start(),
+                        *range.start(),
                         &PendingBodyMigration {
                             data_root: data_tx.data_root,
                             data_size: data_tx.data_size,
@@ -9285,8 +9293,8 @@ impl StorageModule {
         let overlap = storage_range
             .intersection(&chunk_range)
             .ok_or_else(|| eyre::eyre!("chunk_range does not overlap storage module range"))?;
-        let start = *(overlap.start() - storage_range.start());
-        let end = *(overlap.end() - storage_range.start());
+        let start = *(*overlap.start() - *storage_range.start());
+        let end = *(*overlap.end() - *storage_range.start());
         let partition_overlap = PartitionChunkRange(ii(
             PartitionChunkOffset(
                 u32::try_from(start).wrap_err("partition overlap start does not fit in u32")?,
@@ -9295,7 +9303,7 @@ impl StorageModule {
                 u32::try_from(end).wrap_err("partition overlap end does not fit in u32")?,
             ),
         ));
-        let relative = *chunk_range.start() as i64 - *storage_range.start() as i64;
+        let relative = **chunk_range.start() as i64 - **storage_range.start() as i64;
         let start_offset = RelativeChunkOffset::from(i32::try_from(relative)?);
         Ok((partition_overlap, start_offset))
     }
@@ -9403,12 +9411,8 @@ impl StorageModule {
         let row_cap = row_cap.max(1);
         let mut ranges = Vec::new();
         for interval in self.submodule_intervals() {
-            let interval_end = i64::from(*interval.end());
-            let rows = self.pending_body_migrations_page(
-                PartitionChunkOffset::from(*interval.start()),
-                None,
-                row_cap,
-            )?;
+            let interval_end = i64::from(interval.end().0);
+            let rows = self.pending_body_migrations_page(*interval.start(), None, row_cap)?;
             for (key, job) in rows {
                 if let Some(range) = body_job_coverage(key, &job, interval_end, chunk_size) {
                     ranges.push(range);
@@ -9435,7 +9439,7 @@ impl StorageModule {
         }
         let (_interval, submodule) = self
             .submodules
-            .get_key_value_at_point(key)
+            .get_key_value_at_point(&key)
             .map_err(|_| eyre::eyre!("No submodule found for Partition Offset {:?}", key))?;
         let removed =
             submodule
@@ -9521,7 +9525,7 @@ impl StorageModule {
         end: PartitionChunkOffset,
     ) -> eyre::Result<usize> {
         let mut removed = 0;
-        for (_interval, submodule) in self.submodules.overlapping(ii(start, end)) {
+        for (_interval, submodule) in self.submodules.overlapping(&ii(start, end)) {
             removed += submodule
                 .db
                 .update(|tx| tx.del_pending_body_migrations_in_range(start, end))?;
@@ -9543,7 +9547,7 @@ impl StorageModule {
         }
         let (_interval, submodule) = self
             .submodules
-            .get_key_value_at_point(key)
+            .get_key_value_at_point(&key)
             .map_err(|_| eyre::eyre!("No submodule found for Partition Offset {:?}", key))?;
         submodule
             .db
@@ -9576,7 +9580,7 @@ impl StorageModule {
             .copied()
             .filter(|partition_offset| {
                 intervals
-                    .get_at_point(*partition_offset)
+                    .get_at_point(partition_offset)
                     .is_some_and(|s| *s == ChunkType::Entropy)
             })
             .collect();
@@ -9858,7 +9862,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let slice_end = (*interval.end()).min(range_end);
+            let slice_end = interval.end().0.min(range_end);
             let slice = map_slice(
                 submodule,
                 PartitionChunkOffset::from(cursor),
@@ -10315,7 +10319,7 @@ impl StorageModule {
             let (interval, submodule) = self.get_submodule_for_offset(offset)?;
             // Submodule intervals are inclusive; convert end to exclusive for the scan.
             // Deref of PartitionChunkOffset would make `+ 1` yield u32; construct explicitly.
-            let submodule_end_excl = PartitionChunkOffset(*interval.end() + 1);
+            let submodule_end_excl = PartitionChunkOffset(interval.end().0 + 1);
             let sub_end = std::cmp::min(end, submodule_end_excl);
 
             let mut sub_gaps = submodule
@@ -10353,7 +10357,7 @@ impl StorageModule {
         chunk_type: ChunkType,
     ) {
         let chunk_interval = ii(chunk_offset, chunk_offset);
-        let _ = intervals.cut(chunk_interval);
+        let _ = intervals.cut(&chunk_interval);
         let _ = intervals.insert_merge_touching_if_values_equal(chunk_interval, chunk_type);
     }
 
@@ -10364,7 +10368,7 @@ impl StorageModule {
         chunk_type: ChunkType,
     ) {
         let chunk_interval = ii(chunk_offset, chunk_offset);
-        let _ = intervals.cut(chunk_interval);
+        let _ = intervals.cut(&chunk_interval);
         let _ = intervals.insert_merge_touching_if_values_equal(chunk_interval, chunk_type);
     }
 
@@ -10374,7 +10378,7 @@ impl StorageModule {
         chunk_offset: PartitionChunkOffset,
     ) -> eyre::Result<(&Interval<PartitionChunkOffset>, &StorageSubmodule)> {
         self.submodules
-            .get_key_value_at_point(chunk_offset)
+            .get_key_value_at_point(&chunk_offset)
             .map_err(|e| eyre!("Unable to get submodule for offset {:?}", &e))
     }
 
@@ -10951,8 +10955,8 @@ impl StorageModule {
             chunk_range,
             storage_module_range
         );
-        let start = *(chunk_range.start() - storage_module_range.start());
-        let end = *(chunk_range.end() - storage_module_range.start());
+        let start = *(*chunk_range.start() - *storage_module_range.start());
+        let end = *(*chunk_range.end() - *storage_module_range.start());
         Ok(PartitionChunkRange(ii(
             PartitionChunkOffset(
                 u32::try_from(start).wrap_err("partition start does not fit in u32")?,
@@ -10969,7 +10973,7 @@ impl StorageModule {
         start_offset: LedgerChunkOffset,
     ) -> eyre::Result<i32> {
         let storage_module_range = self.get_storage_module_ledger_offsets()?;
-        let start = *start_offset as i64 - *storage_module_range.start() as i64;
+        let start = *start_offset as i64 - **storage_module_range.start() as i64;
         Ok(start.try_into()?)
     }
 
@@ -11039,7 +11043,7 @@ struct RollbackSpanEdits<'a> {
 
 impl RollbackSpanEdits<'_> {
     fn cut(&mut self, span: Interval<PartitionChunkOffset>) {
-        let _ = self.map.cut(span);
+        let _ = self.map.cut(&span);
         #[cfg(test)]
         self.edits.fetch_add(1, Ordering::SeqCst);
     }
@@ -11177,7 +11181,7 @@ fn ensure_default_intervals(
     // every placement under it. Only a module with no tx intervals may start
     // from scratch.
     let indexed = index.view(|tx| {
-        tx.tx_intervals_in_range(submodule_interval.start(), submodule_interval.end())
+        tx.tx_intervals_in_range(*submodule_interval.start(), *submodule_interval.end())
     })?;
     if !indexed.is_empty() {
         return Err(eyre!(
@@ -11289,7 +11293,7 @@ pub fn get_storage_module_at_offset(
             assigned_to_ledger(module, ledger)
                 && module
                     .get_storage_module_ledger_offsets()
-                    .is_ok_and(|range| range.contains_point(chunk_offset))
+                    .is_ok_and(|range| range.contains_point(&chunk_offset))
         })
         .cloned()
 }
@@ -12744,7 +12748,7 @@ mod tests {
                 .intervals()
                 .read()
                 .unwrap()
-                .get_at_point(offset)
+                .get_at_point(&offset)
                 .copied(),
             Some(ChunkType::Uninitialized)
         );
@@ -13248,7 +13252,7 @@ mod tests {
         data_size: u64,
     ) -> eyre::Result<()> {
         let span = ii(PartitionChunkOffset(start), PartitionChunkOffset(end));
-        for (range, submodule) in storage.submodules.overlapping(span) {
+        for (range, submodule) in storage.submodules.overlapping(&span) {
             submodule.db.update(|tx| {
                 tx.add_tx_leaf_binding(
                     root,
@@ -13258,8 +13262,8 @@ mod tests {
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
-                    range.start().max(span.start()),
-                    range.end().min(span.end()),
+                    *range.start().max(span.start()),
+                    *range.end().min(span.end()),
                     Some(root),
                 )?;
                 tx.add_data_root_info(
@@ -15989,7 +15993,7 @@ mod tests {
         );
         let first = read_intervals_file(&submodule_interval_path(&storage, 0))?;
         assert_eq!(
-            first.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            first.get_at_point(&PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Data),
             "the first file stayed Uninitialized after the failed publish"
         );
@@ -18110,7 +18114,7 @@ mod tests {
         {
             let mut intervals = storage.intervals.write().unwrap();
             let point = partition_chunk_offset_ii!(3, 3);
-            let _ = intervals.cut(point);
+            let _ = intervals.cut(&point);
             let _ =
                 intervals.insert_merge_touching_if_values_equal(point, ChunkType::Uninitialized);
         }
@@ -19209,7 +19213,7 @@ mod tests {
         // it persists until a new StorageModule loads it
         {
             let mut intervals = storage_module.intervals.write().unwrap();
-            let _ = intervals.cut(partition_chunk_offset_ii!(7, 7));
+            let _ = intervals.cut(&partition_chunk_offset_ii!(7, 7));
             let _ = intervals.insert_merge_touching_if_values_equal(
                 partition_chunk_offset_ii!(7, 7),
                 ChunkType::Interrupted,
@@ -19403,7 +19407,7 @@ mod tests {
 
         let (_, submodule) = storage
             .submodules
-            .get_key_value_at_point(offset)
+            .get_key_value_at_point(&offset)
             .expect("submodule for the written chunk");
         let file_arc = Arc::clone(&submodule.file);
         // Mining recall takes and releases this barrier before `pread`.
@@ -19464,10 +19468,10 @@ mod tests {
     fn fenced_on_disk(module: &StorageModule, offset: u32) -> eyre::Result<bool> {
         let offset = PartitionChunkOffset::from(offset);
         let interrupted =
-            file_intervals(module)?.get_at_point(offset).copied() == Some(ChunkType::Interrupted);
+            file_intervals(module)?.get_at_point(&offset).copied() == Some(ChunkType::Interrupted);
         let listed = mid_write_spans(module)?
             .iter()
-            .any(|span| span.contains_point(offset));
+            .any(|span| span.contains_point(&offset));
         Ok(interrupted || listed)
     }
 
@@ -19669,11 +19673,11 @@ mod tests {
         storage.sync_pending_chunks()?;
         let file = file_intervals(&storage)?;
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Data)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(1)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(1)).copied(),
             Some(ChunkType::Uninitialized)
         );
         assert!(
@@ -19751,7 +19755,7 @@ mod tests {
         let parked = park_one_data_chunk(&storage)?;
         storage.write_intervals_to_submodules()?;
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(parked).copied(),
+            file_intervals(&storage)?.get_at_point(&parked).copied(),
             Some(ChunkType::Interrupted)
         );
         storage.suppress_interval_flush_for_test();
@@ -19774,7 +19778,7 @@ mod tests {
         let parked = park_one_data_chunk(&storage)?;
         storage.write_intervals_to_submodules()?;
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(parked).copied(),
+            file_intervals(&storage)?.get_at_point(&parked).copied(),
             Some(ChunkType::Interrupted)
         );
         // The next write-ahead rewrites the live map. The parked offset is
@@ -19787,7 +19791,7 @@ mod tests {
         ));
         storage.sync_pending_chunks()?;
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(parked).copied(),
+            file_intervals(&storage)?.get_at_point(&parked).copied(),
             Some(ChunkType::Interrupted)
         );
         // Period 0 completion ignores the flush suppress flag. Abandon is the
@@ -19814,7 +19818,7 @@ mod tests {
         assert!(storage.is_data_chunk_durable_at(parked));
         storage.write_intervals_to_submodules()?;
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(parked).copied(),
+            file_intervals(&storage)?.get_at_point(&parked).copied(),
             Some(ChunkType::Data)
         );
         drop(storage);
@@ -19836,7 +19840,7 @@ mod tests {
         let before = fs::read(&path)?;
         let file = file_intervals(&storage)?;
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Interrupted)
         );
         assert!(
@@ -19903,7 +19907,7 @@ mod tests {
         let file = file_intervals(&storage)?;
         assert!(fenced_on_disk(&storage, 0)?);
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(1)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(1)).copied(),
             Some(ChunkType::Entropy)
         );
         drop(storage);
@@ -20017,7 +20021,7 @@ mod tests {
             !storage
                 .lock_interval_disk()
                 .mask
-                .contains_point(PartitionChunkOffset::from(4)),
+                .contains_point(&PartitionChunkOffset::from(4)),
             "the completed run is still masked"
         );
 
@@ -20054,7 +20058,7 @@ mod tests {
         assert_eq!(mid_write_syncs(&storage), 2);
 
         let (interval, submodule) = storage.submodules.iter().next().expect("submodule");
-        storage.compact_mid_write(interval.start(), submodule, snapshot);
+        storage.compact_mid_write(*interval.start(), submodule, snapshot);
         assert_eq!(
             mid_write_spans(&storage)?,
             vec![partition_chunk_offset_ii!(6, 6)],
@@ -20095,7 +20099,7 @@ mod tests {
                 storage
                     .lock_interval_disk()
                     .last_completion
-                    .insert(start.start(), aged);
+                    .insert(*start.start(), aged);
                 storage.flush_interval_completions_locked(false)?;
             }
             "force_sync" => storage.force_sync_pending_chunks()?,
@@ -20181,7 +20185,7 @@ mod tests {
         assert!(storage.load_mid_write_seq() > older, "no fresh sequence");
 
         let (interval, submodule) = storage.submodules.iter().next().expect("submodule");
-        storage.compact_mid_write(interval.start(), submodule, older);
+        storage.compact_mid_write(*interval.start(), submodule, older);
         assert_eq!(
             mid_write_spans(&storage)?,
             vec![partition_chunk_offset_ii!(3, 3)],
@@ -20210,7 +20214,7 @@ mod tests {
             Some(ChunkType::Uninitialized)
         );
         assert!(
-            !reopened.lock_interval_disk().mask.contains_point(offset),
+            !reopened.lock_interval_disk().mask.contains_point(&offset),
             "period 0 masked a logged span"
         );
         assert!(reopened.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
@@ -20287,7 +20291,7 @@ mod tests {
             reopened
                 .lock_interval_disk()
                 .mask
-                .contains_interval(partition_chunk_offset_ii!(2, 3)),
+                .contains_interval(&partition_chunk_offset_ii!(2, 3)),
             "the log did not seed the mask"
         );
         assert_eq!(
@@ -20354,7 +20358,7 @@ mod tests {
         let file = file_intervals(&storage)?;
         for offset in 0..=10 {
             assert_eq!(
-                file.get_at_point(PartitionChunkOffset::from(offset))
+                file.get_at_point(&PartitionChunkOffset::from(offset))
                     .copied(),
                 Some(ChunkType::Interrupted),
                 "offset {offset} is not marked ahead"
@@ -20658,15 +20662,15 @@ mod tests {
         storage.sync_pending_chunks()?;
         let file = file_intervals(&storage)?;
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Interrupted)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(4)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(4)).copied(),
             Some(ChunkType::Interrupted)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(5)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(5)).copied(),
             Some(ChunkType::Data)
         );
         assert_eq!(
@@ -20674,7 +20678,7 @@ mod tests {
             Some(ChunkType::Uninitialized)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(6)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(6)).copied(),
             Some(ChunkType::Interrupted)
         );
         Ok(())
@@ -20694,7 +20698,7 @@ mod tests {
         let (tmp, config, storage) = interval_batch_module(&prefix, persist_secs)?;
         let offset = PartitionChunkOffset::from(0);
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(offset).copied(),
+            file_intervals(&storage)?.get_at_point(&offset).copied(),
             Some(ChunkType::Uninitialized),
             "a new module starts Uninitialized"
         );
@@ -20708,7 +20712,7 @@ mod tests {
             "{failed:#}"
         );
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(offset).copied(),
+            file_intervals(&storage)?.get_at_point(&offset).copied(),
             Some(ChunkType::Uninitialized),
             "a failed replace published the new image"
         );
@@ -20722,7 +20726,7 @@ mod tests {
             "{fsync_failed:#}"
         );
         assert_eq!(
-            file_intervals(&storage)?.get_at_point(offset).copied(),
+            file_intervals(&storage)?.get_at_point(&offset).copied(),
             Some(ChunkType::Interrupted),
             "write-ahead trusted a mask the failed replace never stored"
         );
@@ -20736,7 +20740,7 @@ mod tests {
             "open kept a durable Data label"
         );
         assert_ne!(
-            file_intervals(&reopened)?.get_at_point(offset).copied(),
+            file_intervals(&reopened)?.get_at_point(&offset).copied(),
             Some(ChunkType::Data),
             "reopen file is Data"
         );
@@ -20874,7 +20878,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
         let file = file_intervals(&storage)?;
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            file.get_at_point(&PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Interrupted)
         );
         assert!(
@@ -22515,7 +22519,9 @@ mod tests {
         );
         let written = read_intervals_file(&submodule_interval_path(&storage, 0))?;
         assert_eq!(
-            written.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            written
+                .get_at_point(&PartitionChunkOffset::from(0))
+                .copied(),
             Some(ChunkType::Data)
         );
         assert_eq!(std::fs::read(&untouched)?, b"untouched-marker");
@@ -22553,7 +22559,9 @@ mod tests {
         assert_ne!(lane_id, std::thread::current().id());
         let written = read_intervals_file(&submodule_interval_path(&lane.module, 0))?;
         assert_eq!(
-            written.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            written
+                .get_at_point(&PartitionChunkOffset::from(0))
+                .copied(),
             Some(ChunkType::Data)
         );
         assert_eq!(std::fs::read(&untouched)?, b"untouched-marker");
@@ -22784,7 +22792,9 @@ mod tests {
         assert!(!storage.has_pending_writes());
         let written = read_intervals_file(&submodule_interval_path(&storage, 0))?;
         assert_eq!(
-            written.get_at_point(PartitionChunkOffset::from(1)).copied(),
+            written
+                .get_at_point(&PartitionChunkOffset::from(1))
+                .copied(),
             Some(ChunkType::Data)
         );
         let counts = storage.durable_point_counts();
@@ -22818,7 +22828,7 @@ mod tests {
         assert_eq!(storage.read_chunk_internal(deferred)?, vec![2_u8; 32]);
         let intervals = read_intervals_file(&submodule_interval_path(&storage, 0))?;
         assert_eq!(
-            intervals.get_at_point(deferred).copied(),
+            intervals.get_at_point(&deferred).copied(),
             Some(ChunkType::Interrupted)
         );
 
@@ -22829,7 +22839,7 @@ mod tests {
         assert!(!storage.has_pending_writes());
         let completed = read_intervals_file(&submodule_interval_path(&storage, 0))?;
         assert_eq!(
-            completed.get_at_point(deferred).copied(),
+            completed.get_at_point(&deferred).copied(),
             Some(ChunkType::Data)
         );
         let counts = storage.durable_point_counts();
@@ -22904,7 +22914,7 @@ mod tests {
         );
         let written = read_intervals_file(&path)?;
         assert_eq!(
-            written.get_at_point(deferred).copied(),
+            written.get_at_point(&deferred).copied(),
             Some(ChunkType::Data)
         );
         Ok(())
@@ -23352,7 +23362,7 @@ mod tests {
     fn interval_label(sub: &Path, offset: u32) -> eyre::Result<Option<ChunkType>> {
         let intervals = read_intervals_file(&sub.join("intervals.json"))?;
         Ok(intervals
-            .get_at_point(PartitionChunkOffset::from(offset))
+            .get_at_point(&PartitionChunkOffset::from(offset))
             .copied())
     }
 
@@ -24061,7 +24071,7 @@ mod tests {
                     .iter()
                     .filter(|(_, (_, chunk_type))| *chunk_type == ChunkType::Data)
                     .for_each(|(offset, _)| {
-                        let _ = set.cut(ii(*offset, *offset));
+                        let _ = set.cut(&ii(*offset, *offset));
                     });
             }
             ChunkType::Data => {
@@ -24074,7 +24084,7 @@ mod tests {
             }
             ChunkType::Uninitialized => {
                 for offset in pending.keys() {
-                    let _ = set.cut(ii(*offset, *offset));
+                    let _ = set.cut(&ii(*offset, *offset));
                 }
             }
             ChunkType::Interrupted => {}
@@ -24123,7 +24133,7 @@ mod tests {
         let point: Vec<_> = storage
             .label_runs()
             .overlapping(ii(PartitionChunkOffset(3), PartitionChunkOffset(3)))
-            .map(|(interval, kind)| (*interval.start(), *interval.end(), *kind))
+            .map(|(interval, kind)| (**interval.start(), **interval.end(), *kind))
             .collect();
         let visits = storage.interval_visit_count() - before;
         assert_eq!(point, vec![(3, 3, ChunkType::Uninitialized)]);
@@ -24134,7 +24144,7 @@ mod tests {
             .label_runs()
             .iter()
             .take(3)
-            .map(|(interval, kind)| (*interval.start(), *kind))
+            .map(|(interval, kind)| (**interval.start(), *kind))
             .collect();
         let visits = storage.interval_visit_count() - before;
         assert_eq!(
@@ -24153,7 +24163,7 @@ mod tests {
             .overlapping(ii(PartitionChunkOffset(0), PartitionChunkOffset(7)))
             .rev()
             .take(1)
-            .map(|(interval, kind)| (*interval.start(), *interval.end(), *kind))
+            .map(|(interval, kind)| (**interval.start(), **interval.end(), *kind))
             .collect();
         let visits = storage.interval_visit_count() - before;
         assert_eq!(high, vec![(7, 7, ChunkType::Uninitialized)]);
@@ -24314,7 +24324,7 @@ mod tests {
         );
         eprintln!("interval_slice {slice_cost:?} clone {clone_cost:?} limit {slice_limit:?}");
         let mut working = map.clone();
-        let cut: Vec<_> = working.cut(range).collect();
+        let cut: Vec<_> = working.cut(&range).collect();
         let rebuilt =
             NoditMap::from_iter_strict(cut.into_iter()).expect("cut intervals do not overlap");
         assert_eq!(slice, rebuilt);
@@ -24697,7 +24707,7 @@ mod tests {
 
     fn file_label(storage: &StorageModule, offset: u32) -> eyre::Result<Option<ChunkType>> {
         Ok(file_intervals(storage)?
-            .get_at_point(PartitionChunkOffset::from(offset))
+            .get_at_point(&PartitionChunkOffset::from(offset))
             .copied())
     }
 
@@ -24706,7 +24716,7 @@ mod tests {
             .intervals
             .read()
             .unwrap()
-            .get_at_point(PartitionChunkOffset::from(offset))
+            .get_at_point(&PartitionChunkOffset::from(offset))
             .copied()
     }
 
@@ -24769,9 +24779,12 @@ mod tests {
             .min(i64::try_from(storage.partition_chunks())? - 1),
         )?);
         storage.clear_data_root_infos_in_range(start, end, &[root])?;
-        for (range, submodule) in storage.submodules.overlapping(ii(start, end)) {
+        for (range, submodule) in storage.submodules.overlapping(&ii(start, end)) {
             submodule.db.update(|tx| {
-                tx.clear_tx_coverage_in_ranges(&[(start.max(range.start()), end.min(range.end()))])
+                tx.clear_tx_coverage_in_ranges(&[(
+                    start.max(*range.start()),
+                    end.min(*range.end()),
+                )])
             })?;
         }
         Ok(())

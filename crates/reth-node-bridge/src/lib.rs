@@ -1,4 +1,5 @@
 pub mod adapter;
+pub(crate) mod chainspec_parser;
 pub mod dump;
 pub mod genesis;
 pub mod node;

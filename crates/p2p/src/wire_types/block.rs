@@ -1,10 +1,10 @@
+use alloy_primitives::B256;
 use irys_types::{
     BlockHash, H256, IrysAddress, IrysSignature, U256, UnixTimestampMs,
     block::IrysTokenPrice,
     partition::PartitionHash,
     serialization::{Base64, H256List, IngressProofsList},
 };
-use reth::revm::primitives::B256;
 use serde::{Deserialize, Serialize};
 
 use super::{CommitmentTransaction, DataTransactionHeader, impl_json_version_tagged_serde};

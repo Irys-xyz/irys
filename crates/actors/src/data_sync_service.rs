@@ -2109,7 +2109,7 @@ fn storage_module_has_entropy_at_or_below(
         .iter()
         .take_while(|(interval, _)| u64::from(*interval.start()) < limit)
         .any(|(interval, chunk_type)| {
-            *chunk_type == ChunkType::Entropy && *interval.start() <= *max_offset
+            *chunk_type == ChunkType::Entropy && *interval.start() <= max_offset
         })
 }
 
@@ -2147,14 +2147,14 @@ fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>,
         if sampled >= MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN {
             break;
         }
-        let start = *interval.start();
+        let start = **interval.start();
         if start > last_valid {
             break;
         }
         if *chunk_type != ChunkType::Entropy {
             continue;
         }
-        let end = (*interval.end()).min(last_valid);
+        let end = (**interval.end()).min(last_valid);
         if start < threshold {
             let low_end = end.min(threshold - 1);
             sampled = take_offset_prefix(start, low_end, sampled, &mut low);

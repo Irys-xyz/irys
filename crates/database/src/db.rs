@@ -198,6 +198,16 @@ impl reth_db::Database for RethDbWrapper {
         let guard = self.db.read().expect("failed to acquire read lock on DB");
         guard.as_ref().map(Database::path).unwrap_or_default()
     }
+
+    fn oldest_reader_txnid(&self) -> Option<u64> {
+        let guard = self.db.read().ok()?;
+        guard.as_ref().and_then(Database::oldest_reader_txnid)
+    }
+
+    fn last_txnid(&self) -> Option<u64> {
+        let guard = self.db.read().ok()?;
+        guard.as_ref().and_then(Database::last_txnid)
+    }
 }
 
 pub trait IrysDatabaseExt: reth_db::Database {
@@ -505,22 +515,16 @@ impl DatabaseProviderTestExt for crate::DatabaseProvider {
     }
 }
 
-use reth_db::cursor::DbCursorRO as _;
+use reth_db::cursor::DbDupCursorRO as _;
 
 impl<K: TransactionKind, T: DupSort> IrysDupCursorExt<T> for Cursor<K, T> {
     fn dup_count(&mut self, key: <T>::Key) -> Result<Option<u32>, DatabaseError> {
-        Ok(
-            // we seek to the key & check the key exists
-            // if we pass a nonexistent key to get_dup_count, it'll panic
-            match self.seek_exact(key)? {
-                Some(_v) => Some(
-                    self.inner
-                        .get_dup_count()
-                        .map_err(|e| DatabaseError::Read(e.into()))?,
-                ),
-                None => None,
-            },
-        )
+        let mut count: u32 = 0;
+        for entry in self.walk_dup(Some(key), None)? {
+            entry?;
+            count = count.saturating_add(1);
+        }
+        Ok((count > 0).then_some(count))
     }
 }
 

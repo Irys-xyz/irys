@@ -3278,8 +3278,8 @@ mod tests {
         match msg {
             crate::StorageModuleServiceMessage::RepackUninitialized { module_id, range } => {
                 assert_eq!(module_id, 0);
-                assert_eq!(*range.0.start(), 3);
-                assert_eq!(*range.0.end(), 5);
+                assert_eq!(**range.0.start(), 3);
+                assert_eq!(**range.0.end(), 5);
             }
             other => panic!("expected a repack record, got {other:?}"),
         }
@@ -3303,8 +3303,8 @@ mod tests {
         let request = packing_rx
             .try_recv()
             .expect("an open channel accepts the repack");
-        assert_eq!(*request.chunk_range().0.start(), 3);
-        assert_eq!(*request.chunk_range().0.end(), 5);
+        assert_eq!(**request.chunk_range().0.start(), 3);
+        assert_eq!(**request.chunk_range().0.end(), 5);
         assert!(
             storage_rx.try_recv().is_err(),
             "an accepted send is not recorded for a later tick"

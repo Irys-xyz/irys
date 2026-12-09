@@ -3,23 +3,19 @@
 //! This module contains the payload attribute types used for block building
 //! and the Engine API.
 
-use std::convert::Infallible;
-
 use alloy_eips::{Encodable2718 as _, eip4895::Withdrawal};
-use alloy_primitives::B256;
-use alloy_rpc_types::Withdrawals;
+use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_engine::{ExecutionData, ExecutionPayload};
 use reth::api::PayloadTypes;
-use reth::payload::{EthBuiltPayload, EthPayloadBuilderAttributes};
+use reth::payload::EthBuiltPayload;
 use reth::primitives::{SealedBlock, SealedHeader};
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_engine_local::LocalPayloadAttributesBuilder;
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
-use reth_node_api::{BuiltPayload, NodePrimitives, PayloadAttributes, PayloadBuilderAttributes};
+use reth_node_api::{BuiltPayload, NodePrimitives, PayloadAttributes};
 use reth_payload_builder::PayloadId;
 use reth_payload_primitives::PayloadAttributesBuilder;
 use reth_transaction_pool::EthPooledTransaction;
-use revm_primitives::Address;
 use sha2::{Digest as _, Sha256};
 
 /// RPC payload attributes for Irys.
@@ -38,6 +34,10 @@ pub struct IrysPayloadAttributes {
 }
 
 impl PayloadAttributes for IrysPayloadAttributes {
+    fn payload_id(&self, parent_hash: &B256) -> PayloadId {
+        irys_payload_id(parent_hash, &self.inner, &self.shadow_txs)
+    }
+
     fn timestamp(&self) -> u64 {
         self.inner.timestamp
     }
@@ -48,6 +48,14 @@ impl PayloadAttributes for IrysPayloadAttributes {
 
     fn parent_beacon_block_root(&self) -> Option<B256> {
         self.inner.parent_beacon_block_root
+    }
+
+    fn slot_number(&self) -> Option<u64> {
+        self.inner.slot_number
+    }
+
+    fn target_gas_limit(&self) -> Option<u64> {
+        self.inner.target_gas_limit
     }
 }
 
@@ -70,7 +78,6 @@ fn irys_payload_id(
     hasher.update(attributes.suggested_fee_recipient.as_slice());
 
     if let Some(withdrawals) = &attributes.withdrawals {
-        // Encode withdrawals using RLP
         let mut buf = Vec::new();
         alloy_rlp::encode_list(withdrawals, &mut buf);
         hasher.update(&buf);
@@ -80,91 +87,23 @@ fn irys_payload_id(
         hasher.update(parent_beacon_block.as_slice());
     }
 
+    if let Some(slot_number) = attributes.slot_number {
+        hasher.update(slot_number.to_be_bytes());
+    }
+
+    if let Some(target_gas_limit) = attributes.target_gas_limit {
+        hasher.update(target_gas_limit.to_be_bytes());
+    }
+
     // Include shadow transactions in the hash using EIP-2718 encoding
     for tx in shadow_txs {
         let mut buf = Vec::new();
-        // Access the inner transaction to use Encodable2718
         tx.transaction().encode_2718(&mut buf);
         hasher.update(&buf);
     }
 
     let out = hasher.finalize();
     PayloadId::new(out.as_slice()[..8].try_into().expect("sufficient length"))
-}
-
-/// Container type for all components required to build a payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IrysPayloadBuilderAttributes {
-    pub inner: EthPayloadBuilderAttributes,
-    /// Shadow transactions to include in the payload
-    pub shadow_txs: Vec<EthPooledTransaction>,
-    /// Custom payload ID that includes shadow transactions
-    pub id: PayloadId,
-}
-
-impl Default for IrysPayloadBuilderAttributes {
-    fn default() -> Self {
-        let inner = EthPayloadBuilderAttributes::default();
-        Self {
-            id: inner.id,
-            inner,
-            shadow_txs: Vec::new(),
-        }
-    }
-}
-
-impl PayloadBuilderAttributes for IrysPayloadBuilderAttributes {
-    type RpcPayloadAttributes = IrysPayloadAttributes;
-    type Error = Infallible;
-
-    /// Creates a new payload builder for the given parent block and the attributes.
-    ///
-    /// Derives the unique [`PayloadId`] for the given parent and attributes,
-    /// including shadow transactions in the hash computation.
-    fn try_new(
-        parent: B256,
-        attributes: IrysPayloadAttributes,
-        _version: u8,
-    ) -> Result<Self, Infallible> {
-        // Compute custom payload ID including shadow transactions
-        let id = irys_payload_id(&parent, &attributes.inner, &attributes.shadow_txs);
-        let mut inner = EthPayloadBuilderAttributes::new(parent, attributes.inner);
-        inner.id = id;
-
-        Ok(Self {
-            inner,
-            shadow_txs: attributes.shadow_txs,
-            id,
-        })
-    }
-
-    fn payload_id(&self) -> PayloadId {
-        self.id
-    }
-
-    fn parent(&self) -> B256 {
-        self.inner.parent
-    }
-
-    fn timestamp(&self) -> u64 {
-        self.inner.timestamp
-    }
-
-    fn parent_beacon_block_root(&self) -> Option<B256> {
-        self.inner.parent_beacon_block_root
-    }
-
-    fn suggested_fee_recipient(&self) -> Address {
-        self.inner.suggested_fee_recipient
-    }
-
-    fn prev_randao(&self) -> B256 {
-        self.inner.prev_randao
-    }
-
-    fn withdrawals(&self) -> &Withdrawals {
-        &self.inner.withdrawals
-    }
 }
 
 /// A default payload type for [`IrysPayloadTypes`]
@@ -175,16 +114,19 @@ pub struct IrysPayloadTypes;
 impl PayloadTypes for IrysPayloadTypes {
     type BuiltPayload = EthBuiltPayload;
     type PayloadAttributes = IrysPayloadAttributes;
-    type PayloadBuilderAttributes = IrysPayloadBuilderAttributes;
     type ExecutionData = ExecutionData;
 
     fn block_to_payload(
         block: SealedBlock<
             <<Self::BuiltPayload as BuiltPayload>::Primitives as NodePrimitives>::Block,
         >,
+        bal: Option<Bytes>,
     ) -> Self::ExecutionData {
-        let (payload, sidecar) =
-            ExecutionPayload::from_block_unchecked(block.hash(), &block.into_block());
+        let (payload, sidecar) = ExecutionPayload::from_block_unchecked_with_extras(
+            block.hash(),
+            &block.into_block(),
+            bal,
+        );
         ExecutionData { payload, sidecar }
     }
 }

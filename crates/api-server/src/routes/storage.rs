@@ -121,8 +121,8 @@ fn module_intervals(sm: &StorageModule, chunk_type: ChunkType) -> Vec<ChunkInter
     sm.get_intervals(chunk_type)
         .into_iter()
         .map(|interval| ChunkInterval {
-            start: interval.start().into(),
-            end: interval.end().into(),
+            start: (*interval.start()).into(),
+            end: (*interval.end()).into(),
         })
         .collect()
 }
@@ -163,8 +163,8 @@ fn module_intervals_in_window(
         if *kind != chunk_type {
             continue;
         }
-        let run_start = (*interval.start()).max(start);
-        let run_end = (*interval.end()).min(clamped_end);
+        let run_start = (**interval.start()).max(start);
+        let run_end = (**interval.end()).min(clamped_end);
         if let Some(last) = intervals.last_mut()
             && last.end.checked_add(1) == Some(run_start)
         {
@@ -476,8 +476,8 @@ pub async fn get_chunk_counts(
         let data_count: usize = data_intervals
             .iter()
             .map(|interval| {
-                let start: u32 = interval.start().into();
-                let end: u32 = interval.end().into();
+                let start: u32 = (*interval.start()).into();
+                let end: u32 = (*interval.end()).into();
                 (end - start + 1) as usize
             })
             .sum();
@@ -485,8 +485,8 @@ pub async fn get_chunk_counts(
         let packed_count: usize = packed_intervals
             .iter()
             .map(|interval| {
-                let start: u32 = interval.start().into();
-                let end: u32 = interval.end().into();
+                let start: u32 = (*interval.start()).into();
+                let end: u32 = (*interval.end()).into();
                 (end - start + 1) as usize
             })
             .sum();

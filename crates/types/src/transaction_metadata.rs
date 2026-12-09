@@ -1,4 +1,4 @@
-use reth_codecs::Compact;
+use irys_macros_compact::IrysCompact;
 use serde::{Deserialize, Serialize};
 
 /// Metadata tracked for commitment transactions
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
     Hash,
     Serialize,
     Deserialize,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CommitmentTransactionMetadata {
@@ -64,7 +64,7 @@ impl CommitmentTransactionMetadata {
     Hash,
     Serialize,
     Deserialize,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct DataTransactionMetadata {
@@ -179,6 +179,7 @@ impl TransactionStatusResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_codecs::Compact;
 
     #[test]
     fn test_commitment_tx_metadata_creation() {

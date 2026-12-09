@@ -14,8 +14,6 @@
 use std::{sync::Arc, time::SystemTime};
 
 use alloy_eips::{eip7840::BlobParams, merge::EPOCH_SLOTS};
-use alloy_primitives::TxKind;
-use evm::{IrysBlockAssembler, IrysEvmFactory};
 pub use reth::primitives::EthPrimitives;
 use reth::{
     api::{FullNodeComponents, FullNodeTypes, NodeTypes, PayloadTypes},
@@ -31,13 +29,11 @@ use reth::{
 use reth_chainspec::{ChainSpec, ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_engine_local::LocalPayloadAttributesBuilder;
 pub use reth_ethereum_engine_primitives;
-use reth_ethereum_primitives::TransactionSigned;
 use reth_evm::ConfigureEvm;
-use reth_evm_ethereum::RethReceiptBuilder;
 use reth_node_builder::rpc::RpcAddOns;
 pub use reth_node_ethereum;
 use reth_node_ethereum::{
-    EthEngineTypes, EthEvmConfig,
+    EthEngineTypes,
     node::{EthereumConsensusBuilder, EthereumEthApiBuilder, EthereumNetworkBuilder},
 };
 use reth_primitives_traits::{BlockTy, transaction::error::InvalidTransactionError};
@@ -63,7 +59,7 @@ pub mod payload_service_builder;
 pub mod shadow_tx;
 pub mod validator;
 
-pub use engine::{IrysPayloadAttributes, IrysPayloadBuilderAttributes, IrysPayloadTypes};
+pub use engine::{IrysPayloadAttributes, IrysPayloadTypes};
 pub use irys_types::chainspec::{IrysChainHardforks, IrysHardfork};
 pub use shadow_tx::{IRYS_SHADOW_EXEC, SHADOW_TX_DESTINATION_ADDR};
 pub use validator::{IrysEngineValidator, IrysEngineValidatorBuilder};
@@ -94,11 +90,8 @@ impl IrysEthereumNode {
     >
     where
         Node: FullNodeTypes<Types = Self>,
-        <Node::Types as NodeTypes>::Payload: PayloadTypes<
-                BuiltPayload = EthBuiltPayload,
-                PayloadAttributes = IrysPayloadAttributes,
-                PayloadBuilderAttributes = IrysPayloadBuilderAttributes,
-            >,
+        <Node::Types as NodeTypes>::Payload:
+            PayloadTypes<BuiltPayload = EthBuiltPayload, PayloadAttributes = IrysPayloadAttributes>,
     {
         ComponentsBuilder::default()
             .node_types::<Node>()
@@ -365,20 +358,7 @@ where
     type EVM = evm::IrysEvmConfig;
 
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
-        let evm_config = EthEvmConfig::new(ctx.chain_spec());
-
-        let spec = ctx.chain_spec();
-        let evm_factory = IrysEvmFactory::new();
-        let evm_config = evm::IrysEvmConfig {
-            inner: evm_config,
-            assembler: IrysBlockAssembler::new(ctx.chain_spec()),
-            executor_factory: evm::IrysBlockExecutorFactory::new(
-                RethReceiptBuilder::default(),
-                spec,
-                evm_factory,
-            ),
-        };
-        Ok(evm_config)
+        Ok(evm::IrysEvmConfig::new(ctx.chain_spec()))
     }
 }
 
@@ -393,29 +373,27 @@ mod tests {
     };
     use crate::test_utils::*;
     use crate::test_utils::{
-        DEFAULT_PRIORITY_FEE, advance_blocks, block_reward, eth_payload_attributes_with_parent,
-        get_balance, pledge, sign_tx, stake, storage_fees, unpledge, unpledge_refund, unstake,
+        DEFAULT_PRIORITY_FEE, advance_blocks, block_reward, get_balance, pledge,
+        prepare_block_on_parent, sign_tx, stake, storage_fees, unpledge, unpledge_refund, unstake,
         unstake_debit,
     };
     use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip4844};
     use alloy_eips::Encodable2718 as _;
     use alloy_network::EthereumWallet;
     use alloy_primitives::Bytes;
-    use alloy_primitives::{Address, B256, U256};
+    use alloy_primitives::{Address, B256, TxKind, U256};
     use alloy_rpc_types_engine::ForkchoiceState;
     use alloy_signer_local::PrivateKeySigner;
-    use reth::api::EngineApiMessageVersion;
     use reth::{
-        providers::{AccountReader as _, BlockHashReader as _, BlockNumReader as _},
+        providers::{BlockHashReader as _, BlockNumReader as _},
         rpc::server_types::eth::EthApiError,
     };
     use reth_e2e_test_utils::{
         NodeHelperType, transaction::TransactionTestContext, wallet::Wallet,
     };
-    use reth_payload_primitives::PayloadBuilderAttributes as _;
+    use reth_provider::StateReader as _;
 
     use reth_transaction_pool::{PoolTransaction as _, TransactionPool as _};
-    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::time::Instant;
 
@@ -562,8 +540,11 @@ mod tests {
 
         let _block_hashes_a =
             advance_blocks(&mut node_a, shadow_txs, &ctx.block_producer_a).await?;
-        let consistent_provider_a = node_a.inner.provider.consistent_provider().unwrap();
-        let account_a_on_fork = consistent_provider_a
+        let account_a_on_fork = node_a
+            .inner
+            .provider
+            .latest()
+            .unwrap()
             .basic_account(&ctx.block_producer_a.address())
             .unwrap()
             .unwrap();
@@ -577,7 +558,11 @@ mod tests {
 
         // Record Node B's state after 4 blocks
         let consistent_provider_b = node_b.inner.provider.consistent_provider().unwrap();
-        let block_producer_node_b_account_b = consistent_provider_b
+        let block_producer_node_b_account_b = node_b
+            .inner
+            .provider
+            .latest()
+            .unwrap()
             .basic_account(&ctx.block_producer_b.address())
             .unwrap()
             .unwrap();
@@ -593,7 +578,11 @@ mod tests {
 
         // Node A's state should match Node B's
         let consistent_provider_a = node_a.inner.provider.consistent_provider().unwrap();
-        let account_a = consistent_provider_a
+        let account_a = node_a
+            .inner
+            .provider
+            .latest()
+            .unwrap()
             .basic_account(&ctx.block_producer_a.address())
             .unwrap()
             .unwrap();
@@ -693,18 +682,7 @@ mod tests {
     /// and direct RPC injection.
     #[test_log::test(tokio::test)]
     async fn rollback_state_and_pool_exclusion() -> eyre::Result<()> {
-        let parent_tracker = Arc::new(Mutex::new(B256::ZERO));
-        let payload_attributes = {
-            let parent_tracker = parent_tracker.clone();
-            move |timestamp: u64, beneficiary: Address| {
-                let parent = *parent_tracker.lock().unwrap();
-                let mut attrs = eth_payload_attributes_with_parent(timestamp, parent);
-                attrs.inner.suggested_fee_recipient = beneficiary;
-                attrs
-            }
-        };
-
-        let ctx = TestContext::new_single_node_with_custom_attributes(payload_attributes).await?;
+        let ctx = TestContext::new_single_node().await?;
         let (mut node, ctx) = ctx.get_single_node()?;
 
         let initial_balance = get_balance(&node.inner, ctx.block_producer_a.address());
@@ -749,13 +727,12 @@ mod tests {
                     finalized_block_hash: block_hashes[0],
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
-        *parent_tracker.lock().unwrap() = rollback_target_a;
         let fork_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
-        let fork_2a_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
+        let fork_2a_payload =
+            prepare_block_on_parent(&mut node, rollback_target_a, vec![fork_reward_tx]).await?;
         let fork_2a = fork_2a_payload.block().hash();
 
         node.inner
@@ -768,7 +745,6 @@ mod tests {
                     finalized_block_hash: block_hashes[0],
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
@@ -793,7 +769,6 @@ mod tests {
         );
 
         // Part B: extend fork_2a to block 4, then rollback with safe/finalized at fork_2a and build fork_3b.
-        *parent_tracker.lock().unwrap() = B256::ZERO;
         for _block_number in 3..=4 {
             let block_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
             mine_block_and_validate(&mut node, vec![block_reward_tx], &[]).await?;
@@ -823,13 +798,12 @@ mod tests {
                     finalized_block_hash: fork_2a,
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
-        *parent_tracker.lock().unwrap() = fork_2a;
         let fork_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
-        let fork_3b_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
+        let fork_3b_payload =
+            prepare_block_on_parent(&mut node, fork_2a, vec![fork_reward_tx]).await?;
         let fork_3b = fork_3b_payload.block().hash();
 
         node.inner
@@ -842,7 +816,6 @@ mod tests {
                     finalized_block_hash: fork_3b,
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
@@ -869,7 +842,6 @@ mod tests {
         // Part C: mine block 4 with a shadow tx + normal tx, reorg with replacement block fork_4b,
         // wait for normal tx re-insertion to confirm pool maintenance processed the reorg, and
         // assert shadow txs never enter the pool (neither from reorg nor direct RPC injection).
-        *parent_tracker.lock().unwrap() = B256::ZERO;
         let normal_tx_hash = create_and_submit_normal_tx(
             &mut node,
             0,
@@ -900,14 +872,13 @@ mod tests {
                     finalized_block_hash: fork_3b,
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
-        *parent_tracker.lock().unwrap() = fork_3b;
         let fork_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
         let fork_shadow_tx_hash = *fork_reward_tx.hash();
-        let fork_4b_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
+        let fork_4b_payload =
+            prepare_block_on_parent(&mut node, fork_3b, vec![fork_reward_tx]).await?;
         let fork_4b = fork_4b_payload.block().hash();
         assert_txs_not_in_block(
             &fork_4b_payload,
@@ -925,7 +896,6 @@ mod tests {
                     finalized_block_hash: fork_4b,
                 },
                 None,
-                EngineApiMessageVersion::default(),
             )
             .await?;
 
@@ -1021,22 +991,20 @@ mod tests {
 
         // Build a valid block without submitting it.
         let valid_shadow_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
-        node.payload.timestamp += 1;
-        let base_attributes = (node.payload.attributes_generator)(node.payload.timestamp);
-        let attributes = IrysPayloadBuilderAttributes {
-            inner: base_attributes.inner,
-            id: base_attributes.id,
-            shadow_txs: vec![valid_shadow_tx],
-        };
-        node.payload
-            .payload_builder
-            .send_new_payload(attributes.clone())
+        let mut attributes = node.payload.next_attributes();
+        attributes.shadow_txs = vec![valid_shadow_tx];
+        let payload_id = node
+            .inner
+            .payload_builder_handle
+            .send_new_payload(reth_payload_builder::BuildNewPayload {
+                attributes: attributes.clone(),
+                parent_hash: B256::ZERO,
+                resources: Default::default(),
+            })
             .await
             .unwrap()?;
-        node.payload.expect_attr_event(attributes.clone()).await?;
-        node.payload
-            .wait_for_built_payload(attributes.payload_id())
-            .await;
+        node.payload.expect_attr_event(attributes).await?;
+        node.payload.wait_for_built_payload(payload_id).await;
         let built_payload = node.payload.expect_built_payload().await?;
 
         // The payload builder skips an unpayable shadow tx, so replace the block body by hand.
@@ -1060,7 +1028,9 @@ mod tests {
             .inner
             .add_ons_handle
             .beacon_engine_handle
-            .new_payload(<IrysPayloadTypes as PayloadTypes>::block_to_payload(block))
+            .new_payload(<IrysPayloadTypes as PayloadTypes>::block_to_payload(
+                block, None,
+            ))
             .await?;
 
         match status.status {
@@ -1299,11 +1269,7 @@ mod tests {
 
         let block_payload = mine_block(node, shadow_txs).await?;
         let block_num = block_payload.block().number;
-        let block_execution = node
-            .inner
-            .provider
-            .get_state(block_num..=block_num)?
-            .unwrap();
+        let block_execution = node.inner.provider.get_state(block_num)?.unwrap();
         let block_receipts = &block_execution.receipts[0];
 
         assert_eq!(
@@ -1354,11 +1320,7 @@ mod tests {
 
             let block_payload = mine_block_and_validate(node, shadow_txs, &[]).await?;
             let block_num = block_payload.block().number;
-            let block_execution = node
-                .inner
-                .provider
-                .get_state(block_num..=block_num)?
-                .unwrap();
+            let block_execution = node.inner.provider.get_state(block_num)?.unwrap();
             assert_topic_present_in_logs(block_execution, shadow_tx_topic, tx_count as u64);
 
             let total_priority_fees = U256::from(tx_count) * U256::from(DEFAULT_PRIORITY_FEE);
@@ -1400,11 +1362,7 @@ mod tests {
             let block_payload = mine_block_and_validate(node, shadow_txs, &[]).await?;
 
             let block_num = block_payload.block().number;
-            let block_execution = node
-                .inner
-                .provider
-                .get_state(block_num..=block_num)?
-                .unwrap();
+            let block_execution = node.inner.provider.get_state(block_num)?.unwrap();
             assert_txs_in_block(&block_payload, &tx_hashes, "Shadow transactions");
             assert_topic_present_in_logs(block_execution, shadow_tx_topic, tx_count as u64);
 
@@ -1727,7 +1685,7 @@ pub mod test_utils {
     use alloy_primitives::{TxKind, U256};
     use alloy_rpc_types::engine::PayloadAttributes;
     use reth::providers::CanonStateSubscriptions;
-    use reth_payload_primitives::PayloadBuilderAttributes as _;
+    use reth_payload_builder::BuildNewPayload;
 
     /// Default priority fee for shadow transactions in tests (1 Gwei)
     pub const DEFAULT_PRIORITY_FEE: u128 = 1_000_000_000;
@@ -1775,7 +1733,7 @@ pub mod test_utils {
         }
 
         pub async fn new_with_custom_attributes(
-            payload_attributes: impl Fn(u64, Address) -> IrysPayloadBuilderAttributes
+            payload_attributes: impl Fn(u64, Address) -> IrysPayloadAttributes
             + Send
             + Sync
             + Clone
@@ -1785,7 +1743,7 @@ pub mod test_utils {
         }
 
         pub async fn new_single_node_with_custom_attributes(
-            payload_attributes: impl Fn(u64, Address) -> IrysPayloadBuilderAttributes
+            payload_attributes: impl Fn(u64, Address) -> IrysPayloadAttributes
             + Send
             + Sync
             + Clone
@@ -1796,7 +1754,7 @@ pub mod test_utils {
 
         async fn new_with_producers(
             producer_count: usize,
-            payload_attributes: impl Fn(u64, Address) -> IrysPayloadBuilderAttributes
+            payload_attributes: impl Fn(u64, Address) -> IrysPayloadAttributes
             + Send
             + Sync
             + Clone
@@ -2086,33 +2044,39 @@ pub mod test_utils {
         Ok(block_payload)
     }
 
+    /// - prepare a new payload with shadow txs via attributes on an explicit parent hash
+    /// - DOES NOT update the forkchoice
+    pub async fn prepare_block_on_parent(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        parent_hash: B256,
+        shadow_txs: Vec<EthPooledTransaction>,
+    ) -> Result<EthBuiltPayload, eyre::Error> {
+        let mut attributes = node.payload.next_attributes();
+        attributes.shadow_txs = shadow_txs;
+        let payload_id = node
+            .inner
+            .payload_builder_handle
+            .send_new_payload(BuildNewPayload {
+                attributes: attributes.clone(),
+                parent_hash,
+                resources: Default::default(),
+            })
+            .await
+            .unwrap()?;
+        node.payload.expect_attr_event(attributes).await?;
+        node.payload.wait_for_built_payload(payload_id).await;
+        let payload = node.payload.expect_built_payload().await?;
+        node.submit_payload(payload.clone()).await?;
+        Ok(payload)
+    }
+
     /// - prepare a new payload with shadow txs via attributes
     /// - DOES NOT update the forkchoice
     pub async fn prepare_block(
         node: &mut NodeHelperType<IrysEthereumNode>,
         shadow_txs: Vec<EthPooledTransaction>,
     ) -> Result<EthBuiltPayload, eyre::Error> {
-        node.payload.timestamp += 1;
-        // Get base attributes from generator
-        let base_attributes = (node.payload.attributes_generator)(node.payload.timestamp);
-        // Create attributes with shadow_txs included
-        let attributes = IrysPayloadBuilderAttributes {
-            inner: base_attributes.inner,
-            id: base_attributes.id,
-            shadow_txs,
-        };
-        node.payload
-            .payload_builder
-            .send_new_payload(attributes.clone())
-            .await
-            .unwrap()?;
-        node.payload.expect_attr_event(attributes.clone()).await?;
-        node.payload
-            .wait_for_built_payload(attributes.payload_id())
-            .await;
-        let payload = node.payload.expect_built_payload().await?;
-        node.submit_payload(payload.clone()).await?;
-        Ok(payload)
+        prepare_block_on_parent(node, B256::ZERO, shadow_txs).await
     }
 
     pub async fn advance_block(
@@ -2120,7 +2084,9 @@ pub mod test_utils {
         shadow_txs: Vec<EthPooledTransaction>,
     ) -> Result<EthBuiltPayload, eyre::Error> {
         let payload = prepare_block(node, shadow_txs).await?;
-        node.update_forkchoice(payload.block().hash(), payload.block().hash())
+        // Leave safe/finalized at ZERO so advancing the head does not finalize the tip
+        // (Reth v2.12+ rejects forkchoice updates below the finalized block as a too-deep reorg).
+        node.update_forkchoice(B256::ZERO, payload.block().hash())
             .await?;
 
         Ok(payload)
@@ -2295,12 +2261,13 @@ pub mod test_utils {
         addr: Address,
     ) -> alloy_primitives::Uint<256, 4>
     where
-        N: FullNodeComponents<Provider: CanonStateSubscriptions>,
+        N: FullNodeComponents<Provider: CanonStateSubscriptions + StateProviderFactory>,
         AddOns: RethRpcAddOns<N, EthApi: EthTransactions>,
         N::Types: NodeTypes<Primitives: reth::api::NodePrimitives>,
     {
         node.provider
-            .basic_account(&addr)
+            .latest()
+            .and_then(|state| state.basic_account(&addr))
             .map(|account_info| account_info.map_or(U256::ZERO, |acc| acc.balance))
             .unwrap_or_else(|err| {
                 tracing::warn!("Failed to get signer_b balance: {}", err);
@@ -2311,12 +2278,13 @@ pub mod test_utils {
     /// Get the nonce of an address from a node.
     pub fn get_nonce<N, AddOns>(node: &FullNode<N, AddOns>, addr: Address) -> u64
     where
-        N: FullNodeComponents<Provider: CanonStateSubscriptions>,
+        N: FullNodeComponents<Provider: CanonStateSubscriptions + StateProviderFactory>,
         AddOns: RethRpcAddOns<N, EthApi: EthTransactions>,
         N::Types: NodeTypes<Primitives: reth::api::NodePrimitives>,
     {
         node.provider
-            .basic_account(&addr)
+            .latest()
+            .and_then(|state| state.basic_account(&addr))
             .map(|account_info| account_info.map_or(0, |acc| acc.nonce))
             .unwrap_or_else(|err| {
                 tracing::warn!("Failed to get nonce: {}", err);
@@ -2455,57 +2423,38 @@ pub mod test_utils {
     }
 
     /// Returns payload attributes for a given timestamp.
-    pub fn eth_payload_attributes(timestamp: u64) -> IrysPayloadBuilderAttributes {
-        let rpc_attributes = IrysPayloadAttributes {
+    pub fn eth_payload_attributes(timestamp: u64) -> IrysPayloadAttributes {
+        IrysPayloadAttributes {
             inner: PayloadAttributes {
                 timestamp,
                 prev_randao: B256::ZERO,
                 suggested_fee_recipient: Address::ZERO,
                 withdrawals: Some(vec![]),
                 parent_beacon_block_root: Some(B256::ZERO),
+                slot_number: None,
+                target_gas_limit: None,
             },
             shadow_txs: vec![],
-        };
-        IrysPayloadBuilderAttributes::try_new(B256::ZERO, rpc_attributes, 0)
-            .expect("IrysPayloadBuilderAttributes::try_new is infallible")
+        }
     }
 
     /// Returns payload attributes with a custom beneficiary address.
     pub fn eth_payload_attributes_with_beneficiary(
         timestamp: u64,
         beneficiary: Address,
-    ) -> IrysPayloadBuilderAttributes {
-        let rpc_attributes = IrysPayloadAttributes {
+    ) -> IrysPayloadAttributes {
+        IrysPayloadAttributes {
             inner: PayloadAttributes {
                 timestamp,
                 prev_randao: B256::ZERO,
                 suggested_fee_recipient: beneficiary,
                 withdrawals: Some(vec![]),
                 parent_beacon_block_root: Some(B256::ZERO),
+                slot_number: None,
+                target_gas_limit: None,
             },
             shadow_txs: vec![],
-        };
-        IrysPayloadBuilderAttributes::try_new(B256::ZERO, rpc_attributes, 0)
-            .expect("IrysPayloadBuilderAttributes::try_new is infallible")
-    }
-
-    /// Returns payload attributes for a given timestamp and parent block hash.
-    pub fn eth_payload_attributes_with_parent(
-        timestamp: u64,
-        parent_block_hash: B256,
-    ) -> IrysPayloadBuilderAttributes {
-        let rpc_attributes = IrysPayloadAttributes {
-            inner: PayloadAttributes {
-                timestamp,
-                prev_randao: B256::ZERO,
-                suggested_fee_recipient: Address::ZERO,
-                withdrawals: Some(vec![]),
-                parent_beacon_block_root: Some(B256::ZERO),
-            },
-            shadow_txs: vec![],
-        };
-        IrysPayloadBuilderAttributes::try_new(parent_block_hash, rpc_attributes, 0)
-            .expect("IrysPayloadBuilderAttributes::try_new is infallible")
+        }
     }
 
     /// Launches and connects multiple Irys+reth nodes for integration tests.
@@ -2524,7 +2473,7 @@ pub mod test_utils {
         num_nodes: &[Address],
         chain_spec: Arc<<IrysEthereumNode as NodeTypes>::ChainSpec>,
         is_dev: bool,
-        attributes_generator: impl Fn(u64, Address) -> <<IrysEthereumNode as NodeTypes>::Payload as PayloadTypes>::PayloadBuilderAttributes + Send + Sync + Clone + 'static,
+        attributes_generator: impl Fn(u64, Address) -> <<IrysEthereumNode as NodeTypes>::Payload as PayloadTypes>::PayloadAttributes + Send + Sync + Clone + 'static,
     ) -> eyre::Result<(Vec<NodeHelperType<IrysEthereumNode>>, Runtime, Wallet)>
     where
         LocalPayloadAttributesBuilder<<IrysEthereumNode as NodeTypes>::ChainSpec>:

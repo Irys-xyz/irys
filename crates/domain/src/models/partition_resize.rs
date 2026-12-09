@@ -131,7 +131,7 @@ impl StorageModule {
             .filter(|span| span.start().0 < limit)
             .map(|span| {
                 ii(
-                    span.start(),
+                    *span.start(),
                     PartitionChunkOffset(span.end().0.min(limit - 1)),
                 )
             })
@@ -150,7 +150,7 @@ impl StorageModule {
         }
         let last = u32::try_from(retained - 1).unwrap_or(u32::MAX);
         Some(ii(
-            submodule.start(),
+            *submodule.start(),
             PartitionChunkOffset(submodule.end().0.min(last)),
         ))
     }
@@ -268,7 +268,7 @@ impl StorageModule {
         {
             let mut intervals = self.intervals.write().unwrap();
             let _ = intervals
-                .cut(ii(bound, PartitionChunkOffset(u32::MAX)))
+                .cut(&ii(bound, PartitionChunkOffset(u32::MAX)))
                 .collect::<Vec<_>>();
         }
         // Publish the epoch with the mask clear, as `reset` does, so a rewrite
@@ -284,7 +284,7 @@ impl StorageModule {
         for (range, submodule) in self.submodules.iter() {
             // A submodule wholly past the bound keeps an empty interval file:
             // an empty slice would otherwise be stored as `Uninitialized`.
-            if range.start() >= bound {
+            if *range.start() >= bound {
                 let path = recover_mutex(&submodule.intervals_file).clone();
                 let empty = StorageIntervals::new();
                 let mut file = get_atomic_file(&path)?;
@@ -294,8 +294,8 @@ impl StorageModule {
             }
             // Presence, checksum, and coverage rows past the bound name bytes
             // that are about to be cut.
-            if range.end() >= bound {
-                let suffix = [(range.start().max(bound), range.end())];
+            if *range.end() >= bound {
+                let suffix = [((*range.start()).max(bound), *range.end())];
                 submodule.db.drop_presence_in_ranges(&suffix)?;
                 submodule
                     .db

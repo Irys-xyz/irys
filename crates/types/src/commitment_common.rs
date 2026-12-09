@@ -13,12 +13,22 @@ pub use crate::{
 };
 
 use alloy_rlp::Encodable as _;
+use irys_macros_compact::IrysCompact;
 use irys_macros_integer_tagged::IntegerTagged;
 use serde::{Deserialize, Serialize};
 
 // these do NOT start with 0, as RLP does not like "leading zeros"
 #[derive(
-    PartialEq, Debug, Default, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize, Compact,
+    PartialEq,
+    Debug,
+    Default,
+    Eq,
+    Clone,
+    Copy,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum CommitmentStatus {

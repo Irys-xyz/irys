@@ -15,6 +15,7 @@ irys-types.workspace = true
 
 reth.workspace = true
 alloy-eips.workspace = true
+alloy-primitives.workspace = true
 awc.workspace = true
 socket2.workspace = true
 hex.workspace = true

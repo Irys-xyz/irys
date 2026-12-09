@@ -29,6 +29,7 @@ reth-tasks.workspace = true
 lru.workspace = true
 async-trait = "0.1"
 reth.workspace = true
+alloy-primitives.workspace = true
 reth-ethereum-primitives.workspace = true
 moka.workspace = true
 futures.workspace = true

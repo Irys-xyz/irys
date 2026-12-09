@@ -7,6 +7,7 @@ use super::metrics::{
     record_module_write_skipped, record_validation_duration,
 };
 
+use alloy_primitives::ChainId;
 use irys_database::DatabaseProvider;
 use irys_database::{
     complete_ingress_leaves, confirm_data_size_for_data_root, db::DatabaseProviderCacheExt as _,
@@ -21,7 +22,6 @@ use irys_types::{
 use irys_utils::ElapsedMs as _;
 use lru::LruCache;
 use rayon::prelude::*;
-use reth::revm::primitives::alloy_primitives::ChainId;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Instant;

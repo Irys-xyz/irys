@@ -7,6 +7,7 @@ pub use crate::{
 };
 use alloy_rlp::{Decodable, Encodable, Error as RlpError, RlpDecodable, RlpEncodable};
 use bytes::Buf as _;
+use irys_macros_compact::IrysCompact;
 use serde::{Deserialize, Serialize};
 
 #[derive(
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
     RlpEncodable,
     RlpDecodable,
     Hash,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]

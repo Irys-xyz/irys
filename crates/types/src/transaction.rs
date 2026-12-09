@@ -13,6 +13,7 @@ pub use crate::{
 
 use alloy_primitives::keccak256;
 use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
+use irys_macros_compact::IrysCompact;
 use irys_macros_integer_tagged::IntegerTagged;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
@@ -270,7 +271,7 @@ impl Versioned for DataTransactionHeaderV1 {
     PartialEq,
     RlpEncodable,
     RlpDecodable,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]

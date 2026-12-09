@@ -52,22 +52,22 @@ impl MidWriteLog {
     }
 
     pub(super) fn covers(&self, span: Interval<PartitionChunkOffset>) -> bool {
-        self.recorded.contains_interval(span)
+        self.recorded.contains_interval(&span)
     }
 
     /// `true` when any entry lists `offset`, trusted or not.
     pub(super) fn contains_point(&self, offset: PartitionChunkOffset) -> bool {
-        self.recorded.contains_point(offset)
+        self.recorded.contains_point(&offset)
             || (self.untrusted_through > 0
                 && self
                     .entries
                     .iter()
-                    .any(|(_, span)| span.contains_point(offset)))
+                    .any(|(_, span)| span.contains_point(&offset)))
     }
 
     /// `true` when any entry overlaps `span`, trusted or not.
     pub(super) fn overlaps(&self, span: Interval<PartitionChunkOffset>) -> bool {
-        self.recorded.overlapping(span).next().is_some()
+        self.recorded.overlapping(&span).next().is_some()
             || (self.untrusted_through > 0
                 && self.entries.iter().any(|(_, entry)| entry.overlaps(&span)))
     }
@@ -343,7 +343,7 @@ mod tests {
         let json = first.split_once(' ').expect("crc then json").1;
         let labelled: StorageIntervals = serde_json::from_str(json)?;
         assert_eq!(
-            labelled.get_at_point(PartitionChunkOffset(5)).copied(),
+            labelled.get_at_point(&PartitionChunkOffset(5)).copied(),
             Some(ChunkType::Interrupted),
             "the record uses the intervals.json span and chunk-type encoding"
         );

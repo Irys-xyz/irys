@@ -10,6 +10,7 @@ use crate::{
     submodule::tables::{ChunkPathHashes, TxPathInterval},
 };
 use alloy_primitives::B512;
+use irys_macros_compact::IrysCompact;
 use irys_types::ingress::{CachedIngressProof, IngressProofV1};
 use irys_types::{
     Base64, BlockHeight, DataLedger, IrysAddress, IrysPeerId, LedgerIndexItem, PeerListItemInner,
@@ -22,11 +23,166 @@ use irys_types::{
     DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, Versioned as _,
 };
 use reth_codecs::Compact;
-use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
-use reth_db::{TableType, TableViewer};
+use reth_db::DatabaseError;
 use reth_db_api::table::{Compress, Decompress};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+
+/// Defines a custom set of MDBX database tables and a named enum implementing
+/// `TableInfo` and `TableSet` against upstream `reth-db`.
+#[macro_export]
+macro_rules! irys_tables {
+    (@bool) => { false };
+    (@bool $($t:tt)+) => { true };
+
+    (@view $name:ident $v:ident) => { $v.view::<$name>() };
+    (@view $name:ident $v:ident $_subkey:ty) => { $v.view_dupsort::<$name>() };
+
+    (@value_doc $key:ty, $value:ty) => {
+        concat!("[`", stringify!($value), "`]")
+    };
+    (@value_doc $key:ty, $value:ty, $($generic:ident),*) => {
+        concat!("`", stringify!($value), "`")
+    };
+
+    ($enum_name:ident; $($(#[$attr:meta])* table $name:ident$(<$($generic:ident $(= $default:ty)?),*>)? { type Key = $key:ty; type Value = $value:ty; $(type SubKey = $subkey:ty;)? } )*) => {
+        $(
+            $(#[$attr])*
+            ///
+            #[doc = concat!("Marker type representing a database table mapping [`", stringify!($key), "`] to ", $crate::irys_tables!(@value_doc $key, $value, $($($generic),*)?), ".")]
+            $(
+                #[doc = concat!("\n\nThis table's `DUPSORT` subkey is [`", stringify!($subkey), "`].")]
+            )?
+            pub struct $name$(<$($generic $( = $default)?),*>)? {
+                _private: ::std::marker::PhantomData<($($($generic,)*)?)>,
+            }
+
+            impl$(<$($generic),*>)? ::std::fmt::Debug for $name$(<$($generic),*>)? {
+                fn fmt(&self, _: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    unreachable!("this type cannot be instantiated")
+                }
+            }
+
+            impl$(<$($generic),*>)? $crate::reth_db::table::Table for $name$(<$($generic),*>)?
+            where
+                $value: $crate::reth_db::table::Value + 'static
+                $($(,$generic: Send + Sync)*)?
+            {
+                const NAME: &'static str = stringify!($name);
+                const DUPSORT: bool = $crate::irys_tables!(@bool $($subkey)?);
+
+                type Key = $key;
+                type Value = $value;
+            }
+
+            $(
+                impl $crate::reth_db::table::DupSort for $name {
+                    type SubKey = $subkey;
+                }
+            )?
+        )*
+
+        /// A table in the database.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $enum_name {
+            $(
+                #[doc = concat!("The [`", stringify!($name), "`] database table.")]
+                $name,
+            )*
+        }
+
+        impl $enum_name {
+            /// All the tables in the database.
+            pub const ALL: &'static [Self] = &[$(Self::$name,)*];
+
+            /// The number of tables in the database.
+            pub const COUNT: usize = Self::ALL.len();
+
+            /// Returns the name of the table as a string.
+            pub const fn name(&self) -> &'static str {
+                match self {
+                    $(
+                        Self::$name => stringify!($name),
+                    )*
+                }
+            }
+
+            /// Returns `true` if the table is a `DUPSORT` table.
+            pub const fn is_dupsort(&self) -> bool {
+                match self {
+                    $(
+                        Self::$name => $crate::irys_tables!(@bool $($subkey)?),
+                    )*
+                }
+            }
+
+            /// The type of the given table in database.
+            pub const fn table_type(&self) -> $crate::reth_db::TableType {
+                if self.is_dupsort() {
+                    $crate::reth_db::TableType::DupSort
+                } else {
+                    $crate::reth_db::TableType::Table
+                }
+            }
+
+            /// Allows to operate on specific table type.
+            pub fn view<T, R>(&self, visitor: &T) -> Result<R, T::Error>
+            where
+                T: ?Sized + $crate::reth_db::TableViewer<R>,
+            {
+                match self {
+                    $(
+                        Self::$name => $crate::irys_tables!(@view $name visitor $($subkey)?),
+                    )*
+                }
+            }
+        }
+
+        impl ::std::fmt::Debug for $enum_name {
+            #[inline]
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+
+        impl ::std::fmt::Display for $enum_name {
+            #[inline]
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                self.name().fmt(f)
+            }
+        }
+
+        impl ::std::str::FromStr for $enum_name {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $(
+                        stringify!($name) => Ok(Self::$name),
+                    )*
+                    s => Err(format!("unknown table: {s:?}")),
+                }
+            }
+        }
+
+        impl $crate::reth_db::table::TableInfo for $enum_name {
+            fn name(&self) -> &'static str {
+                self.name()
+            }
+
+            fn is_dupsort(&self) -> bool {
+                self.is_dupsort()
+            }
+        }
+
+        impl $crate::reth_db::TableSet for $enum_name {
+            fn tables() -> Box<dyn Iterator<Item = Box<dyn $crate::reth_db::table::TableInfo>>> {
+                Box::new(Self::ALL.iter().map(|table| {
+                    Box::new(*table) as Box<dyn $crate::reth_db::table::TableInfo>
+                }))
+            }
+        }
+    };
+}
 
 /// Adds wrapper structs for some primitive types so they can derive `Compact` and be used
 /// directly as table values.
@@ -35,7 +191,7 @@ macro_rules! add_wrapper_struct {
 	($(($name:tt, $wrapper:tt)),+) => {
         $(
             /// Wrapper struct enabling `Compact` derivation so it can be used directly as a table value.
-            #[derive(Debug, Clone, Default, Serialize, Deserialize, Compact)]
+            #[derive(Debug, Clone, Default, Serialize, Deserialize, IrysCompact)]
             #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))] //#[add_arbitrary_tests(compact)]
             pub struct $wrapper(pub $name);
 
@@ -149,7 +305,7 @@ macro_rules! impl_compression_for_compact {
 					}
 
 					impl Decompress for $name {
-							fn decompress(value: &[u8]) -> Result<$name, DatabaseError> {
+							fn decompress(value: &[u8]) -> Result<$name, reth_codecs::DecompressError> {
 									if let Err(reason) =
 											<$name as $crate::tables::CompactRowCheck>::check_compact_row(value)
 									{
@@ -159,7 +315,7 @@ macro_rules! impl_compression_for_compact {
 													%reason,
 													"malformed table row"
 											);
-											return Err(DatabaseError::Decode);
+											return Err(reth_codecs::DecompressError::new(DatabaseError::Decode));
 									}
 									let (obj, _) = Compact::from_compact(value, value.len());
 									Ok(obj)
@@ -403,8 +559,6 @@ impl CompactRowCheck for CompactPeerListItem {
     }
 }
 
-use paste::paste;
-use reth_db::table::TableInfo;
 use reth_primitives_traits::ValueWithSubKey;
 
 impl ValueWithSubKey for CompactLedgerIndexItem {
@@ -442,7 +596,7 @@ impl ValueWithSubKey for CompactCachedIngressProof {
 mod consensus_tables_inner {
     use super::*;
 
-    tables! {
+    crate::irys_tables! {
     ConsensusTables;
 
     /// Stores block headers keyed by their hash (canonical chain).
@@ -528,7 +682,7 @@ mod consensus_tables_inner {
 mod cache_tables_inner {
     use super::*;
 
-    tables! {
+    crate::irys_tables! {
     CacheTables;
 
     /// Indexes the DataRoots currently in the cache

@@ -1,25 +1,23 @@
-use crate::tables::TableSet;
 use alloy_primitives::B256;
 use arbitrary::Arbitrary;
 use irys_database::db::IrysDupCursorExt as _;
 use irys_database::db_cache::CachedChunk;
-use irys_database::{IrysDatabaseArgs as _, impl_compression_for_compact, open_or_create_db};
+use irys_database::{
+    IrysDatabaseArgs as _, impl_compression_for_compact, irys_tables, open_or_create_db,
+};
 use irys_types::{Base64, DbSyncMode};
-use paste::paste;
 use reth_codecs::Compact;
+use reth_db::Database as _;
+use reth_db::DatabaseError;
 use reth_db::cursor::DbCursorRO as _;
 use reth_db::cursor::DbDupCursorRO as _;
 use reth_db::mdbx::DatabaseArguments;
-use reth_db::table::TableInfo;
+use reth_db::table::{Decode, Encode};
 use reth_db::transaction::DbTx as _;
 use reth_db::transaction::DbTxMut as _;
-use reth_db::{Database as _, tables};
-use reth_db::{DatabaseError, table::DupSort};
-use reth_db::{TableType, TableViewer};
 use reth_db_api::table::{Compress, Decompress};
 use reth_primitives_traits::ValueWithSubKey;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 impl irys_database::tables::CompactRowCheck for CachedChunk2 {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
@@ -31,13 +29,34 @@ impl irys_database::tables::CompactRowCheck for CachedChunk2 {
 }
 impl_compression_for_compact!(CachedChunk2);
 
-tables! {
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Arbitrary,
+)]
+pub struct U128SubKey(pub u128);
+
+impl Encode for U128SubKey {
+    type Encoded = [u8; std::mem::size_of::<u128>()];
+
+    fn encode(self) -> Self::Encoded {
+        self.0.to_be_bytes()
+    }
+}
+
+impl Decode for U128SubKey {
+    fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
+        let bytes: [u8; std::mem::size_of::<u128>()] =
+            value.try_into().map_err(|_| DatabaseError::Decode)?;
+        Ok(Self(u128::from_be_bytes(bytes)))
+    }
+}
+
+irys_tables! {
     DupSortTables;
 
     table CachedChunks2 {
         type Key = B256;
         type Value = CachedChunk2;
-        type SubKey = u128;
+        type SubKey = U128SubKey;
     }
 }
 
@@ -48,9 +67,9 @@ pub struct CachedChunk2 {
 }
 
 impl ValueWithSubKey for CachedChunk2 {
-    type SubKey = u128;
+    type SubKey = U128SubKey;
     fn get_subkey(&self) -> Self::SubKey {
-        self.key
+        U128SubKey(self.key)
     }
 }
 
@@ -142,7 +161,7 @@ fn main() -> eyre::Result<()> {
     );
 
     // index to a specific subkey value
-    let seek_exact = dup_read_cursor.seek_by_key_subkey(key, chunk.key)?;
+    let seek_exact = dup_read_cursor.seek_by_key_subkey(key, U128SubKey(chunk.key))?;
 
     assert_eq!(seek_exact, Some(chunk));
 

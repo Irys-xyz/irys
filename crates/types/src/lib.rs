@@ -95,6 +95,7 @@ pub use arbiter_handle::*;
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
 pub use conversions::{AddressParseError, parse_address, u256_from_le_bytes};
+pub use irys_macros_compact::IrysCompact;
 pub use merkle::*;
 pub use node_version::*;
 pub use nodit::Interval;

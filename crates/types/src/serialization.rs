@@ -9,9 +9,12 @@ use bytes::Buf as _;
 use derive_more::Deref;
 use eyre::Error;
 use eyre::eyre;
+use irys_macros_compact::IrysCompact;
 #[cfg(feature = "arbitrary")]
 use rand::RngCore as _;
 use reth_codecs::Compact;
+#[cfg(feature = "db")]
+use reth_codecs::DecompressError;
 #[cfg(feature = "db")]
 use reth_db::table::{Compress, Decompress};
 #[cfg(feature = "db")]
@@ -340,7 +343,7 @@ impl Decodable for H256 {
     RlpDecodable,
     RlpEncodable,
     Deref,
-    Compact,
+    IrysCompact,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IngressProofsList(pub Vec<IngressProof>);
@@ -554,9 +557,9 @@ impl Compress for H256 {
 
 #[cfg(feature = "db")]
 impl Decompress for H256 {
-    fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
+    fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
         if value.len() < size_of::<Self>() {
-            return Err(DatabaseError::Decode);
+            return Err(DecompressError::new(DatabaseError::Decode));
         }
         let (obj, _) = Compact::from_compact(value, value.len());
         Ok(obj)
@@ -693,7 +696,7 @@ impl<'de> Deserialize<'de> for Base64 {
 // H256List Type
 //------------------------------------------------------------------------------
 /// A struct of [`Vec<H256>`] used for lists of [`Base64`] encoded hashes
-#[derive(Default, Clone, Eq, PartialEq, RlpEncodable, RlpDecodable, Deref, Compact)]
+#[derive(Default, Clone, Eq, PartialEq, RlpEncodable, RlpDecodable, Deref, IrysCompact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct H256List(pub Vec<H256>);
 

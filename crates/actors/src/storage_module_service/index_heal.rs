@@ -505,7 +505,7 @@ fn plan_index_repair(ctx: &IndexHealCtx<'_>, sm: &Arc<StorageModule>) -> IndexRe
     let sm_id = sm.id;
     let collected = collect_placement_blocks_for_gaps(
         &gaps,
-        sm_ledger_start,
+        *sm_ledger_start,
         max_chunk_offset,
         max_partition_offset,
         |ledger_abs| {
@@ -704,8 +704,8 @@ fn get_max_partition_offset(
         );
         return None;
     };
-    let start: u64 = *range.start();
-    let end_incl: u64 = *range.end();
+    let start: u64 = **range.start();
+    let end_incl: u64 = **range.end();
     let max_excl = max_ledger_offset.map(|m| *m);
 
     Some(PartitionChunkOffset::from(exclusive_partition_end(

@@ -241,8 +241,9 @@ fn is_test_only(feature: &str) -> bool {
 /// after review: it ships test code in the node. A version bump of a listed crate needs the new
 /// version here.
 const RELEASE_ALLOWED: &[(&str, &str)] = &[
-    // In quanta's own default features; it only gates quanta's tests.
-    ("quanta@0.12.6", "flaky_tests"),
+    // In quanta 0.13's own default features (pulled in by reth-primitives-traits 0.9).
+    ("quanta@0.13.0", "flaky_tests"),
+    ("quanta@0.13.0", "mock"),
 ];
 
 /// `(package, binary)` built for release, each checked with default and with all features

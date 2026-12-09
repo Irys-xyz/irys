@@ -1,4 +1,5 @@
 use crate::metrics::record_reth_fcu_head_height;
+use alloy_primitives::B256;
 use eyre::eyre;
 use irys_database::DatabaseProvider;
 use irys_domain::BlockTreeReadGuard;
@@ -7,7 +8,6 @@ use irys_types::{BlockHash, H256, RethPeerInfo, TokioServiceHandle, Traced};
 use reth::{
     network::{NetworkInfo as _, Peers as _},
     providers::{BlockNumReader as _, DatabaseProviderFactory as _},
-    revm::primitives::B256,
     rpc::{eth::EthApiServer as _, types::BlockNumberOrTag},
     tasks::shutdown::Shutdown,
 };

@@ -1430,7 +1430,7 @@ mod assignment_reset_tests {
         while let Ok(request) = harness.receivers.packing.try_recv() {
             let range = request.chunk_range();
             assert!(
-                range.0.start() > PartitionChunkOffset::from(0),
+                *range.0.start() > PartitionChunkOffset::from(0),
                 "only Uninitialized offsets are packed again, got {range:?}"
             );
         }
@@ -2296,7 +2296,7 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("crc repair is enqueued while the disk lane is running");
-        assert_eq!(*request.chunk_range().0.start(), 0);
+        assert_eq!(**request.chunk_range().0.start(), 0);
         assert!(
             harness.module.take_crc_repair_ranges().is_empty(),
             "the tick drained the repair"
@@ -2453,8 +2453,8 @@ mod assignment_reset_tests {
     }
 
     fn assert_full_partition_span(request: &PackingRequest) {
-        assert_eq!(*request.chunk_range().0.start(), 0);
-        assert_eq!(*request.chunk_range().0.end(), 9);
+        assert_eq!(**request.chunk_range().0.start(), 0);
+        assert_eq!(**request.chunk_range().0.end(), 9);
     }
 
     fn repair_one_to_three() -> PartitionChunkRange {
@@ -2511,8 +2511,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("the tick sends the failed pack as one range");
-        assert_eq!(*request.chunk_range().0.start(), 0);
-        assert_eq!(*request.chunk_range().0.end(), 9);
+        assert_eq!(**request.chunk_range().0.start(), 0);
+        assert_eq!(**request.chunk_range().0.end(), 9);
         assert!(harness.receivers.packing.try_recv().is_err());
         assert_eq!(harness.module.crc_repair_len(), 0);
         assert!(harness.module.take_packing_ranges().is_empty());
@@ -2532,8 +2532,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("an assigned module enqueues the repair");
-        assert_eq!(*request.chunk_range().0.start(), 1);
-        assert_eq!(*request.chunk_range().0.end(), 3);
+        assert_eq!(**request.chunk_range().0.start(), 1);
+        assert_eq!(**request.chunk_range().0.end(), 3);
         assert!(harness.module.take_crc_repair_ranges().is_empty());
         assert!(harness.receivers.packing.try_recv().is_err());
     }
@@ -2563,12 +2563,12 @@ mod assignment_reset_tests {
             let Ok(request) = harness.receivers.packing.try_recv() else {
                 break;
             };
-            if *request.chunk_range().0.start() == 1 && *request.chunk_range().0.end() == 3 {
+            if **request.chunk_range().0.start() == 1 && **request.chunk_range().0.end() == 3 {
                 saw = true;
                 break;
             }
             assert_eq!(
-                *request.chunk_range().0.end(),
+                **request.chunk_range().0.end(),
                 0,
                 "unexpected packing range {request:?}"
             );
@@ -2597,12 +2597,12 @@ mod assignment_reset_tests {
             let Ok(request) = harness.receivers.packing.try_recv() else {
                 break;
             };
-            if *request.chunk_range().0.start() == 1 && *request.chunk_range().0.end() == 3 {
+            if **request.chunk_range().0.start() == 1 && **request.chunk_range().0.end() == 3 {
                 saw = true;
                 break;
             }
             assert_eq!(
-                *request.chunk_range().0.end(),
+                **request.chunk_range().0.end(),
                 0,
                 "unexpected packing range {request:?}"
             );
@@ -2632,8 +2632,8 @@ mod assignment_reset_tests {
         let sent = drain_packing(&mut harness);
         assert!(
             sent.iter()
-                .any(|request| *request.chunk_range().0.start() == 1
-                    && *request.chunk_range().0.end() == 3),
+                .any(|request| **request.chunk_range().0.start() == 1
+                    && **request.chunk_range().0.end() == 3),
             "the deferred checksum repair is sent whole: {sent:?}"
         );
     }
@@ -2656,8 +2656,8 @@ mod assignment_reset_tests {
             .cloned()
             .unwrap_or_default();
         assert_eq!(pending.len(), 1, "a full channel keeps the recovery span");
-        assert_eq!(*pending[0].range.0.start(), 1);
-        assert_eq!(*pending[0].range.0.end(), 3);
+        assert_eq!(**pending[0].range.0.start(), 1);
+        assert_eq!(**pending[0].range.0.end(), 3);
 
         assert!(
             harness.receivers.packing.try_recv().is_ok(),
@@ -2669,12 +2669,12 @@ mod assignment_reset_tests {
             let Ok(request) = harness.receivers.packing.try_recv() else {
                 break;
             };
-            if *request.chunk_range().0.start() == 1 && *request.chunk_range().0.end() == 3 {
+            if **request.chunk_range().0.start() == 1 && **request.chunk_range().0.end() == 3 {
                 saw = true;
                 break;
             }
             assert_eq!(
-                *request.chunk_range().0.end(),
+                **request.chunk_range().0.end(),
                 0,
                 "unexpected packing range {request:?}"
             );
@@ -2728,12 +2728,12 @@ mod assignment_reset_tests {
             let Ok(request) = harness.receivers.packing.try_recv() else {
                 break;
             };
-            if *request.chunk_range().0.start() == 2 && *request.chunk_range().0.end() == 3 {
+            if **request.chunk_range().0.start() == 2 && **request.chunk_range().0.end() == 3 {
                 saw = true;
                 break;
             }
             assert_eq!(
-                *request.chunk_range().0.end(),
+                **request.chunk_range().0.end(),
                 0,
                 "unexpected packing range {request:?}"
             );
@@ -2763,8 +2763,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("an open channel accepts the repair");
-        assert_eq!(*accepted.chunk_range().0.start(), 1);
-        assert_eq!(*accepted.chunk_range().0.end(), 3);
+        assert_eq!(**accepted.chunk_range().0.start(), 1);
+        assert_eq!(**accepted.chunk_range().0.end(), 3);
         assert!(harness.receivers.packing.try_recv().is_err());
         assert!(
             !logs_contain("Deferring packing request until the channel accepts it"),
@@ -2787,8 +2787,8 @@ mod assignment_reset_tests {
             .cloned()
             .unwrap_or_default();
         assert_eq!(pending.len(), 1, "a full channel keeps the repair span");
-        assert_eq!(*pending[0].range.0.start(), 1);
-        assert_eq!(*pending[0].range.0.end(), 3);
+        assert_eq!(**pending[0].range.0.start(), 1);
+        assert_eq!(**pending[0].range.0.end(), 3);
         assert!(
             logs_contain("Deferring packing request until the channel accepts it"),
             "a saturated channel must say the span waits for a free slot"
@@ -2805,7 +2805,7 @@ mod assignment_reset_tests {
         harness.inner.tick().await;
         let mut repairs = 0_usize;
         while let Ok(request) = harness.receivers.packing.try_recv() {
-            if *request.chunk_range().0.start() == 1 && *request.chunk_range().0.end() == 3 {
+            if **request.chunk_range().0.start() == 1 && **request.chunk_range().0.end() == 3 {
                 repairs += 1;
             }
         }
@@ -2838,8 +2838,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("a fresh module packs its uninitialized span");
-        assert_eq!(*fresh.chunk_range().0.start(), 0);
-        assert_eq!(*fresh.chunk_range().0.end(), 9);
+        assert_eq!(**fresh.chunk_range().0.start(), 0);
+        assert_eq!(**fresh.chunk_range().0.end(), 9);
         assert!(harness.receivers.packing.try_recv().is_err());
 
         for offset in (0..10_u32).filter(|offset| offset % 2 == 0) {
@@ -2880,8 +2880,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("offset 1 stays uninitialized");
-        assert_eq!(*packed.chunk_range().0.start(), 1);
-        assert_eq!(*packed.chunk_range().0.end(), 1);
+        assert_eq!(**packed.chunk_range().0.start(), 1);
+        assert_eq!(**packed.chunk_range().0.end(), 1);
         assert!(visits <= 2, "one-offset query visited {visits} intervals");
         assert!(harness.receivers.packing.try_recv().is_err());
 
@@ -2922,8 +2922,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("offset 5 stays uninitialized");
-        assert_eq!(*neighbor_req.chunk_range().0.start(), 5);
-        assert_eq!(*neighbor_req.chunk_range().0.end(), 5);
+        assert_eq!(**neighbor_req.chunk_range().0.start(), 5);
+        assert_eq!(**neighbor_req.chunk_range().0.end(), 5);
         Ok(())
     }
 
@@ -2936,8 +2936,8 @@ mod assignment_reset_tests {
         let module = Arc::clone(&harness.module);
         let span = |request: &PackingRequest| {
             (
-                *request.chunk_range().0.start(),
-                *request.chunk_range().0.end(),
+                **request.chunk_range().0.start(),
+                **request.chunk_range().0.end(),
             )
         };
 
@@ -2972,7 +2972,7 @@ mod assignment_reset_tests {
             .unwrap_or_default();
         assert_eq!(pending.len(), 1, "a full channel keeps the regrown suffix");
         assert_eq!(
-            (*pending[0].range.0.start(), *pending[0].range.0.end()),
+            (**pending[0].range.0.start(), **pending[0].range.0.end()),
             (4, 9)
         );
 
@@ -3019,8 +3019,8 @@ mod assignment_reset_tests {
             1,
             "the slot exit publishes one uninitialized span"
         );
-        assert_eq!(*uninitialized[0].start(), 0);
-        assert_eq!(*uninitialized[0].end(), 9);
+        assert_eq!(**uninitialized[0].start(), 0);
+        assert_eq!(**uninitialized[0].end(), 9);
     }
 
     /// The channel is still full at the epoch boundary. After it drains, tick
@@ -3136,8 +3136,8 @@ mod assignment_reset_tests {
             .packing
             .try_recv()
             .expect("the uninitialized suffix is still packed");
-        assert_eq!(*request.chunk_range().0.start(), 5);
-        assert_eq!(*request.chunk_range().0.end(), 9);
+        assert_eq!(**request.chunk_range().0.start(), 5);
+        assert_eq!(**request.chunk_range().0.end(), 9);
         assert!(harness.receivers.packing.try_recv().is_err());
         assert_eq!(
             harness
@@ -3151,7 +3151,7 @@ mod assignment_reset_tests {
         assert!(
             queued
                 .iter()
-                .all(|request| *request.chunk_range().0.end() == 0),
+                .all(|request| **request.chunk_range().0.end() == 0),
             "a slot-exit span was accepted while the channel was full"
         );
     }
@@ -3562,8 +3562,8 @@ mod assignment_reset_tests {
             1,
             "a closed channel must remember the slot-exit span"
         );
-        assert_eq!(*pending[0].range.0.start(), 0);
-        assert_eq!(*pending[0].range.0.end(), 9);
+        assert_eq!(**pending[0].range.0.start(), 0);
+        assert_eq!(**pending[0].range.0.end(), 9);
         harness.inner.tick().await;
         let pending = harness
             .inner

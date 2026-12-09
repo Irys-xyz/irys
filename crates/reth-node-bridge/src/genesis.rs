@@ -1,7 +1,7 @@
+use crate::chainspec_parser::IrysChainSpecParser;
 use clap::Parser as _;
 use irys_reth::IrysEthereumNode;
 use irys_types::NodeConfig;
-use reth::chainspec::EthereumChainSpecParser;
 use reth::primitives::SealedHeader;
 use reth_chainspec::ChainSpec;
 use reth_cli_commands::init_state::InitStateCommand;
@@ -51,13 +51,6 @@ pub async fn init_state(
     // boot is a config concern (`consensus.reth.genesis_evm_state`), not init-state's.
     let expected_state_root = serde_json::from_str::<StateRoot>(&line)?.root;
 
-    let mut cmd = InitStateCommand::<EthereumChainSpecParser>::parse_from([
-        "reth",
-        "--datadir",
-        config.reth_data_dir().to_str().unwrap(),
-        state_path.to_str().unwrap(),
-    ]);
-
     let mut chainspec = chainspec.deref().clone();
     // Override the state root and null out the genesis allocation. Re-seal the
     // header from the patched value rather than calling `set_state_root` on the
@@ -69,7 +62,24 @@ pub async fn init_state(
     chainspec.genesis_header = SealedHeader::seal_slow(genesis_header);
     chainspec.genesis.alloc = BTreeMap::new();
 
-    cmd.env.chain = Arc::new(chainspec);
+    let datadir_str = reth_data_dir.to_str().ok_or_else(|| {
+        eyre::eyre!(
+            "reth data dir is not valid UTF-8: {}",
+            reth_data_dir.display()
+        )
+    })?;
+    let state_path_str = state_path
+        .to_str()
+        .ok_or_else(|| eyre::eyre!("state path is not valid UTF-8: {}", state_path.display()))?;
+
+    let cmd = IrysChainSpecParser::parse_with_chainspec(Arc::new(chainspec), || {
+        InitStateCommand::<IrysChainSpecParser>::parse_from([
+            "reth",
+            "--datadir",
+            datadir_str,
+            state_path_str,
+        ])
+    });
 
     // this initializes the genesis block & the state from the state dump
     cmd.execute::<IrysEthereumNode>(runtime).await?;

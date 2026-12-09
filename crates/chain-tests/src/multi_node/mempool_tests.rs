@@ -14,12 +14,8 @@ use irys_types::{
 };
 use k256::ecdsa::SigningKey;
 use rand::Rng as _;
-use reth::rpc::{
-    api::EthApiClient,
-    types::{Block, Header, TransactionRequest},
-};
+use reth::rpc::types::TransactionRequest;
 use reth_e2e_test_utils::transaction::TransactionTestContext;
-use reth_ethereum_primitives::{Receipt, Transaction};
 use std::{sync::Arc, time::Duration};
 use tokio::time::sleep;
 use tracing::debug;
@@ -1325,10 +1321,12 @@ async fn heavy3_evm_mempool_fork_recovery_test() -> eyre::Result<()> {
         // wait until the tx shows up
         let rpc = ctx.rpc_server_handle().http_client().unwrap();
         loop {
-            match EthApiClient::<TransactionRequest, Transaction, Block, Receipt, Header, Bytes>::transaction_by_hash(
-                &rpc, *hash,
-            )
-            .await?
+            match rpc
+                .request::<_, Option<alloy_rpc_types_eth::Transaction>>(
+                    "eth_getTransactionByHash",
+                    (*hash,),
+                )
+                .await?
             {
                 Some(_tx) => {
                     return Ok(());

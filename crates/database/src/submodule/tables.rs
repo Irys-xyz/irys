@@ -1,15 +1,10 @@
 use crate::metadata::MetadataKey;
+use irys_macros_compact::IrysCompact;
 use irys_types::{
     ChunkDataPath, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset, TxPath, TxPathHash,
 };
-use paste::paste;
-use reth_codecs::Compact;
-use reth_db::table::TableInfo;
-use reth_db::{TableSet, tables};
-use reth_db::{TableType, TableViewer};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::fmt;
 
 /// Bytes stored in the submodule `Metadata` schema row after open succeeds.
 ///
@@ -59,7 +54,7 @@ pub const SUBMODULE_CONVERT_INCOMPLETE: &str = "irys-submodule-index convert-inc
 
 // Per-submodule database tables
 // MDBX-SUBMODULE-INDEX: delete this MDBX table set with the MDBX engine. OffsetMeta, PackedOffsetRow, and Placement below are shared with RocksDB v1 and stay.
-tables! {
+crate::irys_tables! {
     SubmoduleTables;
     /// Maps a partition offset to that chunk's data-path hash.
     ///
@@ -178,26 +173,26 @@ pub struct Placement {
     pub tx_index: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 /// Inclusive end offset and the tx-path hash for the placement that starts at the key.
 pub struct TxPathInterval {
     pub end: PartitionChunkOffset,
     pub tx_path_hash: H256,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 /// compound value, containing the data path and tx path hashes
 pub struct ChunkPathHashes {
     pub data_path_hash: Option<H256>, // ChunkPathHash - we can't use the alias types as proc_macro just deals with tokens
     pub tx_path_hash: Option<H256>,   // TxPathHash
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 /// relative start offsets and data_size for each instance of a data_root in the submodule
 /// TODO: use a custom Compact as the default for `Vec<T>` sucks (make a custom one using const generics so we can optimize for fixed-size types?)
 pub struct DataRootInfos(pub Vec<DataRootInfo>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 pub struct DataRootInfo {
     pub start_offset: RelativeChunkOffset,
     pub data_size: u64, // The data_size from the data transaction that paid to store the data_root at this start_offset
@@ -206,7 +201,7 @@ pub struct DataRootInfo {
 /// The `(data_root, prefix_hash)` a tx_path leaf folds from. Stored per tx_path hash so
 /// the real `data_root` can be recovered (and the proof leaf re-verified via the fold)
 /// after `prefix_hash` is folded into the ledger `tx_root` leaf.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 pub struct TxLeafBinding {
     pub data_root: H256,
     pub prefix_hash: H256,
@@ -214,7 +209,7 @@ pub struct TxLeafBinding {
 
 /// One outstanding body-migration job: the chunk bodies a data_root placement
 /// still owes this submodule. See [`PendingBodyMigrationsByOffset`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, IrysCompact)]
 pub struct PendingBodyMigration {
     /// Which data_root owes bytes at this placement.
     pub data_root: H256,
@@ -256,12 +251,8 @@ impl Ord for DataRootInfo {
 // MDBX-SUBMODULE-INDEX: remove with the v1 to v2 migration. This is the schema v1 data-path table.
 pub mod v1 {
     use irys_types::{ChunkDataPath, ChunkPathHash};
-    use paste::paste;
-    use reth_db::table::TableInfo;
-    use reth_db::{TableSet, TableType, TableViewer, tables};
-    use std::fmt;
 
-    tables! {
+    crate::irys_tables! {
         V1DataPathTables;
         /// Data paths written by schema v1, keyed by the data-path hash.
         table ChunkDataPathByPathHash {
@@ -379,14 +370,10 @@ pub mod v1_fixture {
         use irys_types::{
             ChunkDataPath, ChunkPathHash, DataRoot, PartitionChunkOffset, TxPath, TxPathHash,
         };
-        use paste::paste;
-        use reth_db::table::TableInfo;
-        use reth_db::{TableSet, TableType, TableViewer, tables};
-        use std::fmt;
 
         use super::super::{ChunkPathHashes, DataRootInfos, PendingBodyMigration, TxLeafBinding};
 
-        tables! {
+        crate::irys_tables! {
             MasterV1Tables;
             table ChunkPathHashesByOffset {
                 type Key = PartitionChunkOffset;
@@ -425,14 +412,10 @@ pub mod v1_fixture {
         use irys_types::{
             ChunkDataPath, ChunkPathHash, DataRoot, PartitionChunkOffset, TxPath, TxPathHash,
         };
-        use paste::paste;
-        use reth_db::table::TableInfo;
-        use reth_db::{TableSet, TableType, TableViewer, tables};
-        use std::fmt;
 
         use super::super::{ChunkPathHashes, DataRootInfos, TxLeafBinding};
 
-        tables! {
+        crate::irys_tables! {
             MainnetV1Tables;
             table ChunkPathHashesByOffset {
                 type Key = PartitionChunkOffset;

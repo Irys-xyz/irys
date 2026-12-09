@@ -1094,7 +1094,7 @@ impl ChunkOrchestrator {
             .storage_module
             .get_storage_module_ledger_offsets()
             .ok()
-            .is_none_or(|range| range.end() > ledger_head);
+            .is_none_or(|range| *range.end() > ledger_head);
         if head_inside {
             max_offset
         } else {
@@ -2037,20 +2037,21 @@ impl ChunkOrchestrator {
         let max_chunk_offset = max_chunk_offset?;
 
         // is the max chunk offset before the start of this storage module (can happen at head of chain)
-        if ledger_range.start() > max_chunk_offset.into() {
+        if *ledger_range.start() > max_chunk_offset.into() {
             // Ledger range of the partition starts after the max_chunk_offset meaning don't attempt to sync anything
             return None;
         }
 
-        if ledger_range.end() > max_chunk_offset.into() {
-            let part_relative: u64 = max_chunk_offset.saturating_sub(ledger_range.start().into());
+        if *ledger_range.end() > max_chunk_offset.into() {
+            let part_relative: u64 =
+                max_chunk_offset.saturating_sub((*ledger_range.start()).into());
             Some((
                 PartitionChunkOffset::from(part_relative as u32),
                 LedgerChunkOffset::from(max_chunk_offset),
             ))
         } else {
             // Otherwise just return the maximum PartitionChunkOffset
-            let max = ledger_range.end() - ledger_range.start();
+            let max = *ledger_range.end() - *ledger_range.start();
             Some((
                 PartitionChunkOffset::from(max),
                 LedgerChunkOffset::from(max_chunk_offset),
@@ -2147,7 +2148,7 @@ impl ChunkOrchestrator {
                 self.ready_offsets.push_back(chunk_offset);
                 return DispatchStart::Stop;
             };
-            let start_ledger_offset = u64::from(range.start());
+            let start_ledger_offset = u64::from(*range.start());
             let ledger_chunk_offset =
                 LedgerChunkOffset::from(start_ledger_offset + u64::from(chunk_offset));
             FetchMode::LedgerOffset(ledger_chunk_offset)
@@ -2897,13 +2898,13 @@ fn entropy_scan_runs(
     };
     if reverse {
         for (interval, chunk_type) in intervals.overlapping(query).rev() {
-            if push(*interval.start(), *interval.end(), chunk_type) {
+            if push(**interval.start(), **interval.end(), chunk_type) {
                 break;
             }
         }
     } else {
         for (interval, chunk_type) in intervals.overlapping(query) {
-            if push(*interval.start(), *interval.end(), chunk_type) {
+            if push(**interval.start(), **interval.end(), chunk_type) {
                 break;
             }
         }

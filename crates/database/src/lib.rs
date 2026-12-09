@@ -18,8 +18,6 @@ pub mod db_metrics;
 pub mod metadata;
 pub mod migration;
 pub mod provider;
-/// Extension traits for custom tables
-pub mod reth_ext;
 pub mod scoped_tx;
 /// Online MDBX env copy + node-local table stripping for snapshot export
 pub mod snapshot;
