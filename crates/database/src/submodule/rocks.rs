@@ -4517,7 +4517,8 @@ fn scan_offset_spans(
     Ok(())
 }
 
-/// Visit keys that fall in `spans` without reading their values.
+/// Visit keys that fall in `spans` without decoding or copying their values.
+/// The pinned RocksDB binding can still fetch blob values as the iterator moves.
 fn scan_offset_span_keys(
     db: &DB,
     snap: &rocksdb::Snapshot<'_>,
