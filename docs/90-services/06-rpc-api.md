@@ -203,7 +203,6 @@ strings. Example:
   "txId": "base58-transaction-id",
   "dataRoot": "base58-data-tree-root",
   "dataSize": "524289",
-  "prefixHash": "base58-prefix-hash",
   "prefixSize": "32",
   "metadataFormat": 1,
   "txPath": "base64url-noted-proof",

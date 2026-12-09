@@ -219,7 +219,6 @@ async fn build_tx_receipt(
         tx_id: tx.id,
         data_tree_root: tx.data_tree_root,
         data_size: tx.data_size,
-        prefix_hash: tx.prefix_hash,
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
         tx_path: Base64(tx_path),

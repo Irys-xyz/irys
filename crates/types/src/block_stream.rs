@@ -83,7 +83,6 @@ pub struct TxMeta {
     pub data_root: H256,
     pub data_size: u64,
     pub prefix_size: u64,
-    pub prefix_hash: H256,
     pub ledger_id: u32,
     pub metadata_format: u8,
     /// Index of this tx within its ledger, in block order.
@@ -217,7 +216,6 @@ impl BlockEvent {
                     data_root: tx.data_tree_root.0,
                     data_size: tx.data_size,
                     prefix_size: tx.prefix_size,
-                    prefix_hash: tx.prefix_hash,
                     ledger_id: dl.ledger_id,
                     metadata_format: tx.metadata_format,
                     tx_position: u32::try_from(i).unwrap_or(u32::MAX),
@@ -309,7 +307,6 @@ mod tests {
                 data_root: h,
                 data_size: 1024,
                 prefix_size: 0,
-                prefix_hash: H256::zero(),
                 ledger_id: 1,
                 metadata_format: 0,
                 tx_position: 0,

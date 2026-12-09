@@ -5369,7 +5369,6 @@ mod tests {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
         header.data_tree_root = DataTreeRoot(hid(n.saturating_add(100)));
-        header.prefix_hash = hid(n.saturating_add(200));
         header.data_size = size;
         header
     }
@@ -7902,11 +7901,8 @@ mod tests {
         let mut left = tx_at(1, 32);
         let mut right = tx_at(2, 32);
         let data_root = hid(50);
-        let prefix = hid(60);
         left.data_tree_root = DataTreeRoot(data_root);
         right.data_tree_root = DataTreeRoot(data_root);
-        left.prefix_hash = prefix;
-        right.prefix_hash = prefix;
         let blocks = [
             block_with(0, &[], 0),
             block_with(1, &[left.clone(), right.clone()], 2),

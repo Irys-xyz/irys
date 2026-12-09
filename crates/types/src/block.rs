@@ -677,9 +677,9 @@ pub struct DataTransactionLedger {
 impl DataTransactionLedger {
     /// Return the value of one transaction leaf in a ledger `tx_root`.
     ///
-    /// The 118-byte preimage is
+    /// The 86-byte preimage is
     /// `0x0D || be32(ledger_id) || tx.id || data_tree_root || be64(data_size) ||
-    /// prefix_hash || be64(prefix_size) || metadata_format`.
+    /// be64(prefix_size) || metadata_format`.
     ///
     /// This leaf lets a receipt identify the transaction and its inclusion ledger from
     /// block-header data. A verifier does not need a transaction-header lookup or a
@@ -691,7 +691,6 @@ impl DataTransactionLedger {
             tx.id,
             tx.data_tree_root,
             tx.data_size,
-            tx.prefix_hash,
             tx.prefix_size,
             tx.metadata_format,
         )
@@ -706,20 +705,17 @@ impl DataTransactionLedger {
         tx_id: H256,
         data_tree_root: crate::DataTreeRoot,
         data_size: u64,
-        prefix_hash: H256,
         prefix_size: u64,
         metadata_format: u8,
     ) -> H256 {
-        let mut preimage = [0_u8; 118];
+        let mut preimage = [0_u8; 86];
         preimage[0] = TX_ROOT_LEAF_TAG;
         preimage[1..5].copy_from_slice(&ledger_id.to_be_bytes());
         preimage[5..37].copy_from_slice(tx_id.as_bytes());
         preimage[37..69].copy_from_slice(data_tree_root.0.as_bytes());
         preimage[69..77].copy_from_slice(&data_size.to_be_bytes());
-        // This is the only use of prefix_hash in the tx_root leaf.
-        preimage[77..109].copy_from_slice(prefix_hash.as_bytes());
-        preimage[109..117].copy_from_slice(&prefix_size.to_be_bytes());
-        preimage[117] = metadata_format;
+        preimage[77..85].copy_from_slice(&prefix_size.to_be_bytes());
+        preimage[85] = metadata_format;
         H256(hash_sha256(&preimage))
     }
 
@@ -1931,11 +1927,10 @@ mod tests {
         assert_eq!(deserialized.total_chunks, u64::MAX);
     }
 
-    fn receipt_tx(data_root: H256, prefix_hash: H256, data_size: u64) -> DataTransactionHeader {
+    fn receipt_tx(data_root: H256, data_size: u64) -> DataTransactionHeader {
         let tx = DataTransactionHeaderV1 {
             id: H256::from([0x55; 32]),
             data_tree_root: DataTreeRoot(data_root),
-            prefix_hash,
             prefix_size: 7,
             data_size,
             metadata_format: 3,
@@ -1951,7 +1946,6 @@ mod tests {
         id: u8,
         data_tree_root: u8,
         data_size: u64,
-        prefix_hash: u8,
         prefix_size: u64,
         metadata_format: u8,
     ) -> DataTransactionHeader {
@@ -1959,7 +1953,6 @@ mod tests {
             id: H256::repeat_byte(id),
             data_tree_root: DataTreeRoot(H256::repeat_byte(data_tree_root)),
             data_size,
-            prefix_hash: H256::repeat_byte(prefix_hash),
             prefix_size,
             metadata_format,
             ..Default::default()
@@ -1971,26 +1964,21 @@ mod tests {
     }
 
     fn independent_tx_root_preimage(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(118);
+        let mut bytes = Vec::with_capacity(86);
         bytes.push(0x0D);
         bytes.extend_from_slice(&ledger_id.to_be_bytes());
         bytes.extend_from_slice(tx.id.as_bytes());
         bytes.extend_from_slice(tx.data_tree_root.0.as_bytes());
         bytes.extend_from_slice(&tx.data_size.to_be_bytes());
-        bytes.extend_from_slice(tx.prefix_hash.as_bytes());
         bytes.extend_from_slice(&tx.prefix_size.to_be_bytes());
         bytes.push(tx.metadata_format);
-        assert_eq!(bytes.len(), 118);
+        assert_eq!(bytes.len(), 86);
         bytes
     }
 
     #[test]
     fn tx_root_leaf_matches_independent_byte_build() {
-        let tx = receipt_tx(
-            H256::from([1; 32]),
-            H256::from([2; 32]),
-            0x0102_0304_0506_0708,
-        );
+        let tx = receipt_tx(H256::from([1; 32]), 0x0102_0304_0506_0708);
         let ledger_id = 0x1122_3344;
         let bytes = independent_tx_root_preimage(ledger_id, &tx);
         assert_eq!(&bytes[0..5], &[0x0D, 0x11, 0x22, 0x33, 0x44]);
@@ -2003,9 +1991,9 @@ mod tests {
     fn tx_root_vector_json() -> serde_json::Value {
         use serde_json::json;
 
-        let shared = vector_tx(0x11, 0x21, 3, 0x31, 2, 1);
-        let second = vector_tx(0x12, 0x22, 5, 0x32, 3, 2);
-        let third = vector_tx(0x13, 0x23, 9, 0x33, 4, 3);
+        let shared = vector_tx(0x11, 0x21, 3, 2, 1);
+        let second = vector_tx(0x12, 0x22, 5, 3, 2);
+        let third = vector_tx(0x13, 0x23, 9, 4, 3);
         let leaf_cases = [
             ("same_tx_publish", DataLedger::Publish.get_id(), &shared),
             ("same_tx_submit", DataLedger::Submit.get_id(), &shared),
@@ -2021,7 +2009,6 @@ mod tests {
                     "tx_id": hex::encode(tx.id.as_bytes()),
                     "data_tree_root": hex::encode(tx.data_tree_root.0.as_bytes()),
                     "data_size": tx.data_size,
-                    "prefix_hash": hex::encode(tx.prefix_hash.as_bytes()),
                     "prefix_size": tx.prefix_size,
                     "metadata_format": tx.metadata_format,
                     "preimage_hex": hex::encode(&preimage),
@@ -2140,25 +2127,31 @@ mod tests {
 
     #[test]
     fn merklize_tx_root_commits_all_leaf_fields() {
-        let a = receipt_tx(H256::from([1_u8; 32]), H256::from([0xAA_u8; 32]), 256);
-        let b = receipt_tx(H256::from([2_u8; 32]), H256::from([0xBB_u8; 32]), 512);
+        let a = receipt_tx(H256::from([1_u8; 32]), 256);
+        let b = receipt_tx(H256::from([2_u8; 32]), 512);
 
         let root = DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b.clone()])
             .unwrap()
             .0;
 
-        // The prefix hash is a consensus field in the leaf. A change must change the root.
-        let b_tampered = receipt_tx(H256::from([2_u8; 32]), H256::from([0xCC_u8; 32]), 512);
-        let root_tampered = DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b_tampered])
-            .unwrap()
-            .0;
-        assert_ne!(
-            root, root_tampered,
-            "tx_root must change when a tx's prefix_hash changes"
-        );
+        let mut b_with_other_prefix_size = b.clone();
+        b_with_other_prefix_size.prefix_size += 1;
+        let root_with_other_prefix_size =
+            DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b_with_other_prefix_size])
+                .unwrap()
+                .0;
+        assert_ne!(root, root_with_other_prefix_size);
 
-        // A data-tree root change must also change the ledger root.
-        let a_diff_data = receipt_tx(H256::from([9_u8; 32]), H256::from([0xAA_u8; 32]), 256);
+        let mut b_with_other_metadata_format = b.clone();
+        b_with_other_metadata_format.metadata_format += 1;
+        let root_with_other_metadata_format =
+            DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b_with_other_metadata_format])
+                .unwrap()
+                .0;
+        assert_ne!(root, root_with_other_metadata_format);
+
+        // A data-tree root change must change the ledger root.
+        let a_diff_data = receipt_tx(H256::from([9_u8; 32]), 256);
         let root_diff_data = DataTransactionLedger::merklize_tx_root(0, &[a_diff_data, b])
             .unwrap()
             .0;
@@ -2177,9 +2170,9 @@ mod tests {
     fn compute_tx_root_matches_merklize_root() {
         // Block validation and block production must compute the same root.
         let txs = vec![
-            receipt_tx(H256::from([1_u8; 32]), H256::from([0x11_u8; 32]), 100),
-            receipt_tx(H256::from([2_u8; 32]), H256::from([0x22_u8; 32]), 200),
-            receipt_tx(H256::from([3_u8; 32]), H256::from([0x33_u8; 32]), 300),
+            receipt_tx(H256::from([1_u8; 32]), 100),
+            receipt_tx(H256::from([2_u8; 32]), 200),
+            receipt_tx(H256::from([3_u8; 32]), 300),
         ];
         for n in 0..=txs.len() {
             let slice = &txs[..n];
@@ -2194,8 +2187,8 @@ mod tests {
     #[test]
     fn receipt_can_reconstruct_tx_root_from_headers() {
         let signed_txs = vec![
-            receipt_tx(H256::from([7_u8; 32]), H256::from([0x70_u8; 32]), 1024),
-            receipt_tx(H256::from([8_u8; 32]), H256::from([0x80_u8; 32]), 2048),
+            receipt_tx(H256::from([7_u8; 32]), 1024),
+            receipt_tx(H256::from([8_u8; 32]), 2048),
         ];
         let sealed_tx_root = DataTransactionLedger::merklize_tx_root(1, &signed_txs)
             .unwrap()
@@ -2208,7 +2201,7 @@ mod tests {
 
     #[test]
     fn merklize_tx_root_rejects_zero_size() {
-        let tx = receipt_tx(H256::from([1; 32]), H256::zero(), 0);
+        let tx = receipt_tx(H256::from([1; 32]), 0);
         assert!(matches!(
             DataTransactionLedger::merklize_tx_root(0, &[tx]),
             Err(NotedError::ZeroSizeLeaf { leaf_index: 0 })

@@ -1450,7 +1450,6 @@ fn fixture_tx(id: u64, size: u64) -> DataTransactionHeader {
     let mut header = DataTransactionHeader::default();
     header.id = hid(id);
     header.data_tree_root = DataTreeRoot(hid(id.saturating_add(100_000)));
-    header.prefix_hash = hid(id.saturating_add(200_000));
     header.data_size = size;
     header
 }

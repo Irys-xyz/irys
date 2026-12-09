@@ -712,7 +712,6 @@ fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
     let mut header = DataTransactionHeader::default();
     header.data_tree_root = DataTreeRoot(root);
     header.data_size = data_size;
-    header.prefix_hash = H256::zero();
     let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
         header.ledger_id,
         std::slice::from_ref(&header),

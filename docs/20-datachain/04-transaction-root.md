@@ -20,22 +20,39 @@ SHA-256(
   || tx.id[32]
   || data_tree_root[32]
   || be64(data_size)
-  || prefix_hash[32]
   || be64(prefix_size)
   || u8(metadata_format)
 )
 ```
 
-The preimage is 118 bytes. The node hashes the preimage one time.
+The preimage is 86 bytes. The node hashes the preimage one time.
 `ledger_id` is the ledger entry that holds the leaf. Thus, the Submit leaf and
-the Publish leaf for one transaction are different. `prefix_hash` can leave
-the protocol in a later change. It stays in this preimage until that change.
+the Publish leaf for one transaction are different.
 
 The leaf identifies the transaction, the inclusion ledger, the data tree, the
 raw data size, and the prefix format. A receipt verifier can use block-header
 data only. The verifier does not need a transaction-header lookup. The
 verifier does not need a transaction-signature check. The gateway copies these
 leaf bytes without a change.
+
+## Prefix commitment decision
+
+The protocol removes `prefix_hash` from the data transaction header and from
+all values that come from the header. The prefix is `data[0..prefix_size]`.
+The data tree already commits to these bytes. The node did not check
+`prefix_hash` against the data. Thus, this field was a second commitment from
+the signer, and it could disagree with the data permanently.
+
+The transaction-root leaf binds `data_tree_root`, `data_size`, and
+`prefix_size`. A receipt can prove the prefix bytes with one segment range
+proof. The proof starts at offset 0 and uses the data commitment. The verifier
+only needs the receipt and the block header. It does not need a transaction
+header lookup, a transaction signature check, or a second prefix commitment.
+
+This change starts with a chain reset. The node does not migrate old headers.
+The node does not use a fork switch. The node does not accept headers that
+contain the removed field. Database schema V5 is not released, so the node
+changes the V5 formats in place.
 
 ## Tree and path
 
@@ -72,14 +89,11 @@ The V5 submodule record stores the inputs of one transaction-root leaf:
 - `tx_id`
 - `data_tree_root`
 - `data_size`
-- `prefix_hash`
 - `prefix_size`
 - `metadata_format`
 
-These fields use 117 bytes. The record does not store `data_commitment`,
-`tx_root`, the leaf value, `leaf_index`, or `leaf_count`. The node keeps
-`prefix_hash` in this record in one place. A later protocol change can remove
-it from the leaf and from this record.
+These fields use 85 bytes. The record does not store `data_commitment`,
+`tx_root`, the leaf value, `leaf_index`, or `leaf_count`.
 
 When the node reads a stored `tx_path`, it first checks the path format. The
 path length must be more than zero and must be a multiple of 40 bytes. The
@@ -113,7 +127,6 @@ The receipt has these fields:
 - `txId`: The base58 transaction ID.
 - `dataRoot`: The base58 data-tree root.
 - `dataSize`: The raw data size as a decimal JSON string.
-- `prefixHash`: The base58 SHA-256 prefix hash.
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
 - `txPath`: The base64url noted-tree proof.
@@ -142,9 +155,6 @@ The verifier does these steps in this order:
    use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
    `verify_segment_range` with `first_segment = 0`. Require the covered byte
    count to be at least `prefixSize`.
-5. If `prefixSize > 0`, require
-   `SHA-256(bytes[0..prefixSize]) == prefixHash`. If `prefixSize == 0`, do not
-   check `prefixHash`.
 
 The result contains all bound leaf fields, the proved ledger range, the prefix
 bytes, and all covered bytes.

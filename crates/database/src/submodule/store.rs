@@ -1816,7 +1816,6 @@ mod tests {
             tx_id,
             data_tree_root: data_root,
             data_size,
-            prefix_hash: H256::repeat_byte(0xA5),
             prefix_size: 7,
             metadata_format: 1,
         }

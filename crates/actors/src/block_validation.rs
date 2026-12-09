@@ -459,9 +459,8 @@ pub enum PreValidationError {
     #[error("zero-size data tx {txid} in ledger {ledger_id}")]
     ZeroSizeDataTx { ledger_id: u32, txid: H256 },
 
-    /// A data transaction's committed `prefix_size` exceeds its `data_size`. `prefix_hash`
-    /// commits to the first `prefix_size` data bytes, so `prefix_size > data_size` is a
-    /// structurally impossible claim and is rejected at consensus.
+    /// A data transaction's committed `prefix_size` exceeds its `data_size`.
+    /// A prefix cannot be longer than the data.
     #[error(
         "prefix_size {prefix_size} exceeds data_size {data_size} for data tx {txid} in ledger {ledger_id}"
     )]

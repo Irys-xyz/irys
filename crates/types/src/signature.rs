@@ -199,12 +199,10 @@ mod tests {
 
     // spellchecker:on
 
-    /// `prefix_size` and `prefix_hash` are normal (non-`#[rlp(skip)]`) header fields,
-    /// so they join the signed RLP preimage. Mutating either after signing must
-    /// invalidate the signature — this is what lets the signature (and, transitively,
-    /// the block's `tx_root`) authenticate them.
+    /// `prefix_size` is a normal header field, so it is in the signed RLP
+    /// preimage. A change after signing must invalidate the signature.
     #[test]
-    fn prefix_fields_are_covered_by_signature() -> eyre::Result<()> {
+    fn prefix_size_is_covered_by_signature() -> eyre::Result<()> {
         let testing_config = ConsensusConfig::testing();
         let irys_signer = IrysSigner {
             signer: SigningKey::from_slice(hex::decode(DEV_PRIVATE_KEY).unwrap().as_slice())
@@ -221,7 +219,6 @@ mod tests {
                 data_tree_root: DataTreeRoot(H256::from([3_u8; 32])),
                 data_size: 242,
                 prefix_size: 64,
-                prefix_hash: H256::from([7_u8; 32]),
                 term_fee: BoundedFee::from(99_u64),
                 perm_fee: Some(BoundedFee::from(98_u64)),
                 ledger_id: DataLedger::Publish.into(),
@@ -242,18 +239,7 @@ mod tests {
             "freshly signed tx must validate"
         );
 
-        // Mutate prefix_hash, keep the original signature → must no longer validate.
-        let mut tampered_hash = tx.clone();
-        tampered_hash.header.prefix_hash = H256::from([8_u8; 32]);
-        assert!(
-            !tampered_hash
-                .header
-                .signature
-                .validate_signature(tampered_hash.header.signature_hash(), addr),
-            "mutating prefix_hash must invalidate the signature"
-        );
-
-        // Mutate prefix_size, keep the original signature → must no longer validate.
+        // Keep the original signature and change the signed size.
         let mut tampered_size = tx;
         tampered_size.header.prefix_size = 65;
         assert!(
@@ -310,15 +296,11 @@ mod tests {
         // spellchecker:off
         // from the JS Client - `txSigningParity`.
         //
-        // REGENERATED for the `prefix_hash` softfork: adding the signed `prefix_hash`
-        // field (and renaming `header_size` -> `prefix_size`) changes the data-tx RLP
-        // signing preimage, so these data-tx parity goldens were regenerated from this
-        // node's signer. The JS client `txSigningParity` fixture MUST be updated to
-        // produce the same `prefix_size`/`prefix_hash` preimage before cross-impl
-        // parity holds again. (The commitment-tx goldens below are unaffected.)
-        const SIG_HEX: &str = "0x8c44a1584fc747b9e3507de0e5d6daecfe0936375509262e87daed629cf86f431ce09b227715918124e867b1df82f8d28c586d52d0d0226823ae075599d913bd1b";
+        // The data transaction fields define this signing vector. The client
+        // vector must use the same field order.
+        const SIG_HEX: &str = "0x2b80b5cb509d4a1b7cad4f68c44cc13b2e985c7101fe5a38668bcfeb1e79f01351e2c570ba367698228b52785b0375e3579d7a9ceef995116a25c565efa820281c";
         // Base58 encoding of the signature (for version=1 signing preimage)
-        const SIG_BS58: &str = "DNvrarFksNmyBeFoFBq6H2hape4cywqzdLTo2v2NpyjQ7GmhKjxfscKmEbDMHjm6zP6oAcCpR1TLP4DxZRJJ3Entr";
+        const SIG_BS58: &str = "4qfCDRG4yFjuFebpicpPk4baWjw7gtHWoBb9S3HRzLY942sQmwv216dGWPXABWN9s2n8hy1XiLNu1VmarHLDUe8VH";
         // spellchecker:on
 
         let testing_config = ConsensusConfig::testing();
@@ -338,7 +320,6 @@ mod tests {
                     data_tree_root: DataTreeRoot(H256::from([3_u8; 32])),
                     data_size: 242,
                     prefix_size: 0,
-                    prefix_hash: H256::zero(),
                     term_fee: BoundedFee::from(99_u64),
                     perm_fee: Some(BoundedFee::from(98_u64)),
                     ledger_id: DataLedger::Publish.into(),

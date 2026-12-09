@@ -11438,7 +11438,6 @@ mod tests {
             tx_id,
             data_tree_root,
             data_size,
-            prefix_hash: H256::repeat_byte(0xA5),
             prefix_size: 7,
             metadata_format: 1,
         }
@@ -11495,10 +11494,6 @@ mod tests {
             },
             TxLeafBinding {
                 metadata_format: 2,
-                ..binding
-            },
-            TxLeafBinding {
-                prefix_hash: H256::repeat_byte(5),
                 ..binding
             },
         ] {
@@ -16791,7 +16786,6 @@ mod tests {
 
     fn index_one(storage: &StorageModule, tx_index: u32) -> eyre::Result<()> {
         let data_root = H256::repeat_byte(4);
-        let prefix_hash = H256::repeat_byte(1);
         let chunk_size = storage.config.consensus.chunk_size;
         let chunks = storage.config.consensus.num_chunks_in_partition;
         let data_size = chunks * chunk_size;
@@ -16799,7 +16793,6 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 data_tree_root: DataTreeRoot(data_root),
                 data_size,
-                prefix_hash,
                 ..Default::default()
             },
             metadata: irys_types::DataTransactionMetadata::new(),
@@ -23881,12 +23874,10 @@ mod tests {
         let chunk_size = storage.config.consensus.chunk_size;
         let chunks = storage.config.consensus.num_chunks_in_partition;
         let data_size = chunks * chunk_size;
-        let prefix_hash = H256::zero();
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_tree_root: DataTreeRoot(data_root),
                 data_size,
-                prefix_hash,
                 ..Default::default()
             },
             metadata: irys_types::DataTransactionMetadata::new(),

@@ -5,7 +5,7 @@ use irys_api_client::{ApiClient as _, ApiClientExt as _, IrysApiClient};
 use irys_chain::IrysNodeCtx;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxReceiptError, hash_sha256, irys::IrysSigner,
+    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxReceiptError, irys::IrysSigner,
     verify_tx_receipt,
 };
 use std::time::Duration;
@@ -62,7 +62,6 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .collect();
     let mut tx = genesis.create_signed_data_tx(&user, data.clone()).await?;
     tx.header.prefix_size = 32;
-    tx.header.prefix_hash = irys_types::H256(hash_sha256(&data[..32]));
     tx.header.metadata_format = 1;
     tx = user.sign_transaction(tx)?;
     genesis.post_data_tx_raw(&tx.header).await;

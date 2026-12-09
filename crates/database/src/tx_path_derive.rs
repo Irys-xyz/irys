@@ -953,7 +953,6 @@ mod tests {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
         header.data_tree_root = DataTreeRoot(hid(n.saturating_add(100)));
-        header.prefix_hash = hid(n.saturating_add(200));
         header.data_size = size;
         header
     }

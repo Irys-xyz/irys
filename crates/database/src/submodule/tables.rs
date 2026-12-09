@@ -247,7 +247,7 @@ pub struct DataRootInfo {
 
 /// The inputs for the leaf in a stored noted `tx_path`.
 ///
-/// These fields are 117 bytes. The record does not store the leaf tag. A read adds
+/// These fields are 85 bytes. The record does not store the leaf tag. A read adds
 /// the tag and uses the node leaf function to build the 32-byte leaf value. It then
 /// compares that value with the leaf step in the stored path. This check binds the
 /// returned data-tree root to the path. It does not prove that the path opens against
@@ -262,8 +262,6 @@ pub struct TxLeafBinding {
     pub data_tree_root: H256,
     /// Raw transaction size.
     pub data_size: u64,
-    /// Hash of the transaction prefix bytes.
-    pub prefix_hash: H256,
     /// Size of the transaction prefix bytes.
     pub prefix_size: u64,
     /// Format of the transaction metadata.
@@ -278,7 +276,6 @@ impl TxLeafBinding {
             tx_id: header.id,
             data_tree_root: header.data_tree_root.0,
             data_size: header.data_size,
-            prefix_hash: header.prefix_hash,
             prefix_size: header.prefix_size,
             metadata_format: header.metadata_format,
         }
@@ -291,7 +288,6 @@ impl TxLeafBinding {
             self.tx_id,
             DataTreeRoot(self.data_tree_root),
             self.data_size,
-            self.prefix_hash,
             self.prefix_size,
             self.metadata_format,
         )
@@ -409,7 +405,6 @@ mod tests {
             tx_id: H256::repeat_byte(2),
             data_tree_root: H256::repeat_byte(3),
             data_size: 4,
-            prefix_hash: H256::repeat_byte(5),
             prefix_size: 6,
             metadata_format: 7,
         };
