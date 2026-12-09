@@ -1849,6 +1849,23 @@ fn fill_module_leaf_batch(
                         {
                             continue;
                         }
+                        if let Err(error) =
+                            crate::chunk_ingress_service::chunks::verify_anchored_chunk(
+                                &request.config.data_tree_geometry(),
+                                request.data_commitment,
+                                request.data_size,
+                                &body,
+                            )
+                        {
+                            warn!(
+                                ?error,
+                                ?request.data_commitment,
+                                tx_offset,
+                                partition_offset,
+                                "Skipping invalid durable body during ingress-proof sweep"
+                            );
+                            continue;
+                        }
                         roots.insert(
                             tx_offset,
                             generate_signer_chunk_root(
@@ -2238,7 +2255,15 @@ mod tests {
             Vec<Vec<u8>>,
         )> {
             let data_size = 63;
-            let data_tree_root = DataTreeRoot(H256::random());
+            let chunks = vec![vec![9_u8; 32], vec![9_u8; 31]];
+            let tree = irys_data_tree::DataTree::from_bytes(
+                self.service.config.data_tree_geometry(),
+                &chunks.concat(),
+            )?;
+            let data_tree_root = DataTreeRoot(H256(*tree.data_tree_root().as_bytes()));
+            let data_paths = (0..tree.chunk_count())
+                .map(|chunk_index| tree.chunk_proof(chunk_index))
+                .collect::<Result<Vec<_>, _>>()?;
             let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
                     data_tree_root,
@@ -2251,7 +2276,6 @@ mod tests {
                 tx_header.data_commitment(&self.service.config.data_tree_geometry());
             let (_, tx_paths) =
                 DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
-            let chunks = vec![vec![9_u8; 32], vec![9_u8; 31]];
             let local_address = self.service.config.irys_signer().address();
             let partition_chunks = self.service.config.consensus.num_chunks_in_partition;
             let mut modules = Vec::new();
@@ -2303,7 +2327,7 @@ mod tests {
                 module.write_data_chunk(&UnpackedChunk {
                     data_tree_root,
                     data_size,
-                    data_path: Base64(vec![u8::try_from(id)? + 1]),
+                    data_path: Base64(data_paths[id].clone()),
                     bytes: Base64(chunks[id].clone()),
                     tx_offset: TxChunkOffset::from(u32::try_from(id)?),
                 })?;
@@ -3194,6 +3218,65 @@ mod tests {
             )?,
             fixture.service.config.irys_signer().address(),
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn module_rebuild_skips_corrupt_durable_body() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached, modules, _) = fixture.seed_straddling_module_copy(9, true)?;
+        assert!(modules[0].write_chunk(
+            PartitionChunkOffset::from(9),
+            vec![0xA5; 32],
+            irys_domain::ChunkType::Data,
+        ));
+        modules[0].force_sync_pending_chunks()?;
+
+        let mut request = fixture.build_request(commitment, &cached, 0, 2);
+        request.modules = modules;
+        request.placements = vec![(9, 2)];
+        let mut roots = BTreeMap::new();
+        let mut body_chunks = 0;
+        fill_module_leaf_batch(&request, 0, 2, &mut roots, &mut body_chunks)?;
+        assert!(!roots.contains_key(&0));
+        assert!(roots.contains_key(&1));
+        assert_eq!(body_chunks, 1);
+        drop(request);
+
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(9, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+        assert!(!result.unattempted_runs);
+        assert_eq!(stats.failed, 1);
+        fixture.service.db.view_cache_eyre(|tx| {
+            assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 0);
+            assert!(
+                ingress_proofs_by_tx_signer(
+                    tx,
+                    commitment.0,
+                    fixture.service.config.irys_signer().address(),
+                )?
+                .is_empty()
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 

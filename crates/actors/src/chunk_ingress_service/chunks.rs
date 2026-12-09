@@ -1726,7 +1726,7 @@ impl CriticalChunkIngressError {
 
 /// Check `chunk` against an anchored `data_commitment` and the `data_size`
 /// it binds. Returns the chunk length. Every error is the sender's fault.
-fn verify_anchored_chunk(
+pub(crate) fn verify_anchored_chunk(
     geometry: &irys_types::data_tree::Geometry,
     data_commitment: DataCommitment,
     data_size: u64,
