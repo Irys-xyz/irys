@@ -555,6 +555,10 @@ fn assert_promoted_tx_proofs(
     Ok(())
 }
 
+/// Returns, per touched slot, the (signer, chunk_start, chunk_end) of each cached
+/// assignee proof that contains the slot range. The sweep re-anchors a held
+/// proof, which signs it again under a new id, so callers compare proofs by
+/// signer and range, not by id.
 async fn wait_for_cached_containing_assignee_proofs(
     network: &AssigneeProofNetwork,
     nodes: &[&IrysNodeTest<IrysNodeCtx>],
@@ -563,7 +567,7 @@ async fn wait_for_cached_containing_assignee_proofs(
     epoch_snapshot: &EpochSnapshot,
     minimum_signers_per_slot: usize,
     minimum_completed_slots: usize,
-) -> eyre::Result<Vec<BTreeSet<H256>>> {
+) -> eyre::Result<Vec<BTreeSet<(irys_types::IrysAddress, u32, u32)>>> {
     let chunk_count = network
         .config
         .consensus_config()
@@ -597,7 +601,7 @@ async fn wait_for_cached_containing_assignee_proofs(
                 }
             })
             .collect::<eyre::Result<Vec<_>>>()?;
-        let proof_ids_by_slot = slot_ranges
+        let proofs_by_slot = slot_ranges
             .iter()
             .map(|slot_range| {
                 let assignees = submit_slot_assignees(epoch_snapshot, slot_range.slot_index);
@@ -607,17 +611,21 @@ async fn wait_for_cached_containing_assignee_proofs(
                         (cached.proof.chunk_start <= slot_range.chunk_start
                             && cached.proof.chunk_end >= slot_range.chunk_end
                             && assignees.contains(&cached.address))
-                        .then_some(cached.proof.id())
+                        .then_some((
+                            cached.address,
+                            cached.proof.chunk_start,
+                            cached.proof.chunk_end,
+                        ))
                     })
                     .collect::<BTreeSet<_>>()
             })
             .collect::<Vec<_>>();
-        let completed_slots = proof_ids_by_slot
+        let completed_slots = proofs_by_slot
             .iter()
-            .filter(|proof_ids| proof_ids.len() >= minimum_signers_per_slot)
+            .filter(|proofs| proofs.len() >= minimum_signers_per_slot)
             .count();
         if completed_slots >= minimum_completed_slots {
-            return Ok(proof_ids_by_slot);
+            return Ok(proofs_by_slot);
         }
         if Instant::now() >= deadline {
             let mut node_proofs = Vec::new();
@@ -646,7 +654,7 @@ async fn wait_for_cached_containing_assignee_proofs(
                 ));
             }
             eyre::bail!(
-                "timed out waiting for {minimum_completed_slots} slot(s) with {minimum_signers_per_slot} containing assignee proof(s); proof ids by slot {proof_ids_by_slot:?}; node proofs {node_proofs:?}"
+                "timed out waiting for {minimum_completed_slots} slot(s) with {minimum_signers_per_slot} containing assignee proof(s); containing proofs by slot {proofs_by_slot:?}; node proofs {node_proofs:?}"
             );
         }
         sleep(Duration::from_millis(100)).await;
@@ -1229,7 +1237,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         .await;
     let old_epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
     let old_slot_ranges = touched_slot_ranges(old_submit_start_offset, 15, partition_chunks);
-    let mut common_proof_ids = BTreeSet::new();
+    let mut common_proofs = BTreeSet::new();
     for proof_signer in [
         network.genesis_node.cfg.signer(),
         network.first_peer_node.cfg.signer(),
@@ -1246,10 +1254,10 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             network.config.consensus_config().chain_id,
             common_parent.block_hash,
         )?;
-        common_proof_ids.insert(proof.id());
+        common_proofs.insert((proof_signer.address(), proof.chunk_start, proof.chunk_end));
         network.genesis_node.ingest_ingress_proof(proof).await?;
     }
-    let old_proof_ids_by_slot = wait_for_cached_containing_assignee_proofs(
+    let old_proofs_by_slot = wait_for_cached_containing_assignee_proofs(
         &network,
         &[&network.genesis_node, &network.second_peer_node],
         &target,
@@ -1259,16 +1267,16 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         old_slot_ranges.len(),
     )
     .await?;
-    let old_proof_ids = old_proof_ids_by_slot
+    let old_proofs = old_proofs_by_slot
         .iter()
         .flatten()
         .copied()
         .collect::<BTreeSet<_>>();
     assert!(
-        old_proof_ids_by_slot
+        old_proofs_by_slot
             .iter()
-            .all(|proof_ids| !proof_ids.is_disjoint(&common_proof_ids)),
-        "each losing-branch slot range must accept a common-ancestor proof; common={common_proof_ids:?}, old={old_proof_ids_by_slot:?}"
+            .all(|proofs| !proofs.is_disjoint(&common_proofs)),
+        "each losing-branch slot range must accept a common-ancestor proof; common={common_proofs:?}, old={old_proofs_by_slot:?}"
     );
     network.genesis_node.upload_chunks(&target).await?;
     let old_migration_block = network.genesis_node.mine_block().await?;
@@ -1457,7 +1465,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         .genesis_node
         .wait_for_promotion(&target.header.id, SECONDS_TO_WAIT)
         .await?;
-    let new_proof_ids_by_slot = wait_for_cached_containing_assignee_proofs(
+    let new_proofs_by_slot = wait_for_cached_containing_assignee_proofs(
         &network,
         &[
             &network.genesis_node,
@@ -1472,10 +1480,10 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     )
     .await?;
     assert!(
-        new_proof_ids_by_slot.iter().all(|proof_ids| {
-            !proof_ids.is_disjoint(&old_proof_ids) && !proof_ids.is_disjoint(&common_proof_ids)
+        new_proofs_by_slot.iter().all(|proofs| {
+            !proofs.is_disjoint(&old_proofs) && !proofs.is_disjoint(&common_proofs)
         }),
-        "each moved slot range must keep a containing proof that was already signed before the reorg"
+        "each moved slot range must keep a containing (signer, range) that was already proved before the reorg"
     );
     assert_promoted_tx_proofs(
         &network,
