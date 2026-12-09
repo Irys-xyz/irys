@@ -3,8 +3,11 @@
 Each data-ledger entry has a `tx_root`. The root commits to the ordered
 transactions in that ledger entry. An empty ledger has `tx_root = 0x00...00`.
 
-This format starts with a chain reset. The node does not migrate an old root.
-The node does not accept an old root after the reset.
+The node uses this format for every block, with no fork switch. This is safe
+because no existing block has a non-empty data ledger: mainnet has only
+commitment transactions, and validation keeps data ledgers empty while the
+Fission activation is pending. An empty ledger has the same zero root in the
+old and the new format, so existing blocks still validate.
 
 ## Leaf value
 
@@ -49,10 +52,10 @@ proof. The proof starts at offset 0 and uses the data commitment. The verifier
 only needs the receipt and the block header. It does not need a transaction
 header lookup, a transaction signature check, or a second prefix commitment.
 
-This change starts with a chain reset. The node does not migrate old headers.
-The node does not use a fork switch. The node does not accept headers that
-contain the removed field. Database schema V5 is not released, so the node
-changes the V5 formats in place.
+The node does not use a fork switch for this change, for the same reason as
+the leaf format: no existing block includes a data transaction. The node does
+not accept data transaction headers that contain the removed field. Database
+schema V5 is not released, so the node changes the V5 formats in place.
 
 ## Tree and path
 
