@@ -1,8 +1,8 @@
 use super::{ChunkIngressMessage, ChunkIngressServiceInner};
 use irys_database::DatabaseProvider;
+use irys_database::StoreOutcome;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
-use irys_database::{StoreOutcome, store_ingress_proof};
 use irys_database::{cached_data_root_by_commitment, complete_ingress_chunk_roots_in_range};
 use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::irys::IrysSigner;
@@ -587,7 +587,7 @@ impl ChunkIngressServiceInner {
                 .ingress_proof_anchor_expiry_depth,
         );
         let minimum_valid_anchor_height = latest_height.saturating_sub(anchor_expiry_depth);
-        let anchor_heights = super::chunks::precompute_ingress_proof_anchor_heights(
+        let store_outcome = super::chunks::store_ingress_proof_with_retry(
             &self.irys_db,
             ingress_proof.tx_id,
             address,
@@ -601,11 +601,7 @@ impl ChunkIngressServiceInner {
                     true,
                 )
             },
-        )
-        .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
-        let store_outcome = self
-            .irys_db
-            .update_cache_eyre(|rw_tx| {
+            |rw_tx, anchor_heights| {
                 irys_database::store_external_ingress_proof_checked(
                     rw_tx,
                     &ingress_proof,
@@ -616,15 +612,16 @@ impl ChunkIngressServiceInner {
                     anchor_expiry_depth / 2,
                     |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
                 )
-            })
-            .map_err(|e| {
-                tracing::error!(
-                    ingress_proof.data_commitment = ?data_commitment,
-                    "Failed to store ingress proof data root: {:?}",
-                    e
-                );
-                IngressProofError::DatabaseError(e.to_string())
-            })?;
+            },
+        )
+        .map_err(|e| {
+            tracing::error!(
+                ingress_proof.data_commitment = ?data_commitment,
+                "Failed to store ingress proof data root: {:?}",
+                e
+            );
+            IngressProofError::DatabaseError(e.to_string())
+        })?;
 
         if store_outcome == StoreOutcome::DroppedAsDuplicate {
             return Ok(true);
@@ -1076,7 +1073,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             irys_database::ingress_proofs_by_tx_signer(tx, proof.tx_id, signer.address())
         })
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    let anchor_heights = super::chunks::precompute_ingress_proof_anchor_heights(
+    let (_, anchor_heights) = super::chunks::precompute_ingress_proof_anchor_heights(
         db,
         proof.tx_id,
         signer.address(),
@@ -1103,15 +1100,25 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
     signer
         .sign_ingress_proof(&mut refreshed)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    let outcome = store_ingress_proof(
+    let outcome = super::chunks::store_ingress_proof_with_retry(
         db,
-        &refreshed,
-        &signer,
-        &geometry,
+        refreshed.tx_id,
+        signer.address(),
+        refreshed.anchor,
         Some(latest_height),
-        minimum,
-        margin,
-        |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+        |anchor| crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true),
+        |tx, anchor_heights| {
+            irys_database::store_ingress_proof_checked(
+                tx,
+                &refreshed,
+                &signer,
+                &geometry,
+                Some(latest_height),
+                minimum,
+                margin,
+                |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+            )
+        },
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {

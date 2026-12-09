@@ -12,7 +12,9 @@ use super::{ChunkIngressMessage, ChunkIngressSource};
 use irys_data_tree::{SizeError, VerifyError};
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::tables::{CachedChunksIndex, CachedDataRoots};
+use irys_database::tables::{
+    CachedChunksIndex, CachedDataRoots, IngressProofSubKey, IngressProofs,
+};
 use irys_domain::{BatchEnqueueItem, StorageModule, StorageModulesReadGuard, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
@@ -1876,10 +1878,8 @@ pub(crate) fn precompute_ingress_proof_anchor_heights(
     incoming_anchor: H256,
     incoming_anchor_height: Option<u64>,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-) -> eyre::Result<BTreeMap<H256, Option<u64>>> {
+) -> eyre::Result<(BTreeSet<H256>, BTreeMap<H256, Option<u64>>)> {
     // The cache view is intentionally separate from the later write transaction.
-    // A proof inserted after this view has no entry in the map, so the store
-    // treats its anchor as unknown and therefore not live.
     let stored_anchors = db.view_cache_eyre(|tx| {
         Ok(
             irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)?
@@ -1889,12 +1889,63 @@ pub(crate) fn precompute_ingress_proof_anchor_heights(
         )
     })?;
     let mut heights = BTreeMap::from([(incoming_anchor, incoming_anchor_height)]);
-    for anchor in stored_anchors {
+    for &anchor in &stored_anchors {
         if let std::collections::btree_map::Entry::Vacant(entry) = heights.entry(anchor) {
             entry.insert(anchor_height(anchor)?);
         }
     }
-    Ok(heights)
+    Ok((stored_anchors, heights))
+}
+
+const INGRESS_PROOF_STORE_RETRIES: usize = 3;
+
+pub(crate) fn store_ingress_proof_with_retry<T>(
+    db: &DatabaseProvider,
+    tx_id: H256,
+    address: irys_types::IrysAddress,
+    incoming_anchor: H256,
+    incoming_anchor_height: Option<u64>,
+    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+    mut store: impl FnMut(
+        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
+        &BTreeMap<H256, Option<u64>>,
+    ) -> eyre::Result<T>,
+) -> eyre::Result<T> {
+    for _ in 0..=INGRESS_PROOF_STORE_RETRIES {
+        let (stored_anchors, anchor_heights) = precompute_ingress_proof_anchor_heights(
+            db,
+            tx_id,
+            address,
+            incoming_anchor,
+            incoming_anchor_height,
+            &anchor_height,
+        )?;
+        let outcome = db.update_cache_eyre(|tx| {
+            // MDBX serializes writers, so a missing anchor was committed after the snapshot.
+            let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
+            let walker = cursor.walk_dup(
+                Some(tx_id),
+                Some(IngressProofSubKey {
+                    address,
+                    chunk_start: 0,
+                }),
+            )?;
+            for entry in walker {
+                let (_, compact) = entry?;
+                if compact.address != address {
+                    break;
+                }
+                if !stored_anchors.contains(&compact.proof.anchor) {
+                    return Ok(None);
+                }
+            }
+            store(tx, &anchor_heights).map(Some)
+        })?;
+        if let Some(outcome) = outcome {
+            return Ok(outcome);
+        }
+    }
+    eyre::bail!("ingress proof store raced with concurrent writes after 3 retries")
 }
 
 fn range_is_held(intervals: &[(u32, u32)], chunk_start: u32, chunk_end: u32) -> bool {
@@ -2256,26 +2307,26 @@ pub fn generate_ingress_proof(
         "generated ingress proof {} for data commitment {}",
         &proof.ingress_root, &data_commitment
     );
-    let anchor_heights = precompute_ingress_proof_anchor_heights(
+    let store_outcome = store_ingress_proof_with_retry(
         &db,
         tx_id,
         signer.address(),
         anchor,
         new_anchor_height,
         &anchor_height,
+        |rw_tx, anchor_heights| {
+            irys_database::store_ingress_proof_checked(
+                rw_tx,
+                &proof,
+                &signer,
+                &geometry,
+                new_anchor_height,
+                latest_height.saturating_sub(anchor_expiry_depth),
+                anchor_expiry_depth / 2,
+                |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
+            )
+        },
     )?;
-    let store_outcome = db.update_cache_eyre(|rw_tx| {
-        irys_database::store_ingress_proof_checked(
-            rw_tx,
-            &proof,
-            &signer,
-            &geometry,
-            new_anchor_height,
-            latest_height.saturating_sub(anchor_expiry_depth),
-            anchor_expiry_depth / 2,
-            |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
-        )
-    })?;
 
     Ok((proof, store_outcome))
 }
@@ -6695,7 +6746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_proof_row_without_precomputed_height_is_not_live() -> eyre::Result<()> {
+    async fn proof_stored_after_snapshot_is_kept() -> eyre::Result<()> {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("precomputed-anchor-height-race")
             .build();
@@ -6716,53 +6767,285 @@ mod tests {
                 .expect("cached root");
             Ok((cached.txid_set[0], cached.data_tree_root))
         })?;
-        let incoming_anchor = H256::random();
-        let anchor_heights = precompute_ingress_proof_anchor_heights(
-            &inner.irys_db,
-            tx_id,
-            address,
-            incoming_anchor,
-            Some(2),
-            |_| unreachable!("there are no stored rows in the initial view"),
-        )?;
-
-        let concurrent_anchor = H256::random();
-        let mut concurrent = IngressProof::default();
-        concurrent.tx_id = tx_id;
-        concurrent.data_tree_root = data_tree_root;
-        concurrent.data_size = 64;
-        concurrent.chunk_start = 1;
-        concurrent.chunk_end = 2;
-        concurrent.anchor = concurrent_anchor;
+        let mut trigger = IngressProof::default();
+        trigger.tx_id = tx_id;
+        trigger.data_tree_root = data_tree_root;
+        trigger.data_size = 64;
+        trigger.chunk_start = 1;
+        trigger.chunk_end = 2;
+        trigger.anchor = H256::repeat_byte(1);
         inner.irys_db.update_cache_eyre(|tx| {
             irys_database::store_external_ingress_proof_checked(
                 tx,
-                &concurrent,
-                address,
-                &inner.config.data_tree_geometry(),
-                Some(1),
-                0,
-                0,
-                |_| Ok(Some(1)),
-            )?;
-            Ok(())
-        })?;
-
-        let mut incoming = concurrent.clone();
-        incoming.anchor = incoming_anchor;
-        let outcome = inner.irys_db.update_cache_eyre(|tx| {
-            irys_database::store_external_ingress_proof_checked(
-                tx,
-                &incoming,
+                &trigger,
                 address,
                 &inner.config.data_tree_geometry(),
                 Some(2),
                 0,
                 0,
-                |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
-            )
+                |_| Ok(Some(2)),
+            )?;
+            Ok(())
         })?;
+
+        let mut wider = trigger.clone();
+        wider.chunk_start = 0;
+        wider.anchor = H256::repeat_byte(2);
+        let mut narrower = wider.clone();
+        narrower.chunk_end = 1;
+        narrower.anchor = H256::repeat_byte(3);
+        let inserted = std::cell::Cell::new(false);
+        let outcome = store_ingress_proof_with_retry(
+            &inner.irys_db,
+            tx_id,
+            address,
+            narrower.anchor,
+            Some(2),
+            |anchor| {
+                if !inserted.replace(true) {
+                    assert_eq!(anchor, trigger.anchor);
+                    assert_eq!(
+                        inner.irys_db.update_cache_eyre(|tx| {
+                            irys_database::store_external_ingress_proof_checked(
+                                tx,
+                                &wider,
+                                address,
+                                &inner.config.data_tree_geometry(),
+                                Some(2),
+                                0,
+                                0,
+                                |_| Ok(Some(2)),
+                            )
+                        })?,
+                        irys_database::StoreOutcome::Replaced
+                    );
+                }
+                Ok(Some(2))
+            },
+            |tx, anchor_heights| {
+                irys_database::store_external_ingress_proof_checked(
+                    tx,
+                    &narrower,
+                    address,
+                    &inner.config.data_tree_geometry(),
+                    Some(2),
+                    0,
+                    0,
+                    |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+                )
+            },
+        )?;
+        assert_eq!(outcome, irys_database::StoreOutcome::DroppedAsDuplicate);
+        let stored = inner
+            .irys_db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address))?;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].proof, wider);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cap_retry_does_not_evict_proof_stored_after_snapshot() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("precomputed-anchor-height-cap-race")
+            .build();
+        let (inner, _, data_commitment) = hot_generation_promotion_fixture(
+            &tmp,
+            false,
+            false,
+            1,
+            &[],
+            DataTreeRoot(H256::random()),
+            320,
+            &[],
+        )?;
+        let address = inner.config.irys_signer().address();
+        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+            let cached = tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("cached root");
+            Ok((cached.txid_set[0], cached.data_tree_root))
+        })?;
+        let make_proof = |chunk_start: u32, anchor_byte: u8| {
+            let mut proof = IngressProof::default();
+            proof.tx_id = tx_id;
+            proof.data_tree_root = data_tree_root;
+            proof.data_size = 320;
+            proof.chunk_start = chunk_start;
+            proof.chunk_end = chunk_start + 1;
+            proof.anchor = H256::repeat_byte(anchor_byte);
+            proof
+        };
+        for index in 0..7_u8 {
+            let proof = make_proof(u32::from(index), index + 1);
+            inner.irys_db.update_cache_eyre(|tx| {
+                irys_database::store_external_ingress_proof_checked(
+                    tx,
+                    &proof,
+                    address,
+                    &inner.config.data_tree_geometry(),
+                    Some(101),
+                    50,
+                    0,
+                    |_| Ok(Some(101)),
+                )?;
+                Ok(())
+            })?;
+        }
+
+        let late = make_proof(7, 8);
+        let incoming = make_proof(8, 9);
+        let inserted = std::cell::Cell::new(false);
+        let outcome = store_ingress_proof_with_retry(
+            &inner.irys_db,
+            tx_id,
+            address,
+            incoming.anchor,
+            Some(100),
+            |anchor| {
+                if !inserted.replace(true) {
+                    inner.irys_db.update_cache_eyre(|tx| {
+                        irys_database::store_external_ingress_proof_checked(
+                            tx,
+                            &late,
+                            address,
+                            &inner.config.data_tree_geometry(),
+                            Some(100),
+                            50,
+                            0,
+                            |_| Ok(Some(101)),
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                Ok(Some(if anchor == late.anchor { 100 } else { 101 }))
+            },
+            |tx, anchor_heights| {
+                irys_database::store_external_ingress_proof_checked(
+                    tx,
+                    &incoming,
+                    address,
+                    &inner.config.data_tree_geometry(),
+                    Some(100),
+                    50,
+                    0,
+                    |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+                )
+            },
+        )?;
+        assert_eq!(outcome, irys_database::StoreOutcome::RejectedOverLimit);
+        let stored = inner
+            .irys_db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address))?;
+        assert_eq!(stored.len(), 8);
+        assert!(stored.iter().any(|stored| stored.proof == late));
+        assert!(stored.iter().all(|stored| stored.proof != incoming));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn looked_up_unknown_anchor_is_still_replaced() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("precomputed-unknown-anchor")
+            .build();
+        let (inner, _, data_commitment) = hot_generation_promotion_fixture(
+            &tmp,
+            false,
+            false,
+            1,
+            &[],
+            DataTreeRoot(H256::random()),
+            64,
+            &[],
+        )?;
+        let address = inner.config.irys_signer().address();
+        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+            let cached = tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("cached root");
+            Ok((cached.txid_set[0], cached.data_tree_root))
+        })?;
+        let mut unknown = IngressProof::default();
+        unknown.tx_id = tx_id;
+        unknown.data_tree_root = data_tree_root;
+        unknown.data_size = 64;
+        unknown.chunk_end = 1;
+        unknown.anchor = H256::repeat_byte(1);
+        inner.irys_db.update_cache_eyre(|tx| {
+            irys_database::store_external_ingress_proof_checked(
+                tx,
+                &unknown,
+                address,
+                &inner.config.data_tree_geometry(),
+                None,
+                0,
+                0,
+                |_| Ok(None),
+            )?;
+            Ok(())
+        })?;
+        let mut incoming = unknown.clone();
+        incoming.chunk_end = 1;
+        incoming.anchor = H256::repeat_byte(2);
+        let mut late = incoming.clone();
+        late.chunk_start = 1;
+        late.chunk_end = 2;
+        late.anchor = H256::repeat_byte(3);
+        let inserted = std::cell::Cell::new(false);
+        let late_looked_up = std::cell::Cell::new(false);
+        let outcome = store_ingress_proof_with_retry(
+            &inner.irys_db,
+            tx_id,
+            address,
+            incoming.anchor,
+            Some(2),
+            |anchor| {
+                if anchor == late.anchor {
+                    late_looked_up.set(true);
+                    return Ok(Some(2));
+                }
+                assert_eq!(anchor, unknown.anchor);
+                if !inserted.replace(true) {
+                    inner.irys_db.update_cache_eyre(|tx| {
+                        irys_database::store_external_ingress_proof_checked(
+                            tx,
+                            &late,
+                            address,
+                            &inner.config.data_tree_geometry(),
+                            Some(2),
+                            0,
+                            0,
+                            |_| Ok(None),
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                Ok(None)
+            },
+            |tx, anchor_heights| {
+                irys_database::store_external_ingress_proof_checked(
+                    tx,
+                    &incoming,
+                    address,
+                    &inner.config.data_tree_geometry(),
+                    Some(2),
+                    0,
+                    0,
+                    |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+                )
+            },
+        )?;
         assert_eq!(outcome, irys_database::StoreOutcome::Replaced);
+        assert!(
+            late_looked_up.get(),
+            "the post-snapshot row must be retried"
+        );
+        let stored = inner
+            .irys_db
+            .view_cache_eyre(|tx| irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address))?;
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().any(|stored| stored.proof == incoming));
+        assert!(stored.iter().any(|stored| stored.proof == late));
         Ok(())
     }
 

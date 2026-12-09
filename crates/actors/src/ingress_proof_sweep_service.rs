@@ -1512,34 +1512,33 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             .mempool
             .ingress_proof_anchor_expiry_depth,
     );
-    let anchor_heights =
-        crate::chunk_ingress_service::chunks::precompute_ingress_proof_anchor_heights(
-            &request.db,
-            request.tx_id,
-            signer.address(),
-            proof.anchor,
-            Some(readiness.height),
-            |anchor| {
-                crate::anchor_validation::get_anchor_height(
-                    &request.block_tree,
-                    &request.db,
-                    anchor,
-                    true,
-                )
-            },
-        )?;
-    let outcome = request.db.update_cache_eyre(|tx| {
-        irys_database::store_ingress_proof_checked(
-            tx,
-            &proof,
-            &signer,
-            &request.config.data_tree_geometry(),
-            Some(readiness.height),
-            readiness.height.saturating_sub(expiry),
-            expiry / 2,
-            |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
-        )
-    })?;
+    let outcome = crate::chunk_ingress_service::chunks::store_ingress_proof_with_retry(
+        &request.db,
+        request.tx_id,
+        signer.address(),
+        proof.anchor,
+        Some(readiness.height),
+        |anchor| {
+            crate::anchor_validation::get_anchor_height(
+                &request.block_tree,
+                &request.db,
+                anchor,
+                true,
+            )
+        },
+        |tx, anchor_heights| {
+            irys_database::store_ingress_proof_checked(
+                tx,
+                &proof,
+                &signer,
+                &request.config.data_tree_geometry(),
+                Some(readiness.height),
+                readiness.height.saturating_sub(expiry),
+                expiry / 2,
+                |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
+            )
+        },
+    )?;
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
         gossip_ingress_proof(
             &request.gossip,
