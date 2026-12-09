@@ -1535,14 +1535,16 @@ fn cmd_analyze(
                             avg_rss_str
                         );
                     }
-                    if let (Some(host_avg), Some(saturated_ms)) =
-                        (r.stats.avg_host_avg_cpu, r.stats.avg_host_saturated_ms)
-                    {
+                    if let (Some(host_avg), Some(saturated_ms), Some(saturated_fraction)) = (
+                        r.stats.avg_host_avg_cpu,
+                        r.stats.avg_host_saturated_ms,
+                        r.stats.host_saturated_fraction,
+                    ) {
                         println!(
                             "│  Host:    avg busy: {:.0}% | saturated: {:.1}s ({:.0}% of runtime)",
                             host_avg * 100.0,
                             saturated_ms as f64 / 1000.0,
-                            saturated_ms as f64 * 100.0 / r.stats.avg_duration_ms.max(1) as f64,
+                            saturated_fraction * 100.0,
                         );
                     }
 
