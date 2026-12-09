@@ -3344,6 +3344,7 @@ impl StorageModule {
         ))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn assign_partition(
         &self,
         partition_assignment: PartitionAssignment,
@@ -3378,6 +3379,7 @@ impl StorageModule {
     /// records `assignment`'s hash, ledger, slot and packing (open refuses
     /// submodule files that disagree); no file is rewritten. Returns whether
     /// the assignment was installed.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn adopt_recorded(&self, assignment: PartitionAssignment) -> bool {
         let mut placement = self.placement.write().unwrap();
         if placement.assignment.is_some() {
@@ -3400,6 +3402,7 @@ impl StorageModule {
     ///
     /// Writes `packing_params.toml` with `partition_hash = None`, `ledger = None`,
     /// `slot = None`, and updates `last_updated_height`. In-memory assignment is set to `None`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn clear_assignment(&self, update_height: u64) -> eyre::Result<()> {
         let mut placement = self.placement.write().unwrap();
         self.store_assignment(&mut placement, None, update_height, true)
@@ -4600,6 +4603,7 @@ impl StorageModule {
     /// assignment changes must use [`Self::reset_with_assignment`], which
     /// stores the new assignment before it releases the assignment lock.
     /// After `reset` alone, the previous assignment is still visible.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn reset(&self) -> eyre::Result<Interval<PartitionChunkOffset>> {
         self.wipe_for_reset(true)
     }
@@ -4608,6 +4612,7 @@ impl StorageModule {
     /// store an assignment: the marker stays until that store succeeds, so a
     /// failed store leaves the wipe unfinished and a later matching assignment
     /// can pack it.
+    #[cfg(any(test, feature = "test-utils"))]
     fn wipe_for_reset(&self, drop_marker: bool) -> eyre::Result<Interval<PartitionChunkOffset>> {
         // Assignment before sync. `reset_in_sync` already holds the assignment
         // lock and then takes sync; taking sync first here would deadlock
@@ -4768,6 +4773,7 @@ impl StorageModule {
     /// `next` of `None` clears the assignment. A failed reset leaves the
     /// previous assignment in place. A wipe that commits and then fails to
     /// store `next` leaves the marker set, so the span can still be packed.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn reset_with_assignment(
         &self,
         next: Option<PartitionAssignment>,
