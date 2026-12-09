@@ -186,6 +186,11 @@ required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. `length` is optional. It is the minimum number of data bytes
 to prove from offset 0. Its default is the transaction `prefixSize`.
 
+The receipt verifier needs the signed block header. A version 1 header must
+contain its signed PoA chunk. A version 2 header can have `poa.chunk` set to
+`null`. The version 2 signing preimage contains `chunkHash`, but it does not
+contain `poa.chunk`. Block validation binds the chunk bytes to this hash.
+
 `length` must be at least `prefixSize` and at most `dataSize`. It must not be
 larger than 16,777,216 bytes. This is 64 protocol chunks and matches the
 internal chunk-span limit. A segment range proof covers complete 4 KiB

@@ -7,9 +7,11 @@
 use std::sync::Arc;
 
 use irys_types::{
+    ConsensusConfig, VersionDiscriminant as _,
     commitment_common::CommitmentTransaction,
     gossip,
     ingress::IngressProof,
+    irys::IrysSigner,
     serialization::H256List,
     transaction::{
         DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
@@ -101,6 +103,26 @@ fn test_block_header_roundtrip() {
     let deserialized: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
     let roundtrip: irys_types::IrysBlockHeader = deserialized.into();
     assert_eq!(canonical, roundtrip);
+}
+
+#[test]
+fn test_signed_version_2_block_header_roundtrip() {
+    let inner = match canonical_block_header() {
+        irys_types::IrysBlockHeader::V1(inner) => inner,
+        irys_types::IrysBlockHeader::V2(_) => unreachable!("the version 1 fixture changed"),
+    };
+    let mut canonical = irys_types::IrysBlockHeader::V2(inner);
+    let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+    signer.sign_block_header(&mut canonical).unwrap();
+
+    let wire_type: wire::IrysBlockHeader = canonical.clone().into();
+    let wire_json = serde_json::to_string(&wire_type).unwrap();
+    let deserialized: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
+    let roundtrip: irys_types::IrysBlockHeader = deserialized.into();
+
+    assert_eq!(roundtrip.version(), 2);
+    assert!(roundtrip.is_signature_valid());
+    assert_eq!(roundtrip, canonical);
 }
 
 // =============================================================================
@@ -206,12 +228,12 @@ fn test_poa_data_all_none_fields() {
 
 #[test]
 fn test_block_header_empty_ledgers() {
-    let irys_types::IrysBlockHeader::V1(mut header) = canonical_block_header();
+    let mut canonical = canonical_block_header();
+    let header = &mut *canonical;
     header.system_ledgers = vec![];
     header.data_ledgers = vec![];
     header.vdf_limiter_info.last_step_checkpoints = H256List(vec![]);
     header.vdf_limiter_info.steps = H256List(vec![]);
-    let canonical = irys_types::IrysBlockHeader::V1(header);
 
     let wire_type: wire::IrysBlockHeader = canonical.into();
 

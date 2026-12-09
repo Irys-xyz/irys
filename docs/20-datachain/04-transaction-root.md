@@ -120,6 +120,22 @@ A `TxReceipt` proves that one data transaction is in one data ledger of one
 block. The verifier needs the receipt and the block header. It does not need a
 transaction header. It does not check a transaction signature.
 
+The block signature covers the RLP signing preimage of the header. The header
+version selects this preimage. A version 1 preimage contains `PoaData.chunk`
+and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
+contains `chunk_hash`, which is `SHA-256(poa.chunk)`. Block validation must
+check that the chunk has this hash before it uses the chunk.
+
+Fission activates this change on each branch. The activation block E uses
+version 1. Each child of E and each later block uses version 2. Validation gets
+this state from the parent block's epoch snapshot. Block production uses the
+same state.
+
+Version 2 removes 256 KiB from the signing preimage. The block hash is
+`keccak(signature)`. A receipt for a version 2 header does not need the PoA
+chunk. It can use a header with `poa.chunk = None`. A receipt for a version 1
+header needs the signed PoA chunk.
+
 The receipt has these fields:
 
 - `blockHash`: The base58 block hash.

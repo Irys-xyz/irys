@@ -2,7 +2,10 @@
 //!
 //! A receipt binds one data transaction to one block data ledger. Verification
 //! uses only the receipt and the signed block header. The caller must also make
-//! sure that the header is on a chain that the caller trusts.
+//! sure that the header is on a chain that the caller trusts. The verifier does
+//! not need the PoA chunk data after it authenticates the header. A version 1
+//! header must contain its signed PoA chunk. A version 2 header can have
+//! `poa.chunk = None`.
 
 use crate::{Base64, DataTransactionLedger, DataTreeRoot, H256, IrysBlockHeader, string_u64};
 use irys_data_tree::{
@@ -90,7 +93,9 @@ pub enum TxReceiptError {
 ///
 /// This function does no I/O. The caller must make sure that `block_header` is
 /// on a chain that the caller trusts. Signature verification does not prove
-/// chain membership.
+/// chain membership. A version 1 header must contain its signed PoA chunk. A
+/// version 2 header can have `poa.chunk = None` because its signing preimage
+/// does not contain the chunk.
 pub fn verify_tx_receipt(
     receipt: &TxReceipt,
     block_header: &IrysBlockHeader,
@@ -294,6 +299,34 @@ mod tests {
             fixture.data[..TX_RECEIPT_GEOMETRY.segment_size() as usize]
         );
         assert_eq!(verified.metadata_format, 1);
+    }
+
+    #[test]
+    fn version_2_receipt_verifies_without_poa_chunk() {
+        let mut fixture = fixture(32);
+        let inner = match fixture.header.clone() {
+            IrysBlockHeader::V1(inner) => inner,
+            IrysBlockHeader::V2(_) => unreachable!("the receipt fixture changed"),
+        };
+        let mut header = IrysBlockHeader::V2(inner);
+        resign(&fixture, &mut header);
+        fixture.receipt.block_hash = header.block_hash();
+        header.poa.chunk = None;
+
+        let verified = verify_tx_receipt(&fixture.receipt, &header).unwrap();
+        assert_eq!(verified.block_hash, fixture.receipt.block_hash);
+    }
+
+    #[test]
+    fn version_1_receipt_needs_signed_poa_chunk() {
+        let fixture = fixture(32);
+        let mut header = fixture.header.clone();
+        header.poa.chunk = None;
+
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &header),
+            Err(TxReceiptError::InvalidBlockSignature)
+        );
     }
 
     #[test]

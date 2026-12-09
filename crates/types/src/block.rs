@@ -188,6 +188,8 @@ impl VDFLimiterInfo {
 pub enum IrysBlockHeader {
     #[integer_tagged(version = 1)]
     V1(IrysBlockHeaderV1),
+    #[integer_tagged(version = 2)]
+    V2(IrysBlockHeaderV1),
 }
 
 impl Default for IrysBlockHeader {
@@ -200,6 +202,7 @@ impl VersionDiscriminant for IrysBlockHeader {
     fn version(&self) -> u8 {
         match self {
             Self::V1(_) => 1,
+            Self::V2(_) => 2,
         }
     }
 }
@@ -209,7 +212,7 @@ impl Deref for IrysBlockHeader {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::V1(v1) => v1,
+            Self::V1(inner) | Self::V2(inner) => inner,
         }
     }
 }
@@ -217,7 +220,7 @@ impl Deref for IrysBlockHeader {
 impl DerefMut for IrysBlockHeader {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            Self::V1(v1) => v1,
+            Self::V1(inner) | Self::V2(inner) => inner,
         }
     }
 }
@@ -229,6 +232,7 @@ impl Compact for IrysBlockHeader {
     {
         match self {
             Self::V1(inner) => compact_with_discriminant(1, inner, buf),
+            Self::V2(inner) => compact_with_discriminant(2, inner, buf),
         }
     }
 
@@ -239,6 +243,10 @@ impl Compact for IrysBlockHeader {
                 let (inner, rest2) = IrysBlockHeaderV1::from_compact(rest, rest.len());
                 (Self::V1(inner), rest2)
             }
+            2 => {
+                let (inner, rest2) = IrysBlockHeaderV1::from_compact(rest, rest.len());
+                (Self::V2(inner), rest2)
+            }
             other => panic!("{:?}", VersioningError::UnsupportedVersion(other)),
         }
     }
@@ -246,17 +254,13 @@ impl Compact for IrysBlockHeader {
 
 impl Signable for IrysBlockHeader {
     fn encode_for_signing(&self, out: &mut dyn bytes::BufMut) {
-        self.encode(out);
+        self.encode_signing_preimage(out);
     }
 }
 
 impl alloy_rlp::Encodable for IrysBlockHeader {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
-        let mut buf = Vec::new();
-        match self {
-            Self::V1(inner) => inner.encode(&mut buf),
-        }
-        encode_rlp_version(buf, self.version(), out);
+        self.encode_signing_preimage(out);
     }
 }
 
@@ -270,12 +274,31 @@ impl alloy_rlp::Decodable for IrysBlockHeader {
                 let inner = IrysBlockHeaderV1::decode(buf)?;
                 Ok(Self::V1(inner))
             }
+            2 => {
+                let inner = IrysBlockHeaderV2SigningFields::decode(buf)?;
+                Ok(Self::V2(inner.into()))
+            }
             _ => Err(alloy_rlp::Error::Custom("Unsupported version")),
         }
     }
 }
 
 impl IrysBlockHeader {
+    /// Write the signing preimage for this header version.
+    ///
+    /// Version 1 must keep its original encoding because deployed blocks sign
+    /// the PoA chunk bytes. Version 2 does not put the chunk bytes in the
+    /// preimage. Keep the version 2 rule here because a later version 2 rule
+    /// will replace this preimage with a signing commitment.
+    fn encode_signing_preimage(&self, out: &mut dyn bytes::BufMut) {
+        let mut inner = Vec::new();
+        match self {
+            Self::V1(header) => header.encode(&mut inner),
+            Self::V2(header) => IrysBlockHeaderV2SigningFields::from(header).encode(&mut inner),
+        }
+        encode_rlp_version(inner, self.version(), out);
+    }
+
     /// Create a new mock header wrapped in the versioned wrapper
     pub fn new_mock_header() -> Self {
         Self::V1(IrysBlockHeaderV1::new_mock_header())
@@ -293,20 +316,17 @@ impl IrysBlockHeader {
 
     /// Validate the block signature
     pub fn is_signature_valid(&self) -> bool {
-        match self {
-            Self::V1(inner) => {
-                // First, verify the signature is valid for the data
-                let signature_valid = inner
-                    .signature
-                    .validate_signature(self.signature_hash(), inner.miner_address);
+        let inner = self.deref();
+        // First, verify the signature is valid for the data.
+        let signature_valid = inner
+            .signature
+            .validate_signature(self.signature_hash(), inner.miner_address);
 
-                // Second, verify the block_hash matches the hash of the signature
-                let expected_block_hash = H256::from(keccak256(inner.signature.as_bytes()).0);
-                let block_hash_valid = inner.block_hash == expected_block_hash;
+        // Second, verify the block_hash matches the hash of the signature.
+        let expected_block_hash = H256::from(keccak256(inner.signature.as_bytes()).0);
+        let block_hash_valid = inner.block_hash == expected_block_hash;
 
-                signature_valid && block_hash_valid
-            }
-        }
+        signature_valid && block_hash_valid
     }
 
     /// Get the chunk hash (convenience method)
@@ -474,7 +494,12 @@ pub struct IrysBlockHeaderV1 {
     /// The block hash of the last epoch block
     pub last_epoch_hash: H256,
 
-    /// `SHA-256` hash of the PoA chunk (unencoded) bytes.
+    /// `SHA-256` hash of the PoA chunk bytes before encoding.
+    ///
+    /// A version 1 block signs this hash and the PoA chunk bytes. A version 2
+    /// block signs this hash but does not sign the PoA chunk bytes. Block
+    /// validation must check the chunk against this hash before it uses the
+    /// chunk.
     pub chunk_hash: H256,
 
     // Previous block identifier.
@@ -524,6 +549,97 @@ pub struct IrysBlockHeaderV1 {
 
     /// Treasury balance tracking
     pub treasury: U256,
+}
+
+/// The version 2 signing fields.
+///
+/// This type is not a block header format. It only defines the version 2 RLP
+/// signing preimage. It omits the block hash, signature, and PoA chunk bytes.
+#[derive(RlpEncodable, RlpDecodable)]
+#[rlp(trailing)]
+struct IrysBlockHeaderV2SigningFields {
+    height: u64,
+    diff: U256,
+    cumulative_diff: U256,
+    solution_hash: H256,
+    last_diff_timestamp: UnixTimestampMs,
+    previous_solution_hash: H256,
+    last_epoch_hash: H256,
+    chunk_hash: H256,
+    previous_block_hash: H256,
+    previous_cumulative_diff: U256,
+    poa: PoaDataV2SigningFields,
+    reward_address: IrysAddress,
+    reward_amount: U256,
+    miner_address: IrysAddress,
+    timestamp: UnixTimestampMs,
+    system_ledgers: Vec<SystemTransactionLedger>,
+    data_ledgers: Vec<DataTransactionLedger>,
+    evm_block_hash: B256,
+    vdf_limiter_info: VDFLimiterInfo,
+    oracle_irys_price: IrysTokenPrice,
+    ema_irys_price: IrysTokenPrice,
+    treasury: U256,
+}
+
+impl From<&IrysBlockHeaderV1> for IrysBlockHeaderV2SigningFields {
+    fn from(header: &IrysBlockHeaderV1) -> Self {
+        Self {
+            height: header.height,
+            diff: header.diff,
+            cumulative_diff: header.cumulative_diff,
+            solution_hash: header.solution_hash,
+            last_diff_timestamp: header.last_diff_timestamp,
+            previous_solution_hash: header.previous_solution_hash,
+            last_epoch_hash: header.last_epoch_hash,
+            chunk_hash: header.chunk_hash,
+            previous_block_hash: header.previous_block_hash,
+            previous_cumulative_diff: header.previous_cumulative_diff,
+            poa: (&header.poa).into(),
+            reward_address: header.reward_address,
+            reward_amount: header.reward_amount,
+            miner_address: header.miner_address,
+            timestamp: header.timestamp,
+            system_ledgers: header.system_ledgers.clone(),
+            data_ledgers: header.data_ledgers.clone(),
+            evm_block_hash: header.evm_block_hash,
+            vdf_limiter_info: header.vdf_limiter_info.clone(),
+            oracle_irys_price: header.oracle_irys_price,
+            ema_irys_price: header.ema_irys_price,
+            treasury: header.treasury,
+        }
+    }
+}
+
+impl From<IrysBlockHeaderV2SigningFields> for IrysBlockHeaderV1 {
+    fn from(header: IrysBlockHeaderV2SigningFields) -> Self {
+        Self {
+            block_hash: BlockHash::zero(),
+            signature: IrysSignature::default(),
+            height: header.height,
+            diff: header.diff,
+            cumulative_diff: header.cumulative_diff,
+            solution_hash: header.solution_hash,
+            last_diff_timestamp: header.last_diff_timestamp,
+            previous_solution_hash: header.previous_solution_hash,
+            last_epoch_hash: header.last_epoch_hash,
+            chunk_hash: header.chunk_hash,
+            previous_block_hash: header.previous_block_hash,
+            previous_cumulative_diff: header.previous_cumulative_diff,
+            poa: header.poa.into(),
+            reward_address: header.reward_address,
+            reward_amount: header.reward_amount,
+            miner_address: header.miner_address,
+            timestamp: header.timestamp,
+            system_ledgers: header.system_ledgers,
+            data_ledgers: header.data_ledgers,
+            evm_block_hash: header.evm_block_hash,
+            vdf_limiter_info: header.vdf_limiter_info,
+            oracle_irys_price: header.oracle_irys_price,
+            ema_irys_price: header.ema_irys_price,
+            treasury: header.treasury,
+        }
+    }
 }
 
 pub type IrysTokenPrice = Amount<(IrysPrice, Usd)>;
@@ -604,10 +720,48 @@ impl IrysBlockHeaderV1 {
 pub struct PoaData {
     pub partition_chunk_offset: u32,
     pub partition_hash: PartitionHash,
+    /// The PoA chunk bytes. A version 1 block signs these bytes. A version 2
+    /// block signs only `IrysBlockHeaderV1::chunk_hash` for these bytes.
     pub chunk: Option<Base64>,
     pub ledger_id: Option<u32>,
     pub tx_path: Option<Base64>,
     pub data_path: Option<Base64>,
+}
+
+/// The PoA fields in the version 2 signing preimage.
+#[derive(RlpEncodable, RlpDecodable)]
+#[rlp(trailing)]
+struct PoaDataV2SigningFields {
+    partition_chunk_offset: u32,
+    partition_hash: PartitionHash,
+    ledger_id: Option<u32>,
+    tx_path: Option<Base64>,
+    data_path: Option<Base64>,
+}
+
+impl From<&PoaData> for PoaDataV2SigningFields {
+    fn from(poa: &PoaData) -> Self {
+        Self {
+            partition_chunk_offset: poa.partition_chunk_offset,
+            partition_hash: poa.partition_hash,
+            ledger_id: poa.ledger_id,
+            tx_path: poa.tx_path.clone(),
+            data_path: poa.data_path.clone(),
+        }
+    }
+}
+
+impl From<PoaDataV2SigningFields> for PoaData {
+    fn from(poa: PoaDataV2SigningFields) -> Self {
+        Self {
+            partition_chunk_offset: poa.partition_chunk_offset,
+            partition_hash: poa.partition_hash,
+            chunk: None,
+            ledger_id: poa.ledger_id,
+            tx_path: poa.tx_path,
+            data_path: poa.data_path,
+        }
+    }
 }
 
 impl PoaData {
@@ -1641,8 +1795,7 @@ mod tests {
     use zerocopy::IntoBytes as _;
 
     #[test]
-    fn test_poa_data_rlp_round_trip() {
-        // setup
+    fn poa_data_rlp_round_trip_includes_chunk() {
         let data = PoaData {
             partition_chunk_offset: 321,
             partition_hash: H256::random(),
@@ -1652,13 +1805,15 @@ mod tests {
             data_path: Some(Base64(vec![13; 16])),
         };
 
-        // action
         let mut buffer = vec![];
         data.encode(&mut buffer);
-        let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
 
-        // Assert
-        assert_eq!(data, decoded);
+        let decoded: PoaData = Decodable::decode(&mut buffer.as_slice()).unwrap();
+        assert_eq!(decoded, data);
+
+        let mut canonical = vec![];
+        decoded.encode(&mut canonical);
+        assert_eq!(canonical, buffer);
     }
 
     #[test]
@@ -1766,20 +1921,171 @@ mod tests {
     }
 
     #[test]
-    fn test_irys_block_header_rlp_round_trip() {
-        // setup
+    fn test_irys_block_header_signing_rlp_round_trip() {
         let mut data = mock_header();
 
-        // action
         let mut buffer = vec![];
         Encodable::encode(&data, &mut buffer);
         let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
 
-        // Assert
-        // (the following fields just get zeroed out once encoded)
+        // The RLP is the signing preimage. These fields are not in it.
         data.block_hash = H256::zero();
         data.signature = IrysSignature::new(Signature::try_from([0_u8; 65].as_slice()).unwrap());
         assert_eq!(data, decoded);
+    }
+
+    #[test]
+    fn version_1_signature_hash_includes_poa_chunk() {
+        let header = IrysBlockHeader::V1(mock_header());
+
+        let mut changed_chunk = header.clone();
+        changed_chunk.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert_ne!(header.signature_hash(), changed_chunk.signature_hash());
+    }
+
+    #[test]
+    fn version_2_signature_hash_excludes_poa_chunk_and_includes_chunk_hash() {
+        let header = IrysBlockHeader::V2(mock_header());
+
+        let mut changed_chunk = header.clone();
+        changed_chunk.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert_eq!(header.signature_hash(), changed_chunk.signature_hash());
+
+        let mut changed_chunk_hash = header.clone();
+        changed_chunk_hash.chunk_hash = H256::repeat_byte(0x5A);
+        assert_ne!(header.signature_hash(), changed_chunk_hash.signature_hash());
+    }
+
+    #[test]
+    fn version_1_signing_preimage_matches_legacy_rlp() {
+        #[derive(RlpEncodable)]
+        #[rlp(trailing)]
+        struct LegacyPoaData {
+            partition_chunk_offset: u32,
+            partition_hash: PartitionHash,
+            chunk: Option<Base64>,
+            ledger_id: Option<u32>,
+            tx_path: Option<Base64>,
+            data_path: Option<Base64>,
+        }
+
+        #[derive(RlpEncodable)]
+        #[rlp(trailing)]
+        struct LegacyHeaderSigningFields {
+            height: u64,
+            diff: U256,
+            cumulative_diff: U256,
+            solution_hash: H256,
+            last_diff_timestamp: UnixTimestampMs,
+            previous_solution_hash: H256,
+            last_epoch_hash: H256,
+            chunk_hash: H256,
+            previous_block_hash: H256,
+            previous_cumulative_diff: U256,
+            poa: LegacyPoaData,
+            reward_address: IrysAddress,
+            reward_amount: U256,
+            miner_address: IrysAddress,
+            timestamp: UnixTimestampMs,
+            system_ledgers: Vec<SystemTransactionLedger>,
+            data_ledgers: Vec<DataTransactionLedger>,
+            evm_block_hash: B256,
+            vdf_limiter_info: VDFLimiterInfo,
+            oracle_irys_price: IrysTokenPrice,
+            ema_irys_price: IrysTokenPrice,
+            treasury: U256,
+        }
+
+        let header = mock_header();
+        let legacy = LegacyHeaderSigningFields {
+            height: header.height,
+            diff: header.diff,
+            cumulative_diff: header.cumulative_diff,
+            solution_hash: header.solution_hash,
+            last_diff_timestamp: header.last_diff_timestamp,
+            previous_solution_hash: header.previous_solution_hash,
+            last_epoch_hash: header.last_epoch_hash,
+            chunk_hash: header.chunk_hash,
+            previous_block_hash: header.previous_block_hash,
+            previous_cumulative_diff: header.previous_cumulative_diff,
+            poa: LegacyPoaData {
+                partition_chunk_offset: header.poa.partition_chunk_offset,
+                partition_hash: header.poa.partition_hash,
+                chunk: header.poa.chunk.clone(),
+                ledger_id: header.poa.ledger_id,
+                tx_path: header.poa.tx_path.clone(),
+                data_path: header.poa.data_path.clone(),
+            },
+            reward_address: header.reward_address,
+            reward_amount: header.reward_amount,
+            miner_address: header.miner_address,
+            timestamp: header.timestamp,
+            system_ledgers: header.system_ledgers.clone(),
+            data_ledgers: header.data_ledgers.clone(),
+            evm_block_hash: header.evm_block_hash,
+            vdf_limiter_info: header.vdf_limiter_info.clone(),
+            oracle_irys_price: header.oracle_irys_price,
+            ema_irys_price: header.ema_irys_price,
+            treasury: header.treasury,
+        };
+        let mut legacy_inner = Vec::new();
+        legacy.encode(&mut legacy_inner);
+        let mut expected = Vec::new();
+        encode_rlp_version(legacy_inner, 1, &mut expected);
+
+        let versioned = IrysBlockHeader::V1(header);
+        let mut actual = Vec::new();
+        versioned.encode_for_signing(&mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            versioned.signature_hash(),
+            alloy_primitives::keccak256(expected).0
+        );
+    }
+
+    #[test]
+    fn version_2_rlp_round_trip_omits_poa_chunk() {
+        let mut expected = IrysBlockHeader::V2(mock_header());
+        let mut buffer = Vec::new();
+        expected.encode(&mut buffer);
+        let decoded = IrysBlockHeader::decode(&mut buffer.as_slice()).unwrap();
+
+        expected.block_hash = H256::zero();
+        expected.signature = IrysSignature::default();
+        expected.poa.chunk = None;
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn signed_version_2_json_api_and_compact_round_trip() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let signer = config.irys_signer();
+        let mut header = IrysBlockHeader::V2(mock_header());
+        signer.sign_block_header(&mut header).unwrap();
+
+        let json = serde_json::to_string(&header).unwrap();
+        let json_header: IrysBlockHeader = serde_json::from_str(&json).unwrap();
+        assert_eq!(json_header.version(), 2);
+        assert!(json_header.is_signature_valid());
+        assert_eq!(json_header, header);
+
+        let combined = CombinedBlockHeader {
+            irys: header.clone(),
+            execution: ExecutionHeader::default(),
+        };
+        let api_json = serde_json::to_string(&combined).unwrap();
+        let api_header: CombinedBlockHeader = serde_json::from_str(&api_json).unwrap();
+        assert_eq!(api_header.irys.version(), 2);
+        assert!(api_header.irys.is_signature_valid());
+        assert_eq!(api_header.irys, header);
+
+        let mut buffer = Vec::new();
+        header.to_compact(&mut buffer);
+        let (compact_header, rest) = IrysBlockHeader::from_compact(&buffer, buffer.len());
+        assert!(rest.is_empty());
+        assert_eq!(compact_header.version(), 2);
+        assert!(compact_header.is_signature_valid());
+        assert_eq!(compact_header, header);
     }
 
     #[test]
@@ -2231,7 +2537,7 @@ mod tests {
         let extra_id = H256::random();
 
         let mut header = IrysBlockHeader::default();
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers = vec![DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_ids: H256List(vec![referenced_id]),
@@ -2266,7 +2572,7 @@ mod tests {
         let extra_id = H256::random();
 
         let mut header = IrysBlockHeader::default();
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers = vec![];
         v1.system_ledgers = vec![SystemTransactionLedger {
             ledger_id: SystemLedger::Commitment.into(),
@@ -2299,7 +2605,7 @@ mod tests {
         // empty entry would replace the long one in the ordered txs.
         let publish_id = H256::random();
         let mut header = IrysBlockHeader::default();
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers = vec![
             DataTransactionLedger {
                 ledger_id: DataLedger::Publish.into(),
@@ -2326,7 +2632,7 @@ mod tests {
 
     fn header_with_ledgers(publish: Vec<H256>, submit: Vec<H256>) -> IrysBlockHeader {
         let mut header = IrysBlockHeader::default();
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers = vec![
             DataTransactionLedger {
                 ledger_id: DataLedger::Publish.into(),
@@ -2378,7 +2684,7 @@ mod tests {
     #[test]
     fn test_get_data_ledger_tx_ids_rejects_unknown_and_duplicate_ledger_ids() {
         let mut header = IrysBlockHeader::default();
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers = vec![DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_ids: H256List(vec![H256::random()]),
@@ -2387,7 +2693,7 @@ mod tests {
         let ids = header.get_data_ledger_tx_ids().expect("valid ledgers");
         assert_eq!(ids.len(), 1);
 
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers.push(DataTransactionLedger {
             ledger_id: 99,
             ..Default::default()
@@ -2395,7 +2701,7 @@ mod tests {
         let err = header.get_data_ledger_tx_ids().expect_err("unknown id");
         assert!(err.to_string().contains("unknown data ledger id 99"));
 
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers[1].ledger_id = DataLedger::Publish.into();
         let err = header.get_data_ledger_tx_ids().expect_err("duplicate id");
         assert!(err.to_string().contains("duplicate Publish data ledger"));
@@ -2404,7 +2710,7 @@ mod tests {
     #[test]
     fn test_order_transactions_rejects_duplicate_system_ledger() {
         let mut header = IrysBlockHeader::default();
-        let IrysBlockHeader::V1(ref mut v1) = header;
+        let v1 = &mut *header;
         v1.data_ledgers = vec![];
         v1.system_ledgers = vec![
             SystemTransactionLedger {

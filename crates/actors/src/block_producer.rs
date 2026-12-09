@@ -306,7 +306,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         // solution or our own key, and checked against the same inputs. The
         // tx checks compare the header with the body, which the producer
         // builds from the same tx lists.
-        PreValidationError::BlockSignatureInvalid
+        PreValidationError::BlockHeaderVersionMismatch { .. }
+        | PreValidationError::BlockSignatureInvalid
         | PreValidationError::CumulativeDifficultyMismatch { .. }
         | PreValidationError::DataLedgersNotEmptyWhilePendingResize { .. }
         | PreValidationError::DifficultyMismatch { .. }
@@ -1780,8 +1781,10 @@ pub trait BlockProdStrategy {
             vec![]
         };
 
-        // build a new block header
-        let mut irys_block = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1 {
+        // Build the common fields before the branch-local Fission state selects
+        // the signing format. Activation block E uses version 1. Its children
+        // and later descendants use version 2.
+        let header = irys_types::IrysBlockHeaderV1 {
             block_hash: H256::zero(), // block_hash is initialized after signing
             height: block_height,
             diff,
@@ -1797,7 +1800,8 @@ pub trait BlockProdStrategy {
             reward_address,
             reward_amount: block_reward.amount,
             miner_address: solution.mining_address,
-            signature: Signature::test_signature().into(), // temp value until block is signed with the mining singer
+            // The mining signer replaces this temporary value.
+            signature: Signature::test_signature().into(),
             timestamp: current_timestamp,
             system_ledgers,
             data_ledgers: {
@@ -1934,9 +1938,13 @@ pub trait BlockProdStrategy {
             oracle_irys_price: ema_calculation.oracle_price_for_block_inclusion,
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
-        });
+        };
+        let mut irys_block = match consensus_context.fission() {
+            irys_types::hardfork_config::Activation::Active(_) => IrysBlockHeader::V2(header),
+            irys_types::hardfork_config::Activation::Inactive => IrysBlockHeader::V1(header),
+        };
 
-        // Now that all fields are initialized, Sign the block and initialize its block_hash
+        // Sign the complete header and set its block hash.
         let block_signer = self.inner().config.irys_signer();
         block_signer
             .sign_block_header(&mut irys_block)

@@ -141,6 +141,8 @@ pub enum PreValidationError {
 
     #[error("block signature is not valid")]
     BlockSignatureInvalid,
+    #[error("block header version mismatch: expected {expected}, got {got}")]
+    BlockHeaderVersionMismatch { expected: u8, got: u8 },
     #[error("Cascade hardfork not configured but term ledger tx {tx_id} was found")]
     CascadeNotConfigured { tx_id: H256 },
     #[error("Invalid cumulative_difficulty (expected {expected} got {got})")]
@@ -642,6 +644,7 @@ impl PreValidationError {
 
             // === Consensus rejections (peer's block is bad) ===
             Self::AssignedProofCountMismatch { .. }
+            | Self::BlockHeaderVersionMismatch { .. }
             | Self::BlockSignatureInvalid
             | Self::CascadeNotConfigured { .. }
             | Self::CommitmentVersionInvalid { .. }
@@ -749,6 +752,7 @@ impl PreValidationError {
     pub fn metric_reason(&self) -> &'static str {
         match self {
             Self::BlockBoundsLookupError(_) => "block_bounds_lookup",
+            Self::BlockHeaderVersionMismatch { .. } => "block_header_version_mismatch",
             Self::BlockSignatureInvalid => "block_signature_invalid",
             Self::CascadeNotConfigured { .. } => "cascade_not_configured",
             Self::CumulativeDifficultyMismatch { .. } => "cumulative_difficulty_mismatch",
@@ -1897,6 +1901,7 @@ pub async fn prevalidate_block(
 
     // Check the difficulty
     let consensus_context = parent_epoch_snapshot.consensus_context();
+    block_header_version_is_valid(block, &consensus_context)?;
     let (expected_diff, _) =
         consensus_context.child_difficulty(block.height, block.timestamp, previous_block);
     if block.diff != expected_diff {
@@ -2507,6 +2512,24 @@ pub fn data_ledgers_empty_while_pending_resize(
             ledger_id: ledger.ledger_id,
             total_chunks: ledger.total_chunks,
         });
+    }
+    Ok(())
+}
+
+/// Require the signing format that the parent branch's Fission state selects.
+/// Activation block E uses version 1. Its children and later descendants use
+/// version 2 because E's epoch snapshot records activation for that branch.
+fn block_header_version_is_valid(
+    block: &IrysBlockHeader,
+    consensus_context: &EpochConsensusContext,
+) -> Result<(), PreValidationError> {
+    let expected = match consensus_context.fission() {
+        Activation::Active(_) => 2,
+        Activation::Inactive => 1,
+    };
+    let got = block.version();
+    if got != expected {
+        return Err(PreValidationError::BlockHeaderVersionMismatch { expected, got });
     }
     Ok(())
 }
@@ -13039,7 +13062,7 @@ mod engine_client_error_tests {
 mod pending_resize_tests {
     use super::*;
     use irys_types::{
-        ConsensusConfig, DataLedger, UnixTimestamp, hardfork_config::Fission,
+        ConsensusConfig, DataLedger, IrysBlockHeaderV1, UnixTimestamp, hardfork_config::Fission,
         partition_resize::PartitionResizeState,
     };
 
@@ -13134,6 +13157,65 @@ mod pending_resize_tests {
         assert!(
             data_ledgers_empty_while_pending_resize(&block_with_submit_chunks(1), &unscheduled)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn block_header_version_follows_parent_fission_state() {
+        let mut config = ConsensusConfig::testing();
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        config.hardforks.fission = Some(fission);
+        let pending = EpochConsensusContext::new(&config, None);
+
+        // The activation block E uses its parent's pending state. Thus, blocks
+        // before E and block E use version 1.
+        let before_e = IrysBlockHeader::V1(IrysBlockHeaderV1 {
+            height: 3,
+            ..Default::default()
+        });
+        let at_e = IrysBlockHeader::V1(IrysBlockHeaderV1 {
+            height: 4,
+            ..Default::default()
+        });
+        assert!(block_header_version_is_valid(&before_e, &pending).is_ok());
+        assert!(block_header_version_is_valid(&at_e, &pending).is_ok());
+        assert_eq!(
+            block_header_version_is_valid(&IrysBlockHeader::V2((*before_e).clone()), &pending),
+            Err(PreValidationError::BlockHeaderVersionMismatch {
+                expected: 1,
+                got: 2,
+            })
+        );
+        assert_eq!(
+            block_header_version_is_valid(&IrysBlockHeader::V2((*at_e).clone()), &pending),
+            Err(PreValidationError::BlockHeaderVersionMismatch {
+                expected: 1,
+                got: 2,
+            })
+        );
+
+        let active = EpochConsensusContext::new(
+            &config,
+            Some(PartitionResizeState {
+                params: fission,
+                activation_height: 4,
+                activation_hash: H256::repeat_byte(7),
+                sampling_origin: 2,
+                preserved_id_floor: 0,
+                reference_partition_chunks: config.num_chunks_in_partition,
+            }),
+        );
+        let child = IrysBlockHeader::V2(IrysBlockHeaderV1 {
+            height: 5,
+            ..Default::default()
+        });
+        assert!(block_header_version_is_valid(&child, &active).is_ok());
+        assert_eq!(
+            block_header_version_is_valid(&IrysBlockHeader::V1((*child).clone()), &active),
+            Err(PreValidationError::BlockHeaderVersionMismatch {
+                expected: 2,
+                got: 1,
+            })
         );
     }
 }

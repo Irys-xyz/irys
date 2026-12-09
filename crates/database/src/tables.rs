@@ -207,7 +207,7 @@ impl_compression_for_compact!(
 
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION], |_| {
+        check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION, 2], |_| {
             1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
         })
     }
