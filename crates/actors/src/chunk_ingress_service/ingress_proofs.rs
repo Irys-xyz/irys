@@ -4,12 +4,14 @@ use crate::tx_selector::helpers::min_ingress_proof_anchor_height;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
-use irys_database::store_ingress_proof;
+use irys_database::tables::CompactCachedIngressProof;
 use irys_database::{
-    cached_data_root_by_data_root, complete_ingress_leaves, ingress_leaf_count_complete,
-    ingress_proof_by_data_root_address,
+    cached_data_root_by_data_root, complete_ingress_leaves, delete_ingress_proof_if_unchanged,
+    ingress_leaf_count_complete, ingress_proof_by_data_root_address, store_ingress_proof,
+    store_ingress_proof_checked,
 };
 use irys_domain::{BlockIndexReadGuard, BlockTreeReadGuard};
+use irys_types::ingress::CachedIngressProof;
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
@@ -598,6 +600,21 @@ pub fn generate_and_store_ingress_proof(
     )
 }
 
+struct GenerationEnv<'a> {
+    block_tree_guard: &'a BlockTreeReadGuard,
+    block_index_guard: &'a BlockIndexReadGuard,
+    db: &'a DatabaseProvider,
+    config: &'a Config,
+    gossip_sender: &'a tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
+}
+
+struct LocalProofWrite<'a> {
+    signer: &'a IrysSigner,
+    proof: &'a IngressProof,
+    anchor_height: u64,
+    previous_proof: Option<&'a IngressProof>,
+}
+
 /// Generates a proof from a leaf sequence already verified by the readiness
 /// check while holding the root's generation lease. This keeps the hot ingress
 /// path to one ordered leaf walk.
@@ -616,34 +633,62 @@ pub(crate) fn generate_and_store_ingress_proof_from_leaves(
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_lease: IngressProofGenerationLease,
 ) -> Result<IngressProof, IngressProofGenerationError> {
+    generate_and_store_with_hook(
+        &GenerationEnv {
+            block_tree_guard,
+            block_index_guard,
+            db,
+            config,
+            gossip_sender,
+        },
+        data_root,
+        leaves,
+        generation_lease,
+        || {},
+    )
+}
+
+fn generate_and_store_with_hook(
+    env: &GenerationEnv<'_>,
+    data_root: DataRoot,
+    leaves: Vec<IngressMerkleLeaf>,
+    generation_lease: IngressProofGenerationLease,
+    after_store: impl FnOnce(),
+) -> Result<IngressProof, IngressProofGenerationError> {
     let _generation_lease = generation_lease;
-    let signer: IrysSigner = config.irys_signer();
+    let signer: IrysSigner = env.config.irys_signer();
 
     // Only staked nodes should generate ingress proofs
-    let epoch_snapshot = block_tree_guard.read().canonical_epoch_snapshot();
+    let epoch_snapshot = env.block_tree_guard.read().canonical_epoch_snapshot();
     if !epoch_snapshot.is_staked(signer.address()) {
         return Err(IngressProofGenerationError::NodeNotStaked);
     }
 
-    let chain_id = config.consensus.chain_id;
+    let chain_id = env.config.consensus.chain_id;
 
-    let anchor = latest_migrated_anchor(block_tree_guard, block_index_guard, config)?;
+    let (anchor_height, anchor) =
+        latest_migrated_anchor(env.block_tree_guard, env.block_index_guard, env.config)?;
 
     let proof = irys_types::ingress::generate_ingress_proof_from_leaves(
         &signer, data_root, leaves, chain_id, anchor,
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    reject_if_anchor_too_old_for_live_tip(block_tree_guard, db, config, &proof)?;
+    store_and_gossip_fresh_proof(
+        env,
+        LocalProofWrite {
+            signer: &signer,
+            proof: &proof,
+            anchor_height,
+            previous_proof: None,
+        },
+        after_store,
+    )?;
 
     info!(
         "generated ingress proof {} for data root {}",
         &proof.proof, &data_root
     );
-    store_ingress_proof(db, &proof, &signer)
-        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-
-    gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
     Ok(proof)
 }
 
@@ -662,8 +707,30 @@ pub fn reanchor_and_store_ingress_proof(
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
 ) -> Result<IngressProof, IngressProofGenerationError> {
+    reanchor_and_store_with_hook(
+        &GenerationEnv {
+            block_tree_guard,
+            block_index_guard,
+            db,
+            config,
+            gossip_sender,
+        },
+        signer,
+        proof,
+        generation_state,
+        || {},
+    )
+}
+
+fn reanchor_and_store_with_hook(
+    env: &GenerationEnv<'_>,
+    signer: &IrysSigner,
+    proof: &IngressProof,
+    generation_state: &IngressProofGenerationState,
+    after_store: impl FnOnce(),
+) -> Result<IngressProof, IngressProofGenerationError> {
     // Only staked nodes should reanchor ingress proofs
-    let epoch_snapshot = block_tree_guard.read().canonical_epoch_snapshot();
+    let epoch_snapshot = env.block_tree_guard.read().canonical_epoch_snapshot();
     if !epoch_snapshot.is_staked(signer.address()) {
         return Err(IngressProofGenerationError::NodeNotStaked);
     }
@@ -671,32 +738,106 @@ pub fn reanchor_and_store_ingress_proof(
     // The proof root does not change on a reanchor, so the leaves are not
     // rebuilt; a count confirms they are all still here.
     require_complete_ingress_leaf_count(
-        db,
+        env.db,
         proof.data_root,
         signer.address(),
-        config.consensus.chunk_size,
+        env.config.consensus.chunk_size,
     )?;
 
     let _generation_lease = generation_state
         .try_acquire(proof.data_root)
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
 
-    let latest_anchor = latest_migrated_anchor(block_tree_guard, block_index_guard, config)?;
+    let (anchor_height, latest_anchor) =
+        latest_migrated_anchor(env.block_tree_guard, env.block_index_guard, env.config)?;
 
-    let mut proof = proof.clone();
+    let mut reanchored = proof.clone();
     // Re-anchor and re-sign
-    proof.anchor = latest_anchor;
+    reanchored.anchor = latest_anchor;
     signer
-        .sign_ingress_proof(&mut proof)
+        .sign_ingress_proof(&mut reanchored)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    reject_if_anchor_too_old_for_live_tip(block_tree_guard, db, config, &proof)?;
+    store_and_gossip_fresh_proof(
+        env,
+        LocalProofWrite {
+            signer,
+            proof: &reanchored,
+            anchor_height,
+            previous_proof: Some(proof),
+        },
+        after_store,
+    )?;
 
-    store_ingress_proof(db, &proof, signer)
+    Ok(reanchored)
+}
+
+/// Persists a locally signed proof and broadcasts it only if its anchor still
+/// meets the live tip's signing floor both before and after the write.
+///
+/// Checking again after `store_ingress_proof` closes the race where the tip
+/// advances between the pre-store check and broadcast without holding the block
+/// tree lock across MDBX writes. When the post-store check fails, the written
+/// row is rolled back (or restored to the prior proof on reanchor) if unchanged
+/// so retries continue and no stale local proof blocks re-generation.
+fn store_and_gossip_fresh_proof(
+    env: &GenerationEnv<'_>,
+    write: LocalProofWrite<'_>,
+    after_store: impl FnOnce(),
+) -> Result<(), IngressProofGenerationError> {
+    reject_if_anchor_too_old_for_live_tip(
+        env.block_tree_guard,
+        env.config,
+        write.anchor_height,
+        write.proof.anchor,
+    )?;
+
+    store_ingress_proof(env.db, write.proof, write.signer)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
 
-    gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
-    Ok(proof)
+    after_store();
+
+    if let Err(error) = reject_if_anchor_too_old_for_live_tip(
+        env.block_tree_guard,
+        env.config,
+        write.anchor_height,
+        write.proof.anchor,
+    ) {
+        rollback_stale_local_proof(env.db, write.proof, write.previous_proof, write.signer);
+        return Err(error);
+    }
+
+    // The signing floor `(tip + block_migration_depth) - expiry_depth` is at
+    // least the gossip floor `tip - expiry_depth`, so the proof just verified
+    // above is valid to broadcast without a second tip read that could diverge
+    // and silently skip gossip while returning `Ok`.
+    send_ingress_proof_gossip(env.gossip_sender, write.proof);
+    Ok(())
+}
+
+fn rollback_stale_local_proof(
+    db: &DatabaseProvider,
+    stored_proof: &IngressProof,
+    previous_proof: Option<&IngressProof>,
+    signer: &IrysSigner,
+) {
+    let expected = CompactCachedIngressProof(CachedIngressProof {
+        address: signer.address(),
+        proof: stored_proof.clone(),
+    });
+    if let Err(error) = db.update_cache_eyre(|rw_tx| {
+        let removed = delete_ingress_proof_if_unchanged(rw_tx, stored_proof.data_root, expected)?;
+        if removed && let Some(previous) = previous_proof {
+            store_ingress_proof_checked(rw_tx, previous, signer)?;
+        }
+        Ok(())
+    }) {
+        warn!(
+            proof.data_root = ?stored_proof.data_root,
+            ?error,
+            "Failed to roll back stale generated ingress proof after tip advance"
+        );
+    }
 }
 
 /// The latest migrated block, as the anchor of a new or reanchored proof.
@@ -711,7 +852,7 @@ fn latest_migrated_anchor(
     block_tree_guard: &BlockTreeReadGuard,
     block_index_guard: &BlockIndexReadGuard,
     config: &Config,
-) -> Result<H256, IngressProofGenerationError> {
+) -> Result<(u64, H256), IngressProofGenerationError> {
     // Read the index first, then the tip, so a tip move between the two
     // reads raises the signing floor. The previous order (tip then index)
     // left the floor stale when the tip moved and migration had not run.
@@ -737,7 +878,8 @@ fn latest_migrated_anchor(
                     .to_string(),
             )
         })?;
-    select_migrated_anchor(tip_height, anchor_height, anchor, config)
+    let anchor = select_migrated_anchor(tip_height, anchor_height, anchor, config)?;
+    Ok((anchor_height, anchor))
 }
 
 /// Accepts `anchor` when its height meets the signing floor for `tip_height`.
@@ -758,12 +900,12 @@ fn select_migrated_anchor(
 }
 
 /// The tip can move after [`latest_migrated_anchor`] samples it. Refuse to
-/// store a proof whose anchor is below the live tip's signing floor.
+/// accept a proof whose anchor is below the live tip's signing floor.
 fn reject_if_anchor_too_old_for_live_tip(
     block_tree_guard: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
     config: &Config,
-    proof: &IngressProof,
+    anchor_height: u64,
+    anchor: H256,
 ) -> Result<(), IngressProofGenerationError> {
     let tip_height = block_tree_guard
         .latest_canonical_block_height()
@@ -773,14 +915,7 @@ fn reject_if_anchor_too_old_for_live_tip(
                     .to_string(),
             )
         })?;
-    let anchor_height = get_anchor_height(block_tree_guard, db, proof.anchor, false)
-        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
-        .ok_or_else(|| {
-            IngressProofGenerationError::GenerationFailed(
-                "generated proof anchor is no longer in the block tree".to_string(),
-            )
-        })?;
-    select_migrated_anchor(tip_height, anchor_height, proof.anchor, config).map(|_| ())
+    select_migrated_anchor(tip_height, anchor_height, anchor, config).map(|_| ())
 }
 
 /// Lowest anchor height for a proof signed while the canonical tip is at
@@ -799,6 +934,19 @@ fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64 {
     )
 }
 
+fn send_ingress_proof_gossip(
+    gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
+    ingress_proof: &IngressProof,
+) {
+    let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
+    if let Err(e) = gossip_sender.send_traced(msg) {
+        tracing::error!(
+            proof.data_root = ?ingress_proof.data_root,
+            "Failed to gossip regenerated ingress proof: {e}"
+        );
+    }
+}
+
 pub fn gossip_ingress_proof(
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     ingress_proof: &IngressProof,
@@ -813,12 +961,7 @@ pub fn gossip_ingress_proof(
         config,
         ingress_proof,
     ) {
-        Ok(()) => {
-            let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
-            if let Err(e) = gossip_sender.send_traced(msg) {
-                tracing::error!(proof.data_root = ?ingress_proof.data_root, "Failed to gossip regenerated ingress proof: {e}");
-            }
-        }
+        Ok(()) => send_ingress_proof_gossip(gossip_sender, ingress_proof),
         Err(e) => {
             // Skip gossip; proof stored for potential later use/regeneration.
             warn!(proof.data_root = ?ingress_proof.data_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
@@ -1007,7 +1150,7 @@ mod unknown_anchor_tests {
         header
     }
 
-    pub(super) fn dummy_proof(anchor: H256) -> IngressProof {
+    fn dummy_proof(anchor: H256) -> IngressProof {
         IngressProof::V1(IngressProofV1 {
             signature: IrysSignature::default(),
             data_root: H256::zero(),
@@ -1443,7 +1586,7 @@ mod latest_migrated_anchor_tests {
     /// `MigratedAnchorTooOld`.
     #[test]
     fn live_tip_advance_rejects_previously_selected_migrated_anchor() -> eyre::Result<()> {
-        use super::unknown_anchor_tests::{add_block, child_of, dummy_proof, signed_genesis};
+        use super::unknown_anchor_tests::{add_block, child_of, signed_genesis};
         use irys_domain::ChainState;
         use irys_types::BlockIndexItem;
 
@@ -1477,7 +1620,7 @@ mod latest_migrated_anchor_tests {
 
         let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
-        let block_index = BlockIndex::new_for_testing(db.clone());
+        let block_index = BlockIndex::new_for_testing(db);
         block_index.push_item(
             &BlockIndexItem {
                 block_hash: genesis.block_hash(),
@@ -1489,10 +1632,10 @@ mod latest_migrated_anchor_tests {
         let block_index_guard = BlockIndexReadGuard::new(block_index);
 
         // At tip 2 (floor = (2 + 1) - 3 = 0), migrated anchor 0 is accepted.
-        let selected = latest_migrated_anchor(&block_tree, &block_index_guard, &config)?;
-        assert_eq!(selected, genesis.block_hash());
-        let proof = dummy_proof(selected);
-        reject_if_anchor_too_old_for_live_tip(&block_tree, &db, &config, &proof)?;
+        let (anchor_height, selected) =
+            latest_migrated_anchor(&block_tree, &block_index_guard, &config)?;
+        assert_eq!((anchor_height, selected), (0, genesis.block_hash()));
+        reject_if_anchor_too_old_for_live_tip(&block_tree, &config, anchor_height, selected)?;
 
         // Canonical tip advances to 3 (floor = (3 + 1) - 3 = 1) before store.
         {
@@ -1502,8 +1645,9 @@ mod latest_migrated_anchor_tests {
                 .expect("block 3 becomes canonical tip");
         }
 
-        let error = reject_if_anchor_too_old_for_live_tip(&block_tree, &db, &config, &proof)
-            .expect_err("anchor 0 must be rejected once tip advances to 3");
+        let error =
+            reject_if_anchor_too_old_for_live_tip(&block_tree, &config, anchor_height, selected)
+                .expect_err("anchor 0 must be rejected once tip advances to 3");
         assert!(
             matches!(
                 error,
@@ -1513,6 +1657,328 @@ mod latest_migrated_anchor_tests {
                 }
             ),
             "unexpected error: {error:?}"
+        );
+        Ok(())
+    }
+
+    /// If the canonical tip advances past the signing floor after
+    /// `store_ingress_proof` commits but before broadcast, generation must roll
+    /// back the stored row, skip gossip, and return `MigratedAnchorTooOld` so
+    /// retries continue; once migration catches up, a retry stores and gossips
+    /// the fresh proof.
+    #[test]
+    fn generate_rolls_back_and_retries_when_tip_advances_after_store() -> eyre::Result<()> {
+        use super::unknown_anchor_tests::{add_block, child_of, signed_genesis};
+        use irys_database::{cache_data_root, ingress_proof_by_data_root_address};
+        use irys_domain::ChainState;
+        use irys_types::{
+            BlockIndexItem, CommitmentStatus, DataTransactionHeader, U256,
+            generate_ingress_data_hash, generate_ingress_leaf_from_data_hash,
+        };
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 3;
+        }
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = config.irys_signer();
+
+        let genesis = signed_genesis();
+        let b1 = child_of(&genesis, 1);
+        let b2 = child_of(&b1, 1);
+        let b3 = child_of(&b2, 1);
+
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        {
+            let genesis_entry = tree
+                .blocks
+                .get_mut(&genesis.block_hash())
+                .expect("genesis in tree");
+            let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
+            epoch_snapshot.commitment_state.stake_commitments.insert(
+                signer.address(),
+                irys_domain::StakeEntry {
+                    id: H256::random(),
+                    commitment_status: CommitmentStatus::Active,
+                    signer: signer.address(),
+                    amount: U256::from(1),
+                    reward_address: signer.address(),
+                },
+            );
+        }
+        let snapshot = tree
+            .blocks
+            .get(&genesis.block_hash())
+            .expect("genesis in tree")
+            .epoch_snapshot
+            .clone();
+        add_block(&mut tree, &b1, Arc::clone(&snapshot), ChainState::Onchain);
+        add_block(&mut tree, &b2, Arc::clone(&snapshot), ChainState::Onchain);
+        tree.mark_tip(&b2.block_hash())
+            .expect("block 2 becomes canonical tip");
+
+        let tree_lock = Arc::new(StdRwLock::new(tree));
+        let block_tree = BlockTreeReadGuard::new(Arc::clone(&tree_lock));
+
+        let db =
+            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))?;
+        let data_root = H256::repeat_byte(7);
+        db.update_cache_eyre(|tx| {
+            let mut header = DataTransactionHeader::new(&config.consensus);
+            header.data_root = data_root;
+            header.data_size = 1;
+            cache_data_root(tx, &header, None)?;
+            Ok(())
+        })?;
+
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        block_index.push_item(
+            &BlockIndexItem {
+                block_hash: genesis.block_hash(),
+                num_ledgers: 0,
+                ledgers: Vec::new(),
+            },
+            genesis.height,
+        )?;
+        let block_index_guard = BlockIndexReadGuard::new(block_index.clone());
+
+        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let env = GenerationEnv {
+            block_tree_guard: &block_tree,
+            block_index_guard: &block_index_guard,
+            db: &db,
+            config: &config,
+            gossip_sender: &service_senders.gossip_broadcast,
+        };
+        let state = IngressProofGenerationState::new();
+        let leaf = generate_ingress_leaf_from_data_hash(
+            generate_ingress_data_hash([42_u8], signer.address()),
+            1,
+        )?;
+
+        let lease = state.try_acquire(data_root).expect("generation lease");
+        let error = generate_and_store_with_hook(&env, data_root, vec![leaf], lease, || {
+            // Prove the row was stored before the tip moved.
+            let stored = db
+                .view_cache_eyre(|tx| {
+                    ingress_proof_by_data_root_address(tx, data_root, signer.address())
+                })
+                .expect("read stored proof");
+            assert!(stored.is_some(), "proof is present right after store");
+
+            let mut tree = tree_lock.write().expect("block tree lock");
+            add_block(&mut tree, &b3, Arc::clone(&snapshot), ChainState::Onchain);
+            tree.mark_tip(&b3.block_hash())
+                .expect("block 3 becomes canonical tip");
+        })
+        .expect_err("tip advance after store must reject stale anchor");
+
+        assert!(
+            matches!(
+                error,
+                IngressProofGenerationError::MigratedAnchorTooOld {
+                    anchor_height: 0,
+                    min_anchor_height: 1
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            error.should_retry_until_index_catches_up(),
+            "error must trigger index-lag retry rather than clearing retries"
+        );
+        let stored_after_rollback = db.view_cache_eyre(|tx| {
+            ingress_proof_by_data_root_address(tx, data_root, signer.address())
+        })?;
+        assert!(
+            stored_after_rollback.is_none(),
+            "stale proof must be rolled back so later generation is not blocked"
+        );
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "stale proof must not be gossiped"
+        );
+
+        // Once block 1 migrates (height 1 meets floor 1 at tip 3), a retry succeeds.
+        block_index.push_item(
+            &BlockIndexItem {
+                block_hash: b1.block_hash(),
+                num_ledgers: 0,
+                ledgers: Vec::new(),
+            },
+            b1.height,
+        )?;
+        let retry_leaf = generate_ingress_leaf_from_data_hash(
+            generate_ingress_data_hash([42_u8], signer.address()),
+            1,
+        )?;
+        let retry_lease = state.try_acquire(data_root).expect("retry lease");
+        let stored =
+            generate_and_store_with_hook(&env, data_root, vec![retry_leaf], retry_lease, || {})?;
+        assert_eq!(stored.anchor, b1.block_hash());
+        let persisted = db
+            .view_cache_eyre(|tx| {
+                ingress_proof_by_data_root_address(tx, data_root, signer.address())
+            })?
+            .expect("retried proof persisted");
+        assert_eq!(persisted.proof, stored);
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("retried proof is gossiped");
+        Ok(())
+    }
+
+    /// On the reanchor path, a post-store tip advance past the signing floor
+    /// must restore the previous proof rather than deleting it or leaving a
+    /// stale reanchor behind.
+    #[test]
+    fn reanchor_restores_previous_proof_when_tip_advances_after_store() -> eyre::Result<()> {
+        use super::unknown_anchor_tests::{add_block, child_of, signed_genesis};
+        use irys_database::{
+            cache_data_root,
+            db_cache::{CachedIngressLeaf, CachedIngressLeafKey},
+            ingress_proof_by_data_root_address,
+            tables::CachedIngressLeaves,
+        };
+        use irys_domain::ChainState;
+        use irys_types::{
+            BlockIndexItem, CommitmentStatus, DataTransactionHeader, TxChunkOffset, U256,
+            generate_ingress_data_hash, generate_ingress_leaf_from_data_hash,
+        };
+        use reth_db::transaction::DbTxMut as _;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 3;
+        }
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = config.irys_signer();
+
+        let genesis = signed_genesis();
+        let b1 = child_of(&genesis, 1);
+        let b2 = child_of(&b1, 1);
+        let b3 = child_of(&b2, 1);
+
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        {
+            let genesis_entry = tree
+                .blocks
+                .get_mut(&genesis.block_hash())
+                .expect("genesis in tree");
+            let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
+            epoch_snapshot.commitment_state.stake_commitments.insert(
+                signer.address(),
+                irys_domain::StakeEntry {
+                    id: H256::random(),
+                    commitment_status: CommitmentStatus::Active,
+                    signer: signer.address(),
+                    amount: U256::from(1),
+                    reward_address: signer.address(),
+                },
+            );
+        }
+        let snapshot = tree
+            .blocks
+            .get(&genesis.block_hash())
+            .expect("genesis in tree")
+            .epoch_snapshot
+            .clone();
+        add_block(&mut tree, &b1, Arc::clone(&snapshot), ChainState::Onchain);
+        add_block(&mut tree, &b2, Arc::clone(&snapshot), ChainState::Onchain);
+        tree.mark_tip(&b2.block_hash())
+            .expect("block 2 becomes canonical tip");
+
+        let tree_lock = Arc::new(StdRwLock::new(tree));
+        let block_tree = BlockTreeReadGuard::new(Arc::clone(&tree_lock));
+
+        let db =
+            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))?;
+        let data_root = H256::repeat_byte(8);
+        let data_hash = generate_ingress_data_hash([99_u8], signer.address());
+        let leaf = generate_ingress_leaf_from_data_hash(data_hash, 1)?;
+        let prior_proof = irys_types::ingress::generate_ingress_proof_from_leaves(
+            &signer,
+            data_root,
+            vec![leaf],
+            config.consensus.chain_id,
+            H256::repeat_byte(0xAA),
+        )?;
+        db.update_cache_eyre(|tx| {
+            let mut header = DataTransactionHeader::new(&config.consensus);
+            header.data_root = data_root;
+            header.data_size = 1;
+            cache_data_root(tx, &header, None)?;
+            tx.inner().put::<CachedIngressLeaves>(
+                CachedIngressLeafKey {
+                    data_root,
+                    address: signer.address(),
+                },
+                CachedIngressLeaf {
+                    tx_offset: TxChunkOffset::from(0),
+                    ingress_data_hash: data_hash,
+                },
+            )?;
+            store_ingress_proof_checked(tx, &prior_proof, &signer)?;
+            Ok(())
+        })?;
+
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        block_index.push_item(
+            &BlockIndexItem {
+                block_hash: genesis.block_hash(),
+                num_ledgers: 0,
+                ledgers: Vec::new(),
+            },
+            genesis.height,
+        )?;
+        let block_index_guard = BlockIndexReadGuard::new(block_index);
+
+        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let env = GenerationEnv {
+            block_tree_guard: &block_tree,
+            block_index_guard: &block_index_guard,
+            db: &db,
+            config: &config,
+            gossip_sender: &service_senders.gossip_broadcast,
+        };
+        let state = IngressProofGenerationState::new();
+
+        let error = reanchor_and_store_with_hook(&env, &signer, &prior_proof, &state, || {
+            let mut tree = tree_lock.write().expect("block tree lock");
+            add_block(&mut tree, &b3, Arc::clone(&snapshot), ChainState::Onchain);
+            tree.mark_tip(&b3.block_hash())
+                .expect("block 3 becomes canonical tip");
+        })
+        .expect_err("tip advance after store must reject stale reanchor");
+
+        assert!(
+            matches!(
+                error,
+                IngressProofGenerationError::MigratedAnchorTooOld {
+                    anchor_height: 0,
+                    min_anchor_height: 1
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+        let persisted = db
+            .view_cache_eyre(|tx| {
+                ingress_proof_by_data_root_address(tx, data_root, signer.address())
+            })?
+            .expect("prior proof must be restored after rollback");
+        assert_eq!(persisted.proof, prior_proof);
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "rolled-back reanchor must not be gossiped"
         );
         Ok(())
     }
