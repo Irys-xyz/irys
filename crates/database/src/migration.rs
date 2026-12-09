@@ -811,7 +811,7 @@ pub fn ensure_db_version_compatible(
             }
             DatabaseVersion::V5 => {
                 debug!("Applying migration from V5 to V6: tx-bound ingress proofs");
-                v5_to_v6::migrate(consensus, cache)?;
+                v5_to_v6::migrate(consensus, cache, stored_cache_version)?;
                 version = DatabaseVersion::V6;
             }
             DatabaseVersion::CURRENT => {
@@ -827,7 +827,8 @@ pub fn ensure_db_version_compatible(
     // -- cache side: stamp CURRENT if missing; reject newer versions --
     // A missing cache stamp after consensus reaches CURRENT is not an error: the
     // operator may have intentionally deleted the cache database.
-    match stored_cache_version {
+    let current_cache_version = cache.view(crate::cache_database_schema_version)??;
+    match current_cache_version {
         None => {
             debug!(
                 "Clearing unstamped cache DB data tables and stamping V{}",
@@ -1190,9 +1191,9 @@ mod v4_to_v5 {
         Ok(())
     }
 
-    /// The cache env is cleared and stamped in one transaction before the
-    /// consensus stamp, so a crash between the two re-runs the clear, which is
-    /// idempotent.
+    /// Consensus at V4 requires the data clear even if the cache already has a
+    /// V5 stamp: the cache transaction commits before the consensus stamp, so
+    /// that combination is an interrupted migration. The clear is idempotent.
     pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
         cache.update_eyre(|tx| {
             clear_data_cache_tables(tx)?;
@@ -1225,8 +1226,19 @@ mod v5_to_v6 {
         Ok(())
     }
 
-    pub(super) fn migrate(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
+    /// A V6 cache stamp certifies that data rows are V5-compatible and ingress
+    /// rows are V6-compatible. For a pre-V5 entry cache, both clears and the
+    /// cache stamp share one transaction so a crash cannot expose old data rows
+    /// under V6. The consensus stamp commits only after that transaction.
+    pub(super) fn migrate(
+        consensus: &DatabaseEnv,
+        cache: &DatabaseEnv,
+        entry_cache_version: Option<u32>,
+    ) -> eyre::Result<()> {
         cache.update_eyre(|tx| {
+            if entry_cache_version.is_none_or(|version| version < DatabaseVersion::V5 as u32) {
+                v4_to_v5::clear_data_cache_tables(tx)?;
+            }
             clear_ingress_cache_tables(tx)?;
             crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
             Ok(())
@@ -1926,6 +1938,93 @@ mod tests {
         crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
         assert_migrated_state()?;
         Ok(())
+    }
+
+    fn assert_v5_to_v6_crash_recovery(
+        entry_cache_version: Option<DatabaseVersion>,
+    ) -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::db_cache::{
+            CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
+            CachedIngressChunkRootKey,
+        };
+        use crate::tables::{
+            CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
+            CompactCachedIngressProof, IngressProofs,
+        };
+        use irys_types::ingress::CachedIngressProof;
+        use irys_types::{DataCommitment, IrysAddress, TxChunkOffset};
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let data_commitment = DataCommitment(H256::repeat_byte(1));
+        let chunk_key = irys_types::ChunkKey(H256::repeat_byte(2));
+        let address = IrysAddress::from([3_u8; 20]);
+
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            if let Some(version) = entry_cache_version {
+                crate::set_cache_database_schema_version(tx, version)?;
+            }
+            tx.put::<CachedDataRoots>(data_commitment, CachedDataRoot::default())?;
+            tx.put::<CachedChunksIndex>(data_commitment, CachedChunkIndexEntry::default())?;
+            tx.put::<CachedChunks>(chunk_key, CachedChunk::default())?;
+            tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
+                    data_commitment,
+                    address,
+                },
+                CachedIngressChunkRoot {
+                    tx_offset: TxChunkOffset::from(0),
+                    signer_chunk_root: H256::repeat_byte(4),
+                },
+            )?;
+            tx.put::<IngressProofs>(
+                H256::repeat_byte(5),
+                CompactCachedIngressProof(CachedIngressProof {
+                    address,
+                    ..Default::default()
+                }),
+            )?;
+            Ok(())
+        })?;
+
+        super::v5_to_v6::migrate(&consensus, &cache, entry_cache_version.map(u32::from))?;
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V6 as u32)
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::V6 as u32)
+        );
+        let cache_tx = cache.tx()?;
+        assert_eq!(cache_tx.entries::<CachedDataRoots>()?, 0);
+        assert_eq!(cache_tx.entries::<CachedChunksIndex>()?, 0);
+        assert_eq!(cache_tx.entries::<CachedChunks>()?, 0);
+        assert_eq!(cache_tx.entries::<CachedIngressChunkRoots>()?, 0);
+        assert_eq!(cache_tx.entries::<IngressProofs>()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn v5_to_v6_crash_recovery_clears_unstamped_data_cache() -> eyre::Result<()> {
+        assert_v5_to_v6_crash_recovery(None)
+    }
+
+    #[test]
+    fn v5_to_v6_crash_recovery_clears_v4_data_cache() -> eyre::Result<()> {
+        assert_v5_to_v6_crash_recovery(Some(DatabaseVersion::V4))
     }
 
     #[test]
