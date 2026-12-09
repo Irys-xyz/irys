@@ -32,6 +32,7 @@ pub struct IngressProofGenerationState {
 struct IngressProofGenerationStateInner {
     active: HashSet<DataRoot>,
     retry_attempts: HashMap<DataRoot, u8>,
+    index_lag_attempts: HashMap<DataRoot, u8>,
     retry_scheduled: HashSet<DataRoot>,
 }
 
@@ -96,9 +97,9 @@ impl IngressProofGenerationState {
         if inner.retry_scheduled.contains(&data_root) {
             return None;
         }
-        let attempt = *inner.retry_attempts.get(&data_root).unwrap_or(&0);
+        let attempt = *inner.index_lag_attempts.get(&data_root).unwrap_or(&0);
         inner
-            .retry_attempts
+            .index_lag_attempts
             .insert(data_root, attempt.saturating_add(1));
         inner.retry_scheduled.insert(data_root);
         let shift = u32::from(attempt).min(MAX_SHIFT);
@@ -119,6 +120,7 @@ impl IngressProofGenerationState {
             .write()
             .expect("proof generation state lock poisoned");
         inner.retry_attempts.remove(&data_root);
+        inner.index_lag_attempts.remove(&data_root);
         inner.retry_scheduled.remove(&data_root);
     }
 }
@@ -938,6 +940,20 @@ mod generation_state_tests {
                 Some(Duration::from_secs(expected_secs))
             );
         }
+
+        state.mark_retry_dispatched(data_root);
+        assert_eq!(
+            state.reserve_retry(data_root),
+            Some(Duration::from_secs(1)),
+            "index-lag retries must not consume the ordinary retry budget"
+        );
+
+        state.clear_retries(data_root);
+        assert_eq!(
+            state.reserve_retry_while_index_lags(data_root),
+            Some(Duration::from_secs(1)),
+            "clear_retries resets index-lag backoff"
+        );
     }
 }
 
@@ -983,7 +999,7 @@ mod unknown_anchor_tests {
     use std::num::NonZeroUsize;
     use std::sync::RwLock as StdRwLock;
 
-    fn signed_genesis() -> IrysBlockHeader {
+    pub(super) fn signed_genesis() -> IrysBlockHeader {
         let mut header = IrysBlockHeader::new_mock_header();
         header.height = 0;
         header.poa.chunk = Some(Default::default());
@@ -991,7 +1007,7 @@ mod unknown_anchor_tests {
         header
     }
 
-    fn dummy_proof(anchor: H256) -> IngressProof {
+    pub(super) fn dummy_proof(anchor: H256) -> IngressProof {
         IngressProof::V1(IngressProofV1 {
             signature: IrysSignature::default(),
             data_root: H256::zero(),
@@ -1048,7 +1064,7 @@ mod unknown_anchor_tests {
         proof
     }
 
-    fn child_of(parent: &IrysBlockHeader, extra_diff: u64) -> IrysBlockHeader {
+    pub(super) fn child_of(parent: &IrysBlockHeader, extra_diff: u64) -> IrysBlockHeader {
         let mut header = IrysBlockHeader::new_mock_header();
         header.height = parent.height + 1;
         header.previous_block_hash = parent.block_hash();
@@ -1058,7 +1074,7 @@ mod unknown_anchor_tests {
         header
     }
 
-    fn add_block(
+    pub(super) fn add_block(
         tree: &mut BlockTree,
         header: &IrysBlockHeader,
         epoch_snapshot: Arc<irys_domain::EpochSnapshot>,
@@ -1420,5 +1436,84 @@ mod latest_migrated_anchor_tests {
             ),
             "unexpected error: {error:?}"
         );
+    }
+
+    /// Advancing the canonical tip after `latest_migrated_anchor` selects an
+    /// anchor must cause the pre-store live-tip check to reject it with
+    /// `MigratedAnchorTooOld`.
+    #[test]
+    fn live_tip_advance_rejects_previously_selected_migrated_anchor() -> eyre::Result<()> {
+        use super::unknown_anchor_tests::{add_block, child_of, dummy_proof, signed_genesis};
+        use irys_domain::ChainState;
+        use irys_types::BlockIndexItem;
+
+        let mut node_config = NodeConfig::testing();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 3;
+        }
+        let config = Config::new_with_random_peer_id(node_config);
+
+        let genesis = signed_genesis();
+        let b1 = child_of(&genesis, 1);
+        let b2 = child_of(&b1, 1);
+        let b3 = child_of(&b2, 1);
+
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        let snapshot = tree
+            .blocks
+            .get(&genesis.block_hash())
+            .expect("genesis in tree")
+            .epoch_snapshot
+            .clone();
+        add_block(&mut tree, &b1, Arc::clone(&snapshot), ChainState::Onchain);
+        add_block(&mut tree, &b2, Arc::clone(&snapshot), ChainState::Onchain);
+        tree.mark_tip(&b2.block_hash())
+            .expect("block 2 becomes canonical tip");
+
+        let tree_lock = Arc::new(StdRwLock::new(tree));
+        let block_tree = BlockTreeReadGuard::new(Arc::clone(&tree_lock));
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
+        let block_index = BlockIndex::new_for_testing(db.clone());
+        block_index.push_item(
+            &BlockIndexItem {
+                block_hash: genesis.block_hash(),
+                num_ledgers: 0,
+                ledgers: Vec::new(),
+            },
+            genesis.height,
+        )?;
+        let block_index_guard = BlockIndexReadGuard::new(block_index);
+
+        // At tip 2 (floor = (2 + 1) - 3 = 0), migrated anchor 0 is accepted.
+        let selected = latest_migrated_anchor(&block_tree, &block_index_guard, &config)?;
+        assert_eq!(selected, genesis.block_hash());
+        let proof = dummy_proof(selected);
+        reject_if_anchor_too_old_for_live_tip(&block_tree, &db, &config, &proof)?;
+
+        // Canonical tip advances to 3 (floor = (3 + 1) - 3 = 1) before store.
+        {
+            let mut tree = tree_lock.write().expect("block tree lock");
+            add_block(&mut tree, &b3, snapshot, ChainState::Onchain);
+            tree.mark_tip(&b3.block_hash())
+                .expect("block 3 becomes canonical tip");
+        }
+
+        let error = reject_if_anchor_too_old_for_live_tip(&block_tree, &db, &config, &proof)
+            .expect_err("anchor 0 must be rejected once tip advances to 3");
+        assert!(
+            matches!(
+                error,
+                IngressProofGenerationError::MigratedAnchorTooOld {
+                    anchor_height: 0,
+                    min_anchor_height: 1
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
+        Ok(())
     }
 }
