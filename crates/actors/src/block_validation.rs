@@ -2097,17 +2097,17 @@ pub async fn prevalidate_block(
         });
     }
 
+    // Authenticate the block before per-proof signature work.
+    if !block.is_signature_valid() {
+        return Err(PreValidationError::BlockSignatureInvalid);
+    }
+
     validate_ingress_proof_signers(block, &parent_epoch_snapshot)?;
     debug!(
         block.hash = ?block.block_hash,
         block.height = ?block.height,
         "ingress_proof_signers_valid",
     );
-
-    // After pre-validating a bunch of quick checks we validate the signature
-    if !block.is_signature_valid() {
-        return Err(PreValidationError::BlockSignatureInvalid);
-    }
 
     // ========================================
     // Data Ledger Validation
@@ -8945,6 +8945,131 @@ mod tests {
             error,
             PreValidationError::InvalidIngressProof { .. }
         ));
+        assert!(!error.is_node_fault());
+    }
+
+    #[tokio::test]
+    async fn prevalidation_checks_block_signature_before_ingress_proof_signers() {
+        use irys_types::ingress::{IngressProof, IngressProofV1};
+
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.hardforks.aurora = None;
+        consensus.hardforks.borealis = None;
+        consensus.hardforks.cascade = None;
+        consensus.hardforks.delta = None;
+        consensus.hardforks.echo = None;
+        consensus.vdf.num_checkpoints_in_vdf_step = 1;
+        consensus.vdf.sha_1s_difficulty = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+
+        let tx_id = H256::repeat_byte(81);
+        let proof_signer = IrysSigner::random_signer(&config.consensus);
+        let mut proof = IngressProof::V1(IngressProofV1 {
+            signature: Default::default(),
+            data_root: H256::repeat_byte(82),
+            proof: H256::repeat_byte(83),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::repeat_byte(84),
+        });
+        proof_signer.sign_ingress_proof(&mut proof).unwrap();
+
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = previous_block.height + 1;
+        block.timestamp = UnixTimestampMs::from_millis(previous_block.timestamp.as_millis() + 1);
+        block.previous_cumulative_diff = previous_block.cumulative_diff;
+        let consensus_context = snapshot.consensus_context();
+        block.diff = consensus_context
+            .child_difficulty(block.height, block.timestamp, &previous_block)
+            .0;
+        block.last_diff_timestamp = consensus_context.child_last_diff_timestamp(
+            block.height,
+            block.timestamp,
+            &previous_block,
+        );
+        block.cumulative_diff = consensus_context.child_cumulative_diff(
+            block.height,
+            block.timestamp,
+            &previous_block,
+            block.diff,
+        );
+        block.previous_solution_hash = previous_block.solution_hash;
+        block.last_epoch_hash = previous_block.last_epoch_hash;
+
+        let (vdf_output, checkpoints) = irys_vdf::compute_step_checkpoints(
+            &config.vdf,
+            1,
+            previous_block.vdf_limiter_info.output,
+            H256::zero(),
+        );
+        block.vdf_limiter_info.output = vdf_output;
+        block.vdf_limiter_info.global_step_number = 1;
+        block.vdf_limiter_info.prev_output = previous_block.vdf_limiter_info.output;
+        block.vdf_limiter_info.last_step_checkpoints = H256List(checkpoints);
+        block.vdf_limiter_info.steps = H256List(vec![vdf_output]);
+        block.solution_hash = irys_types::compute_solution_hash(
+            block.poa.chunk.as_ref().unwrap().as_ref(),
+            block.poa.partition_chunk_offset,
+            &vdf_output,
+            Activation::Inactive,
+        );
+
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let full_reward = full_block_reward(
+            &reward_curve,
+            config.consensus.difficulty_adjustment.block_time,
+            previous_block.height(),
+        )
+        .unwrap();
+        block.reward_amount =
+            split_block_reward(full_reward, &config.consensus, block.timestamp_secs(), true)
+                .unwrap()
+                .miner
+                .amount;
+        block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx_id]);
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(vec![proof]));
+        block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+
+        assert!(!block.is_signature_valid());
+        assert!(matches!(
+            validate_ingress_proof_signers(&block, &snapshot),
+            Err(PreValidationError::UnstakedIngressProofSigner { signer, .. })
+                if signer == proof_signer.address()
+        ));
+
+        let sealed_block = SealedBlock::new_unchecked(
+            Arc::new(block),
+            BlockTransactions {
+                data_txs: HashMap::from([(
+                    DataLedger::Publish,
+                    vec![DataTransactionHeader::default()],
+                )]),
+                ..Default::default()
+            },
+        );
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("an invalid block signature must be rejected before proof recovery");
+
+        assert_eq!(error, PreValidationError::BlockSignatureInvalid);
         assert!(!error.is_node_fault());
     }
 
