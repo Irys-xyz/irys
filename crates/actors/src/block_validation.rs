@@ -11094,6 +11094,226 @@ mod tests {
         Ok(())
     }
 
+    /// A Publish proof is bound to the header's full data commitment, not just
+    /// its data-tree root. The proof remains validly signed by an active
+    /// staker when it names another size, but block validation must reject it
+    /// whether that size has the same or a different number of chunks.
+    #[rstest::rstest]
+    #[case::same_chunk_count(false)]
+    #[case::different_chunk_count(true)]
+    #[tokio::test]
+    async fn publish_block_rejects_ingress_proof_for_another_size(
+        #[case] different_chunk_count: bool,
+    ) -> eyre::Result<()> {
+        use irys_database::{
+            insert_block_header, insert_tx_header, set_data_tx_included_height,
+            tables::{IrysBlockHeaders, MigratedBlockHashes},
+        };
+        use irys_domain::{BlockTree, BlockTreeReadGuard, EpochSnapshot, StakeEntry};
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{
+            CommitmentStatus, ConsensusConfig, DataTransactionHeader, DataTransactionHeaderV1,
+            DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot, H256,
+            H256List, data_tree::data_commitment, ingress::generate_ingress_proof,
+            irys::IrysSigner, partition::PartitionAssignment,
+        };
+        use reth_db::Database as _;
+        use reth_db::transaction::DbTxMut as _;
+        use std::sync::RwLock;
+
+        let tmp = TempDirBuilder::new().build();
+        let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let chunk_size = config.consensus.chunk_size;
+        let data_size = chunk_size + 1;
+        let signed_size = if different_chunk_count {
+            chunk_size * 2 + 1
+        } else {
+            chunk_size * 2
+        };
+        assert_ne!(signed_size, data_size);
+        assert_eq!(data_size.div_ceil(chunk_size), 2);
+        assert_eq!(
+            signed_size.div_ceil(chunk_size),
+            if different_chunk_count { 3 } else { 2 }
+        );
+
+        let tx_id = H256::random();
+        let data_tree_root = DataTreeRoot(H256::random());
+        let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_tree_root,
+                data_size,
+                ledger_id: DataLedger::Publish.into(),
+                chain_id: config.consensus.chain_id,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+
+        // Canonically confirm the tx in Submit so the production helper
+        // reaches its per-proof commitment check.
+        let mut h0 = IrysBlockHeader::new_mock_header();
+        h0.height = 0;
+        h0.previous_block_hash = H256::zero();
+        h0.cumulative_diff = U256::from(0);
+        h0.data_ledgers[DataLedger::Submit].total_chunks = 0;
+        h0.test_sign();
+
+        let mut h1 = IrysBlockHeader::new_mock_header();
+        h1.height = 1;
+        h1.previous_block_hash = h0.block_hash;
+        h1.cumulative_diff = U256::from(1);
+        h1.data_ledgers[DataLedger::Submit].total_chunks = data_size.div_ceil(chunk_size);
+        h1.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx_id]);
+        h1.test_sign();
+
+        db.update(|tx| -> eyre::Result<()> {
+            tx.put::<IrysBlockHeaders>(h0.block_hash, h0.clone().into())?;
+            tx.put::<IrysBlockHeaders>(h1.block_hash, h1.clone().into())?;
+            tx.put::<MigratedBlockHashes>(0, h0.block_hash)?;
+            tx.put::<MigratedBlockHashes>(1, h1.block_hash)?;
+            insert_tx_header(tx, &header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })??;
+
+        let tree = BlockTree::new(&h0, ConsensusConfig::testing());
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let mut epoch_snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        epoch_snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+        let assignment = PartitionAssignment {
+            partition_hash: H256::random(),
+            miner_address: signer.address(),
+            ledger_id: Some(DataLedger::Submit.into()),
+            slot_index: Some(0),
+        };
+        epoch_snapshot
+            .partition_assignments
+            .data_partitions
+            .insert(assignment.partition_hash, assignment);
+
+        let chunk = [0_u8; 32];
+        let wrong_size_proof = generate_ingress_proof(
+            &signer,
+            data_commitment(&config.data_tree_geometry(), data_tree_root, signed_size),
+            std::iter::once(Ok::<_, eyre::Report>(chunk.as_slice())),
+            config.consensus.chain_id,
+            H256::random(),
+        )?;
+        assert_eq!(wrong_size_proof.recover_signer()?, signer.address());
+
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = 2;
+        block.previous_block_hash = h1.block_hash;
+        block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx_id]);
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(vec![wrong_size_proof]));
+        block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+        for ledger_id in [DataLedger::OneYear, DataLedger::ThirtyDay] {
+            block.data_ledgers.push(DataTransactionLedger {
+                ledger_id: ledger_id.into(),
+                tx_root: H256::zero(),
+                tx_ids: H256List::new(),
+                total_chunks: 0,
+                expires: None,
+                proofs: None,
+                required_proof_count: None,
+            });
+        }
+        block.test_sign();
+        db.update_eyre(|tx| insert_block_header(tx, &block))?;
+
+        let transactions = BlockTransactions {
+            data_txs: HashMap::from([(DataLedger::Publish, vec![header.clone()])]),
+            ..Default::default()
+        };
+        let parent_ema_snapshot = EmaSnapshot::genesis(&h1);
+        let storage_modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new())));
+        let (service_senders, mut service_receivers) = ServiceSenders::new();
+        let service_block_tree_guard = block_tree_guard.clone();
+        tokio::spawn(async move {
+            while let Some(message) = service_receivers.block_tree.recv().await {
+                if let BlockTreeServiceMessage::GetBlockTreeReadGuard { response } = message.inner {
+                    let _ = response.send(service_block_tree_guard.clone());
+                }
+            }
+        });
+
+        // Signer recovery and staking both pass: only the signed size is wrong.
+        validate_ingress_proof_signers(&block, &epoch_snapshot)?;
+        let error = data_txs_are_valid(
+            &config,
+            &service_senders,
+            &block,
+            &db,
+            &block_tree_guard,
+            &transactions,
+            Arc::new(epoch_snapshot.clone()),
+            Arc::clone(&parent_ema_snapshot),
+            &storage_modules,
+        )
+        .await
+        .expect_err("a proof signed for another size must reject the block");
+        assert!(
+            matches!(
+                &error,
+                PreValidationError::InvalidIngressProof { tx_id: got, reason }
+                    if *got == tx_id && reason.contains("data_commitment mismatch")
+            ),
+            "unexpected block-validation error: {error:?}"
+        );
+        assert_eq!(
+            error.classify(),
+            ErrorClass::Consensus,
+            "the invalid block is a peer fault"
+        );
+
+        // Replace only the proof in the same block. A proof signed for the
+        // header's actual commitment passes this validation check.
+        let correct_size_proof = generate_ingress_proof(
+            &signer,
+            header.data_commitment(&config.data_tree_geometry()),
+            std::iter::once(Ok::<_, eyre::Report>(chunk.as_slice())),
+            config.consensus.chain_id,
+            H256::random(),
+        )?;
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(vec![correct_size_proof]));
+        block.test_sign();
+        db.update_eyre(|tx| insert_block_header(tx, &block))?;
+        validate_ingress_proof_signers(&block, &epoch_snapshot)?;
+        data_txs_are_valid(
+            &config,
+            &service_senders,
+            &block,
+            &db,
+            &block_tree_guard,
+            &transactions,
+            Arc::new(epoch_snapshot),
+            parent_ema_snapshot,
+            &storage_modules,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `DatabaseError` must classify as `NodeFault`, not `Consensus`.
     /// Regression guard: if the arm ever reverts to collapsing DB errors into a
     /// peer-attributed variant, `classify()` will return `Consensus` and this
