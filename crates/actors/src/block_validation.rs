@@ -2204,7 +2204,12 @@ pub async fn prevalidate_block(
         "previous_solution_hash_is_valid",
     );
 
-    // Signer recovery is costly, so it follows checks that require real PoA work.
+    // Authenticate the block before doing per-proof signature work. Signer recovery
+    // is costly, so it still follows checks that require real PoA work.
+    if !block.is_signature_valid() {
+        return Err(PreValidationError::BlockSignatureInvalid);
+    }
+
     let validated_ingress_signers = recover_validated_ingress_signers(
         sealed_block,
         Arc::clone(&parent_epoch_snapshot),
@@ -2326,11 +2331,6 @@ pub async fn prevalidate_block(
             expected: registered_reward,
             miner: block.miner_address,
         });
-    }
-
-    // After pre-validating a bunch of quick checks we validate the signature
-    if !block.is_signature_valid() {
-        return Err(PreValidationError::BlockSignatureInvalid);
     }
 
     // ========================================
@@ -8172,45 +8172,29 @@ fn validate_ingress_proof_signers_with(
     max_proofs_per_signer: u16,
     recover: impl Fn(&IngressProof) -> Result<IrysAddress, String> + Sync,
 ) -> Result<Vec<Vec<IrysAddress>>, PreValidationError> {
-    let flat_proofs = groups
-        .iter()
-        .flat_map(|group| {
-            let tx_id = publish_txs
-                .get(group.tx_index)
-                .map_or_else(H256::zero, |tx| tx.id);
-            group.proofs.iter().map(move |proof| (tx_id, proof))
-        })
-        .collect::<Vec<_>>();
-    let recovered = pool.install(|| {
-        flat_proofs
-            .par_iter()
-            .map(|(_, proof)| recover(proof))
-            .collect::<Vec<_>>()
-    });
-    let mut flat_signers = Vec::with_capacity(recovered.len());
-    for ((tx_id, _), result) in flat_proofs.iter().zip(recovered) {
-        let signer = result.map_err(|reason| PreValidationError::InvalidIngressProof {
-            tx_id: *tx_id,
-            reason,
-        })?;
-        if !parent_epoch_snapshot.is_staked(signer) {
-            return Err(PreValidationError::UnstakedIngressProofSigner {
-                tx_id: *tx_id,
-                signer,
-            });
-        }
-        flat_signers.push(signer);
-    }
-
     let mut decoded_signers = Vec::with_capacity(groups.len());
-    let mut signer_offset = 0;
     for (group_index, group) in groups.iter().enumerate() {
         let tx_id = publish_txs
             .get(group.tx_index)
             .map_or_else(H256::zero, |tx| tx.id);
-        let signer_end = signer_offset + group.proofs.len();
-        let signers = flat_signers[signer_offset..signer_end].to_vec();
-        signer_offset = signer_end;
+        let signers = pool.install(|| {
+            group
+                .proofs
+                .par_iter()
+                .map(|proof| {
+                    let signer = recover(proof).map_err(|reason| {
+                        PreValidationError::InvalidIngressProof { tx_id, reason }
+                    })?;
+                    if !parent_epoch_snapshot.is_staked(signer) {
+                        return Err(PreValidationError::UnstakedIngressProofSigner {
+                            tx_id,
+                            signer,
+                        });
+                    }
+                    Ok(signer)
+                })
+                .collect::<Result<Vec<_>, PreValidationError>>()
+        })?;
         check_group_order(
             group_index,
             group,
@@ -9402,6 +9386,84 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn prevalidation_checks_block_signature_before_ingress_proof_signers() {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.hardforks.aurora = None;
+        consensus.hardforks.borealis = None;
+        consensus.hardforks.cascade = None;
+        consensus.hardforks.delta = None;
+        consensus.hardforks.echo = None;
+        let config = Config::new_with_random_peer_id(node_config);
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx_id = H256::repeat_byte(81);
+        let root = DataTreeRoot(H256::repeat_byte(82));
+        let tx = publish_tx_header(tx_id, root, config.consensus.chunk_size);
+        let proofs = (0..64)
+            .map(|_| signed_range_proof(&signer, tx_id, root, config.consensus.chunk_size, 0, 1))
+            .collect();
+
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = previous_block.height + 1;
+        block.timestamp = UnixTimestampMs::from_millis(previous_block.timestamp.as_millis() + 1);
+        block.previous_cumulative_diff = previous_block.cumulative_diff;
+        let consensus_context = snapshot.consensus_context();
+        block.diff = consensus_context
+            .child_difficulty(block.height, block.timestamp, &previous_block)
+            .0;
+        block.last_diff_timestamp = consensus_context.child_last_diff_timestamp(
+            block.height,
+            block.timestamp,
+            &previous_block,
+        );
+        block.cumulative_diff = consensus_context.child_cumulative_diff(
+            block.height,
+            block.timestamp,
+            &previous_block,
+            block.diff,
+        );
+        block.previous_solution_hash = previous_block.solution_hash;
+        block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx_id]);
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(proofs));
+        block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+        assert!(!block.is_signature_valid());
+
+        let sealed_block = SealedBlock::new_unchecked(
+            Arc::new(block),
+            BlockTransactions {
+                data_txs: HashMap::from([(DataLedger::Publish, vec![tx])]),
+                ..Default::default()
+            },
+        );
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("an invalid block signature must be rejected before proof recovery");
+
+        assert_eq!(error, PreValidationError::BlockSignatureInvalid);
+        assert!(!error.is_node_fault());
+    }
+
     fn submit_offset_test_header(
         height: u64,
         previous_block_hash: H256,
@@ -10040,7 +10102,7 @@ mod tests {
     }
 
     #[test]
-    fn signer_validation_reports_the_first_flat_error_after_all_recoveries() {
+    fn signer_validation_stops_before_recovering_later_groups() {
         let consensus = ConsensusConfig::testing();
         let staked = IrysSigner::random_signer(&consensus);
         let unstaked = IrysSigner::random_signer(&consensus);
@@ -10096,7 +10158,7 @@ mod tests {
                 signer,
             }) if rejected == first_id && signer == unstaked.address()
         ));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         let reversed_groups = vec![
             IngressProofGroup {
@@ -10136,7 +10198,67 @@ mod tests {
                 ..
             }) if rejected == second_id
         ));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn valid_block_signature_with_one_bad_proof_among_many_is_rejected() {
+        let mut snapshot = EpochSnapshot::default();
+        let config = snapshot.config.clone();
+        let signer = IrysSigner::random_signer(&config.consensus);
+        snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: irys_types::CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+
+        let data_size = config.consensus.chunk_size;
+        let mut txs = Vec::new();
+        let mut proofs = Vec::new();
+        for byte in 1..=32 {
+            let tx_id = H256::repeat_byte(byte);
+            let root = DataTreeRoot(H256::repeat_byte(byte.wrapping_add(64)));
+            txs.push(publish_tx_header(tx_id, root, data_size));
+            proofs.push(signed_range_proof(&signer, tx_id, root, data_size, 0, 1));
+        }
+        let bad_tx_id = txs[15].id;
+        proofs[15].signature = Default::default();
+
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.data_ledgers[DataLedger::Publish].tx_ids =
+            H256List(txs.iter().map(|tx| tx.id).collect());
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(proofs));
+        block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+        block.test_sign();
+        assert!(block.is_signature_valid());
+
+        let sealed_block = SealedBlock::new_unchecked(
+            Arc::new(block),
+            BlockTransactions {
+                data_txs: HashMap::from([(DataLedger::Publish, txs)]),
+                ..Default::default()
+            },
+        );
+        let error = recover_validated_ingress_signers(
+            &sealed_block,
+            Arc::new(snapshot),
+            config,
+            Arc::new(test_pool()),
+        )
+        .await
+        .expect_err("the bad ingress proof signature must be rejected");
+
+        assert!(matches!(
+            error,
+            PreValidationError::InvalidIngressProof { tx_id, .. } if tx_id == bad_tx_id
+        ));
+        assert!(!error.is_node_fault());
     }
 
     #[test]
