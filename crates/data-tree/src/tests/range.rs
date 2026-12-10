@@ -4,10 +4,13 @@ use proptest::prelude::*;
 
 use super::strategies;
 use crate::error::{ProofError, SizeError, VerifyError};
-use crate::hash::{chunk_leaf, data_commitment, leaf, node};
+use crate::geometry::SubtreeHeight;
+use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node, size_witness};
 use crate::shape::climb;
-use crate::types::{DataTreeRoot, NodeHash};
-use crate::{DataTree, Geometry, HASH_SIZE, verify_segment, verify_segment_range};
+use crate::types::{DataCommitment, DataTreeRoot, NodeHash};
+use crate::{
+    DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth, verify_segment, verify_segment_range,
+};
 
 const RANGE_CASES: u32 = 512;
 
@@ -239,6 +242,120 @@ fn ranges_cover_boundaries_and_the_whole_data() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn maximum_upload_tail_ranges_verify_without_large_allocations() {
+    let geometry = Geometry::MAINNET;
+    let max_data_size = geometry.max_data_size();
+    assert_eq!(
+        max_data_size,
+        u64::from(MAX_CHUNK_COUNT) * geometry.chunk_size()
+    );
+
+    for data_size in [max_data_size - 1, max_data_size] {
+        for segment_count in [1_u32, 2] {
+            let (first_segment, bytes, proof, commitment) =
+                synthetic_tail_range(&geometry, data_size, segment_count);
+            verify_segment_range(
+                &geometry,
+                &commitment,
+                data_size,
+                first_segment,
+                &bytes,
+                &proof,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "max tail range n={data_size} first={first_segment} count={segment_count}: {err}"
+                )
+            });
+        }
+    }
+}
+
+#[test]
+fn overflowing_segment_end_inputs_are_rejected_before_multiplication() {
+    let geometry = Geometry::MAINNET;
+    let commitment = data_commitment(
+        &geometry,
+        &DataTreeRoot::from_hash(NodeHash::from([0_u8; HASH_SIZE])),
+        geometry.max_data_size(),
+    );
+    let bytes = vec![0_u8; usize::try_from(2 * geometry.segment_size()).unwrap()];
+    let first_segment = u64::MAX / geometry.segment_size();
+    assert!(
+        (first_segment + 2)
+            .checked_mul(geometry.segment_size())
+            .is_none(),
+        "the unchecked end-byte calculation would overflow"
+    );
+    assert!(matches!(
+        verify_segment_range(
+            &geometry,
+            &commitment,
+            geometry.max_data_size(),
+            first_segment,
+            &bytes,
+            &[],
+        ),
+        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange {
+            first_segment: rejected_first,
+            segment_count: 2,
+            ..
+        })) if rejected_first == first_segment
+    ));
+
+    assert!(matches!(
+        verify_segment_range(
+            &geometry,
+            &commitment,
+            geometry.max_data_size(),
+            u64::MAX,
+            &bytes[..usize::try_from(geometry.segment_size()).unwrap()],
+            &[],
+        ),
+        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange {
+            first_segment: u64::MAX,
+            segment_count: 1,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn range_ending_in_padding_pins_a_higher_empty_subtree() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..141).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    // Chunk count 5. The range crosses from chunk 3 into the two data segments
+    // of the short last chunk. Its last segment has five bytes, and the other
+    // half of the chunk is the required empty(1) boundary subtree.
+    let first_segment = 15_u64;
+    let segment_count = 3_u64;
+    let bytes = range_bytes(&geometry, &data, first_segment, segment_count);
+    let (first_chunk, last_chunk) =
+        range_chunk_bytes(&geometry, &data, first_segment, segment_count);
+    let proof = tree
+        .segment_range_proof(first_segment, segment_count, first_chunk, last_chunk)
+        .unwrap();
+    assert_eq!(
+        bytes.len(),
+        2 * usize::try_from(geometry.segment_size()).unwrap() + 5
+    );
+    assert_eq!(
+        &proof[2 * HASH_SIZE..3 * HASH_SIZE],
+        empty(SubtreeHeight::new(1).unwrap()).as_bytes()
+    );
+    verify_segment_range(
+        &geometry,
+        &tree.data_commitment(),
+        tree.data_size(),
+        first_segment,
+        bytes,
+        &proof,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -503,6 +620,82 @@ fn a_non_empty_hash_cannot_replace_a_required_empty_boundary() {
         ),
         Err(VerifyError::CommitmentMismatch)
     );
+}
+
+fn synthetic_tail_range(
+    geometry: &Geometry,
+    data_size: u64,
+    segment_count: u32,
+) -> (u64, Vec<u8>, Vec<u8>, DataCommitment) {
+    assert!((1..=2).contains(&segment_count));
+    let chunk_count = geometry.chunk_count(data_size).unwrap();
+    let chunk_index = chunk_count - 1;
+    let local_start = geometry.segments_per_chunk() - segment_count;
+    let first_segment =
+        u64::from(chunk_index) * u64::from(geometry.segments_per_chunk()) + u64::from(local_start);
+
+    let mut bytes = Vec::new();
+    let mut nodes = Vec::new();
+    for segment_index in local_start..geometry.segments_per_chunk() {
+        let length = usize::try_from(
+            geometry
+                .segment_len(data_size, chunk_index, segment_index)
+                .unwrap(),
+        )
+        .unwrap();
+        let segment = vec![u8::try_from(segment_index).unwrap(); length];
+        nodes.push(leaf(&segment));
+        bytes.extend_from_slice(&segment);
+    }
+
+    let mut proof = Vec::new();
+    let mut start = local_start;
+    let mut end = geometry.segments_per_chunk();
+    let mut width = geometry.segments_per_chunk();
+    let mut level = 0_u32;
+    while width > 1 {
+        if start & 1 == 1 {
+            let sibling = NodeHash::from([u8::try_from(level + 1).unwrap(); HASH_SIZE]);
+            proof.extend_from_slice(sibling.as_bytes());
+            nodes.insert(0, sibling);
+            start -= 1;
+        }
+        if end & 1 == 1 && end < width {
+            let sibling = NodeHash::from([u8::try_from(level + 65).unwrap(); HASH_SIZE]);
+            proof.extend_from_slice(sibling.as_bytes());
+            nodes.push(sibling);
+            end += 1;
+        }
+        let mut parents = Vec::with_capacity(nodes.len().div_ceil(2));
+        let mut pairs = nodes.chunks_exact(2);
+        for pair in &mut pairs {
+            parents.push(node(&pair[0], &pair[1]));
+        }
+        if let Some(carried) = pairs.remainder().first() {
+            parents.push(*carried);
+        }
+        nodes = parents;
+        start >>= 1;
+        end = end.div_ceil(2);
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    assert_eq!(nodes.len(), 1);
+
+    let chunk_leaf = chunk_leaf(chunk_index, &nodes[0]);
+    let chunk_sibling_count = depth(chunk_index, chunk_count).unwrap();
+    let mut chunk_siblings = Vec::new();
+    for sibling_index in 0..chunk_sibling_count {
+        let sibling = NodeHash::from([u8::try_from(sibling_index + 97).unwrap(); HASH_SIZE]);
+        proof.extend_from_slice(sibling.as_bytes());
+        chunk_siblings.extend_from_slice(sibling.as_bytes());
+    }
+    let root = climb(chunk_leaf, chunk_index, chunk_count, &chunk_siblings).unwrap();
+    let witness = size_witness(geometry, data_size);
+    proof.extend_from_slice(witness.as_bytes());
+    let root = DataTreeRoot::from_hash(root);
+    let commitment = data_commitment(geometry, &root, data_size);
+    (first_segment, bytes, proof, commitment)
 }
 
 fn range_bytes<'a>(geometry: &Geometry, data: &'a [u8], first: u64, count: u64) -> &'a [u8] {

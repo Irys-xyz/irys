@@ -35,7 +35,9 @@ const CHUNK_PROOF_CASES: usize = 160;
 /// plus segments 0 and 1 of the spec §5 mixed leaf.
 const SEGMENT_PROOF_CASES: usize = 200;
 /// spec §10 consecutive range cases.
-const SEGMENT_RANGE_PROOF_CASES: usize = 7;
+const SEGMENT_RANGE_PROOF_CASES: usize = 11;
+/// Five boundary flips, proof length ±1 hash, wrong first segment, and byte range ±1 segment.
+const SEGMENT_RANGE_NEGATIVE_CASES: usize = 10;
 /// spec §10 multi-segment group: m = 1, 2, 4, 64, one adjacent pair, one two-chunk pair.
 const MULTI_SEGMENT_CASES: usize = 6;
 /// spec §10 negative list, with one case per sibling bit of the printed segment proof,
@@ -126,7 +128,7 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 8] = [
+const FILE_NAMES: [&str; 9] = [
     "chunk_proofs.json",
     "multi_segment.json",
     "negative.json",
@@ -134,6 +136,7 @@ const FILE_NAMES: [&str; 8] = [
     "roots_mainnet.json",
     "roots_testing.json",
     "segment_proofs.json",
+    "segment_range_negative.json",
     "segment_range_proofs.json",
 ];
 
@@ -147,6 +150,8 @@ fn shared_vectors_match_the_crate_and_spec() {
     let segment_proofs: VectorFile<SegmentProofCase> = read_json("segment_proofs.json");
     let segment_range_proofs: VectorFile<SegmentRangeProofCase> =
         read_json("segment_range_proofs.json");
+    let segment_range_negative: VectorFile<SegmentRangeNegativeCase> =
+        read_json("segment_range_negative.json");
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
 
@@ -156,6 +161,10 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(chunk_proofs.cases.len(), CHUNK_PROOF_CASES);
     assert_eq!(segment_proofs.cases.len(), SEGMENT_PROOF_CASES);
     assert_eq!(segment_range_proofs.cases.len(), SEGMENT_RANGE_PROOF_CASES);
+    assert_eq!(
+        segment_range_negative.cases.len(),
+        SEGMENT_RANGE_NEGATIVE_CASES
+    );
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
     assert_descriptions(
@@ -168,11 +177,24 @@ fn shared_vectors_match_the_crate_and_spec() {
         &multi_segment.description,
         &negative.description,
     );
+    assert_eq!(
+        segment_range_negative.description,
+        concat!(
+            "Rejected segment range proofs (spec §5, §10). Testing geometry and mod251 bytes. ",
+            "The corpus flips one bit in each boundary sibling, changes the proof by one hash, ",
+            "claims another first_segment, and supplies bytes one segment shorter or longer than ",
+            "the range for which the proof was generated. expected_error names the exact VerifyError."
+        )
+    );
     assert!(primitives.geometry.is_none(), "primitives have no geometry");
     assert!(chunk_proofs.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
     assert_same_geometry(
         segment_range_proofs.geometry.as_ref().unwrap(),
+        Geometry::TESTING,
+    );
+    assert_same_geometry(
+        segment_range_negative.geometry.as_ref().unwrap(),
         Geometry::TESTING,
     );
     assert_same_geometry(roots_testing.geometry.as_ref().unwrap(), Geometry::TESTING);
@@ -195,6 +217,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_chunk_proofs(&chunk_proofs);
     check_segment_proofs(&segment_proofs);
     check_segment_range_proofs(&segment_range_proofs);
+    check_segment_range_negative(&segment_range_negative);
     check_multi_segment(&multi_segment);
     check_negative(&negative);
 }
@@ -1007,6 +1030,95 @@ fn check_segment_range_proofs(file: &VectorFile<SegmentRangeProofCase>) {
     }
 }
 
+fn check_segment_range_negative(file: &VectorFile<SegmentRangeNegativeCase>) {
+    let geometry = geometry_of(file.geometry.as_ref().expect("range vectors have geometry"));
+    let expected_names: Vec<String> = (0..5)
+        .map(|index| format!("range_flip_bit_0_of_boundary_sibling_{index}"))
+        .chain(
+            [
+                "range_proof_one_hash_too_long",
+                "range_proof_one_hash_too_short",
+                "range_wrong_first_segment",
+                "range_bytes_one_segment_shorter",
+                "range_bytes_one_segment_longer",
+            ]
+            .into_iter()
+            .map(ToString::to_string),
+        )
+        .collect();
+    assert_eq!(
+        file.cases
+            .iter()
+            .map(|case| case.name.clone())
+            .collect::<Vec<_>>(),
+        expected_names
+    );
+
+    for case in &file.cases {
+        let data = data_bytes(&case.pattern, case.data_size);
+        let tree = DataTree::from_bytes(geometry, &data).unwrap();
+        assert_eq!(
+            hex_of(tree.data_commitment().as_bytes()),
+            case.data_commitment,
+            "{}",
+            case.name
+        );
+        let per_chunk = u64::from(geometry.segments_per_chunk());
+        let first_chunk = u32::try_from(case.proof_first_segment / per_chunk).unwrap();
+        let last_chunk =
+            u32::try_from((case.proof_first_segment + case.proof_segment_count - 1) / per_chunk)
+                .unwrap();
+        let mut proof = tree
+            .segment_range_proof(
+                case.proof_first_segment,
+                case.proof_segment_count,
+                chunk_slice(&geometry, &data, case.data_size, first_chunk),
+                chunk_slice(&geometry, &data, case.data_size, last_chunk),
+            )
+            .unwrap();
+        match case.mutation {
+            SegmentRangeMutation::FlipBoundaryBit0 => {
+                let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
+                    .expect("sibling index fits");
+                assert!(sibling_index < proof.len() / HASH_SIZE - 1);
+                proof[sibling_index * HASH_SIZE] ^= 1;
+            }
+            SegmentRangeMutation::AppendOneZeroHash => {
+                let witness = proof.split_off(proof.len() - HASH_SIZE);
+                proof.extend_from_slice(&[0_u8; HASH_SIZE]);
+                proof.extend_from_slice(&witness);
+            }
+            SegmentRangeMutation::DropOneBoundaryHash => {
+                assert!(proof.len() >= 2 * HASH_SIZE);
+                proof.drain(..HASH_SIZE);
+            }
+            SegmentRangeMutation::WrongFirstSegment
+            | SegmentRangeMutation::BytesOneSegmentLonger
+            | SegmentRangeMutation::BytesOneSegmentShorter => {}
+        }
+        assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
+
+        let start = usize::try_from(case.proof_first_segment * geometry.segment_size()).unwrap();
+        let end = usize::try_from(
+            (case.proof_first_segment + case.byte_segment_count) * geometry.segment_size(),
+        )
+        .unwrap()
+        .min(data.len());
+        let bytes = &data[start..end];
+        match verify_segment_range(
+            &geometry,
+            &tree.data_commitment(),
+            case.data_size,
+            case.first_segment,
+            bytes,
+            &proof,
+        ) {
+            Ok(()) => panic!("{} verified, expected {}", case.name, case.expected_error),
+            Err(err) => assert_eq!(error_kind(&err), case.expected_error, "{}", case.name),
+        }
+    }
+}
+
 fn check_multi_segment(file: &VectorFile<MultiSegmentCase>) {
     let geometry_json = file
         .geometry
@@ -1814,6 +1926,35 @@ struct SegmentRangeProofCase {
     byte_length: u64,
     data_commitment: String,
     proof: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentRangeNegativeCase {
+    name: String,
+    pattern: String,
+    data_size: u64,
+    first_segment: u64,
+    proof_first_segment: u64,
+    proof_segment_count: u64,
+    byte_segment_count: u64,
+    mutation: SegmentRangeMutation,
+    #[serde(default)]
+    sibling_index: Option<u32>,
+    data_commitment: String,
+    proof: String,
+    expected_error: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum SegmentRangeMutation {
+    FlipBoundaryBit0,
+    AppendOneZeroHash,
+    DropOneBoundaryHash,
+    WrongFirstSegment,
+    BytesOneSegmentLonger,
+    BytesOneSegmentShorter,
 }
 
 #[derive(Debug, Deserialize)]

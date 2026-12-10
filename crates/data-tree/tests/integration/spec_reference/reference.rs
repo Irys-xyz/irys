@@ -101,7 +101,7 @@ impl Geometry {
 /// Why a verifier rejects an input: one variant per spec §5 `require` group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rejection {
-    /// `n` outside `1 ..= max`, `c ≥ C`, or `j ≥ segments_per_chunk`.
+    /// `n` outside `1 ..= max`, an index outside the tree, or an invalid segment range.
     Range,
     /// `len(bytes)` is not `chunk_len` or `segment_len`.
     ByteLength,
@@ -583,4 +583,208 @@ pub(crate) fn verify_segment(
     } else {
         Err(Rejection::Commitment)
     }
+}
+
+/// `verify_segment_range(G, D, n, first, bytes, proof)` in spec §5 order.
+pub(crate) fn verify_segment_range(
+    geometry: &Geometry,
+    commitment: &Hash,
+    data_size: u64,
+    first_segment: u64,
+    bytes: &[u8],
+    proof: &[u8],
+) -> Result<(), Rejection> {
+    if !(1..=geometry.max_data_size()).contains(&data_size) {
+        return Err(Rejection::Range);
+    }
+    let actual = u64::try_from(bytes.len()).expect("slice length fits u64");
+    let segment_count = if actual == 0 {
+        0
+    } else {
+        actual.div_ceil(geometry.segment_size())
+    };
+    let data_segment_count = data_size.div_ceil(geometry.segment_size());
+    let Some(end_segment) = first_segment.checked_add(segment_count) else {
+        return Err(Rejection::Range);
+    };
+    if segment_count == 0 || first_segment >= data_segment_count || end_segment > data_segment_count
+    {
+        return Err(Rejection::Range);
+    }
+    let start_byte = first_segment
+        .checked_mul(geometry.segment_size())
+        .ok_or(Rejection::Range)?;
+    let end_byte = end_segment
+        .checked_mul(geometry.segment_size())
+        .ok_or(Rejection::Range)?
+        .min(data_size);
+    if actual != end_byte - start_byte {
+        return Err(Rejection::ByteLength);
+    }
+
+    let chunk_count = geometry.chunk_count(data_size);
+    let per_chunk = u64::from(geometry.segments_per_chunk);
+    let first_chunk = u32::try_from(first_segment / per_chunk).expect("chunk index fits");
+    let last_chunk = u32::try_from((end_segment - 1) / per_chunk).expect("chunk index fits");
+    let mut expected_hash_count = 1_usize;
+    for chunk_index in first_chunk..=last_chunk {
+        let chunk_start = u64::from(chunk_index) * per_chunk;
+        let local_start = u32::try_from(first_segment.max(chunk_start) - chunk_start).unwrap();
+        let local_end =
+            u32::try_from(end_segment.min(chunk_start + per_chunk) - chunk_start).unwrap();
+        expected_hash_count +=
+            boundary_hash_count(local_start, local_end, geometry.segments_per_chunk);
+    }
+    expected_hash_count += boundary_hash_count(first_chunk, last_chunk + 1, chunk_count);
+    if proof.len() != HASH_SIZE * expected_hash_count {
+        return Err(Rejection::ProofLength);
+    }
+    let hashes = proof_hashes(proof);
+    require_size_witness_last(geometry, data_size, &hashes)?;
+    let (witness, siblings) = hashes.split_last().expect("proof holds witness");
+    let mut cursor = BoundaryCursor::new(siblings);
+    let mut byte_offset = 0_usize;
+    let mut chunk_nodes = Vec::new();
+    for chunk_index in first_chunk..=last_chunk {
+        let chunk_start = u64::from(chunk_index) * per_chunk;
+        let local_start = u32::try_from(first_segment.max(chunk_start) - chunk_start).unwrap();
+        let local_end =
+            u32::try_from(end_segment.min(chunk_start + per_chunk) - chunk_start).unwrap();
+        let mut nodes = Vec::new();
+        for segment_index in local_start..local_end {
+            let length =
+                usize::try_from(geometry.segment_len(data_size, chunk_index, segment_index))
+                    .expect("segment length fits usize");
+            let end = byte_offset + length;
+            nodes.push(leaf(&bytes[byte_offset..end]));
+            byte_offset = end;
+        }
+        let data_segments = u32::try_from(
+            geometry
+                .chunk_len(data_size, chunk_index)
+                .div_ceil(geometry.segment_size()),
+        )
+        .expect("data segments fit u32");
+        let root = climb_interval(
+            nodes,
+            local_start,
+            local_end,
+            geometry.segments_per_chunk,
+            Some(data_segments),
+            &mut cursor,
+        )?;
+        chunk_nodes.push(chunk_leaf(chunk_index, &root));
+    }
+    let root = climb_interval(
+        chunk_nodes,
+        first_chunk,
+        last_chunk + 1,
+        chunk_count,
+        None,
+        &mut cursor,
+    )?;
+    if !cursor.is_empty() || node(&root, witness) != *commitment {
+        Err(Rejection::Commitment)
+    } else {
+        Ok(())
+    }
+}
+
+fn boundary_hash_count(mut start: u32, mut end: u32, mut width: u32) -> usize {
+    let mut count = 0;
+    while width > 1 {
+        if start % 2 == 1 {
+            count += 1;
+        }
+        if end % 2 == 1 && end < width {
+            count += 1;
+        }
+        start /= 2;
+        end = end.div_ceil(2);
+        width = width.div_ceil(2);
+    }
+    count
+}
+
+struct BoundaryCursor<'a> {
+    hashes: &'a [Hash],
+    offset: usize,
+}
+
+impl<'a> BoundaryCursor<'a> {
+    fn new(hashes: &'a [Hash]) -> Self {
+        Self { hashes, offset: 0 }
+    }
+
+    fn next(&mut self) -> Result<Hash, Rejection> {
+        let hash = self
+            .hashes
+            .get(self.offset)
+            .copied()
+            .ok_or(Rejection::Commitment)?;
+        self.offset += 1;
+        Ok(hash)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.offset == self.hashes.len()
+    }
+}
+
+fn climb_interval(
+    mut nodes: Vec<Hash>,
+    mut start: u32,
+    mut end: u32,
+    mut width: u32,
+    data_segments: Option<u32>,
+    proof: &mut BoundaryCursor<'_>,
+) -> Result<Hash, Rejection> {
+    let mut level = 0_u32;
+    while width > 1 {
+        if start % 2 == 1 {
+            let sibling_index = start - 1;
+            let sibling = checked_boundary(proof, sibling_index, level, data_segments)?;
+            nodes.insert(0, sibling);
+            start -= 1;
+        }
+        if end % 2 == 1 && end < width {
+            let sibling = checked_boundary(proof, end, level, data_segments)?;
+            nodes.push(sibling);
+            end += 1;
+        }
+        let mut parents = Vec::with_capacity(nodes.len().div_ceil(2));
+        let mut pairs = nodes.chunks_exact(2);
+        for pair in &mut pairs {
+            parents.push(node(&pair[0], &pair[1]));
+        }
+        if let Some(carried) = pairs.remainder().first() {
+            parents.push(*carried);
+        }
+        nodes = parents;
+        start /= 2;
+        end = end.div_ceil(2);
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    if nodes.len() == 1 {
+        Ok(nodes[0])
+    } else {
+        Err(Rejection::Commitment)
+    }
+}
+
+fn checked_boundary(
+    proof: &mut BoundaryCursor<'_>,
+    node_index: u32,
+    level: u32,
+    data_segments: Option<u32>,
+) -> Result<Hash, Rejection> {
+    let sibling = proof.next()?;
+    if let Some(data_segments) = data_segments {
+        let subtree_start = node_index.checked_shl(level).ok_or(Rejection::Commitment)?;
+        if subtree_start >= data_segments && sibling != empty(level) {
+            return Err(Rejection::Commitment);
+        }
+    }
+    Ok(sibling)
 }
