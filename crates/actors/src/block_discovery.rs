@@ -421,13 +421,15 @@ impl BlockDiscoveryServiceInner {
         };
 
         //====================================
-        // Submit ledger TX validation
+        // Publish ledger TX validation
         //------------------------------------
-        // Get all the submit ledger transactions for the new block, error if not found
-        // this is how we validate that the TXIDs in the Submit Ledger are real transactions.
+        // Get all the Publish ledger transactions for the new block, error if not found.
+        // The ingress-proof cap and decoder must read the Publish entry by ledger id;
+        // peer-controlled header order does not identify a ledger.
         let publish_ledger = new_block_header
             .data_ledgers
-            .get(DataLedger::Publish as usize)
+            .iter()
+            .find(|ledger| ledger.ledger_id == DataLedger::Publish as u32)
             .ok_or_else(|| {
                 BlockDiscoveryError::InvalidDataLedgersLength(
                     DataLedger::Publish.into(),
@@ -1362,6 +1364,100 @@ mod data_tx_lookup_tests {
                 }
             ))
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn swapped_ledgers_over_cap_is_rejected_before_post_cap_work() -> eyre::Result<()> {
+        use crate::mempool_service::{AtomicMempoolState, create_state};
+        use crate::services::ServiceSenders;
+        use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
+        use irys_reward_curve::HalvingCurve;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{NodeConfig, U256};
+        use irys_vdf::state::VdfState;
+        use std::sync::{RwLock, atomic::AtomicBool};
+
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.previous_block_hash = H256::zero();
+        genesis.cumulative_diff = U256::from(0);
+        genesis.test_sign();
+
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = 2;
+        header.previous_block_hash = genesis.block_hash;
+        let max_proofs = config
+            .consensus
+            .hardforks
+            .max_ingress_proofs_per_block_at(header.timestamp_secs());
+        let proof_count = usize::from(max_proofs) + 1;
+        header.data_ledgers = vec![
+            DataTransactionLedger {
+                ledger_id: DataLedger::Submit as u32,
+                ..Default::default()
+            },
+            DataTransactionLedger {
+                ledger_id: DataLedger::Publish as u32,
+                proofs: Some(IngressProofsList(vec![
+                    IngressProof::default();
+                    proof_count
+                ])),
+                ..Default::default()
+            },
+        ];
+        header.test_sign();
+        let body = BlockBody {
+            block_hash: header.block_hash,
+            data_transactions: vec![],
+            commitment_transactions: vec![],
+        };
+        let block = Arc::new(SealedBlock::new(header, body)?);
+        let block_hash = block.header().block_hash;
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("discovery_swapped_ledgers")
+            .build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))?;
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            config.consensus.clone(),
+        ))));
+        let mempool_guard =
+            MempoolReadGuard::new(AtomicMempoolState::new(create_state(&config.mempool, &[])));
+        let (service_senders, _receivers) = ServiceSenders::new();
+        let validator = BlockDiscoveryServiceInner {
+            block_index_guard,
+            block_tree_guard,
+            mempool_guard,
+            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?),
+            reward_curve: Arc::new(HalvingCurve {
+                inflation_cap: config.consensus.block_reward_config.inflation_cap,
+                half_life_secs: config.consensus.block_reward_config.half_life_secs as u128,
+            }),
+            db,
+            vdf_steps_guard: VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
+                10,
+                0,
+                Arc::new(AtomicBool::new(false)),
+            )))),
+            service_senders,
+            config,
+        };
+
+        let verdict = validator.block_discovered(block, true).await;
+        assert!(matches!(
+            verdict,
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::TooManyIngressProofs { max, got }
+            )) if max == max_proofs && got == proof_count
+        ));
+        assert!(
+            !discovery_post_ingress_cap_work_seen(block_hash),
+            "group decoding or ancestry work started for an over-cap block"
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
