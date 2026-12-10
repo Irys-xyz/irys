@@ -6650,17 +6650,11 @@ mod tests {
         Ok(())
     }
 
-    /// `(None, None)` anomalous-state arm with local-proof exemption:
-    /// `all_txs_confirmed == true` (only reachable with empty `txid_set`,
-    /// since any non-confirmed tx flips the flag false) combined with
-    /// `inclusion_max_height == None` and `expiry_height == None`.  Under
-    /// the eviction-candidate rule this fires the `(None, true)` arm and
-    /// would evict — except the local-proof check at the bottom of the arm
-    /// preserves any entry that still carries a useful commitment.  This
-    /// test exercises that exact path: clearing `txid_set` to reach
-    /// `all_txs_confirmed = true` without metadata, then asserting survival.
+    /// An orphaned local proof is not linked to an anomalous `(None, None)`
+    /// root whose `txid_set` is empty, so it cannot exempt the root from
+    /// eviction. The proof row remains independently keyed by its tx id.
     #[tokio::test]
-    async fn does_not_prune_anomalous_none_none_state_with_local_proof() -> eyre::Result<()> {
+    async fn prunes_anomalous_empty_txid_set_despite_orphaned_local_proof() -> eyre::Result<()> {
         let node_config = NodeConfig::testing();
         let config = Config::new_with_random_peer_id(node_config);
         let _temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
@@ -6700,16 +6694,20 @@ mod tests {
             eyre::Ok(())
         })??;
 
-        // Add a local ingress proof for this data_root.
+        // Store the proof without the test helper, which would link its tx id
+        // back into the CDR and stop it from being an orphan.
         let signer = config.irys_signer();
         let local_addr = signer.address();
         db.update_cache(|wtx| {
             let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
-            store_test_ingress_proof(
-                wtx,
-                &ingress_proof,
-                local_addr,
-                &irys_types::data_tree::Geometry::TESTING,
+            wtx.put::<IngressProofs>(
+                ingress_proof.tx_id,
+                irys_database::tables::CompactCachedIngressProof(
+                    irys_types::ingress::CachedIngressProof {
+                        address: local_addr,
+                        proof: ingress_proof,
+                    },
+                ),
             )?;
             eyre::Ok(())
         })??;
@@ -6736,8 +6734,16 @@ mod tests {
             prune_recheck_pause: Arc::new(PruneRecheckPause::new()),
         };
 
-        // Without the local-proof exemption the (None, None) state would be
-        // evicted; with it the entry must survive.
+        db.view_cache_eyre(|rtx| {
+            let cached = rtx
+                .get::<CachedDataRoots>(
+                    tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+                )?
+                .ok_or_else(|| eyre::eyre!("missing anomalous CachedDataRoots entry"))?;
+            assert!(cached.txid_set.is_empty());
+            Ok(())
+        })?;
+
         service_task.prune_data_root_cache(1, &no_live_slots)?;
 
         db.view_cache(|rtx| -> eyre::Result<()> {
@@ -6747,8 +6753,12 @@ mod tests {
                 )?
                 .is_some();
             eyre::ensure!(
-                has_root,
-                "CachedDataRoots in (None, None) state with local proof should NOT have been pruned"
+                !has_root,
+                "an orphaned local proof must not preserve an anomalous empty-txid root"
+            );
+            eyre::ensure!(
+                rtx.get::<IngressProofs>(tx_header.id)?.is_some(),
+                "pruning an unlinked root must not invent a tx id with which to delete the orphan proof"
             );
             Ok(())
         })??;

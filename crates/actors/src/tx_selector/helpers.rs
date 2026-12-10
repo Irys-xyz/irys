@@ -1143,9 +1143,12 @@ mod tests {
                 vec![BTreeSet::new()],
             )];
 
-            let Some((selected, tx_indices)) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8) else {
+            let selected = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8);
+            if candidate_count + 1 < required_count {
                 return Ok(());
-            };
+            }
+            let (selected, tx_indices) = selected
+                .expect("enough candidates to cover every chunk must produce a selection");
             assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
         }
     }

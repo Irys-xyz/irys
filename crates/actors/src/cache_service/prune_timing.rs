@@ -365,11 +365,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
         setup_start.elapsed().as_secs_f64()
     );
     let body = vec![42; body_bytes];
-    let ingress_hash = irys_types::generate_signer_chunk_root(
-        &irys_types::data_tree::Geometry::TESTING,
-        &body,
-        local_address,
-    )?;
+    let ingress_hash = irys_types::generate_signer_chunk_root(&geometry, &body, local_address)?;
     // Every fixture tx is resolved. Cached, each block is walked once to its
     // end; uncached, each tx walks its block's prefix up to itself.
     let (expected_prefix_reads, expected_canonical_lookups) = if span_cache {
@@ -444,6 +440,11 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
             remaining, 0,
             "the measured pass must delete every eligible body"
         );
+        let deleted = before - remaining;
+        assert_eq!(
+            deleted, roots,
+            "the measured capacity-prune pass must actually run"
+        );
         assert_eq!(reads.root_headers, u64::try_from(transactions)?);
         assert_eq!(reads.prefix_headers, expected_prefix_reads);
         assert_eq!(reads.canonical_lookups, expected_canonical_lookups);
@@ -453,7 +454,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                 "roots": roots, "transactions_per_block": per_block, "copies": copies,
                 "body_bytes": body_bytes, "tree_blocks": tree_blocks,
                 "span_cache": span_cache, "sample": sample,
-                "deleted": before - remaining,
+                "deleted": deleted,
                 "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
                 "reads": reads,
                 "debug_assertions": cfg!(debug_assertions), "cache_state": "warm_after_fixture_or_refill",

@@ -3800,39 +3800,37 @@ mod tests {
         let tx_id = cached.txid_set[0];
         let shutdown = Arc::clone(&fixture.service.shutdown);
         let generation_state = fixture.service.generation_state.clone();
+        let observed_batches = Arc::new(AtomicU64::new(0));
+        let batches = Arc::clone(&observed_batches);
+        fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+            assert!(generation_state.is_generating(tx_id, 0, chunk_count));
+            assert_eq!(batches.fetch_add(1, Ordering::SeqCst), 0);
+            shutdown.store(true, Ordering::Release);
+        }));
         let mut signatures = 4;
         let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
         let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
         let mut stats = SweepStats::default();
         let placements = [(0, chunk_count)];
-        let process = fixture.service.process_commitment(
-            commitment,
-            &cached,
-            &placements,
-            0,
-            UnixTimestamp::from_secs(0),
-            &fixture.snapshot,
-            false,
-            &mut signatures,
-            &mut bodies,
-            &mut leaves,
-            &mut stats,
-        );
-        let interrupt = async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while !generation_state.is_generating(tx_id, 0, chunk_count) {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "the inline build never took its lease"
-                );
-                tokio::task::yield_now().await;
-            }
-            shutdown.store(true, Ordering::Release);
-        };
-
-        let (result, ()) = tokio::join!(process, interrupt);
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &placements,
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
 
         assert!(result.unattempted_runs);
+        assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
         assert_eq!(stats.failed, 0);
         assert_eq!(signatures, 4);
         Ok(())
