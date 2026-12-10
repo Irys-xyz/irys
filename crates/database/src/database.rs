@@ -2270,6 +2270,7 @@ pub fn store_ingress_proof_checked(
         minimum_valid_anchor_height,
         reanchor_margin,
         anchor_height,
+        false,
     )
 }
 
@@ -2282,8 +2283,11 @@ fn store_ingress_proof_for_address_checked(
     minimum_valid_anchor_height: u64,
     reanchor_margin: u64,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+    from_peer: bool,
 ) -> eyre::Result<StoreOutcome> {
     let data_commitment = ingress_proof.data_commitment(geometry)?;
+    let new_covers_whole_tx = ingress_proof.chunk_start == 0
+        && ingress_proof.chunk_end == geometry.chunk_count(ingress_proof.data_size)?;
     let cdr = tx.get::<CachedDataRoots>(data_commitment)?.ok_or_else(|| {
         eyre::eyre!("Data commitment {data_commitment} not found in CachedDataRoots")
     })?;
@@ -2353,9 +2357,12 @@ fn store_ingress_proof_for_address_checked(
             continue;
         }
 
-        // A strictly wider containing proof must double the stored length within a
-        // re-anchor window. This bounds accepted replacements logarithmically instead
-        // of permitting one replacement per added chunk.
+        // A strictly wider containing proof from a peer must double the stored
+        // length within a re-anchor window, or cover the whole tx. This bounds the
+        // replacements a peer can force to about log2 of the chunk count, not one per
+        // added chunk. The whole-tx proof is the widest possible, so it ends the chain.
+        // This node's own proofs are not bounded: they grow only as its held runs and
+        // complete units grow, and dropping them would make the sweep sign them again.
         let new_contains_old = ingress_proof.chunk_start <= old.chunk_start
             && ingress_proof.chunk_end >= old.chunk_end;
         let new_anchor_not_older = new_anchor_height
@@ -2369,7 +2376,10 @@ fn store_ingress_proof_for_address_checked(
         };
         if new_contains_old
             && new_anchor_not_older
-            && (new_anchor_is_past_margin || new_range_at_least_doubles)
+            && (!from_peer
+                || new_anchor_is_past_margin
+                || new_range_at_least_doubles
+                || new_covers_whole_tx)
         {
             replace[index] = true;
         } else {
@@ -2471,6 +2481,7 @@ pub fn store_external_ingress_proof_checked(
         minimum_valid_anchor_height,
         reanchor_margin,
         anchor_height,
+        true,
     )
 }
 
@@ -3759,7 +3770,7 @@ mod tests {
     mod ingress_proof_storage_tests {
         use super::super::{
             StoreOutcome, delete_ingress_proof_if_unchanged, ingress_proofs_by_tx_signer,
-            store_external_ingress_proof_checked,
+            store_external_ingress_proof_checked, store_ingress_proof_for_address_checked,
         };
         use crate::{
             DatabaseProvider,
@@ -3922,6 +3933,63 @@ mod tests {
         }
 
         #[test]
+        fn same_anchor_widening_to_the_whole_tx_replaces() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            // 320 bytes in 32-byte chunks: 10 chunks. 10 is not double 6.
+            let slot = proof(0, 6, 1);
+            let whole = proof(0, 10, 1);
+            assert_eq!(Geometry::TESTING.chunk_count(whole.data_size)?, 10);
+            store(&db, &slot, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(&db, &whole, address, Some(100), &[(slot.anchor, 100)])?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, whole);
+            Ok(())
+        }
+
+        #[test]
+        fn own_same_anchor_widening_without_doubling_replaces() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let original = proof(0, 4, 1);
+            let wider = proof(0, 5, 1);
+            let store_own = |proof: &IngressProof, anchor_heights: &[(H256, u64)]| {
+                db.update_cache_eyre(|tx| {
+                    store_ingress_proof_for_address_checked(
+                        tx,
+                        proof,
+                        address,
+                        &Geometry::TESTING,
+                        Some(100),
+                        MINIMUM_VALID_ANCHOR_HEIGHT,
+                        REANCHOR_MARGIN,
+                        |anchor| {
+                            Ok(anchor_heights.iter().find_map(|(known_anchor, height)| {
+                                (*known_anchor == anchor).then_some(*height)
+                            }))
+                        },
+                        false,
+                    )
+                })
+            };
+            store_own(&original, &[])?;
+
+            assert_eq!(
+                store_own(&wider, &[(original.anchor, 100)])?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, wider);
+            Ok(())
+        }
+
+        #[test]
         fn same_anchor_widening_that_doubles_replaces() -> eyre::Result<()> {
             let (_path, db, data_commitment) = open_cache_with_data_root()?;
             let address = IrysAddress::random();
@@ -3984,7 +4052,10 @@ mod tests {
             let mut stored_ends = Vec::new();
             let mut replacements = 0;
 
-            for chunk_end in 1..=64 {
+            // 320 bytes in 32-byte chunks: 10 chunks.
+            let chunk_count = Geometry::TESTING.chunk_count(proof(0, 1, 1).data_size)?;
+            assert_eq!(chunk_count, 10);
+            for chunk_end in 1..=chunk_count {
                 let candidate = proof(0, chunk_end, 1);
                 let outcome = store(&db, &candidate, address, Some(100), &anchor_heights)?;
                 if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
@@ -3995,13 +4066,14 @@ mod tests {
                 }
             }
 
-            assert_eq!(stored_ends, [1, 2, 4, 8, 16, 32, 64]);
-            assert_eq!(replacements, 6);
+            // Doubling steps, then the whole tx (10 is not double 8).
+            assert_eq!(stored_ends, [1, 2, 4, 8, 10]);
+            assert_eq!(replacements, 4);
             let stored = stored_proofs(&db, data_commitment, address)?;
             assert_eq!(stored.len(), 1);
             assert_eq!(
                 (stored[0].proof.chunk_start, stored[0].proof.chunk_end),
-                (0, 64)
+                (0, chunk_count)
             );
             Ok(())
         }
