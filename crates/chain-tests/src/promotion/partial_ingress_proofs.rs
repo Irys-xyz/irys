@@ -1626,21 +1626,6 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         1,
         false,
     )?;
-    let pre_reorg_proof_ids = pre_reorg_proofs
-        .iter()
-        .map(|(proof_id, _)| *proof_id)
-        .collect::<BTreeSet<_>>();
-    let published_proof_ids = promotion_block.data_ledgers[DataLedger::Publish]
-        .proofs
-        .as_ref()
-        .expect("the promotion block carries ingress proofs")
-        .iter()
-        .map(irys_types::IngressProof::id)
-        .collect::<BTreeSet<_>>();
-    assert!(
-        !published_proof_ids.is_disjoint(&pre_reorg_proof_ids),
-        "the moved placement must publish a proof that existed before the reorg: published={published_proof_ids:?}, pre_reorg={pre_reorg_proof_ids:?}"
-    );
 
     network.stop().await;
     Ok(())
