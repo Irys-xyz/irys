@@ -1762,24 +1762,29 @@ fn publish_ingress_proof_count_is_valid(
     publish_tx_count: usize,
     number_of_ingress_proofs_total: u8,
     max_ingress_proofs_per_block: u16,
+    fission_active: bool,
 ) -> Result<(), PreValidationError> {
     if publish_tx_count > 0 && publish_ledger.proofs.is_none() {
         return Err(PreValidationError::IngressProofsMissing);
     }
-    // An empty Publish ledger is not pinned: released producers wrote the
-    // configured N there without the stake clamp, and those blocks must stay
-    // valid. Its count has no effect, because no proof is credited.
-    let Some(proofs) = &publish_ledger.proofs else {
-        return Ok(());
-    };
-    let proof_count = proofs.len();
-    // `proofs: None` is the one empty form.
+    // Before Fission, an empty Publish ledger is not pinned because released
+    // producers wrote the configured N there without the stake clamp. From
+    // Fission onward, it is pinned to the stake-clamped consensus value.
     if publish_tx_count == 0 {
-        return Err(PreValidationError::PublishLedgerProofCountMismatch {
-            proof_count,
-            tx_count: publish_tx_count,
-        });
+        if let Some(proofs) = &publish_ledger.proofs {
+            return Err(PreValidationError::PublishLedgerProofCountMismatch {
+                proof_count: proofs.len(),
+                tx_count: publish_tx_count,
+            });
+        }
+        if !fission_active {
+            return Ok(());
+        }
     }
+    let proof_count = publish_ledger
+        .proofs
+        .as_ref()
+        .map_or(0, |proofs| proofs.len());
     if proof_count > usize::from(max_ingress_proofs_per_block) {
         return Err(PreValidationError::TooManyIngressProofs {
             max: max_ingress_proofs_per_block,
@@ -1928,6 +1933,10 @@ async fn recover_validated_ingress_signers_with(
         block.timestamp_secs(),
         &parent_epoch_snapshot,
     );
+    let fission_active = matches!(
+        parent_epoch_snapshot.consensus_context().fission(),
+        Activation::Active(_)
+    );
     publish_ingress_proof_count_is_valid(
         publish_ledger,
         publish_txs.len(),
@@ -1936,6 +1945,7 @@ async fn recover_validated_ingress_signers_with(
             .consensus
             .hardforks
             .max_ingress_proofs_per_block_at(block.timestamp_secs()),
+        fission_active,
     )?;
     ingress_proof_chain_ids_are_valid(publish_ledger, config.consensus.chain_id)?;
 
@@ -2026,11 +2036,16 @@ pub async fn prevalidate_block(
         .consensus
         .hardforks
         .max_ingress_proofs_per_block_at(block.timestamp_secs());
+    let fission_active = matches!(
+        parent_epoch_snapshot.consensus_context().fission(),
+        Activation::Active(_)
+    );
     publish_ingress_proof_count_is_valid(
         publish_ledger,
         publish_tx_count,
         required_copies,
         max_ingress_proofs_per_block,
+        fission_active,
     )?;
     let max_ingress_proofs_per_tx = config
         .consensus
@@ -8597,8 +8612,15 @@ mod tests {
         ledger: &DataTransactionLedger,
         tx_count: usize,
         required: u8,
+        fission_active: bool,
     ) -> Result<(), PreValidationError> {
-        super::publish_ingress_proof_count_is_valid(ledger, tx_count, required, 2_200)
+        super::publish_ingress_proof_count_is_valid(
+            ledger,
+            tx_count,
+            required,
+            2_200,
+            fission_active,
+        )
     }
 
     fn signer_artifact(block: &IrysBlockHeader) -> Arc<ValidatedIngressSigners> {
@@ -10695,14 +10717,14 @@ mod tests {
         // The attack understates the required copy count.
         let short = publish_ledger_with_proofs(vec![tx_id], 1, Some(1));
         assert!(matches!(
-            publish_ingress_proof_count_is_valid_for_test(&short, 1, 3),
+            publish_ingress_proof_count_is_valid_for_test(&short, 1, 3, true),
             Err(PreValidationError::IngressProofCountMismatch { .. })
         ));
 
         // Empty publish txs but proofs present is also a mismatch (0 * N == 0).
         let orphan_proofs = publish_ledger_with_proofs(vec![], 1, Some(3));
         assert!(matches!(
-            publish_ingress_proof_count_is_valid_for_test(&orphan_proofs, 0, 3),
+            publish_ingress_proof_count_is_valid_for_test(&orphan_proofs, 0, 3, true),
             Err(PreValidationError::PublishLedgerProofCountMismatch { .. })
         ));
 
@@ -10711,7 +10733,7 @@ mod tests {
         // signature check verify only a subset. Must be rejected.
         let understated = publish_ledger_with_proofs(vec![tx_id], 3, Some(1));
         assert!(matches!(
-            publish_ingress_proof_count_is_valid_for_test(&understated, 1, 3),
+            publish_ingress_proof_count_is_valid_for_test(&understated, 1, 3, true),
             Err(PreValidationError::IngressProofCountMismatch {
                 expected: 3,
                 actual: 1
@@ -10720,24 +10742,13 @@ mod tests {
 
         // A variable number of range proofs is valid at this stage.
         let ok = publish_ledger_with_proofs(vec![tx_id], 3, Some(3));
-        assert!(publish_ingress_proof_count_is_valid_for_test(&ok, 1, 3).is_ok());
+        assert!(publish_ingress_proof_count_is_valid_for_test(&ok, 1, 3, true).is_ok());
         let split_copy = publish_ledger_with_proofs(vec![tx_id], 5, Some(3));
-        assert!(publish_ingress_proof_count_is_valid_for_test(&split_copy, 1, 3).is_ok());
-
-        let mut canonical_empty = ledger_with_tx(DataLedger::Publish, tx_id);
-        canonical_empty.tx_ids = H256List::new();
-        canonical_empty.required_proof_count = Some(3);
-        assert!(publish_ingress_proof_count_is_valid_for_test(&canonical_empty, 0, 3).is_ok());
-
-        // An empty Publish ledger does not pin the count: released producers
-        // wrote the configured N there without the stake clamp.
-        let mut missing_count = canonical_empty;
-        missing_count.required_proof_count = None;
-        assert!(publish_ingress_proof_count_is_valid_for_test(&missing_count, 0, 3).is_ok());
+        assert!(publish_ingress_proof_count_is_valid_for_test(&split_copy, 1, 3, true).is_ok());
 
         let noncanonical_empty = publish_ledger_with_proofs(vec![], 0, Some(3));
         assert_eq!(
-            publish_ingress_proof_count_is_valid_for_test(&noncanonical_empty, 0, 3),
+            publish_ingress_proof_count_is_valid_for_test(&noncanonical_empty, 0, 3, true),
             Err(PreValidationError::PublishLedgerProofCountMismatch {
                 proof_count: 0,
                 tx_count: 0,
@@ -10746,8 +10757,45 @@ mod tests {
 
         let missing_proofs = ledger_with_tx(DataLedger::Publish, tx_id);
         assert_eq!(
-            publish_ingress_proof_count_is_valid_for_test(&missing_proofs, 1, 3),
+            publish_ingress_proof_count_is_valid_for_test(&missing_proofs, 1, 3, true),
             Err(PreValidationError::IngressProofsMissing)
+        );
+    }
+
+    #[test]
+    fn empty_publish_ledger_is_not_pinned_before_fission() {
+        let mut ledger = ledger_with_tx(DataLedger::Publish, H256::zero());
+        ledger.tx_ids = H256List::new();
+        ledger.required_proof_count = Some(2);
+        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, false).is_ok());
+
+        ledger.required_proof_count = None;
+        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, false).is_ok());
+    }
+
+    #[test]
+    fn empty_publish_ledger_is_pinned_from_fission() {
+        let mut ledger = ledger_with_tx(DataLedger::Publish, H256::zero());
+        ledger.tx_ids = H256List::new();
+        ledger.required_proof_count = Some(3);
+        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true).is_ok());
+
+        ledger.required_proof_count = Some(2);
+        assert_eq!(
+            publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true),
+            Err(PreValidationError::IngressProofCountMismatch {
+                expected: 3,
+                actual: 2,
+            })
+        );
+
+        ledger.required_proof_count = None;
+        assert_eq!(
+            publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true),
+            Err(PreValidationError::IngressProofCountMismatch {
+                expected: 3,
+                actual: 0,
+            })
         );
     }
 
