@@ -566,9 +566,7 @@ impl ChunkIngressServiceInner {
         context.generate_inline = true;
         let executor = context.exec.clone();
         let check: IngressProofReadinessCheck = Arc::new(move |data_commitment| {
-            if let Err(error) =
-                context.try_generate_ingress_proof_for_root(data_commitment, None, None)
-            {
+            if let Err(error) = context.try_generate_ingress_proof_for_root(data_commitment) {
                 warn!(%data_commitment, ?error, "Failed upload ingress-proof readiness check");
             }
         });
@@ -1426,17 +1424,15 @@ impl ChunkIngressServiceInner {
     pub(crate) fn try_generate_ingress_proof_for_root(
         &self,
         data_commitment: DataCommitment,
-        arriving_tx_offset: Option<u32>,
-        only_tx_id: Option<H256>,
     ) -> Result<(), ChunkIngressError> {
-        IngressProofReadinessContext::from(self).try_generate_ingress_proof_for_root(
-            data_commitment,
-            arriving_tx_offset,
-            only_tx_id,
-        )
+        IngressProofReadinessContext::from(self)
+            .try_generate_ingress_proof_for_root(data_commitment)
     }
 
-    async fn schedule_ingress_proof_readiness_check(&self, data_commitment: DataCommitment) {
+    pub(super) async fn schedule_ingress_proof_readiness_check(
+        &self,
+        data_commitment: DataCommitment,
+    ) {
         self.ingress_proof_readiness_scheduler
             .schedule(&self.ingress_proof_generation_state, data_commitment)
             .await;
@@ -1452,9 +1448,19 @@ impl IngressProofReadinessContext {
     fn try_generate_ingress_proof_for_root(
         &self,
         data_commitment: DataCommitment,
-        arriving_tx_offset: Option<u32>,
-        only_tx_id: Option<H256>,
     ) -> Result<(), ChunkIngressError> {
+        let local_address = self.config.irys_signer().address();
+        let epoch_snapshot = self.block_tree_read_guard.read().canonical_epoch_snapshot();
+        if !epoch_snapshot.is_staked(local_address) {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        tests::CACHE_ROW_READ_OBSERVER.with(|observer| {
+            if let Some(observer) = observer.borrow().as_ref() {
+                observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
         let cached_data_root = self
             .irys_db
             .view_cache_eyre(|read_tx| {
@@ -1479,9 +1485,7 @@ impl IngressProofReadinessContext {
             .chunk_count(data_size)
             .map_err(|error| ChunkIngressError::other_display(error, true))?;
 
-        let local_address = self.config.irys_signer().address();
-
-        let (latest_hash, latest_height, latest_timestamp, epoch_snapshot) = {
+        let (latest_hash, latest_height, latest_timestamp) = {
             let block_tree = self.block_tree_read_guard.read();
             (
                 block_tree.get_latest_canonical_entry().block_hash(),
@@ -1491,19 +1495,12 @@ impl IngressProofReadinessContext {
                     .header()
                     .timestamp
                     .to_secs(),
-                block_tree.canonical_epoch_snapshot(),
             )
         };
-        if !epoch_snapshot.is_staked(local_address) {
-            return Ok(());
-        }
         let mut tx_ids = cdr.txid_set.clone();
         tx_ids.sort_unstable();
         tx_ids.dedup();
         for tx_id in tx_ids {
-            if only_tx_id.is_some_and(|expected| expected != tx_id) {
-                continue;
-            }
             let canonical_placements =
                 match crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
                     std::slice::from_ref(&tx_id),
@@ -1577,11 +1574,6 @@ impl IngressProofReadinessContext {
             }
             let assigned_units = assigned_ranges
                 .iter()
-                .filter(|range| {
-                    arriving_tx_offset.is_none_or(|offset| {
-                        range.chunk_start <= offset && offset < range.chunk_end
-                    })
-                })
                 .map(|range| (range.chunk_start, range.chunk_end))
                 .filter(|&(chunk_start, chunk_end)| {
                     !usable_own_proofs.iter().any(|proof| {
@@ -2632,6 +2624,10 @@ mod tests {
         pub(super) static MODULE_WRITE_OBSERVER: std::cell::RefCell<Option<
             std::sync::Arc<std::sync::atomic::AtomicUsize>
         >> = const { std::cell::RefCell::new(None) };
+        /// Optional counter incremented before each cached-data-root row read.
+        pub(super) static CACHE_ROW_READ_OBSERVER: std::cell::RefCell<Option<
+            std::sync::Arc<std::sync::atomic::AtomicUsize>
+        >> = const { std::cell::RefCell::new(None) };
     }
 
     /// Parks a chunk under its own commitment, the way ingress does.
@@ -2679,6 +2675,76 @@ mod tests {
                 Arc::clone(check),
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn confirmed_transactions_schedule_one_readiness_check_per_commitment() -> eyre::Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("confirmed-readiness-scheduling")
+            .build();
+        let (mut inner, _receivers, data_commitment) = hot_generation_promotion_fixture(
+            &tmp,
+            false,
+            true,
+            1,
+            &[],
+            DataTreeRoot(H256::random()),
+            64,
+            &[],
+        )?;
+        inner.ingress_proof_readiness_scheduler.shutdown();
+        inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
+        let cache_row_reads = Arc::new(AtomicUsize::new(0));
+        CACHE_ROW_READ_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = Some(Arc::clone(&cache_row_reads));
+        });
+
+        inner
+            .handle_message(ChunkIngressMessage::TryGenerateProofsForTxs(vec![
+                (H256::random(), data_commitment),
+                (H256::random(), data_commitment),
+            ]))
+            .await;
+
+        CACHE_ROW_READ_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+        assert_eq!(
+            cache_row_reads.load(Ordering::Relaxed),
+            0,
+            "the message handler must not run a readiness check inline"
+        );
+        let pending = inner
+            .ingress_proof_readiness_scheduler
+            .pending
+            .lock()
+            .expect("readiness pending set lock poisoned");
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains(&data_commitment));
+        drop(pending);
+        inner.ingress_proof_readiness_scheduler.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn unstaked_readiness_check_returns_before_cache_row_read() -> eyre::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("unstaked-readiness-cache-read")
+            .build();
+        let (inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let cache_row_reads = Arc::new(AtomicUsize::new(0));
+        CACHE_ROW_READ_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = Some(Arc::clone(&cache_row_reads));
+        });
+
+        inner.try_generate_ingress_proof_for_root(readiness_test_commitment(0))?;
+
+        CACHE_ROW_READ_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+        assert_eq!(cache_row_reads.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2996,7 +3062,7 @@ mod tests {
         )?;
         assert!(!placements.is_empty());
 
-        inner.try_generate_ingress_proof_for_root(commitment, None, Some(target_tx))?;
+        inner.try_generate_ingress_proof_for_root(commitment)?;
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 let stored = inner
@@ -7641,7 +7707,7 @@ mod tests {
             &[0],
         )?;
 
-        inner.try_generate_ingress_proof_for_root(data_commitment, Some(0), None)?;
+        inner.try_generate_ingress_proof_for_root(data_commitment)?;
 
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -7670,8 +7736,8 @@ mod tests {
             inner
                 .ingress_proof_generation_state
                 .assigned_range_check_count(),
-            1,
-            "one readiness check must scan the one assigned range once"
+            2,
+            "one whole-commitment check must scan both assigned ranges once"
         );
         Ok(())
     }
@@ -7693,7 +7759,7 @@ mod tests {
             &[0, 1],
         )?;
 
-        inner.try_generate_ingress_proof_for_root(data_commitment, None, None)?;
+        inner.try_generate_ingress_proof_for_root(data_commitment)?;
 
         assert!(
             tokio::time::timeout(
@@ -7760,7 +7826,7 @@ mod tests {
             Ok(())
         })?;
 
-        inner.try_generate_ingress_proof_for_root(data_commitment, None, None)?;
+        inner.try_generate_ingress_proof_for_root(data_commitment)?;
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             receivers.gossip_broadcast.recv(),

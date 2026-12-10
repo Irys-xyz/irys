@@ -14,7 +14,7 @@ pub use ingress_proofs::{
 };
 pub use pending_chunks::PriorityPendingChunks;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -314,15 +314,13 @@ impl ChunkIngressServiceInner {
                 self.process_pending_chunks_for_root(data_commitment).await;
             }
             ChunkIngressMessage::TryGenerateProofsForTxs(transactions) => {
-                for (tx_id, data_commitment) in transactions {
-                    if let Err(e) =
-                        self.try_generate_ingress_proof_for_root(data_commitment, None, Some(tx_id))
-                    {
-                        warn!(
-                            ?data_commitment,
-                            "Failed to generate ingress proof after block confirmation: {:?}", e
-                        );
-                    }
+                let commitments = transactions
+                    .into_iter()
+                    .map(|(_, data_commitment)| data_commitment)
+                    .collect::<BTreeSet<_>>();
+                for data_commitment in commitments {
+                    self.schedule_ingress_proof_readiness_check(data_commitment)
+                        .await;
                 }
             }
             ChunkIngressMessage::ProcessPendingIngressProofs(anchor) => {
@@ -530,11 +528,9 @@ impl ChunkIngressService {
                 if let Err(error) = handle_for_inner
                     .spawn_blocking(move || {
                         for data_commitment in retry_roots {
-                            if let Err(error) = retry_inner.try_generate_ingress_proof_for_root(
-                                data_commitment,
-                                None,
-                                None,
-                            ) {
+                            if let Err(error) =
+                                retry_inner.try_generate_ingress_proof_for_root(data_commitment)
+                            {
                                 warn!(
                                     %data_commitment,
                                     ?error,
