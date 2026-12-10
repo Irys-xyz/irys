@@ -516,6 +516,51 @@ impl InnerCacheTask {
         Ok(false)
     }
 
+    /// Merged chunk ranges of this node's own ingress proofs for `data_commitment`.
+    /// Body pruning keeps only offsets inside these ranges; the scan and the
+    /// write recheck both call this so they cannot disagree.
+    fn local_ingress_proof_ranges<T: reth_db::transaction::DbTx>(
+        tx: &T,
+        data_commitment: DataCommitment,
+        local_address: irys_types::IrysAddress,
+    ) -> eyre::Result<Vec<std::ops::Range<TxChunkOffset>>> {
+        let Some(cached) = tx.get::<CachedDataRoots>(data_commitment)? else {
+            return Ok(Vec::new());
+        };
+        let mut tx_ids = cached.txid_set;
+        tx_ids.sort_unstable();
+        tx_ids.dedup();
+        let mut ranges = Vec::new();
+        let mut proofs_cursor = tx.cursor_read::<IngressProofs>()?;
+        // Cached offsets are tx-relative, and every tx for a commitment has the same chunks.
+        for tx_id in tx_ids {
+            let mut walker = proofs_cursor.walk(Some(tx_id))?;
+            while let Some((key, compact)) = walker.next().transpose()? {
+                if key != tx_id {
+                    break;
+                }
+                if compact.0.address == local_address {
+                    ranges.push(
+                        TxChunkOffset::from(compact.0.proof.chunk_start)
+                            ..TxChunkOffset::from(compact.0.proof.chunk_end),
+                    );
+                }
+            }
+        }
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<std::ops::Range<TxChunkOffset>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        Ok(merged)
+    }
+
     /// Whether the root has at least one tx and every one is included at or
     /// below `migration_height`, and if not, why. Placements exist only after
     /// migration.
@@ -702,20 +747,21 @@ impl InnerCacheTask {
             drop(tx);
         }
 
-        let (proven_roots, root_migration) = self.db.view_cache_eyre(|tx| {
+        let (proof_ranges_by_root, root_migration) = self.db.view_cache_eyre(|tx| {
             let consensus_tx = self.db.tx()?;
-            let mut proven = BTreeSet::new();
+            let mut proof_ranges = HashMap::with_capacity(candidates.len());
             let mut migration = HashMap::with_capacity(candidates.len());
             for root in candidates.keys() {
-                if Self::has_local_ingress_proof(tx.inner(), *root, local_address)? {
-                    proven.insert(*root);
-                }
+                proof_ranges.insert(
+                    *root,
+                    Self::local_ingress_proof_ranges(tx.inner(), *root, local_address)?,
+                );
                 migration.insert(
                     *root,
                     Self::root_migration(tx.inner(), &consensus_tx, *root, migration_height)?,
                 );
             }
-            Ok((proven, migration))
+            Ok((proof_ranges, migration))
         })?;
 
         // Resolve placement and durability outside the write txn: each root
@@ -753,32 +799,33 @@ impl InnerCacheTask {
             }
             let durable: BTreeSet<_> = placed.difference(&unpersisted).copied().collect();
             let not_durable = u64::try_from(cached_offsets.difference(&durable).count())?;
-            if proven_roots.contains(&root) {
-                tally.not_durable += not_durable;
-            } else {
-                let mut unprotected: BTreeSet<TxChunkOffset> =
-                    cached_offsets.difference(&placed).copied().collect();
-                if !unprotected.is_empty() {
-                    let keep = self.assigned_unpersisted_offsets(
-                        root,
-                        &unprotected,
-                        &storage_modules,
-                        migration_height,
-                        &mut span_cache,
-                    )?;
-                    unprotected.retain(|offset| !keep.contains(offset));
-                }
-                // Placed here, or assigned here and not yet persisted `Data`.
-                let unprotected_not_durable = u64::try_from(
-                    unprotected
-                        .iter()
-                        .filter(|offset| !durable.contains(offset))
-                        .count(),
+            let mut unprotected: BTreeSet<TxChunkOffset> =
+                cached_offsets.difference(&placed).copied().collect();
+            if !unprotected.is_empty() {
+                let keep = self.assigned_unpersisted_offsets(
+                    root,
+                    &unprotected,
+                    &storage_modules,
+                    migration_height,
+                    &mut span_cache,
                 )?;
-                tally.not_durable += not_durable - unprotected_not_durable;
-                if !unprotected.is_empty() {
-                    unprotected_by_root.push((root, unprotected));
-                }
+                unprotected.retain(|offset| !keep.contains(offset));
+            }
+            let proof_ranges = proof_ranges_by_root
+                .get(&root)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            unprotected.retain(|offset| !proof_ranges.iter().any(|range| range.contains(offset)));
+            // Placed here, assigned here, or proven here and not yet persisted `Data`.
+            let unprotected_not_durable = u64::try_from(
+                unprotected
+                    .iter()
+                    .filter(|offset| !durable.contains(offset))
+                    .count(),
+            )?;
+            tally.not_durable += not_durable - unprotected_not_durable;
+            if !unprotected.is_empty() {
+                unprotected_by_root.push((root, unprotected));
             }
             if !durable.is_empty() {
                 durable_by_root.push((root, durable));
@@ -1110,14 +1157,26 @@ impl InnerCacheTask {
                             tally.unplaced_unmigrated += count;
                             continue;
                         }
-                        // A proof generated since the scan protects the root.
-                        if Self::has_local_ingress_proof(write_tx.inner(), *root, local_address)? {
+                        // A proof stored since the scan protects its range.
+                        let proof_ranges = Self::local_ingress_proof_ranges(
+                            write_tx.inner(),
+                            *root,
+                            local_address,
+                        )?;
+                        let offsets: BTreeSet<_> = offsets
+                            .iter()
+                            .filter(|offset| {
+                                !proof_ranges.iter().any(|range| range.contains(offset))
+                            })
+                            .copied()
+                            .collect();
+                        if offsets.is_empty() {
                             continue;
                         }
                         let pruned = delete_unprotected_cached_chunks_older_than(
                             write_tx,
                             *root,
-                            offsets,
+                            &offsets,
                             delete_chunks_older_than,
                         )?;
                         if pruned > 0 {
@@ -1128,7 +1187,7 @@ impl InnerCacheTask {
                             } else {
                                 let mut cursor =
                                     write_tx.cursor_dup_read::<CachedChunksIndex>()?;
-                                for &offset in offsets {
+                                for &offset in &offsets {
                                     let still_present = cursor
                                         .seek_by_key_subkey(*root, *offset)?
                                         .is_some_and(|entry| entry.index == offset);
@@ -3890,13 +3949,13 @@ mod tests {
         tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING)
     }
 
-    /// Inserts an aged, migrated single-chunk root into `db`.
+    /// Inserts an aged, migrated root into `db`.
     /// When `with_header` is true, also stores the tx header so it can be
     /// linked into a canonical block for known placement; otherwise it has
     /// unknown placement (no resolvable span).
     fn add_aged_migrated_root(
         db: &DatabaseProvider,
-        chunk_size: u64,
+        data_size: u64,
         with_header: bool,
         local_proof_signer: Option<irys_types::IrysAddress>,
     ) -> eyre::Result<DataTransactionHeader> {
@@ -3904,7 +3963,7 @@ mod tests {
             tx: DataTransactionHeaderV1 {
                 id: H256::random(),
                 data_tree_root: DataTreeRoot(H256::random()),
-                data_size: chunk_size,
+                data_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -3924,15 +3983,24 @@ mod tests {
                 }
                 irys_database::set_data_tx_included_height(wtx, &tx_header.id, 1)
                     .map_err(|e| eyre::eyre!("set_data_tx_included_height: {e:?}"))?;
-                let chunk = UnpackedChunk {
-                    data_tree_root: tx_header.data_tree_root,
-                    data_size: tx_header.data_size,
-                    // Unique path per root so each chunk has its own `CachedChunks` row.
-                    data_path: Base64(tx_header.data_tree_root.0.as_bytes().to_vec()),
-                    bytes: Base64(vec![2_u8; 8]),
-                    tx_offset: TxChunkOffset::from(0_u32),
-                };
-                database::cache_chunk(cache_tx, &chunk, &irys_types::data_tree::Geometry::TESTING)?;
+                let chunk_count =
+                    irys_types::data_tree::Geometry::TESTING.chunk_count(tx_header.data_size)?;
+                for offset in 0..chunk_count {
+                    let mut data_path = tx_header.data_tree_root.0.as_bytes().to_vec();
+                    data_path.extend_from_slice(&offset.to_be_bytes());
+                    let chunk = UnpackedChunk {
+                        data_tree_root: tx_header.data_tree_root,
+                        data_size: tx_header.data_size,
+                        data_path: Base64(data_path),
+                        bytes: Base64(vec![2_u8; 8]),
+                        tx_offset: TxChunkOffset::from(offset),
+                    };
+                    database::cache_chunk(
+                        cache_tx,
+                        &chunk,
+                        &irys_types::data_tree::Geometry::TESTING,
+                    )?;
+                }
                 let mut cur = cache_tx.cursor_dup_write::<CachedChunksIndex>()?;
                 let mut walk = cur.walk_dup(Some(data_commitment), None)?;
                 let mut aged_entries = Vec::new();
@@ -4276,7 +4344,7 @@ mod tests {
     struct ProofOnCoverageHook {
         db: DatabaseProvider,
         signer: irys_types::IrysAddress,
-        protect_tx: Mutex<Option<DataTransactionHeader>>,
+        protect_tx: Mutex<Option<(DataTransactionHeader, std::ops::Range<u32>)>>,
     }
 
     impl replica_custody::ReplicaCoverage for ProofOnCoverageHook {
@@ -4284,9 +4352,11 @@ mod tests {
             &self,
             _candidates: &[CoverageCandidate],
         ) -> BTreeSet<(DataCommitment, TxChunkOffset)> {
-            if let Some(protected) = self.protect_tx.lock().unwrap().take() {
+            if let Some((protected, range)) = self.protect_tx.lock().unwrap().take() {
                 let mut proof = test_ingress_proof(protected.data_tree_root, protected.data_size);
                 proof.tx_id = protected.id;
+                proof.chunk_start = range.start;
+                proof.chunk_end = range.end;
                 self.db
                     .update_cache_eyre(|tx| {
                         store_test_ingress_proof(
@@ -4337,7 +4407,7 @@ mod tests {
         let _ = announced(&mut fixture);
 
         // Arm the hook so `older` gets a local proof right before deletion.
-        *hook.protect_tx.lock().unwrap() = Some(older.clone());
+        *hook.protect_tx.lock().unwrap() = Some((older.clone(), 0..1));
         let mut node_config = fixture.task.config.node_config.clone();
         node_config.cache.max_cache_size_bytes = 2 * chunk_size;
         fixture.task.config = Config::new(node_config, fixture.task.config.peer_id);
@@ -4388,7 +4458,7 @@ mod tests {
 
         let tx = add_aged_migrated_root(&fixture.db, chunk_size, true, None)?;
         install_migrated_submit_block(&fixture.db, vec![tx.id])?;
-        *hook.protect_tx.lock().unwrap() = Some(tx.clone());
+        *hook.protect_tx.lock().unwrap() = Some((tx.clone(), 0..1));
 
         let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
         assert!(root_survives(&fixture.db, testing_data_commitment(&tx))?);
@@ -4399,6 +4469,41 @@ mod tests {
             announced(&mut fixture),
             vec![(testing_data_commitment(&tx), TxChunkOffset::from(0_u32))]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_recheck_protects_only_offsets_covered_by_new_proof() -> eyre::Result<()> {
+        let mut fixture = empty_cache_task(ReplicaCustody::all_replicated())?;
+        let chunk_size = fixture.task.config.consensus.chunk_size;
+        let signer = fixture.task.config.irys_signer().address();
+        let hook = Arc::new(ProofOnCoverageHook {
+            db: fixture.db.clone(),
+            signer,
+            protect_tx: Mutex::new(None),
+        });
+        fixture.task.replica_custody =
+            ReplicaCustody::new(hook.clone()).with_max_custody_hold(std::time::Duration::ZERO);
+
+        let tx = add_aged_migrated_root(&fixture.db, 4 * chunk_size, true, None)?;
+        install_migrated_submit_block(&fixture.db, vec![tx.id])?;
+        let data_commitment = testing_data_commitment(&tx);
+        *hook.protect_tx.lock().unwrap() = Some((tx, 0..1));
+
+        let tally = fixture.task.prune_chunk_bodies(10, PassMode::Reclaim)?;
+        let surviving_offsets = fixture.db.view_cache_eyre(|rtx| {
+            let mut cursor = rtx.cursor_dup_read::<CachedChunksIndex>()?;
+            let walker = cursor.walk_dup(Some(data_commitment), None)?;
+            walker
+                .map(|row| row.map(|(_, entry)| u32::from(entry.index)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })?;
+        assert_eq!(surviving_offsets, vec![0]);
+        assert_eq!(tally.candidates, 4);
+        assert_eq!(tally.unplaced_attempted, 4);
+        assert_eq!(tally.deleted_unplaced, 3);
+        assert_eq!(tally.unplaced_kept(), 1);
         Ok(())
     }
 
@@ -4669,12 +4774,16 @@ mod tests {
     #[tokio::test]
     async fn capacity_prune_keeps_unpersisted_body_behind_expired_local_proof() -> eyre::Result<()>
     {
-        let (proofs, chunks) = prune_cache_expired_proof(0, true, false, 1, None)?;
+        let (proofs, offsets) = prune_cache_expired_proof(0, true, false, 1, None, &[(0, 1)])?;
         assert_eq!(
             proofs, 1,
             "an expired local proof must stay while a cached body is unpersisted"
         );
-        assert_eq!(chunks, 1, "the unpersisted body must stay with that proof");
+        assert_eq!(
+            offsets,
+            vec![0],
+            "the unpersisted body must stay with that proof"
+        );
         Ok(())
     }
 
@@ -4683,15 +4792,34 @@ mod tests {
     #[tokio::test]
     async fn capacity_prune_keeps_local_proof_while_any_cached_body_is_unpersisted()
     -> eyre::Result<()> {
-        let (proofs, chunks) = prune_cache_expired_proof(0, true, false, 2, Some(&[0]))?;
+        let (proofs, offsets) =
+            prune_cache_expired_proof(0, true, false, 2, Some(&[0]), &[(0, 2)])?;
         assert_eq!(
             proofs, 1,
             "an unpersisted sibling still needs the local proof"
         );
         assert_eq!(
-            chunks, 2,
+            offsets,
+            vec![0, 1],
             "neither cached body is deleted with the proof in place"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capacity_prune_protects_only_the_partial_proof_range() -> eyre::Result<()> {
+        let (proofs, offsets) = prune_cache_expired_proof(0, true, false, 8, None, &[(0, 1)])?;
+        assert_eq!(proofs, 1);
+        assert_eq!(offsets, vec![0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capacity_prune_protects_exactly_disjoint_proof_ranges() -> eyre::Result<()> {
+        let (proofs, offsets) =
+            prune_cache_expired_proof(0, true, false, 8, None, &[(5, 7), (0, 2)])?;
+        assert_eq!(proofs, 2);
+        assert_eq!(offsets, vec![0, 1, 5, 6]);
         Ok(())
     }
 
@@ -4701,44 +4829,48 @@ mod tests {
     /// `prune_ingress_proofs_at_capacity_keeps_local_proof_for_stored_submit_copy`.
     #[tokio::test]
     async fn capacity_prune_respects_proof_fences_and_cap() -> eyre::Result<()> {
-        let (proofs, chunks) = prune_cache_expired_proof(0, true, false, 0, None)?;
+        let (proofs, offsets) = prune_cache_expired_proof(0, true, false, 0, None, &[(0, 1)])?;
         assert_eq!(
             proofs, 0,
             "no cached body: the expired local proof is deleted"
         );
-        assert_eq!(chunks, 0);
+        assert!(offsets.is_empty());
 
-        let (proofs, chunks) = prune_cache_expired_proof(0, true, false, 1, Some(&[0]))?;
+        let (proofs, offsets) =
+            prune_cache_expired_proof(0, true, false, 1, Some(&[0]), &[(0, 1)])?;
         assert_eq!(
             proofs, 1,
             "a live Submit module holding the exact range keeps the local proof"
         );
         assert_eq!(
-            chunks, 1,
+            offsets,
+            vec![0],
             "a body covered by the retained local proof stays protected"
         );
 
-        let (proofs, chunks) = prune_cache_expired_proof(0, false, false, 1, None)?;
+        let (proofs, offsets) = prune_cache_expired_proof(0, false, false, 1, None, &[(0, 1)])?;
         assert_eq!(proofs, 0, "a remote proof is not a local fence");
         assert_eq!(
-            chunks, 0,
+            offsets,
+            Vec::<u32>::new(),
             "the migrated body this node does not store is reclaimed"
         );
 
-        let (proofs, chunks) = prune_cache_expired_proof(0, true, true, 1, None)?;
+        let (proofs, offsets) = prune_cache_expired_proof(0, true, true, 1, None, &[(0, 1)])?;
         assert_eq!(
             proofs, 0,
             "a fully promoted local proof still expires at capacity"
         );
-        assert_eq!(chunks, 0, "promotion removes the unpromoted fence");
+        assert!(offsets.is_empty(), "promotion removes the unpromoted fence");
 
-        let (proofs, chunks) = prune_cache_expired_proof(10_000, true, false, 1, None)?;
+        let (proofs, offsets) = prune_cache_expired_proof(10_000, true, false, 1, None, &[(0, 1)])?;
         assert_eq!(
             proofs, 1,
             "under the hard cap the local proof is not deleted"
         );
         assert_eq!(
-            chunks, 1,
+            offsets,
+            vec![0],
             "under the prune threshold the body is not scanned"
         );
         Ok(())
@@ -4755,7 +4887,8 @@ mod tests {
         promoted: bool,
         chunk_count: u32,
         persisted_offsets: Option<&[u32]>,
-    ) -> eyre::Result<(usize, usize)> {
+        proof_ranges: &[(u32, u32)],
+    ) -> eyre::Result<(usize, Vec<u32>)> {
         let mut node_config = NodeConfig::testing();
         node_config.cache.max_cache_size_bytes = max_cache_size_bytes;
         let config = Config::new_with_random_peer_id(node_config);
@@ -4818,20 +4951,25 @@ mod tests {
                         cache_tx.put::<CachedChunksIndex>(data_key, updated)?;
                     }
                 }
-                let mut proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
-                proof.tx_id = tx_header.id;
-                proof.anchor = H256::random();
                 let address = if local_proof {
                     config.irys_signer().address()
                 } else {
                     IrysAddress::random()
                 };
-                store_test_ingress_proof(
-                    cache_tx,
-                    &proof,
-                    address,
-                    &irys_types::data_tree::Geometry::TESTING,
-                )?;
+                for &(chunk_start, chunk_end) in proof_ranges {
+                    let mut proof =
+                        test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+                    proof.tx_id = tx_header.id;
+                    proof.anchor = H256::random();
+                    proof.chunk_start = chunk_start;
+                    proof.chunk_end = chunk_end;
+                    store_test_ingress_proof(
+                        cache_tx,
+                        &proof,
+                        address,
+                        &irys_types::data_tree::Geometry::TESTING,
+                    )?;
+                }
                 eyre::Ok(())
             })
         })??;
@@ -4855,13 +4993,15 @@ mod tests {
         let proofs = db.view_cache_eyre(|rtx| {
             Ok(irys_database::ingress_proofs_by_tx(rtx, tx_header.id)?.len())
         })?;
-        let chunks = db.view_cache_eyre(|rtx| {
+        let offsets = db.view_cache_eyre(|rtx| {
             let mut cursor = rtx.cursor_dup_read::<CachedChunksIndex>()?;
             let walker = cursor.walk_dup(Some(data_key), None)?;
-            let rows = walker.collect::<Result<Vec<_>, _>>()?;
-            Ok(rows.len())
+            walker
+                .map(|row| row.map(|(_, entry)| u32::from(entry.index)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Into::into)
         })?;
-        Ok((proofs, chunks))
+        Ok((proofs, offsets))
     }
 
     /// After open drops a placement, capacity prune must keep the replica's
