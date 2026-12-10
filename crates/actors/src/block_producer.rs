@@ -1929,7 +1929,7 @@ pub trait BlockProdStrategy {
             treasury: final_treasury,
         });
 
-        // Validators reject a non-canonical header before any other check.
+        // Validators reject a non-canonical header (`prevalidate_block` checks it first).
         debug_assert_eq!(block_header_fields_are_canonical(&irys_block), Ok(()));
 
         // Now that all fields are initialized, Sign the block and initialize its block_hash
@@ -3198,7 +3198,7 @@ mod shadow_tx_presence_tests {
 
 #[cfg(test)]
 mod tx_path_poa_tests {
-    use super::assemble_poa;
+    use super::{BlockProdStrategy, BlockProducerInner, assemble_poa};
     use crate::block_validation::{PreValidationError, poa_fields_are_canonical};
     use irys_types::{
         H256,
@@ -3279,6 +3279,49 @@ mod tx_path_poa_tests {
         );
         assert_eq!(assembled_poa_check(None, None, None), Ok(()));
         assert_eq!(assembled_poa_check(None, None, Some(1)), Ok(()));
+    }
+
+    /// Runs `create_poa_data` only: `inner()` is never read.
+    struct PoaOnly;
+
+    #[async_trait::async_trait]
+    impl BlockProdStrategy for PoaOnly {
+        fn inner(&self) -> &BlockProducerInner {
+            unreachable!("create_poa_data reads only the overridden methods")
+        }
+
+        fn note_tx_path_streak(&self, _built: bool) {}
+    }
+
+    /// `create_poa_data` keeps the honest forms and drops a PoA that block
+    /// validation rejects.
+    #[rstest::rstest]
+    #[case::capacity(None, None, None, true)]
+    #[case::entropy_on_data_partition(None, None, Some(1), true)]
+    #[case::data(Some(vec![1]), Some(vec![2]), Some(1), true)]
+    #[case::paths_without_ledger(Some(vec![1]), Some(vec![2]), None, false)]
+    #[case::only_tx_path(Some(vec![1]), None, Some(1), false)]
+    #[case::only_data_path(None, Some(vec![2]), Some(1), false)]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![2]), Some(1), false)]
+    #[case::empty_data_path(Some(vec![1]), Some(vec![]), Some(1), false)]
+    #[tokio::test]
+    async fn create_poa_data_drops_non_canonical_poa(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+        #[case] ledger_id: Option<u32>,
+        #[case] kept: bool,
+    ) {
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(tx_path),
+            data_path,
+            chunk: vec![3],
+            ..SolutionContext::default()
+        };
+        let built = PoaOnly
+            .create_poa_data(&solution, ledger_id)
+            .await
+            .expect("ok");
+        assert_eq!(built.is_some(), kept);
     }
 
     /// A solution with one path, or an empty path, gives a PoA that block
@@ -3401,6 +3444,10 @@ mod error_classification_tests {
     )]
     #[case::ema_mismatch(
         BlockDiscoveryError::BlockValidationError(PreValidationError::EmaMismatch),
+        None
+    )]
+    #[case::poa_paths_not_canonical(
+        BlockDiscoveryError::BlockValidationError(PreValidationError::PoAPathsNotCanonical),
         None
     )]
     #[case::reward_mismatch(

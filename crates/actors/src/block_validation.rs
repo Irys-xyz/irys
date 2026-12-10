@@ -1642,15 +1642,17 @@ impl ValidationError {
     }
 }
 
-/// Require the canonical encoding of the header fields.
+/// Require the canonical form of the header fields.
 ///
-/// The block signature covers the RLP encoding of the header, and an absent
-/// `Option` field can share its encoding with a zero value. A header therefore
-/// has one canonical form:
+/// The block signature covers the RLP encoding of the header. An absent
+/// `Option` field can share its encoding with a zero value, and a field that
+/// validation does not read would be unchecked bytes. A header therefore has
+/// one canonical form:
 /// - the PoA fields are canonical (see [`poa_fields_are_canonical`]);
 /// - the Publish ledger has `expires = None` (see `validate_term_ledger_expiry`).
 ///
-/// Cheap and independent of chain state, so it runs before any signature work.
+/// Cheap and independent of chain state, so it runs first in `prevalidate_block`,
+/// before any signature work.
 pub fn block_header_fields_are_canonical(
     block: &IrysBlockHeader,
 ) -> Result<(), PreValidationError> {
@@ -12989,7 +12991,7 @@ mod canonical_header_field_tests {
         .await
         .expect_err("a non-canonical PoA must be rejected");
         assert_eq!(error, PreValidationError::PoAPathsNotCanonical);
-        assert!(!error.is_node_fault());
+        assert_eq!(error.classify(), ErrorClass::Consensus);
         assert_eq!(error.metric_reason(), "poa_paths_not_canonical");
     }
 
