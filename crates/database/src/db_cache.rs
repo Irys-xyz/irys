@@ -2,8 +2,8 @@ use crate::tables::{CompactRowCheck, require_min_compact_row_len};
 use alloy_primitives::aliases::U232;
 use bytes::Buf as _;
 use irys_types::{
-    Base64, ChunkPathHash, Compact, H256, IrysAddress, TxChunkOffset, UnixTimestamp, UnpackedChunk,
-    partition::PartitionHash,
+    Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataTreeRoot, H256, IrysAddress,
+    TxChunkOffset, UnixTimestamp, partition::PartitionHash,
 };
 use reth_db::DatabaseError;
 use reth_db::table::{Decode, Encode};
@@ -86,17 +86,40 @@ mod global_chunk_offset_tests {
     }
 }
 
+#[cfg(test)]
+mod cached_chunk_tests {
+    use super::*;
+    use reth_db::table::{Compress as _, Decompress as _};
+
+    /// The commitment and the chunk index come back from the row exactly:
+    /// a lookup by chunk key depends on them.
+    #[test]
+    fn cached_chunk_row_keeps_its_commitment_and_index() {
+        for chunk in [None, Some(Base64(vec![7_u8; 32]))] {
+            let row = CachedChunk {
+                chunk,
+                data_path: Base64(vec![9_u8; 65]),
+                data_commitment: DataCommitment(H256::from([3_u8; 32])),
+                tx_offset: TxChunkOffset(0x0102_0304),
+            };
+            let encoded: Vec<u8> = row.clone().compress();
+            assert_eq!(CachedChunk::decompress(&encoded).expect("decode row"), row);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedDataRoot {
-    /// Total size (in bytes) of the data represented by the `data_root`
+    /// Total data size in bytes for this commitment.
     pub data_size: u64,
 
-    /// Has this data_size been confirmed by the data_path of the rightmost chunk in the data_root
-    pub data_size_confirmed: bool,
+    /// Root of the data tree. The row key is the `data_commitment` of this
+    /// root and `data_size`; the root is kept to build chunks for serving.
+    pub data_tree_root: DataTreeRoot,
 
-    /// Set of tx.ids that *currently* reference this `data_root` — i.e. the
-    /// txs whose chunk-retention needs keep the CDR alive.
+    /// Set of transaction IDs that currently reference this commitment.
+    /// These transactions keep the cached data row alive.
     ///
     /// **Authoritative state, not a hint.**  Unlike `block_set` (below), this
     /// field is the load-bearing input to the prune loop's pending-tx guard
@@ -126,8 +149,8 @@ pub struct CachedDataRoot {
     /// signal for "still in mempool".
     pub txid_set: Vec<H256>,
 
-    /// Block hashes for blocks whose **Submit ledger** has included a tx
-    /// referencing this `data_root`.  Maintained by two writers:
+    /// Block hashes for blocks whose **Submit ledger** includes a transaction
+    /// that references this commitment. Maintained by two writers:
     ///   - **Mempool `BlockConfirmed`** writes the confirming block hash on
     ///     each newly confirmed tip (pre-migration forward-fill).  This is
     ///     what lets chunks arriving *after* block confirmation find a
@@ -151,8 +174,8 @@ pub struct CachedDataRoot {
     #[serde(default)]
     pub expiry_height: Option<u64>,
 
-    /// Unix timestamp (seconds) when this data root was first cached
-    /// Used for FIFO eviction strategies (both time-based and size-based)
+    /// Unix timestamp in seconds when this commitment was first cached.
+    /// Used for FIFO eviction strategies that use time or size.
     #[serde(default)]
     pub cached_at: UnixTimestamp,
 }
@@ -160,29 +183,16 @@ pub struct CachedDataRoot {
 #[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedChunk {
+    /// Commitment of the upload this chunk belongs to. The row key is
+    /// `chunk_key(data_commitment, tx_offset)`, which cannot be reversed, so
+    /// a lookup by key reads the commitment and the chunk index here.
+    pub data_commitment: DataCommitment,
+    /// Index of the chunk in its upload.
+    pub tx_offset: TxChunkOffset,
     // optional as the chunk's data can be in a partition
     pub chunk: Option<Base64>,
+    // `Compact` reads this unsized field to the end of the row, so it stays last.
     pub data_path: Base64,
-}
-
-impl From<UnpackedChunk> for CachedChunk {
-    fn from(value: UnpackedChunk) -> Self {
-        Self {
-            chunk: Some(value.bytes),
-            data_path: value.data_path,
-        }
-    }
-}
-
-// TODO: figure out if/how to use lifetimes to reduce the data cloning
-// (the write to DB copies the bytes anyway so it should just need a ref)
-impl From<&UnpackedChunk> for CachedChunk {
-    fn from(value: &UnpackedChunk) -> Self {
-        Self {
-            chunk: Some(value.bytes.clone()),
-            data_path: value.data_path.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize)]
@@ -194,8 +204,11 @@ pub struct CachedChunkIndexEntry {
 
 #[derive(Clone, Debug, Eq, Default, PartialEq, Serialize, Deserialize, Compact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-/// structure containing any chunk cache index metadata, like the `chunk_path_hash` for chunk data lookups
+/// Structure containing chunk cache index metadata, including the `chunk_key` for body lookups.
 pub struct CachedChunkIndexMetadata {
+    /// Key of the body in `CachedChunks`: `chunk_key(data_commitment, chunk index)`.
+    pub chunk_key: ChunkKey,
+    /// Hash of the proof bytes, retained so chunk announcements stay metadata-only.
     pub chunk_path_hash: ChunkPathHash,
     /// Last time this index entry was updated
     pub updated_at: UnixTimestamp,
@@ -204,12 +217,12 @@ pub struct CachedChunkIndexMetadata {
 /// Key for one persisted miner-specific ingress-leaf sequence.
 ///
 /// A dupsort value begins with the big-endian transaction offset, preserving
-/// exact `(data_root, address, tx_offset)` ordering while allowing an O(1)
+/// exact `(data_commitment, address, tx_offset)` ordering while allowing an O(1)
 /// count prefilter before the required gap-free verification walk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressLeafKey {
-    pub data_root: H256,
+    pub data_commitment: DataCommitment,
     pub address: IrysAddress,
 }
 
@@ -220,7 +233,7 @@ impl Encode for CachedIngressLeafKey {
 
     fn encode(self) -> Self::Encoded {
         let mut encoded = [0_u8; CACHED_INGRESS_LEAF_KEY_BYTES];
-        encoded[..32].copy_from_slice(&self.data_root.0);
+        encoded[..32].copy_from_slice(&self.data_commitment.0.0);
         encoded[32..].copy_from_slice(self.address.as_slice());
         encoded
     }
@@ -232,7 +245,7 @@ impl Decode for CachedIngressLeafKey {
             return Err(DatabaseError::Decode);
         }
         Ok(Self {
-            data_root: H256::from_slice(&value[..32]),
+            data_commitment: DataCommitment(H256::from_slice(&value[..32])),
             address: IrysAddress::from_slice(&value[32..]),
         })
     }
@@ -241,7 +254,7 @@ impl Decode for CachedIngressLeafKey {
 /// Durable compact state sufficient to reconstruct one ingress Merkle leaf.
 ///
 /// The byte boundary is deliberately not stored: it is derived from the
-/// transaction offset, confirmed data size, and consensus chunk size. Only the
+/// transaction offset, data size, and consensus chunk size. Only the
 /// miner-specific data hash is unavailable after the cached body is reclaimed.
 /// Availability of this record says nothing about whether the chunk body is
 /// durably stored; reclamation is gated separately on storage-module state.

@@ -1,10 +1,11 @@
-use irys_types::{DataRoot, TxChunkOffset, serialization::Base64};
+use irys_types::{DataTreeRoot, TxChunkOffset, serialization::Base64};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UnpackedChunk {
-    pub data_root: DataRoot,
+    #[serde(rename = "dataRoot")]
+    pub data_tree_root: DataTreeRoot,
     #[serde(with = "irys_types::string_u64")]
     pub data_size: u64,
     pub data_path: Base64,
@@ -13,7 +14,7 @@ pub struct UnpackedChunk {
 }
 
 super::impl_mirror_from!(irys_types::UnpackedChunk => UnpackedChunk {
-    data_root, data_size, data_path, bytes, tx_offset,
+    data_tree_root, data_size, data_path, bytes, tx_offset,
 });
 
 impl From<std::sync::Arc<irys_types::UnpackedChunk>> for UnpackedChunk {
@@ -22,12 +23,15 @@ impl From<std::sync::Arc<irys_types::UnpackedChunk>> for UnpackedChunk {
     }
 }
 
-/// "I hold this chunk." Sent by a node re-broadcasting a chunk it received
-/// from gossip or data sync; also the body of a chunk-fetch request.
+/// "I hold this chunk and this proof."
+/// A node sends this when it advertises a cached chunk.
+/// It can rebroadcast after gossip or data sync, or read the cache metadata.
+/// It is also the body of a chunk-fetch request.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChunkAnnouncement {
-    pub data_root: DataRoot,
+    #[serde(rename = "dataRoot")]
+    pub data_tree_root: DataTreeRoot,
     #[serde(with = "irys_types::string_u64")]
     pub data_size: u64,
     pub tx_offset: TxChunkOffset,
@@ -37,7 +41,7 @@ pub(crate) struct ChunkAnnouncement {
 impl From<&irys_types::UnpackedChunk> for ChunkAnnouncement {
     fn from(chunk: &irys_types::UnpackedChunk) -> Self {
         Self {
-            data_root: chunk.data_root,
+            data_tree_root: chunk.data_tree_root,
             data_size: chunk.data_size,
             tx_offset: chunk.tx_offset,
             chunk_path_hash: chunk.chunk_path_hash(),
@@ -48,7 +52,7 @@ impl From<&irys_types::UnpackedChunk> for ChunkAnnouncement {
 impl From<irys_types::v2::ChunkAnnouncement> for ChunkAnnouncement {
     fn from(announcement: irys_types::v2::ChunkAnnouncement) -> Self {
         Self {
-            data_root: announcement.data_root,
+            data_tree_root: announcement.data_tree_root,
             data_size: announcement.data_size,
             tx_offset: announcement.tx_offset,
             chunk_path_hash: announcement.chunk_path_hash,

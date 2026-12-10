@@ -277,7 +277,9 @@ impl P2PService {
             chunk_announce: match &self.chunk_announce_state {
                 Some(state) => Arc::clone(state),
                 None => {
-                    let state = Arc::new(crate::chunk_announce::ChunkAnnounceState::new());
+                    let state = Arc::new(crate::chunk_announce::ChunkAnnounceState::new(
+                        config.data_tree_geometry(),
+                    ));
                     self.chunk_announce_state = Some(Arc::clone(&state));
                     state
                 }

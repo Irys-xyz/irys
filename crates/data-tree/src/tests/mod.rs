@@ -9,6 +9,7 @@ mod geometry_props;
 mod negative;
 mod panic_freedom;
 mod props;
+mod range;
 mod roundtrip;
 mod shape;
 mod size_proof;

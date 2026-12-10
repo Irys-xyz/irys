@@ -24,7 +24,7 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 7] = [
+const VECTOR_FILE_NAMES: [&str; 9] = [
     "chunk_proofs.json",
     "multi_segment.json",
     "negative.json",
@@ -32,6 +32,8 @@ const VECTOR_FILE_NAMES: [&str; 7] = [
     "roots_mainnet.json",
     "roots_testing.json",
     "segment_proofs.json",
+    "segment_range_negative.json",
+    "segment_range_proofs.json",
 ];
 
 /// Bytes of `pattern` from byte offset `start`, `length` bytes (spec §10).
@@ -95,17 +97,12 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
-    max_data_tx_chunks: u32,
 }
 
 impl GeometryJson {
     fn to_reference(self) -> Geometry {
-        Geometry::new(
-            self.chunk_size,
-            self.segments_per_chunk,
-            self.max_data_tx_chunks,
-        )
-        .unwrap_or_else(|err| panic!("vector geometry: {err}"))
+        Geometry::new(self.chunk_size, self.segments_per_chunk)
+            .unwrap_or_else(|err| panic!("vector geometry: {err}"))
     }
 }
 
@@ -192,6 +189,34 @@ struct SegmentProofCase {
     /// Set when one empty leaf is replaced by a stand-in hash (spec §5).
     #[serde(default)]
     replaced_leaf: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct SegmentRangeProofCase {
+    pattern: String,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    byte_length: u64,
+    data_commitment: String,
+    proof: String,
+}
+
+#[derive(Deserialize)]
+struct SegmentRangeNegativeCase {
+    name: String,
+    pattern: String,
+    data_size: u64,
+    first_segment: u64,
+    proof_first_segment: u64,
+    proof_segment_count: u64,
+    byte_segment_count: u64,
+    mutation: String,
+    #[serde(default)]
+    sibling_index: Option<u32>,
+    data_commitment: String,
+    proof: String,
+    expected_error: String,
 }
 
 #[derive(Deserialize)]
@@ -369,13 +394,29 @@ impl PatternUpload {
             &self.chunk_bytes(chunk_index),
         )
     }
+
+    fn segment_range_proof(&self, first_segment: u64, segment_count: u64) -> Vec<u8> {
+        let data = pattern_bytes(
+            &self.pattern,
+            0,
+            usize::try_from(self.data_size).expect("data size fits"),
+        );
+        reference::segment_range_proof(
+            &self.geometry,
+            self.data_size,
+            &self.chunk_leaves,
+            first_segment,
+            segment_count,
+            &data,
+        )
+    }
 }
 
 /// Memoised uploads, keyed by geometry, pattern and size.
 #[derive(Default)]
 struct UploadSet {
     memo: ChunkRootMemo,
-    uploads: HashMap<(u64, u32, u32, String, u64), PatternUpload>,
+    uploads: HashMap<(u64, u32, String, u64), PatternUpload>,
 }
 
 impl UploadSet {
@@ -383,7 +424,6 @@ impl UploadSet {
         let key = (
             geometry.chunk_size,
             geometry.segments_per_chunk,
-            geometry.max_data_tx_chunks,
             pattern.to_string(),
             data_size,
         );
@@ -400,10 +440,13 @@ fn hash_of(text: &str) -> Hash {
 
 fn rejection_of_name(name: &str) -> Rejection {
     match name {
-        "DataSizeOutOfRange" | "ChunkIndexOutOfRange" | "SegmentIndexOutOfRange" => {
-            Rejection::Range
+        "DataSizeOutOfRange"
+        | "ChunkIndexOutOfRange"
+        | "SegmentIndexOutOfRange"
+        | "SegmentRangeOutOfRange" => Rejection::Range,
+        "InvalidChunkLength" | "InvalidSegmentLength" | "InvalidSegmentRangeLength" => {
+            Rejection::ByteLength
         }
-        "InvalidChunkLength" | "InvalidSegmentLength" => Rejection::ByteLength,
         "InvalidProofLength" => Rejection::ProofLength,
         "SizeWitnessMismatch" => Rejection::SizeWitness,
         "CommitmentMismatch" => Rejection::Commitment,
@@ -629,6 +672,107 @@ fn reference_matches_segment_proof_vectors() {
 }
 
 #[test]
+fn reference_matches_segment_range_proof_vectors() {
+    let file = read_vector_file::<SegmentRangeProofCase>("segment_range_proofs.json");
+    let geometry = file.geometry.expect("range proof geometry");
+    let mut uploads = UploadSet::default();
+    for case in &file.cases {
+        let label = format!(
+            "segment range n={} first={} count={}",
+            case.data_size, case.first_segment, case.segment_count
+        );
+        let upload = uploads.get(geometry, &case.pattern, case.data_size);
+        assert_eq!(
+            hex_of(&upload.commitment()),
+            case.data_commitment,
+            "{label}"
+        );
+        let proof = upload.segment_range_proof(case.first_segment, case.segment_count);
+        assert_eq!(hex_of(&proof), case.proof, "{label}");
+        let expected_length = (case.first_segment + case.segment_count)
+            .checked_mul(upload.geometry.segment_size())
+            .unwrap()
+            .min(case.data_size)
+            - case.first_segment * upload.geometry.segment_size();
+        assert_eq!(expected_length, case.byte_length, "{label}");
+        let bytes = pattern_bytes(
+            &case.pattern,
+            case.first_segment * upload.geometry.segment_size(),
+            usize::try_from(expected_length).unwrap(),
+        );
+        reference::verify_segment_range(
+            &upload.geometry,
+            &upload.commitment(),
+            case.data_size,
+            case.first_segment,
+            &bytes,
+            &proof,
+        )
+        .unwrap_or_else(|rejection| panic!("{label}: {rejection:?}"));
+    }
+}
+
+#[test]
+fn reference_rejects_segment_range_negative_vectors() {
+    let file = read_vector_file::<SegmentRangeNegativeCase>("segment_range_negative.json");
+    let geometry_json = file.geometry.expect("range proof geometry");
+    let mut uploads = UploadSet::default();
+    for case in &file.cases {
+        let upload = uploads.get(geometry_json, &case.pattern, case.data_size);
+        assert_eq!(
+            hex_of(&upload.commitment()),
+            case.data_commitment,
+            "{}",
+            case.name
+        );
+        let mut proof =
+            upload.segment_range_proof(case.proof_first_segment, case.proof_segment_count);
+        match case.mutation.as_str() {
+            "flip_boundary_bit0" => {
+                let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
+                    .expect("sibling index fits");
+                assert!(sibling_index < proof.len() / reference::HASH_SIZE - 1);
+                proof[sibling_index * reference::HASH_SIZE] ^= 1;
+            }
+            "append_one_zero_hash" => {
+                let witness = proof.split_off(proof.len() - reference::HASH_SIZE);
+                proof.extend_from_slice(&[0_u8; reference::HASH_SIZE]);
+                proof.extend_from_slice(&witness);
+            }
+            "drop_one_boundary_hash" => {
+                assert!(proof.len() >= 2 * reference::HASH_SIZE);
+                proof.drain(..reference::HASH_SIZE);
+            }
+            "wrong_first_segment" | "bytes_one_segment_longer" | "bytes_one_segment_shorter" => {}
+            mutation => panic!("unknown range mutation {mutation}"),
+        }
+        assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
+        let byte_start = case.proof_first_segment * upload.geometry.segment_size();
+        let byte_end = ((case.proof_first_segment + case.byte_segment_count)
+            * upload.geometry.segment_size())
+        .min(case.data_size);
+        let bytes = pattern_bytes(
+            &case.pattern,
+            byte_start,
+            usize::try_from(byte_end - byte_start).unwrap(),
+        );
+        assert_eq!(
+            reference::verify_segment_range(
+                &upload.geometry,
+                &upload.commitment(),
+                case.data_size,
+                case.first_segment,
+                &bytes,
+                &proof,
+            ),
+            Err(rejection_of_name(&case.expected_error)),
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
 fn reference_matches_multi_segment_vectors() {
     let file = read_vector_file::<MultiSegmentCase>("multi_segment.json");
     let geometry = file.geometry.expect("multi-segment geometry");
@@ -678,7 +822,6 @@ fn commitment_is_honest(mutation: &str) -> bool {
         "segment_equals_left_and_right"
             | "pinned_sibling_not_empty"
             | "bad_empty_leaf"
-            | "data_size_above_max"
             | "index_out_of_range"
             | "data_size_zero"
             | "chunk_proof_at_moved_index"
@@ -819,7 +962,7 @@ fn reference_matches_negative_vectors() {
             bytes = claimed_bytes;
         } else if !matches!(
             case.mutation.as_str(),
-            "index_out_of_range" | "data_size_zero" | "data_size_above_max"
+            "index_out_of_range" | "data_size_zero"
         ) {
             let pattern = case.pattern.as_deref().expect("pattern");
             let upload = uploads.get(geometry_json, pattern, case.source_data_size);
@@ -893,9 +1036,6 @@ mod differential {
         VerifyError, depth, empty,
     };
 
-    /// spec §2: the maximum chunk count of every geometry here.
-    const MAX_DATA_TX_CHUNKS: u32 = 20_971_520;
-
     /// spec §2 mainnet geometry.
     const MAINNET_CHUNK_SIZE: u64 = 262_144;
     const MAINNET_SEGMENTS_PER_CHUNK: u32 = 64;
@@ -929,14 +1069,10 @@ mod differential {
     impl Pair {
         fn new(chunk_size: u64, segments_per_chunk: u32) -> Self {
             Self {
-                reference: Geometry::new(chunk_size, segments_per_chunk, MAX_DATA_TX_CHUNKS)
+                reference: Geometry::new(chunk_size, segments_per_chunk)
                     .expect("reference geometry"),
-                crate_geometry: CrateGeometry::new(
-                    chunk_size,
-                    segments_per_chunk,
-                    MAX_DATA_TX_CHUNKS,
-                )
-                .expect("crate geometry"),
+                crate_geometry: CrateGeometry::new(chunk_size, segments_per_chunk)
+                    .expect("crate geometry"),
             }
         }
     }
@@ -994,9 +1130,9 @@ mod differential {
     fn rejection_of(error: VerifyError) -> Rejection {
         match error {
             VerifyError::Size(_) => Rejection::Range,
-            VerifyError::InvalidChunkLength { .. } | VerifyError::InvalidSegmentLength { .. } => {
-                Rejection::ByteLength
-            }
+            VerifyError::InvalidChunkLength { .. }
+            | VerifyError::InvalidSegmentLength { .. }
+            | VerifyError::InvalidSegmentRangeLength { .. } => Rejection::ByteLength,
             VerifyError::InvalidProofLength { .. } => Rejection::ProofLength,
             VerifyError::SizeWitnessMismatch => Rejection::SizeWitness,
             VerifyError::CommitmentMismatch => Rejection::Commitment,
@@ -1520,12 +1656,7 @@ mod differential {
         }
         assert_eq!(
             CrateGeometry::TESTING,
-            CrateGeometry::new(
-                TESTING_CHUNK_SIZE,
-                TESTING_SEGMENTS_PER_CHUNK,
-                MAX_DATA_TX_CHUNKS
-            )
-            .unwrap()
+            CrateGeometry::new(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK).unwrap()
         );
         for chunk_count in 1..=DEPTH_CHUNK_COUNT_LIMIT {
             for chunk_index in 0..chunk_count {

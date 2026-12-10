@@ -69,7 +69,7 @@ fn malformed_last_chunk_rejects_every_data_segment(
     #[case] segments_per_chunk: u32,
     #[case] data_segments: u32,
 ) {
-    let geometry = Geometry::new(u64::from(segments_per_chunk), segments_per_chunk, 2).unwrap();
+    let geometry = Geometry::new(u64::from(segments_per_chunk), segments_per_chunk).unwrap();
     let data_size = geometry.chunk_size() + geometry.segment_size() * u64::from(data_segments);
     reject_malformed_right_half(&geometry, data_size, data_segments);
 }
@@ -77,7 +77,7 @@ fn malformed_last_chunk_rejects_every_data_segment(
 /// One chunk, so the proof has no chunk-level sibling. The pin is in-chunk.
 #[test]
 fn malformed_only_chunk_rejects_its_data_segment() {
-    let geometry = Geometry::new(8, 8, 2).unwrap();
+    let geometry = Geometry::new(8, 8).unwrap();
     let data_size = 1;
     reject_malformed_right_half(&geometry, data_size, 1);
 }
@@ -96,7 +96,7 @@ fn mixed_empty_leaf_of_twenty_bytes_lets_segments_0_and_1_verify() {
 /// `verify_chunk` fails.
 #[test]
 fn mixed_empty_leaf_of_five_bytes_lets_segments_0_through_3_verify() {
-    let geometry = Geometry::new(8, 8, 2).unwrap();
+    let geometry = Geometry::new(8, 8).unwrap();
     assert_mixed_empty_leaf(
         &geometry,
         5,
@@ -119,7 +119,6 @@ fn empty_region_sibling_replaced_by_another_hash_is_rejected() {
     let geometry = Geometry::new(
         u64::from(MAX_SUBTREE_HEIGHT_SEGMENTS),
         MAX_SUBTREE_HEIGHT_SEGMENTS,
-        2,
     )
     .unwrap();
     let data_size = geometry.chunk_size() + 1;
@@ -137,7 +136,7 @@ fn honest_segment_proofs_verify_past_the_data_and_at_every_height() {
     }
     for height in 0..=MAX_SUBTREE_HEIGHT {
         let segments_per_chunk = 1_u32 << height;
-        let geometry = Geometry::new(u64::from(segments_per_chunk), segments_per_chunk, 2).unwrap();
+        let geometry = Geometry::new(u64::from(segments_per_chunk), segments_per_chunk).unwrap();
         let chunk_size = geometry.chunk_size();
         assert_honest_segments(&geometry, 1);
         assert_honest_segments(&geometry, chunk_size);
@@ -790,7 +789,6 @@ fn upload_with_a_partial_last_chunk() -> impl Strategy<Value = (Geometry, Vec<u8
                 Geometry::new(
                     segment_size * u64::from(segments_per_chunk),
                     segments_per_chunk,
-                    2,
                 )
                 .expect("one- to four-byte segments, at most 256 of them, fit")
             })

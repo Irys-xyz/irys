@@ -429,14 +429,11 @@ impl BlockDiscoveryServiceInner {
                             PreValidationError::IngressProofsMissing,
                         )
                     })?;
-
-                // Validate the signatures and data_roots.
-                // Do not consult node-local `CachedDataRoot::data_size_confirmed` here: cache rows
-                // are populated only when this node receives the rightmost chunk and can be
-                // evicted independently across validators, so rejecting on local cache state would
-                // cause honest nodes to disagree on block validity.
+                // Validate the signatures and data commitments. The commitment comes from the
+                // signed header; block validity must not depend on node-local cache state.
+                let data_commitment = tx_header.data_commitment(&config.data_tree_geometry());
                 for proof in tx_proofs.iter() {
-                    proof.pre_validate(&tx_header.data_root).map_err(|e| {
+                    proof.pre_validate(&data_commitment).map_err(|e| {
                         BlockDiscoveryError::BlockValidationError(
                             PreValidationError::IngressProofSignatureInvalid(e.to_string()),
                         )
@@ -1281,7 +1278,7 @@ mod data_tx_lookup_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn promotion_discovery_ignores_node_local_confirmed_data_size() -> eyre::Result<()> {
+    async fn promotion_discovery_ignores_node_local_cached_data() -> eyre::Result<()> {
         use crate::mempool_service::{AtomicMempoolState, create_state};
         use crate::services::ServiceSenders;
         use irys_database::{
@@ -1316,12 +1313,12 @@ mod data_tx_lookup_tests {
             BoundedFee::new(U256::from(1000)),
         )?;
         let publish_tx = signer.sign_transaction(unsigned_tx)?.header;
-        let data_root = publish_tx.data_root;
+        let data_commitment = publish_tx.data_commitment(&config.data_tree_geometry());
 
         let chunk_bytes = [7_u8; 32];
         let proof = generate_ingress_proof(
             &signer,
-            data_root,
+            data_commitment,
             std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
             config.consensus.chain_id,
             genesis.block_hash,
@@ -1363,21 +1360,21 @@ mod data_tx_lookup_tests {
         let tmp_without_cdr = TempDirBuilder::new().prefix("disc_no_cdr").build();
 
         let build_validator = |tmp_path: &std::path::Path,
-                               with_mismatched_cdr: bool|
+                               with_local_cached_data: bool|
          -> eyre::Result<BlockDiscoveryServiceInner> {
             let db = DatabaseProvider::for_testing(tmp_path, &tmp_path.join("cache"))?;
 
-            if with_mismatched_cdr {
-                let mismatched_cdr = CachedDataRoot {
-                    data_size: publish_tx.data_size + 4096,
-                    data_size_confirmed: true,
+            if with_local_cached_data {
+                let cached_data_root = CachedDataRoot {
+                    data_size: publish_tx.data_size,
+                    data_tree_root: publish_tx.data_tree_root,
                     txid_set: vec![publish_tx.id],
                     block_set: vec![genesis.block_hash],
                     expiry_height: Some(100),
                     cached_at: UnixTimestamp::from_secs(0),
                 };
                 db.update_cache_eyre(|tx| {
-                    tx.put::<CachedDataRoots>(data_root, mismatched_cdr)?;
+                    tx.put::<CachedDataRoots>(data_commitment, cached_data_root)?;
                     Ok(())
                 })?;
             }
@@ -1431,7 +1428,7 @@ mod data_tx_lookup_tests {
                     got: 2
                 })
             ),
-            "validator with mismatched local CachedDataRoot must not reject on local cache state; got {verdict_with_cdr:?}"
+            "validator with local CachedDataRoot must not reject on local cache state; got {verdict_with_cdr:?}"
         );
         assert!(
             matches!(

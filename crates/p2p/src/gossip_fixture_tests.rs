@@ -43,6 +43,10 @@ fn fixture_unpacked_chunk() -> wire::UnpackedChunk {
     canonical_unpacked_chunk().into()
 }
 
+fn fixture_chunk_announcement() -> wire::ChunkAnnouncement {
+    wire::ChunkAnnouncement::from(&canonical_unpacked_chunk())
+}
+
 fn fixture_data_tx_header() -> wire::DataTransactionHeader {
     canonical_data_tx_header().into()
 }
@@ -345,6 +349,8 @@ macro_rules! fixture_tests {
 }
 
 fixture_tests! {
+    chunk_announcement => fixture_chunk_announcement(),
+
     // V1 Gossip Data variants
     v1_gossip_data_chunk =>
         wire::GossipDataV1::Chunk(fixture_unpacked_chunk()),
@@ -375,7 +381,7 @@ fixture_tests! {
     v1_data_request_block =>
         wire::GossipDataRequestV1::Block(test_h256(0xBB)),
     v1_data_request_chunk =>
-        wire::GossipDataRequestV1::Chunk(test_h256(0xCC)),
+        wire::GossipDataRequestV1::Chunk(irys_types::ChunkKey(test_h256(0xCC))),
     v1_data_request_transaction =>
         wire::GossipDataRequestV1::Transaction(test_h256(0xDD)),
 
@@ -423,7 +429,7 @@ fixture_tests! {
     v2_data_request_block_body =>
         wire::GossipDataRequestV2::BlockBody(test_h256(0xBB)),
     v2_data_request_chunk =>
-        wire::GossipDataRequestV2::Chunk(test_h256(0xCC)),
+        wire::GossipDataRequestV2::Chunk(irys_types::ChunkKey(test_h256(0xCC))),
     v2_data_request_transaction =>
         wire::GossipDataRequestV2::Transaction(test_h256(0xDD)),
 

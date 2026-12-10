@@ -445,7 +445,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
 
         let oversized_path = vec![0_u8; 70_000];
         let chunk = UnpackedChunk {
-            data_root: tx.header.data_root,
+            data_tree_root: tx.header.data_tree_root,
             data_size: tx.header.data_size,
             data_path: Base64(oversized_path),
             bytes: Base64(data),
@@ -486,7 +486,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let tx = preheader_signer.sign_transaction(tx)?;
 
         let chunk = UnpackedChunk {
-            data_root: tx.header.data_root,
+            data_tree_root: tx.header.data_tree_root,
             data_size: tx.header.data_size,
             data_path: Base64(vec![]),
             bytes: Base64(oversized_bytes),
@@ -664,7 +664,6 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let preheader_cap: u32 = 64;
         let chunk_size = consensus.chunk_size as usize;
         let tx_data = vec![5_u8; chunk_size * (preheader_cap as usize + 1)];
-        let chunk_bytes = vec![5_u8; chunk_size];
 
         let price_info = genesis_node
             .get_data_price(DataLedger::Publish, tx_data.len() as u64)
@@ -677,15 +676,15 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             price_info.term_fee.into(),
         )?;
         let tx = preheader_signer.sign_transaction(tx)?;
+        let data_commitment = tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
+        // A chunk must prove against its own root and size before it parks,
+        // so the cap is filled with chunks that carry their real proofs.
+        let mut chunks = tx.data_chunks()?;
+        let overflow_chunk = chunks.pop().expect("one chunk past the cap");
 
-        for offset in 0..preheader_cap {
-            let chunk = UnpackedChunk {
-                data_root: tx.header.data_root,
-                data_size: tx.header.data_size,
-                data_path: Base64(vec![]),
-                bytes: Base64(chunk_bytes.clone()),
-                tx_offset: TxChunkOffset::from(offset),
-            };
+        for chunk in chunks {
             let resp = test::call_service(
                 &app,
                 test::TestRequest::post()
@@ -698,17 +697,16 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         }
         for offset in 0..preheader_cap {
             genesis_node
-                .wait_until_chunk_accepted(tx.header.data_root, TxChunkOffset::from(offset), 10)
+                .wait_until_chunk_accepted(
+                    tx.header.data_tree_root,
+                    tx.header.data_size,
+                    TxChunkOffset::from(offset),
+                    10,
+                )
                 .await?;
         }
 
-        let overflow_chunk = UnpackedChunk {
-            data_root: tx.header.data_root,
-            data_size: tx.header.data_size,
-            data_path: Base64(vec![]),
-            bytes: Base64(chunk_bytes),
-            tx_offset: TxChunkOffset::from(preheader_cap),
-        };
+        assert_eq!(overflow_chunk.tx_offset, TxChunkOffset::from(preheader_cap));
         let resp = test::call_service(
             &app,
             test::TestRequest::post()
@@ -724,14 +722,14 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             !genesis_node
                 .node_ctx
                 .chunk_ingress_state
-                .pending_contains(tx.header.data_root, TxChunkOffset::from(preheader_cap))
+                .pending_contains(data_commitment, TxChunkOffset::from(preheader_cap))
                 .await,
             "overflow pre-header chunk must not remain parked"
         );
         let overflow_cached = genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
             irys_database::cached_chunk_by_chunk_offset(
                 db_tx,
-                tx.header.data_root,
+                data_commitment,
                 TxChunkOffset::from(preheader_cap),
             )
         })?;

@@ -8,7 +8,9 @@
 use crate::wire_types::ChunkAnnouncement;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use irys_types::{ChunkPathHash, H256, IrysPeerId};
+#[cfg(test)]
+use irys_types::DataTreeRoot;
+use irys_types::{ChunkKey, ChunkPathHash, IrysPeerId};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,7 +45,7 @@ pub struct ChunkAnnounceLimits {
     pub ingest_timeout: Duration,
     /// Sleeps between ingest retries on local `Overloaded`.
     pub overload_backoff: [Duration; 3],
-    /// Poll interval while a push for the hash is arriving.
+    /// Poll interval while a push for the chunk is arriving.
     pub arriving_poll: Duration,
 }
 
@@ -90,25 +92,12 @@ pub(crate) enum AnnounceDecision {
     OverCapacity,
 }
 
-/// Map key for a claim. The offset is stored as `u32` so the key can be
-/// hashed without depending on `TxChunkOffset`'s manual `Hash` impl.
+/// Key for one announced chunk and proof.
+/// Separate proofs use separate claims, so one response cannot satisfy another claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ClaimKey {
-    data_root: H256,
-    data_size: u64,
-    tx_offset: u32,
+    chunk_key: ChunkKey,
     chunk_path_hash: ChunkPathHash,
-}
-
-impl From<&ChunkAnnouncement> for ClaimKey {
-    fn from(announcement: &ChunkAnnouncement) -> Self {
-        Self {
-            data_root: announcement.data_root,
-            data_size: announcement.data_size,
-            tx_offset: announcement.tx_offset.0,
-            chunk_path_hash: announcement.chunk_path_hash,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -123,7 +112,8 @@ struct Claim {
 #[derive(Debug)]
 pub struct ChunkAnnounceState {
     limits: ChunkAnnounceLimits,
-    arriving: DashMap<ChunkPathHash, usize>,
+    geometry: irys_types::data_tree::Geometry,
+    arriving: DashMap<ChunkKey, usize>,
     claims: DashMap<ClaimKey, Claim>,
     claim_count: AtomicUsize,
     per_peer: DashMap<IrysPeerId, usize>,
@@ -139,20 +129,18 @@ pub struct ChunkAnnounceState {
     fetch_tasks: Mutex<Option<JoinSet<()>>>,
 }
 
-impl Default for ChunkAnnounceState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ChunkAnnounceState {
-    pub fn new() -> Self {
-        Self::with_limits(ChunkAnnounceLimits::default())
+    pub fn new(geometry: irys_types::data_tree::Geometry) -> Self {
+        Self::with_limits(ChunkAnnounceLimits::default(), geometry)
     }
 
-    pub fn with_limits(limits: ChunkAnnounceLimits) -> Self {
+    pub fn with_limits(
+        limits: ChunkAnnounceLimits,
+        geometry: irys_types::data_tree::Geometry,
+    ) -> Self {
         Self {
             limits,
+            geometry,
             arriving: DashMap::new(),
             claims: DashMap::new(),
             claim_count: AtomicUsize::new(0),
@@ -165,6 +153,21 @@ impl ChunkAnnounceState {
             serve_permits: Arc::new(Semaphore::new(limits.max_concurrent_serves)),
             announce_permits: Arc::new(Semaphore::new(limits.max_concurrent_announces)),
             fetch_tasks: Mutex::new(Some(JoinSet::new())),
+        }
+    }
+
+    fn announcement_claim_key(&self, announcement: &ChunkAnnouncement) -> ClaimKey {
+        let chunk_key = irys_types::data_tree::chunk_key(
+            irys_types::data_tree::data_commitment(
+                &self.geometry,
+                announcement.data_tree_root,
+                announcement.data_size,
+            ),
+            announcement.tx_offset,
+        );
+        ClaimKey {
+            chunk_key,
+            chunk_path_hash: announcement.chunk_path_hash,
         }
     }
 
@@ -182,19 +185,27 @@ impl ChunkAnnounceState {
         // Lock order: a `claims` shard, then a `per_peer` shard. `finish`
         // releases the `claims` entry before touching `per_peer`, so the
         // reverse order never occurs.
-        match self.claims.entry(ClaimKey::from(announcement)) {
+        match self.claims.entry(self.announcement_claim_key(announcement)) {
             Entry::Occupied(mut entry) => {
                 let claim = entry.get_mut();
                 let known =
                     claim.sources.contains(&announcer) || claim.backlog.contains(&announcer);
-                if !known && claim.sources.len() < self.limits.max_sources {
-                    if self.try_reserve_peer(announcer) {
-                        claim.sources.push(announcer);
-                    }
-                } else if !known
-                    && claim.backlog.len() < self.limits.max_backlog
-                    && self.try_reserve_peer(announcer)
+                if known {
+                    return AnnounceDecision::Joined;
+                }
+                if claim.sources.len() >= self.limits.max_sources
+                    && claim.backlog.len() >= self.limits.max_backlog
                 {
+                    crate::metrics::record_chunk_announcement_capacity("claim");
+                    return AnnounceDecision::OverCapacity;
+                }
+                if !self.try_reserve_peer(announcer) {
+                    crate::metrics::record_chunk_announcement_capacity("peer");
+                    return AnnounceDecision::OverCapacity;
+                }
+                if claim.sources.len() < self.limits.max_sources {
+                    claim.sources.push(announcer);
+                } else {
                     claim.backlog.push_back(announcer);
                 }
                 AnnounceDecision::Joined
@@ -249,7 +260,7 @@ impl ChunkAnnounceState {
     #[cfg(test)]
     pub(crate) fn sources(&self, announcement: &ChunkAnnouncement) -> Vec<IrysPeerId> {
         self.claims
-            .get(&ClaimKey::from(announcement))
+            .get(&self.announcement_claim_key(announcement))
             // clone: the DashMap guard cannot leave this function
             .map(|claim| claim.sources.clone())
             .unwrap_or_default()
@@ -259,7 +270,7 @@ impl ChunkAnnounceState {
     #[cfg(test)]
     pub(crate) fn backlog(&self, announcement: &ChunkAnnouncement) -> Vec<IrysPeerId> {
         self.claims
-            .get(&ClaimKey::from(announcement))
+            .get(&self.announcement_claim_key(announcement))
             .map(|claim| claim.backlog.iter().copied().collect())
             .unwrap_or_default()
     }
@@ -272,7 +283,7 @@ impl ChunkAnnounceState {
         tried: &[IrysPeerId],
     ) -> Option<IrysPeerId> {
         self.claims
-            .get(&ClaimKey::from(announcement))?
+            .get(&self.announcement_claim_key(announcement))?
             .sources
             .iter()
             .find(|source| !tried.contains(source))
@@ -284,7 +295,10 @@ impl ChunkAnnounceState {
     /// `source` stays, because its failure may be transient.
     pub(crate) fn source_failed(&self, announcement: &ChunkAnnouncement, source: IrysPeerId) {
         let released = {
-            let Some(mut claim) = self.claims.get_mut(&ClaimKey::from(announcement)) else {
+            let Some(mut claim) = self
+                .claims
+                .get_mut(&self.announcement_claim_key(announcement))
+            else {
                 return;
             };
             let Some(position) = claim.sources.iter().position(|slot| *slot == source) else {
@@ -308,7 +322,10 @@ impl ChunkAnnounceState {
     /// reservation for later rounds. With an empty backlog `source` stays in
     /// place.
     pub(crate) fn source_rate_limited(&self, announcement: &ChunkAnnouncement, source: IrysPeerId) {
-        let Some(mut claim) = self.claims.get_mut(&ClaimKey::from(announcement)) else {
+        let Some(mut claim) = self
+            .claims
+            .get_mut(&self.announcement_claim_key(announcement))
+        else {
             return;
         };
         let Some(position) = claim.sources.iter().position(|slot| *slot == source) else {
@@ -325,7 +342,9 @@ impl ChunkAnnounceState {
 
     /// Remove a claim and release every reservation it holds.
     pub(crate) fn finish(&self, announcement: &ChunkAnnouncement) {
-        let removed = self.claims.remove(&ClaimKey::from(announcement));
+        let removed = self
+            .claims
+            .remove(&self.announcement_claim_key(announcement));
         if let Some((_, claim)) = removed {
             self.claim_count.fetch_sub(1, Ordering::AcqRel);
             for peer in claim.sources.iter().chain(claim.backlog.iter()) {
@@ -339,14 +358,17 @@ impl ChunkAnnounceState {
         self.claim_count.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_arriving(&self, hash: &ChunkPathHash) -> bool {
-        self.arriving.contains_key(hash)
+    pub(crate) fn is_arriving(&self, chunk_key: &ChunkKey) -> bool {
+        self.arriving.contains_key(chunk_key)
     }
 
     /// Count a push as inside `handle_chunk` until the guard drops.
-    pub(crate) fn begin_arriving(&self, hash: ChunkPathHash) -> ArrivingGuard<'_> {
-        *self.arriving.entry(hash).or_insert(0) += 1;
-        ArrivingGuard { state: self, hash }
+    pub(crate) fn begin_arriving(&self, chunk_key: ChunkKey) -> ArrivingGuard<'_> {
+        *self.arriving.entry(chunk_key).or_insert(0) += 1;
+        ArrivingGuard {
+            state: self,
+            chunk_key,
+        }
     }
 
     pub(crate) fn record_push_body(&self) {
@@ -429,12 +451,12 @@ impl ChunkAnnounceState {
 
 pub(crate) struct ArrivingGuard<'a> {
     state: &'a ChunkAnnounceState,
-    hash: ChunkPathHash,
+    chunk_key: ChunkKey,
 }
 
 impl Drop for ArrivingGuard<'_> {
     fn drop(&mut self) {
-        if let Entry::Occupied(mut entry) = self.state.arriving.entry(self.hash) {
+        if let Entry::Occupied(mut entry) = self.state.arriving.entry(self.chunk_key) {
             let count = entry.get_mut();
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -479,14 +501,14 @@ impl Drop for ClaimGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::{IrysAddress, TxChunkOffset};
+    use irys_types::{H256, IrysAddress, TxChunkOffset};
 
-    fn claim(hash: H256, tx_offset: u32) -> ChunkAnnouncement {
+    fn claim(data_tree_root: H256, tx_offset: u32) -> ChunkAnnouncement {
         ChunkAnnouncement {
-            data_root: H256::repeat_byte(1),
+            data_tree_root: DataTreeRoot(data_tree_root),
             data_size: 64,
             tx_offset: TxChunkOffset::from(tx_offset),
-            chunk_path_hash: hash,
+            chunk_path_hash: H256::repeat_byte(0xAA),
         }
     }
 
@@ -503,9 +525,17 @@ mod tests {
         }
     }
 
+    fn state_with_limits(limits: ChunkAnnounceLimits) -> ChunkAnnounceState {
+        ChunkAnnounceState::with_limits(limits, irys_types::data_tree::Geometry::TESTING)
+    }
+
+    fn state() -> ChunkAnnounceState {
+        ChunkAnnounceState::new(irys_types::data_tree::Geometry::TESTING)
+    }
+
     #[test]
     fn first_announcement_starts_fetch_and_later_ones_join() {
-        let state = ChunkAnnounceState::with_limits(limits(10, 10, 2));
+        let state = state_with_limits(limits(10, 10, 2));
         let announcement = claim(H256::random(), 0);
         assert_eq!(
             state.admit(&announcement, peer(1)),
@@ -536,26 +566,59 @@ mod tests {
     }
 
     #[test]
-    fn backlog_is_capped() {
-        let state = ChunkAnnounceState::with_limits(ChunkAnnounceLimits {
-            max_backlog: 1,
-            ..limits(10, 10, 2)
-        });
+    fn full_claim_rejects_an_announcer_it_cannot_retain() {
+        let state = state();
         let announcement = claim(H256::random(), 0);
-        for byte in 1..=4 {
-            state.admit(&announcement, peer(byte));
-        }
-        assert_eq!(state.sources(&announcement), vec![peer(1), peer(2)]);
         assert_eq!(
-            state.backlog(&announcement),
-            vec![peer(3)],
-            "peer 4 is accepted but not kept"
+            state.admit(&announcement, peer(1)),
+            AnnounceDecision::StartFetch
+        );
+        for byte in 2..=16 {
+            assert_eq!(
+                state.admit(&announcement, peer(byte)),
+                AnnounceDecision::Joined
+            );
+        }
+        assert_eq!(
+            state.admit(&announcement, peer(17)),
+            AnnounceDecision::OverCapacity
+        );
+        assert_eq!(state.sources(&announcement).len(), 4);
+        assert_eq!(
+            state.backlog(&announcement).len(),
+            12,
+            "only retained announcers join the claim"
         );
     }
 
     #[test]
+    fn path_hashes_for_one_chunk_key_have_independent_claim_capacity() {
+        let state = state_with_limits(ChunkAnnounceLimits {
+            max_backlog: 1,
+            ..limits(10, 10, 1)
+        });
+        let first = claim(H256::random(), 0);
+        let second = ChunkAnnouncement {
+            chunk_path_hash: H256::repeat_byte(0xBB),
+            ..first
+        };
+
+        for byte in 1..=3 {
+            state.admit(&first, peer(byte));
+        }
+        assert_eq!(state.sources(&first), vec![peer(1)]);
+        assert_eq!(state.backlog(&first), vec![peer(2)]);
+
+        assert_eq!(state.admit(&second, peer(4)), AnnounceDecision::StartFetch);
+        assert_eq!(state.admit(&second, peer(5)), AnnounceDecision::Joined);
+        assert_eq!(state.sources(&second), vec![peer(4)]);
+        assert_eq!(state.backlog(&second), vec![peer(5)]);
+        assert_eq!(state.claim_count(), 2);
+    }
+
+    #[test]
     fn a_failed_source_is_replaced_from_the_backlog() {
-        let state = ChunkAnnounceState::with_limits(ChunkAnnounceLimits {
+        let state = state_with_limits(ChunkAnnounceLimits {
             max_backlog: 2,
             ..limits(10, 1, 1)
         });
@@ -586,7 +649,7 @@ mod tests {
 
     #[test]
     fn a_failed_source_stays_when_the_backlog_is_empty() {
-        let state = ChunkAnnounceState::with_limits(limits(10, 10, 2));
+        let state = state_with_limits(limits(10, 10, 2));
         let announcement = claim(H256::random(), 0);
         state.admit(&announcement, peer(1));
         state.source_failed(&announcement, peer(1));
@@ -604,7 +667,7 @@ mod tests {
 
     #[test]
     fn a_rate_limited_source_rotates_to_backlog_and_keeps_reservation() {
-        let state = ChunkAnnounceState::with_limits(ChunkAnnounceLimits {
+        let state = state_with_limits(ChunkAnnounceLimits {
             max_backlog: 2,
             ..limits(10, 1, 1)
         });
@@ -656,7 +719,7 @@ mod tests {
 
         // With an empty backlog, `source_rate_limited` keeps the source in place.
         let solo_claim = claim(H256::random(), 0);
-        let solo_state = ChunkAnnounceState::with_limits(limits(10, 10, 1));
+        let solo_state = state_with_limits(limits(10, 10, 1));
         solo_state.admit(&solo_claim, peer(9));
         solo_state.source_rate_limited(&solo_claim, peer(9));
         assert_eq!(solo_state.sources(&solo_claim), vec![peer(9)]);
@@ -665,7 +728,7 @@ mod tests {
 
     #[test]
     fn finish_releases_backlog_reservations() {
-        let state = ChunkAnnounceState::with_limits(limits(10, 1, 1));
+        let state = state_with_limits(limits(10, 1, 1));
         let announcement = claim(H256::random(), 0);
         state.admit(&announcement, peer(1));
         state.admit(&announcement, peer(2));
@@ -677,11 +740,11 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_identity_for_one_hash_is_a_separate_claim() {
-        let state = ChunkAnnounceState::with_limits(limits(10, 10, 4));
-        let hash = H256::random();
-        let wrong = claim(hash, 7);
-        let right = claim(hash, 0);
+    fn conflicting_identity_for_one_root_is_a_separate_claim() {
+        let state = state_with_limits(limits(10, 10, 4));
+        let root = H256::random();
+        let wrong = claim(root, 7);
+        let right = claim(root, 0);
         assert_eq!(state.admit(&wrong, peer(1)), AnnounceDecision::StartFetch);
         assert_eq!(state.admit(&right, peer(2)), AnnounceDecision::StartFetch);
         assert_eq!(state.sources(&wrong), vec![peer(1)]);
@@ -690,8 +753,24 @@ mod tests {
     }
 
     #[test]
+    fn different_sizes_of_one_root_are_separate_claims() {
+        let state = state_with_limits(limits(10, 10, 4));
+        let small = claim(H256::random(), 0);
+        let large = ChunkAnnouncement {
+            data_size: 96,
+            ..small
+        };
+
+        assert_eq!(state.admit(&small, peer(1)), AnnounceDecision::StartFetch);
+        assert_eq!(state.admit(&large, peer(2)), AnnounceDecision::StartFetch);
+        assert_eq!(state.sources(&small), vec![peer(1)]);
+        assert_eq!(state.sources(&large), vec![peer(2)]);
+        assert_eq!(state.claim_count(), 2);
+    }
+
+    #[test]
     fn caps_reject_without_allocating() {
-        let state = ChunkAnnounceState::with_limits(limits(1, 10, 4));
+        let state = state_with_limits(limits(1, 10, 4));
         assert_eq!(
             state.admit(&claim(H256::random(), 0), peer(1)),
             AnnounceDecision::StartFetch
@@ -701,7 +780,7 @@ mod tests {
         assert_eq!(state.claim_count(), 1);
         assert!(state.sources(&over).is_empty());
 
-        let state = ChunkAnnounceState::with_limits(limits(10, 1, 4));
+        let state = state_with_limits(limits(10, 1, 4));
         assert_eq!(
             state.admit(&claim(H256::random(), 0), peer(1)),
             AnnounceDecision::StartFetch
@@ -719,7 +798,7 @@ mod tests {
 
     #[test]
     fn finish_releases_the_claim_and_its_reservations() {
-        let state = ChunkAnnounceState::with_limits(limits(1, 1, 4));
+        let state = state_with_limits(limits(1, 1, 4));
         let announcement = claim(H256::random(), 0);
         assert_eq!(
             state.admit(&announcement, peer(1)),
@@ -736,7 +815,7 @@ mod tests {
 
     #[test]
     fn claim_guard_finishes_on_drop() {
-        let state = std::sync::Arc::new(ChunkAnnounceState::with_limits(limits(1, 1, 4)));
+        let state = std::sync::Arc::new(state_with_limits(limits(1, 1, 4)));
         let announcement = claim(H256::random(), 0);
         assert_eq!(
             state.admit(&announcement, peer(1)),
@@ -748,22 +827,22 @@ mod tests {
 
     #[test]
     fn arriving_is_reference_counted() {
-        let state = ChunkAnnounceState::new();
-        let hash = H256::random();
-        let first = state.begin_arriving(hash);
-        let second = state.begin_arriving(hash);
+        let state = state();
+        let chunk_key = ChunkKey(H256::random());
+        let first = state.begin_arriving(chunk_key);
+        let second = state.begin_arriving(chunk_key);
         drop(first);
         assert!(
-            state.is_arriving(&hash),
+            state.is_arriving(&chunk_key),
             "one push still inside handle_chunk"
         );
         drop(second);
-        assert!(!state.is_arriving(&hash));
+        assert!(!state.is_arriving(&chunk_key));
     }
 
     #[test]
     fn stats_snapshot_counts() {
-        let state = ChunkAnnounceState::new();
+        let state = state();
         state.record_push_body();
         state.record_fetch_body();
         state.record_fetch_body();
@@ -790,7 +869,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_fetch_reaps_finished_tasks() {
-        let state = ChunkAnnounceState::new();
+        let state = state();
         let runtime = tokio::runtime::Handle::current();
         let finished = Arc::new(AtomicUsize::new(0));
         for _ in 0..3 {
@@ -814,7 +893,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_fetches_aborts_and_joins_running_tasks() {
-        let state = ChunkAnnounceState::new();
+        let state = state();
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = DropFlag(Arc::clone(&dropped));
         state.spawn_fetch(
@@ -837,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_after_stop_is_dropped_unpolled() {
-        let state = ChunkAnnounceState::new();
+        let state = state();
         state.stop_fetches().await;
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));

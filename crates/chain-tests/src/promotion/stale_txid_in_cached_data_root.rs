@@ -109,13 +109,15 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         )?;
         let data_tx = genesis_signer.sign_transaction(data_tx)?;
         let txid = data_tx.header.id;
-        let data_root = data_tx.header.data_root;
+        let data_commitment = data_tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
         genesis_node.post_data_tx_raw(&data_tx.header).await;
         genesis_node.wait_for_mempool(txid, seconds_to_wait).await?;
 
         let ingress_proof = generate_ingress_proof(
             &genesis_signer,
-            data_root,
+            data_commitment,
             chunks.iter().copied().map(Ok),
             config.consensus_config().chain_id,
             anchor,
@@ -132,7 +134,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             .batch_prune_data_txs(&[(txid, anchor)])
             .await?;
         genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
-            let cdr = irys_database::cached_data_root_by_data_root(db_tx, data_root)?
+            let cdr = irys_database::cached_data_root_by_commitment(db_tx, data_commitment)?
                 .expect("CachedDataRoot should exist");
             assert!(cdr.txid_set.contains(&txid), "the scrub has not run yet");
             Ok(())
@@ -164,11 +166,13 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         )?;
         let data_tx = genesis_signer.sign_transaction(data_tx)?;
         let txid = data_tx.header.id;
-        let data_root = data_tx.header.data_root;
+        let data_commitment = data_tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
 
         info!(
             tx.id = %txid,
-            tx.data_root = %data_root,
+            tx.data_commitment = %data_commitment,
             "Submitting tx via gossip with genesis anchor (will expire quickly)"
         );
 
@@ -188,7 +192,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         let anchor = genesis_node.get_anchor().await?;
         let ingress_proof = generate_ingress_proof(
             &genesis_signer,
-            data_root,
+            data_commitment,
             chunks.iter().copied().map(Ok),
             config.consensus_config().chain_id,
             anchor,
@@ -198,7 +202,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         })?;
 
         genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
-            let cdr = irys_database::cached_data_root_by_data_root(db_tx, data_root)?
+            let cdr = irys_database::cached_data_root_by_commitment(db_tx, data_commitment)?
                 .expect("CachedDataRoot should exist");
             assert!(cdr.txid_set.contains(&txid));
             Ok(())
@@ -211,7 +215,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         loop {
             let still_present = genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
                 Ok(
-                    irys_database::cached_data_root_by_data_root(db_tx, data_root)?
+                    irys_database::cached_data_root_by_commitment(db_tx, data_commitment)?
                         .is_some_and(|cdr| cdr.txid_set.contains(&txid)),
                 )
             })?;
@@ -226,7 +230,9 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         }
 
         genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
-            if let Some(cdr) = irys_database::cached_data_root_by_data_root(db_tx, data_root)? {
+            if let Some(cdr) =
+                irys_database::cached_data_root_by_commitment(db_tx, data_commitment)?
+            {
                 assert!(
                     !cdr.txid_set.contains(&txid),
                     "Fix B should have removed the stale txid from CachedDataRoot.txid_set"
@@ -261,31 +267,33 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         let data_tx = genesis_signer.sign_transaction(data_tx)?;
 
         let stale_txid = data_tx.header.id;
-        let data_root = data_tx.header.data_root;
+        let data_commitment = data_tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
 
         info!(
             tx.id = %stale_txid,
-            tx.data_root = %data_root,
+            tx.data_commitment = %data_commitment,
             "Injecting stale CachedDataRoot + IngressProof (tx NOT in mempool or DB)"
         );
 
         genesis_node.node_ctx.db.update_cache_eyre(|db_tx| {
             let cached = CachedDataRoot {
                 data_size: data_tx.header.data_size,
-                data_size_confirmed: true,
+                data_tree_root: data_tx.header.data_tree_root,
                 txid_set: vec![stale_txid],
                 block_set: vec![],
                 expiry_height: Some(1000),
                 cached_at: UnixTimestamp::from_secs(0),
             };
-            db_tx.put::<CachedDataRoots>(data_root, cached)?;
+            db_tx.put::<CachedDataRoots>(data_commitment, cached)?;
             Ok(())
         })?;
 
         let anchor = genesis_node.get_anchor().await?;
         let ingress_proof = generate_ingress_proof(
             &genesis_signer,
-            data_root,
+            data_commitment,
             chunks.iter().copied().map(Ok),
             config.consensus_config().chain_id,
             anchor,
@@ -295,16 +303,16 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         })?;
 
         genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
-            let cdr = irys_database::cached_data_root_by_data_root(db_tx, data_root)?
+            let cdr = irys_database::cached_data_root_by_commitment(db_tx, data_commitment)?
                 .expect("CachedDataRoot should exist");
             assert!(
                 cdr.txid_set.contains(&stale_txid),
                 "CachedDataRoot.txid_set should contain the stale txid"
             );
-            let proofs = irys_database::ingress_proofs_by_data_root(db_tx, data_root)?;
+            let proofs = irys_database::ingress_proofs_by_commitment(db_tx, data_commitment)?;
             assert!(
                 !proofs.is_empty(),
-                "IngressProofs should contain a proof for this data_root"
+                "IngressProofs should contain a proof for this data commitment"
             );
             Ok(())
         })?;

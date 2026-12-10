@@ -91,7 +91,8 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
     let make_proof = |signer: &IrysSigner, anchor| {
         generate_ingress_proof(
             signer,
-            tx.header.data_root,
+            tx.header
+                .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry()),
             chunks.iter().map(|c| Ok(c.as_slice())),
             consensus.chain_id,
             anchor,
@@ -108,9 +109,12 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
     // 2. Block carrying proof signed by unstaked signer fails prevalidation
     let valid_proof = genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
         let mut found_proof = None;
+        let data_commitment = tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
         for (root, cached) in walk_all::<IngressProofsTable, _>(db_tx.inner()).expect("walk proofs")
         {
-            if root == tx.header.data_root {
+            if root == data_commitment {
                 found_proof = Some(cached.proof.clone());
                 break;
             }
@@ -120,7 +124,7 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
 
     let mut evil_proof = IngressProof::V1(IngressProofV1 {
         signature: Default::default(),
-        data_root: valid_proof.data_root,
+        data_commitment: valid_proof.data_commitment,
         proof: valid_proof.proof,
         chain_id: valid_proof.chain_id,
         anchor: valid_proof.anchor,
@@ -296,7 +300,8 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
     // Generate proof from signer B (currently unstaked, but proof is still valid structurally)
     let signer_b_proof = generate_ingress_proof(
         &signer_b,
-        tx.header.data_root,
+        tx.header
+            .data_commitment(&consensus_config.data_tree_geometry()?),
         chunks.iter().map(|c| Ok(c.as_slice())),
         chain_id,
         anchor,

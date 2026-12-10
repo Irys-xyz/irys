@@ -1,7 +1,7 @@
-//! Time and resident memory for the chunk-level tree of a maximum upload.
+//! Time and resident memory for the chunk-level tree of a 5 TiB upload.
 //!
-//! `Geometry::MAINNET` allows `max_data_tx_chunks` chunks, 5 TiB at the mainnet
-//! chunk size (spec §2). Hashing those chunk bytes dominates a real upload
+//! The historical 5 TiB admission cap is 20,971,520 chunks at the mainnet
+//! chunk size. Hashing those chunk bytes dominates a real upload
 //! (spec §8). This example pushes synthetic chunk roots, so it times only the
 //! chunk-level tree. `with_capacity` reserves each layer at its final
 //! `build_layer` length, carried node included (spec §4).
@@ -12,8 +12,8 @@ use irys_data_tree::{DataTreeBuilder, Geometry, HASH_SIZE, NodeHash};
 
 fn main() {
     let geometry = Geometry::MAINNET;
-    let data_size = geometry.max_data_size();
-    let chunk_count = geometry.max_data_tx_chunks();
+    let chunk_count = 20_971_520;
+    let data_size = geometry.chunk_size() * u64::from(chunk_count);
     let chunk_length = geometry.chunk_size();
 
     let started = Instant::now();

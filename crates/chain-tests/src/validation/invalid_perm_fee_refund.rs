@@ -9,7 +9,7 @@ use irys_actors::{
     shadow_tx_generator::PublishLedgerWithTxs,
 };
 use irys_types::{
-    DataLedger, DataTransactionHeader, H256, IrysAddress, IrysBlockHeader,
+    DataLedger, DataTransactionHeader, DataTreeRoot, H256, IrysAddress, IrysBlockHeader,
     IrysTransactionCommon as _, NodeConfig, U256,
 };
 use std::collections::BTreeMap;
@@ -79,7 +79,7 @@ pub async fn heavy_block_invalid_perm_fee_refund_gets_rejected() -> eyre::Result
     // 1. PermFeeRefund for a transaction that was already promoted -> ShadowTransactionInvalid
     {
         let mut data_tx = DataTransactionHeader::new(&genesis_config.consensus_config());
-        data_tx.data_root = H256::random();
+        data_tx.data_tree_root = DataTreeRoot(H256::random());
         data_tx.data_size = 1024;
         data_tx.term_fee = U256::from(1000).into();
         data_tx.perm_fee = Some(U256::from(2000).into());

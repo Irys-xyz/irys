@@ -20,7 +20,7 @@ When the node starts, it moves each submodule that still has
    `db/` and the consensus database.
 2. Rename `rocks.migrating/` to `rocks/`.
 3. Rename `db/` to `db.migrated/`. The node does not read it again. Keep
-   it while you can still need a rollback, then delete it.
+   it until you no longer need it for recovery, then delete it.
 
 Each step leaves a state that the next start finishes. The copy reads
 `db/` and does not write it, so an interrupted start deletes
@@ -53,7 +53,8 @@ missing blocks. Recover by hand, for the submodule the error names:
 submodule-index-convert mdbx-to-rocks --allow-unresolved \
   --consensus-db <node>/.irys/irys_consensus_data \
   --ledger <id> --slot <slot> \
-  --chunks-per-partition <active slot width> --chunk-size <bytes> \
+  --chunks-per-partition <active slot width> \
+  --config <node>/config.toml \
   <submodule>/db <submodule>/rocks
 ```
 
@@ -74,12 +75,14 @@ The converter places each row at `slot * partition_chunks + offset`. The
 start uses the active slot width from the epoch snapshot, which a
 partition resize makes smaller than the genesis `num_chunks_in_partition`.
 
-A schema v1 `db/` (release 4.0.8) converts directly. The converter reads
-it and does not change it. A schema row that still starts with
-`irys-submodule-index migrate-v1 ` is a v1 to v2 in-place migration that
-an earlier release did not finish. The start finishes that migration in
-`db/` (the same step that release runs on open), then converts. Copy `db/`
-before the upgrade if you want to keep it as it is.
+A schema v1 `db/` (release 4.0.8) with no data rows converts. The converter
+reads it and does not change it. A schema v1 `db/` with data rows is
+refused: those rows are keyed by the data root, and the network must reset.
+A schema row `irys-submodule-index 2` (data keyed by the data root), or a
+row that still starts with `irys-submodule-index migrate-v1 `, goes through
+the same open the node uses. An empty index is upgraded to commitment keys,
+then converted. An index with data rows is refused: the network must reset.
+Copy `db/` before that open if you want to keep it as it is.
 
 Every storage module, and every submodule inside it, converts on its own
 thread, so the disks work in parallel. Memory pinned to warm the MDBX
@@ -226,10 +229,12 @@ A write-ahead `Interrupted` mark is still written before the `pwrite`.
 false and both of those intervals to 0. A config that sets only
 `num_writes_before_sync` still takes the other defaults.
 
-A fresh RocksDB index is RocksDB v1. The marker, in `rocks/SCHEMA` and
-in the metadata schema row, is `irys-submodule-index rocksdb 1`. Any
-other marker is refused. This build does not rewrite it. Move the
-directory aside and convert from MDBX, or reset the storage module.
+A fresh RocksDB index is RocksDB v1. The marker in `rocks/SCHEMA` is
+`irys-submodule-index rocksdb 1`. The metadata schema row is
+`irys-submodule-index rocksdb 1 data-commitment-keys`. An old metadata row
+that holds the file marker is upgraded only when the index has no data
+rows. Any other marker is refused. Move the directory aside and convert
+from MDBX, or reset the storage module.
 
 Feature flags are a metadata row of 24 bytes: three little-endian u64
 bitsets, `compat`, then `ro_compat`, then `incompat`. A missing row
@@ -247,20 +252,21 @@ Recovery would flush that family's WAL with default table options and
 drop the extractor. A read-only open does not flush, so it still opens.
 
 A later change that old binaries can ignore sets a `compat` or
-`ro_compat` bit and keeps the RocksDB v1 marker. A change to an existing
-key or value layout, width, endianness, or meaning needs a new marker
-(RocksDB v2) and `submodule-index-convert`.
+`ro_compat` bit and keeps the RocksDB v1 file marker. The metadata schema
+row identifies the key layout. This release uses the
+`data-commitment-keys` row while the file stays RocksDB v1.
 
 An existing database must already contain every RocksDB v1 family. Open
 does not create a missing family. Restore the directory or reset the
 storage module. A new directory, and a converter target, still create
 the families.
 
-RocksDB v1 stores the placement, the offset row in `ChunkMetaByOffset`,
-and `ChunkOffsetsByContentHash` (the 32-byte leaf hash, then the
-partition offset, with an empty value). The offset row is the data proof
-when one is stored, and the CRC32C of the packed chunk when one was
-written. A checksum with no proof is an entropy row. It is not a data
+RocksDB v1 stores placements in `PlacementIntervals` and offset rows in
+`ChunkMetaByOffset`. An offset row holds the data proof when one is stored,
+and the CRC32C of the packed chunk when one was written. The data proof
+is a data tree v2 chunk proof: 32-byte hashes, the siblings leaf to root,
+then the size witness. It holds no chunk hash. `ChunkOffsetsByContentHash`
+is retired: it stays empty (see below). A checksum with no proof is an entropy row. It is not a data
 chunk.
 
 RocksDB v1 metadata values are raw. The packing value is 41 bytes:
@@ -272,9 +278,9 @@ byte `01`. `mdbx-to-rocks` writes the packing record when
 The node writes it on open when they are not.
 
 The checksum, a flags byte and a format byte are a trailer after
-the proof, not a header: neighbouring proofs share their upper branches,
-and block compression keeps more of that sharing when each value starts
-with the proof (measured at 1–3 bytes per chunk less than a header; see
+the proof, not a header: neighbouring proofs share their upper siblings
+and the size witness, and block compression keeps more of that sharing
+when each value starts with the proof (measured at 1–3 bytes per chunk less than a header; see
 `encode_offset_meta`). RocksDB v1 does not store the tx path. Mining
 derives that path from the consensus database. MDBX keeps
 `ChunkDataPathByOffset` and stores only the proof.
@@ -289,8 +295,10 @@ key. Partitioned filters are on in the baseline when that family has a
 bloom. Blob files are off in the baseline. The offset family still runs
 blob GC so an older blob file can be rewritten inline.
 
-`rocks/SCHEMA` and Metadata key 1 store the same raw bytes:
-`irys-submodule-index rocksdb 1\n` (31 bytes, newline included).
+`rocks/SCHEMA` stores `irys-submodule-index rocksdb 1\n` (31 bytes,
+newline included). Metadata key 1 stores
+`irys-submodule-index rocksdb 1 data-commitment-keys\n` (52 bytes,
+newline included).
 
 A full scan of a family that has a prefix extractor sets
 `total_order_seek`. A prefix lookup leaves that flag off and sets
@@ -317,23 +325,27 @@ offset-family bloom or the all-family bloom is selected.
 
 Key: inclusive start, `u32`, 4 bytes.
 
-Value: 64 bytes. `end u32` at 0, data root 32 bytes at 4, `tx_start i32`
+Value: 96 bytes. `end u32` at 0, `data_root` 32 bytes at 4, `tx_start i32`
 at 36, `data_size u64` at 40, `ledger u32` at 48, `block_height u64` at
-52, `tx_index u32` at 60. `u32::MAX` and `u64::MAX` read back as unset
-for the ledger, the height, and the tx index.
+52, `tx_index u32` at 60, and `data_commitment` 32 bytes at 64.
+`u32::MAX` and `u64::MAX` read back as unset for the ledger, the height,
+and the tx index.
 
 No prefix extractor. Bloom is off unless every family has a bloom.
 
 ### DataRootPlacements
 
-Key: data root, 32 bytes, then the interval start `u32`. 36 bytes. No
-separator.
+Key: `data_commitment`, 32 bytes, then the interval start `u32`. The key is
+36 bytes and has no separator. The family keeps its old on-disk name.
 
-Value: 16 bytes. `end u32`, `tx_start i32`, `data_size u64`.
+Value: 48 bytes. `end u32` at 0, `tx_start i32` at 4, `data_size u64` at
+8, and `data_tree_root` 32 bytes at 16.
 
-No prefix extractor. A read seeks the 32-byte data root. Bloom is off
-unless every family has a bloom. A whole-key bloom cannot answer that
-seek.
+Prefix extractor `rocksdb.FixedPrefix.32`. A lookup seeks the 32-byte
+data commitment. It sets `prefix_same_as_start` and does not set
+`total_order_seek`. A full scan sets `total_order_seek`. The prefix bloom
+is always on at 10 bits per prefix. `whole_key_filtering` is false. The
+memtable prefix bloom ratio is 0.1.
 
 ### PendingBodyMigrations
 
@@ -341,20 +353,22 @@ Key: clipped partition start, `u32`, 4 bytes. The MDBX name is
 `PendingBodyMigrationsByOffset`. Resume deletes the old key and writes
 the new key. The key is a cursor, not a stored end.
 
-Value: 56 bytes. Data root 32 bytes at 0, `data_size u64` at 32,
+Value: 88 bytes. `data_commitment` 32 bytes at 0, `data_size u64` at 32,
 unclipped `start_offset i32` at 40, `block_height u64` at 44, `attempts
-u32` at 52. No unset sentinel.
+u32` at 52, and `data_tree_root` 32 bytes at 56. No unset sentinel.
 
 No prefix extractor. Bloom is off unless every family has a bloom.
 
 ### ChunkOffsetsByContentHash
 
-Key: leaf content hash, 32 bytes, then the partition offset `u32`. 36
-bytes. The hash is the leaf in the last 64 bytes of the proof. A shorter
-proof has no row. A checksum-only row has no row. The checksum is not
-part of the key.
+Retired. A data tree v2 chunk proof holds no chunk hash, so nothing
+writes or reads this family. It is still opened with the options below,
+so an existing directory keeps its layout and opens. `audit_index`
+reports any row in it as a finding.
 
-Value: empty. A non-empty value is a finding.
+Key: content hash, 32 bytes, then the partition offset `u32`. 36 bytes.
+
+Value: empty.
 
 Prefix extractor `rocksdb.FixedPrefix.32`. Memtable prefix bloom ratio
 0.1. `whole_key_filtering` is false. The bloom is always on, 10 bits per
@@ -369,7 +383,7 @@ key.
 
 | Key | Name | Value |
 | --- | --- | --- |
-| 1 | schema | Raw marker, 31 bytes. Same bytes as `rocks/SCHEMA`. |
+| 1 | schema | Raw marker, 52 bytes: `irys-submodule-index rocksdb 1 data-commitment-keys\n`. |
 | 2 | reset | Raw byte `01`. Readers test presence. Delete removes the key. |
 | 3 | partition hash | Raw 32 bytes. Absent until the module is assigned. `clear` deletes this key. |
 | 4 | packing record | 41 bytes: version `1`, packing address (20), iterations (`u32` big-endian), chunk size (`u64` big-endian), chain id (`u64` big-endian). Written on first open or by `mdbx-to-rocks`. Open checks it against the parameters valid for this module. |
@@ -430,15 +444,26 @@ are the fields in `<submodule>/packing_params.toml`.
 That file also records `entropy_packing_iterations` and `chunk_size`.
 A file that omits them is filled from the current consensus when the
 node opens the module, then written back.
-`chunk-size` comes from the chain config. `chunks-per-partition` is the
-active slot width: the consensus `num_chunks_in_partition`, or the
-`partition_chunks` of `[hardforks.fission]` once that resize is active.
-Mainnet chunk size is 262144. The tool derives the tx path at that ledger
-offset and requires the stored bytes to be identical. A mismatch aborts
-and names the partition offset.
+`--config` is the `config.toml` of the node that wrote this index. The tool
+takes the chunk size and the data tree geometry from its consensus config.
+The geometry derives each tx's data commitment, and a stored placement with
+another commitment is a mismatch. The default slot width is that config's
+`num_chunks_in_partition`. After `[hardforks.fission]` is active, pass
+`--chunks-per-partition` as the resized `partition_chunks`: the tool has no
+epoch snapshot, so it cannot see the active width itself. Every node of one
+chain has the same consensus config, so any node's config of that chain
+works. A config for another chain or preset, or another custom consensus
+file, gives false mismatches. When `consensus` in that file is a `Path`, a
+relative path resolves from the current directory: run the tool from the
+node's working directory or use an absolute path. Mainnet chunk size is
+262144. The tool derives the tx path at that ledger offset and requires the
+stored bytes to be identical. A mismatch aborts and names the partition
+offset.
 
-The converter never modifies its source. It reads a schema v1 or v2
-`db/` and writes RocksDB v1 to the target. The completion marker is
+The converter never modifies its source. It reads a commitment-keyed
+schema v3 `db/`, or a schema v1 `db/` with no data rows, and writes
+RocksDB v1 to the target. A source with data rows keyed by the data
+root is refused: the network must reset. The completion marker is
 written last. `rocks/SCHEMA` is the RocksDB marker. The MDBX marker is
 the schema row. A crash leaves no marker and leaves `CONVERTING`. The
 node refuses that directory. Run the same command again with
@@ -462,58 +487,29 @@ trailer.
 ## Move MDBX to RocksDB v1 by hand
 
 The node does this when it starts. To do it before the upgrade, stop the
-node and run, for each submodule directory. `--chunks-per-partition` is the
-active slot width: after a partition resize it is the resized width, not
-the genesis `num_chunks_in_partition`.
+node and run, for each submodule directory. `--config` supplies the chunk
+size, the data tree geometry, and the default slot width. Add
+`--chunks-per-partition` when a partition resize has changed the active
+width. That width is the resized `partition_chunks`, not the genesis
+`num_chunks_in_partition`.
 
 ```sh
 submodule-index-convert mdbx-to-rocks --verify \
   --consensus-db <node>/.irys/irys_consensus_data \
   --ledger <id> --slot <slot> \
-  --chunks-per-partition <n> --chunk-size <bytes> \
+  --config <node>/config.toml \
   <submodule>/db <submodule>/rocks
 ```
 
 The next start sees the complete `rocks/` and renames `db/` to
 `db.migrated/`.
 
-## Rollback to 4.1.x
+## Rollback to 4.1.x is unavailable
 
-A 4.1.x node reads `rocks/` when its config sets
-`database.submodule_index = "rocksdb"`. Add that key and start the 4.1.x
-node. Leave `db.migrated/` in place: 4.1.x does not read it.
-
-To roll back to the MDBX engine of 4.1.x instead, build a new MDBX index
-from `rocks/` as below.
-
-## Rollback to MDBX schema v2
-
-This rolls a node back to the MDBX engine of a 4.1.x release.
-Release 4.0.x cannot read it. Stop the node. `rocks-to-mdbx` rebuilds the
-tx paths by derivation. `db.migrated/` does not have the writes made
-after the move, so do not use it as the rollback index.
-
-```sh
-submodule-index-convert rocks-to-mdbx \
-  --consensus-db <node>/.irys/irys_consensus_data \
-  --ledger <id> --slot <slot> \
-  --chunks-per-partition <n> --chunk-size <bytes> \
-  <submodule>/rocks <new-db-dir>
-submodule-index-convert verify --rollback \
-  --consensus-db <node>/.irys/irys_consensus_data \
-  --ledger <id> --slot <slot> \
-  --chunks-per-partition <n> --chunk-size <bytes> \
-  <new-db-dir> <submodule>/rocks
-```
-
-`--rollback` is required here: MDBX has no checksum column, so the
-checksums the node wrote on RocksDB are reported as `dropped_checksums`,
-not as mismatches. After verify passes, put `<new-db-dir>` at `db/`. Move
-`rocks/` and `db.migrated/` out of the submodule directory (for example,
-rename `rocks/` to `rocks.retired`). The 4.1.x open refuses MDBX when
-`rocks/SCHEMA` or `rocks/CURRENT` is a file. Set
-`database.submodule_index` to `mdbx` or delete the key, then start the
-4.1.x node.
+After this release opens a node's databases, 4.1.x cannot open the V5 main
+database or the RocksDB index with its new schema row. `rocks-to-mdbx`
+writes MDBX schema v3, which 4.1.x cannot read. To go back, restore a backup
+taken before the upgrade, or reset the node's data.
 
 ## Corrupt intervals.json
 

@@ -42,8 +42,7 @@
       "data_size": 1,
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "hash": "e677df7f858cd910622cfd5c6ac7bbf6200e7829c3e4a7325590a6b6309c0597"
     },
@@ -52,8 +51,7 @@
       "data_size": 4096,
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "hash": "c0c06f04b271e626a424dad90c9ad30189e210d4b9690f231d9147cdeca448f0"
     },
@@ -62,8 +60,7 @@
       "data_size": 262144,
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "hash": "86b2be42530761806437d0632cfb93c56f9294c8cc1c8776ad01d08b3078fa49"
     },
@@ -72,8 +69,7 @@
       "data_size": 917504,
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "hash": "438a131aaf3445c16ab8b8f66374f8ec253f8bce7acc9efd91f722e2409ef89e"
     },
@@ -82,8 +78,7 @@
       "data_size": 1099511627776,
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "hash": "eb0ca292ffcb58b36cfc81d47956e893bad39b124e8d958bdce2bb1602a22691"
     },
@@ -92,8 +87,7 @@
       "data_size": 5497558138880,
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "hash": "90ab7201174156e12cb3aca56cdfc799e6f595e07ad4f298e92481eef262b51c"
     },
@@ -148,8 +142,7 @@
       "data_size": 112,
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "chunk_index": 0,
       "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
@@ -161,8 +154,7 @@
       "data_size": 112,
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "chunk_index": 1,
       "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
@@ -174,8 +166,7 @@
       "data_size": 112,
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "chunk_index": 16777216,
       "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
@@ -187,8 +178,7 @@
       "data_size": 112,
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "chunk_index": 3,
       "commitment": "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash,
     SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
-    depth, empty, leaf, node, size_witness, verify_chunk, verify_segment,
+    depth, empty, leaf, node, size_witness, verify_chunk, verify_segment, verify_segment_range,
 };
 use serde::Deserialize;
 
@@ -34,11 +34,15 @@ const CHUNK_PROOF_CASES: usize = 160;
 /// Mainnet segments for chunk counts 1 and 2, four boundary segments, one partial, one printed,
 /// plus segments 0 and 1 of the spec §5 mixed leaf.
 const SEGMENT_PROOF_CASES: usize = 200;
+/// spec §10 consecutive range cases.
+const SEGMENT_RANGE_PROOF_CASES: usize = 11;
+/// Five boundary flips, proof length ±1 hash, wrong first segment, and byte range ±1 segment.
+const SEGMENT_RANGE_NEGATIVE_CASES: usize = 10;
 /// spec §10 multi-segment group: m = 1, 2, 4, 64, one adjacent pair, one two-chunk pair.
 const MULTI_SEGMENT_CASES: usize = 6;
 /// spec §10 negative list, with one case per sibling bit of the printed segment proof,
 /// plus the spec §5 verifier-rule cases.
-const FIXED_NEGATIVE_CASES: usize = 24;
+const FIXED_NEGATIVE_CASES: usize = 23;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -70,11 +74,6 @@ const STAND_IN_HASH_BYTE: u8 = 0xAB;
 /// Two digests, `l ‖ r`, each [`HASH_SIZE`] (spec §3, §10).
 const TWO_DIGEST_SOURCE_DATA_SIZE: u64 = (HASH_SIZE * 2) as u64;
 
-/// That segment is one chunk, so the recorded maximum is 1 (spec §2, §10).
-///
-/// `max_data_tx_chunks` is not an input to `size_witness` (spec §3).
-const TWO_DIGEST_MAX_DATA_TX_CHUNKS: u32 = 1;
-
 /// spec §10: test geometry, `n = 20`, claimed as `n' = 25` (`rightmost_segment_padding_slot`).
 const PADDING_SLOT_DATA_SIZE: u64 = 20;
 const PADDING_SLOT_CLAIMED_DATA_SIZE: u64 = 25;
@@ -105,7 +104,6 @@ const FIXED_NEGATIVE_NAMES: [&str; FIXED_NEGATIVE_CASES] = [
     "mixed_leaf_segment_3",
     "replaced_chunk_witness",
     "replaced_segment_witness",
-    "data_size_above_max",
 ];
 
 /// Every negative name, in generator order.
@@ -130,7 +128,7 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 7] = [
+const FILE_NAMES: [&str; 9] = [
     "chunk_proofs.json",
     "multi_segment.json",
     "negative.json",
@@ -138,6 +136,8 @@ const FILE_NAMES: [&str; 7] = [
     "roots_mainnet.json",
     "roots_testing.json",
     "segment_proofs.json",
+    "segment_range_negative.json",
+    "segment_range_proofs.json",
 ];
 
 #[test]
@@ -148,6 +148,10 @@ fn shared_vectors_match_the_crate_and_spec() {
     let roots_mainnet: VectorFile<RootCase> = read_json("roots_mainnet.json");
     let chunk_proofs: VectorFile<ChunkProofCase> = read_json("chunk_proofs.json");
     let segment_proofs: VectorFile<SegmentProofCase> = read_json("segment_proofs.json");
+    let segment_range_proofs: VectorFile<SegmentRangeProofCase> =
+        read_json("segment_range_proofs.json");
+    let segment_range_negative: VectorFile<SegmentRangeNegativeCase> =
+        read_json("segment_range_negative.json");
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
 
@@ -156,6 +160,11 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(roots_mainnet.cases.len(), MAINNET_ROOT_CASES);
     assert_eq!(chunk_proofs.cases.len(), CHUNK_PROOF_CASES);
     assert_eq!(segment_proofs.cases.len(), SEGMENT_PROOF_CASES);
+    assert_eq!(segment_range_proofs.cases.len(), SEGMENT_RANGE_PROOF_CASES);
+    assert_eq!(
+        segment_range_negative.cases.len(),
+        SEGMENT_RANGE_NEGATIVE_CASES
+    );
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
     assert_descriptions(
@@ -164,21 +173,34 @@ fn shared_vectors_match_the_crate_and_spec() {
         &roots_mainnet.description,
         &chunk_proofs.description,
         &segment_proofs.description,
+        &segment_range_proofs.description,
         &multi_segment.description,
         &negative.description,
+    );
+    assert_eq!(
+        segment_range_negative.description,
+        concat!(
+            "Rejected segment range proofs (spec §5, §10). Testing geometry and mod251 bytes. ",
+            "The corpus flips one bit in each boundary sibling, changes the proof by one hash, ",
+            "claims another first_segment, and supplies bytes one segment shorter or longer than ",
+            "the range for which the proof was generated. expected_error names the exact VerifyError."
+        )
     );
     assert!(primitives.geometry.is_none(), "primitives have no geometry");
     assert!(chunk_proofs.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
+    assert_same_geometry(
+        segment_range_proofs.geometry.as_ref().unwrap(),
+        Geometry::TESTING,
+    );
+    assert_same_geometry(
+        segment_range_negative.geometry.as_ref().unwrap(),
+        Geometry::TESTING,
+    );
     assert_same_geometry(roots_testing.geometry.as_ref().unwrap(), Geometry::TESTING);
     assert_same_geometry(roots_mainnet.geometry.as_ref().unwrap(), Geometry::MAINNET);
     assert_same_geometry(multi_segment.geometry.as_ref().unwrap(), Geometry::MAINNET);
     assert_same_geometry(negative.geometry.as_ref().unwrap(), Geometry::TESTING);
-    assert_eq!(
-        Geometry::TESTING.max_data_tx_chunks(),
-        Geometry::MAINNET.max_data_tx_chunks(),
-        "testing and mainnet share the spec §2 maximum"
-    );
 
     // Printed hex from spec §10. A mismatch is a bug in the crate or the generator.
     assert_printed_spec(
@@ -194,6 +216,8 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_roots(&roots_mainnet);
     check_chunk_proofs(&chunk_proofs);
     check_segment_proofs(&segment_proofs);
+    check_segment_range_proofs(&segment_range_proofs);
+    check_segment_range_negative(&segment_range_negative);
     check_multi_segment(&multi_segment);
     check_negative(&negative);
 }
@@ -206,10 +230,21 @@ fn assert_descriptions(
     roots_mainnet: &str,
     chunk_proofs: &str,
     segment_proofs: &str,
+    segment_range_proofs: &str,
     multi_segment: &str,
     negative: &str,
 ) {
     assert_eq!(primitives, primitives_description());
+    assert_eq!(
+        segment_range_proofs,
+        concat!(
+            "Segment range proofs (spec §5, §10). Testing geometry, mod251, data_size 117. ",
+            "Proof hashes are in-chunk boundary siblings for each covered chunk, then chunk-tree ",
+            "boundary siblings, then size_witness. At each level, the left boundary is first. ",
+            "Cases cover one segment, one chunk, multiple chunks, a chunk boundary, the first and ",
+            "last segments, a partial last segment, and the whole data."
+        )
+    );
     assert_eq!(
         roots_testing,
         concat!(
@@ -287,7 +322,6 @@ fn assert_descriptions(
             "Segments 0 and 1 of that upload verify; they are in the segment-proof file. ",
             "An honest chunk proof and an honest segment proof whose last hash is size_witness(G, n+1) ",
             "fail before the climb. ",
-            "data_size = max_data_size + 1 is out of range. That case records a one-chunk maximum. ",
             "chunk_proof_at_moved_index: the bytes and proof of chunk 2 of n = 96, the last hash ",
             "size_witness(G, 64), shown as chunk 1 of n' = 64 against the commitment re-derived for 64. ",
             "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
@@ -730,10 +764,6 @@ fn check_primitives(file: &VectorFile<PrimitiveCase>) {
                 geometry,
                 hash,
             } => {
-                assert_spec_max_data_tx_chunks(
-                    geometry.max_data_tx_chunks,
-                    &format!("size_witness {data_size}"),
-                );
                 let geometry = geometry_of(geometry);
                 assert_eq!(
                     hex_of(size_witness(&geometry, *data_size).as_bytes()),
@@ -756,10 +786,6 @@ fn check_primitives(file: &VectorFile<PrimitiveCase>) {
                 commitment,
                 hash,
             } => {
-                assert_spec_max_data_tx_chunks(
-                    geometry.max_data_tx_chunks,
-                    &format!("chunk_key {chunk_index}"),
-                );
                 let geometry = geometry_of(geometry);
                 let data = data_bytes(pattern, *data_size);
                 let tree = DataTree::from_bytes(geometry, &data)
@@ -851,7 +877,6 @@ fn check_chunk_proofs(file: &VectorFile<ChunkProofCase>) {
         let (data, tree) = build_upload_with_bytes(&key);
         for case in cases {
             let label = format!("chunk {} {}", case.data_size, case.chunk_index);
-            assert_spec_max_data_tx_chunks(case.geometry.max_data_tx_chunks, &label);
             assert_eq!(case.pattern, MOD251, "{label}");
             assert_eq!(tree.chunk_count(), case.chunk_count, "{label}");
             assert_eq!(
@@ -904,7 +929,6 @@ fn check_segment_proofs(file: &VectorFile<SegmentProofCase>) {
                 "segment {} chunk {} segment {}",
                 case.data_size, case.chunk_index, case.segment_index
             );
-            assert_spec_max_data_tx_chunks(case.geometry.max_data_tx_chunks, &label);
             assert_eq!(case.pattern, MOD251, "{label}");
             assert_eq!(tree.chunk_count(), case.chunk_count, "{label}");
             assert_eq!(
@@ -944,6 +968,153 @@ fn check_segment_proofs(file: &VectorFile<SegmentProofCase>) {
                 &proof,
             )
             .unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+    }
+}
+
+fn check_segment_range_proofs(file: &VectorFile<SegmentRangeProofCase>) {
+    let geometry = geometry_of(file.geometry.as_ref().expect("range vectors have geometry"));
+    for case in &file.cases {
+        let label = format!(
+            "segment range {} first {} count {}",
+            case.data_size, case.first_segment, case.segment_count
+        );
+        assert_eq!(case.pattern, MOD251, "{label}");
+        let data = data_bytes(&case.pattern, case.data_size);
+        let tree = DataTree::from_bytes(geometry, &data).unwrap();
+        assert_eq!(
+            hex_of(tree.data_commitment().as_bytes()),
+            case.data_commitment,
+            "{label}"
+        );
+        let proof = tree
+            .segment_range_proof(
+                case.first_segment,
+                case.segment_count,
+                chunk_slice(
+                    &geometry,
+                    &data,
+                    case.data_size,
+                    u32::try_from(case.first_segment / u64::from(geometry.segments_per_chunk()))
+                        .unwrap(),
+                ),
+                chunk_slice(
+                    &geometry,
+                    &data,
+                    case.data_size,
+                    u32::try_from(
+                        (case.first_segment + case.segment_count - 1)
+                            / u64::from(geometry.segments_per_chunk()),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(hex_of(&proof), case.proof, "{label}");
+        let start = usize::try_from(case.first_segment * geometry.segment_size()).unwrap();
+        let end =
+            usize::try_from((case.first_segment + case.segment_count) * geometry.segment_size())
+                .unwrap()
+                .min(data.len());
+        let bytes = &data[start..end];
+        assert_eq!(u64::try_from(bytes.len()).unwrap(), case.byte_length);
+        verify_segment_range(
+            &geometry,
+            &tree.data_commitment(),
+            case.data_size,
+            case.first_segment,
+            bytes,
+            &proof,
+        )
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+    }
+}
+
+fn check_segment_range_negative(file: &VectorFile<SegmentRangeNegativeCase>) {
+    let geometry = geometry_of(file.geometry.as_ref().expect("range vectors have geometry"));
+    let expected_names: Vec<String> = (0..5)
+        .map(|index| format!("range_flip_bit_0_of_boundary_sibling_{index}"))
+        .chain(
+            [
+                "range_proof_one_hash_too_long",
+                "range_proof_one_hash_too_short",
+                "range_wrong_first_segment",
+                "range_bytes_one_segment_shorter",
+                "range_bytes_one_segment_longer",
+            ]
+            .into_iter()
+            .map(ToString::to_string),
+        )
+        .collect();
+    assert_eq!(
+        file.cases
+            .iter()
+            .map(|case| case.name.clone())
+            .collect::<Vec<_>>(),
+        expected_names
+    );
+
+    for case in &file.cases {
+        let data = data_bytes(&case.pattern, case.data_size);
+        let tree = DataTree::from_bytes(geometry, &data).unwrap();
+        assert_eq!(
+            hex_of(tree.data_commitment().as_bytes()),
+            case.data_commitment,
+            "{}",
+            case.name
+        );
+        let per_chunk = u64::from(geometry.segments_per_chunk());
+        let first_chunk = u32::try_from(case.proof_first_segment / per_chunk).unwrap();
+        let last_chunk =
+            u32::try_from((case.proof_first_segment + case.proof_segment_count - 1) / per_chunk)
+                .unwrap();
+        let mut proof = tree
+            .segment_range_proof(
+                case.proof_first_segment,
+                case.proof_segment_count,
+                chunk_slice(&geometry, &data, case.data_size, first_chunk),
+                chunk_slice(&geometry, &data, case.data_size, last_chunk),
+            )
+            .unwrap();
+        match case.mutation {
+            SegmentRangeMutation::FlipBoundaryBit0 => {
+                let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
+                    .expect("sibling index fits");
+                assert!(sibling_index < proof.len() / HASH_SIZE - 1);
+                proof[sibling_index * HASH_SIZE] ^= 1;
+            }
+            SegmentRangeMutation::AppendOneZeroHash => {
+                let witness = proof.split_off(proof.len() - HASH_SIZE);
+                proof.extend_from_slice(&[0_u8; HASH_SIZE]);
+                proof.extend_from_slice(&witness);
+            }
+            SegmentRangeMutation::DropOneBoundaryHash => {
+                assert!(proof.len() >= 2 * HASH_SIZE);
+                proof.drain(..HASH_SIZE);
+            }
+            SegmentRangeMutation::WrongFirstSegment
+            | SegmentRangeMutation::BytesOneSegmentLonger
+            | SegmentRangeMutation::BytesOneSegmentShorter => {}
+        }
+        assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
+
+        let start = usize::try_from(case.proof_first_segment * geometry.segment_size()).unwrap();
+        let end = usize::try_from(
+            (case.proof_first_segment + case.byte_segment_count) * geometry.segment_size(),
+        )
+        .unwrap()
+        .min(data.len());
+        let bytes = &data[start..end];
+        match verify_segment_range(
+            &geometry,
+            &tree.data_commitment(),
+            case.data_size,
+            case.first_segment,
+            bytes,
+            &proof,
+        ) {
+            Ok(()) => panic!("{} verified, expected {}", case.name, case.expected_error),
+            Err(err) => assert_eq!(error_kind(&err), case.expected_error, "{}", case.name),
         }
     }
 }
@@ -1114,19 +1285,6 @@ fn check_negative(file: &VectorFile<NegativeCase>) {
     assert_eq!(names, negative_names());
     let file_geometry = file.geometry.as_ref().expect("negative file geometry");
     for case in &file.cases {
-        if let Some(geometry) = &case.geometry {
-            if case.mutation == Mutation::SegmentEqualsLeftAndRight {
-                assert_eq!(
-                    geometry.max_data_tx_chunks, TWO_DIGEST_MAX_DATA_TX_CHUNKS,
-                    "{}",
-                    case.name
-                );
-            } else if case.mutation == Mutation::DataSizeAboveMax {
-                assert_eq!(geometry.max_data_tx_chunks, 1, "{}", case.name);
-            } else {
-                assert_spec_max_data_tx_chunks(geometry.max_data_tx_chunks, &case.name);
-            }
-        }
         let geometry = geometry_of(case.geometry.as_ref().unwrap_or(file_geometry));
         match case.mutation {
             Mutation::SegmentEqualsLeftAndRight => check_two_digest_segment(&geometry, case),
@@ -1145,7 +1303,6 @@ fn check_negative(file: &VectorFile<NegativeCase>) {
             Mutation::PinnedSiblingNotEmpty => check_pinned_sibling(&geometry, case),
             Mutation::BadEmptyLeaf => check_bad_empty_leaf(&geometry, case),
             Mutation::ReplacedSizeWitness => check_replaced_size_witness(&geometry, case),
-            Mutation::DataSizeAboveMax => check_data_size_above_max(&geometry, case),
             Mutation::ChunkProofAtMovedIndex => check_chunk_proof_at_moved_index(&geometry, case),
             Mutation::RightmostProofOfClaimedSize => {
                 check_rightmost_proof_of_claimed_size(&geometry, case)
@@ -1271,7 +1428,6 @@ fn check_segment_mutation(geometry: &Geometry, case: &NegativeCase) {
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -1311,12 +1467,6 @@ fn check_two_digest_segment(geometry: &Geometry, case: &NegativeCase) {
     assert_eq!(data_size, TWO_DIGEST_SOURCE_DATA_SIZE, "{}", case.name);
     assert_eq!(case.source_data_size, data_size, "{}", case.name);
     assert_eq!(data_size, case.data_size, "{}", case.name);
-    assert_eq!(
-        geometry.max_data_tx_chunks(),
-        TWO_DIGEST_MAX_DATA_TX_CHUNKS,
-        "{}",
-        case.name
-    );
     let mistaken = data_commitment(
         geometry,
         &DataTreeRoot::from(*node_hash.as_bytes()),
@@ -1435,7 +1585,6 @@ fn mutate_chunk_proof(honest: &[u8], mutation: Mutation) -> Vec<u8> {
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -1468,7 +1617,6 @@ fn mutate_chunk_bytes(chunk: &[u8], mutation: Mutation) -> Vec<u8> {
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -1536,7 +1684,6 @@ fn build_upload_with_bytes(key: &UploadKey) -> (Vec<u8>, DataTree) {
 struct UploadKey {
     chunk_size: u64,
     segments_per_chunk: u32,
-    max_data_tx_chunks: u32,
     pattern: String,
     data_size: u64,
 }
@@ -1546,19 +1693,13 @@ impl UploadKey {
         Self {
             chunk_size: geometry.chunk_size,
             segments_per_chunk: geometry.segments_per_chunk,
-            max_data_tx_chunks: geometry.max_data_tx_chunks,
             pattern: pattern.to_string(),
             data_size,
         }
     }
 
     fn geometry(&self) -> Geometry {
-        Geometry::new(
-            self.chunk_size,
-            self.segments_per_chunk,
-            self.max_data_tx_chunks,
-        )
-        .expect("vector geometry is valid")
+        Geometry::new(self.chunk_size, self.segments_per_chunk).expect("vector geometry is valid")
     }
 }
 
@@ -1617,28 +1758,13 @@ fn segment_slice<'a>(
 }
 
 fn geometry_of(json: &GeometryJson) -> Geometry {
-    Geometry::new(
-        json.chunk_size,
-        json.segments_per_chunk,
-        json.max_data_tx_chunks,
-    )
-    .unwrap_or_else(|err| panic!("vector geometry: {err}"))
-}
-
-/// spec §2 maximum. It is not an input to `size_witness` (spec §3), so a
-/// changed value still matches every hash in the file.
-fn assert_spec_max_data_tx_chunks(max_data_tx_chunks: u32, label: &str) {
-    assert_eq!(
-        max_data_tx_chunks,
-        Geometry::MAINNET.max_data_tx_chunks(),
-        "{label}"
-    );
+    Geometry::new(json.chunk_size, json.segments_per_chunk)
+        .unwrap_or_else(|err| panic!("vector geometry: {err}"))
 }
 
 fn assert_same_geometry(json: &GeometryJson, geometry: Geometry) {
     assert_eq!(json.chunk_size, geometry.chunk_size());
     assert_eq!(json.segments_per_chunk, geometry.segments_per_chunk());
-    assert_eq!(json.max_data_tx_chunks, geometry.max_data_tx_chunks());
 }
 
 fn error_kind(err: &VerifyError) -> &'static str {
@@ -1646,8 +1772,10 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::Size(SizeError::DataSizeOutOfRange { .. }) => "DataSizeOutOfRange",
         VerifyError::Size(SizeError::ChunkIndexOutOfRange { .. }) => "ChunkIndexOutOfRange",
         VerifyError::Size(SizeError::SegmentIndexOutOfRange { .. }) => "SegmentIndexOutOfRange",
+        VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }) => "SegmentRangeOutOfRange",
         VerifyError::InvalidChunkLength { .. } => "InvalidChunkLength",
         VerifyError::InvalidSegmentLength { .. } => "InvalidSegmentLength",
+        VerifyError::InvalidSegmentRangeLength { .. } => "InvalidSegmentRangeLength",
         VerifyError::InvalidProofLength { .. } => "InvalidProofLength",
         VerifyError::SizeWitnessMismatch => "SizeWitnessMismatch",
         VerifyError::CommitmentMismatch => "CommitmentMismatch",
@@ -1696,7 +1824,6 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
-    max_data_tx_chunks: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1787,6 +1914,47 @@ struct SegmentProofCase {
     /// Honest segment proofs omit it (spec §5).
     #[serde(default)]
     replaced_leaf: Option<ReplacedLeaf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentRangeProofCase {
+    pattern: String,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    byte_length: u64,
+    data_commitment: String,
+    proof: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentRangeNegativeCase {
+    name: String,
+    pattern: String,
+    data_size: u64,
+    first_segment: u64,
+    proof_first_segment: u64,
+    proof_segment_count: u64,
+    byte_segment_count: u64,
+    mutation: SegmentRangeMutation,
+    #[serde(default)]
+    sibling_index: Option<u32>,
+    data_commitment: String,
+    proof: String,
+    expected_error: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum SegmentRangeMutation {
+    FlipBoundaryBit0,
+    AppendOneZeroHash,
+    DropOneBoundaryHash,
+    WrongFirstSegment,
+    BytesOneSegmentLonger,
+    BytesOneSegmentShorter,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1886,8 +2054,6 @@ enum Mutation {
     BadEmptyLeaf,
     /// The last hash is `size_witness(G, data_size + 1)`. The claim stays `data_size` (spec §5).
     ReplacedSizeWitness,
-    /// `data_size = max_data_size + 1` for the case geometry (spec §5).
-    DataSizeAboveMax,
     /// Chunk `proof_chunk_index`'s bytes and siblings shown as chunk `chunk_index`
     /// of the claimed size, against the re-derived commitment (spec §6).
     ChunkProofAtMovedIndex,
@@ -1931,7 +2097,6 @@ fn check_mixed_leaf_accepts(cases: &[&SegmentProofCase]) {
         assert_eq!(case.chunk_count, 1, "{label}");
         assert_eq!(case.pattern, MOD251, "{label}");
         assert_same_geometry(&case.geometry, geometry);
-        assert_spec_max_data_tx_chunks(case.geometry.max_data_tx_chunks, &label);
         let replaced = case.replaced_leaf.as_ref().expect("replaced leaf");
         assert_eq!(replaced.leaf_index, 3, "spec §5: leaf 3");
         assert_eq!(replaced.leaf_index, geometry.segments_per_chunk() - 1);
@@ -2116,55 +2281,6 @@ fn check_replaced_size_witness(geometry: &Geometry, case: &NegativeCase) {
             expect_segment_error(geometry, &tree.data_commitment(), case, &bytes, &proof)
         }
     }
-}
-
-fn check_data_size_above_max(recorded: &Geometry, case: &NegativeCase) {
-    assert_eq!(case.check, Check::VerifyChunk, "{}", case.name);
-    assert_eq!(recorded.max_data_tx_chunks(), 1, "{}", case.name);
-    assert_eq!(
-        case.data_size,
-        recorded.max_data_size() + 1,
-        "{}",
-        case.name
-    );
-    assert_eq!(case.source_data_size, case.data_size, "{}", case.name);
-    assert_eq!(case.chunk_index, 0, "{}", case.name);
-    assert_eq!(
-        (recorded.chunk_size(), recorded.segments_per_chunk()),
-        (
-            Geometry::TESTING.chunk_size(),
-            Geometry::TESTING.segments_per_chunk()
-        ),
-        "{}",
-        case.name
-    );
-    let wide = Geometry::new(recorded.chunk_size(), recorded.segments_per_chunk(), 2)
-        .expect("two testing chunks fit");
-    let pattern = case.pattern.as_deref().expect("pattern");
-    let data = data_bytes(pattern, case.data_size);
-    let tree =
-        DataTree::from_bytes(wide, &data).unwrap_or_else(|err| panic!("{}: {err}", case.name));
-    let proof = tree
-        .chunk_proof(0)
-        .unwrap_or_else(|err| panic!("{}: {err}", case.name));
-    let bytes = chunk_slice(&wide, &data, case.data_size, 0);
-    assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
-    assert_eq!(
-        hex_of(tree.data_commitment().as_bytes()),
-        case.commitment,
-        "{}",
-        case.name
-    );
-    verify_chunk(
-        &wide,
-        &tree.data_commitment(),
-        case.data_size,
-        0,
-        bytes,
-        &proof,
-    )
-    .unwrap_or_else(|err| panic!("{} wide geometry: {err}", case.name));
-    expect_chunk_error(recorded, &tree.data_commitment(), case, bytes, &proof);
 }
 
 /// Replace the proof's last hash with `size_witness(G, data_size)` (spec §6).
@@ -2359,11 +2475,6 @@ fn assert_same_geometry_value(geometry: &Geometry, expected: Geometry, label: &s
     assert_eq!(
         geometry.segments_per_chunk(),
         expected.segments_per_chunk(),
-        "{label}"
-    );
-    assert_eq!(
-        geometry.max_data_tx_chunks(),
-        expected.max_data_tx_chunks(),
         "{label}"
     );
 }

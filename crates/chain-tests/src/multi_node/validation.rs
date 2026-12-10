@@ -540,7 +540,9 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
 
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_tx.header.data_root,
+        data_tx
+            .header
+            .data_commitment(&config.consensus_config().data_tree_geometry()?),
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         genesis_hash,
@@ -799,7 +801,9 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
 
     let edge_case_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        fresh_publish_tx.header.data_root,
+        fresh_publish_tx
+            .header
+            .data_commitment(&config.consensus_config().data_tree_geometry()?),
         [[88; 32], [88; 32], [88; 32]].iter().copied().map(Ok),
         config.consensus_config().chain_id,
         edge_case_block.block_hash,

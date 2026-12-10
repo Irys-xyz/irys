@@ -1,5 +1,5 @@
 use crate::{
-    BlockHash, ChunkPathHash, CommitmentTransaction, DataTransactionHeader, H256, IngressProof,
+    BlockHash, ChunkKey, CommitmentTransaction, DataTransactionHeader, H256, IngressProof,
     IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionId, UnpackedChunk,
 };
 use alloy_primitives::B256;
@@ -10,8 +10,8 @@ use std::fmt::Debug;
 
 pub mod v1 {
     use crate::{
-        BlockHash, ChunkPathHash, CommitmentTransaction, DataTransactionHeader, GossipCacheKey,
-        H256, IngressProof, IrysBlockHeader, UnpackedChunk,
+        BlockHash, ChunkKey, CommitmentTransaction, DataTransactionHeader, GossipCacheKey, H256,
+        IngressProof, IrysBlockHeader, UnpackedChunk,
     };
     use alloy_primitives::B256;
     use reth_ethereum_primitives::Block;
@@ -40,14 +40,6 @@ pub mod v1 {
         fn from(sealed_block: SealedBlock<Block>) -> Self {
             let key = GossipCacheKey::sealed_evm_block(&sealed_block);
             let value = GossipDataV1::from(sealed_block);
-            Self::new(key, value)
-        }
-    }
-
-    impl From<UnpackedChunk> for GossipBroadcastMessageV1 {
-        fn from(chunk: UnpackedChunk) -> Self {
-            let key = GossipCacheKey::chunk(&chunk);
-            let value = GossipDataV1::Chunk(chunk);
             Self::new(key, value)
         }
     }
@@ -124,7 +116,7 @@ pub mod v1 {
         pub fn data_type_and_id(&self) -> String {
             match self {
                 Self::Chunk(chunk) => {
-                    format!("chunk data root {}", chunk.data_root)
+                    format!("chunk data root {}", chunk.data_tree_root)
                 }
                 Self::Transaction(tx) => {
                     format!("transaction {}", tx.id)
@@ -143,8 +135,8 @@ pub mod v1 {
                 }
                 Self::IngressProof(ingress_proof) => {
                     format!(
-                        "ingress proof for data_root: {:?} from {:?}",
-                        ingress_proof.data_root,
+                        "ingress proof for data_commitment: {:?} from {:?}",
+                        ingress_proof.data_commitment,
                         ingress_proof.recover_signer()
                     )
                 }
@@ -156,7 +148,7 @@ pub mod v1 {
     pub enum GossipDataRequestV1 {
         ExecutionPayload(B256),
         Block(BlockHash),
-        Chunk(ChunkPathHash),
+        Chunk(ChunkKey),
         Transaction(H256),
     }
 
@@ -167,8 +159,8 @@ pub mod v1 {
                 Self::ExecutionPayload(block_hash) => {
                     write!(f, "execution payload for block {block_hash:?}")
                 }
-                Self::Chunk(chunk_path_hash) => {
-                    write!(f, "chunk {chunk_path_hash:?}")
+                Self::Chunk(chunk_key) => {
+                    write!(f, "chunk {chunk_key:?}")
                 }
                 Self::Transaction(tx_id) => {
                     write!(f, "transaction {tx_id:?}")
@@ -180,9 +172,9 @@ pub mod v1 {
 
 pub mod v2 {
     use crate::{
-        BlockBody, BlockHash, ChunkPathHash, CommitmentTransaction, DataRoot,
-        DataTransactionHeader, GossipCacheKey, H256, IngressProof, IrysBlockHeader, TxChunkOffset,
-        UnpackedChunk,
+        BlockBody, BlockHash, ChunkKey, ChunkPathHash, CommitmentTransaction,
+        DataTransactionHeader, DataTreeRoot, GossipCacheKey, H256, IngressProof, IrysBlockHeader,
+        TxChunkOffset, UnpackedChunk,
     };
     use alloy_primitives::B256;
     use reth_ethereum_primitives::Block;
@@ -191,11 +183,11 @@ pub mod v2 {
     use std::fmt::Debug;
     use std::sync::Arc;
 
-    /// Lightweight metadata for announcing a cached chunk without loading its
-    /// body into memory.
+    /// Metadata for announcing a cached chunk without loading its body.
+    /// The proof hash prevents claims for different proofs from sharing one fetch.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ChunkAnnouncement {
-        pub data_root: DataRoot,
+        pub data_tree_root: DataTreeRoot,
         pub data_size: u64,
         pub tx_offset: TxChunkOffset,
         pub chunk_path_hash: ChunkPathHash,
@@ -204,7 +196,7 @@ pub mod v2 {
     impl From<&UnpackedChunk> for ChunkAnnouncement {
         fn from(chunk: &UnpackedChunk) -> Self {
             Self {
-                data_root: chunk.data_root,
+                data_tree_root: chunk.data_tree_root,
                 data_size: chunk.data_size,
                 tx_offset: chunk.tx_offset,
                 chunk_path_hash: chunk.chunk_path_hash(),
@@ -230,7 +222,7 @@ pub mod v2 {
                 Self::ChunkAnnouncement(ann) => {
                     format!(
                         "chunk announcement {} offset {} ({})",
-                        ann.data_root, ann.tx_offset, ann.chunk_path_hash
+                        ann.data_tree_root, ann.tx_offset, ann.chunk_path_hash
                     )
                 }
             }
@@ -268,9 +260,20 @@ pub mod v2 {
             }
         }
 
-        pub fn chunk_announcement(announcement: ChunkAnnouncement) -> Self {
+        pub fn chunk_announcement(
+            announcement: ChunkAnnouncement,
+            geometry: &irys_data_tree::Geometry,
+        ) -> Self {
+            let data_commitment = crate::data_tree::data_commitment(
+                geometry,
+                announcement.data_tree_root,
+                announcement.data_size,
+            );
             Self {
-                key: GossipCacheKey::Chunk(announcement.chunk_path_hash),
+                key: GossipCacheKey::Chunk(crate::data_tree::chunk_key(
+                    data_commitment,
+                    announcement.tx_offset,
+                )),
                 data: GossipBroadcastDataV2::ChunkAnnouncement(announcement),
                 chunk_mode: ChunkBroadcastMode::AnnounceOnly,
             }
@@ -287,20 +290,14 @@ pub mod v2 {
         }
     }
 
-    impl From<ChunkAnnouncement> for GossipBroadcastMessageV2 {
-        fn from(announcement: ChunkAnnouncement) -> Self {
-            Self::chunk_announcement(announcement)
-        }
-    }
-
     #[cfg(test)]
     mod chunk_mode_tests {
         use super::*;
 
         #[test]
         fn broadcast_message_defaults_to_push_and_can_announce() {
-            let chunk = crate::UnpackedChunk::default();
-            let msg = GossipBroadcastMessageV2::from(chunk);
+            let chunk = Arc::new(crate::UnpackedChunk::default());
+            let msg = GossipBroadcastMessageV2::chunk(chunk, &irys_data_tree::Geometry::TESTING);
             assert_eq!(msg.chunk_mode, ChunkBroadcastMode::Push);
             let msg = msg.with_chunk_mode(ChunkBroadcastMode::Announce);
             assert_eq!(msg.chunk_mode, ChunkBroadcastMode::Announce);
@@ -315,17 +312,10 @@ pub mod v2 {
         }
     }
 
-    impl From<UnpackedChunk> for GossipBroadcastMessageV2 {
-        fn from(chunk: UnpackedChunk) -> Self {
-            Self::from(Arc::new(chunk))
-        }
-    }
-
-    impl From<Arc<UnpackedChunk>> for GossipBroadcastMessageV2 {
-        fn from(chunk: Arc<UnpackedChunk>) -> Self {
-            let key = GossipCacheKey::chunk(&chunk);
-            let value = GossipDataV2::Chunk(chunk);
-            Self::new(key, value)
+    impl GossipBroadcastMessageV2 {
+        pub fn chunk(chunk: Arc<UnpackedChunk>, geometry: &irys_data_tree::Geometry) -> Self {
+            let key = GossipCacheKey::chunk(&chunk, geometry);
+            Self::new(key, GossipDataV2::Chunk(chunk))
         }
     }
 
@@ -440,7 +430,7 @@ pub mod v2 {
         pub fn data_type_and_id(&self) -> String {
             match self {
                 Self::Chunk(chunk) => {
-                    format!("chunk data root {}", chunk.data_root)
+                    format!("chunk data root {}", chunk.data_tree_root)
                 }
                 Self::Transaction(tx) => {
                     format!("transaction {}", tx.id)
@@ -462,8 +452,8 @@ pub mod v2 {
                 }
                 Self::IngressProof(ingress_proof) => {
                     format!(
-                        "ingress proof for data_root: {:?} from {:?}",
-                        ingress_proof.data_root,
+                        "ingress proof for data_commitment: {:?} from {:?}",
+                        ingress_proof.data_commitment,
                         ingress_proof.recover_signer()
                     )
                 }
@@ -476,7 +466,9 @@ pub mod v2 {
         ExecutionPayload(B256),
         BlockHeader(BlockHash),
         BlockBody(BlockHash),
-        Chunk(ChunkPathHash),
+        /// Retained for wire compatibility.
+        /// Generic gossip pulls do not serve chunk bodies.
+        Chunk(ChunkKey),
         Transaction(H256),
     }
 
@@ -489,9 +481,7 @@ pub mod v2 {
                 Self::BlockHeader(block_hash) => {
                     Some(super::v1::GossipDataRequestV1::Block(*block_hash))
                 }
-                Self::Chunk(chunk_path_hash) => {
-                    Some(super::v1::GossipDataRequestV1::Chunk(*chunk_path_hash))
-                }
+                Self::Chunk(chunk_key) => Some(super::v1::GossipDataRequestV1::Chunk(*chunk_key)),
                 Self::Transaction(tx_id) => {
                     Some(super::v1::GossipDataRequestV1::Transaction(*tx_id))
                 }
@@ -507,9 +497,7 @@ pub mod v2 {
                     Self::ExecutionPayload(b256)
                 }
                 super::v1::GossipDataRequestV1::Block(block_hash) => Self::BlockHeader(block_hash),
-                super::v1::GossipDataRequestV1::Chunk(chunk_path_hash) => {
-                    Self::Chunk(chunk_path_hash)
-                }
+                super::v1::GossipDataRequestV1::Chunk(chunk_key) => Self::Chunk(chunk_key),
                 super::v1::GossipDataRequestV1::Transaction(tx_id) => Self::Transaction(tx_id),
             }
         }
@@ -523,8 +511,8 @@ pub mod v2 {
                 Self::ExecutionPayload(block_hash) => {
                     write!(f, "execution payload for block {block_hash:?}")
                 }
-                Self::Chunk(chunk_path_hash) => {
-                    write!(f, "chunk {chunk_path_hash:?}")
+                Self::Chunk(chunk_key) => {
+                    write!(f, "chunk {chunk_key:?}")
                 }
                 Self::Transaction(tx_id) => {
                     write!(f, "transaction {tx_id:?}")
@@ -536,7 +524,7 @@ pub mod v2 {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GossipCacheKey {
-    Chunk(ChunkPathHash),
+    Chunk(ChunkKey),
     Transaction(IrysTransactionId),
     Block(BlockHash),
     ExecutionPayload(B256),
@@ -544,8 +532,8 @@ pub enum GossipCacheKey {
 }
 
 impl GossipCacheKey {
-    pub fn chunk(chunk: &UnpackedChunk) -> Self {
-        Self::Chunk(chunk.chunk_path_hash())
+    pub fn chunk(chunk: &UnpackedChunk, geometry: &irys_data_tree::Geometry) -> Self {
+        Self::Chunk(chunk.chunk_key(geometry))
     }
 
     pub fn transaction(transaction: &DataTransactionHeader) -> Self {

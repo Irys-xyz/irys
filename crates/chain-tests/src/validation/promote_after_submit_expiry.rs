@@ -83,7 +83,8 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
         ];
         let proof = generate_ingress_proof(
             &genesis_signer,
-            tx.header.data_root,
+            tx.header
+                .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry()),
             chunks.iter().map(|c| Ok(c.as_slice())),
             chain_id,
             proof_anchor,
@@ -279,7 +280,7 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
     let chunks: Vec<Vec<u8>> = vec![target_data.into()];
     let proof = generate_ingress_proof(
         &genesis_signer,
-        expired_tx.data_root,
+        expired_tx.data_commitment(&genesis_config.consensus_config().data_tree_geometry()?),
         chunks.iter().map(|c| Ok(c.as_slice())),
         genesis_config.consensus_config().chain_id,
         proof_anchor,

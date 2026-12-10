@@ -192,16 +192,10 @@ fn builder_geometry() -> impl Strategy<Value = Geometry> {
     builder_segments_per_chunk().prop_flat_map(|segments_per_chunk| {
         let segment_count = u64::from(segments_per_chunk);
         let max_segment_size = builder_max_chunk_size() / segment_count;
-        (builder_max_chunks(), 1_u64..=max_segment_size).prop_map(
-            move |(max_data_tx_chunks, segment_size)| {
-                Geometry::new(
-                    segment_count * segment_size,
-                    segments_per_chunk,
-                    max_data_tx_chunks,
-                )
+        (1_u64..=max_segment_size).prop_map(move |segment_size| {
+            Geometry::new(segment_count * segment_size, segments_per_chunk)
                 .expect("builder geometry fits the chunk cap")
-            },
-        )
+        })
     })
 }
 
@@ -211,15 +205,5 @@ fn builder_segments_per_chunk() -> impl Strategy<Value = u32> {
         3 => Just(1_u32),
         2 => Just(1_u32 << max_shift),
         1 => (0..=max_shift).prop_map(|shift| 1_u32 << shift),
-    ]
-}
-
-fn builder_max_chunks() -> impl Strategy<Value = u32> {
-    let push_limit = u32::try_from(BUILDER_PUSH_COUNT).expect("push count fits u32");
-    prop_oneof![
-        3 => Just(1_u32),
-        3 => Just(2_u32),
-        2 => Just(push_limit),
-        1 => Just(u32::MAX),
     ]
 }

@@ -28,18 +28,15 @@ pub enum GeometryError {
         /// Rejected segments per chunk.
         segments_per_chunk: u32,
     },
-    /// `max_data_tx_chunks` is 0.
-    #[error("max_data_tx_chunks must be at least 1")]
-    MaxChunksZero,
-    /// `max_data_tx_chunks * chunk_size` does not fit in `u64`.
-    #[error("max_data_tx_chunks * chunk_size does not fit in u64")]
+    /// `MAX_CHUNK_COUNT * chunk_size` does not fit in `u64`.
+    #[error("MAX_CHUNK_COUNT * chunk_size does not fit in u64")]
     MaxDataSizeOverflow,
 }
 
 /// A length or index is outside the geometry (spec §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SizeError {
-    /// `n` is 0 or above `max_data_tx_chunks * chunk_size`.
+    /// `n` is 0 or above `MAX_CHUNK_COUNT * chunk_size`.
     #[error("data_size {data_size} is outside 1..={max_data_size}")]
     DataSizeOutOfRange {
         /// Rejected byte length (`n`).
@@ -62,6 +59,19 @@ pub enum SizeError {
         segment_index: u32,
         /// Segments per chunk.
         segments_per_chunk: u32,
+    },
+    /// A global segment range is empty, overflows, or reaches past the last
+    /// segment that holds data.
+    #[error(
+        "segment range ({first_segment}, {segment_count}) is outside the {data_segment_count} data segments"
+    )]
+    SegmentRangeOutOfRange {
+        /// First global segment index.
+        first_segment: u64,
+        /// Number of consecutive segments.
+        segment_count: u64,
+        /// Number of segments that hold at least one data byte.
+        data_segment_count: u64,
     },
 }
 
@@ -90,12 +100,9 @@ pub enum BuildError {
     /// A short chunk is the last chunk. A later push is not a valid upload.
     #[error("push after a short chunk")]
     AfterShortChunk,
-    /// The upload would exceed `max_data_tx_chunks`.
-    #[error("chunk count exceeds max_data_tx_chunks {max_data_tx_chunks}")]
-    TooManyChunks {
-        /// Configured maximum.
-        max_data_tx_chunks: u32,
-    },
+    /// The upload would exceed [`crate::MAX_CHUNK_COUNT`].
+    #[error("chunk count exceeds MAX_CHUNK_COUNT {max_chunk_count}", max_chunk_count = crate::MAX_CHUNK_COUNT)]
+    TooManyChunks,
     /// `finish` with no chunks. `data_size` must be at least 1.
     #[error("data tree has no chunks")]
     Empty,
@@ -139,6 +146,14 @@ pub enum VerifyError {
     #[error("segment length {actual} does not match {expected}")]
     InvalidSegmentLength {
         /// Length required by `(data_size, c, j)`.
+        expected: u64,
+        /// Length of the supplied slice.
+        actual: u64,
+    },
+    /// `bytes` does not end on the boundary of the derived segment range.
+    #[error("segment range length {actual} does not match {expected}")]
+    InvalidSegmentRangeLength {
+        /// Byte length required by the derived range.
         expected: u64,
         /// Length of the supplied slice.
         actual: u64,

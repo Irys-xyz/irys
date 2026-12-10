@@ -524,7 +524,8 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
             data_for_proof.chunks(chunk_size).map(Vec::from).collect();
         let manual_proof = irys_types::ingress::generate_ingress_proof(
             &genesis_signer,
-            tx.header.data_root,
+            tx.header
+                .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry()),
             chunks_for_proof.iter().map(|c| Ok(c.as_slice())),
             genesis_config.consensus_config().chain_id,
             genesis_node.get_anchor().await?,

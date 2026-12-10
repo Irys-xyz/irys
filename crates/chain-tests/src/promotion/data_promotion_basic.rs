@@ -189,7 +189,9 @@ async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()
 
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_tx.header.data_root,
+        data_tx
+            .header
+            .data_commitment(&config.consensus_config().data_tree_geometry()?),
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         genesis_node.get_block_by_height(0).await?.block_hash,
@@ -207,7 +209,9 @@ async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()
 
     let new_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_tx.header.data_root,
+        data_tx
+            .header
+            .data_commitment(&config.consensus_config().data_tree_geometry()?),
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         genesis_node.get_anchor().await?,
@@ -312,7 +316,9 @@ async fn run_ingress_proof_anchor_edge_case(
 
     let edge_case_ingress_proof = generate_ingress_proof(
         genesis_signer,
-        edge_data_tx.header.data_root,
+        edge_data_tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry()),
         chunks.iter().copied().map(Ok),
         genesis_node.node_ctx.config.consensus.chain_id,
         edge_case_block.block_hash,

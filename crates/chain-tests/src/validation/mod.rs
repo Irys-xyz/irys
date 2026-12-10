@@ -930,7 +930,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
                 metadata: Default::default(),
             });
         fake_tx.data_size = 32;
-        fake_tx.data_root = H256::random();
+        fake_tx.data_tree_root = irys_types::DataTreeRoot(H256::random());
         fake_tx.anchor = genesis_node.get_anchor().await?;
         let fake_tx = fake_tx.sign(&genesis_signer)?;
         let fake_tx_id = fake_tx.id();

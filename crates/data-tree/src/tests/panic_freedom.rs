@@ -10,7 +10,7 @@ use super::strategies;
 use crate::chunk_key;
 use crate::depth;
 use crate::geometry::Geometry;
-use crate::verify::{verify_chunk, verify_segment, verify_size};
+use crate::verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -124,6 +124,22 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         segment.is_err(),
         "verify_segment accepted a commitment that was not built from these bytes (spec §6, §9)"
     );
+    let first_segment = u64::from(input.chunk_index)
+        .checked_mul(u64::from(geometry.segments_per_chunk()))
+        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
+        .unwrap_or(u64::MAX);
+    let range = verify_segment_range(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        first_segment,
+        &input.bytes,
+        &input.proof,
+    );
+    assert!(
+        range.is_err(),
+        "verify_segment_range accepted a commitment that was not built from these bytes"
+    );
     let size = verify_size(
         &geometry,
         &input.commitment,
@@ -183,7 +199,7 @@ fn check_chunk_spots(geometry: &Geometry, data_size: u64, chunk_count: u32, prob
         // instead of a loop: `C` can be `u32::MAX`.
         let full_chunks = u64::from(chunk_count - 1)
             .checked_mul(chunk_size)
-            .expect("max_data_tx_chunks * chunk_size fits u64");
+            .expect("MAX_CHUNK_COUNT * chunk_size fits u64");
         assert_eq!(
             full_chunks.checked_add(last).expect("the sum fits u64"),
             data_size
@@ -241,7 +257,7 @@ fn check_segments(geometry: &Geometry, data_size: u64, chunk_index: u32) {
 fn spec_chunk_length(chunk_size: u64, data_size: u64, chunk_index: u32) -> u64 {
     let start = u64::from(chunk_index)
         .checked_mul(chunk_size)
-        .expect("c < C and max_data_tx_chunks * chunk_size fits u64");
+        .expect("c < C and MAX_CHUNK_COUNT * chunk_size fits u64");
     let remaining = data_size
         .checked_sub(start)
         .expect("c < C implies the chunk starts below data_size");
@@ -258,7 +274,7 @@ fn spec_segment_length(
 ) -> u64 {
     let chunk_start = u64::from(chunk_index)
         .checked_mul(chunk_size)
-        .expect("c < C and max_data_tx_chunks * chunk_size fits u64");
+        .expect("c < C and MAX_CHUNK_COUNT * chunk_size fits u64");
     let segment_offset = u64::from(segment_index)
         .checked_mul(segment_size)
         .expect("j < segments_per_chunk, so the offset is below chunk_size");
