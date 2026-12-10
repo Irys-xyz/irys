@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796920400000,
+  "lastUpdate": 1796921353015,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26287,6 +26287,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "380ed5af7d119e0c0c85b1f1fae80892f612c65d",
+          "message": "fix(consensus): require one form for the PoA path fields (#1901)\n\nA PoA now carries tx_path and data_path both non-empty, or neither.\nPoA validation reads the paths only for a data PoA, so a path on any\nother PoA was unchecked bytes in the signed header.\n\n- poa_fields_are_canonical: holds the ledger_id check and the new\n  paths check; block_header_fields_are_canonical calls it, so block\n  prevalidation and the gossip pre-checks apply it.\n- New error PoAPathsNotCanonical (consensus class).\n- The producer drops a solution whose PoA fails the rule, and asserts\n  the canonical form before it signs (debug builds).\n- Pin test: an absent Base64 PoA field and an empty one have different\n  signing bytes.",
+          "timestamp": "2026-12-10T16:07:44Z",
+          "tree_id": "4562915835df94864649f718eaca2fc284e9910b",
+          "url": "https://github.com/Irys-xyz/irys/commit/380ed5af7d119e0c0c85b1f1fae80892f612c65d"
+        },
+        "date": 1796921349730,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008029,
+            "range": "± 0.000685",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.081993,
+            "range": "± 0.004747",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.80238,
+            "range": "± 0.032105",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.314602,
+            "range": "± 0.125926",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065573,
+            "range": "± 0.000595",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.298219,
+            "range": "± 5.27317",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 853.862972,
+            "range": "± 17.828302",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.107222,
+            "range": "± 0.00669",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 1162.949894,
+            "range": "± 151.160371",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1169.656732,
+            "range": "± 7.069106",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028342,
+            "range": "± 0.00126",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.954556,
+            "range": "± 7.028659",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 226.426376,
+            "range": "± 31.156237",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
