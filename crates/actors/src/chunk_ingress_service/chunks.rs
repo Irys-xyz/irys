@@ -161,6 +161,66 @@ pub fn select_data_size_from_storage_modules(
     }
 }
 
+fn lookup_data_size_in_storage_modules(
+    storage_modules: &[Arc<StorageModule>],
+    data_root: DataRoot,
+) -> Result<Option<DataSizeInfo>, CriticalChunkIngressError> {
+    // One span for the scan. Rayon workers inherit neither the span nor the
+    // caller thread-local, so each worker enters both.
+    let span = info_span!("index_read", caller = irys_domain::INGRESS_SIZE);
+    let module_results: Vec<_> = span.in_scope(|| {
+        storage_modules
+            .par_iter()
+            .map(|sm| {
+                let result: eyre::Result<Option<DataSizeInfo>> = span.in_scope(|| {
+                    irys_domain::with_index_caller(irys_domain::INGRESS_SIZE, || {
+                        let infos = sm.collect_data_root_infos(data_root)?;
+                        let Some(max_data_size) = infos.0.iter().map(|info| info.data_size).max()
+                        else {
+                            return Ok(None);
+                        };
+
+                        let is_from_publish_ledger = sm
+                            .partition_assignment()
+                            .is_some_and(|pa| pa.ledger_id == Some(DataLedger::Publish.get_id()));
+                        Ok(Some(DataSizeInfo {
+                            data_size: max_data_size,
+                            is_from_publish_ledger,
+                        }))
+                    })
+                });
+                (sm.id, result)
+            })
+            .collect()
+    });
+
+    let mut readable_any = false;
+    let mut failed_any = false;
+    let mut data_sizes = Vec::new();
+    for (storage_module, result) in module_results {
+        match result {
+            Ok(data_size) => {
+                readable_any = true;
+                data_sizes.extend(data_size);
+            }
+            Err(error) => {
+                failed_any = true;
+                error!(
+                    ?error,
+                    storage_module,
+                    ?data_root,
+                    "Storage module data-root lookup failed"
+                );
+            }
+        }
+    }
+
+    if failed_any && !readable_any {
+        return Err(CriticalChunkIngressError::DatabaseError);
+    }
+    Ok(select_data_size_from_storage_modules(data_sizes))
+}
+
 /// What the storage-module pass did with a chunk's placements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModuleWrites {
@@ -861,41 +921,8 @@ impl ChunkIngressServiceInner {
                     "Checking SMs for data_size"
                 );
                 let storage_modules_guard = self.storage_modules_guard.read();
-
-                // One span for the scan. Rayon workers inherit neither the span
-                // nor the caller thread-local, so each worker enters both.
-                let span = info_span!("index_read", caller = irys_domain::INGRESS_SIZE);
-                let sm_data_sizes: Vec<DataSizeInfo> = span.in_scope(|| {
-                    storage_modules_guard
-                        .par_iter()
-                        .filter_map(|sm| {
-                            span.in_scope(|| {
-                                irys_domain::with_index_caller(irys_domain::INGRESS_SIZE, || {
-                                    let infos = sm.collect_data_root_infos(chunk.data_root).ok()?;
-                                    if infos.0.is_empty() {
-                                        return None;
-                                    }
-
-                                    let is_from_publish_ledger =
-                                        sm.partition_assignment().is_some_and(|pa| {
-                                            pa.ledger_id == Some(DataLedger::Publish.get_id())
-                                        });
-
-                                    // Find max data_size within this SM's infos
-                                    let max_data_size =
-                                        infos.0.iter().map(|info| info.data_size).max()?;
-
-                                    Some(DataSizeInfo {
-                                        data_size: max_data_size,
-                                        is_from_publish_ledger,
-                                    })
-                                })
-                            })
-                        })
-                        .collect()
-                });
-
-                match select_data_size_from_storage_modules(sm_data_sizes) {
+                match lookup_data_size_in_storage_modules(&storage_modules_guard, chunk.data_root)?
+                {
                     Some(selected) if selected.is_from_publish_ledger => {
                         (Some(selected.data_size), true, true)
                     }
@@ -1121,28 +1148,40 @@ impl ChunkIngressServiceInner {
                 // this body can still be written without a cache root.
             }
             Ok(CacheChunkOutcome::DataRootGone) => {
-                // The cache transaction observed the same state as a chunk
-                // whose header has not arrived yet. Retain the already-validated
-                // body so a later header can drain it through the normal path.
-                self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
-                let preheader_chunks_per_item = std::cmp::min(
-                    max_chunks_per_item,
-                    self.config.mempool.max_preheader_chunks_per_item,
-                );
-                let data_root = chunk.data_root;
-                let tx_offset = chunk.tx_offset;
-                let during_drain = self
-                    .park_pending_chunk(chunk, preheader_chunks_per_item, role, "pruned-data-root")
-                    .await?;
-                info!(
-                    chunk.data_root = %data_root,
-                    chunk.tx_offset = %tx_offset,
-                    "Parked chunk: CachedDataRoot was pruned before the cache write"
-                );
-                if !during_drain {
-                    self.maybe_rescue_after_park(data_root, None);
+                let storage_module_placement = {
+                    let storage_modules_guard = self.storage_modules_guard.read();
+                    lookup_data_size_in_storage_modules(&storage_modules_guard, chunk.data_root)?
+                        .is_some()
+                };
+                if !storage_module_placement {
+                    // The cache transaction observed the same state as a chunk
+                    // whose header has not arrived yet. Retain the already-validated
+                    // body so a later header can drain it through the normal path.
+                    self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+                    let preheader_chunks_per_item = std::cmp::min(
+                        max_chunks_per_item,
+                        self.config.mempool.max_preheader_chunks_per_item,
+                    );
+                    let data_root = chunk.data_root;
+                    let tx_offset = chunk.tx_offset;
+                    let during_drain = self
+                        .park_pending_chunk(
+                            chunk,
+                            preheader_chunks_per_item,
+                            role,
+                            "pruned-data-root",
+                        )
+                        .await?;
+                    info!(
+                        chunk.data_root = %data_root,
+                        chunk.tx_offset = %tx_offset,
+                        "Parked chunk: CachedDataRoot was pruned before the cache write"
+                    );
+                    if !during_drain {
+                        self.maybe_rescue_after_park(data_root, None);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             Ok(CacheChunkOutcome::Written | CacheChunkOutcome::Duplicate) => {}
         }
@@ -2821,6 +2860,64 @@ mod tests {
                 Ok(())
             })
             .expect("read cache");
+    }
+
+    #[tokio::test]
+    async fn chunk_whose_cache_root_is_pruned_before_write_uses_module_placement() {
+        use irys_database::tables::CachedDataRoots;
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-pruned-before-module-write")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![7_u8; 32]);
+        let data_root = chunk.data_root;
+        let module = indexed_module(&inner.config, &[&chunk]);
+        inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
+            std::sync::RwLock::new(vec![Arc::clone(&module)]),
+        ));
+        insert_unconfirmed_cdr(&inner.irys_db, data_root, chunk.data_size);
+
+        let db = inner.irys_db.clone();
+        inner.chunk_data_writer =
+            super::super::chunk_data_writer::ChunkDataWriter::spawn_with_before_write_for_test(
+                inner.irys_db.clone(),
+                inner.config.irys_signer().address(),
+                8,
+                &tokio::runtime::Handle::current(),
+                Arc::new(move || {
+                    db.update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(data_root, None)?;
+                        Ok(())
+                    })
+                    .expect("prune cached data root before writer transaction");
+                }),
+            );
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("the storage-module placement remains writable after cache pruning");
+
+        module
+            .force_sync_pending_chunks()
+            .expect("sync module write");
+        assert!(module.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        assert!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&chunk.data_root)
+                .is_none(),
+            "a known storage-module placement must not be parked"
+        );
     }
 
     #[tokio::test]
