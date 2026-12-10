@@ -766,7 +766,9 @@ mod v5_header_scan {
         treasury: U256,
     }
 
-    pub(super) fn has_publish_ingress_proofs(encoded: &[u8]) -> eyre::Result<bool> {
+    /// Scans every data ledger because validators never enforced the producer rule
+    /// that Submit and term ledgers omit ingress proofs.
+    pub(super) fn has_ingress_proofs(encoded: &[u8]) -> eyre::Result<bool> {
         let Some((&version, header)) = encoded.split_first() else {
             eyre::bail!("V5 block header is missing its version byte");
         };
@@ -783,14 +785,14 @@ mod v5_header_scan {
         let (header, remaining) = decoded;
         eyre::ensure!(remaining.is_empty(), "trailing bytes in V5 block header");
 
-        Ok(header.data_ledgers.iter().any(|ledger| {
-            ledger.ledger_id == irys_types::DataLedger::Publish as u32
-                && ledger.proofs.is_some_and(|proofs| proofs.non_empty)
-        }))
+        Ok(header
+            .data_ledgers
+            .iter()
+            .any(|ledger| ledger.proofs.is_some_and(|proofs| proofs.non_empty)))
     }
 }
 
-fn database_contains_v5_publish_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
     use crate::tables::IrysBlockHeaders;
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
@@ -799,7 +801,7 @@ fn database_contains_v5_publish_ingress_proofs(consensus: &DatabaseEnv) -> eyre:
         let mut cursor = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
         for row in cursor.walk(None)? {
             let (_, header) = row?;
-            if v5_header_scan::has_publish_ingress_proofs(header.raw_value())? {
+            if v5_header_scan::has_ingress_proofs(header.raw_value())? {
                 return Ok(true);
             }
         }
@@ -823,7 +825,9 @@ fn database_contains_v5_publish_ingress_proofs(consensus: &DatabaseEnv) -> eyre:
 /// CURRENT is acceptable: the operator may have intentionally deleted the cache database.
 /// A pre-V5 database with any confirmed data transaction is rejected before either environment
 /// is changed because its version 1 data cannot be verified against version 2 commitments.
-/// A V5 database with a non-empty Publish proof list is likewise rejected before either changes.
+/// A V5 database with a non-empty proof list on any data ledger is likewise rejected before either
+/// changes. Every ledger is scanned because validators never enforced the producer rule that only
+/// Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
@@ -868,10 +872,11 @@ pub fn ensure_db_version_compatible(
         return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
     }
 
-    // V5 Publish proofs use the incompatible V1 Compact shape. Refuse before
-    // stamping consensus or clearing cache ingress rows.
+    // V5 proofs use the incompatible V1 Compact shape. Validators never enforced
+    // the producer rule that only Publish ledgers carry proofs, so scan every ledger.
+    // Refuse before stamping consensus or clearing cache ingress rows.
     if stored_consensus_version == Some(DatabaseVersion::V5)
-        && database_contains_v5_publish_ingress_proofs(consensus)?
+        && database_contains_v5_ingress_proofs(consensus)?
     {
         return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
     }
@@ -1466,11 +1471,11 @@ mod tests {
         treasury: U256,
     }
 
-    fn v5_header_bytes_with_publish_proofs(proof_count: usize) -> Vec<u8> {
+    fn v5_header_bytes_with_proofs(ledger: irys_types::DataLedger, proof_count: usize) -> Vec<u8> {
         let mut bytes = vec![1];
         V5IrysBlockHeaderV1 {
             data_ledgers: vec![V5DataTransactionLedger {
-                ledger_id: irys_types::DataLedger::Publish as u32,
+                ledger_id: ledger as u32,
                 proofs: Some(V5IngressProofsList(vec![
                     V5IngressProof::default();
                     proof_count
@@ -1486,13 +1491,14 @@ mod tests {
     fn insert_v5_header_raw<TX: reth_db_api::transaction::DbTxMut>(
         tx: &TX,
         block_hash: H256,
+        ledger: irys_types::DataLedger,
         proof_count: usize,
     ) -> Result<(), DatabaseError> {
         use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
         tx.put::<RawTable<IrysBlockHeaders>>(
             RawKey::new(block_hash),
-            RawValue::from_vec(v5_header_bytes_with_publish_proofs(proof_count)),
+            RawValue::from_vec(v5_header_bytes_with_proofs(ledger, proof_count)),
         )
     }
 
@@ -2192,7 +2198,7 @@ mod tests {
 
         consensus.update_eyre(|tx| {
             crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
-            insert_v5_header_raw(tx, block_hash, 1)?;
+            insert_v5_header_raw(tx, block_hash, irys_types::DataLedger::Publish, 1)?;
             Ok(())
         })?;
         cache.update_eyre(|tx| {
@@ -2267,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_with_headers_but_no_publish_proofs_migrates() -> eyre::Result<()> {
+    fn v5_with_v1_submit_proofs_is_rejected_without_changes() -> eyre::Result<()> {
         use crate::db::IrysDatabaseExt as _;
 
         let consensus_path = TempDirBuilder::new().build();
@@ -2281,7 +2287,58 @@ mod tests {
 
         consensus.update_eyre(|tx| {
             crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
-            insert_v5_header_raw(tx, block_hash, 0)?;
+            insert_v5_header_raw(tx, block_hash, irys_types::DataLedger::Submit, 1)?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })?;
+
+        let consensus_transaction_id_before = consensus.view(|tx| tx.inner().id())??;
+        let cache_transaction_id_before = cache.view(|tx| tx.inner().id())??;
+
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache).unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<super::DatabaseMigrationError>(),
+            Some(&super::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+        );
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V5 as u32)
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::V5 as u32)
+        );
+        assert_eq!(
+            consensus.view(|tx| tx.inner().id())??,
+            consensus_transaction_id_before
+        );
+        assert_eq!(
+            cache.view(|tx| tx.inner().id())??,
+            cache_transaction_id_before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v5_with_headers_but_no_ingress_proofs_migrates() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let block_hash = H256::repeat_byte(7);
+
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
+            insert_v5_header_raw(tx, block_hash, irys_types::DataLedger::Publish, 0)?;
             Ok(())
         })?;
         cache.update_eyre(|tx| {
