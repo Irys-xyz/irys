@@ -44,7 +44,8 @@ async fn test_genesis_state_dump_and_restore() -> eyre::Result<()> {
                     (B256::random(), B256::ZERO),
                     (B256::ZERO, B256::random()),
                 ])),
-                code: Some(Bytes::new()),
+                // STOP: nonempty deployed bytecode so dump cannot hide padding (MR-002).
+                code: Some(Bytes::from_static(&[0x00])),
                 ..Default::default()
             },
         ),
@@ -62,6 +63,24 @@ async fn test_genesis_state_dump_and_restore() -> eyre::Result<()> {
     // create the dump (in the temp folder for this test)
     // We need to pass the provider to access headers from static files
     let dump_path = dump_state(reth_db, &node.node_ctx.reth_handle.provider, dump_dir)?;
+    let dump_text = std::fs::read_to_string(&dump_path)?;
+    let mut saw_stop_code = false;
+    for line in dump_text.lines().skip(1) {
+        let account: serde_json::Value = serde_json::from_str(line)?;
+        if let Some("0x00") = account.get("code").and_then(|code| code.as_str()) {
+            saw_stop_code = true;
+        }
+        if let Some(code) = account.get("code").and_then(|code| code.as_str()) {
+            assert!(
+                code == "0x" || code == "0x00",
+                "dumped code must be original deployed bytes, not padded; got {code}"
+            );
+        }
+    }
+    assert!(
+        saw_stop_code,
+        "dump must include the nonempty STOP bytecode as 0x00"
+    );
 
     let reth_data_dir = node.cfg.reth_data_dir().clone();
 

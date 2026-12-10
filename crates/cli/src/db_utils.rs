@@ -166,10 +166,15 @@ pub(crate) fn load_block_commitments<T: irys_database::reth_db::transaction::DbT
         .collect()
 }
 
-/// Initialize reth database and provider factory for commands that need header access
+/// Initialize reth database and provider factory for commands that need header access.
+///
+/// The optional [`tempfile::TempDir`] must be kept alive for as long as the
+/// provider factory: a missing node `rocksdb/` is opened as an empty instance
+/// *outside* the datadir so dump never creates or locks a DB in the source tree.
 pub(crate) fn cli_init_reth_provider() -> eyre::Result<(
     Arc<DatabaseEnv>,
     ProviderFactory<NodeTypesWithDBAdapter<irys_reth::IrysEthereumNode, Arc<DatabaseEnv>>>,
+    Option<tempfile::TempDir>,
 )> {
     let node_config = load_node_config_from_env()?;
     let config = Config::new_with_random_peer_id(node_config.clone());
@@ -195,17 +200,26 @@ pub(crate) fn cli_init_reth_provider() -> eyre::Result<(
     let static_file_provider = StaticFileProvider::read_only(static_files_path)?;
 
     let rocksdb_path = node_config.reth_data_dir().join("rocksdb");
-    let rocksdb_provider = if !reth_provider::providers::RocksDBProvider::exists(&rocksdb_path) {
-        std::fs::create_dir_all(&rocksdb_path)?;
-        reth_provider::providers::RocksDBProvider::builder(&rocksdb_path)
-            .with_default_tables()
-            .build()?
-    } else {
-        reth_provider::providers::RocksDBProvider::builder(&rocksdb_path)
-            .with_default_tables()
-            .with_read_only(true)
-            .build()?
-    };
+    let (rocksdb_provider, temp_rocksdb) =
+        if reth_provider::providers::RocksDBProvider::exists(&rocksdb_path) {
+            (
+                reth_provider::providers::RocksDBProvider::builder(&rocksdb_path)
+                    .with_default_tables()
+                    .with_read_only(true)
+                    .build()?,
+                None,
+            )
+        } else {
+            // ProviderFactory requires a RocksDB handle. Do not create `rocksdb/`
+            // under the node datadir: dump is a read of source state.
+            let tmp = tempfile::Builder::new()
+                .prefix("irys-dump-rocksdb-")
+                .tempdir()?;
+            let provider = reth_provider::providers::RocksDBProvider::builder(tmp.path())
+                .with_default_tables()
+                .build()?;
+            (provider, Some(tmp))
+        };
     let runtime = reth_tasks::RuntimeBuilder::new(reth_tasks::RuntimeConfig::default().with_tokio(
         reth_tasks::TokioConfig::existing_handle(tokio::runtime::Handle::current()),
     ))
@@ -219,7 +233,7 @@ pub(crate) fn cli_init_reth_provider() -> eyre::Result<(
         runtime,
     )?;
 
-    Ok((reth_db, provider_factory))
+    Ok((reth_db, provider_factory, temp_rocksdb))
 }
 
 pub(crate) fn cli_init_irys_db(

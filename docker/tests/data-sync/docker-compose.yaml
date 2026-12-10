@@ -30,7 +30,7 @@ services:
       - OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://${OTEL_HOST:-host.docker.internal}:4318/v1/logs
     volumes:
       - ./configs/irys-1.toml:/app/config.toml:ro
-      - ./configs/.irys_submodules.toml:/app/staged/.irys_submodules.toml:ro
+      - ./configs/.irys_submodules.toml:/app/data/.irys_submodules.toml:ro
     cap_add:
       - NET_ADMIN
     networks:
@@ -60,7 +60,7 @@ services:
       - OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://${OTEL_HOST:-host.docker.internal}:4318/v1/logs
     volumes:
       - ./configs/irys-2.toml:/app/config.toml:ro
-      - ./configs/.irys_submodules.toml:/app/staged/.irys_submodules.toml:ro
+      - ./configs/.irys_submodules.toml:/app/data/.irys_submodules.toml:ro
       - ./scripts/start_peer_with_auto_restart.sh:/app/start_peer_with_auto_restart.sh:ro
     cap_add:
       - NET_ADMIN
@@ -92,7 +92,7 @@ services:
       - OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://${OTEL_HOST:-host.docker.internal}:4318/v1/logs
     volumes:
       - ./configs/irys-3.toml:/app/config.toml:ro
-      - ./configs/.irys_submodules.toml:/app/staged/.irys_submodules.toml:ro
+      - ./configs/.irys_submodules.toml:/app/data/.irys_submodules.toml:ro
       - ./scripts/start_peer_with_auto_restart.sh:/app/start_peer_with_auto_restart.sh:ro
     cap_add:
       - NET_ADMIN

@@ -110,3 +110,6 @@ pub use versioning::*;
 pub use versions::*;
 
 pub type AtomicVdfStepNumber = Arc<AtomicU64>;
+
+#[cfg(test)]
+mod compact_layout_tests;

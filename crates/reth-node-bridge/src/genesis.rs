@@ -79,6 +79,8 @@ pub async fn init_state(
     let cmd = IrysChainSpecParser::parse_with_chainspec(Arc::new(chainspec), || {
         InitStateCommand::<IrysChainSpecParser>::parse_from([
             "reth",
+            "--chain",
+            "irys",
             "--datadir",
             datadir_str,
             state_path_str,

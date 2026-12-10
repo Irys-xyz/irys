@@ -1,14 +1,6 @@
-use irys_types::{H256, partition::PartitionAssignment};
+use irys_types::{H256, optional_string_u64, partition::PartitionAssignment, string_u64};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-fn deserialize_string_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let s: String = serde::Deserialize::deserialize(deserializer)?;
-    s.parse().map_err(serde::de::Error::custom)
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct GenesisResponse {
@@ -45,7 +37,7 @@ pub(crate) struct NetworkConfigResponse {
 /// Response from /v1/block/latest endpoint - only the fields we need
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct BlockHeightResponse {
-    #[serde(deserialize_with = "deserialize_string_u64")]
+    #[serde(with = "string_u64")]
     pub height: u64,
 }
 
@@ -65,15 +57,27 @@ pub(crate) struct StorageIntervalsResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionStatusResponse {
     pub status: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_string_u64"
+    )]
     pub block_height: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_string_u64"
+    )]
     pub confirmations: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LedgerSummary {
-    pub node_id: String,
+    pub miner_address: String,
     pub ledger_type: String,
     pub assignment_count: usize,
 }
@@ -133,15 +137,18 @@ pub(crate) struct DetailedSyncValidation {
 
 /// Structures for partition assignment verification
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PartitionAssignmentsResponse {
-    pub node_id: String,
+    pub miner_address: String,
     pub assignments: Vec<PartitionAssignment>,
+    #[serde(with = "string_u64")]
     pub epoch_height: u64,
     pub assignment_status: AssignmentStatus,
     pub hash_analysis: HashAnalysis,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum AssignmentStatus {
     FullyAssigned,
     PartiallyAssigned { assigned: usize, total: usize },
@@ -149,6 +156,7 @@ pub(crate) enum AssignmentStatus {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HashAnalysis {
     pub total_hashes: usize,
     pub unique_hashes: usize,
@@ -157,8 +165,11 @@ pub(crate) struct HashAnalysis {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EpochInfoResponse {
+    #[serde(with = "string_u64")]
     pub current_epoch: u64,
+    #[serde(with = "string_u64")]
     pub epoch_block_height: u64,
     pub total_active_partitions: usize,
     pub unassigned_partitions: usize,
@@ -224,4 +235,61 @@ pub(crate) struct NodeSyncValidationResult {
     pub is_synced: bool,
     pub details: String,
     pub assignment_info: NodeAssignmentInfo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn epoch_info_response_decodes_api_camel_case_string_u64() {
+        let parsed: EpochInfoResponse = serde_json::from_value(json!({
+            "currentEpoch": "0",
+            "epochBlockHeight": "0",
+            "totalActivePartitions": 30,
+            "unassignedPartitions": 2
+        }))
+        .expect("epoch JSON matches /v1/epoch/current");
+        assert_eq!(parsed.current_epoch, 0);
+        assert_eq!(parsed.epoch_block_height, 0);
+        assert_eq!(parsed.total_active_partitions, 30);
+        assert_eq!(parsed.unassigned_partitions, 2);
+    }
+
+    #[test]
+    fn partition_assignments_response_decodes_api_camel_case() {
+        let parsed: PartitionAssignmentsResponse = serde_json::from_value(json!({
+            "minerAddress": "11111111111111111111111111111111",
+            "assignments": [],
+            "epochHeight": "1",
+            "assignmentStatus": "fullyAssigned",
+            "hashAnalysis": {
+                "totalHashes": 0,
+                "uniqueHashes": 0,
+                "zeroHashes": 0,
+                "duplicateHashes": []
+            }
+        }))
+        .expect("assignments JSON matches /v1/ledger/{addr}/assignments");
+        assert_eq!(parsed.epoch_height, 1);
+        assert!(matches!(
+            parsed.assignment_status,
+            AssignmentStatus::FullyAssigned
+        ));
+        assert!(parsed.assignments.is_empty());
+    }
+
+    #[test]
+    fn transaction_status_response_decodes_api_camel_case_string_u64() {
+        let parsed: TransactionStatusResponse = serde_json::from_value(json!({
+            "status": "CONFIRMED",
+            "blockHeight": "20",
+            "confirmations": "1"
+        }))
+        .expect("status JSON matches /v1/tx/{id}/status");
+        assert_eq!(parsed.status, "CONFIRMED");
+        assert_eq!(parsed.block_height, Some(20));
+        assert_eq!(parsed.confirmations, Some(1));
+    }
 }

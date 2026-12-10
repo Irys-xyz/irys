@@ -2,12 +2,12 @@
 //!
 //! Produces a portable copy of the chain-wide Reth state from a stopped or
 //! running data directory. The output layout mirrors the input layout for
-//! `db/` and `static_files/` so a fresh Reth instance can pick it up by
-//! dropping the snapshot into place.
+//! `db/`, `static_files/`, and `rocksdb/` (when present) so a fresh Reth
+//! instance can pick it up by dropping the snapshot into place.
 //!
-//! In this build, the persistent rocksdb history dir is unused
-//! (`RocksDBProvider` is a zero-sized stub — see `crates/cli/src/db_utils.rs`).
-//! Only `db/` (mdbx) and `static_files/` are required for bootstrap.
+//! Storage v2 dump recovers plain keys from RocksDB history indices, so a
+//! snapshot of a v2 node must include `rocksdb/` when that directory exists.
+//! A v1 node has no history dir; snapshot then omits it.
 //!
 //! Excluded as node-local:
 //! * `blobstore/` — mempool blob cache, re-downloaded on sync
@@ -15,7 +15,6 @@
 //! * `reth.toml` — node-specific config
 //! * `invalid_block_hooks/` — debug artifacts
 //! * `logs/` — runtime logs
-//! * `rocksdb/` — unused in this build
 
 use eyre::Context as _;
 use irys_database::snapshot::{CopyFlags, copy_dir_recursive, copy_mdbx_env};
@@ -27,6 +26,7 @@ use std::path::Path;
 
 pub const RETH_DB_DIR: &str = "db";
 pub const RETH_STATIC_FILES_DIR: &str = "static_files";
+pub const RETH_ROCKSDB_DIR: &str = "rocksdb";
 /// Stage ID whose checkpoint marks the highest fully-processed Reth block.
 /// Mirrors `reth_stages_types::StageId::Finish.as_ref()`, hard-coded here to
 /// avoid pulling another crate just for one constant.
@@ -46,6 +46,7 @@ const MDBX_NOTFOUND: i32 = -30798;
 /// dest_reth_dir/
 ///   db/mdbx.dat
 ///   static_files/<segments>
+///   rocksdb/            # present only when the source has it
 /// ```
 ///
 /// Returns the highest fully-processed Reth block number read from the source
@@ -55,11 +56,12 @@ const MDBX_NOTFOUND: i32 = -30798;
 /// # Consistency caveat (running node)
 ///
 /// `db/` is copied via `mdbx_env_copy(2)` (MVCC-consistent at its own instant)
-/// while `static_files/` is a plain recursive file copy taken slightly later.
-/// The two are NOT a single atomic snapshot: against a *running* node that
-/// advances between the two copies, the static-file segments can be ahead of
-/// the mdbx tip. Export against a stopped node for a guaranteed-consistent
-/// pair; the running-node path trades that guarantee for availability.
+/// while `static_files/` and `rocksdb/` are plain recursive file copies taken
+/// slightly later. Those copies are NOT a single atomic snapshot: against a
+/// *running* node that advances between them, static-file segments or history
+/// files can be ahead of the mdbx tip. Export against a stopped node for a
+/// guaranteed-consistent set; the running-node path trades that guarantee for
+/// availability.
 pub fn snapshot_reth_state(
     src_reth_dir: &Path,
     dest_reth_dir: &Path,
@@ -98,6 +100,18 @@ pub fn snapshot_reth_state(
                 "copying static_files from {} to {}",
                 src_static.display(),
                 dest_static.display()
+            )
+        })?;
+    }
+
+    let src_rocks = src_reth_dir.join(RETH_ROCKSDB_DIR);
+    if src_rocks.is_dir() {
+        let dest_rocks = dest_reth_dir.join(RETH_ROCKSDB_DIR);
+        copy_dir_recursive(&src_rocks, &dest_rocks).with_context(|| {
+            format!(
+                "copying rocksdb from {} to {}",
+                src_rocks.display(),
+                dest_rocks.display()
             )
         })?;
     }
@@ -221,6 +235,41 @@ mod tests {
         assert!(
             !dest_reth.join("discovery-secret").exists(),
             "node-local discovery-secret must NOT be copied"
+        );
+        assert!(
+            !dest_reth.join("rocksdb").exists(),
+            "rocksdb is omitted when the source has none"
+        );
+    }
+
+    #[test]
+    fn snapshot_copies_rocksdb_when_present() {
+        let src_dir = TempDirBuilder::new().build();
+        let src_reth = src_dir.path().join("reth");
+        let src_db = src_reth.join("db");
+        let src_rocks = src_reth.join("rocksdb");
+        std::fs::create_dir_all(&src_db).expect("create src db");
+        std::fs::create_dir_all(&src_rocks).expect("create src rocksdb");
+
+        let env = open_reth_db_rw(&src_db);
+        populate_reth_db(&env);
+        drop(env);
+        write_finish_checkpoint(&src_db, 7);
+
+        write_static_file(&src_rocks, "CURRENT", b"MANIFEST-000001");
+        write_static_file(&src_rocks, "IDENTITY", b"identity");
+
+        let dest_dir = TempDirBuilder::new().build();
+        let dest_reth = dest_dir.path().join("dest-reth");
+        snapshot_reth_state(&src_reth, &dest_reth, CopyFlags::default()).expect("snapshot");
+
+        assert_eq!(
+            std::fs::read(dest_reth.join("rocksdb/CURRENT")).expect("read CURRENT"),
+            b"MANIFEST-000001"
+        );
+        assert_eq!(
+            std::fs::read(dest_reth.join("rocksdb/IDENTITY")).expect("read IDENTITY"),
+            b"identity"
         );
     }
 

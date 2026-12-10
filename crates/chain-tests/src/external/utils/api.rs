@@ -113,8 +113,10 @@ pub(crate) async fn fetch_data_price(
 }
 
 pub(crate) async fn get_chain_height(client: &RemoteNodeClient) -> Result<u64> {
+    // `/v1/info` exposes height without loading the Reth execution block.
+    // `/v1/block/latest` 500s when the tip's EVM block is not in Reth yet.
     let height_resp: BlockHeightResponse =
-        get_json(client, "block/latest", "Failed to get chain height").await?;
+        get_json(client, "info", "Failed to get chain height").await?;
     Ok(height_resp.height)
 }
 
@@ -142,7 +144,7 @@ pub(crate) async fn get_ledger_summary(
         None => {
             // Return default if not found
             Ok(LedgerSummary {
-                node_id: node_id.to_string(),
+                miner_address: node_id.to_string(),
                 ledger_type: ledger_str.to_string(),
                 assignment_count: 0,
             })
@@ -154,7 +156,7 @@ pub(crate) async fn check_transaction_status(
     client: &RemoteNodeClient,
     tx_id: &H256,
 ) -> Result<TransactionStatusResponse> {
-    let endpoint = format!("tx/{tx_id:?}");
+    let endpoint = format!("tx/{tx_id}/status");
 
     match get_json_with_default(client, &endpoint).await? {
         Some(status) => Ok(status),

@@ -505,7 +505,7 @@ fn generate_to_compact(
         .any(|field| matches!(field, FieldTypes::EnumVariant(_)));
 
     if is_enum {
-        let enum_lines = generate_enum_to(fields, ident);
+        let enum_lines = generate_enum_to(fields, ident, reth_codecs);
         lines.push(quote! {
             flags.set_variant(match self {
                 #(#enum_lines)*
@@ -597,7 +597,7 @@ fn generate_struct_to(fields: &[FieldTypes], reth_codecs: &syn::Path) -> Vec<Tok
             quote! {
                 {
                     let val = self.#member;
-                    let leading = (val.leading_zeros() as usize) / 8;
+                    let leading = usize::try_from(val.leading_zeros()).unwrap_or(0) / 8;
                     #reth_codecs::__private::bytes::BufMut::put_slice(&mut buffer, &val.to_be_bytes()[leading..]);
                     4_usize - leading
                 }
@@ -606,9 +606,12 @@ fn generate_struct_to(fields: &[FieldTypes], reth_codecs: &syn::Path) -> Vec<Tok
             let _ = inner;
             quote! {
                 if let Some(val) = self.#member {
-                    let leading = (val.leading_zeros() as usize) / 8;
+                    let leading = usize::try_from(val.leading_zeros()).unwrap_or(0) / 8;
                     let byte_len = 4_usize - leading;
-                    #reth_codecs::__private::bytes::BufMut::put_u8(&mut buffer, byte_len as u8);
+                    #reth_codecs::__private::bytes::BufMut::put_u8(
+                        &mut buffer,
+                        u8::try_from(byte_len).unwrap_or(0),
+                    );
                     #reth_codecs::__private::bytes::BufMut::put_slice(&mut buffer, &val.to_be_bytes()[leading..]);
                     1_usize
                 } else {
@@ -630,7 +633,7 @@ fn generate_struct_to(fields: &[FieldTypes], reth_codecs: &syn::Path) -> Vec<Tok
             });
             if is_flag_type(ftype) {
                 lines.push(quote! {
-                    flags.set_placeholder_len(_len as u8);
+                    flags.set_placeholder_len(u8::try_from(_len).unwrap_or(0));
                 });
             }
             continue;
@@ -657,7 +660,7 @@ fn generate_struct_to(fields: &[FieldTypes], reth_codecs: &syn::Path) -> Vec<Tok
 
         if is_flag_type(ftype) {
             lines.push(quote! {
-                flags.#set_len_method(#len_ident as u8);
+                flags.#set_len_method(u8::try_from(#len_ident).unwrap_or(0));
             });
         }
     }
@@ -736,7 +739,15 @@ fn generate_struct_from(fields: &[FieldTypes]) -> (Vec<TokenStream2>, bool) {
                 format_ident!("from_compact")
             };
             let ident_type = format_ident!("{ftype}");
-            if !is_flag_type(ftype) {
+            if !is_flag_type(ftype) && *is_compact {
+                lines.push(quote! {
+                    let (#name_ident, buf) = if flags.#name_ident() {
+                        #ident_type::#from_compact_ident(buf, buf.len())
+                    } else {
+                        (#ident_type::zero(), buf)
+                    };
+                });
+            } else if !is_flag_type(ftype) {
                 lines.push(quote! {
                     let (#name_ident, buf) = #ident_type::#from_compact_ident(buf, buf.len());
                 });
@@ -753,7 +764,11 @@ fn generate_struct_from(fields: &[FieldTypes]) -> (Vec<TokenStream2>, bool) {
     (lines, is_wrapper)
 }
 
-fn generate_enum_to(fields: &[FieldTypes], ident: &Ident) -> Vec<TokenStream2> {
+fn generate_enum_to(
+    fields: &[FieldTypes],
+    ident: &Ident,
+    reth_codecs: &syn::Path,
+) -> Vec<TokenStream2> {
     let mut lines = vec![];
     let mut iter = fields.iter().peekable();
     let mut current_variant_index: u8 = 0;
@@ -764,19 +779,39 @@ fn generate_enum_to(fields: &[FieldTypes], ident: &Ident) -> Vec<TokenStream2> {
         };
         let variant_ident = format_ident!("{variant_name}");
 
-        if let Some(FieldTypes::EnumUnnamedField((_, use_alt_impl))) = iter.peek() {
-            let to_compact_ident = if *use_alt_impl {
-                format_ident!("specialized_to_compact")
-            } else {
-                format_ident!("to_compact")
-            };
-            lines.push(quote! {
-                #ident::#variant_ident(field) => {
-                    let _ = field.#to_compact_ident(&mut buffer);
-                    #current_variant_index
-                },
-            });
+        if let Some(FieldTypes::EnumUnnamedField((field_type, use_alt_impl))) = iter.peek() {
+            let field_type = field_type.clone();
+            let use_alt_impl = *use_alt_impl;
             iter.next();
+            if field_type == "u32" || field_type == "i32" {
+                lines.push(quote! {
+                    #ident::#variant_ident(field) => {
+                        let leading = usize::try_from(field.leading_zeros()).unwrap_or(0) / 8;
+                        let byte_len = 4_usize - leading;
+                        #reth_codecs::__private::bytes::BufMut::put_u8(
+                            &mut buffer,
+                            u8::try_from(byte_len).unwrap_or(0),
+                        );
+                        #reth_codecs::__private::bytes::BufMut::put_slice(
+                            &mut buffer,
+                            &field.to_be_bytes()[leading..],
+                        );
+                        #current_variant_index
+                    },
+                });
+            } else {
+                let to_compact_ident = if use_alt_impl {
+                    format_ident!("specialized_to_compact")
+                } else {
+                    format_ident!("to_compact")
+                };
+                lines.push(quote! {
+                    #ident::#variant_ident(field) => {
+                        let _ = field.#to_compact_ident(&mut buffer);
+                        #current_variant_index
+                    },
+                });
+            }
         } else {
             lines.push(quote! {
                 #ident::#variant_ident => #current_variant_index,
@@ -800,20 +835,41 @@ fn generate_enum_from(fields: &[FieldTypes], ident: &Ident) -> Vec<TokenStream2>
         let variant_ident = format_ident!("{variant_name}");
 
         if let Some(FieldTypes::EnumUnnamedField((next_ftype, use_alt_impl))) = iter.peek() {
-            let field_type = format_ident!("{next_ftype}");
-            let from_compact_ident = if *use_alt_impl {
-                format_ident!("specialized_from_compact")
-            } else {
-                format_ident!("from_compact")
-            };
-            lines.push(quote! {
-                #current_variant_index => {
-                    let (inner, new_buf) = #field_type::#from_compact_ident(buf, buf.len());
-                    buf = new_buf;
-                    #ident::#variant_ident(inner)
-                }
-            });
+            let next_ftype = next_ftype.clone();
+            let use_alt_impl = *use_alt_impl;
             iter.next();
+            if next_ftype == "u32" || next_ftype == "i32" {
+                let ident_type = format_ident!("{next_ftype}");
+                lines.push(quote! {
+                    #current_variant_index => {
+                        let inner_len = usize::from(buf[0]);
+                        let buf_rest = &buf[1..];
+                        let (inner, new_buf) = if inner_len == 0 {
+                            (0, buf_rest)
+                        } else {
+                            let mut arr = [0_u8; 4];
+                            arr[4 - inner_len..].copy_from_slice(&buf_rest[..inner_len]);
+                            (#ident_type::from_be_bytes(arr), &buf_rest[inner_len..])
+                        };
+                        buf = new_buf;
+                        #ident::#variant_ident(inner)
+                    }
+                });
+            } else {
+                let field_type = format_ident!("{next_ftype}");
+                let from_compact_ident = if use_alt_impl {
+                    format_ident!("specialized_from_compact")
+                } else {
+                    format_ident!("from_compact")
+                };
+                lines.push(quote! {
+                    #current_variant_index => {
+                        let (inner, new_buf) = #field_type::#from_compact_ident(buf, buf.len());
+                        buf = new_buf;
+                        #ident::#variant_ident(inner)
+                    }
+                });
+            }
         } else {
             lines.push(quote! {
                 #current_variant_index => #ident::#variant_ident,

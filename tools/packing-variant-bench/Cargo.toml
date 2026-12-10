@@ -2,7 +2,7 @@
 name = "packing-variant-bench"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93.0"
+rust-version = "1.100.1"
 publish = false
 description = "Standalone CPU/CUDA benchmark comparing two entropy-packing variants"
 

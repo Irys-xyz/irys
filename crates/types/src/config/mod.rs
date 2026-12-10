@@ -20,9 +20,9 @@ use crate::{DataLedger, H256, IrysPeerId, U256, UnixTimestamp};
 #[derive(Debug, Clone)]
 pub struct Config(Arc<CombinedConfigInner>);
 
-/// Request size limit of the reth engine client. This is the jsonrpsee default
-/// (`TEN_MB_SIZE_BYTES`) of `HttpClientBuilder::default()`.
-pub const ENGINE_CLIENT_MAX_REQUEST_BYTES: u64 = 10 * 1024 * 1024;
+/// Request size limit of the Reth engine auth HTTP server
+/// (`AuthServerConfig` default `max_request_body_size`, 128 MiB).
+pub const ENGINE_CLIENT_MAX_REQUEST_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Allowance for the non-calldata part of the payload JSON (header fields,
 /// withdrawals, tx envelopes).
@@ -2223,9 +2223,10 @@ mod tests {
             .to_string();
         assert!(err.contains("reth.gas_limit"), "got: {err}");
         assert!(
-            // (10 MiB - 1 MiB) / 2 bytes of calldata at 10 gas per byte, plus the
-            // 9 gas that integer division leaves below the next byte.
-            err.contains("maximum allowed reth.gas_limit: 47185929"),
+            err.contains(&format!(
+                "maximum allowed reth.gas_limit: {}",
+                max_gas_limit_for_engine_request_limit()
+            )),
             "got: {err}"
         );
 

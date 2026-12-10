@@ -87,10 +87,17 @@ fn irys_payload_id(
         hasher.update(parent_beacon_block.as_slice());
     }
 
+    let mut optional_flags = 0_u8;
+    if attributes.slot_number.is_some() {
+        optional_flags |= 1;
+    }
+    if attributes.target_gas_limit.is_some() {
+        optional_flags |= 2;
+    }
+    hasher.update([optional_flags]);
     if let Some(slot_number) = attributes.slot_number {
         hasher.update(slot_number.to_be_bytes());
     }
-
     if let Some(target_gas_limit) = attributes.target_gas_limit {
         hasher.update(target_gas_limit.to_be_bytes());
     }
@@ -144,5 +151,37 @@ where
             ),
             shadow_txs: vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Address, B256};
+
+    fn attributes_with(
+        slot_number: Option<u64>,
+        target_gas_limit: Option<u64>,
+    ) -> EthPayloadAttributes {
+        EthPayloadAttributes {
+            timestamp: 1,
+            prev_randao: B256::ZERO,
+            suggested_fee_recipient: Address::ZERO,
+            withdrawals: None,
+            parent_beacon_block_root: None,
+            slot_number,
+            target_gas_limit,
+        }
+    }
+
+    #[test]
+    fn payload_id_distinguishes_slot_number_from_target_gas_limit() {
+        let parent = B256::ZERO;
+        let slot_only = irys_payload_id(&parent, &attributes_with(Some(7), None), &[]);
+        let gas_only = irys_payload_id(&parent, &attributes_with(None, Some(7)), &[]);
+        assert_ne!(
+            slot_only, gas_only,
+            "a slot number of n and a target gas limit of n must not share a payload id"
+        );
     }
 }

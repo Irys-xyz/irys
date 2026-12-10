@@ -112,6 +112,24 @@ mod compact_ingress_leaf_tests {
             Ok(())
         })?;
 
+        db.update_cache_eyre(|tx| {
+            store_ingress_data_hash(
+                tx,
+                data_root,
+                address,
+                TxChunkOffset::from(3),
+                H256::random(),
+            )?;
+            Ok(())
+        })?;
+        db.view_cache_eyre(|tx| {
+            assert!(
+                complete_ingress_leaves(tx.inner(), data_root, address, 71, 32)?.is_none(),
+                "an extra offset past the expected chunk count is incomplete"
+            );
+            Ok(())
+        })?;
+
         let conflict = db.update_cache_eyre(|tx| {
             store_ingress_data_hash(
                 tx,
@@ -634,12 +652,16 @@ pub fn submodule_db_args(
 /// necessary. Read/Write mode.
 pub fn open_or_create_db<P: AsRef<Path>, T: TableSet + TableInfo>(
     path: P,
-    _tables: &[T],
+    tables: &[T],
     args: DatabaseArguments,
 ) -> eyre::Result<DatabaseEnv> {
-    let db = init_db_for::<P, T>(path, args)?;
-
-    Ok(db)
+    let expected_tables = T::tables().count();
+    eyre::ensure!(
+        tables.len() == expected_tables,
+        "open_or_create_db table list length {} does not match TableSet ({expected_tables})",
+        tables.len()
+    );
+    Ok(init_db_for::<P, T>(path, args)?.with_metrics())
 }
 
 pub fn open_or_create_cache_db<P: AsRef<Path>, T: TableSet + TableInfo>(
@@ -1534,16 +1556,11 @@ pub fn complete_ingress_leaves<T>(
 ) -> eyre::Result<Option<Vec<IngressMerkleLeaf>>>
 where
     T: DbTx,
-    T::DupCursor<CachedIngressLeaves>: IrysDupCursorExt<CachedIngressLeaves>,
 {
     let expected_count = crate::db_cache::data_size_to_chunk_count(data_size, chunk_size)?;
     let key = CachedIngressLeafKey { data_root, address };
     let mut cursor = tx.cursor_dup_read::<CachedIngressLeaves>()?;
-    if cursor.dup_count(key)?.unwrap_or(0) != expected_count {
-        return Ok(None);
-    }
-
-    let mut leaves = Vec::with_capacity(expected_count as usize);
+    let mut leaves = Vec::with_capacity(usize::try_from(expected_count).unwrap_or(0));
     let mut walker = cursor.walk_dup(Some(key), None)?;
     for raw_offset in 0..expected_count {
         let Some((walked_key, leaf)) = walker.next().transpose()? else {
@@ -1558,6 +1575,9 @@ where
             leaf.ingress_data_hash,
             expected_boundary,
         )?);
+    }
+    if walker.next().transpose()?.is_some() {
+        return Ok(None);
     }
     Ok(Some(leaves))
 }

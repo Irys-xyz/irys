@@ -91,7 +91,8 @@ parallel_verification_thread_limit = 8
 progress_timeout_secs = 120
 
 [consensus.Custom]
-expected_genesis_hash = ""
+# Replaced at peer start. Empty string is not a valid H256.
+expected_genesis_hash = "11111111111111111111111111111111"
 chain_id = 1270
 token_price_safe_range = 0.1
 annual_cost_per_gb = 0.01
@@ -117,36 +118,39 @@ reward_address = "0x10605A299777D44BE5373D120d5479f07860325d"
 last_epoch_hash = "11111111111111111111111111111111"
 vdf_seed = "11111111111111111111111111111111"
 genesis_price = 1.0
+# Local cluster: 30 capacity partitions would make genesis difficulty too high
+# for the 300s height-20 wait. This is consensus-hashed — keep identical on all nodes.
+initial_packed_partitions = 1.0
 
 [consensus.Custom.reth]
 gas_limit = 30000000
 
 # irys-1
-[consensus.Custom.reth.alloc.0x10605A299777D44BE5373D120d5479f07860325d]
+[consensus.Custom.reth.genesis_evm_state.alloc.0x10605A299777D44BE5373D120d5479f07860325d]
 balance = "0x152cf4e72a974f1c0000"
 
 # irys-2
-[consensus.Custom.reth.alloc.0x951AA3768fE8d51DbC348520b0825C0c1f197277]
+[consensus.Custom.reth.genesis_evm_state.alloc.0x951AA3768fE8d51DbC348520b0825C0c1f197277]
 balance = "0x152cf4e72a974f1c0000"
 
 # irys-3
-[consensus.Custom.reth.alloc.0x852BB3678fE8d51DbC348520b0825C0c1f197288]
+[consensus.Custom.reth.genesis_evm_state.alloc.0x852BB3678fE8d51DbC348520b0825C0c1f197288]
 balance = "0x152cf4e72a974f1c0000"
 
 # Hardhat test account 0
-[consensus.Custom.reth.alloc.0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266]
+[consensus.Custom.reth.genesis_evm_state.alloc.0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266]
 balance = "0x152cf4e72a974f1c0000"
 
 # Hardhat test account 1
-[consensus.Custom.reth.alloc.0x70997970C51812dc3A010C7d01b50e0d17dc79C8]
+[consensus.Custom.reth.genesis_evm_state.alloc.0x70997970C51812dc3A010C7d01b50e0d17dc79C8]
 balance = "0x152cf4e72a974f1c0000"
 
 # Hardhat test account 2
-[consensus.Custom.reth.alloc.0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC]
+[consensus.Custom.reth.genesis_evm_state.alloc.0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC]
 balance = "0x152cf4e72a974f1c0000"
 
 # netwatch data-upload probe signer (key.hex)
-[consensus.Custom.reth.alloc.0x8b2e5fbf97c990dfc06b3c1fe1639a4a694901ee]
+[consensus.Custom.reth.genesis_evm_state.alloc.0x8b2e5fbf97c990dfc06b3c1fe1639a4a694901ee]
 balance = "0x152cf4e72a974f1c0000"
 
 [consensus.Custom.mempool]

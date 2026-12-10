@@ -181,8 +181,11 @@ pub(crate) async fn wait_for_ingress_proofs(
             let status = check_transaction_status(client, tx_id).await?;
             debug!("Transaction {:?} status: {}", tx_id, status.status);
 
-            // Check if transaction has been confirmed (has block height)
-            if status.block_height.is_none() || status.status != "confirmed" {
+            // API status is SCREAMING_SNAKE_CASE (`CONFIRMED` / `FINALIZED`).
+            if status.block_height.is_none()
+                || !(status.status.eq_ignore_ascii_case("confirmed")
+                    || status.status.eq_ignore_ascii_case("finalized"))
+            {
                 all_confirmed = false;
                 break;
             }

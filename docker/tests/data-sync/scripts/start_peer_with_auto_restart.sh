@@ -5,7 +5,7 @@ IFS=$'\n\t'
 # =========================
 # Config (overridable via env)
 # =========================
-GENESIS_URL="${GENESIS_URL:-http://172.23.0.2:8080}"
+GENESIS_URL="${GENESIS_URL:-http://test-irys-1:8080}"
 LOCAL_URL="${LOCAL_URL:-http://localhost:8080}"
 INFO_PATH="${INFO_PATH:-/v1/info}"
 GENESIS_PATH="${GENESIS_PATH:-/v1/genesis}"
@@ -38,16 +38,15 @@ curl_json() {
 }
 
 extract_height() {
-  # input: JSON string
+  # `/v1/info` serializes height as a string. jq 1.6 (bookworm) has no `?.`.
+  local raw
   if have_jq; then
-    # handle height stored as string or number
-    jq -r '(.height // .height? // "0") | tostring | capture("(?<n>\\d+)")?.n // "0"' 2>/dev/null || echo "0"
+    raw="$(jq -r '.height // "0"' 2>/dev/null || echo 0)"
   else
-    # fallback to grep/sed
-    grep -oP '"height"\s*:\s*"\K[0-9]+' 2>/dev/null || \
-    sed -n 's/.*"height"[[:space:]]*:[[:space:]]*"\([0-9]\+\)".*/\1/p' 2>/dev/null || \
-    echo "0"
+    raw="$(sed -n 's/.*"height"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' | head -1)"
   fi
+  [[ "$raw" =~ ^[0-9]+$ ]] || raw="0"
+  printf '%s' "$raw"
 }
 
 get_height() {
@@ -84,10 +83,10 @@ get_genesis_hash() {
 
 make_config_with_genesis() {
   local ghash="$1"
-  TMP_CONFIG="$(mktemp -t irys-config.XXXXXX.toml)"
+  TMP_CONFIG="$(mktemp /tmp/irys-config.XXXXXX)"
   cp "$BASE_CONFIG" "$TMP_CONFIG"
-  # Replace empty expected_genesis_hash = "" with the discovered hash.
-  sed -i "s/expected_genesis_hash = \"\"/expected_genesis_hash = \"$ghash\"/g" "$TMP_CONFIG"
+  # Replace the placeholder expected_genesis_hash with the discovered hash.
+  sed -i "s/expected_genesis_hash = \"[^\"]*\"/expected_genesis_hash = \"$ghash\"/g" "$TMP_CONFIG"
   printf '%s' "$TMP_CONFIG"
 }
 
@@ -95,14 +94,14 @@ start_node() {
   log "Starting Irys peer node..."
   log "Waiting for genesis node to reach height $MIN_HEIGHT..."
 
-  for i in $(seq 1 30); do
+  for i in $(seq 1 120); do
     local h
     h="$(get_height "$GENESIS_URL")"
     if [[ "$h" -ge "$MIN_HEIGHT" ]]; then
       log "Genesis node at height $h, proceeding..."
       break
     fi
-    log "Genesis node height: $h, waiting for $MIN_HEIGHT... (attempt $i/30)"
+    log "Genesis node height: $h, waiting for $MIN_HEIGHT... (attempt $i/120)"
     sleep "$CHECK_INTERVAL_SEC"
   done
 
@@ -119,8 +118,7 @@ start_node() {
     log "Failed to get genesis hash, starting with base config: $CONFIG"
   fi
 
-  # Launch node in foreground (so we can supervise PID)
-  "$IRYS_BIN"
+  exec "$IRYS_BIN" --config "${CONFIG:-$BASE_CONFIG}"
 }
 
 monitor_and_restart() {

@@ -285,12 +285,12 @@ reth-cli-util = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
 
-# Local Reth checkout (gitignored `ext/reth`): `git clone` irys-xyz/reth-irys into `ext/reth`,
-# check out the `rev` above, and uncomment this block. The patch replaces every Reth package from the
-# git source, also the ones crates/workspace-hack names, so the graph has one Reth and it compiles
-# incrementally. See SETUP.md "Faster local builds". After a Reth bump, list every package that
-# Cargo.lock takes from the reth-irys git source.
-# [patch."https://github.com/irys-xyz/reth-irys"]
+# Local Reth checkout (gitignored `ext/reth`): `git clone` paradigmxyz/reth into `ext/reth`,
+# check out tag `v2.12.1` (the tag the root `Cargo.toml` pins), and uncomment this block. The patch
+# replaces every Reth package from the git source, also the ones crates/workspace-hack names, so the
+# graph has one Reth and it compiles incrementally. See SETUP.md "Faster local builds". After a Reth
+# bump, list every package that Cargo.lock takes from the paradigmxyz/reth git source.
+# [patch."https://github.com/paradigmxyz/reth"]
 # reth = { path = "./ext/reth/bin/reth" }
 # reth-basic-payload-builder = { path = "./ext/reth/crates/payload/basic" }
 # reth-chain-state = { path = "./ext/reth/crates/chain-state" }

@@ -122,4 +122,18 @@ mod tests {
         parse_config(template, Path::new("testnet_config.toml"))
             .expect("the shipped testnet template must parse");
     }
+
+    #[test]
+    fn parse_config_accepts_docker_data_sync_node_configs() {
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set for cargo tests");
+        let configs_dir = PathBuf::from(manifest_dir).join("../../docker/tests/data-sync/configs");
+        for name in ["irys-1.toml", "irys-2.toml", "irys-3.toml"] {
+            let path = configs_dir.join(name);
+            let contents = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            parse_config(&contents, &path)
+                .unwrap_or_else(|err| panic!("{} must parse: {err}", path.display()));
+        }
+    }
 }

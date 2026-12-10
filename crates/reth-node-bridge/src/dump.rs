@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write as _};
-use std::path::PathBuf;
-use tracing::info;
+use std::path::{Path, PathBuf};
+use tracing::{info, warn};
 
 // structs taken from  (ext)/reth/crates/storage/db-common/src/init.rs:607+
 // these shouldn't ever change (as external dumps exist from other tooling)
@@ -69,7 +69,11 @@ where
 
     let dump_file_name = format!("accounts-{}.jsonl", latest_reth_block);
     let dump_path = dump_base_path.join(&dump_file_name);
-    let file = File::create(&dump_path)?;
+    let tmp_path = dump_path.with_extension("jsonl.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut incomplete = IncompleteDump {
+        path: tmp_path.clone(),
+    };
     let mut writer = BufWriter::new(file);
 
     serde_json::to_writer(
@@ -100,11 +104,39 @@ where
     }
 
     writer.flush()?;
+    fs::rename(&tmp_path, &dump_path)?;
+    incomplete.persist();
     read_tx.commit()?;
 
     info!("Accounts saved to {:?}", &dump_path);
 
     Ok(dump_path)
+}
+
+/// Removes a partial dump file unless [`IncompleteDump::persist`] is called after a successful rename.
+struct IncompleteDump {
+    path: PathBuf,
+}
+
+impl IncompleteDump {
+    fn persist(&mut self) {
+        self.path.clear();
+    }
+}
+
+impl Drop for IncompleteDump {
+    fn drop(&mut self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(error) = fs::remove_file(&self.path) {
+            warn!(
+                path = %self.path.display(),
+                %error,
+                "failed to remove incomplete state dump"
+            );
+        }
+    }
 }
 
 /// Missing metadata means a pre-v2 database. Present but unparsable metadata is an error,
@@ -120,7 +152,7 @@ fn storage_settings_from_metadata(bytes: Option<&[u8]>) -> eyre::Result<StorageS
 fn dump_accounts_v1<TX: DbTx>(
     read_tx: &TX,
     latest_reth_block: u64,
-    dump_path: &std::path::Path,
+    dump_path: &Path,
     writer: &mut BufWriter<File>,
 ) -> eyre::Result<()> {
     let row_count = read_tx.entries::<PlainAccountState>()?;
@@ -162,7 +194,7 @@ fn dump_accounts_v2<TX: DbTx, P: RocksDBProviderFactory>(
     read_tx: &TX,
     provider: &P,
     latest_reth_block: u64,
-    dump_path: &std::path::Path,
+    dump_path: &Path,
     writer: &mut BufWriter<File>,
 ) -> eyre::Result<()> {
     let expected_accounts = read_tx.entries::<HashedAccounts>()?;
@@ -227,6 +259,22 @@ fn dump_accounts_v2<TX: DbTx, P: RocksDBProviderFactory>(
         }
     }
 
+    ensure_v2_dump_complete(
+        accounts_saved,
+        expected_accounts,
+        storage_slots_saved,
+        expected_storage_slots,
+    )?;
+
+    Ok(())
+}
+
+fn ensure_v2_dump_complete(
+    accounts_saved: usize,
+    expected_accounts: usize,
+    storage_slots_saved: usize,
+    expected_storage_slots: usize,
+) -> eyre::Result<()> {
     eyre::ensure!(
         accounts_saved == expected_accounts,
         "storage v2 state dump recovered {accounts_saved}/{expected_accounts} accounts from \
@@ -237,7 +285,6 @@ fn dump_accounts_v2<TX: DbTx, P: RocksDBProviderFactory>(
         "storage v2 state dump recovered {storage_slots_saved}/{expected_storage_slots} storage \
          slots from RocksDB StoragesHistory; ensure storage history is not pruned"
     );
-
     Ok(())
 }
 
@@ -253,7 +300,7 @@ fn write_account_entry<TX: DbTx>(
         .map(|bch| read_tx.get::<Bytecodes>(bch))
         .transpose()?
         .flatten()
-        .map(|bc| bc.bytes().clone());
+        .map(|bc| bc.original_bytes());
 
     let genesis_account = GenesisAccount {
         nonce: Some(account.nonce),
@@ -295,7 +342,7 @@ mod tests {
                 StorageSettings::v1()
             };
             let json = serde_json::to_vec(&settings).unwrap();
-            let decoded: StorageSettings = serde_json::from_slice(&json).unwrap();
+            let decoded = storage_settings_from_metadata(Some(&json)).unwrap();
             prop_assert_eq!(decoded, settings);
         }
     }
@@ -313,5 +360,43 @@ mod tests {
             err.to_string()
                 .contains("invalid storage_settings metadata")
         );
+    }
+
+    #[test]
+    fn v2_dump_completeness_rejects_account_and_slot_mismatches() {
+        let err = ensure_v2_dump_complete(1, 2, 0, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("recovered 1/2 accounts"),
+            "got: {err}"
+        );
+        let err = ensure_v2_dump_complete(2, 2, 1, 4).unwrap_err();
+        assert!(
+            err.to_string().contains("recovered 1/4 storage"),
+            "got: {err}"
+        );
+        ensure_v2_dump_complete(3, 3, 5, 5).unwrap();
+    }
+
+    #[test]
+    fn incomplete_dump_is_removed_unless_persisted() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let path = dir.path().join("accounts-1.jsonl.tmp");
+        File::create(&path).unwrap();
+        {
+            let _incomplete = IncompleteDump { path: path.clone() };
+        }
+        assert!(
+            !path.exists(),
+            "failed dump must not leave the temporary JSONL"
+        );
+
+        File::create(&path).unwrap();
+        {
+            let mut incomplete = IncompleteDump { path: path.clone() };
+            incomplete.persist();
+        }
+        assert!(path.exists(), "a persisted dump file must be kept");
     }
 }

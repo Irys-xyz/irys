@@ -1191,8 +1191,8 @@ impl ChunkIngressServiceInner {
             return Ok(());
         }
 
-        // `complete_ingress_leaves` uses a dup-count only as a cheap prefilter,
-        // then verifies every exact offset and byte boundary before returning.
+        // `complete_ingress_leaves` walks every recorded offset and rejects
+        // gaps or extra dups before reconstructing leaves.
         let leaves = self
             .irys_db
             .view_cache_eyre(|tx| {

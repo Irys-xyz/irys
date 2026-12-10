@@ -4,8 +4,8 @@
 # Usage:
 #   docker/tests/data-sync/build_image.sh
 #
-# The build script compiles the binary in a container with bind-mounted
-# cargo cache, then builds this image to package it.
+# That script compiles the Linux binary in `Dockerfile.builder` with a
+# bind-mounted cargo cache, then builds this image to package it.
 
 FROM debian:bookworm-slim
 
@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
     curl \
+    jq \
     libgmp10 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 1000 -s /sbin/nologin irys

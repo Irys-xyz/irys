@@ -242,11 +242,19 @@ async fn sync_partition_data_remote_test() -> Result<()> {
 
     info!("Cluster health check complete. Proceeding with test...");
 
+    // Compose starts irys-2 / irys-3 only after genesis reaches MIN_HEIGHT 40 / 50.
+    // Wait on genesis first so /v1/info on the peers can actually answer.
+    wait_for_chain_progression(&clients[..1], DATA_VERIFICATION_HEIGHT, 300).await?;
+    info!(
+        "Genesis reached height {} - peer processes should be starting",
+        DATA_VERIFICATION_HEIGHT
+    );
+
     // Height 50 verification: Peers start at 40, need 1-2 epochs (4-8 blocks) for partition
     // assignments. Genesis must have data before peers can sync.
     let current_height_for_check = get_chain_height(&clients[0]).await?;
 
-    if current_height_for_check >= DATA_VERIFICATION_HEIGHT && data_tx.is_some() {
+    if data_tx.is_some() {
         info!(
             "Verifying genesis has data in ledgers at height {}...",
             current_height_for_check

@@ -31,6 +31,8 @@ pub async fn unwind_to(
     let cmd = IrysChainSpecParser::parse_with_chainspec(chainspec, || {
         Command::<IrysChainSpecParser>::parse_from([
             "reth",
+            "--chain",
+            "irys",
             "--datadir",
             datadir_str,
             "to-block",

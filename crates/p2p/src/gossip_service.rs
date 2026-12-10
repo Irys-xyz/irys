@@ -602,17 +602,24 @@ pub fn spawn_p2p_server_watcher_task(
             let tasks_shutdown_handle = task_executor_clone
                 .spawn_critical_with_graceful_shutdown_signal(
                     "server shutdown task",
-                    |_| async move {
+                    |graceful| async move {
                         let mut early_exit_result: Option<TaskExecutionResult> = None;
-                        tokio::select! {
+                        let mut graceful = std::pin::pin!(graceful);
+                        // Hold the Reth graceful-shutdown guard for the whole drain:
+                        // awaiting `graceful` yields it; cancelling the await leaves
+                        // it inside the pinned `GracefulShutdown` until this task ends.
+                        let _graceful_guard = tokio::select! {
+                            guard = &mut graceful => Some(guard),
                             _ = task_shutdown_signal.recv() => {
                                 debug!("Gossip service shutdown signal received");
+                                None
                             }
                             broadcast_res = broadcast_task_handle.wait_for_exit() => {
                                 warn!("Gossip broadcast exited because: {:?}", broadcast_res);
                                 early_exit_result = Some(broadcast_res);
+                                None
                             }
-                        }
+                        };
 
                         // Before the HTTP drain: the graceful stop can take
                         // the node's whole gossip stop budget.

@@ -1,19 +1,19 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use reth::chainspec::EthereumChainSpecParser;
 use reth_chainspec::ChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
 
-static PARSE_LOCK: Mutex<()> = Mutex::new(());
-static PENDING_CHAIN_SPEC: Mutex<Option<Arc<ChainSpec>>> = Mutex::new(None);
+thread_local! {
+    static PENDING_CHAIN_SPEC: RefCell<Option<Arc<ChainSpec>>> = const { RefCell::new(None) };
+}
 
 struct ClearPendingGuard;
 
 impl Drop for ClearPendingGuard {
     fn drop(&mut self) {
-        *PENDING_CHAIN_SPEC
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        PENDING_CHAIN_SPEC.with(|pending| pending.borrow_mut().take());
     }
 }
 
@@ -23,15 +23,14 @@ impl Drop for ClearPendingGuard {
 pub(crate) struct IrysChainSpecParser;
 
 impl IrysChainSpecParser {
-    /// Runs `parse_fn` with `chainspec` registered for the default `"irys"` chain name.
+    /// Runs `parse_fn` with `chainspec` registered for the `"irys"` chain name.
     pub(crate) fn parse_with_chainspec<T>(
         chainspec: Arc<ChainSpec>,
         parse_fn: impl FnOnce() -> T,
     ) -> T {
-        let _lock = PARSE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        *PENDING_CHAIN_SPEC
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(chainspec);
+        PENDING_CHAIN_SPEC.with(|pending| {
+            *pending.borrow_mut() = Some(chainspec);
+        });
         let _clear = ClearPendingGuard;
         parse_fn()
     }
@@ -44,11 +43,7 @@ impl ChainSpecParser for IrysChainSpecParser {
 
     fn parse(s: &str) -> eyre::Result<Arc<Self::ChainSpec>> {
         if s == "irys"
-            && let Some(spec) = PENDING_CHAIN_SPEC
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .cloned()
+            && let Some(spec) = PENDING_CHAIN_SPEC.with(|pending| pending.borrow().clone())
         {
             return Ok(spec);
         }

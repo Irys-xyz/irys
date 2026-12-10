@@ -11,7 +11,7 @@ use evm2::block::StateUpdate;
 use evm2::block::ethereum::final_block_gas_used;
 use evm2::ethereum::{TxEnvelope, eip1559, eip2930, eip7702, legacy};
 use evm2::evm::handler::DefaultTxHandlerHooks;
-use evm2::evm::{Bal, Database, Db, DynDatabase};
+use evm2::evm::{Bal, Database, DynDatabase};
 use evm2::interpreter::{GasTracker, InstrStop, MessageExt, MessageKind, MessageResultExt};
 use evm2::registry::{HandlerError, HandlerResult, TxHandler, TxRegistry, TxRequest, handler};
 use evm2::{BaseEvmTypes, Evm, EvmFeatures, SpecId, TxResult, TxStateChanges};
@@ -483,28 +483,6 @@ impl IrysEvmFactory {
     pub const fn new() -> Self {
         Self {}
     }
-
-    /// Creates a standalone `evm2::Evm` configured with Irys's transaction registry.
-    pub fn create_evm<'a, DB: Database + 'a>(
-        &self,
-        db: DB,
-        env: EthEvmEnv<BaseEvmTypes>,
-    ) -> Evm<'a, BaseEvmTypes> {
-        let spec = env.spec;
-        let config = self.execution_config(spec, env.version);
-        let registry = self.tx_registry(spec);
-        let precompiles = self.precompiles(spec);
-        let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
-            config,
-            spec,
-            env.block,
-            registry,
-            Db::new(db),
-            precompiles,
-        );
-        self.configure_evm(&mut evm);
-        evm
-    }
 }
 
 impl EvmFactory for IrysEvmFactory {
@@ -944,9 +922,22 @@ mod tests {
     use alloy_primitives::{Address, B256, TxKind, U256};
     use evm2::bytecode::Bytecode;
     use evm2::env::BlockEnv;
-    use evm2::evm::{AccountInfo, EmptyDB};
+    use evm2::evm::{AccountInfo, Db, EmptyDB};
     use evm2::interpreter::Word;
+    use reth_chainspec::MAINNET;
     use std::collections::BTreeMap;
+
+    fn test_evm<'a, DB: Database + 'a>(
+        db: DB,
+        env: EthEvmEnv<BaseEvmTypes>,
+    ) -> Evm<'a, BaseEvmTypes> {
+        IrysBlockExecutorFactory::new(
+            RethReceiptBuilder::default(),
+            MAINNET.clone(),
+            IrysEvmFactory::new(),
+        )
+        .evm_with_database(db, env)
+    }
 
     #[derive(Default)]
     struct TestDb {
@@ -976,9 +967,8 @@ mod tests {
     /// Ensure EVM layer rejects EIP-4844 blob-carrying transactions regardless of mempool filters.
     #[test]
     fn evm_rejects_eip4844_blob_fields_in_transact_raw() {
-        let factory = IrysEvmFactory::new();
         let env = EthEvmEnv::new(SpecId::CANCUN, BlockEnv::<BaseEvmTypes>::default(), 1);
-        let mut evm = factory.create_evm(EmptyDB::default(), env);
+        let mut evm = test_evm(EmptyDB::default(), env);
 
         let tx = Recovered::new_unchecked(
             TxEnvelope::Eip4844(
@@ -1010,14 +1000,13 @@ mod tests {
     /// Ensure a regular non-shadow, non-blob transaction executes successfully at the EVM layer.
     #[test]
     fn evm_processes_normal_tx_success() {
-        let factory = IrysEvmFactory::new();
         let block = BlockEnv::<BaseEvmTypes> {
             gas_limit: U256::from(30_000_000_u64),
             basefee: U256::ZERO,
             ..Default::default()
         };
         let env = EthEvmEnv::new(SpecId::CANCUN, block, 1);
-        let mut evm = factory.create_evm(EmptyDB::default(), env);
+        let mut evm = test_evm(EmptyDB::default(), env);
 
         let tx = Recovered::new_unchecked(
             TxEnvelope::Legacy(TxLegacy {
@@ -1059,7 +1048,7 @@ mod tests {
                 ..Default::default()
             };
             let env = EthEvmEnv::new(SpecId::CANCUN, block, 1);
-            IrysEvmFactory::new().create_evm(db, env)
+            test_evm(db, env)
         }
 
         fn shadow_tx_env(input: Bytes, priority_fee: u128) -> Recovered<TxEnvelope> {

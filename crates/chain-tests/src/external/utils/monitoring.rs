@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 const STABILITY_THRESHOLD: usize = 3;
 const DEFAULT_SLOT_CHECK_COUNT: usize = 2;
 const HEIGHT_SYNC_TOLERANCE: u64 = 2;
-const NODE_READY_MAX_RETRIES: u32 = 30;
+const NODE_READY_TIMEOUT: Duration = Duration::from_secs(180);
 const SYNC_CHECK_INTERVAL_SECS: u64 = 5;
 const HEIGHT_CHECK_INTERVAL_SECS: u64 = 2;
 
@@ -157,10 +157,18 @@ pub(crate) async fn wait_for_chain_progression(
 
     while start.elapsed().as_secs() < timeout_secs {
         let heights_futures = clients.iter().map(get_chain_height);
-        let heights: Vec<u64> = join_all(heights_futures)
+        let heights: Vec<u64> = match join_all(heights_futures)
             .await
             .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(heights) => heights,
+            Err(e) => {
+                warn!("Failed to poll chain height: {e}");
+                sleep(Duration::from_secs(HEIGHT_CHECK_INTERVAL_SECS)).await;
+                continue;
+            }
+        };
 
         let min_height = heights.iter().min().copied().unwrap_or(0);
 
@@ -188,10 +196,18 @@ pub(crate) async fn wait_for_height_sync(clients: &[RemoteNodeClient], timeout: 
 
     while start.elapsed().as_secs() < timeout {
         let heights_futures = clients.iter().map(get_chain_height);
-        let heights: Vec<u64> = join_all(heights_futures)
+        let heights: Vec<u64> = match join_all(heights_futures)
             .await
             .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(heights) => heights,
+            Err(e) => {
+                warn!("Failed to poll chain height during sync wait: {e}");
+                sleep(Duration::from_secs(SYNC_CHECK_INTERVAL_SECS)).await;
+                continue;
+            }
+        };
 
         let max_height = heights.iter().max().copied().unwrap_or(0);
         let min_height = heights.iter().min().copied().unwrap_or(0);
@@ -380,16 +396,23 @@ pub(crate) fn validate_detailed_sync(
 }
 
 pub(crate) async fn wait_for_node_ready(client: &RemoteNodeClient, node_name: &str) -> Result<()> {
-    let mut retries = 0;
+    let start = std::time::Instant::now();
+    let mut retries = 0u32;
 
     while !client.is_ready().await {
-        retries += 1;
-        if retries > NODE_READY_MAX_RETRIES {
-            return Err(eyre::eyre!("{} failed to become ready", node_name));
+        if start.elapsed() >= NODE_READY_TIMEOUT {
+            return Err(eyre::eyre!(
+                "{} failed to become ready after {:?}",
+                node_name,
+                NODE_READY_TIMEOUT
+            ));
         }
+        retries = retries.saturating_add(1);
         warn!(
-            "{} not ready, retry {}/{}",
-            node_name, retries, NODE_READY_MAX_RETRIES
+            "{} not ready, retry {} ({:?} elapsed)",
+            node_name,
+            retries,
+            start.elapsed()
         );
         sleep(Duration::from_secs(HEIGHT_CHECK_INTERVAL_SECS)).await;
     }
@@ -493,9 +516,9 @@ pub(crate) async fn wait_for_nodes_to_pack(
                 .await?;
 
             let node_address = info_resp
-                .get("node_id")
+                .get("miningAddress")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| eyre::eyre!("Node {} missing node_id", i))?;
+                .ok_or_else(|| eyre::eyre!("Node {} missing miningAddress", i))?;
 
             // Get assignments for this node
             let assignments = get_all_assignments(client, node_address).await?;

@@ -5442,15 +5442,18 @@ pub enum SubmitPayloadError {
 }
 
 /// Maps an engine-client error to a validation outcome. An HTTP 413 Payload Too
-/// Large response means the serialized request exceeded the engine server's
-/// size limit; its size is fixed by the block's payload, so the block is
-/// rejected. Every other client error (connection, IO, timeout, server-side
-/// failure) is a local fault.
+/// Large response, or jsonrpsee's JSON-RPC oversized-request body (code -32007)
+/// that Alloy surfaces as `ErrorResp` rather than `HttpError`, means the
+/// serialized request exceeded the engine server's size limit; its size is
+/// fixed by the block's payload, so the block is rejected. Every other client
+/// error (connection, IO, timeout, server-side failure) is a local fault.
 fn classify_engine_client_error(
     error: &alloy_provider::transport::TransportError,
 ) -> SubmitPayloadError {
     use alloy_provider::transport::{RpcError, TransportErrorKind};
     const PAYLOAD_TOO_LARGE_STATUS: u16 = 413;
+    /// jsonrpsee `OVERSIZED_REQUEST_CODE` (`reject_too_big_request`).
+    const JSONRPC_OVERSIZED_REQUEST_CODE: i64 = -32007;
     if let RpcError::Transport(
         TransportErrorKind::HttpError(http_err)
         | TransportErrorKind::HttpErrorWithRetryAfter {
@@ -5458,6 +5461,13 @@ fn classify_engine_client_error(
         },
     ) = error
         && http_err.status == PAYLOAD_TOO_LARGE_STATUS
+    {
+        return SubmitPayloadError::PayloadRejected(
+            "engine request exceeded the engine server's size limit".to_string(),
+        );
+    }
+    if let Some(payload) = error.as_error_resp()
+        && payload.code == JSONRPC_OVERSIZED_REQUEST_CODE
     {
         return SubmitPayloadError::PayloadRejected(
             "engine request exceeded the engine server's size limit".to_string(),
@@ -5499,15 +5509,18 @@ pub async fn submit_payload_to_reth(
     // again every five minutes thereafter. `Syncing` from `new_payload_v4`
     // means reth's EL is missing predecessors — distinct from "reth currently
     // validating", which blocks the single call instead of cycling through
-    // `Syncing`. No timeout is applied here because we can't cleanly bound
-    // "expected catch-up under load" without false positives; if this fires
-    // in practice we'll revisit (option B/C in REVIEW.md).
+    // `Syncing`. Repeated completed `Syncing` replies stay unbounded (catch-up
+    // under load cannot be cleanly bounded; option B/C in REVIEW.md). Each
+    // HTTP call itself has a deadline so a hung engine cannot stall validation
+    // forever (jsonrpsee's former 60s client timeout, restored on Alloy).
     const SYNCING_WARN_FIRST_AT: u32 = 60;
     const SYNCING_WARN_REPEAT_EVERY: u32 = 300;
+    const ENGINE_NEW_PAYLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
     let mut syncing_iters: u32 = 0;
     loop {
-        let payload_status: alloy_rpc_types_engine::PayloadStatus = engine_api_client
-            .request(
+        let payload_status: alloy_rpc_types_engine::PayloadStatus = tokio::time::timeout(
+            ENGINE_NEW_PAYLOAD_REQUEST_TIMEOUT,
+            engine_api_client.request(
                 "engine_newPayloadV4",
                 (
                     payload_v3.clone(),
@@ -5515,9 +5528,15 @@ pub async fn submit_payload_to_reth(
                     alloy_primitives::B256::from(block.previous_block_hash),
                     RequestsOrHash::Requests(Requests::new(vec![])),
                 ),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            SubmitPayloadError::LocalTransport(
+                "engine_newPayloadV4 timed out waiting for the engine".to_string(),
             )
-            .await
-            .map_err(|e| classify_engine_client_error(&e))?;
+        })?
+        .map_err(|e| classify_engine_client_error(&e))?;
         match payload_status.status {
             alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error } => {
                 return Err(SubmitPayloadError::PayloadRejected(validation_error));
@@ -12905,6 +12924,14 @@ mod engine_client_error_tests {
         }));
         assert!(matches!(
             classify_engine_client_error(&error),
+            SubmitPayloadError::PayloadRejected(_)
+        ));
+        let jsonrpc_body: alloy_provider::transport::TransportError = RpcError::ErrorResp(
+            serde_json::from_str(r#"{"code":-32007,"message":"Request is too big"}"#)
+                .expect("jsonrpsee oversized-request payload"),
+        );
+        assert!(matches!(
+            classify_engine_client_error(&jsonrpc_body),
             SubmitPayloadError::PayloadRejected(_)
         ));
     }

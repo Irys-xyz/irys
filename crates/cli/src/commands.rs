@@ -169,7 +169,7 @@ fn read_optional_file(path: &std::path::Path) -> eyre::Result<Option<Vec<u8>>> {
 pub(crate) async fn run(args: IrysCli) -> eyre::Result<()> {
     match args.command {
         Commands::DumpState { .. } => {
-            let (reth_db, provider_factory) = cli_init_reth_provider()?;
+            let (reth_db, provider_factory, _temp_rocksdb) = cli_init_reth_provider()?;
             dump_state(reth_db, &provider_factory, "./".into())?;
             Ok(())
         }

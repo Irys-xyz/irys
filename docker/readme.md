@@ -45,11 +45,11 @@ docker compose -f docker-compose.release.yaml down -v
 
 A 3-node cluster for data sync testing. Uses the debug image (has shell for test scripts).
 
-See `tests/data-sync/` for details.
+See `tests/data-sync/` for details. The image is compiled from this checkout and tagged `localhost/irys-test:latest`.
 
 ```bash
 cd tests/data-sync
-./build_image.sh    # Build debug image
+./build_image.sh    # Build from this working tree
 ./start_cluster.sh  # Start 3-node cluster
 ```
 
