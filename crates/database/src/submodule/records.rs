@@ -109,6 +109,8 @@ pub(super) const PENDING_LEN: usize = 88;
 /// Stored when the writer did not name a ledger, a height, or a tx index.
 pub(super) const UNSET_U32: u32 = u32::MAX;
 pub(super) const UNSET_U64: u64 = u64::MAX;
+/// A zero root is legal in a signed header; a zero commitment marks no placement.
+const ABSENT_DATA_COMMITMENT: [u8; 32] = [0; 32];
 
 /// The only RocksDB layout this process opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +291,7 @@ pub(super) fn fresh_placement(
 
 /// A placement still waiting for its `DataRootInfo` in this batch.
 pub(super) fn awaits_info(value: &PlacementRecord) -> bool {
-    value.tx_start == 0 && value.data_size == 0 && value.data_root != [0; 32]
+    value.tx_start == 0 && value.data_size == 0 && value.data_commitment != ABSENT_DATA_COMMITMENT
 }
 
 pub(super) fn same_identity(left: &PlacementRecord, right: &PlacementRecord) -> bool {
@@ -300,14 +302,14 @@ pub(super) fn same_identity(left: &PlacementRecord, right: &PlacementRecord) -> 
         && left.ledger == right.ledger
         && left.block_height == right.block_height
         && left.tx_index == right.tx_index
-        && left.data_root != [0; 32]
+        && left.data_commitment != ABSENT_DATA_COMMITMENT
 }
 
 /// Split, replace, and merge so `[start, end]` has `next`.
 ///
 /// `None` removes coverage. Fragments keep the parent record. Adjacent rows
-/// merge when every identity field matches. An all-zero data root does not
-/// merge: the caller did not name a placement.
+/// merge when every identity field matches. An all-zero data commitment does
+/// not merge: the caller did not name a placement.
 pub(super) fn plan_placement(
     existing: &[PlacementSpan],
     start: u32,
@@ -508,6 +510,29 @@ mod tests {
         let (_delete, put) = plan_placement(&[left], 5, 9, Some(placed(0, 2, 10)));
         assert_eq!(put.len(), 1);
         assert_eq!(put[0].start, 5);
+    }
+
+    #[test]
+    fn a_zero_root_is_a_real_placement_identity() {
+        let mut value = placed(4, 1, 0);
+        value.data_root = [0; 32];
+        assert!(awaits_info(&value));
+
+        value.data_size = 32;
+        let left = PlacementSpan { start: 0, value };
+        let (delete, put) = plan_placement(&[left], 5, 9, Some(value));
+        assert!(delete.is_empty());
+        assert_eq!(put.len(), 1);
+        assert_eq!(put[0].start, 0);
+        assert_eq!(put[0].value.end, 9);
+    }
+
+    #[test]
+    fn a_zero_commitment_marks_an_absent_identity() {
+        let mut value = placed(4, 1, 0);
+        value.data_commitment = ABSENT_DATA_COMMITMENT;
+        assert!(!awaits_info(&value));
+        assert!(!same_identity(&value, &value));
     }
 
     #[test]
