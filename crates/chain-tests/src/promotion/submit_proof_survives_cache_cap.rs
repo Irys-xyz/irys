@@ -4,10 +4,12 @@ use alloy_genesis::GenesisAccount;
 use irys_chain::IrysNodeCtx;
 use irys_database::DatabaseProvider;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDupCursorExt as _};
+use irys_database::db_cache::CachedDataRoot;
 use irys_database::db_cache::CachedIngressChunkRootKey;
 use irys_database::metadata::MetadataKey;
 use irys_database::tables::{
-    CacheMetadata, CachedChunksIndex, CachedIngressChunkRoots, CompactCachedIngressProof,
+    CacheMetadata, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
+    CompactCachedIngressProof,
 };
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
@@ -228,6 +230,27 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     let current = local_proof(&db, tx.header.id, local_address)?.expect("reanchored proof");
     node.stop_mining();
     let stopped = node.stop().await;
+    let resume_cursor = (data_commitment, tx.header.id);
+    let mut preceding = data_commitment.0.0;
+    let earlier_roots = (0..256)
+        .map(|_| {
+            let decremented = preceding.iter_mut().rev().any(|byte| {
+                if *byte == 0 {
+                    *byte = 0xff;
+                    false
+                } else {
+                    *byte -= 1;
+                    true
+                }
+            });
+            assert!(decremented, "fixture commitment must have 256 predecessors");
+            DataCommitment(H256(preceding))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        earlier_roots.iter().all(|root| *root < data_commitment),
+        "budget-consuming roots must sort before the resumed root"
+    );
     let deleted = db.update_cache_eyre(|cache_tx| {
         let deleted =
             irys_database::delete_ingress_proof_if_unchanged(cache_tx, tx.header.id, current)?;
@@ -238,41 +261,46 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
             },
             None,
         )?;
-        cache_tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0xff; 64])?;
+        for root in &earlier_roots {
+            cache_tx.put::<CachedDataRoots>(
+                *root,
+                CachedDataRoot {
+                    data_size: 32,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let mut cursor_bytes = resume_cursor.0.0.0.to_vec();
+        cursor_bytes.extend_from_slice(resume_cursor.1.0.as_slice());
+        cache_tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, cursor_bytes)?;
         Ok(deleted)
     })?;
     assert!(deleted);
     assert!(local_proof(&db, tx.header.id, local_address)?.is_none());
-    let sentinel_cursor = (
-        DataCommitment(H256::repeat_byte(0xff)),
-        H256::repeat_byte(0xff),
-    );
-    assert_eq!(sweep_cursor(&db)?, Some(sentinel_cursor));
+    assert_eq!(sweep_cursor(&db)?, Some(resume_cursor));
     drop(db);
     let node = stopped.start().await;
     let db = node.node_ctx.db.clone();
     node.stop_mining();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    // The proof is committed before the tick persists its cursor, so wait for both.
-    let restored = loop {
-        if local_proof(&db, tx.header.id, local_address)?.is_some()
-            && sweep_cursor(&db)?.is_some_and(|cursor| cursor != sentinel_cursor)
-        {
-            break true;
+    // A fresh scan spends its 256-root page budget before reaching the target.
+    // A resumed scan visits the target first and commits its proof before
+    // persisting the advanced cursor.
+    let advanced_cursor = loop {
+        let cursor = sweep_cursor(&db)?;
+        if cursor != Some(resume_cursor) {
+            break cursor;
         }
         if tokio::time::Instant::now() >= deadline {
-            break false;
+            eyre::bail!("the background sweep did not advance the persisted cursor");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert!(
-        restored,
-        "the background sweep did not regenerate the missing local proof"
-    );
-    let wrapped_cursor = sweep_cursor(&db)?.expect("sweep persists its wrapped cursor");
+    assert!(local_proof(&db, tx.header.id, local_address)?.is_some());
     assert_ne!(
-        wrapped_cursor, sentinel_cursor,
-        "the restarted sweep must consume the persisted cursor and wrap"
+        advanced_cursor,
+        Some(resume_cursor),
+        "the restarted sweep must consume the persisted interior cursor"
     );
     let restored_proof = local_proof(&db, tx.header.id, local_address)?
         .expect("restored local proof")

@@ -251,10 +251,24 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
 
     // The complete transactions keep their whole proofs, while V2 also caches
     // the widest contiguous range for the transaction whose final chunk is missing.
-    let ingress_proofs = db
-        .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
-        .unwrap()
-        .unwrap();
+    let partial_tx_id = txs[1].header.id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ingress_proofs = loop {
+        let proofs = db
+            .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
+            .map_err(|error| eyre::eyre!("cache view failed: {error}"))?
+            .map_err(|error| eyre::eyre!("ingress proof walk failed: {error}"))?;
+        if proofs.iter().any(|(tx_id, cached)| {
+            *tx_id == partial_tx_id
+                && (cached.0.proof.chunk_start, cached.0.proof.chunk_end) == (0, 2)
+        }) {
+            break proofs;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eyre::bail!("periodic proof sweep did not create range (0, 2) for tx {partial_tx_id}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let proof_ranges = ingress_proofs
         .iter()
         .map(|(_, cached)| {

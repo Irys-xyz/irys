@@ -419,7 +419,13 @@ async fn wait_for_required_coverage(
         let coverage = status
             .coverage
             .expect("a canonical Submit transaction reports coverage");
-        if coverage.lowest_chunk_coverage >= coverage.required {
+        let assigned_slots_ready = coverage.assignees_required == 0
+            || (!coverage.assigned_slots.is_empty()
+                && coverage.assigned_slots.iter().all(|slot| {
+                    let required = coverage.assignees_required.min(slot.assignees.len() as u64);
+                    slot.proofs.len() as u64 >= required
+                }));
+        if coverage.lowest_chunk_coverage >= coverage.required && assigned_slots_ready {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -853,7 +859,7 @@ async fn heavy_multi_slot_tx_promotes_with_assignee_proofs() -> eyre::Result<()>
 }
 
 #[test_log::test(tokio::test)]
-async fn heavy_two_placements_promote_with_one_assignee_proof() -> eyre::Result<()> {
+async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result<()> {
     let network = AssigneeProofNetwork::start(1, 1, 1).await?;
     let partition_chunks = network
         .genesis_node

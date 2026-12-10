@@ -1750,15 +1750,17 @@ impl IrysNodeTest<IrysNodeCtx> {
         num_proofs: usize,
     ) -> eyre::Result<()> {
         let seconds = coverage_adjusted_timeout(seconds);
+        let deadline = Instant::now() + Duration::from_secs(seconds as u64);
         tracing::info!(
             "waiting up to {} seconds for unconfirmed_promotions: {:?}",
             seconds,
             unconfirmed_promotions
         );
-        let mut last_have = 0_usize;
-        let mut last_header_found = false;
+        let mut last_have: usize;
+        let mut last_header_found: bool;
+        let mut last_request_error: Option<(H256, String)> = None;
         let api_client = self.get_api_client();
-        for _ in 1..=seconds {
+        'wait: loop {
             // Do we have any unconfirmed promotions?
             if unconfirmed_promotions.is_empty() {
                 // if not return as we are done
@@ -1804,9 +1806,26 @@ impl IrysNodeTest<IrysNodeCtx> {
                 last_header_found = true;
                 let data_commitment =
                     tx_header.data_commitment(&self.node_ctx.config.data_tree_geometry());
-                let status = api_client
-                    .get_ingress_status(self.get_peer_addr(), to_check[idx])
-                    .await?;
+                let tx_id = to_check[idx];
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break 'wait;
+                };
+                let status = match tokio::time::timeout(
+                    remaining,
+                    api_client.get_ingress_status(self.get_peer_addr(), tx_id),
+                )
+                .await
+                {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(error)) => {
+                        last_request_error = Some((tx_id, error.to_string()));
+                        continue;
+                    }
+                    Err(error) => {
+                        last_request_error = Some((tx_id, error.to_string()));
+                        break 'wait;
+                    }
+                };
                 let n = status
                     .as_ref()
                     .and_then(|status| status.coverage.as_ref())
@@ -1845,7 +1864,10 @@ impl IrysNodeTest<IrysNodeCtx> {
             if mine_blocks {
                 self.mine_block().await?;
             }
-            sleep(Duration::from_secs(1)).await;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            sleep(Duration::from_secs(1).min(remaining)).await;
 
             if last_have == 0 && !last_header_found {
                 tracing::debug!(
@@ -1855,8 +1877,12 @@ impl IrysNodeTest<IrysNodeCtx> {
             }
         }
 
+        let last_error = last_request_error.map_or_else(
+            || "none".to_string(),
+            |(tx_id, error)| format!("tx {tx_id}: {error}"),
+        );
         Err(eyre::eyre!(
-            "Failed waiting for {num_proofs} ingress proof coverage (have {last_have}, header_found={last_header_found}). Waited {seconds} seconds"
+            "Failed waiting for {num_proofs} ingress proof coverage (have {last_have}, header_found={last_header_found}, pending_tx_ids={unconfirmed_promotions:?}, last_request_error={last_error}). Waited {seconds} seconds"
         ))
     }
 
