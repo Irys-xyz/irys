@@ -2341,12 +2341,11 @@ fn store_ingress_proof_for_address_checked(
             continue;
         }
 
+        let new_anchor_is_past_margin = new_anchor_height.is_some_and(|new_height| {
+            stored_anchor_height
+                .is_some_and(|old_height| new_height > old_height.saturating_add(reanchor_margin))
+        });
         if ranges_equal {
-            let new_anchor_is_past_margin = new_anchor_height.is_some_and(|new_height| {
-                stored_anchor_height.is_some_and(|old_height| {
-                    new_height > old_height.saturating_add(reanchor_margin)
-                })
-            });
             if new_anchor_is_past_margin {
                 replace[index] = true;
             } else {
@@ -2355,16 +2354,24 @@ fn store_ingress_proof_for_address_checked(
             continue;
         }
 
-        // Equal ranges were handled above, so a containing proof here is
-        // strictly wider. Its anchor may be the same height: a node signs a
-        // wider run as more chunks of a tx arrive within one block. Ranges only
-        // grow, so replacements per height stay bounded by the chunk count.
+        // A strictly wider containing proof must double the stored length within a
+        // re-anchor window. This bounds accepted replacements logarithmically instead
+        // of permitting one replacement per added chunk.
         let new_contains_old = ingress_proof.chunk_start <= old.chunk_start
             && ingress_proof.chunk_end >= old.chunk_end;
         let new_anchor_not_older = new_anchor_height
             .zip(stored_anchor_height)
             .is_some_and(|(new_height, old_height)| new_height >= old_height);
-        if new_contains_old && new_anchor_not_older {
+        let new_range_at_least_doubles = new_contains_old && {
+            let new_range_len =
+                u64::from(ingress_proof.chunk_end) - u64::from(ingress_proof.chunk_start);
+            let old_range_len = u64::from(old.chunk_end) - u64::from(old.chunk_start);
+            new_range_len >= old_range_len * 2
+        };
+        if new_contains_old
+            && new_anchor_not_older
+            && (new_anchor_is_past_margin || new_range_at_least_doubles)
+        {
             replace[index] = true;
         } else {
             return Ok(StoreOutcome::DroppedAsDuplicate);
@@ -3893,6 +3900,109 @@ mod tests {
             let stored = stored_proofs(&db, data_commitment, address)?;
             assert_eq!(stored.len(), 1);
             assert_eq!(stored[0].proof, containing);
+            Ok(())
+        }
+
+        #[test]
+        fn same_anchor_widening_without_doubling_is_dropped() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let original = proof(0, 4, 1);
+            let wider = proof(0, 5, 1);
+            store(&db, &original, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(&db, &wider, address, Some(100), &[(original.anchor, 100)],)?,
+                StoreOutcome::DroppedAsDuplicate
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, original);
+            Ok(())
+        }
+
+        #[test]
+        fn same_anchor_widening_that_doubles_replaces() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let original = proof(0, 4, 1);
+            let wider = proof(0, 8, 1);
+            store(&db, &original, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(&db, &wider, address, Some(100), &[(original.anchor, 100)],)?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, wider);
+            Ok(())
+        }
+
+        #[test]
+        fn widening_without_doubling_replaces_past_reanchor_margin() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let original = proof(0, 4, 1);
+            let wider = proof(0, 5, 2);
+            store(&db, &original, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(&db, &wider, address, Some(111), &[(original.anchor, 100)],)?,
+                StoreOutcome::Replaced
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, wider);
+            Ok(())
+        }
+
+        #[test]
+        fn widening_without_doubling_is_dropped_within_reanchor_margin() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let original = proof(0, 4, 1);
+            let wider = proof(0, 5, 2);
+            store(&db, &original, address, Some(100), &[])?;
+
+            assert_eq!(
+                store(&db, &wider, address, Some(101), &[(original.anchor, 100)],)?,
+                StoreOutcome::DroppedAsDuplicate
+            );
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].proof, original);
+            Ok(())
+        }
+
+        #[test]
+        fn same_anchor_widening_sequence_is_logarithmically_bounded() -> eyre::Result<()> {
+            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let address = IrysAddress::random();
+            let anchor = H256::repeat_byte(1);
+            let anchor_heights = [(anchor, 100)];
+            let mut stored_ends = Vec::new();
+            let mut replacements = 0;
+
+            for chunk_end in 1..=64 {
+                let candidate = proof(0, chunk_end, 1);
+                let outcome = store(&db, &candidate, address, Some(100), &anchor_heights)?;
+                if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
+                    stored_ends.push(chunk_end);
+                }
+                if outcome == StoreOutcome::Replaced {
+                    replacements += 1;
+                }
+            }
+
+            assert_eq!(stored_ends, [1, 2, 4, 8, 16, 32, 64]);
+            assert_eq!(replacements, 6);
+            let stored = stored_proofs(&db, data_commitment, address)?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(
+                (stored[0].proof.chunk_start, stored[0].proof.chunk_end),
+                (0, 64)
+            );
             Ok(())
         }
 
