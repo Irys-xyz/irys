@@ -362,9 +362,67 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             Ok(())
         })?;
 
+        let control_chunks: Vec<[u8; 32]> = vec![[13; 32], [23; 32], [33; 32]];
+        let control_data = control_chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter())
+            .copied()
+            .collect::<Vec<_>>();
+        let control_tx = genesis_signer.create_publish_transaction(
+            control_data,
+            anchor,
+            price_info.perm_fee.into(),
+            price_info.term_fee.into(),
+        )?;
+        let control_tx = genesis_signer.sign_transaction(control_tx)?;
+        let control_txid = control_tx.header.id;
+        genesis_node.post_data_tx_raw(&control_tx.header).await;
+        genesis_node
+            .wait_for_mempool(control_txid, seconds_to_wait)
+            .await?;
+        let control_proof = generate_ingress_proof(
+            &genesis_signer,
+            control_txid,
+            control_tx.header.data_tree_root,
+            control_tx.header.data_size,
+            0,
+            config
+                .consensus_config()
+                .data_tree_geometry()?
+                .chunk_count(control_tx.header.data_size)?,
+            control_chunks.iter().copied().map(Ok),
+            config.consensus_config().chain_id,
+            anchor,
+        )?;
+        genesis_node.node_ctx.db.update_cache_eyre(|db_tx| {
+            irys_database::store_ingress_proof_checked(
+                db_tx,
+                &control_proof,
+                &genesis_signer,
+                &config.consensus_config().data_tree_geometry()?,
+                Some(u64::MAX),
+                0,
+                0,
+                |_| Ok(Some(0)),
+            )
+        })?;
+
+        let _ = irys_actors::tx_selector::take_publish_header_lookup_batches();
         let selected = select_best_txs_in_task(&genesis_node)
             .await?
             .expect("orphan proof must not panic selection")?;
+        let lookup_ids = irys_actors::tx_selector::take_publish_header_lookup_batches()
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            lookup_ids.contains(&control_txid),
+            "header lookup must include the valid CachedDataRoot tenant"
+        );
+        assert!(
+            !lookup_ids.contains(&stale_txid),
+            "header lookup must exclude the orphan proof transaction"
+        );
         assert!(selected.publish_tx.txs.iter().all(|tx| tx.id != stale_txid));
     }
 

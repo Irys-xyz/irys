@@ -102,7 +102,11 @@ async fn external_api() -> eyre::Result<()> {
     );
     let tx_id = recv_tx.id;
 
-    // now we wait for an ingress proof to be generated for this tx (automatic once all chunks have been uploaded)
+    node.mine_block().await?;
+    node.wait_for_block_containing_tx(tx_id, irys_types::DataLedger::Submit, 20)
+        .await?;
+
+    // Proof generation starts after the Submit transaction is canonical.
     let ingress_proof = loop {
         // don't reuse the tx! it has read isolation (won't see anything committed after it's creation)
         let result = node

@@ -1796,6 +1796,7 @@ impl IrysNodeTest<IrysNodeCtx> {
 
             // Track which txids have met the required number of proofs
             let mut to_remove: HashSet<H256> = HashSet::new();
+            let mut request_timed_out = false;
             last_have = 0;
             last_header_found = false;
 
@@ -1808,7 +1809,8 @@ impl IrysNodeTest<IrysNodeCtx> {
                     tx_header.data_commitment(&self.node_ctx.config.data_tree_geometry());
                 let tx_id = to_check[idx];
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break 'wait;
+                    request_timed_out = true;
+                    break;
                 };
                 let status = match tokio::time::timeout(
                     remaining,
@@ -1823,7 +1825,8 @@ impl IrysNodeTest<IrysNodeCtx> {
                     }
                     Err(error) => {
                         last_request_error = Some((tx_id, error.to_string()));
-                        break 'wait;
+                        request_timed_out = true;
+                        break;
                     }
                 };
                 let n = status
@@ -1856,10 +1859,13 @@ impl IrysNodeTest<IrysNodeCtx> {
 
             // Remove satisfied txids and early-exit if none remain
             if !to_remove.is_empty() {
-                unconfirmed_promotions.retain(|id| !to_remove.contains(id));
+                remove_satisfied_ingress_waits(&mut unconfirmed_promotions, &to_remove);
             }
             if unconfirmed_promotions.is_empty() {
                 return Ok(());
+            }
+            if request_timed_out {
+                break 'wait;
             }
             if mine_blocks {
                 self.mine_block().await?;
@@ -3747,14 +3753,13 @@ impl IrysNodeTest<IrysNodeCtx> {
         Ok(price_info)
     }
 
-    pub async fn ingest_ingress_proof(&self, ingress_proof: IngressProof) -> eyre::Result<()> {
+    pub async fn ingest_ingress_proof(&self, ingress_proof: IngressProof) -> eyre::Result<bool> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         self.node_ctx.service_senders.chunk_ingress.send_traced(
             irys_actors::ChunkIngressMessage::IngestIngressProof(ingress_proof, oneshot_tx),
         )?;
 
-        oneshot_rx.await??;
-        Ok(())
+        Ok(oneshot_rx.await??)
     }
 
     pub async fn post_commitment_tx_raw_without_gossip(
@@ -4233,6 +4238,10 @@ fn ingress_status_satisfies_wait(
                     >= required_coverage
             })
     })
+}
+
+fn remove_satisfied_ingress_waits(pending: &mut Vec<H256>, satisfied: &HashSet<H256>) {
+    pending.retain(|tx_id| !satisfied.contains(tx_id));
 }
 
 pub async fn solution_context(node_ctx: &IrysNodeCtx) -> Result<SolutionContext, eyre::Error> {
@@ -5021,7 +5030,21 @@ pub fn build_sealed_block(
 
 #[cfg(test)]
 mod time_mode_tests {
-    use super::{TimeMode, ingress_status_satisfies_wait, resolve_time_mode};
+    use super::{
+        TimeMode, ingress_status_satisfies_wait, remove_satisfied_ingress_waits, resolve_time_mode,
+    };
+    use std::collections::HashSet;
+
+    #[test]
+    fn completed_ingress_wait_is_removed_before_timeout_report() {
+        let completed = irys_types::H256::repeat_byte(1);
+        let timed_out = irys_types::H256::repeat_byte(2);
+        let mut pending = vec![completed, timed_out];
+
+        remove_satisfied_ingress_waits(&mut pending, &HashSet::from([completed]));
+
+        assert_eq!(pending, vec![timed_out]);
+    }
 
     #[test]
     fn promoted_status_satisfies_an_ingress_proof_wait() {

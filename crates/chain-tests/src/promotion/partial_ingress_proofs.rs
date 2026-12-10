@@ -1387,7 +1387,10 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         )?;
         common_proofs.insert((proof_signer.address(), proof.chunk_start, proof.chunk_end));
         common_proof_ids_and_anchors.insert((proof.id(), proof.anchor));
-        network.genesis_node.ingest_ingress_proof(proof).await?;
+        assert!(
+            network.genesis_node.ingest_ingress_proof(proof).await?,
+            "common-ancestor proof must reach a final outcome"
+        );
     }
     let old_proofs_by_slot = wait_for_cached_containing_assignee_proofs(
         &network,
@@ -1623,6 +1626,21 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         1,
         false,
     )?;
+    let pre_reorg_proof_ids = pre_reorg_proofs
+        .iter()
+        .map(|(proof_id, _)| *proof_id)
+        .collect::<BTreeSet<_>>();
+    let published_proof_ids = promotion_block.data_ledgers[DataLedger::Publish]
+        .proofs
+        .as_ref()
+        .expect("the promotion block carries ingress proofs")
+        .iter()
+        .map(irys_types::IngressProof::id)
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !published_proof_ids.is_disjoint(&pre_reorg_proof_ids),
+        "the moved placement must publish a proof that existed before the reorg: published={published_proof_ids:?}, pre_reorg={pre_reorg_proof_ids:?}"
+    );
 
     network.stop().await;
     Ok(())

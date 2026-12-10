@@ -68,7 +68,8 @@ async fn block_confirmed_submit_wakes_a_parked_ingress_proof() -> eyre::Result<(
         anchor,
     )?;
 
-    peer.ingest_ingress_proof(proof.clone()).await?;
+    let final_outcome = peer.ingest_ingress_proof(proof.clone()).await?;
+    assert!(!final_outcome, "proof waits for its Submit transaction");
     let stored_before = peer
         .node_ctx
         .db

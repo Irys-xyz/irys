@@ -36,6 +36,19 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, instrument, trace, warn};
 
+#[cfg(feature = "test-utils")]
+static PUBLISH_HEADER_LOOKUP_BATCHES: std::sync::Mutex<Vec<Vec<IrysTransactionId>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "test-utils")]
+pub fn take_publish_header_lookup_batches() -> Vec<Vec<IrysTransactionId>> {
+    std::mem::take(
+        &mut *PUBLISH_HEADER_LOOKUP_BATCHES
+            .lock()
+            .expect("publish header lookup observer lock poisoned"),
+    )
+}
+
 /// Errors from mempool transaction selection and bundling.
 #[derive(Debug, thiserror::Error)]
 pub enum TxSelectorError {
@@ -1049,6 +1062,11 @@ async fn get_publish_txs_and_proofs(
         //       db as publishing can happen to a tx that is no longer in the mempool
         // TODO: improve this
         let publish_txids_for_lookup = publish_txids.clone();
+        #[cfg(feature = "test-utils")]
+        PUBLISH_HEADER_LOOKUP_BATCHES
+            .lock()
+            .expect("publish header lookup observer lock poisoned")
+            .push(publish_txids.clone());
         let TxLookupResult {
             found: mut tx_headers,
             missing,

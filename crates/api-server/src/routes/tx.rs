@@ -355,7 +355,9 @@ pub struct IngressStatus {
     pub proofs: Option<IngressProofCounts>,
     /// Null once promoted.
     pub requirements: Option<IngressProofPair>,
-    /// Null once promoted. Otherwise `max(0, requirement - eligible)` for each gate.
+    /// Null once promoted. `total` is the deficit at the least-covered chunk.
+    /// `assigned` is the largest assignee deficit across touched slots. If placement
+    /// is unknown, `assigned` is the configured assignee requirement.
     pub remaining: Option<IngressProofPair>,
     /// Null once promoted. Otherwise true when a valid promotion proof set exists.
     pub proof_requirements_met: Option<bool>,

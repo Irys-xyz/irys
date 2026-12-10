@@ -3,7 +3,9 @@ use alloy_core::primitives::U256;
 use alloy_genesis::GenesisAccount;
 use irys_chain::IrysNodeCtx;
 use irys_database::DatabaseProvider;
-use irys_database::db::{DatabaseProviderCacheExt as _, IrysDupCursorExt as _};
+use irys_database::db::{
+    DatabaseProviderCacheExt as _, DatabaseProviderTestExt as _, IrysDupCursorExt as _,
+};
 use irys_database::db_cache::CachedDataRoot;
 use irys_database::db_cache::CachedIngressChunkRootKey;
 use irys_database::metadata::MetadataKey;
@@ -229,7 +231,11 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     // The module-backed sweep must not depend on either cache representation.
     let current = local_proof(&db, tx.header.id, local_address)?.expect("reanchored proof");
     node.stop_mining();
+    let consensus_path = node.cfg.irys_consensus_data_dir();
+    let cache_path = node.cfg.irys_cache_data_dir();
+    drop(db);
     let stopped = node.stop().await;
+    let db = DatabaseProvider::for_testing(&consensus_path, &cache_path)?;
     let resume_cursor = (data_commitment, tx.header.id);
     let mut preceding = data_commitment.0.0;
     let earlier_roots = (0..256)
@@ -346,7 +352,10 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
         node.node_ctx.config.consensus.chain_id,
         node.get_anchor().await?,
     )?;
-    node.ingest_ingress_proof(remote_proof).await?;
+    assert!(
+        node.ingest_ingress_proof(remote_proof).await?,
+        "remote proof must reach a final outcome"
+    );
     node.wait_for_multiple_ingress_proofs_no_mining(vec![tx.header.id], 2, 20)
         .await?;
     let mut promoted = false;

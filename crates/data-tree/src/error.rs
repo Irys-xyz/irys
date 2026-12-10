@@ -132,7 +132,8 @@ pub enum BuildError {
     WrongChunkCount {
         /// Number of chunks in the fixed range.
         expected: u32,
-        /// Number of attempted pushes.
+        /// Number of accepted chunks. An excess push reports this number plus one.
+        /// A rejected push does not change it.
         actual: u32,
     },
     /// `finish` with no chunks. `data_size` must be at least 1.

@@ -4014,8 +4014,9 @@ mod tests {
                     cache_tx.put::<CachedChunksIndex>(data_commitment, updated)?;
                 }
                 if let Some(signer) = local_proof_signer {
-                    let ingress_proof =
+                    let mut ingress_proof =
                         test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+                    ingress_proof.tx_id = tx_header.id;
                     store_test_ingress_proof(
                         cache_tx,
                         &ingress_proof,

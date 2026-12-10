@@ -1513,9 +1513,8 @@ mod data_tx_lookup_tests {
         genesis.cumulative_diff = U256::from(0);
         genesis.test_sign();
 
-        // Build a promotion block carrying a signed Publish tx with a valid ingress proof,
-        // and set height = 2 so both validators pass the publish-proof loop and reach
-        // the exact same downstream InvalidBlockHeight verdict.
+        // Build a height-correct promotion block with a signed Publish transaction
+        // and a valid ingress proof.
         let signer = IrysSigner::random_signer(&config.consensus);
         let data = vec![7_u8; 256];
         let unsigned_tx = signer.create_publish_transaction(
@@ -1542,7 +1541,7 @@ mod data_tx_lookup_tests {
         )?;
 
         let mut header = IrysBlockHeader::new_mock_header();
-        header.height = 2;
+        header.height = 1;
         header.previous_block_hash = genesis.block_hash;
         header.data_ledgers = vec![
             DataTransactionLedger {
@@ -1640,20 +1639,24 @@ mod data_tx_lookup_tests {
         assert!(
             matches!(
                 verdict_with_cdr,
-                Err(BlockDiscoveryError::InvalidBlockHeight {
-                    expected: 1,
-                    got: 2
-                })
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::PreviousCumulativeDifficultyMismatch {
+                        expected,
+                        got
+                    }
+                )) if expected == U256::from(0) && got == U256::from(4000)
             ),
             "validator with local CachedDataRoot must not reject on local cache state; got {verdict_with_cdr:?}"
         );
         assert!(
             matches!(
                 verdict_without_cdr,
-                Err(BlockDiscoveryError::InvalidBlockHeight {
-                    expected: 1,
-                    got: 2
-                })
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::PreviousCumulativeDifficultyMismatch {
+                        expected,
+                        got
+                    }
+                )) if expected == U256::from(0) && got == U256::from(4000)
             ),
             "validator without CachedDataRoot must reach the same verdict; got {verdict_without_cdr:?}"
         );

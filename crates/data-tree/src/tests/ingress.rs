@@ -659,37 +659,9 @@ fn one_chunk_ingress_path_contains_the_witness() {
 }
 
 fn assert_chunk_fails(fixture: &OpeningFixture, mutate: impl FnOnce(&mut ChunkAttempt)) {
-    let chunk_index = 2;
-    let mut attempt = ChunkAttempt {
-        geometry: fixture.geometry,
-        commitment: fixture.commitment,
-        data_size: fixture.data_size,
-        ingress_root: fixture.ingress_root,
-        signer: SIGNER,
-        chunk_start: fixture.chunk_start,
-        chunk_end: fixture.chunk_end,
-        chunk_index,
-        bytes: fixture.chunks[usize::try_from(chunk_index).unwrap()].clone(),
-        data_path: fixture.tree.chunk_proof(chunk_index).unwrap(),
-        ingress_path: fixture.ingress_chunk_path(chunk_index),
-    };
+    let mut attempt = chunk_attempt(fixture, 2);
     mutate(&mut attempt);
-    assert!(
-        verify_ingress_chunk(
-            &attempt.geometry,
-            &attempt.commitment,
-            attempt.data_size,
-            &attempt.ingress_root,
-            &attempt.signer,
-            attempt.chunk_start,
-            attempt.chunk_end,
-            attempt.chunk_index,
-            &attempt.bytes,
-            &attempt.data_path,
-            &attempt.ingress_path,
-        )
-        .is_err()
-    );
+    assert!(chunk_result(&attempt).is_err());
 }
 
 struct ChunkAttempt {
@@ -1488,13 +1460,14 @@ fn segment_opening_rejects_exact_negative_cases() {
         Err(VerifyError::CommitmentMismatch)
     );
 
-    for mut path in [data_path.clone(), ingress_path.clone()] {
-        path.push(0);
-        let (bad_data, bad_ingress) = if path.len() == data_path.len() + 1 {
-            (&path[..], &ingress_path[..])
+    for corrupt_ingress_path in [false, true] {
+        let mut bad_data = data_path.clone();
+        let mut bad_ingress = ingress_path.clone();
+        if corrupt_ingress_path {
+            bad_ingress.push(0);
         } else {
-            (&data_path[..], &path[..])
-        };
+            bad_data.push(0);
+        }
         assert!(matches!(
             check(
                 &SIGNER,
@@ -1505,8 +1478,8 @@ fn segment_opening_rejects_exact_negative_cases() {
                 2,
                 0,
                 segment,
-                bad_data,
-                bad_ingress,
+                &bad_data,
+                &bad_ingress,
             ),
             Err(VerifyError::InvalidProofLength { actual, .. }) if actual % HASH_SIZE == 1
         ));

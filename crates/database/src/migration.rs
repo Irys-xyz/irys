@@ -2307,7 +2307,7 @@ mod tests {
         Ok(())
     }
 
-    fn assert_v5_to_v6_crash_recovery(
+    fn assert_restart_with_v5_consensus_and_v6_cache(
         entry_cache_version: Option<DatabaseVersion>,
     ) -> eyre::Result<()> {
         use crate::db::IrysDatabaseExt as _;
@@ -2364,7 +2364,23 @@ mod tests {
             Ok(())
         })?;
 
-        super::v5_to_v6::migrate(&consensus, &cache, entry_cache_version.map(u32::from))?;
+        cache.update_eyre(|tx| {
+            if entry_cache_version.is_none_or(|version| version < DatabaseVersion::V5) {
+                super::v4_to_v5::clear_data_cache_tables(tx)?;
+            }
+            super::v5_to_v6::clear_ingress_cache_tables(tx)?;
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+            Ok(())
+        })?;
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V5 as u32)
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::V6 as u32)
+        );
+
         crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
 
         assert_eq!(
@@ -2385,13 +2401,13 @@ mod tests {
     }
 
     #[test]
-    fn v5_to_v6_crash_recovery_clears_unstamped_data_cache() -> eyre::Result<()> {
-        assert_v5_to_v6_crash_recovery(None)
+    fn restart_with_v5_consensus_and_v6_cache_clears_unstamped_data_cache() -> eyre::Result<()> {
+        assert_restart_with_v5_consensus_and_v6_cache(None)
     }
 
     #[test]
-    fn v5_to_v6_crash_recovery_clears_v4_data_cache() -> eyre::Result<()> {
-        assert_v5_to_v6_crash_recovery(Some(DatabaseVersion::V4))
+    fn restart_with_v5_consensus_and_v6_cache_clears_v4_data_cache() -> eyre::Result<()> {
+        assert_restart_with_v5_consensus_and_v6_cache(Some(DatabaseVersion::V4))
     }
 
     #[test]
