@@ -822,6 +822,9 @@ pub fn coverage_rewards(
     let remainder = pool
         .checked_sub(allocated)
         .ok_or_else(|| eyre::eyre!("ingress reward allocation exceeds the pool"))?;
+    // The remainder is less than one base unit per credited proof. It goes to the
+    // first credited proof in list order (chunk_start, signer) on purpose: a fixed
+    // rule that producer and validators derive the same way.
     let first_credited = credited_bytes
         .iter()
         .position(|&bytes| bytes > 0)
