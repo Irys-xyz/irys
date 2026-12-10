@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796921353015,
+  "lastUpdate": 1796942195828,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26395,6 +26395,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000092,
             "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "927e3e882e9480de7b297f37a4519e60262ef312",
+          "message": "test(consensus): cover the producer drop and pin the PoA paths error class (#1905)\n\n- create_poa_data_drops_non_canonical_poa: runs create_poa_data on a\n  stub strategy; keeps the three honest forms, drops the others.\n- prevalidate test asserts ErrorClass::Consensus; own-block test has a\n  PoAPathsNotCanonical case (local fault).\n- Docs: block_header_fields_are_canonical also covers unchecked fields,\n  and runs first in prevalidate_block (gossip checks the signature first).",
+          "timestamp": "2026-12-10T22:22:29Z",
+          "tree_id": "63916258c9ef03e037304f5a22cd926208667de4",
+          "url": "https://github.com/Irys-xyz/irys/commit/927e3e882e9480de7b297f37a4519e60262ef312"
+        },
+        "date": 1796942194344,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011226,
+            "range": "± 0.000678",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.113239,
+            "range": "± 0.003797",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.186881,
+            "range": "± 0.052599",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 8.219432,
+            "range": "± 0.532401",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.074744,
+            "range": "± 0.004307",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 731.867217,
+            "range": "± 9.14711",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 850.788117,
+            "range": "± 2.993826",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.089921,
+            "range": "± 0.000418",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 903.757849,
+            "range": "± 5.837186",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1201.709166,
+            "range": "± 133.926252",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026398,
+            "range": "± 0.000857",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.040704,
+            "range": "± 0.503039",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.894744,
+            "range": "± 0.865964",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000001",
             "unit": "ms/iter"
           }
         ]
