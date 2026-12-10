@@ -1596,6 +1596,9 @@ impl IngressProofReadinessContext {
 
             let mut complete_units = Vec::new();
             for &(chunk_start, chunk_end) in &assigned_units {
+                #[cfg(test)]
+                self.ingress_proof_generation_state
+                    .record_assigned_range_check();
                 let held = match held_upload_intervals(
                     &self.irys_db,
                     &live_submit_modules,
@@ -3834,6 +3837,47 @@ mod tests {
                 .await
                 .contains(&chunk.chunk_key(&irys_types::data_tree::Geometry::TESTING)),
             "a chunk stored from its placement is not remembered"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetched_chunk_with_a_bad_data_path_is_rejected_and_leaves_entropy() -> eyre::Result<()>
+    {
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-fetched-bad-data-path")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let mut chunk = UnpackedChunk {
+            data_tree_root: DataTreeRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        chunk.data_path.0[0] ^= 1;
+
+        let error = inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Fetched,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("a fetched chunk with a bad data path must be rejected");
+
+        assert!(matches!(
+            error,
+            ChunkIngressError::Critical(CriticalChunkIngressError::InvalidProof)
+        ));
+        assert_eq!(
+            storage_module.get_chunk_type(&PartitionChunkOffset::from(1)),
+            Some(irys_domain::ChunkType::Entropy),
+            "the rejected fetched chunk must not overwrite entropy"
         );
         Ok(())
     }
@@ -7622,6 +7666,13 @@ mod tests {
             .collect::<Vec<_>>())
         })?;
         assert_eq!(ranges, vec![(0, 1)]);
+        assert_eq!(
+            inner
+                .ingress_proof_generation_state
+                .assigned_range_check_count(),
+            1,
+            "one readiness check must scan the one assigned range once"
+        );
         Ok(())
     }
 

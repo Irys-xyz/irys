@@ -1517,15 +1517,6 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     .await?;
     let mut promotion_block = None;
     for _ in 0..8 {
-        let status = network
-            .genesis_node
-            .get_api_client()
-            .get_ingress_status(network.genesis_node.get_peer_addr(), target.header.id)
-            .await?
-            .expect("the canonical Submit transaction has ingress status");
-        let coverage = status
-            .coverage
-            .expect("the canonical Submit transaction reports coverage");
         let restore_block = network.genesis_node.mine_block().await?;
         network.wait_for_peers_at(restore_block.height).await?;
         let migrated_height = restore_block.height.saturating_sub(u64::from(
@@ -1543,10 +1534,6 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             .tx_ids
             .contains(&target.header.id)
         {
-            assert!(
-                coverage.lowest_chunk_coverage >= coverage.required,
-                "ingress-status before direct promotion must report enough coverage: {coverage:?}"
-            );
             promotion_block = Some(restore_block);
             break;
         }

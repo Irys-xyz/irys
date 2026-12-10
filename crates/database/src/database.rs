@@ -66,7 +66,7 @@ mod compact_ingress_leaf_tests {
     use irys_types::Base64;
     use irys_types::DataTreeRoot;
     use irys_types::data_tree::Geometry;
-    use irys_types::ingress::{generate_ingress_proof, verify_ingress_proof_range};
+    use irys_types::ingress::{generate_ingress_proof_from_root, verify_ingress_proof_range};
     use irys_types::irys::IrysSigner;
 
     fn open_test_db() -> eyre::Result<(tempfile::TempDir, DatabaseProvider)> {
@@ -282,14 +282,42 @@ mod compact_ingress_leaf_tests {
             Ok(())
         })?;
 
-        let proof = generate_ingress_proof(
+        let ingress_root = db.view_cache_eyre(|tx| {
+            let roots = complete_ingress_chunk_roots_in_range(
+                tx.inner(),
+                data_commitment,
+                signer.address(),
+                chunk_start,
+                chunk_end,
+                data_size,
+                geometry.chunk_size(),
+            )?
+            .expect("the persisted sub-range is complete");
+            let mut builder = irys_data_tree::IngressTreeBuilder::new(
+                geometry,
+                data_commitment.into(),
+                data_size,
+                signer.address().0.0,
+                chunk_start,
+                chunk_end,
+            )?;
+            for (chunk_index, root) in (chunk_start..chunk_end).zip(roots) {
+                builder.push_signer_chunk_root(
+                    root.signer_chunk_root.0.into(),
+                    geometry.chunk_len(data_size, chunk_index)?,
+                )?;
+            }
+            Ok::<_, eyre::Report>(builder.finish()?.into())
+        })?;
+
+        let proof = generate_ingress_proof_from_root(
             &signer,
             H256::random(),
             data_tree_root,
             data_size,
             chunk_start,
             chunk_end,
-            chunks[1..].iter().map(|chunk| Ok(chunk.as_slice())),
+            ingress_root,
             consensus.chain_id,
             H256::repeat_byte(9),
         )?;

@@ -1916,6 +1916,16 @@ async fn wait_for_ledger_requests(fetcher: &MockChunkFetcher, n: usize) {
     panic!("timed out waiting for {n} peer chunk requests");
 }
 
+async fn wait_for_commitment_requests(fetcher: &MockChunkFetcher, n: usize) {
+    for _ in 0..100 {
+        if fetcher.commitment_request_log.read().unwrap().len() >= n {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("timed out waiting for {n} commitment-addressed chunk requests");
+}
+
 #[test_log::test(tokio::test)]
 async fn local_cache_hit_writes_without_a_peer_request() {
     let tmp = TempDirBuilder::new().with_tracing().build();
@@ -3098,6 +3108,26 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
     };
     let signer =
         add_peer_with_assignment(&mut orchestrator, &config, 44, 9044, unrelated_assignment);
+    let covered_offset = PartitionChunkOffset::from(0);
+    insert_pending(&mut orchestrator, covered_offset);
+    orchestrator.ready_offsets.clear();
+
+    assert_eq!(
+        orchestrator.dispatch_chunk_request(covered_offset, signer),
+        DispatchStart::Started
+    );
+    wait_for_commitment_requests(&fetcher, 1).await;
+    assert_eq!(
+        fetcher.commitment_request_log.read().unwrap().as_slice(),
+        &[(
+            data_transaction
+                .header
+                .data_commitment(&config.data_tree_geometry()),
+            0,
+            "127.0.0.1:9044".parse().unwrap(),
+        )]
+    );
+
     let uncovered_offset = PartitionChunkOffset::from(1);
     insert_pending(&mut orchestrator, uncovered_offset);
     orchestrator.ready_offsets.clear();
@@ -3111,7 +3141,7 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
     assert_eq!(request.attempt_count, 0);
     assert!(request.excluded.contains(&signer));
     assert_eq!(orchestrator.ready_offsets.front(), Some(&uncovered_offset));
-    assert!(fetcher.commitment_request_log.read().unwrap().is_empty());
+    assert_eq!(fetcher.commitment_request_log.read().unwrap().len(), 1);
 }
 
 /// `dispatch_next` pops the offset it just put back. Stopping the round is

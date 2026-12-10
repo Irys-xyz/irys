@@ -1112,7 +1112,9 @@ impl RollingHash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingress_proof_coverage::ingress_proof_credit_order_key;
+    use crate::ingress_proof_coverage::{
+        IngressProofGroup, check_group_order, ingress_proof_credit_order_key,
+    };
     use irys_types::ingress::IngressProofV2;
     use irys_types::{BlockHash, CommitmentStatus, CommitmentTransactionV2, CommitmentTypeV1};
     use irys_types::{
@@ -1193,7 +1195,15 @@ mod tests {
         term_fee: U256,
         perm_fee: Option<U256>,
     ) -> DataTransactionHeader {
-        let data = vec![0_u8; 32];
+        create_data_tx_header_with_data(signer, term_fee, perm_fee, vec![0_u8; 32])
+    }
+
+    fn create_data_tx_header_with_data(
+        signer: &IrysSigner,
+        term_fee: U256,
+        perm_fee: Option<U256>,
+        data: Vec<u8>,
+    ) -> DataTransactionHeader {
         let anchor = H256::from([9_u8; 32]);
 
         // Always create with perm_fee for publish ledger (ledger_id = 0)
@@ -1945,23 +1955,26 @@ mod tests {
     }
 
     #[test]
-    fn test_publish_tx_with_reward_address_redirection() {
+    fn publish_reward_redirection_aggregates_disjoint_proofs_per_signer() {
         let mut config = ConsensusConfig::testing();
-        // Use custom hardfork params with 4 proofs for this test
-        config.hardforks.frontier.number_of_ingress_proofs_total = 4;
+        config.hardforks.frontier.number_of_ingress_proofs_total = 3;
         let block_timestamp_secs = UnixTimestamp::from_secs(0);
 
         // Calculate proper fees for publish transaction
         let term_fee = U256::from(30000);
-        // We need to account for 4 proofs now
         let ingress_reward_per_proof =
             (term_fee * config.immediate_tx_inclusion_reward_percent.amount) / U256::from(10000);
-        let total_ingress_reward = ingress_reward_per_proof * U256::from(4); // 4 proofs total
+        let total_ingress_reward = ingress_reward_per_proof * U256::from(3);
         let perm_fee = U256::from(1000000) + total_ingress_reward;
 
         // Create transaction signer
         let tx_signer = IrysSigner::random_signer(&config);
-        let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
+        let publish_tx = create_data_tx_header_with_data(
+            &tx_signer,
+            term_fee,
+            Some(perm_fee),
+            vec![0_u8; usize::try_from(config.chunk_size * 2).unwrap()],
+        );
         let submit_txs = vec![publish_tx.clone()];
 
         // Create three different proof signers
@@ -1970,12 +1983,66 @@ mod tests {
         let proof_signer3 = IrysSigner::random_signer(&config);
 
         // Create 4 proofs - signer2 has 2 proofs to test aggregation
-        let proofs = vec![
-            create_test_ingress_proof(&proof_signer1, &publish_tx, 0, 1, H256::from([14_u8; 32])),
-            create_test_ingress_proof(&proof_signer2, &publish_tx, 0, 1, H256::from([15_u8; 32])),
-            create_test_ingress_proof(&proof_signer3, &publish_tx, 0, 1, H256::from([16_u8; 32])),
-            create_test_ingress_proof(&proof_signer2, &publish_tx, 0, 1, H256::from([17_u8; 32])), // Extra proof for signer2
+        let mut signed_proofs = vec![
+            (
+                create_test_ingress_proof(
+                    &proof_signer1,
+                    &publish_tx,
+                    0,
+                    2,
+                    H256::from([14_u8; 32]),
+                ),
+                proof_signer1.address(),
+            ),
+            (
+                create_test_ingress_proof(
+                    &proof_signer2,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([15_u8; 32]),
+                ),
+                proof_signer2.address(),
+            ),
+            (
+                create_test_ingress_proof(
+                    &proof_signer3,
+                    &publish_tx,
+                    0,
+                    2,
+                    H256::from([16_u8; 32]),
+                ),
+                proof_signer3.address(),
+            ),
+            (
+                create_test_ingress_proof(
+                    &proof_signer2,
+                    &publish_tx,
+                    1,
+                    2,
+                    H256::from([17_u8; 32]),
+                ),
+                proof_signer2.address(),
+            ),
         ];
+        signed_proofs.sort_by_key(|(proof, signer)| (proof.chunk_start, *signer));
+        let (proofs, proof_signers): (Vec<_>, Vec<_>) = signed_proofs.into_iter().unzip();
+        check_group_order(
+            0,
+            &IngressProofGroup {
+                tx_id: publish_tx.id,
+                tx_index: 0,
+                data_tree_root: publish_tx.data_tree_root,
+                data_size: publish_tx.data_size,
+                proofs: &proofs,
+            },
+            &proof_signers,
+            config
+                .hardforks
+                .max_ingress_proofs_per_signer_per_tx_at(block_timestamp_secs)
+                .into(),
+        )
+        .expect("the reward fixture must be a valid production proof group");
 
         let block_height = 101;
         let reward_address = IrysAddress::from([20_u8; 20]);
@@ -1985,13 +2052,12 @@ mod tests {
             txs: submit_txs.clone(),
             proofs: Some(IngressProofsList(proofs)),
             submit_start_offsets: vec![0],
-            recovered_signers: Vec::new(),
+            recovered_signers: vec![proof_signers.clone()],
         };
 
         // Calculate expected values
         let term_charges = TermFeeCharges::new(term_fee.into(), &config).unwrap();
 
-        // Since perm_fee was calculated with 4 proofs in mind
         let publish_charges = PublishFeeCharges::new(
             perm_fee.into(),
             config
@@ -1999,18 +2065,6 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-
-        // Calculate individual ingress rewards (4 proofs total)
-        let base_reward_per_proof = publish_charges.ingress_proof_reward / U256::from(4);
-        let remainder = publish_charges.ingress_proof_reward % U256::from(4);
-
-        // Calculate aggregated rewards per signer
-        // signer1: 1 proof = base_reward + remainder (first proof gets remainder)
-        // signer2: 2 proofs = base_reward * 2
-        // signer3: 1 proof = base_reward
-        let signer1_reward = base_reward_per_proof + remainder;
-        let signer2_reward = base_reward_per_proof * U256::from(2);
-        let signer3_reward = base_reward_per_proof;
 
         // Key difference: Create separate reward addresses for signers 1 and 2
         let reward_dest1 = IrysAddress::random(); // Different from signer1
@@ -2034,12 +2088,42 @@ mod tests {
         // - signer3's reward → proof_signer3.address()
 
         // Sort by reward destination address for deterministic ordering
-        let mut signer_rewards = [
-            (reward_dest1, signer1_reward),
-            (reward_dest2, signer2_reward),
-            (proof_signer3.address(), signer3_reward),
-        ];
-        signer_rewards.sort_by_key(|(addr, _)| *addr);
+        let reward_destinations = BTreeMap::from([
+            (proof_signer1.address(), reward_dest1),
+            (proof_signer2.address(), reward_dest2),
+            (proof_signer3.address(), proof_signer3.address()),
+        ]);
+        let mut signer_rewards = BTreeMap::<IrysAddress, U256>::new();
+        let credited_bytes = proof_signers
+            .iter()
+            .map(|signer| {
+                if *signer == proof_signer2.address() {
+                    config.chunk_size
+                } else {
+                    publish_tx.data_size
+                }
+            })
+            .collect::<Vec<_>>();
+        let denominator = U256::from(3 * publish_tx.data_size);
+        let mut proof_rewards = credited_bytes
+            .iter()
+            .map(|credited| {
+                publish_charges.ingress_proof_reward * U256::from(*credited) / denominator
+            })
+            .collect::<Vec<_>>();
+        let allocated = proof_rewards
+            .iter()
+            .copied()
+            .fold(U256::zero(), |sum, reward| sum + reward);
+        proof_rewards[0] += publish_charges.ingress_proof_reward - allocated;
+        for (signer, reward) in proof_signers.iter().zip(proof_rewards) {
+            *signer_rewards.entry(*signer).or_default() += reward;
+        }
+        let mut signer_rewards = signer_rewards
+            .into_iter()
+            .map(|(signer, reward)| (reward_destinations[&signer], reward))
+            .collect::<Vec<_>>();
+        signer_rewards.sort_by_key(|(address, _)| *address);
 
         // Create expected shadow transactions directly
         let expected_shadow_txs: Vec<ShadowMetadata> = vec![

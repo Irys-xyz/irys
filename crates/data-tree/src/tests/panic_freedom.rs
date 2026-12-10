@@ -7,16 +7,17 @@
 use proptest::prelude::*;
 
 use super::strategies;
-use crate::IngressTreeBuilder;
 use crate::chunk_key;
 use crate::depth;
-use crate::geometry::Geometry;
-use crate::hash::ingress_range_witness;
-use crate::types::IngressRoot;
+use crate::error::VerifyError;
+use crate::geometry::{Geometry, SubtreeHeight};
+use crate::hash::{ingress_empty, ingress_range_witness};
+use crate::types::{HASH_SIZE, IngressRoot};
 use crate::verify::{
     verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
     verify_segment_range, verify_size,
 };
+use crate::{DataTree, IngressTreeBuilder};
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -39,6 +40,75 @@ proptest! {
         input in strategies::untrusted_verifier_input()
     ) {
         check_untrusted(&input);
+    }
+
+    #[test]
+    fn valid_paired_opening_passes_before_an_ingress_path_mutation_is_rejected(
+        path_probe in any::<usize>(),
+        mutation in 1_u8..=u8::MAX,
+    ) {
+        let geometry = Geometry::TESTING;
+        let bytes = [0x5a_u8];
+        let signer = [0x31_u8; 20];
+        let tree = DataTree::from_bytes(geometry, &bytes).expect("one byte builds a data tree");
+        let commitment = tree.data_commitment();
+        let data_path = tree
+            .segment_proof(0, 0, &bytes)
+            .expect("the sole data segment has a proof");
+
+        let mut builder = IngressTreeBuilder::new(geometry, commitment, 1, signer, 0, 1)
+            .expect("the sole chunk is a valid ingress range");
+        builder.push_chunk(&bytes).expect("the chunk has the exact length");
+        let ingress_root = builder.finish().expect("the ingress tree is complete");
+        let mut ingress_path = Vec::with_capacity(
+            (usize::try_from(geometry.height()).unwrap() + 1) * HASH_SIZE,
+        );
+        for level in 0..geometry.height() {
+            ingress_path.extend_from_slice(
+                ingress_empty(&signer, SubtreeHeight::new(level).unwrap()).as_bytes(),
+            );
+        }
+        ingress_path.extend_from_slice(
+            ingress_range_witness(&geometry, &commitment, 1, &signer, 0, 1)
+                .expect("the valid range has a witness")
+                .as_bytes(),
+        );
+
+        verify_ingress_segment(
+            &geometry,
+            &commitment,
+            1,
+            &ingress_root,
+            &signer,
+            0,
+            1,
+            0,
+            0,
+            &bytes,
+            &data_path,
+            &ingress_path,
+        )
+        .expect("the valid paired opening must verify");
+
+        let path_index = path_probe % ingress_path.len();
+        ingress_path[path_index] ^= mutation;
+        assert_eq!(
+            verify_ingress_segment(
+                &geometry,
+                &commitment,
+                1,
+                &ingress_root,
+                &signer,
+                0,
+                1,
+                0,
+                0,
+                &bytes,
+                &data_path,
+                &ingress_path,
+            ),
+            Err(VerifyError::CommitmentMismatch)
+        );
     }
 }
 

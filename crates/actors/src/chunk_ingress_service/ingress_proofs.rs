@@ -34,6 +34,8 @@ struct IngressProofGenerationStateInner {
     retry_scheduled: BTreeSet<H256>,
     #[cfg(test)]
     whole_range_checks: usize,
+    #[cfg(test)]
+    assigned_range_checks: usize,
 }
 
 impl IngressProofGenerationState {
@@ -168,6 +170,22 @@ impl IngressProofGenerationState {
             .write()
             .expect("proof generation state lock poisoned")
             .whole_range_checks += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assigned_range_check_count(&self) -> usize {
+        self.inner
+            .read()
+            .expect("proof generation state lock poisoned")
+            .assigned_range_checks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_assigned_range_check(&self) {
+        self.inner
+            .write()
+            .expect("proof generation state lock poisoned")
+            .assigned_range_checks += 1;
     }
 
     #[cfg(test)]

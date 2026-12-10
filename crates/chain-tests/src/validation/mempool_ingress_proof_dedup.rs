@@ -75,6 +75,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         "Signer B should be staked after mining to next epoch"
     );
 
+    genesis_node.wait_until_block_index_height(3, 20).await?;
     let anchor = genesis_node
         .get_block_by_height_from_index(2, false)?
         .block_hash;
