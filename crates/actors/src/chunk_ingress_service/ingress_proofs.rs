@@ -963,15 +963,16 @@ pub fn generate_and_store_ingress_proof(
         || {
             let tree = block_tree_guard.read();
             let latest = tree.get_latest_canonical_entry();
-            Ok((latest.block_hash(), latest.height()))
+            Ok((latest.block_hash(), latest.height(), ()))
         },
+        |_, ()| Ok(()),
     )
 }
 
 /// Generates a proof from a leaf sequence already verified by the readiness
 /// check while holding the range's generation lease. This keeps the hot ingress
 /// path to one ordered leaf walk.
-pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots(
+pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     config: &Config,
@@ -985,7 +986,11 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots(
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_lease: IngressProofGenerationLease,
     after_fold: impl FnOnce(),
-    signing_snapshot: impl FnOnce() -> Result<(H256, u64), IngressProofGenerationError>,
+    signing_snapshot: impl FnOnce() -> Result<(H256, u64, S), IngressProofGenerationError>,
+    store_check: impl FnMut(
+        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
+        &S,
+    ) -> eyre::Result<()>,
 ) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
     let _generation_lease = generation_lease;
     let signer: IrysSigner = config.irys_signer();
@@ -1000,7 +1005,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots(
 
     let anchor_expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
 
-    let (proof, store_outcome) = super::chunks::generate_ingress_proof(
+    let (proof, store_outcome) = super::chunks::generate_ingress_proof_with_store_check(
         db.clone(),
         tx_id,
         data_commitment,
@@ -1017,6 +1022,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots(
         },
         after_fold,
         || signing_snapshot().map_err(eyre::Report::new),
+        store_check,
     )
     .map_err(
         |error| match error.downcast::<IngressProofGenerationError>() {

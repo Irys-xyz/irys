@@ -1548,6 +1548,7 @@ impl IngressProofReadinessContext {
                         &gossip_sender,
                         generation_lease,
                         || {},
+                        || {},
                     )
                 }) {
                     Ok(_) => generation_state.clear_retries(tx_id),
@@ -2170,6 +2171,28 @@ fn prepare_upload_proof_material(
     Ok((copied_root, leaves))
 }
 
+fn cache_holds_upload_offsets_not_in_modules(
+    tx: &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
+    data_commitment: DataCommitment,
+    module_intervals: &[(u32, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+) -> eyre::Result<bool> {
+    let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+    for offset in chunk_start..chunk_end {
+        if range_is_held(module_intervals, offset, offset + 1) {
+            continue;
+        }
+        let present = cursor
+            .seek_by_key_subkey(data_commitment, offset)?
+            .is_some_and(|entry| u32::from(entry.index) == offset);
+        if !present {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     block_tree: &irys_domain::BlockTreeReadGuard,
@@ -2189,6 +2212,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     >,
     generation_lease: super::ingress_proofs::IngressProofGenerationLease,
     after_fold: impl FnOnce(),
+    after_revalidation: impl FnOnce(),
 ) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
     generate_and_store_ingress_proof_from_chunk_roots(
         block_tree,
@@ -2205,7 +2229,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
         generation_lease,
         after_fold,
         || {
-            let (_, _, anchor, height) = revalidate_upload_range(
+            let (modules, placements, anchor, height) = revalidate_upload_range(
                 block_tree,
                 db,
                 config,
@@ -2226,7 +2250,31 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
                 chunk_end,
                 height,
             )?;
-            Ok((anchor, height))
+            let module_intervals = crate::ingress_proof_coverage::live_submit_module_intervals(
+                &modules,
+                data_commitment,
+                &placements,
+                chunk_start,
+                chunk_end,
+                None,
+            )
+            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+            after_revalidation();
+            Ok((anchor, height, module_intervals))
+        },
+        |tx, module_intervals| {
+            // Module-held chunks are checked at the final revalidation only.
+            if !cache_holds_upload_offsets_not_in_modules(
+                tx,
+                data_commitment,
+                module_intervals,
+                chunk_start,
+                chunk_end,
+            )? {
+                return Err(IngressProofGenerationError::IncompleteLeaves.into());
+            }
+            // A visible own proof means its bytes were held when prune could first see it.
+            Ok(())
         },
     )
 }
@@ -2249,6 +2297,46 @@ pub fn generate_ingress_proof(
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
     after_fold: impl FnOnce(),
     signing_snapshot: impl FnOnce() -> eyre::Result<(H256, u64)>,
+) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
+    generate_ingress_proof_with_store_check(
+        db,
+        tx_id,
+        data_commitment,
+        chunk_roots,
+        copied_root,
+        chunk_start,
+        chunk_end,
+        signer,
+        chain_id,
+        anchor_hint,
+        anchor_expiry_depth,
+        anchor_height,
+        after_fold,
+        || signing_snapshot().map(|(anchor, height)| (anchor, height, ())),
+        |_, ()| Ok(()),
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn generate_ingress_proof_with_store_check<S>(
+    db: DatabaseProvider,
+    tx_id: H256,
+    data_commitment: DataCommitment,
+    chunk_roots: Vec<H256>,
+    copied_root: Option<irys_types::IngressRoot>,
+    chunk_start: u32,
+    chunk_end: u32,
+    signer: IrysSigner,
+    chain_id: ChainId,
+    anchor_hint: Option<H256>,
+    anchor_expiry_depth: u64,
+    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+    after_fold: impl FnOnce(),
+    signing_snapshot: impl FnOnce() -> eyre::Result<(H256, u64, S)>,
+    mut store_check: impl FnMut(
+        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
+        &S,
+    ) -> eyre::Result<()>,
 ) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
     let cached_data_root = db
         .view_cache_eyre(|read_tx| {
@@ -2284,7 +2372,7 @@ pub fn generate_ingress_proof(
         builder.finish()?.into()
     };
     after_fold();
-    let (latest_anchor, latest_height) = signing_snapshot()?;
+    let (latest_anchor, latest_height, signing_snapshot) = signing_snapshot()?;
     let anchor = anchor_hint.unwrap_or(latest_anchor);
     let new_anchor_height = anchor_height(anchor)?;
     eyre::ensure!(
@@ -2315,6 +2403,7 @@ pub fn generate_ingress_proof(
         new_anchor_height,
         &anchor_height,
         |rw_tx, anchor_heights| {
+            store_check(rw_tx, &signing_snapshot)?;
             irys_database::store_ingress_proof_checked(
                 rw_tx,
                 &proof,
@@ -7334,8 +7423,170 @@ mod tests {
                 })
                 .expect("evict cached range before final revalidation");
             },
+            || {},
         );
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_generation_rechecks_cached_possession_in_store_transaction() -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-proof-store-possession-race")
+            .build();
+        let (inner, _, data_commitment) = runtime.block_on(async {
+            hot_generation_promotion_fixture(
+                &tmp,
+                false,
+                true,
+                1,
+                &[],
+                DataTreeRoot(H256::random()),
+                64,
+                &[0, 1],
+            )
+        })?;
+        let cached = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("cached data root"))
+        })?;
+        let tx_id = cached.txid_set[0];
+        let (copied_root, leaves) = prepare_upload_proof_material(
+            &inner.block_tree_read_guard,
+            &inner.irys_db,
+            &inner.config,
+            &inner.storage_modules_guard,
+            tx_id,
+            data_commitment,
+            cached.data_tree_root,
+            cached.data_size,
+            0,
+            2,
+        )?;
+        let db = inner.irys_db.clone();
+        let lease = inner
+            .ingress_proof_generation_state
+            .try_acquire(tx_id, data_commitment, 0, 2)
+            .expect("test generation lease");
+        let result = generate_and_store_upload_ingress_proof_from_chunk_roots(
+            &inner.block_tree_read_guard,
+            &inner.irys_db,
+            &inner.config,
+            &inner.storage_modules_guard,
+            tx_id,
+            data_commitment,
+            cached.data_tree_root,
+            cached.data_size,
+            0,
+            2,
+            copied_root,
+            leaves,
+            &inner.service_senders.gossip_broadcast,
+            lease,
+            || {},
+            move || {
+                db.update_cache_eyre(|tx| {
+                    let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+                    let entry = cursor
+                        .seek_by_key_subkey(data_commitment, 1)?
+                        .filter(|entry| u32::from(entry.index) == 1)
+                        .expect("cached offset exists after final revalidation");
+                    drop(cursor);
+                    tx.delete::<CachedChunksIndex>(data_commitment, Some(entry))?;
+                    Ok(())
+                })
+                .expect("delete cached offset before proof store");
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(IngressProofGenerationError::IncompleteLeaves)
+        ));
+        assert!(inner.irys_db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_tx_signer(
+                tx,
+                tx_id,
+                inner.config.irys_signer().address(),
+            )?
+            .is_empty())
+        })?);
+        Ok(())
+    }
+
+    #[test]
+    fn upload_generation_stores_when_cached_possession_is_unchanged() -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-proof-store-possession-control")
+            .build();
+        let (inner, _, data_commitment) = runtime.block_on(async {
+            hot_generation_promotion_fixture(
+                &tmp,
+                false,
+                true,
+                1,
+                &[],
+                DataTreeRoot(H256::random()),
+                64,
+                &[0, 1],
+            )
+        })?;
+        let cached = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("cached data root"))
+        })?;
+        let tx_id = cached.txid_set[0];
+        let (copied_root, leaves) = prepare_upload_proof_material(
+            &inner.block_tree_read_guard,
+            &inner.irys_db,
+            &inner.config,
+            &inner.storage_modules_guard,
+            tx_id,
+            data_commitment,
+            cached.data_tree_root,
+            cached.data_size,
+            0,
+            2,
+        )?;
+        let lease = inner
+            .ingress_proof_generation_state
+            .try_acquire(tx_id, data_commitment, 0, 2)
+            .expect("test generation lease");
+        let (_, outcome) = generate_and_store_upload_ingress_proof_from_chunk_roots(
+            &inner.block_tree_read_guard,
+            &inner.irys_db,
+            &inner.config,
+            &inner.storage_modules_guard,
+            tx_id,
+            data_commitment,
+            cached.data_tree_root,
+            cached.data_size,
+            0,
+            2,
+            copied_root,
+            leaves,
+            &inner.service_senders.gossip_broadcast,
+            lease,
+            || {},
+            || {},
+        )?;
+        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        let own = inner.irys_db.view_cache_eyre(|tx| {
+            irys_database::ingress_proofs_by_tx_signer(
+                tx,
+                tx_id,
+                inner.config.irys_signer().address(),
+            )
+        })?;
+        assert_eq!(own.len(), 1);
+        assert_eq!((own[0].proof.chunk_start, own[0].proof.chunk_end), (0, 2));
         Ok(())
     }
 
@@ -7410,6 +7661,7 @@ mod tests {
                 metadata.block =
                     Arc::new(SealedBlock::new_unchecked(Arc::new(header), transactions));
             },
+            || {},
         );
         assert!(result.is_err());
         Ok(())
