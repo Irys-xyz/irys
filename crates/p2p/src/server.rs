@@ -301,7 +301,7 @@ where
                     peer_id = %peer_id,
                     stored_miner_address = %peer.mining_address,
                     received_miner_address = %miner_address,
-                    "Miner address mismatch - peer may have changed their mining address, requires handshake"
+                    "Miner address mismatch - peer must re-handshake to update their mining address"
                 );
                 return Err(HttpResponse::Ok().json(rejected_v2_json(
                     RejectionReason::HandshakeRequired(Some(
@@ -2478,6 +2478,33 @@ mod tests {
             )
             .is_ok(),
             "matching peer and mining identities remain accepted"
+        );
+    }
+
+    #[actix_web::test]
+    async fn check_peer_v2_accepts_new_mining_address_after_rehandshake() {
+        let (old_mining_address, peer_list, _dir, _cache_dir) = setup_peer_list();
+        let mut peer = peer_list
+            .peer_by_mining_address(&old_mining_address)
+            .expect("peer");
+        let new_mining_address = IrysAddress::new([4_u8; 20]);
+        peer.mining_address = new_mining_address;
+        peer.protocol_version = ProtocolVersion::V2;
+
+        peer_list.add_or_update_peer(peer.clone(), true);
+
+        let request = actix_web::test::TestRequest::default()
+            .peer_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9020)))
+            .to_http_request();
+        assert!(
+            GossipServer::<MempoolStub, BlockDiscoveryStub>::check_peer_v2(
+                &peer_list,
+                &request,
+                peer.peer_id,
+                new_mining_address,
+            )
+            .is_ok(),
+            "a re-handshake must authorize gossip from the peer's new mining address"
         );
     }
 
