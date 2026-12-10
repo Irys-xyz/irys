@@ -1377,6 +1377,10 @@ impl DataSyncServiceInner {
                 "the placement at offset {chunk_offset} changed while its body was in delivery; retrying without blaming the peer"
             ));
         }
+        let compare_data_size = matches!(
+            self.delivery_route(storage_module_id, expected_placement),
+            DeliveryRoute::Direct { .. }
+        );
 
         let unpacked_chunk = match result {
             Ok(unpacked) => unpacked,
@@ -1401,7 +1405,7 @@ impl DataSyncServiceInner {
         if let Some((data_root, tx_offset, data_size)) = expected_placement
             && (unpacked_chunk.data_root != data_root
                 || unpacked_chunk.tx_offset != tx_offset
-                || unpacked_chunk.data_size != data_size)
+                || compare_data_size && unpacked_chunk.data_size != data_size)
         {
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
@@ -3553,6 +3557,7 @@ mod peer_chunk_validation_tests {
         /// `IngestChunk` messages that reached ingress.
         ingested: Arc<std::sync::atomic::AtomicUsize>,
         chunk: UnpackedChunk,
+        tx_header: irys_types::DataTransactionHeader,
     }
 
     /// One storage module on `ledger` with a one-chunk tx at offset 0. With
@@ -3648,6 +3653,7 @@ mod peer_chunk_validation_tests {
             data_sync_rx: receivers.data_sync,
             ingested,
             chunk,
+            tx_header: tx.header,
         };
         (harness, tmp)
     }
@@ -3874,6 +3880,73 @@ mod peer_chunk_validation_tests {
             "the peer is not blamed for a placement that moved"
         );
         assert!(matches!(request.request_state, ChunkRequestState::Pending));
+        let managers = h.inner.active_peer_bandwidth_managers.read().unwrap();
+        let manager = managers.get(&peer).expect("peer manager");
+        assert_eq!(manager.consecutive_failures(), 0, "no peer score cut");
+        assert_eq!(manager.total_failures(), 0, "no peer failure recorded");
+    }
+
+    #[tokio::test]
+    async fn an_ingress_body_with_a_different_data_size_does_not_blame_the_peer() {
+        let offset = PartitionChunkOffset::from(0_u32);
+        let peer = IrysAddress::from([9_u8; 20]);
+        let (mut h, _tmp) = route_harness(DataLedger::Submit, true);
+
+        let peer_item = irys_types::PeerListItem {
+            mining_address: peer,
+            address: irys_types::PeerAddress {
+                api: "127.0.0.1:19009".parse().expect("peer address"),
+                ..Default::default()
+            },
+            is_online: true,
+            ..Default::default()
+        };
+        let mut manager = super::peer_bandwidth_manager::PeerBandwidthManager::new(
+            &peer,
+            &peer_item,
+            &h.inner.config,
+        );
+        manager.on_chunk_request_started();
+        h.inner
+            .active_peer_bandwidth_managers
+            .write()
+            .unwrap()
+            .insert(peer, manager);
+
+        h.sm.rollback_unassigned_range(offset, offset, &[h.chunk.data_root])
+            .expect("rollback original placement");
+        h.tx_header.data_size += 1;
+        let (_root, proofs) =
+            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&h.tx_header));
+        h.sm.index_transaction_data(
+            &h.tx_header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            1,
+        )
+        .expect("index placement with unconfirmed size");
+        assert_eq!(
+            h.inner.local_placement(h.sm.id, offset),
+            Some((h.chunk.data_root, h.chunk.tx_offset, h.chunk.data_size + 1))
+        );
+
+        mark_requested(&mut h.inner, h.sm.id, offset, peer);
+        deliver(
+            &mut h.inner,
+            &mut h.data_sync_rx,
+            h.sm.id,
+            offset,
+            peer,
+            ChunkFormat::Unpacked(h.chunk.clone()),
+        )
+        .await
+        .expect("ingress decides whether the body size is valid");
+
+        let request = &h.inner.chunk_orchestrators[&h.sm.id].chunk_requests[&offset];
+        assert!(
+            !request.excluded.contains(&peer),
+            "the peer is not blamed for the unconfirmed header size"
+        );
         let managers = h.inner.active_peer_bandwidth_managers.read().unwrap();
         let manager = managers.get(&peer).expect("peer manager");
         assert_eq!(manager.consecutive_failures(), 0, "no peer score cut");
