@@ -167,6 +167,33 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(roots_mainnet.cases.len(), MAINNET_ROOT_CASES);
     assert_eq!(chunk_proofs.cases.len(), CHUNK_PROOF_CASES);
     assert_eq!(ingress.cases.len(), INGRESS_CASES);
+    let ingress_rows = [
+        (
+            Geometry::TESTING,
+            MOD251,
+            33,
+            "3131313131313131313131313131313131313131",
+            0,
+            2,
+        ),
+        (
+            Geometry::MAINNET,
+            MOD251,
+            262_145,
+            "3131313131313131313131313131313131313131",
+            0,
+            2,
+        ),
+    ];
+    for (case, (geometry, pattern, data_size, signer, chunk_start, chunk_end)) in
+        ingress.cases.iter().zip(ingress_rows)
+    {
+        assert_same_geometry(&case.geometry, geometry);
+        assert_eq!(case.pattern, pattern);
+        assert_eq!(case.data_size, data_size);
+        assert_eq!(case.signer, signer);
+        assert_eq!((case.chunk_start, case.chunk_end), (chunk_start, chunk_end));
+    }
     assert_eq!(segment_proofs.cases.len(), SEGMENT_PROOF_CASES);
     assert_eq!(segment_range_proofs.cases.len(), SEGMENT_RANGE_PROOF_CASES);
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
