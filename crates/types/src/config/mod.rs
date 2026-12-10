@@ -314,6 +314,23 @@ impl Config {
             self.consensus.block_migration_depth,
         );
 
+        // A new ingress proof anchors to the latest migrated block. Proof
+        // generation can run before the tip's own migration, so that block can
+        // sit `block_migration_depth + 1` below the tip. The tx confirmed at the
+        // tip migrates, and its header reaches the consensus database,
+        // `block_migration_depth` blocks later; the prune pass deletes an
+        // expired proof whose tx has no header. The window must span both, so
+        // it must exceed twice the migration depth. That also keeps the proof
+        // valid for the next block, because `block_migration_depth` is > 0.
+        ensure!(
+            u32::from(self.consensus.mempool.ingress_proof_anchor_expiry_depth)
+                > self.consensus.block_migration_depth.saturating_mul(2),
+            "ingress_proof_anchor_expiry_depth ({}) must be > 2 * block_migration_depth ({}): \
+             a new ingress proof must stay inside its anchor window until its tx migrates",
+            self.consensus.mempool.ingress_proof_anchor_expiry_depth,
+            self.consensus.block_migration_depth.saturating_mul(2),
+        );
+
         // Commitment anchors must survive at least until their anchor block
         // migrates; but they may outlive the reorg window (resolved from the
         // finalized index below the floor), so they are NOT capped at
@@ -2545,6 +2562,13 @@ mod validate_tests {
         },
         "tx_anchor_expiry_depth"
     )]
+    #[case::ingress_proof_anchor_expiry_at_twice_migration_depth(
+        |c: &mut ConsensusConfig| {
+            c.block_migration_depth = 6;
+            c.mempool.ingress_proof_anchor_expiry_depth = 12;
+        },
+        "must be > 2 * block_migration_depth"
+    )]
     fn validate_rejects_depth_invariant_violations(
         #[case] mutate: fn(&mut ConsensusConfig),
         #[case] expected_msg: &str,
@@ -2556,6 +2580,23 @@ mod validate_tests {
             err_str.contains(expected_msg),
             "expected error containing {expected_msg:?}, got: {err_str}"
         );
+    }
+
+    /// The smallest ingress proof anchor window the bound accepts, one block
+    /// past twice the migration depth. The 1/3 pair is the one chain tests use.
+    #[rstest]
+    #[case::presets_migration_depth(6, 13)]
+    #[case::chain_tests_migration_depth(1, 3)]
+    fn validate_accepts_ingress_proof_anchor_expiry_just_past_twice_migration_depth(
+        #[case] block_migration_depth: u32,
+        #[case] ingress_proof_anchor_expiry_depth: u16,
+    ) {
+        config_with_consensus(|c| {
+            c.block_migration_depth = block_migration_depth;
+            c.mempool.ingress_proof_anchor_expiry_depth = ingress_proof_anchor_expiry_depth;
+        })
+        .validate()
+        .expect("an anchor window of 2 * block_migration_depth + 1 is valid");
     }
 
     /// Runtime panic / freeze configs that used to pass validate() — message substring match.

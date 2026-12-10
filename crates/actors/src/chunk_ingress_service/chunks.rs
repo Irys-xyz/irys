@@ -1182,13 +1182,22 @@ impl ChunkIngressServiceInner {
             })?;
 
         // Early return if we have a valid existing local proof
-        if existing_local_proof.is_some() {
-            self.ingress_proof_generation_state.clear_retries(data_root);
-            info!(
-                "Local ingress proof already exists and is valid for data root {}",
-                &data_root
+        if let Some(existing) = existing_local_proof {
+            if !self
+                .ingress_proof_generation_state
+                .is_stale_proof(data_root, existing.proof.id())
+            {
+                self.ingress_proof_generation_state.clear_retries(data_root);
+                info!(
+                    "Local ingress proof already exists and is valid for data root {}",
+                    &data_root
+                );
+                return Ok(());
+            }
+            debug!(
+                proof.data_root = ?data_root,
+                "Existing local ingress proof failed rollback after tip advance; regenerating"
             );
-            return Ok(());
         }
 
         // `complete_ingress_leaves` uses a dup-count only as a cheap prefilter,
@@ -1219,6 +1228,7 @@ impl ChunkIngressServiceInner {
             };
             let db = self.irys_db.clone();
             let block_tree_read_guard = self.block_tree_read_guard.clone();
+            let block_index_guard = self.block_index_guard.clone();
             let config = self.config.clone();
             let gossip_sender = self.service_senders.gossip_broadcast.clone();
             let retry_sender = self.service_senders.chunk_ingress.clone();
@@ -1227,10 +1237,10 @@ impl ChunkIngressServiceInner {
             let _fut = self.exec.clone().spawn_blocking(move || {
                 match generate_and_store_ingress_proof_from_leaves(
                     &block_tree_read_guard,
+                    &block_index_guard,
                     &db,
                     &config,
                     data_root,
-                    None,
                     leaves,
                     &gossip_sender,
                     generation_lease,
@@ -1241,7 +1251,12 @@ impl ChunkIngressServiceInner {
                     }
                     Err(error) => {
                         warn!(proof.data_root = ?data_root, "Failed to generate ingress proof: {error}");
-                        if let Some(delay) = generation_state.reserve_retry(data_root) {
+                        let delay = if error.should_retry_until_index_catches_up() {
+                            generation_state.reserve_retry_while_index_lags(data_root)
+                        } else {
+                            generation_state.reserve_retry(data_root)
+                        };
+                        if let Some(delay) = delay {
                             let retry_state = generation_state.clone();
                             runtime_handle.spawn(async move {
                                 tokio::time::sleep(delay).await;
@@ -3713,9 +3728,11 @@ mod tests {
         max_chunks_per_item: usize,
         preheader_cap: usize,
     ) -> (ChunkIngressServiceInner, crate::services::ServiceReceivers) {
-        use irys_domain::{BlockTree, BlockTreeReadGuard, StorageModulesReadGuard};
+        use irys_domain::{
+            BlockIndex, BlockIndexReadGuard, BlockTree, BlockTreeReadGuard, StorageModulesReadGuard,
+        };
         use irys_testing_utils::new_mock_signed_header;
-        use irys_types::{Config, NodeConfig};
+        use irys_types::{BlockIndexItem, Config, NodeConfig};
         use reth::tasks::TaskExecutor;
         use std::num::NonZeroUsize;
 
@@ -3737,12 +3754,23 @@ mod tests {
         .expect("open test database");
 
         let (service_senders, receivers) = crate::test_helpers::build_test_service_senders();
-        let block_tree_read_guard =
-            BlockTreeReadGuard::new(std::sync::Arc::new(std::sync::RwLock::new(BlockTree::new(
-                &new_mock_signed_header(),
-                config.consensus.clone(),
-            ))));
+        let genesis_block = new_mock_signed_header();
+        let block_tree_read_guard = BlockTreeReadGuard::new(std::sync::Arc::new(
+            std::sync::RwLock::new(BlockTree::new(&genesis_block, config.consensus.clone())),
+        ));
+        let block_index = BlockIndex::new_for_testing(irys_db.clone());
+        block_index
+            .push_item(
+                &BlockIndexItem {
+                    block_hash: genesis_block.block_hash,
+                    num_ledgers: 0,
+                    ledgers: Vec::new(),
+                },
+                genesis_block.height,
+            )
+            .expect("index genesis block");
         let inner = ChunkIngressServiceInner {
+            block_index_guard: BlockIndexReadGuard::new(block_index),
             block_tree_read_guard,
             config,
             exec: TaskExecutor::test(),
