@@ -2,14 +2,14 @@
 //! crate.
 //!
 //! Geometry binding: a data transaction header signs `data_tree_root` and
-//! `data_size`, not the geometry. The geometry of a transaction is the
-//! consensus geometry in force at its inclusion height; `chain_id` (signed)
-//! and that height fix it. A wrong geometry fails closed: the size witness
-//! encodes the geometry, so the commitment differs and chunk verification
-//! rejects. A future fork that changes `chunk_size` or `segments_per_chunk`
-//! must refuse data transactions whose `anchor` block is below its activation
-//! height, so a transaction signed for the old geometry never lands under the
-//! new one.
+//! `data_size`, not the geometry. The geometry is trusted input: the node
+//! takes it from the consensus configuration. An unchanged proof, or a
+//! commitment already anchored under the correct geometry, fails under
+//! another geometry. A commitment re-derived under a chosen geometry
+//! authenticates nothing (spec §6). A future fork that changes `chunk_size`
+//! or `segments_per_chunk` must refuse data transactions whose `anchor` block
+//! is below its activation height, so a transaction signed for the old
+//! geometry never lands under the new one.
 //!
 //! Each newtype wraps an [`H256`] and encodes byte-for-byte like it, so a
 //! stored or signed value does not depend on which wrapper holds it. There is
