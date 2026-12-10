@@ -1856,7 +1856,7 @@ impl InnerCacheTask {
                         batch_chunks = batch_chunks.saturating_add(
                             delete_cached_chunks_by_data_root(write_tx, rec.data_commitment)?,
                         );
-                        irys_database::delete_ingress_chunk_roots_by_data_root(
+                        irys_database::delete_ingress_chunk_roots_by_commitment(
                             write_tx,
                             rec.data_commitment,
                         )?;

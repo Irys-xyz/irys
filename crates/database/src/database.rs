@@ -335,7 +335,10 @@ mod compact_ingress_leaf_tests {
                 TxChunkOffset::from(0),
                 H256::random(),
             )?;
-            assert_eq!(delete_ingress_chunk_roots_by_data_root(tx, target_root)?, 2);
+            assert_eq!(
+                delete_ingress_chunk_roots_by_commitment(tx, target_root)?,
+                2
+            );
             Ok(())
         })?;
 
@@ -1934,7 +1937,7 @@ pub fn backfill_cached_ingress_chunk_roots(
 
 /// Deletes every cached ingress chunk root associated with a data commitment.
 /// The deletion covers all signer keys.
-pub fn delete_ingress_chunk_roots_by_data_root(
+pub fn delete_ingress_chunk_roots_by_commitment(
     tx: &ScopedTxMut<Cache>,
     data_commitment: DataCommitment,
 ) -> eyre::Result<u64> {
