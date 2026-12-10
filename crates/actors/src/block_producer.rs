@@ -1,7 +1,10 @@
 use crate::{
     block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
     block_reward::{BlockRewardSplit, full_block_reward, split_block_reward},
-    block_validation::{PreValidationError, poa_partition_is_owned_by_miner},
+    block_validation::{
+        PreValidationError, block_header_fields_are_canonical, poa_fields_are_canonical,
+        poa_partition_is_owned_by_miner,
+    },
     chunk_ingress_service::ChunkIngressState,
     mempool_guard::MempoolReadGuard,
     mempool_service::MempoolTxs,
@@ -186,12 +189,6 @@ fn assemble_poa(
     Ok(Some((poa, poa_chunk_hash)))
 }
 
-/// True when the PoA has a tx path or a data path but no ledger id: a data PoA
-/// that block validation rejects (`PoALedgerIdMissing`).
-fn poa_has_paths_without_ledger(poa: &PoaData) -> bool {
-    (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none()
-}
-
 /// Classifies PayloadBuilderError into retryable or recoverable categories
 fn classify_payload_error(err: PayloadBuilderError) -> BlockProductionError {
     match err {
@@ -321,6 +318,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::OraclePriceInvalid
         | PreValidationError::PoAChunkMissing
         | PreValidationError::PoALedgerIdMissing
+        | PreValidationError::PoAPathsNotCanonical
         | PreValidationError::PoALedgerMismatch { .. }
         | PreValidationError::PoAPartitionNotOwned { .. }
         | PreValidationError::PreviousCumulativeDifficultyMismatch { .. }
@@ -829,7 +827,8 @@ pub trait BlockProdStrategy {
 
     /// Creates PoA data from the solution context.
     ///
-    /// `Ok(None)` drops the solution: the tx path derive failed or timed out.
+    /// `Ok(None)` drops the solution: the tx path derive failed or timed out, or
+    /// the PoA fields are not in the one form block validation accepts.
     /// A stored path, or a derive that has already finished, is read on this
     /// task. A running derive waits on the blocking pool so shutdown can drop
     /// this future without pinning a tokio worker on the condvar.
@@ -848,17 +847,19 @@ pub trait BlockProdStrategy {
         };
         self.note_tx_path_streak(built.is_some());
         if let Some((poa, _)) = &built
-            && poa_has_paths_without_ledger(poa)
+            && let Err(error) = poa_fields_are_canonical(poa)
         {
-            // Block validation rejects a PoA with paths and no ledger id. The solution
-            // has data paths, but the parent epoch snapshot gives its partition no data
-            // ledger: the partition left its ledger at an epoch boundary after the
-            // solution was mined. A data PoA cannot be turned into a capacity PoA, so
-            // drop the solution.
+            // Block validation rejects this PoA. With `PoALedgerIdMissing`, the
+            // solution has data paths, but the parent epoch snapshot gives its
+            // partition no data ledger: the partition left its ledger at an epoch
+            // boundary after the solution was mined. Otherwise one path is missing
+            // or empty. A data PoA cannot be turned into a capacity PoA, so drop
+            // the solution.
             warn!(
                 solution.hash = %solution.solution_hash,
                 partition.hash = %solution.partition_hash,
-                "dropping solution: its partition has no data ledger in the parent epoch snapshot"
+                %error,
+                "dropping solution: its PoA fields are not canonical"
             );
             return Ok(None);
         }
@@ -1927,6 +1928,9 @@ pub trait BlockProdStrategy {
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
         });
+
+        // Validators reject a non-canonical header before any other check.
+        debug_assert_eq!(block_header_fields_are_canonical(&irys_block), Ok(()));
 
         // Now that all fields are initialized, Sign the block and initialize its block_hash
         let block_signer = self.inner().config.irys_signer();
@@ -3194,7 +3198,8 @@ mod shadow_tx_presence_tests {
 
 #[cfg(test)]
 mod tx_path_poa_tests {
-    use super::{assemble_poa, poa_has_paths_without_ledger};
+    use super::assemble_poa;
+    use crate::block_validation::{PreValidationError, poa_fields_are_canonical};
     use irys_types::{
         H256,
         block_production::{SolutionContext, TxPathJob, TxPathSource},
@@ -3242,35 +3247,55 @@ mod tx_path_poa_tests {
         assert_eq!(poa.tx_path.expect("tx path").0, bytes);
     }
 
+    fn assembled_poa_check(
+        tx_path: Option<Vec<u8>>,
+        data_path: Option<Vec<u8>>,
+        ledger_id: Option<u32>,
+    ) -> Result<(), PreValidationError> {
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(tx_path),
+            data_path,
+            chunk: vec![3],
+            ..SolutionContext::default()
+        };
+        let (poa, _) = assemble_poa(&solution, ledger_id)
+            .expect("ok")
+            .expect("poa");
+        poa_fields_are_canonical(&poa)
+    }
+
     /// A data solution whose partition has no ledger in the parent epoch snapshot
     /// gives a PoA that block validation rejects, so the producer drops it. A
     /// capacity PoA (no paths) and a data PoA with its ledger id are kept.
     #[test]
     fn data_poa_without_ledger_id_is_detected() {
-        let data_solution = SolutionContext {
-            tx_path: TxPathSource::Stored(Some(vec![1])),
-            data_path: Some(vec![2]),
-            chunk: vec![3],
-            ..SolutionContext::default()
-        };
-        let (no_ledger, _) = assemble_poa(&data_solution, None)
-            .expect("ok")
-            .expect("poa");
-        assert!(poa_has_paths_without_ledger(&no_ledger));
-        let (with_ledger, _) = assemble_poa(&data_solution, Some(1))
-            .expect("ok")
-            .expect("poa");
-        assert!(!poa_has_paths_without_ledger(&with_ledger));
+        assert_eq!(
+            assembled_poa_check(Some(vec![1]), Some(vec![2]), None),
+            Err(PreValidationError::PoALedgerIdMissing)
+        );
+        assert_eq!(
+            assembled_poa_check(Some(vec![1]), Some(vec![2]), Some(1)),
+            Ok(())
+        );
+        assert_eq!(assembled_poa_check(None, None, None), Ok(()));
+        assert_eq!(assembled_poa_check(None, None, Some(1)), Ok(()));
+    }
 
-        let capacity_solution = SolutionContext {
-            tx_path: TxPathSource::Stored(None),
-            chunk: vec![3],
-            ..SolutionContext::default()
-        };
-        let (capacity, _) = assemble_poa(&capacity_solution, None)
-            .expect("ok")
-            .expect("poa");
-        assert!(!poa_has_paths_without_ledger(&capacity));
+    /// A solution with one path, or an empty path, gives a PoA that block
+    /// validation rejects, so the producer drops it.
+    #[rstest::rstest]
+    #[case::only_tx_path(Some(vec![1]), None)]
+    #[case::only_data_path(None, Some(vec![2]))]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![2]))]
+    #[case::empty_data_path(Some(vec![1]), Some(vec![]))]
+    fn data_poa_with_non_canonical_paths_is_detected(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+    ) {
+        assert_eq!(
+            assembled_poa_check(tx_path, data_path, Some(1)),
+            Err(PreValidationError::PoAPathsNotCanonical)
+        );
     }
 }
 

@@ -404,8 +404,8 @@ async fn poa_ownership_and_epoch_lifecycle() -> eyre::Result<()> {
         let mut header = (**block.header()).clone();
         header.poa.partition_hash = data_partition;
         header.poa.ledger_id = Some(other_ledger);
-        header.poa.tx_path = Some(Base64(vec![]));
-        header.poa.data_path = Some(Base64(vec![]));
+        header.poa.tx_path = Some(Base64(vec![1]));
+        header.poa.data_path = Some(Base64(vec![2]));
         signer.sign_block_header(&mut header)?;
         let tampered = reseal(&block, header)?;
 
