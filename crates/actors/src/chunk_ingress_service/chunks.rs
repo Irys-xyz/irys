@@ -546,7 +546,7 @@ impl ChunkIngressServiceInner {
         }
     }
 
-    /// Limits on a chunk parked before its proof is checked.
+    /// Cheap size limits checked before the chunk proof.
     /// The missing-header park and the oversized-claim park both use these
     /// limits: `bytes` at most `chunk_size`, `data_path` at most the configured
     /// max, and `tx_offset` valid for the claimed size.
@@ -1127,7 +1127,7 @@ impl ChunkIngressServiceInner {
                 return Err(CriticalChunkIngressError::DatabaseError.into());
             }
             Ok(CacheChunkOutcome::DataRootGone) if storage_module_placement => {
-                // The module index supplied the placement and data size, so
+                // The module index supplied a data size for the root, so
                 // this body can still be written without a cache root.
             }
             Ok(CacheChunkOutcome::DataRootGone) => {

@@ -207,7 +207,7 @@ fn check_against_placement(
         return Err(DeliveryError::PlacementMismatch {
             expected: (data_root, tx_offset, data_size),
             detail: format!(
-                "fetched data_root {} tx_offset {} data_size {} does not match the local data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                "fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
                 unpacked.data_root, unpacked.tx_offset, unpacked.data_size,
             ),
         });

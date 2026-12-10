@@ -9610,7 +9610,7 @@ mod tests {
             context.consensus_config.chain_id,
         );
         assert_eq!(entropy.len(), 32);
-        // A chunk as long as the entropy passes the length check.
+        // A chunk shorter than the configured chunk size is rejected.
         let mut packed = data[..32].to_vec();
         xor_vec_u8_arrays_in_place(&mut packed, &entropy);
         let poa = IndexedChunkPoa {
