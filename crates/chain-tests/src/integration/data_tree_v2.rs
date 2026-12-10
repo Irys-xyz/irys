@@ -3,6 +3,7 @@
 
 use crate::utils::{IrysNodeTest, TimeMode};
 use irys_chain::IrysNodeCtx;
+use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_domain::ChunkType;
 use irys_p2p::{GossipResponse, RejectionReason};
 use irys_testing_utils::initialize_tracing;
@@ -251,10 +252,15 @@ async fn heavy_identical_chunk_upload_completes() -> eyre::Result<()> {
 }
 
 /// A second header reuses the first header's `data_tree_root` with another
-/// `data_size`. Whatever the node does with that header, the honest upload
-/// completes and promotes, and the other header never completes.
+/// `data_size`. Both headers are admitted as distinct commitments, while only
+/// the header whose size matches the uploaded data completes and promotes.
+#[rstest::rstest]
+#[case::honest_first(true)]
+#[case::wrong_size_first(false)]
 #[test_log::test(tokio::test)]
-async fn heavy_same_root_two_sizes_do_not_block_each_other() -> eyre::Result<()> {
+async fn heavy_same_root_two_sizes_do_not_block_each_other(
+    #[case] honest_first: bool,
+) -> eyre::Result<()> {
     initialize_tracing();
     let config = single_node_config();
     let signer = config.signer();
@@ -263,9 +269,17 @@ async fn heavy_same_root_two_sizes_do_not_block_each_other() -> eyre::Result<()>
         .await;
 
     let honest_data: Vec<u8> = (0..(2 * CHUNK_SIZE)).map(|i| i as u8).collect();
-    let honest = node
-        .post_publish_data_tx(&signer, honest_data.clone())
+    let honest_size = honest_data.len() as u64;
+    let honest_price = node
+        .get_data_price(DataLedger::Publish, honest_size)
         .await?;
+    let honest = signer.create_publish_transaction(
+        honest_data.clone(),
+        node.get_anchor().await?,
+        honest_price.perm_fee.into(),
+        honest_price.term_fee.into(),
+    )?;
+    let honest = signer.sign_transaction(honest)?;
 
     // Same root, one chunk more: the claimed size does not match the tree.
     let other_size = honest.header.data_size + CHUNK_SIZE as u64;
@@ -277,29 +291,45 @@ async fn heavy_same_root_two_sizes_do_not_block_each_other() -> eyre::Result<()>
     let other = signer.sign_transaction(other)?;
     assert_ne!(other.header.id, honest.header.id);
     assert_eq!(other.header.data_tree_root, honest.header.data_tree_root);
-    // The node may refuse this header at ingress. Both outcomes are allowed.
-    let header_post = reqwest::Client::new()
-        .post(format!(
-            "{}/v1/tx",
-            node.node_ctx.config.node_config.local_api_url()
-        ))
-        .json(&other.header)
-        .send()
-        .await?;
-    tracing::info!(status = ?header_post.status(), "other-size header POST");
+    let geometry = node.node_ctx.config.data_tree_geometry();
+    let honest_commitment = honest.header.data_commitment(&geometry);
+    let other_commitment = other.header.data_commitment(&geometry);
+    assert_ne!(honest_commitment, other_commitment);
 
-    // Offer the other header its chunks first, then upload the honest data.
-    // The statuses are not asserted: only the outcome for each header is.
-    for chunk_index in 0..honest_data.len().div_ceil(CHUNK_SIZE) {
-        post_chunk_claiming(
-            &node,
-            &honest,
-            chunk_index,
-            chunk_bytes(&honest_data, chunk_index),
-            other_size,
-        )
-        .await;
+    let headers = if honest_first {
+        [&honest.header, &other.header]
+    } else {
+        [&other.header, &honest.header]
+    };
+    let client = reqwest::Client::new();
+    let tx_url = format!("{}/v1/tx", node.node_ctx.config.node_config.local_api_url());
+    for header in headers {
+        let response = client.post(&tx_url).json(header).send().await?;
+        let status = response.status();
+        let body = response.text().await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "header {} must be admitted: {body}",
+            header.id
+        );
     }
+
+    node.wait_for_mempool(honest.header.id, WAIT_SECONDS)
+        .await?;
+    node.wait_for_mempool(other.header.id, WAIT_SECONDS).await?;
+    node.node_ctx.db.view_cache_eyre(|read_tx| {
+        let honest_cached =
+            irys_database::cached_data_root_by_commitment(read_tx, honest_commitment)?
+                .expect("honest commitment has its own cache row");
+        let other_cached =
+            irys_database::cached_data_root_by_commitment(read_tx, other_commitment)?
+                .expect("wrong-size commitment has its own cache row");
+        assert_eq!(honest_cached.txid_set, vec![honest.header.id]);
+        assert_eq!(other_cached.txid_set, vec![other.header.id]);
+        Ok(())
+    })?;
+
     upload_all_chunks(&node, &honest, &honest_data).await;
 
     node.wait_for_ingress_proofs(vec![honest.header.id], WAIT_SECONDS)
