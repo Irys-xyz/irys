@@ -8,6 +8,7 @@ use irys_types::{
 };
 use nodit::interval::ii;
 use opentelemetry::{KeyValue, global, metrics::Counter};
+use std::collections::BTreeSet;
 use std::sync::{
     LazyLock,
     atomic::{AtomicU64, Ordering},
@@ -233,7 +234,9 @@ impl ChunkProvider {
 
     /// Unpacked chunks for the inclusive ledger span `[from, to]`, ordered by
     /// ledger offset. A storage read error is omitted when another offset is
-    /// present or absent, and returned when every offset failed to read.
+    /// present or absent, and returned when every offset failed to read. Two
+    /// modules can cover one offset during slot turnover: an offset fails only
+    /// when no module served it.
     pub fn get_unpacked_chunks_by_ledger_span(
         &self,
         ledger: DataLedger,
@@ -254,7 +257,7 @@ impl ChunkProvider {
         let modules =
             get_overlapped_storage_modules(&self.storage_modules_guard, ledger, &requested);
         let mut out = Vec::new();
-        let mut read_failures = 0_u64;
+        let mut failed_offsets = BTreeSet::new();
         let mut last_read_error: Option<eyre::Report> = None;
         for module in modules {
             let module_range = match module.get_storage_module_ledger_offsets() {
@@ -340,7 +343,7 @@ impl ChunkProvider {
                         }
                         Err(error) => {
                             note_chunk_read(SERVE_SPAN, "storage_module", "error");
-                            read_failures += 1;
+                            failed_offsets.insert(ledger_offset);
                             last_read_error = Some(error);
                         }
                     }
@@ -348,12 +351,12 @@ impl ChunkProvider {
                     match self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset) {
                         Ok(Some(cached)) => out.push((ledger_offset, cached)),
                         Ok(None) => {
-                            read_failures += 1;
+                            failed_offsets.insert(ledger_offset);
                             last_read_error = Some(error);
                         }
                         Err(cache_error) => {
                             warn_omitted_cache_read(ledger_offset, cursor, &cache_error);
-                            read_failures += 1;
+                            failed_offsets.insert(ledger_offset);
                             last_read_error = Some(error);
                         }
                     }
@@ -370,7 +373,7 @@ impl ChunkProvider {
                         Ok(None) => {}
                         Err(error) => {
                             warn_omitted_cache_read(ledger_offset, cursor, &error);
-                            read_failures += 1;
+                            failed_offsets.insert(ledger_offset);
                             last_read_error = Some(error);
                         }
                     }
@@ -382,7 +385,10 @@ impl ChunkProvider {
             }
         }
         out.sort_by_key(|(offset, _)| *offset);
-        if requested_len > 0 && read_failures == requested_len {
+        for (offset, _) in &out {
+            failed_offsets.remove(offset);
+        }
+        if requested_len > 0 && failed_offsets.len() as u64 == requested_len {
             return Err(last_read_error.unwrap_or_else(|| eyre::eyre!("chunk span read failed")));
         }
         Ok(out)
@@ -1520,6 +1526,76 @@ mod tests {
         assert_eq!(*partial[0].0, 1);
         assert_eq!(partial[0].1.bytes.0, chunks[1].bytes.0);
 
+        Ok(())
+    }
+
+    /// During slot turnover two modules cover one ledger offset. Two failed
+    /// reads of that one offset are one failed offset, so the span errors.
+    #[test]
+    fn span_errors_when_both_overlapping_modules_fail_one_offset() -> eyre::Result<()> {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_placement_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-overlap-both-fail", 4);
+        let old = assigned(&config, 0, 0, "hdd0", 4);
+        let new = assigned(&config, 1, 0, "hdd1", 4);
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(old), Arc::new(new)], db);
+
+        set_placement_read_fault(Some(0));
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect_err("an offset that no module could read returns the error");
+        assert!(
+            error.to_string().contains("injected placement index error"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// During slot turnover two modules cover one ledger offset. When one
+    /// module serves it, the other module's failed read does not fail the span.
+    #[test]
+    fn span_serves_an_offset_that_one_overlapping_module_reads() -> eyre::Result<()> {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_placement_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-overlap-one-serves", 4);
+        let serving = assigned(&config, 0, 0, "hdd0", 4);
+        let failing = assigned(&config, 1, 0, "hdd1", 4);
+        let (tx, bytes) = one_chunk(&config, 5);
+        pack_entropy(&serving, &config, 0);
+        index_one(&serving, &tx, 0);
+        write_one(&serving, &tx, &bytes);
+        serving.sync_pending_chunks()?;
+
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(serving), Arc::new(failing)], db);
+
+        set_placement_read_fault(Some(0));
+        let span = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect("the serving module's chunk is returned");
+        assert_eq!(span.len(), 1, "{span:?}");
+        assert_eq!(span[0].1.bytes.0, bytes);
         Ok(())
     }
 
