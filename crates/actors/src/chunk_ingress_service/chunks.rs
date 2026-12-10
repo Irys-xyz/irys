@@ -164,11 +164,34 @@ pub fn select_data_size_from_storage_modules(
 /// What the storage-module pass did with a chunk's placements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModuleWrites {
-    /// Written, skipped, or not assigned to any module.
+    /// Every readable placement was written, left to data sync, or absent.
     Settled,
-    /// Another write still occupies every placement. A later sender retry
-    /// must reach placement if that write fails.
+    /// Another write still occupies every readable placement. A later sender
+    /// retry must reach placement if that write fails.
     InFlight,
+}
+
+fn finish_module_writes(
+    completed_any: bool,
+    in_flight: bool,
+    checked_any: bool,
+    skipped_any: bool,
+    chunk: &UnpackedChunk,
+) -> Result<ModuleWrites, ChunkIngressError> {
+    if skipped_any && !checked_any {
+        return Err(ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError,
+        ));
+    }
+    if !completed_any && in_flight {
+        debug!(
+            data_root = %chunk.data_root,
+            tx_offset = %chunk.tx_offset,
+            "chunk placement already in flight; treating module pass as accepted"
+        );
+        return Ok(ModuleWrites::InFlight);
+    }
+    Ok(ModuleWrites::Settled)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +283,9 @@ fn validate_chunk_proof(
     })
 }
 
+/// Writes the chunk to each readable assigned placement. A module whose
+/// placement lookup fails is left to data sync. If every lookup fails, the
+/// module pass fails with a database error.
 async fn write_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
@@ -276,12 +302,12 @@ async fn write_chunk_to_assigned_modules(
             }
             Err(error) => {
                 skipped_any = true;
-                warn!(
+                error!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
-                    "Skipping storage module whose writeable offsets could not be resolved"
+                    "Storage module placement lookup failed; leaving the module to data sync"
                 );
                 continue;
             }
@@ -319,34 +345,13 @@ async fn write_chunk_to_assigned_modules(
             }
         }
     }
-    if skipped_any && !checked_any {
-        return Err(ChunkIngressError::Critical(
-            CriticalChunkIngressError::DatabaseError,
-        ));
-    }
-    if skipped_any {
-        // Keep healthy writes, but use the established local-retry signal so
-        // the skipped placement is checked again without penalizing a peer.
-        return Err(AdvisoryChunkIngressError::Overloaded.into());
-    }
-    if !wrote_any && in_flight {
-        // Another write already queued this placement, and the body is in
-        // the chunk cache. The caller finishes the post-write steps; the
-        // in-flight owner may be data sync, which does not broadcast.
-        debug!(
-            data_root = %chunk.data_root,
-            tx_offset = %chunk.tx_offset,
-            "chunk placement already in flight; treating as written"
-        );
-        return Ok(ModuleWrites::InFlight);
-    }
-    Ok(ModuleWrites::Settled)
+    finish_module_writes(wrote_any, in_flight, checked_any, skipped_any, chunk)
 }
 
 /// Publishes the body to each assigned module's disk lane and returns
 /// without waiting for the sweep. A module at its pending-memory ceiling is
-/// skipped: the body stays in the chunk cache, and data sync writes it from
-/// there. Outcomes otherwise match [`write_chunk_to_assigned_modules`].
+/// left to data sync. Placement lookup failures follow the same rules as
+/// [`write_chunk_to_assigned_modules`].
 fn enqueue_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
@@ -363,12 +368,12 @@ fn enqueue_chunk_to_assigned_modules(
             }
             Err(error) => {
                 skipped_any = true;
-                warn!(
+                error!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
-                    "Skipping storage module whose writeable offsets could not be resolved"
+                    "Storage module placement lookup failed; leaving the module to data sync"
                 );
                 continue;
             }
@@ -402,6 +407,9 @@ fn enqueue_chunk_to_assigned_modules(
             // Another writer took the placement after the offset check.
             Ok(_) => in_flight = true,
             Err(WriteDataChunkError::WritesPaused) => {}
+            Err(WriteDataChunkError::Backpressure) => {
+                return Err(AdvisoryChunkIngressError::Overloaded.into());
+            }
             Err(error) => {
                 error!(
                     "Failed to queue chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
@@ -416,25 +424,7 @@ fn enqueue_chunk_to_assigned_modules(
             }
         }
     }
-    if skipped_any && !checked_any {
-        return Err(ChunkIngressError::Critical(
-            CriticalChunkIngressError::DatabaseError,
-        ));
-    }
-    if skipped_any {
-        // Keep healthy enqueues, but do not let the skipped placement look
-        // settled to the sender.
-        return Err(AdvisoryChunkIngressError::Overloaded.into());
-    }
-    if !queued_any && in_flight {
-        debug!(
-            data_root = %chunk.data_root,
-            tx_offset = %chunk.tx_offset,
-            "chunk placement already in flight; treating as queued"
-        );
-        return Ok(ModuleWrites::InFlight);
-    }
-    Ok(ModuleWrites::Settled)
+    finish_module_writes(queued_any, in_flight, checked_any, skipped_any, chunk)
 }
 
 /// HTTP API ingest (the only path holding an admission guard) is the
@@ -4319,12 +4309,7 @@ mod tests {
             write_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk)
                 .await;
 
-        assert!(matches!(
-            result,
-            Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
-            ))
-        ));
+        assert_eq!(result?, ModuleWrites::Settled);
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
@@ -4352,20 +4337,22 @@ mod tests {
         let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
         failed.fail_data_root_index_reads(true);
 
-        let result = enqueue_chunk_to_assigned_modules(&[failed, Arc::clone(&healthy)], &chunk);
+        let result =
+            enqueue_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk);
 
+        assert_eq!(result?, ModuleWrites::Settled);
+        assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
-            result,
-            Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
+            enqueue_chunk_to_assigned_modules(&[failed], &chunk),
+            Err(ChunkIngressError::Critical(
+                CriticalChunkIngressError::DatabaseError
             ))
         ));
-        assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         Ok(())
     }
 
     #[tokio::test]
-    async fn ingress_retries_a_skipped_module_after_writing_a_healthy_module() -> eyre::Result<()> {
+    async fn ingress_continues_after_one_module_lookup_fails() -> eyre::Result<()> {
         use irys_domain::StorageModulesReadGuard;
         use irys_types::PartitionChunkOffset;
 
@@ -4376,39 +4363,39 @@ mod tests {
             .prefix("ingress-partial-module-lookup-failed")
             .build();
         let chunk = valid_single_chunk(vec![8_u8; 32]);
-        let (mut inner, _receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
+        let (mut inner, mut receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
         let (failed_inner, _receivers) = test_ingress_inner(&failed_tmp, 8, 8);
         let failed = indexed_module(&failed_inner.config, &[&chunk]);
         failed.fail_data_root_index_reads(true);
+        let chunk_path_hash = chunk.chunk_path_hash();
         inner.storage_modules_guard =
             StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
                 failed,
                 Arc::clone(&healthy),
             ])));
 
-        let result = inner
+        inner
             .handle_chunk_ingress_message(
                 chunk.clone(),
                 ChunkBroadcastMode::Push,
                 ModuleWritePolicy::Await,
             )
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
-            ))
-        ));
+            .await?;
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
-
-        inner.storage_modules_guard =
-            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![healthy])));
-        inner
-            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
-            .await
-            .expect("a normal settled module write remains successful");
+        let (broadcast, _) = receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("the accepted chunk is broadcast")
+            .into_parts();
+        assert_eq!(broadcast.chunk_mode, ChunkBroadcastMode::Push);
+        assert!(
+            inner
+                .recent_valid_chunks
+                .read()
+                .await
+                .contains(&chunk_path_hash)
+        );
         Ok(())
     }
 
