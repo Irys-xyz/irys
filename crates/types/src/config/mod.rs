@@ -2232,6 +2232,49 @@ mod tests {
         );
     }
 
+    /// A consensus file written before `segments_per_chunk` existed still loads, with
+    /// 4 KiB segments, and hashes the same as one that writes the preset value.
+    #[test]
+    fn omitted_segments_per_chunk_defaults_to_4kib_segments() {
+        let mainnet = ConsensusConfig::mainnet();
+        let full = toml::to_string(&mainnet).expect("mainnet consensus serializes");
+        let line = format!("segments_per_chunk = {}\n", mainnet.segments_per_chunk);
+        assert_eq!(full.matches(line.as_str()).count(), 1, "{full}");
+        let without = full.replace(line.as_str(), "");
+
+        let parsed: ConsensusConfig =
+            toml::from_str(&without).expect("a config without segments_per_chunk loads");
+
+        assert_eq!(
+            parsed.chunk_size / u64::from(parsed.segments_per_chunk),
+            consensus::DEFAULT_SEGMENT_SIZE
+        );
+        assert_eq!(parsed.segments_per_chunk, mainnet.segments_per_chunk);
+        assert_eq!(parsed.keccak256_hash(), mainnet.keccak256_hash());
+    }
+
+    /// The default is fixed for the standard chunk, so a smaller chunk that omits the
+    /// field is refused at load instead of running with some other segment size.
+    #[test]
+    fn omitted_segments_per_chunk_fails_validation_for_a_small_chunk() {
+        let testing = ConsensusConfig::testing();
+        let full = toml::to_string(&testing).expect("testing consensus serializes");
+        let line = format!("segments_per_chunk = {}\n", testing.segments_per_chunk);
+        assert_eq!(full.matches(line.as_str()).count(), 1, "{full}");
+        let parsed: ConsensusConfig = toml::from_str(&full.replace(line.as_str(), ""))
+            .expect("a config without segments_per_chunk loads");
+
+        let mut node_config = NodeConfig::testing();
+        *node_config.consensus.get_mut() = parsed;
+        let err = Config::new_with_random_peer_id(node_config)
+            .validate()
+            .expect_err("64 segments cannot split a 32-byte chunk");
+        assert!(
+            err.to_string().contains("invalid data tree geometry"),
+            "got: {err}"
+        );
+    }
+
     #[test]
     fn admission_cap_does_not_change_data_tree_geometry() {
         let mut consensus = ConsensusConfig::testing();

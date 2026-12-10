@@ -86,6 +86,8 @@ pub struct ConsensusConfig {
     pub chunk_size: u64,
 
     /// Segments per chunk in the data tree (spec §2). A power of two, 1 to 256, dividing `chunk_size`.
+    /// Defaults to 4 KiB segments at the standard chunk size (see `default_segments_per_chunk`).
+    #[serde(default = "default_segments_per_chunk")]
     pub segments_per_chunk: u32,
 
     /// Defines how many blocks must pass before a block is marked as finalized
@@ -196,6 +198,24 @@ fn default_max_future_timestamp_drift_millis() -> u128 {
 /// present in the provided TOML. This preserves current behavior.
 fn default_disable_full_ingress_proof_validation() -> bool {
     false
+}
+
+/// Segment size a config gets when it omits `segments_per_chunk`.
+pub const DEFAULT_SEGMENT_SIZE: u64 = 4 * 1024;
+
+/// `segments_per_chunk` for a config that omits it: 4 KiB segments at the standard
+/// 256 KiB chunk, so 64.
+///
+/// Intent: configs written before the data tree geometry existed (custom consensus
+/// blocks in deployed config files) keep loading, with the segment size the presets
+/// use. A serde default cannot read `chunk_size`, so the value is fixed for the
+/// standard chunk. A config with another chunk size that omits the field gets 64 and
+/// fails `Config::validate` if 64 does not divide its chunk, rather than loading with
+/// some other segment size. The default is a plain value, so omitting the field and
+/// writing 64 give the same consensus config hash.
+fn default_segments_per_chunk() -> u32 {
+    u32::try_from(ConsensusConfig::CHUNK_SIZE / DEFAULT_SEGMENT_SIZE)
+        .expect("256 KiB / 4 KiB fits in u32")
 }
 
 /// # Consensus Configuration Source
