@@ -2110,6 +2110,9 @@ impl InnerCacheTask {
         }
         drop(walker);
         drop(cursor);
+        // An open cache read transaction pins its MDBX snapshot, so close it
+        // before block-tree, consensus, and storage-module work.
+        drop(tx);
 
         let (latest_hash, latest_height, snapshot, tree_anchor_heights) = {
             let tree = self.block_tree_guard.read();
@@ -2274,12 +2277,18 @@ impl InnerCacheTask {
                 if !at_capacity {
                     continue;
                 }
-                match self.cached_body_still_unpersisted(
-                    tx.inner(),
-                    data_commitment,
-                    compact.proof.chunk_start,
-                    compact.proof.chunk_end,
-                ) {
+                let cached_body_still_unpersisted = {
+                    let tx = self.db.cache().begin_ro()?;
+                    let result = self.cached_body_still_unpersisted(
+                        tx.inner(),
+                        data_commitment,
+                        compact.proof.chunk_start,
+                        compact.proof.chunk_end,
+                    );
+                    drop(tx);
+                    result
+                };
+                match cached_body_still_unpersisted {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => {
@@ -2312,8 +2321,6 @@ impl InnerCacheTask {
                 }
             }
         }
-
-        drop(tx);
 
         for (tx_id, compact, orphan) in to_delete {
             if let Err(error) = self.db.update_cache_eyre(|tx| {
