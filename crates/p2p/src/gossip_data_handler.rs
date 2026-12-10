@@ -1932,9 +1932,9 @@ mod fetch_body_retries_tests {
     use irys_types::{Base64, DataTreeRoot, H256, PeerNetworkError, TxChunkOffset};
 
     #[test]
-    fn fetched_body_must_match_the_claim_path_hash() {
+    fn body_matches_claim_checks_root_size_and_index() {
         let body = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(0x11)),
             data_size: 32,
             data_path: Base64(vec![1, 2, 3]),
             bytes: Base64(vec![4; 32]),
@@ -1943,11 +1943,44 @@ mod fetch_body_retries_tests {
         let claim = crate::wire_types::ChunkAnnouncement::from(&body);
 
         assert!(body_matches_claim(&body, &claim));
+
+        let different_root_claim = crate::wire_types::ChunkAnnouncement {
+            data_tree_root: DataTreeRoot(H256::repeat_byte(0x22)),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_root_claim));
+
+        let different_size_claim = crate::wire_types::ChunkAnnouncement {
+            data_size: claim.data_size + 1,
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_size_claim));
+
+        let different_offset_claim = crate::wire_types::ChunkAnnouncement {
+            tx_offset: TxChunkOffset::from(1),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_offset_claim));
+
         let different_path_claim = crate::wire_types::ChunkAnnouncement {
             chunk_path_hash: H256::repeat_byte(0xFF),
             ..claim
         };
         assert!(!body_matches_claim(&body, &different_path_claim));
+    }
+
+    #[test]
+    fn jittered_fetch_delay_preserves_zero_and_bounds_nonzero() {
+        assert_eq!(jittered_fetch_delay(Duration::ZERO), Duration::ZERO);
+
+        let base = Duration::from_millis(500);
+        for _ in 0..100 {
+            let delay = jittered_fetch_delay(base);
+            assert!(
+                delay >= Duration::from_millis(250) && delay <= Duration::from_millis(750),
+                "unexpected jittered delay: {delay:?}"
+            );
+        }
     }
 
     #[test]
@@ -3353,5 +3386,244 @@ mod body_fetch_recovery_tests {
             0,
             "a recently processed block must not be pulled again"
         );
+    }
+}
+
+#[cfg(test)]
+mod execution_payload_tests {
+    use super::*;
+    use crate::tests::util::{FakeGossipServer, data_handler_stub, peer_list_item};
+    use crate::types::GossipResponse;
+    use irys_database::DatabaseProvider;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::PeerList;
+    use irys_domain::chain_sync_state::ChainSyncState;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::v2::GossipDataV2;
+    use irys_types::{NodeConfig, PeerScore};
+    use reth::primitives::Header;
+    use reth::primitives::proofs::calculate_ommers_root;
+    use reth_ethereum_primitives::BlockBody as EvmBlockBody;
+
+    type TestHandler =
+        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
+
+    fn test_handler() -> (irys_testing_utils::tempfile::TempDir, Arc<TestHandler>) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        (dir, handler)
+    }
+
+    fn payload_request(block: Block) -> GossipRequestV2<Block> {
+        let miner_address = IrysAddress::repeat_byte(0x33);
+        GossipRequestV2 {
+            peer_id: IrysPeerId::from(miner_address),
+            miner_address,
+            data: block,
+        }
+    }
+
+    /// Returns a block whose header commits to one ommer, and a copy with
+    /// the same header (so the same hash) but an empty body.
+    fn matching_and_mismatched_blocks() -> (Block, Block) {
+        let ommers = vec![Header::default()];
+        let header = Header {
+            number: 1,
+            ommers_hash: calculate_ommers_root(&ommers),
+            ..Default::default()
+        };
+        let matching = Block {
+            header: header.clone(),
+            body: EvmBlockBody {
+                ommers,
+                ..Default::default()
+            },
+        };
+        let mismatched = Block {
+            header,
+            body: EvmBlockBody::default(),
+        };
+        (matching, mismatched)
+    }
+
+    #[tokio::test]
+    async fn mismatched_payload_is_rejected_and_matching_copy_is_accepted() {
+        let (_dir, handler) = test_handler();
+        let (matching, mismatched) = matching_and_mismatched_blocks();
+        let evm_block_hash = matching.hash_slow();
+        assert_eq!(mismatched.hash_slow(), evm_block_hash);
+
+        let result = handler
+            .handle_execution_payload(payload_request(mismatched))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(GossipError::InvalidData(
+                    InvalidDataError::ExecutionPayloadBodyMismatch(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            !handler
+                .execution_payload_cache
+                .is_payload_in_cache(&evm_block_hash)
+                .await
+        );
+        assert!(
+            !handler
+                .cache
+                .seen_execution_payload_from_any_peer(&evm_block_hash)
+                .expect("seen check"),
+            "a rejected copy must not be recorded as seen"
+        );
+
+        handler
+            .handle_execution_payload(payload_request(matching.clone()))
+            .await
+            .expect("matching copy is accepted");
+        let cached = handler
+            .execution_payload_cache
+            .get_sealed_block_from_cache(&evm_block_hash)
+            .await
+            .expect("matching copy is cached");
+        assert_eq!(cached.into_block(), matching);
+        assert!(
+            handler
+                .cache
+                .seen_execution_payload_from_any_peer(&evm_block_hash)
+                .expect("seen check")
+        );
+    }
+
+    /// A peer that serves a payload the pull rejects on every attempt
+    /// must surface as an error to the caller, not as success.
+    #[tokio::test]
+    async fn pull_fails_when_every_served_payload_is_rejected() {
+        let (_dir, handler) = test_handler();
+        let (matching, mismatched) = matching_and_mismatched_blocks();
+        let evm_block_hash = matching.hash_slow();
+
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(mismatched.clone())))
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x41, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        handler.peer_list.add_or_update_peer(peer, true);
+
+        let result = handler
+            .pull_and_add_execution_payload_to_cache(evm_block_hash, false)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(GossipError::PeerNetwork(
+                    PeerNetworkError::FailedToRequestData(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            !handler
+                .execution_payload_cache
+                .is_payload_in_cache(&evm_block_hash)
+                .await
+        );
+        let score = handler
+            .peer_list
+            .get_peer(&peer_id)
+            .expect("peer is known")
+            .reputation_score
+            .get();
+        assert!(score < PeerScore::INITIAL, "score {score}");
+    }
+
+    /// A peer that serves a payload with the requested hash but a body that
+    /// does not match its header is scored down, and the pull takes the
+    /// payload from the next peer.
+    #[tokio::test]
+    async fn pull_skips_peer_that_serves_mismatched_body() {
+        let (_dir, handler) = test_handler();
+        let (matching, mismatched) = matching_and_mismatched_blocks();
+        let evm_block_hash = matching.hash_slow();
+
+        let mismatched_server = FakeGossipServer::new();
+        mismatched_server.set_on_pull_data_request(move |_| {
+            GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(mismatched.clone())))
+        });
+        let mismatched_peer =
+            peer_list_item(0x41, mismatched_server.spawn(), true, PeerScore::INITIAL);
+        let mismatched_peer_id = mismatched_peer.peer_id;
+        handler.peer_list.add_or_update_peer(mismatched_peer, true);
+
+        // The first request gets no data, so the first round always waits
+        // for the mismatched peer. Later requests get the matching payload.
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = matching.clone();
+        let matching_server = FakeGossipServer::new();
+        matching_server.set_on_pull_data_request(move |_| {
+            if requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                GossipResponse::Accepted(None)
+            } else {
+                GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(served.clone())))
+            }
+        });
+        let matching_peer = peer_list_item(0x42, matching_server.spawn(), true, PeerScore::INITIAL);
+        handler.peer_list.add_or_update_peer(matching_peer, true);
+
+        handler
+            .pull_and_add_execution_payload_to_cache(evm_block_hash, false)
+            .await
+            .expect("pull takes the payload from the matching peer");
+        let cached = handler
+            .execution_payload_cache
+            .get_sealed_block_from_cache(&evm_block_hash)
+            .await
+            .expect("matching payload is cached");
+        assert_eq!(cached.into_block(), matching);
+        let score = handler
+            .peer_list
+            .get_peer(&mismatched_peer_id)
+            .expect("peer is known")
+            .reputation_score
+            .get();
+        assert!(score < PeerScore::INITIAL, "score {score}");
+    }
+
+    /// An EVM payload gossiped before its Irys block must be served when
+    /// validation of that block waits for it.
+    #[tokio::test]
+    async fn early_gossiped_payload_is_served_to_validation() {
+        let (_dir, handler) = test_handler();
+        let (matching, _) = matching_and_mismatched_blocks();
+        let evm_block_hash = matching.hash_slow();
+
+        handler
+            .handle_execution_payload(payload_request(matching.clone()))
+            .await
+            .expect("payload is accepted");
+
+        let payload = tokio::time::timeout(
+            Duration::from_secs(5),
+            handler
+                .execution_payload_cache
+                .wait_for_sealed_block(&evm_block_hash, false),
+        )
+        .await
+        .expect("served from the cache without a network request")
+        .expect("payload is in the cache");
+        assert_eq!(payload.into_block(), matching);
     }
 }
