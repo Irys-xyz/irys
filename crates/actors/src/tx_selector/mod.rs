@@ -2,19 +2,14 @@ pub(crate) mod helpers;
 
 use crate::block_discovery::{TxLookupResult, get_data_tx_in_parallel_inner};
 use crate::block_producer::ledger_expiry::LedgerExpiryError;
-use crate::block_validation::{required_ingress_proofs_total, submit_slot_assignees};
 use crate::chunk_ingress_service::ChunkIngressState;
 use crate::data_tx_validation::data_tx_structural_defect;
-use crate::ingress_proof_coverage::{required_coverage, touched_slot_ranges};
 use crate::mempool_guard::MempoolReadGuard;
 use crate::mempool_service::{AtomicMempoolState, MempoolTxs, validate_commitment_transaction};
 use crate::shadow_tx_generator::PublishLedgerWithTxs;
 use eyre::{OptionExt as _, eyre};
 use futures::FutureExt as _;
-use helpers::{
-    CoverageTx, anchor_valid_ingress_proofs, min_ingress_proof_anchor_height,
-    same_chain_ingress_proofs, select_coverage, unexpired_ingress_proofs,
-};
+use helpers::{PublishCoverageInput, build_publish_coverage_input};
 use irys_database::DatabaseProvider;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
 use irys_database::tables::{CachedDataRoots, IngressProofs};
@@ -923,9 +918,8 @@ pub async fn select_best_txs(
 }
 
 struct PublishCoverageGroup {
-    candidates: Vec<(IngressProof, IrysAddress)>,
+    input: PublishCoverageInput,
     tx_header: DataTransactionHeader,
-    coverage_tx: CoverageTx,
     submit_start_offset: u64,
 }
 
@@ -940,8 +934,6 @@ fn select_publish_coverage_groups(
     coverage_groups: Vec<PublishCoverageGroup>,
     chunk_size: u64,
     publish_cap: usize,
-    max_proofs_per_tx: usize,
-    max_proofs_per_signer: usize,
     max_proofs_per_block: usize,
 ) -> eyre::Result<PublishCoverageSelection> {
     let mut selected = PublishCoverageSelection {
@@ -959,13 +951,7 @@ fn select_publish_coverage_groups(
             );
             break;
         }
-        let Some(proofs) = select_coverage(
-            &group.candidates,
-            &group.coverage_tx,
-            chunk_size,
-            max_proofs_per_tx,
-            max_proofs_per_signer,
-        ) else {
+        let Some(proofs) = group.input.select(chunk_size) else {
             continue;
         };
         if !try_reserve_ingress_proof_group(
@@ -979,6 +965,7 @@ fn select_publish_coverage_groups(
             .iter()
             .map(|proof| {
                 group
+                    .input
                     .candidates
                     .iter()
                     .find(|(candidate, _)| candidate.id() == proof.id())
@@ -1011,7 +998,6 @@ async fn get_publish_txs_and_proofs(
     own_submit_txs: &[DataTransactionHeader],
 ) -> Result<PublishLedgerWithTxs, eyre::Error> {
     let mut coverage_groups = Vec::<PublishCoverageGroup>::new();
-    // IMPORTANT: must be valid for THE HEIGHT WE ARE ABOUT TO PRODUCE
     let next_block_height = current_height + 1;
     // Parent of the block we're producing (`select_best_txs` truncates the
     // canonical chain at the parent, so it is the last entry). Bounds the §4b
@@ -1020,10 +1006,6 @@ async fn get_publish_txs_and_proofs(
         .last()
         .ok_or_eyre("canonical chain must contain the parent block")?
         .header();
-
-    // only max anchor age is constrained for ingress proofs
-    let min_ingress_proof_anchor_height =
-        min_ingress_proof_anchor_height(next_block_height, ctx.config);
 
     let selected = {
         let geometry = ctx.config.data_tree_geometry();
@@ -1153,35 +1135,12 @@ async fn get_publish_txs_and_proofs(
 
         let publish_cap = usize::try_from(ctx.config.consensus.mempool.max_publish_txs_per_block)
             .expect("max_publish_txs_per_block to fit into usize");
-        let required_count = usize::from(required_ingress_proofs_total(
-            &ctx.config.consensus.hardforks,
-            current_timestamp,
-            epoch_snapshot,
-        ));
-        let configured_assignees = usize::from(
-            ctx.config
-                .number_of_ingress_proofs_from_assignees_at(current_timestamp),
-        );
-        let max_proofs_per_tx = usize::from(
-            ctx.config
-                .consensus
-                .hardforks
-                .max_ingress_proofs_per_tx_at(current_timestamp),
-        );
-        let max_proofs_per_signer = usize::from(
-            ctx.config
-                .consensus
-                .hardforks
-                .max_ingress_proofs_per_signer_per_tx_at(current_timestamp),
-        );
         let max_proofs_per_block = usize::from(
             ctx.config
                 .consensus
                 .hardforks
                 .max_ingress_proofs_per_block_at(current_timestamp),
         );
-        let geometry = ctx.config.data_tree_geometry();
-
         for tx_header in &tx_headers {
             debug!(
                 "Processing publish candidate tx {} {:#?}",
@@ -1234,82 +1193,29 @@ async fn get_publish_txs_and_proofs(
                 continue;
             }
 
-            let data_commitment = tx_header.data_commitment(&geometry);
-            let Ok(chunk_count) = u32::try_from(
-                tx_header
-                    .data_size
-                    .div_ceil(ctx.config.consensus.chunk_size),
-            ) else {
-                continue;
-            };
-            let slot_ranges = touched_slot_ranges(
-                submit_start_offset,
-                chunk_count,
-                epoch_snapshot.partition_chunks(),
-            );
-            if slot_ranges.is_empty() {
-                continue;
-            }
-            let slot_assignees = slot_ranges
-                .iter()
-                .map(|range| submit_slot_assignees(epoch_snapshot, range.slot_index))
-                .collect::<Vec<_>>();
-            let requirement =
-                required_coverage(required_count, configured_assignees, &slot_assignees);
-
             let stored_proofs = ctx
                 .db
                 .view_cache_eyre(|read_tx| ingress_proofs_by_tx(read_tx, tx_header.id))?
                 .into_iter()
-                .map(|(_root, cached_proof)| cached_proof);
-            // External ingest rejects foreign-chain proofs, but direct or
-            // pre-existing cache rows can bypass that path.
-            let stored_proofs =
-                same_chain_ingress_proofs(stored_proofs, ctx.config.consensus.chain_id);
-            let non_expired =
-                unexpired_ingress_proofs(stored_proofs, ctx.block_tree, ctx.db, ctx.config);
-            let anchor_valid_proofs = anchor_valid_ingress_proofs(
-                non_expired,
+                .map(|(_root, cached_proof)| cached_proof)
+                .collect();
+            let Some(input) = build_publish_coverage_input(
+                tx_header,
+                stored_proofs,
+                Some(submit_start_offset),
+                next_block_height,
+                current_timestamp,
+                epoch_snapshot,
                 ctx.block_tree,
                 ctx.db,
-                min_ingress_proof_anchor_height,
-            )?;
-            let candidates = anchor_valid_proofs
-                .into_iter()
-                .filter_map(|cached| {
-                    let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
-                        && cached.proof.chunk_end <= chunk_count;
-                    match cached.proof.data_commitment(&geometry) {
-                        Ok(proof_commitment)
-                            if proof_commitment == data_commitment
-                                && valid_range
-                                && epoch_snapshot.is_staked(cached.address) =>
-                        {
-                            Some((cached.proof, cached.address))
-                        }
-                        Ok(_) => None,
-                        Err(error) => {
-                            warn!(
-                                tx.id = ?tx_header.id,
-                                proof.id = ?cached.proof.id(),
-                                %error,
-                                "Stored ingress proof is invalid; skipping it"
-                            );
-                            None
-                        }
-                    }
-                })
-                .collect();
+                ctx.config,
+            )?
+            else {
+                continue;
+            };
             coverage_groups.push(PublishCoverageGroup {
-                candidates,
+                input,
                 tx_header: tx_header.clone(),
-                coverage_tx: CoverageTx {
-                    tx_id: tx_header.id,
-                    data_size: tx_header.data_size,
-                    slot_ranges,
-                    slot_assignees,
-                    requirement,
-                },
                 submit_start_offset,
             });
         }
@@ -1318,8 +1224,6 @@ async fn get_publish_txs_and_proofs(
             coverage_groups,
             ctx.config.consensus.chunk_size,
             publish_cap,
-            max_proofs_per_tx,
-            max_proofs_per_signer,
             max_proofs_per_block,
         )?
     };

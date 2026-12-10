@@ -1,15 +1,19 @@
 use crate::anchor_validation::validate_ingress_proof_anchor_for_inclusion;
+use crate::block_validation::{required_ingress_proofs_total, submit_slot_assignees};
 use crate::chunk_ingress_service::ChunkIngressServiceInner;
 use crate::ingress_proof_coverage::{
     CoverageRequirement, IngressProofGroup, SlotRange, check_group_order, check_no_idle_proofs,
-    credit_tx, ingress_proof_credit_order_key,
+    credit_tx, ingress_proof_credit_order_key, required_coverage, touched_slot_ranges,
 };
 use irys_database::DatabaseProvider;
 use irys_database::tables::CompactCachedIngressProof;
-use irys_domain::BlockTreeReadGuard;
+use irys_domain::{BlockTreeReadGuard, EpochSnapshot};
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_types::ingress::CachedIngressProof;
-use irys_types::{Config, H256, IngressProof, IrysAddress, IrysTransactionCommon, U256};
+use irys_types::{
+    Config, DataTransactionHeader, H256, IngressProof, IrysAddress, IrysTransactionCommon, U256,
+    UnixTimestamp,
+};
 use reth::rpc::types::BlockId;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -136,6 +140,7 @@ pub(crate) fn unexpired_ingress_proofs(
 
 /// Keep the first proof for each stored signer. Later duplicates are counted
 /// and dropped. Order of the kept proofs is the input order.
+#[cfg(test)]
 pub(crate) fn dedup_ingress_proofs_by_signer(
     proofs: Vec<CachedIngressProof>,
 ) -> (Vec<CachedIngressProof>, usize) {
@@ -188,6 +193,127 @@ pub(crate) struct CoverageTx {
     pub slot_ranges: Vec<SlotRange>,
     pub slot_assignees: Vec<BTreeSet<IrysAddress>>,
     pub requirement: CoverageRequirement,
+}
+
+pub(crate) struct PublishCoverageInput {
+    pub candidates: Vec<(IngressProof, IrysAddress)>,
+    pub coverage_tx: CoverageTx,
+    pub max_proofs_per_tx: usize,
+    pub max_proofs_per_signer: usize,
+}
+
+impl PublishCoverageInput {
+    pub(crate) fn select(&self, chunk_size: u64) -> Option<Vec<IngressProof>> {
+        select_coverage(
+            &self.candidates,
+            &self.coverage_tx,
+            chunk_size,
+            self.max_proofs_per_tx,
+            self.max_proofs_per_signer,
+        )
+    }
+}
+
+/// Builds the proof candidates and coverage rule used for Publish promotion.
+pub(crate) fn build_publish_coverage_input(
+    tx_header: &DataTransactionHeader,
+    stored_proofs: Vec<CompactCachedIngressProof>,
+    submit_start_offset: Option<u64>,
+    next_block_height: u64,
+    requirement_timestamp: UnixTimestamp,
+    epoch_snapshot: &EpochSnapshot,
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    config: &Config,
+) -> eyre::Result<Option<PublishCoverageInput>> {
+    if config.consensus.chunk_size == 0 {
+        return Ok(None);
+    }
+    let Ok(chunk_count) = u32::try_from(tx_header.data_size.div_ceil(config.consensus.chunk_size))
+    else {
+        return Ok(None);
+    };
+    let slot_ranges = submit_start_offset
+        .map(|start| touched_slot_ranges(start, chunk_count, epoch_snapshot.partition_chunks()))
+        .unwrap_or_default();
+    if submit_start_offset.is_some() && slot_ranges.is_empty() {
+        return Ok(None);
+    }
+    let slot_assignees = slot_ranges
+        .iter()
+        .map(|range| submit_slot_assignees(epoch_snapshot, range.slot_index))
+        .collect::<Vec<_>>();
+    let requirement = required_coverage(
+        usize::from(required_ingress_proofs_total(
+            &config.consensus.hardforks,
+            requirement_timestamp,
+            epoch_snapshot,
+        )),
+        usize::from(config.number_of_ingress_proofs_from_assignees_at(requirement_timestamp)),
+        &slot_assignees,
+    );
+
+    // Direct cache rows can bypass external ingest's chain-id check.
+    let stored_proofs = same_chain_ingress_proofs(stored_proofs, config.consensus.chain_id);
+    let non_expired = unexpired_ingress_proofs(stored_proofs, block_tree, db, config);
+    // Ingress proof anchors have a maximum age but no minimum age.
+    let anchor_valid = anchor_valid_ingress_proofs(
+        non_expired,
+        block_tree,
+        db,
+        min_ingress_proof_anchor_height(next_block_height, config),
+    )?;
+    let geometry = config.data_tree_geometry();
+    let data_commitment = tx_header.data_commitment(&geometry);
+    let candidates = anchor_valid
+        .into_iter()
+        .filter_map(|cached| {
+            let valid_range = cached.proof.chunk_start < cached.proof.chunk_end
+                && cached.proof.chunk_end <= chunk_count;
+            match cached.proof.data_commitment(&geometry) {
+                Ok(proof_commitment)
+                    if proof_commitment == data_commitment
+                        && valid_range
+                        && epoch_snapshot.is_staked(cached.address) =>
+                {
+                    Some((cached.proof, cached.address))
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    warn!(
+                        tx.id = ?tx_header.id,
+                        proof.id = ?cached.proof.id(),
+                        %error,
+                        "Stored ingress proof is invalid; skipping it"
+                    );
+                    None
+                }
+            }
+        })
+        .collect();
+
+    Ok(Some(PublishCoverageInput {
+        candidates,
+        coverage_tx: CoverageTx {
+            tx_id: tx_header.id,
+            data_size: tx_header.data_size,
+            slot_ranges,
+            slot_assignees,
+            requirement,
+        },
+        max_proofs_per_tx: usize::from(
+            config
+                .consensus
+                .hardforks
+                .max_ingress_proofs_per_tx_at(requirement_timestamp),
+        ),
+        max_proofs_per_signer: usize::from(
+            config
+                .consensus
+                .hardforks
+                .max_ingress_proofs_per_signer_per_tx_at(requirement_timestamp),
+        ),
+    }))
 }
 
 fn ranges_overlap(first: &IngressProof, second: &IngressProof) -> bool {
@@ -768,9 +894,13 @@ mod tests {
         tx_header.data_tree_root = DataTreeRoot(H256::repeat_byte(1));
         tx_header.data_size = coverage_tx.data_size;
         PublishCoverageGroup {
-            candidates,
+            input: super::PublishCoverageInput {
+                candidates,
+                coverage_tx,
+                max_proofs_per_tx: 80,
+                max_proofs_per_signer: 8,
+            },
             tx_header,
-            coverage_tx,
             submit_start_offset: 0,
         }
     }
@@ -783,8 +913,6 @@ mod tests {
                 .collect(),
             CHUNK_SIZE,
             usize::MAX,
-            80,
-            8,
             2_200,
         )
         .expect("two-slot publish selection");
@@ -794,9 +922,8 @@ mod tests {
             .map(|marker| n10_publish_group(marker, 3))
             .collect::<Vec<_>>();
         groups.push(n10_publish_group(100, 1));
-        let three_slot =
-            select_publish_coverage_groups(groups, CHUNK_SIZE, usize::MAX, 80, 8, 2_200)
-                .expect("three-slot publish selection");
+        let three_slot = select_publish_coverage_groups(groups, CHUNK_SIZE, usize::MAX, 2_200)
+            .expect("three-slot publish selection");
         assert_eq!((three_slot.txs.len(), three_slot.proofs.len()), (74, 2_200));
         assert!(
             !three_slot

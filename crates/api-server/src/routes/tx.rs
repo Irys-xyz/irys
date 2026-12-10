@@ -318,8 +318,9 @@ pub async fn get_tx_promotion_status(
 /// Read-only Submit-ledger ingress status for one data transaction.
 ///
 /// `promotion_height` is the only evidence of promotion. Enough eligible
-/// proofs leave it null. `proof_requirements_met` is true only when both
-/// deficits are zero, and it does not promise inclusion in the next block.
+/// proofs leave it null. `proof_requirements_met` is true when the producer's
+/// proof selector can build a valid promotion set. It does not promise
+/// inclusion in the next block.
 /// The deficits overlap: do not add `remaining.total` and `remaining.assigned`.
 ///
 /// Once promoted, `proofs`, `requirements`, `remaining`, `coverage`, and
@@ -356,7 +357,7 @@ pub struct IngressStatus {
     pub requirements: Option<IngressProofPair>,
     /// Null once promoted. Otherwise `max(0, requirement - eligible)` for each gate.
     pub remaining: Option<IngressProofPair>,
-    /// Null once promoted. Otherwise true only when both deficits are zero.
+    /// Null once promoted. Otherwise true when a valid promotion proof set exists.
     pub proof_requirements_met: Option<bool>,
     /// Null once promoted.
     pub coverage: Option<ingress_status::IngressCoverage>,
@@ -702,6 +703,7 @@ mod tests {
                 signer(4, false, true),
                 signer(5, false, false),
             ],
+            selector_ready: false,
         }
     }
 
@@ -786,6 +788,7 @@ mod tests {
                 .expect("coverage"),
             ),
             signers: vec![signer(9, false, true)],
+            selector_ready: true,
         };
         let ready = unpromoted_ingress_status(&header, &as_of, &met);
         assert!(ready.promotion_height.is_none());
