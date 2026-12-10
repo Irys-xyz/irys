@@ -322,6 +322,11 @@ The products use checked arithmetic. This equality requires `bytes` to end at
 the exact end of the derived segment range. The last segment can be short only
 when it is the last data segment.
 
+Verification binds `bytes` to `first_segment`, the derived `m`, `G`, `n`, and
+`D`. A caller must compare `first_segment` with the requested first segment.
+The caller must compare the derived `m` with the requested count. The caller
+must use an anchored `D` (§6).
+
 For a half-open node interval `[a, b)` in a pair-and-carry tree with `N`
 nodes at level 0, `boundary(a, b, N)` is the number of missing boundary
 siblings. It is also the order in which the proof stores them:

@@ -470,6 +470,14 @@ impl DataTree {
     /// slice must have the exact length for its chunk and must match the stored
     /// chunk leaf. When the range is in one chunk, both slices must be equal.
     /// These checks finish before any boundary sibling is built.
+    ///
+    /// `first_segment` and `segment_count` select the half-open range.
+    /// Verification binds the supplied bytes to this range, the tree geometry,
+    /// the data size, and the commitment. The verifier takes `first_segment` as
+    /// input. It derives `segment_count` from the byte length. The caller must
+    /// compare `first_segment` with the requested first segment. The caller must
+    /// compare the derived `segment_count` with the requested count. The caller
+    /// must verify against an anchored commitment (spec §6).
     pub fn segment_range_proof(
         &self,
         first_segment: u64,
