@@ -413,6 +413,12 @@ impl Config {
             self.consensus.mempool.max_data_tx_chunks > 0,
             "mempool.max_data_tx_chunks must be > 0"
         );
+        ensure!(
+            self.consensus.mempool.max_data_tx_chunks <= u64::from(irys_data_tree::MAX_CHUNK_COUNT),
+            "mempool.max_data_tx_chunks ({}) must be <= {} (MAX_CHUNK_COUNT)",
+            self.consensus.mempool.max_data_tx_chunks,
+            irys_data_tree::MAX_CHUNK_COUNT
+        );
         self.consensus
             .data_tree_geometry()
             .map_err(|error| error.wrap_err("invalid data tree geometry"))?;
@@ -2162,6 +2168,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn admission_cap_does_not_change_data_tree_geometry() {
+        let mut consensus = ConsensusConfig::testing();
+        let geometry = consensus.data_tree_geometry().unwrap();
+        consensus.mempool.max_data_tx_chunks = 1;
+        assert_eq!(consensus.data_tree_geometry().unwrap(), geometry);
+    }
+
     #[rstest]
     #[case::not_power_of_two(32, 3)]
     #[case::above_maximum(1 << 20, 512)]
@@ -2187,14 +2201,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_max_data_tx_chunks_above_u32() {
+    fn validate_rejects_max_data_tx_chunks_above_tree_limit() {
         let mut node_config = NodeConfig::testing();
         node_config.consensus.get_mut().mempool.max_data_tx_chunks = u64::from(u32::MAX) + 1;
         let err = Config::new_with_random_peer_id(node_config)
             .validate()
-            .expect_err("max_data_tx_chunks must fit in u32")
+            .expect_err("max_data_tx_chunks must not exceed the tree limit")
             .to_string();
-        assert!(err.contains("invalid data tree geometry"), "got: {err}");
+        assert!(err.contains("MAX_CHUNK_COUNT"), "got: {err}");
     }
 
     #[test]

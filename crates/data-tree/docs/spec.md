@@ -80,14 +80,16 @@ The price: about 11% more hashing per chunk and 3% per chunk-proof check (§8).
 | Parameter | Mainnet and testnet | `testing()` | Rule |
 | --- | --- | --- | --- |
 | `chunk_size` | 262,144 | 32 | unchanged consensus field |
-| `segments_per_chunk` (SPC) | 64 | 4 | NEW consensus config field: a power of two, 1 ≤ SPC ≤ 256 in the tree; consumers may impose tighter rules. `chunk_size ≥ 1`, `chunk_size % SPC == 0`, `1 ≤ max_data_tx_chunks ≤ 2^32 − 1`, and `chunk_size × max_data_tx_chunks < 2^64` (no `u64` overflow), checked at config load |
+| `segments_per_chunk` (SPC) | 64 | 4 | NEW consensus config field: a power of two, 1 ≤ SPC ≤ 256 in the tree; consumers may impose tighter rules. `chunk_size ≥ 1`, `chunk_size % SPC == 0`, and `chunk_size × MAX_CHUNK_COUNT < 2^64` (no `u64` overflow), checked at config load |
 | `segment_size` | 4,096 | 8 | `chunk_size / SPC` |
 | `h` | 6 | 2 | `log2(SPC)`, the height of a chunk subtree |
-| `max_data_tx_chunks` | 20,971,520 (`2^24 + 2^22`, 5 TiB) | same | unchanged. At most `2^32 − 1`: `chunk_key` and `chunk_leaf` encode `c` as `be32`, and `Geometry::new` takes `u32` |
 
-`G = (chunk_size, segments_per_chunk, max_data_tx_chunks)`. `size_witness` uses the first two.
+`G = (chunk_size, segments_per_chunk)`.
 
-The tree is a general primitive. A bound tighter than the rule above belongs to the consumer, not to the tree.
+The tree is a general primitive. `MAX_CHUNK_COUNT = 2^32 − 1` is the largest
+chunk count it encodes because `chunk_key` and `chunk_leaf` encode `c` as
+`be32`. The maximum transaction size is a consumer admission rule, not part of
+`G`; any bound tighter than `MAX_CHUNK_COUNT` belongs to the consumer.
 
 | Name | Value |
 | --- | --- |
@@ -101,7 +103,7 @@ Each value has its own newtype in code, so a function signature rejects the wron
 A range `a .. b` is half-open `[a, b)`, a range `a ..= b` includes both ends, and a range `a ..` runs from `a` through the last element.
 
 ```
-n = data_size, with 1 ≤ n ≤ max_data_tx_chunks × chunk_size
+n = data_size, with 1 ≤ n ≤ MAX_CHUNK_COUNT × chunk_size
 C                    = ceil(n / chunk_size)                  // chunk count, C ≥ 1
 chunk_len(n, c)      = min(chunk_size, n − c × chunk_size)   // for c < C: 1 ..= chunk_size
 seg_start(c, j)      = c × chunk_size + j × segment_size
@@ -109,7 +111,7 @@ segment_len(n, c, j) = 0                                 if seg_start(c, j) ≥ 
                      = min(segment_size, n − seg_start)  otherwise
 ```
 
-- `c` is the chunk index in the upload (`TxChunkOffset`, `u32`), never a byte offset. `c < C ≤ 20,971,520` fits `u32`.
+- `c` is the chunk index in the upload (`TxChunkOffset`, `u32`), never a byte offset. `c < C ≤ MAX_CHUNK_COUNT` fits `u32`.
 - `j` is the segment index in the chunk, `0 ≤ j < SPC`.
 - Use checked arithmetic. `segment_len` must never subtract past zero: an unsigned `n − seg_start` wraps when the segment starts past the data.
 
@@ -247,7 +249,7 @@ A size proof is a chunk proof of `rightmost_chunk(n)` or a segment proof of `rig
 | Size check | `(G, data_commitment, data_tree_root, data_size)`; no proof bytes | none |
 
 ```
-max = max_data_tx_chunks × chunk_size
+max = MAX_CHUNK_COUNT × chunk_size
 A proof is a byte string of 32 × k bytes; proof[i] is its i-th 32-byte hash.
 
 verify_chunk(G, D, n, c, bytes, proof):   // D: an anchored data_commitment (§6)
@@ -551,7 +553,7 @@ n        C  data_tree_root                                                    da
 | Segment proofs | every segment for `C ≤ 2`; for 917,504: `(3, 5)`, `(3, 31)` (last full), `(3, 32)` (first empty), `(3, 63)`; the partial segment `(0, 1)` of 4,097 B; the printed testing proof `(n = 112, c = 3, j = 1)`; testing geometry, `n = 20`, segments 0 and 1, under the commitment whose leaf 3 is not `empty(0)` (§5). `size_proof` is true for `rightmost_segment(n)` (§5); every upload under an honest commitment has that case |
 | Segment range proofs | testing geometry, `n = 117`: one segment; a range inside one chunk; a range across a chunk boundary; one whole chunk; multiple chunks; the first segment; the last partial segment; and the whole data. The one-segment proof equals the segment-proof format |
 | Multi-segment | option B. In one chunk, `m` = 1, 2, 4 and 64: each case is `m` segment proofs (the `h` in-chunk siblings each) and one shared chunk proof. The full segment proof is those siblings concatenated with the chunk proof, including when `C = 1`. An adjacent pair in one chunk. A pair in two chunks, which is two chunk proofs |
-| Negative | wrong `data_size` with the same `C` and with another `C`; `c ≥ C`; proof one hash too long and too short; empty proof for `C > 1`; chunk length ±1; one flipped bit per sibling; a zero-padded segment; `data_size = 0`; a valid proof shown at another index with different bytes; a 64 B segment equal to `l ‖ r`; a commitment re-derived from an unauthenticated pair (§6); a pinned sibling that is not `empty(ℓ)`, one at level 0 and one at a higher level, each under its malicious commitment; test geometry, `n = 20`, a hash other than `empty(0)` at leaf 3: segments 0 and 1 verify and segments 2 and 3 fail (§5); an honest chunk proof and an honest segment proof whose last hash is `size_witness(G, n+1)`; `data_size = max_data_size + 1`; `n = 96` chunk 2 shown as chunk 1 of `n' = 64` against the re-derived commitment (§6); `size_proof_wrong_size`: for `n` in {1, 8, 9, 32, 33, 112, 157}, test geometry, the honest rightmost chunk proof and rightmost segment proof of the `n'`-byte upload against `node(data_tree_root(n), size_witness(G, n'))`, for `n' = n − 1`, `n + 1`, the nearest size with another `C`, and the nearest segment boundary with the same `C`; `chunk_root_as_leaf`: a one-chunk proof against `node(R_0, size_witness(G, n))`, a climb that starts at `R_0` instead of `chunk_leaf(0, R_0)`; `rightmost_segment_padding_slot`: `n = 20`, claimed `n' = 25` (`s' = 4`, `j = 3`, one byte), the honest siblings of position 3 and the re-derived commitment for 25, which fails because the honest leaf 3 is `leaf("")`. Each of the last four fails with `CommitmentMismatch` |
+| Negative | wrong `data_size` with the same `C` and with another `C`; `c ≥ C`; proof one hash too long and too short; empty proof for `C > 1`; chunk length ±1; one flipped bit per sibling; a zero-padded segment; `data_size = 0`; a valid proof shown at another index with different bytes; a 64 B segment equal to `l ‖ r`; a commitment re-derived from an unauthenticated pair (§6); a pinned sibling that is not `empty(ℓ)`, one at level 0 and one at a higher level, each under its malicious commitment; test geometry, `n = 20`, a hash other than `empty(0)` at leaf 3: segments 0 and 1 verify and segments 2 and 3 fail (§5); an honest chunk proof and an honest segment proof whose last hash is `size_witness(G, n+1)`; `n = 96` chunk 2 shown as chunk 1 of `n' = 64` against the re-derived commitment (§6); `size_proof_wrong_size`: for `n` in {1, 8, 9, 32, 33, 112, 157}, test geometry, the honest rightmost chunk proof and rightmost segment proof of the `n'`-byte upload against `node(data_tree_root(n), size_witness(G, n'))`, for `n' = n − 1`, `n + 1`, the nearest size with another `C`, and the nearest segment boundary with the same `C`; `chunk_root_as_leaf`: a one-chunk proof against `node(R_0, size_witness(G, n))`, a climb that starts at `R_0` instead of `chunk_leaf(0, R_0)`; `rightmost_segment_padding_slot`: `n = 20`, claimed `n' = 25` (`s' = 4`, `j = 3`, one byte), the honest siblings of position 3 and the re-derived commitment for 25, which fails because the honest leaf 3 is `leaf("")`. Each of the last four fails with `CommitmentMismatch` |
 
 ## 11. Decision log
 
@@ -561,6 +563,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 
 | Date | Decision |
 | --- | --- |
+| 2026-12-10 | Data tree geometry is only `(chunk_size, segments_per_chunk)`. The tree accepts up to `MAX_CHUNK_COUNT = 2^32 − 1`, the be32 chunk-index limit. Maximum transaction size remains a consumer admission rule, because lowering an admission cap must never make stored transactions unverifiable or unminable. |
 | 2026-10-21 | Q1. Proof order is leaf to root, and leaf to root is the default order for every proof in the protocol. Compression is not a reason to pick an order: the measured gap comes from where the constant row bytes sit, not from the order (Appendix A.1) |
 | 2026-10-21 | Q2. A multi-segment answer is independent segment proofs that share one chunk proof. |
 | 2026-10-21 | Q5. The size witness covers `data_size` only: `H(0x02 ‖ be64(data_size))`. Geometry is already on the consensus surface a client needs before it can verify, so the commitment does not repeat it. Superseded 2026-10-22 |

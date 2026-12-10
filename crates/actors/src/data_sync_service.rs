@@ -2515,7 +2515,7 @@ mod ingress_handoff_tests {
             held_bodies: Arc::default(),
             entropy_packing_iterations: 1_000,
             // One segment per chunk: any chunk size is a valid geometry.
-            data_tree_geometry: irys_types::data_tree::Geometry::new(chunk_size, 1, 1)
+            data_tree_geometry: irys_types::data_tree::Geometry::new(chunk_size, 1)
                 .expect("valid test geometry"),
             chain_id: 7,
             timeout: Duration::from_secs(5),

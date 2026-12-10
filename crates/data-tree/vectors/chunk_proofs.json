@@ -4,8 +4,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 262144,
@@ -19,8 +18,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 524288,
@@ -34,8 +32,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 524288,
@@ -49,8 +46,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 786432,
@@ -64,8 +60,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 786432,
@@ -79,8 +74,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 786432,
@@ -94,8 +88,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1048576,
@@ -109,8 +102,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1048576,
@@ -124,8 +116,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1048576,
@@ -139,8 +130,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1048576,
@@ -154,8 +144,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1310720,
@@ -169,8 +158,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1310720,
@@ -184,8 +172,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1310720,
@@ -199,8 +186,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1310720,
@@ -214,8 +200,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1310720,
@@ -229,8 +214,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1572864,
@@ -244,8 +228,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1572864,
@@ -259,8 +242,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1572864,
@@ -274,8 +256,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1572864,
@@ -289,8 +270,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1572864,
@@ -304,8 +284,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1572864,
@@ -319,8 +298,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -334,8 +312,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -349,8 +326,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -364,8 +340,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -379,8 +354,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -394,8 +368,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -409,8 +382,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1835008,
@@ -424,8 +396,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -439,8 +410,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -454,8 +424,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -469,8 +438,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -484,8 +452,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -499,8 +466,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -514,8 +480,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -529,8 +494,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2097152,
@@ -544,8 +508,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -559,8 +522,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -574,8 +536,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -589,8 +550,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -604,8 +564,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -619,8 +578,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -634,8 +592,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -649,8 +606,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -664,8 +620,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2359296,
@@ -679,8 +634,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -694,8 +648,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -709,8 +662,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -724,8 +676,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -739,8 +690,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -754,8 +704,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -769,8 +718,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -784,8 +732,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -799,8 +746,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -814,8 +760,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2621440,
@@ -829,8 +774,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -844,8 +788,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -859,8 +802,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -874,8 +816,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -889,8 +830,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -904,8 +844,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -919,8 +858,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -934,8 +872,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -949,8 +886,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -964,8 +900,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -979,8 +914,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 2883584,
@@ -994,8 +928,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1009,8 +942,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1024,8 +956,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1039,8 +970,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1054,8 +984,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1069,8 +998,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1084,8 +1012,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1099,8 +1026,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1114,8 +1040,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1129,8 +1054,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1144,8 +1068,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1159,8 +1082,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3145728,
@@ -1174,8 +1096,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1189,8 +1110,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1204,8 +1124,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1219,8 +1138,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1234,8 +1152,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1249,8 +1166,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1264,8 +1180,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1279,8 +1194,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1294,8 +1208,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1309,8 +1222,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1324,8 +1236,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1339,8 +1250,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1354,8 +1264,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3407872,
@@ -1369,8 +1278,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1384,8 +1292,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1399,8 +1306,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1414,8 +1320,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1429,8 +1334,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1444,8 +1348,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1459,8 +1362,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1474,8 +1376,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1489,8 +1390,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1504,8 +1404,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1519,8 +1418,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1534,8 +1432,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1549,8 +1446,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1564,8 +1460,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3670016,
@@ -1579,8 +1474,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1594,8 +1488,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1609,8 +1502,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1624,8 +1516,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1639,8 +1530,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1654,8 +1544,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1669,8 +1558,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1684,8 +1572,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1699,8 +1586,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1714,8 +1600,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1729,8 +1614,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1744,8 +1628,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1759,8 +1642,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1774,8 +1656,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1789,8 +1670,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 3932160,
@@ -1804,8 +1684,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1819,8 +1698,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1834,8 +1712,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1849,8 +1726,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1864,8 +1740,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1879,8 +1754,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1894,8 +1768,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1909,8 +1782,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1924,8 +1796,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1939,8 +1810,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1954,8 +1824,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1969,8 +1838,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1984,8 +1852,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -1999,8 +1866,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -2014,8 +1880,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -2029,8 +1894,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4194304,
@@ -2044,8 +1908,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2059,8 +1922,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2074,8 +1936,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2089,8 +1950,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2104,8 +1964,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2119,8 +1978,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2134,8 +1992,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2149,8 +2006,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2164,8 +2020,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2179,8 +2034,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2194,8 +2048,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2209,8 +2062,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2224,8 +2076,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2239,8 +2090,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2254,8 +2104,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2269,8 +2118,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2284,8 +2132,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 4456448,
@@ -2299,8 +2146,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1073741824,
@@ -2314,8 +2160,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1073741824,
@@ -2329,8 +2174,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 1073741824,
@@ -2344,8 +2188,7 @@
     {
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "pattern": "mod251",
       "data_size": 112,
@@ -2359,8 +2202,7 @@
     {
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "pattern": "mod251",
       "data_size": 112,
@@ -2374,8 +2216,7 @@
     {
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "pattern": "mod251",
       "data_size": 112,
@@ -2389,8 +2230,7 @@
     {
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "pattern": "mod251",
       "data_size": 112,

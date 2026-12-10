@@ -25,7 +25,9 @@ mod range;
 pub use builder::{DataTree, DataTreeBuilder};
 pub use chunk::chunk_root;
 pub use error::{BuildError, ChunkLengthError, GeometryError, ProofError, SizeError, VerifyError};
-pub use geometry::{Geometry, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight};
+pub use geometry::{
+    Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight,
+};
 pub use hash::{
     TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty, leaf, node, size_witness,
 };

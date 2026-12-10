@@ -2,8 +2,7 @@
   "description": "Segment range proofs (spec §5, §10). Testing geometry, mod251, data_size 117. Proof hashes are in-chunk boundary siblings for each covered chunk, then chunk-tree boundary siblings, then size_witness. At each level, the left boundary is first. Cases cover one segment, one chunk, multiple chunks, a chunk boundary, the first and last segments, a partial last segment, and the whole data.",
   "geometry": {
     "chunk_size": 32,
-    "segments_per_chunk": 4,
-    "max_data_tx_chunks": 20971520
+    "segments_per_chunk": 4
   },
   "cases": [
     {

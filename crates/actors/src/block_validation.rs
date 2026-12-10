@@ -4917,15 +4917,11 @@ fn poa_chunk_within_configured_len(
 
 /// Rejects a data path that is not a v2 chunk proof for any upload, without
 /// the owning header. A chunk proof is a non-zero multiple of 32 bytes: the
-/// siblings, then the size witness (spec §5). Chunk 0 of the largest upload
-/// the geometry allows has the longest proof: `depth(0, C)` is the greatest
-/// depth for `C` chunks and grows with `C` (spec §5).
-fn reject_malformed_data_path(
-    geometry: &irys_data_tree::Geometry,
-    data_path: &[u8],
-) -> Result<(), PreValidationError> {
-    let max_depth = irys_data_tree::depth(0, geometry.max_data_tx_chunks())
-        .expect("a geometry allows at least one chunk");
+/// siblings, then the size witness (spec §5). Chunk 0 at `MAX_CHUNK_COUNT` has
+/// the longest proof: `depth(0, C)` grows with `C` (spec §5).
+fn reject_malformed_data_path(data_path: &[u8]) -> Result<(), PreValidationError> {
+    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
+        .expect("MAX_CHUNK_COUNT is non-zero");
     let max_length = (max_depth as usize + 1) * irys_data_tree::HASH_SIZE;
     if data_path.is_empty()
         || !data_path.len().is_multiple_of(irys_data_tree::HASH_SIZE)
@@ -5053,7 +5049,7 @@ pub fn poa_is_valid(
         let data_tree_geometry = config
             .data_tree_geometry()
             .expect("data tree geometry is validated at load");
-        reject_malformed_data_path(&data_tree_geometry, &data_path.0)?;
+        reject_malformed_data_path(&data_path.0)?;
 
         // The block index places each tx on whole chunks, while the tx_root tree
         // sizes each tx by raw `data_size`. Select the tx by the chunk prefix,
@@ -9824,8 +9820,7 @@ mod tests {
                 Ok(())
             })
             .expect("delete the owning header");
-        let geometry = context.consensus_config.data_tree_geometry().unwrap();
-        let max_depth = irys_data_tree::depth(0, geometry.max_data_tx_chunks()).unwrap() as usize;
+        let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
 
         for length in [0, hash_size - 1, hash_size + 1, (max_depth + 2) * hash_size] {
@@ -9848,8 +9843,7 @@ mod tests {
     async fn poa_data_path_length_bound_is_exact() {
         let (_tmp, _cache_tmp, mut context) = init().await;
         let built = index_submit_poas(&mut context, &[vec![3_u8; 32]]);
-        let geometry = context.consensus_config.data_tree_geometry().unwrap();
-        let max_depth = irys_data_tree::depth(0, geometry.max_data_tx_chunks()).unwrap() as usize;
+        let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
 
         let mut longest = built.poas[0].clone();

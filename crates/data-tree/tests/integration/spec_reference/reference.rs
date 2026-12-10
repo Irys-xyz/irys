@@ -27,22 +27,19 @@ const CHUNK_LEAF_TAG: u8 = 0x08;
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
+/// Largest chunk count representable by the be32 chunk index (spec §2).
+const MAX_CHUNK_COUNT: u32 = u32::MAX;
 
-/// `G = (chunk_size, segments_per_chunk, max_data_tx_chunks)` (spec §2).
+/// `G = (chunk_size, segments_per_chunk)` (spec §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Geometry {
     pub(crate) chunk_size: u64,
     pub(crate) segments_per_chunk: u32,
-    pub(crate) max_data_tx_chunks: u32,
 }
 
 impl Geometry {
     /// Apply the spec §2 validity rules.
-    pub(crate) fn new(
-        chunk_size: u64,
-        segments_per_chunk: u32,
-        max_data_tx_chunks: u32,
-    ) -> Result<Self, &'static str> {
+    pub(crate) fn new(chunk_size: u64, segments_per_chunk: u32) -> Result<Self, &'static str> {
         if !segments_per_chunk.is_power_of_two() || segments_per_chunk > MAX_SEGMENTS_PER_CHUNK {
             return Err("segments_per_chunk must be a power of two in 1..=256");
         }
@@ -52,19 +49,12 @@ impl Geometry {
         if !chunk_size.is_multiple_of(u64::from(segments_per_chunk)) {
             return Err("chunk_size must be a multiple of segments_per_chunk");
         }
-        if max_data_tx_chunks < 1 {
-            return Err("max_data_tx_chunks must be at least 1");
-        }
-        if chunk_size
-            .checked_mul(u64::from(max_data_tx_chunks))
-            .is_none()
-        {
-            return Err("chunk_size * max_data_tx_chunks must fit in u64");
+        if chunk_size.checked_mul(u64::from(MAX_CHUNK_COUNT)).is_none() {
+            return Err("chunk_size * MAX_CHUNK_COUNT must fit in u64");
         }
         Ok(Self {
             chunk_size,
             segments_per_chunk,
-            max_data_tx_chunks,
         })
     }
 
@@ -78,9 +68,9 @@ impl Geometry {
         self.segments_per_chunk.trailing_zeros()
     }
 
-    /// `max = max_data_tx_chunks × chunk_size` (spec §5).
+    /// `max = MAX_CHUNK_COUNT × chunk_size` (spec §5).
     pub(crate) fn max_data_size(&self) -> u64 {
-        self.chunk_size * u64::from(self.max_data_tx_chunks)
+        self.chunk_size * u64::from(MAX_CHUNK_COUNT)
     }
 
     /// `C = ceil(n / chunk_size)` (spec §2). `1 ≤ n ≤ max`.

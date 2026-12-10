@@ -371,7 +371,7 @@ fn invalid_ranges_and_lengths_fail_before_hashing() {
         )
         .is_err()
     );
-    let wrong_geometry = Geometry::new(32, 2, geometry.max_data_tx_chunks()).unwrap();
+    let wrong_geometry = Geometry::new(32, 2).unwrap();
     assert!(
         verify_segment_range(
             &wrong_geometry,

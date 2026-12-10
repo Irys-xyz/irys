@@ -158,7 +158,6 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
     "Segments 0 and 1 of that upload verify; they are in the segment-proof file. ",
     "An honest chunk proof and an honest segment proof whose last hash is size_witness(G, n+1) ",
     "fail before the climb. ",
-    "data_size = max_data_size + 1 is out of range. That case records a one-chunk maximum. ",
     "chunk_proof_at_moved_index: the bytes and proof of chunk 2 of n = 96, the last hash ",
     "size_witness(G, 64), shown as chunk 1 of n' = 64 against the commitment re-derived for 64. ",
     "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
@@ -274,12 +273,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 fn assert_every_upload_has_a_size_proof(cases: impl Iterator<Item = (GeometryJson, u64, bool)>) {
     let mut uploads = std::collections::BTreeMap::new();
     for (geometry, data_size, size_proof) in cases {
-        let upload = (
-            geometry.chunk_size,
-            geometry.segments_per_chunk,
-            geometry.max_data_tx_chunks,
-            data_size,
-        );
+        let upload = (geometry.chunk_size, geometry.segments_per_chunk, data_size);
         *uploads.entry(upload).or_insert(false) |= size_proof;
     }
     for (upload, has_size_proof) in uploads {
@@ -390,11 +384,11 @@ fn primitive_cases() -> Vec<PrimitiveCase> {
         });
     }
 
-    // spec §10: chunk_leaf(c, R). The last index of a maximum upload checks that
-    // be32 holds the largest mainnet chunk index (spec §2). `empty(6)` is the
+    // spec §10: chunk_leaf(c, R). The last tree index checks that be32 holds
+    // the largest chunk index (spec §2). `empty(6)` is the
     // root of an empty mainnet chunk.
     let empty_mainnet_chunk = empty_at_height(geometry.height());
-    let last_mainnet_chunk_index = geometry.max_data_tx_chunks() - 1;
+    let last_mainnet_chunk_index = irys_data_tree::MAX_CHUNK_COUNT - 1;
     let printed_chunk = chunk_slice_from_pattern(testing, PRINTED_DATA_SIZE, PRINTED_CHUNK_INDEX);
     let printed_chunk_root = chunk_root(&testing, &printed_chunk).expect("printed chunk is legal");
     for (chunk_index, root) in [
@@ -1094,7 +1088,6 @@ fn negative_cases() -> Vec<NegativeCase> {
     cases.extend(pinned_sibling_cases());
     cases.extend(mixed_leaf_rejection_cases());
     cases.extend(replaced_witness_cases());
-    cases.push(data_size_above_max_case());
     cases.push(chunk_proof_at_moved_index_case());
     cases.extend(size_proof_wrong_size_cases());
     cases.push(chunk_root_as_leaf_case());
@@ -1444,61 +1437,6 @@ fn replaced_witness_case(
         unanchored_commitment: None,
         proof: hex_of(&proof),
         expected_error: "SizeWitnessMismatch",
-    }
-}
-
-fn data_size_above_max_case() -> NegativeCase {
-    let testing = Geometry::TESTING;
-    // One testing chunk is the maximum, so the next byte is out of range (spec §5).
-    let recorded = Geometry::new(testing.chunk_size(), testing.segments_per_chunk(), 1)
-        .expect("one testing chunk is a valid maximum");
-    let data_size = recorded.max_data_size() + 1;
-    assert_eq!(data_size, testing.chunk_size() + 1);
-    // The proof is valid under a maximum that includes this size. `size_witness` does not use the maximum.
-    let wide = Geometry::new(testing.chunk_size(), testing.segments_per_chunk(), 2)
-        .expect("two testing chunks fit");
-    let (data, tree) = build_upload(wide, MOD251, data_size);
-    let proof = chunk_proof_bytes(&tree, 0);
-    let commitment = tree.data_commitment();
-    let bytes = chunk_slice(&wide, &data, data_size, 0);
-    verify_chunk(&wide, &commitment, data_size, 0, bytes, &proof)
-        .expect("the proof verifies when data_size is in range");
-    let draft = NegativeDraft {
-        name: "data_size_above_max",
-        check: Check::VerifyChunk,
-        geometry: Some(recorded),
-        pattern: Some(MOD251),
-        source_data_size: data_size,
-        data_size,
-        chunk_index: 0,
-        segment_index: None,
-        mutation: Mutation::DataSizeAboveMax,
-        sibling_index: None,
-        proof_chunk_index: None,
-        expected_error: "DataSizeOutOfRange",
-        record_unanchored: false,
-    };
-    reject(&recorded, &draft, &commitment, bytes, &proof);
-    NegativeCase {
-        name: draft.name.to_string(),
-        check: draft.check,
-        geometry: Some(recorded.into()),
-        pattern: Some(MOD251),
-        source_data_size: data_size,
-        data_size,
-        chunk_index: 0,
-        segment_index: None,
-        mutation: Mutation::DataSizeAboveMax,
-        sibling_index: None,
-        proof_chunk_index: None,
-        left: None,
-        right: None,
-        leaf_hash: None,
-        node_hash: None,
-        commitment: hex_of(commitment.as_bytes()),
-        unanchored_commitment: None,
-        proof: hex_of(&proof),
-        expected_error: "DataSizeOutOfRange",
     }
 }
 
@@ -2274,7 +2212,6 @@ fn mutated_input(
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -2378,7 +2315,6 @@ fn mutate_chunk_proof(honest: &[u8], mutation: Mutation) -> Vec<u8> {
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -2413,7 +2349,6 @@ fn mutate_chunk_bytes(chunk: &[u8], mutation: Mutation) -> Vec<u8> {
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -2443,7 +2378,6 @@ fn mutate_segment_proof(honest: &[u8], draft: &NegativeDraft) -> Vec<u8> {
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -2481,7 +2415,6 @@ fn mutate_segment_bytes(geometry: &Geometry, segment: &[u8], mutation: Mutation)
         | Mutation::PinnedSiblingNotEmpty
         | Mutation::BadEmptyLeaf
         | Mutation::ReplacedSizeWitness
-        | Mutation::DataSizeAboveMax
         | Mutation::ChunkProofAtMovedIndex
         | Mutation::RightmostProofOfClaimedSize
         | Mutation::CommitmentOverChunkRoot
@@ -2641,7 +2574,7 @@ fn two_digest_case() -> NegativeCase {
 
 fn two_digest_geometry() -> Geometry {
     let chunk_size = u64::try_from(HASH_SIZE).expect("hash width fits") * 2;
-    Geometry::new(chunk_size, 1, 1).expect("two digests are one segment")
+    Geometry::new(chunk_size, 1).expect("two digests are one segment")
 }
 
 fn build_upload(geometry: Geometry, pattern: &str, data_size: u64) -> (Vec<u8>, DataTree) {
@@ -2743,7 +2676,6 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
-    max_data_tx_chunks: u32,
 }
 
 impl From<Geometry> for GeometryJson {
@@ -2751,7 +2683,6 @@ impl From<Geometry> for GeometryJson {
         Self {
             chunk_size: geometry.chunk_size(),
             segments_per_chunk: geometry.segments_per_chunk(),
-            max_data_tx_chunks: geometry.max_data_tx_chunks(),
         }
     }
 }
@@ -2948,8 +2879,6 @@ enum Mutation {
     BadEmptyLeaf,
     /// The last hash is `size_witness(G, data_size + 1)`. The claim stays `data_size` (spec §5).
     ReplacedSizeWitness,
-    /// `data_size = max_data_size + 1` for the case geometry (spec §5).
-    DataSizeAboveMax,
     /// The honest chunk and proof of chunk `proof_chunk_index`, shown as chunk
     /// `chunk_index` of the claimed `data_size`. The last hash is
     /// `size_witness(G, data_size)`. The commitment is re-derived from the honest

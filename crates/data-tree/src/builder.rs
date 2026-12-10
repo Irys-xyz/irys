@@ -91,7 +91,7 @@ impl DataTreeBuilder {
     /// `chunk_leaf(c, R_c)`, and the caller never passes an index (spec §4).
     /// Callers that hash chunks in parallel use this. `chunk_length` is 0 or
     /// above `chunk_size`, a push after a short chunk, and a chunk count above
-    /// `max_data_tx_chunks` are errors.
+    /// [`crate::MAX_CHUNK_COUNT`] are errors.
     pub fn push_chunk_root(&mut self, root: NodeHash, chunk_length: u64) -> Result<(), BuildError> {
         self.prepare_push(chunk_length)?;
         self.commit_push(root, chunk_length);
@@ -158,10 +158,8 @@ impl DataTreeBuilder {
                 chunk_size: self.geometry.chunk_size(),
             }));
         }
-        if self.pushed_chunk_count() >= self.geometry.max_data_tx_chunks() {
-            return Err(BuildError::TooManyChunks {
-                max_data_tx_chunks: self.geometry.max_data_tx_chunks(),
-            });
+        if self.pushed_chunk_count() == crate::MAX_CHUNK_COUNT {
+            return Err(BuildError::TooManyChunks);
         }
         Ok(())
     }
@@ -199,10 +197,8 @@ impl DataTreeBuilder {
             // The split makes every piece but the last a full chunk, and the
             // last piece `1..=chunk_size`.
             debug_assert!(chunk_length >= 1 && chunk_length <= chunk_size);
-            if pushed >= self.geometry.max_data_tx_chunks() {
-                return Err(BuildError::TooManyChunks {
-                    max_data_tx_chunks: self.geometry.max_data_tx_chunks(),
-                });
+            if pushed == crate::MAX_CHUNK_COUNT {
+                return Err(BuildError::TooManyChunks);
             }
             pushed = pushed.checked_add(1).expect("chunk count fits u32");
             previous_piece_short = chunk_length < chunk_size;
@@ -217,7 +213,7 @@ impl DataTreeBuilder {
         // The push index is `c`: the number of chunks already pushed (spec §4).
         let chunk_index = self.pushed_chunk_count();
         self.push_node_at(0, chunk_leaf(chunk_index, &root));
-        // `max_data_tx_chunks * chunk_size` fits `u64`, and each push is at most
+        // `MAX_CHUNK_COUNT * chunk_size` fits `u64`, and each push is at most
         // one chunk, so the running total fits.
         self.data_size = self
             .data_size
@@ -228,7 +224,7 @@ impl DataTreeBuilder {
 
     fn pushed_chunk_count(&self) -> u32 {
         let layer_length = self.layers.first().map_or(0, Vec::len);
-        // Pushes stop at `max_data_tx_chunks`, which fits `u32`.
+        // Pushes stop at `MAX_CHUNK_COUNT`, which fits `u32`.
         u32::try_from(layer_length).expect("chunk count fits u32")
     }
 

@@ -96,17 +96,12 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
-    max_data_tx_chunks: u32,
 }
 
 impl GeometryJson {
     fn to_reference(self) -> Geometry {
-        Geometry::new(
-            self.chunk_size,
-            self.segments_per_chunk,
-            self.max_data_tx_chunks,
-        )
-        .unwrap_or_else(|err| panic!("vector geometry: {err}"))
+        Geometry::new(self.chunk_size, self.segments_per_chunk)
+            .unwrap_or_else(|err| panic!("vector geometry: {err}"))
     }
 }
 
@@ -403,7 +398,7 @@ impl PatternUpload {
 #[derive(Default)]
 struct UploadSet {
     memo: ChunkRootMemo,
-    uploads: HashMap<(u64, u32, u32, String, u64), PatternUpload>,
+    uploads: HashMap<(u64, u32, String, u64), PatternUpload>,
 }
 
 impl UploadSet {
@@ -411,7 +406,6 @@ impl UploadSet {
         let key = (
             geometry.chunk_size,
             geometry.segments_per_chunk,
-            geometry.max_data_tx_chunks,
             pattern.to_string(),
             data_size,
         );
@@ -733,7 +727,6 @@ fn commitment_is_honest(mutation: &str) -> bool {
         "segment_equals_left_and_right"
             | "pinned_sibling_not_empty"
             | "bad_empty_leaf"
-            | "data_size_above_max"
             | "index_out_of_range"
             | "data_size_zero"
             | "chunk_proof_at_moved_index"
@@ -874,7 +867,7 @@ fn reference_matches_negative_vectors() {
             bytes = claimed_bytes;
         } else if !matches!(
             case.mutation.as_str(),
-            "index_out_of_range" | "data_size_zero" | "data_size_above_max"
+            "index_out_of_range" | "data_size_zero"
         ) {
             let pattern = case.pattern.as_deref().expect("pattern");
             let upload = uploads.get(geometry_json, pattern, case.source_data_size);
@@ -948,9 +941,6 @@ mod differential {
         VerifyError, depth, empty,
     };
 
-    /// spec §2: the maximum chunk count of every geometry here.
-    const MAX_DATA_TX_CHUNKS: u32 = 20_971_520;
-
     /// spec §2 mainnet geometry.
     const MAINNET_CHUNK_SIZE: u64 = 262_144;
     const MAINNET_SEGMENTS_PER_CHUNK: u32 = 64;
@@ -984,14 +974,10 @@ mod differential {
     impl Pair {
         fn new(chunk_size: u64, segments_per_chunk: u32) -> Self {
             Self {
-                reference: Geometry::new(chunk_size, segments_per_chunk, MAX_DATA_TX_CHUNKS)
+                reference: Geometry::new(chunk_size, segments_per_chunk)
                     .expect("reference geometry"),
-                crate_geometry: CrateGeometry::new(
-                    chunk_size,
-                    segments_per_chunk,
-                    MAX_DATA_TX_CHUNKS,
-                )
-                .expect("crate geometry"),
+                crate_geometry: CrateGeometry::new(chunk_size, segments_per_chunk)
+                    .expect("crate geometry"),
             }
         }
     }
@@ -1575,12 +1561,7 @@ mod differential {
         }
         assert_eq!(
             CrateGeometry::TESTING,
-            CrateGeometry::new(
-                TESTING_CHUNK_SIZE,
-                TESTING_SEGMENTS_PER_CHUNK,
-                MAX_DATA_TX_CHUNKS
-            )
-            .unwrap()
+            CrateGeometry::new(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK).unwrap()
         );
         for chunk_count in 1..=DEPTH_CHUNK_COUNT_LIMIT {
             for chunk_index in 0..chunk_count {
