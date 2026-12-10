@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796355286788,
+  "lastUpdate": 1796920400000,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26179,6 +26179,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000001",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aebfddcd5a38f28bdc06d7ff48cf66d82931f574",
+          "message": "fix(cache): re-anchor a local ingress proof whose anchor left the canonical chain (#1822)\n\n* fix(cache): re-anchor a local ingress proof whose anchor left the canonical chain\n\nProof generation anchors to the canonical tip. After a reorg orphans that\nblock, producers skip the proof, but the prune pass accepts any known anchor\nin the window, so the node did not re-anchor its own proof until it aged out.\nThe pass now re-anchors such a local proof for an unpromoted tx, under the\nexisting capacity rules, and still deletes nothing for a fork anchor.\n\n* fix(ingress-proofs): anchor new and re-anchored proofs to the latest migrated block\n\nProofs anchored to the canonical tip, which a reorg can orphan. Producers\nthen skip the proof until the node re-anchors it. Txs take their anchor\nfrom the latest block-index item, which cannot be reorged out; proofs now\nuse the same source. The chunk ingress service gets the block index guard.\n\n* fix(cache): re-anchor a fork-anchored proof for an unmigrated tx, and only on a confirmed stored copy\n\nA tx header reaches the consensus database only when its block migrates,\nand a reorg that orphans a fresh anchor usually comes first. The fork-anchor\npath now counts a pending txid with no migrated header as unpromoted. At\ncapacity it re-signs only when a module confirms the full stored copy; an\nunreadable module keeps the proof unchanged.\n\n* fix(config): require the ingress proof anchor window to pass the migrated anchor\n\nA new ingress proof anchors to the latest migrated block,\nblock_migration_depth below the tip. With a window that equals the\nmigration depth, that anchor is already too old for the next block.\nValidation now requires ingress_proof_anchor_expiry_depth to be more than\nblock_migration_depth + 1.\n\n* fix(ingress-proofs): keep a local proof usable until its tx migrates\n\n* fix(ingress-proofs): close migrated-anchor races, keep canonical proofs\n\n* fix(ingress-proofs): decouple index-lag retry count and test tip move\n\n* fix(ingress-proofs): roll back stale proof if tip advances after store\n\n* fix(ingress-proofs): recover retries when stale proof rollback fails\n\n---------\n\nCo-authored-by: jason <jason@ridgway-taylor.co.uk>",
+          "timestamp": "2026-12-10T16:07:22Z",
+          "tree_id": "7fd3cdbd4f7b9b960cd33ee96a61ac7b2ba084db",
+          "url": "https://github.com/Irys-xyz/irys/commit/aebfddcd5a38f28bdc06d7ff48cf66d82931f574"
+        },
+        "date": 1796920398279,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.011607,
+            "range": "± 0.000512",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.113312,
+            "range": "± 0.00401",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.132103,
+            "range": "± 0.046178",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.646038,
+            "range": "± 0.473458",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.06948,
+            "range": "± 0.001739",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 701.020729,
+            "range": "± 20.395997",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 974.573865,
+            "range": "± 58.327263",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091692,
+            "range": "± 0.000608",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 979.870008,
+            "range": "± 41.251645",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1226.944823,
+            "range": "± 18.33902",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.02781,
+            "range": "± 0.000855",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.130936,
+            "range": "± 1.052105",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.523508,
+            "range": "± 1.009602",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
