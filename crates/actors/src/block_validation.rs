@@ -5164,15 +5164,11 @@ fn poa_chunk_within_configured_len(
 
 /// Rejects a data path that is not a v2 chunk proof for any upload, without
 /// the owning header. A chunk proof is a non-zero multiple of 32 bytes: the
-/// siblings, then the size witness (spec §5). Chunk 0 of the largest upload
-/// the geometry allows has the longest proof: `depth(0, C)` is the greatest
-/// depth for `C` chunks and grows with `C` (spec §5).
-fn reject_malformed_data_path(
-    geometry: &irys_data_tree::Geometry,
-    data_path: &[u8],
-) -> Result<(), PreValidationError> {
-    let max_depth = irys_data_tree::depth(0, geometry.max_data_tx_chunks())
-        .expect("a geometry allows at least one chunk");
+/// siblings, then the size witness (spec §5). Chunk 0 at `MAX_CHUNK_COUNT` has
+/// the longest proof: `depth(0, C)` grows with `C` (spec §5).
+fn reject_malformed_data_path(data_path: &[u8]) -> Result<(), PreValidationError> {
+    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
+        .expect("MAX_CHUNK_COUNT is non-zero");
     let max_length = (max_depth as usize + 1) * irys_data_tree::HASH_SIZE;
     if data_path.is_empty()
         || !data_path.len().is_multiple_of(irys_data_tree::HASH_SIZE)
@@ -5300,7 +5296,7 @@ pub fn poa_is_valid(
         let data_tree_geometry = config
             .data_tree_geometry()
             .expect("data tree geometry is validated at load");
-        reject_malformed_data_path(&data_tree_geometry, &data_path.0)?;
+        reject_malformed_data_path(&data_path.0)?;
 
         // The block index places each tx on whole chunks, while the tx_root tree
         // sizes each tx by raw `data_size`. Select the tx by the chunk prefix,
@@ -8565,7 +8561,7 @@ mod tests {
         super::decode_publish_ingress_proof_groups(
             ledger,
             txs,
-            &irys_types::data_tree::Geometry::new(4, 1, 20_971_520).unwrap(),
+            &irys_types::data_tree::Geometry::new(4, 1).unwrap(),
             max,
         )
     }
@@ -8590,7 +8586,7 @@ mod tests {
             ledger,
             txs,
             snapshot,
-            &irys_types::data_tree::Geometry::new(4, 1, 20_971_520).unwrap(),
+            &irys_types::data_tree::Geometry::new(4, 1).unwrap(),
             &test_pool(),
             max_per_tx,
             max_per_signer,
@@ -10053,6 +10049,46 @@ mod tests {
 
         validate_ingress_proof_commitment_and_range(&proof, &expected, &geometry).unwrap();
         assert!(proof.recover_signer().is_err());
+    }
+
+    /// A Publish proof is bound to the tx's full data commitment, not just its
+    /// data-tree root: a proof that names another size is rejected whether that
+    /// size has the same or a different number of chunks.
+    #[rstest::rstest]
+    #[case::same_chunk_count(false)]
+    #[case::different_chunk_count(true)]
+    fn ingress_proof_for_another_size_is_rejected(#[case] different_chunk_count: bool) {
+        let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
+        let chunk_size = geometry.chunk_size();
+        let root = DataTreeRoot(H256::repeat_byte(46));
+        let data_size = chunk_size + 1;
+        let signed_size = if different_chunk_count {
+            chunk_size * 2 + 1
+        } else {
+            chunk_size * 2
+        };
+        let expected = irys_types::data_tree::data_commitment(&geometry, root, data_size);
+        let proof_for = |size| {
+            IngressProof::V2(irys_types::ingress::IngressProofV2 {
+                data_tree_root: root,
+                data_size: size,
+                chunk_start: 0,
+                chunk_end: 1,
+                ..Default::default()
+            })
+        };
+
+        validate_ingress_proof_commitment_and_range(&proof_for(data_size), &expected, &geometry)
+            .unwrap();
+        assert!(
+            validate_ingress_proof_commitment_and_range(
+                &proof_for(signed_size),
+                &expected,
+                &geometry
+            )
+            .is_err(),
+            "a proof signed for another size must not match the commitment"
+        );
     }
 
     #[test]
@@ -11555,8 +11591,7 @@ mod tests {
                 Ok(())
             })
             .expect("delete the owning header");
-        let geometry = context.consensus_config.data_tree_geometry().unwrap();
-        let max_depth = irys_data_tree::depth(0, geometry.max_data_tx_chunks()).unwrap() as usize;
+        let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
 
         for length in [0, hash_size - 1, hash_size + 1, (max_depth + 2) * hash_size] {
@@ -11579,8 +11614,7 @@ mod tests {
     async fn poa_data_path_length_bound_is_exact() {
         let (_tmp, _cache_tmp, mut context) = init().await;
         let built = index_submit_poas(&mut context, &[vec![3_u8; 32]]);
-        let geometry = context.consensus_config.data_tree_geometry().unwrap();
-        let max_depth = irys_data_tree::depth(0, geometry.max_data_tx_chunks()).unwrap() as usize;
+        let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).unwrap() as usize;
         let hash_size = irys_data_tree::HASH_SIZE;
 
         let mut longest = built.poas[0].clone();

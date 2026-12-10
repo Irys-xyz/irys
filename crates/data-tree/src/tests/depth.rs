@@ -1,4 +1,3 @@
-use crate::geometry::Geometry;
 use crate::shape::depth;
 
 #[test]
@@ -18,22 +17,12 @@ fn depth_matches_the_spec_table() {
         assert_eq!(depth(chunk_index, 4096), Some(12), "c={chunk_index}");
     }
 
-    // 5 TiB: 25 siblings below this index, 23 at and above it (spec §5).
-    const DEPTH_DROP_CHUNK_INDEX: u32 = 1 << 24;
-    let max_chunk_count = Geometry::MAINNET.max_data_tx_chunks();
-    let split = DEPTH_DROP_CHUNK_INDEX;
-    assert_eq!(depth(0, max_chunk_count), Some(25));
-    assert_eq!(depth(split - 1, max_chunk_count), Some(25));
-    assert_eq!(depth(split, max_chunk_count), Some(23));
-    assert_eq!(depth(max_chunk_count - 1, max_chunk_count), Some(23));
-    for chunk_index in 0..max_chunk_count {
-        let expect = if chunk_index < split { 25 } else { 23 };
-        assert_eq!(
-            depth(chunk_index, max_chunk_count),
-            Some(expect),
-            "c={chunk_index}"
-        );
-    }
+    // The be32 tree limit reaches the full 32-level chunk-tree depth.
+    let max_chunk_count = crate::MAX_CHUNK_COUNT;
+    assert_eq!(depth(0, max_chunk_count), Some(32));
+    assert_eq!(depth((1 << 31) - 1, max_chunk_count), Some(32));
+    assert_eq!(depth(1 << 31, max_chunk_count), Some(32));
+    assert_eq!(depth(max_chunk_count - 1, max_chunk_count), Some(31));
 }
 
 #[test]

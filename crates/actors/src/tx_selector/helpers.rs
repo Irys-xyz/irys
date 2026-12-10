@@ -717,7 +717,7 @@ mod tests {
         let groups = split_into_groups(
             selected,
             &emitted_txs,
-            &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+            &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
             80,
         )
         .unwrap();

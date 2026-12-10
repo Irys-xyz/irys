@@ -9,8 +9,6 @@ use irys_data_tree::{
 };
 use serde::Deserialize;
 
-const MAX_DATA_TX_CHUNKS: u32 = 20_971_520;
-
 #[derive(Debug, Deserialize)]
 struct Case {
     name: String,
@@ -56,12 +54,8 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
     let mut opening_count = 0;
     for case in cases {
         let label = &case.name;
-        let geometry = Geometry::new(
-            case.geometry.chunk_size,
-            case.geometry.segments_per_chunk,
-            MAX_DATA_TX_CHUNKS,
-        )
-        .unwrap_or_else(|error| panic!("{label}: geometry: {error}"));
+        let geometry = Geometry::new(case.geometry.chunk_size, case.geometry.segments_per_chunk)
+            .unwrap_or_else(|error| panic!("{label}: geometry: {error}"));
         let data = vector_bytes(case.data_size, case.seed);
         let tree = DataTree::from_bytes(geometry, &data)
             .unwrap_or_else(|error| panic!("{label}: data tree: {error}"));

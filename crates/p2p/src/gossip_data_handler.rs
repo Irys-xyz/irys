@@ -1937,9 +1937,9 @@ mod fetch_body_retries_tests {
     use irys_types::{Base64, DataTreeRoot, H256, PeerNetworkError, TxChunkOffset};
 
     #[test]
-    fn fetched_body_must_match_the_claim_path_hash() {
+    fn body_matches_claim_checks_root_size_and_index() {
         let body = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(0x11)),
             data_size: 32,
             data_path: Base64(vec![1, 2, 3]),
             bytes: Base64(vec![4; 32]),
@@ -1948,11 +1948,44 @@ mod fetch_body_retries_tests {
         let claim = crate::wire_types::ChunkAnnouncement::from(&body);
 
         assert!(body_matches_claim(&body, &claim));
+
+        let different_root_claim = crate::wire_types::ChunkAnnouncement {
+            data_tree_root: DataTreeRoot(H256::repeat_byte(0x22)),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_root_claim));
+
+        let different_size_claim = crate::wire_types::ChunkAnnouncement {
+            data_size: claim.data_size + 1,
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_size_claim));
+
+        let different_offset_claim = crate::wire_types::ChunkAnnouncement {
+            tx_offset: TxChunkOffset::from(1),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_offset_claim));
+
         let different_path_claim = crate::wire_types::ChunkAnnouncement {
             chunk_path_hash: H256::repeat_byte(0xFF),
             ..claim
         };
         assert!(!body_matches_claim(&body, &different_path_claim));
+    }
+
+    #[test]
+    fn jittered_fetch_delay_preserves_zero_and_bounds_nonzero() {
+        assert_eq!(jittered_fetch_delay(Duration::ZERO), Duration::ZERO);
+
+        let base = Duration::from_millis(500);
+        for _ in 0..100 {
+            let delay = jittered_fetch_delay(base);
+            assert!(
+                delay >= Duration::from_millis(250) && delay <= Duration::from_millis(750),
+                "unexpected jittered delay: {delay:?}"
+            );
+        }
     }
 
     #[test]

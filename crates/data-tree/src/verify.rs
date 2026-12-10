@@ -337,6 +337,12 @@ pub fn verify_ingress_segment(
 /// length up by `segment_size`, then requires the exact byte length of the
 /// derived range. Thus, `bytes` must end exactly at that range boundary.
 ///
+/// Verification binds `bytes` to `first_segment`, the derived `segment_count`,
+/// `geometry`, `data_size`, and `commitment`. The caller must compare
+/// `first_segment` with the requested first segment. The caller must compare the
+/// derived `segment_count` with the requested count. The caller must use an
+/// anchored `commitment` (spec §6).
+///
 /// Proof hashes are the in-chunk boundary siblings for each covered chunk in
 /// chunk order, then the chunk-tree boundary siblings, then the size witness.
 /// At each level the left boundary comes before the right boundary. For one

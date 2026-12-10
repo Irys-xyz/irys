@@ -2,8 +2,7 @@
   "description": "Segment range proofs (spec §5, §10). Testing geometry, mod251, data_size 117. Proof hashes are in-chunk boundary siblings for each covered chunk, then chunk-tree boundary siblings, then size_witness. At each level, the left boundary is first. Cases cover one segment, one chunk, multiple chunks, a chunk boundary, the first and last segments, a partial last segment, and the whole data.",
   "geometry": {
     "chunk_size": 32,
-    "segments_per_chunk": 4,
-    "max_data_tx_chunks": 20971520
+    "segments_per_chunk": 4
   },
   "cases": [
     {
@@ -68,6 +67,42 @@
       "byte_length": 117,
       "data_commitment": "8b328099d360cb3aa25053fb2c7d587d9aef67090a6474c32491b550483cde04",
       "proof": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01dfa70da2f5c98f174d537d66d82b03099ec674d49d5a5a22ee13d76ff42b7d95b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 77,
+      "first_segment": 7,
+      "segment_count": 3,
+      "byte_length": 21,
+      "data_commitment": "07d16d054c496b5a45c2c13ab2dc307d82a7b654feb23a2d181109735475c6f6",
+      "proof": "fcc54033aefccf8cd1492242a015bcb487a9e51166b545c4e83747df881c8e8fac8835df94118840aa8fbf1ec2b81eac714208475e18bc4a25c079691064aa04fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072a5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0de50cf48620ebc6b3b3dc88e2e0804eb249e8a0eeef49f8396121a54486d49fc8"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 141,
+      "first_segment": 15,
+      "segment_count": 3,
+      "byte_length": 21,
+      "data_commitment": "1adea2df1ebfc30a87c589f39a7a60a8efac7e28cef19720177b59014871d346",
+      "proof": "369a55f07a302bbac39819c2fde8195142d7a0acdb4db6d2f0d9640ee6731443ae5f5ffeeff9ea1c5559a6a40967f1536de441cd79f2f2bd5c3475d4a2ad2796fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072afbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e3995ca0509f3e55677f6cfc472912b352de4cbabf0f08b15ccae6ded24740cb831b"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 205,
+      "first_segment": 23,
+      "segment_count": 3,
+      "byte_length": 21,
+      "data_commitment": "d5d9e6c467dce0db111c4d347e48a002371c7efe00e91ce1ebb92b28639bd30f",
+      "proof": "52ebd623329dbe97171f59b1651322054f9bce6dd9c0c2871611ca67de6c9d2c7f068133f844b581627644e621c3966c9f5adb907271b9254900e4d54f48eefafe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072a3cd876ce6eebf5a41f037abebf3f7683b74cffe5c7da1df3270b1471213c6d6d050979f1f7a6c551e86254d0da696d3c197bca8ed1591d4eafafa8873b38ad7fbd8cc9fc905722baca9fd6ab9bee010aaf34454bba7efc96782e559dcd28b0ca"
+    },
+    {
+      "pattern": "mod251",
+      "data_size": 397,
+      "first_segment": 47,
+      "segment_count": 3,
+      "byte_length": 21,
+      "data_commitment": "4d83966f24e247c7ba1c8410e1cb05e3acb37eea7a1adbcdf7cc886d5e53d7ae",
+      "proof": "a06bc91e1db47e9041589a86e0921357d0d4a03b1494e7c0852691c5add27bc16d9820f8e5218c94a949cab0f2c5c1aeaf1c994626973b9188817e5467d065f5fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072afc0f5b9511c5614ec1c24cec09300e5e987390d766a083ffa87d9a781d72f5fcd659ff1c597e340e402bd1ea6b91ac4e3eab43f55da01afa2ace808dc66b00c8110920a30cd340d30a3a2a39b8f6b6151091f3bfd7ac1e79351446212c106aaad8a961dd0c20bbce26abd8760f3065a85062ac88c3d8ebf658a483fea5e2d690"
     }
   ]
 }

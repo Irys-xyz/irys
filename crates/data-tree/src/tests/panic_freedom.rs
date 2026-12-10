@@ -258,7 +258,7 @@ fn check_chunk_spots(geometry: &Geometry, data_size: u64, chunk_count: u32, prob
         // instead of a loop: `C` can be `u32::MAX`.
         let full_chunks = u64::from(chunk_count - 1)
             .checked_mul(chunk_size)
-            .expect("max_data_tx_chunks * chunk_size fits u64");
+            .expect("MAX_CHUNK_COUNT * chunk_size fits u64");
         assert_eq!(
             full_chunks.checked_add(last).expect("the sum fits u64"),
             data_size
@@ -316,7 +316,7 @@ fn check_segments(geometry: &Geometry, data_size: u64, chunk_index: u32) {
 fn spec_chunk_length(chunk_size: u64, data_size: u64, chunk_index: u32) -> u64 {
     let start = u64::from(chunk_index)
         .checked_mul(chunk_size)
-        .expect("c < C and max_data_tx_chunks * chunk_size fits u64");
+        .expect("c < C and MAX_CHUNK_COUNT * chunk_size fits u64");
     let remaining = data_size
         .checked_sub(start)
         .expect("c < C implies the chunk starts below data_size");
@@ -333,7 +333,7 @@ fn spec_segment_length(
 ) -> u64 {
     let chunk_start = u64::from(chunk_index)
         .checked_mul(chunk_size)
-        .expect("c < C and max_data_tx_chunks * chunk_size fits u64");
+        .expect("c < C and MAX_CHUNK_COUNT * chunk_size fits u64");
     let segment_offset = u64::from(segment_index)
         .checked_mul(segment_size)
         .expect("j < segments_per_chunk, so the offset is below chunk_size");

@@ -893,7 +893,7 @@ mod tests {
                 &proofs,
                 &[(txid, data_tree_root, 10)],
                 txid,
-                &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+                &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
                 80,
             ),
             proofs.len()
@@ -933,7 +933,7 @@ mod tests {
                 &proofs,
                 &tx_headers,
                 first_txid,
-                &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+                &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
                 80
             ),
             2
@@ -943,7 +943,7 @@ mod tests {
                 &proofs,
                 &tx_headers,
                 second_txid,
-                &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+                &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
                 80
             ),
             1

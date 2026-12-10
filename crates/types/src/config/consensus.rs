@@ -580,19 +580,11 @@ fn sort_json_keys(value: serde_json::Value) -> serde_json::Value {
 }
 
 impl ConsensusConfig {
-    /// The data tree geometry (spec §2) from `chunk_size`, `segments_per_chunk` and
-    /// `mempool.max_data_tx_chunks`. Fails if any rule of the spec is broken.
+    /// The data tree geometry (spec §2) from `chunk_size` and `segments_per_chunk`.
     pub fn data_tree_geometry(&self) -> Result<irys_data_tree::Geometry> {
-        let max_data_tx_chunks = u32::try_from(self.mempool.max_data_tx_chunks).map_err(|_| {
-            eyre::eyre!(
-                "mempool.max_data_tx_chunks ({}) must fit in u32",
-                self.mempool.max_data_tx_chunks
-            )
-        })?;
         Ok(irys_data_tree::Geometry::new(
             self.chunk_size,
             self.segments_per_chunk,
-            max_data_tx_chunks,
         )?)
     }
 

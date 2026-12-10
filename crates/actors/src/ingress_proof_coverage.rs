@@ -869,7 +869,7 @@ mod tests {
         super::split_into_groups(
             proofs,
             txs,
-            &irys_types::data_tree::Geometry::new(1, 1, 20_971_520).unwrap(),
+            &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
             max,
         )
     }

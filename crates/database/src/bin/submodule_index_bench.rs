@@ -2187,7 +2187,6 @@ fn shared_data_proof(data_root: &[u8; 32], chunk_count: u64, chunk_index: u64) -
     let mut geometry_id = [0_u8; 32];
     geometry_id[..8].copy_from_slice(&geometry.chunk_size().to_be_bytes());
     geometry_id[8..12].copy_from_slice(&geometry.segments_per_chunk().to_be_bytes());
-    geometry_id[12..16].copy_from_slice(&geometry.max_data_tx_chunks().to_be_bytes());
     // Like a real v2 witness, the synthetic id binds only size and geometry.
     fill_id(&mut out, &geometry_id, 0, data_size, 4, HASH_SIZE);
     out

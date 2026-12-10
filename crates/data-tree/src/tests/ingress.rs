@@ -717,7 +717,7 @@ fn chunk_opening_rejects_all_bound_fields_and_path_defects() {
     assert_chunk_fails(&fixture, |attempt| attempt.chunk_start = 0);
     assert_chunk_fails(&fixture, |attempt| attempt.chunk_end = 4);
     assert_chunk_fails(&fixture, |attempt| {
-        attempt.geometry = Geometry::new(32, 2, 20).unwrap()
+        attempt.geometry = Geometry::new(32, 2).unwrap()
     });
     assert_chunk_fails(&fixture, |attempt| attempt.chunk_index = 0);
     assert_chunk_fails(&fixture, |attempt| {
@@ -896,7 +896,7 @@ fn primitive_hashes_are_signer_index_geometry_and_range_bound() {
     assert_ne!(
         witness,
         ingress_range_witness(
-            &Geometry::new(32, 2, 20).unwrap(),
+            &Geometry::new(32, 2).unwrap(),
             &commitment,
             data_size,
             &SIGNER,
@@ -933,7 +933,7 @@ fn primitive_hashes_are_signer_index_geometry_and_range_bound() {
     )
     .unwrap();
     assert_ne!(witness, same_range_count_other_size);
-    let other_chunk_size = Geometry::new(16, 4, 20).unwrap();
+    let other_chunk_size = Geometry::new(16, 4).unwrap();
     assert_ne!(
         witness,
         ingress_range_witness(&other_chunk_size, &commitment, data_size, &SIGNER, 0, 2,).unwrap()
@@ -1225,7 +1225,7 @@ fn segment_opening_rejects_exact_negative_cases() {
 
     assert_eq!(
         verify_ingress_segment(
-            &Geometry::new(32, 2, 20).unwrap(),
+            &Geometry::new(32, 2).unwrap(),
             &fixture.commitment,
             fixture.data_size,
             &fixture.ingress_root,
@@ -1638,9 +1638,9 @@ fn paired_openings_cover_mainnet_odd_ranges_and_geometry_heights() {
         2,
         1,
     );
-    let one = Geometry::new(8, 1, 8).unwrap();
+    let one = Geometry::new(8, 1).unwrap();
     assert_paired_opening(one, 23, 0, 3, 2, 0);
-    let many = Geometry::new(256, 256, 8).unwrap();
+    let many = Geometry::new(256, 256).unwrap();
     assert_paired_opening(many, 3 * 256 - 1, 0, 3, 2, 254);
 }
 
@@ -1742,7 +1742,7 @@ fn paired_openings_reject_a_self_consistent_wrong_range_size_witness() {
 
 #[test]
 fn ingress_boundaries_cover_max_indexes_and_sizes() {
-    let max_index = Geometry::new(4, 1, u32::MAX).unwrap();
+    let max_index = Geometry::new(4, 1).unwrap();
     let data_size = max_index.max_data_size();
     let commitment = DataCommitment::from([0x44; HASH_SIZE]);
     let start = u32::MAX - 1;
@@ -1764,13 +1764,15 @@ fn ingress_boundaries_cover_max_indexes_and_sizes() {
         .unwrap();
     builder.finish().unwrap();
 
-    let near_u64 = Geometry::new(u64::MAX, 1, 1).unwrap();
+    // The largest chunk size whose `MAX_CHUNK_COUNT` chunks still fit `u64`.
+    let near_u64 = Geometry::new(u64::MAX / u64::from(crate::MAX_CHUNK_COUNT), 1).unwrap();
+    let first_chunk_len = near_u64.chunk_size();
     for data_size in [u64::MAX - 1, u64::MAX] {
         ingress_range_witness(&near_u64, &commitment, data_size, &SIGNER, 0, 1).unwrap();
         let mut builder =
             IngressTreeBuilder::new(near_u64, commitment, data_size, SIGNER, 0, 1).unwrap();
         builder
-            .push_signer_chunk_root(NodeHash::from([0x56; HASH_SIZE]), data_size)
+            .push_signer_chunk_root(NodeHash::from([0x56; HASH_SIZE]), first_chunk_len)
             .unwrap();
         builder.finish().unwrap();
         assert_eq!(
@@ -1788,7 +1790,7 @@ fn ingress_boundaries_cover_max_indexes_and_sizes() {
                 &[],
             ),
             Err(VerifyError::InvalidChunkLength {
-                expected: data_size,
+                expected: first_chunk_len,
                 actual: 0,
             })
         );
@@ -1808,7 +1810,7 @@ fn ingress_boundaries_cover_max_indexes_and_sizes() {
                 &[],
             ),
             Err(VerifyError::InvalidSegmentLength {
-                expected: data_size,
+                expected: first_chunk_len,
                 actual: 0,
             })
         );
@@ -1817,7 +1819,7 @@ fn ingress_boundaries_cover_max_indexes_and_sizes() {
 
 #[test]
 fn maximum_chunk_index_paired_opening_matches_expected_root() {
-    let geometry = Geometry::new(4, 1, u32::MAX).unwrap();
+    let geometry = Geometry::new(4, 1).unwrap();
     let data_size = geometry.max_data_size();
     let chunk_count = geometry.chunk_count(data_size).unwrap();
     let chunk_index = chunk_count - 1;

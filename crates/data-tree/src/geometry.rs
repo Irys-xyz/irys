@@ -8,6 +8,9 @@ use crate::error::{GeometryError, SizeError};
 /// Upper bound on `segments_per_chunk` (spec §2). A power of two, and at most this.
 pub const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
 
+/// Largest chunk count the tree encodes: `c` is be32 in `chunk_key` and `chunk_leaf`.
+pub const MAX_CHUNK_COUNT: u32 = u32::MAX;
+
 /// `log2(MAX_SEGMENTS_PER_CHUNK)`. A chunk subtree is never taller (spec §2).
 pub const MAX_SUBTREE_HEIGHT: u32 = MAX_SEGMENTS_PER_CHUNK.trailing_zeros();
 
@@ -47,41 +50,25 @@ const TESTING_CHUNK_SIZE: u64 = 32;
 /// `testing()` segments per chunk (spec §2).
 const TESTING_SEGMENTS_PER_CHUNK: u32 = 4;
 
-/// Maximum chunks in one upload. `2^24 + 2^22`, 5 TiB at the mainnet chunk size (spec §2).
-const MAX_DATA_TX_CHUNKS: u32 = 20_971_520;
-
-/// Validated `(chunk_size, segments_per_chunk, max_data_tx_chunks)`.
+/// Validated `(chunk_size, segments_per_chunk)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     chunk_size: u64,
     segments_per_chunk: u32,
-    max_data_tx_chunks: u32,
 }
 
 impl Geometry {
-    /// Mainnet and testnet: 256 KiB chunks, 64 segments, 5 TiB maximum.
-    pub const MAINNET: Self = Self::from_parts(
-        MAINNET_CHUNK_SIZE,
-        MAINNET_SEGMENTS_PER_CHUNK,
-        MAX_DATA_TX_CHUNKS,
-    );
+    /// Mainnet and testnet: 256 KiB chunks and 64 segments.
+    pub const MAINNET: Self = Self::from_parts(MAINNET_CHUNK_SIZE, MAINNET_SEGMENTS_PER_CHUNK);
 
-    /// `testing()`: 32-byte chunks, 4 segments, the same maximum chunk count.
-    pub const TESTING: Self = Self::from_parts(
-        TESTING_CHUNK_SIZE,
-        TESTING_SEGMENTS_PER_CHUNK,
-        MAX_DATA_TX_CHUNKS,
-    );
+    /// `testing()`: 32-byte chunks and 4 segments.
+    pub const TESTING: Self = Self::from_parts(TESTING_CHUNK_SIZE, TESTING_SEGMENTS_PER_CHUNK);
 
     /// Accept a geometry or say which rule failed (spec §2).
     ///
     /// `segments_per_chunk` may be 1. The lower bound of 2 is a consumer
     /// rule (spec §2); this crate does not make it.
-    pub const fn new(
-        chunk_size: u64,
-        segments_per_chunk: u32,
-        max_data_tx_chunks: u32,
-    ) -> Result<Self, GeometryError> {
+    pub const fn new(chunk_size: u64, segments_per_chunk: u32) -> Result<Self, GeometryError> {
         if segments_per_chunk > MAX_SEGMENTS_PER_CHUNK || !segments_per_chunk.is_power_of_two() {
             return Err(GeometryError::SegmentsPerChunk { segments_per_chunk });
         }
@@ -94,24 +81,16 @@ impl Geometry {
                 segments_per_chunk,
             });
         }
-        if max_data_tx_chunks == 0 {
-            return Err(GeometryError::MaxChunksZero);
-        }
-        if chunk_size.checked_mul(max_data_tx_chunks as u64).is_none() {
+        if chunk_size.checked_mul(MAX_CHUNK_COUNT as u64).is_none() {
             return Err(GeometryError::MaxDataSizeOverflow);
         }
-        Ok(Self::from_parts(
-            chunk_size,
-            segments_per_chunk,
-            max_data_tx_chunks,
-        ))
+        Ok(Self::from_parts(chunk_size, segments_per_chunk))
     }
 
-    const fn from_parts(chunk_size: u64, segments_per_chunk: u32, max_data_tx_chunks: u32) -> Self {
+    const fn from_parts(chunk_size: u64, segments_per_chunk: u32) -> Self {
         Self {
             chunk_size,
             segments_per_chunk,
-            max_data_tx_chunks,
         }
     }
 
@@ -125,11 +104,6 @@ impl Geometry {
         self.segments_per_chunk
     }
 
-    /// Maximum chunk count of one upload.
-    pub const fn max_data_tx_chunks(&self) -> u32 {
-        self.max_data_tx_chunks
-    }
-
     /// `chunk_size / segments_per_chunk`.
     pub const fn segment_size(&self) -> u64 {
         self.chunk_size / (self.segments_per_chunk as u64)
@@ -141,9 +115,9 @@ impl Geometry {
         self.segments_per_chunk.trailing_zeros()
     }
 
-    /// `max_data_tx_chunks * chunk_size`. The product fits in `u64`.
+    /// `MAX_CHUNK_COUNT * chunk_size`. The product fits in `u64`.
     pub const fn max_data_size(&self) -> u64 {
-        self.chunk_size * (self.max_data_tx_chunks as u64)
+        self.chunk_size * (MAX_CHUNK_COUNT as u64)
     }
 
     /// `C = ceil(n / chunk_size)` when `1 <= n <= max_data_size`.
@@ -159,8 +133,8 @@ impl Geometry {
         }
         let count = data_size.div_ceil(self.chunk_size);
         // `TryFrom` is not a const trait yet. The cast is safe: after the range
-        // check, `C = ceil(n / chunk_size) <= max_data_tx_chunks`, which fits `u32`.
-        debug_assert!(count <= self.max_data_tx_chunks as u64);
+        // check, `C = ceil(n / chunk_size) <= MAX_CHUNK_COUNT`, which fits `u32`.
+        debug_assert!(count <= MAX_CHUNK_COUNT as u64);
         Ok(count as u32)
     }
 
@@ -177,11 +151,11 @@ impl Geometry {
                 chunk_count,
             });
         }
-        // `c < C <= max_data_tx_chunks`. `Geometry::new` proved
-        // `max_data_tx_chunks * chunk_size` fits `u64`, so this product does too.
+        // `c < C <= MAX_CHUNK_COUNT`. `Geometry::new` proved
+        // `MAX_CHUNK_COUNT * chunk_size` fits `u64`, so this product does too.
         let start = (chunk_index as u64)
             .checked_mul(self.chunk_size)
-            .expect("chunk_index < chunk_count, and max_data_tx_chunks * chunk_size fits u64");
+            .expect("chunk_index < chunk_count, and MAX_CHUNK_COUNT * chunk_size fits u64");
         // `c < C` and `C = ceil(n / chunk_size)` imply `start < n`.
         let remain = data_size
             .checked_sub(start)
@@ -224,18 +198,18 @@ impl Geometry {
             });
         }
         let segment_size = self.segment_size();
-        // `c < C <= max_data_tx_chunks` and `j < segments_per_chunk`. Both
-        // products, and their sum, are at most `max_data_tx_chunks * chunk_size`,
+        // `c < C <= MAX_CHUNK_COUNT` and `j < segments_per_chunk`. Both
+        // products, and their sum, are at most `MAX_CHUNK_COUNT * chunk_size`,
         // which `Geometry::new` proved fits `u64`.
         let chunk_start = (chunk_index as u64)
             .checked_mul(self.chunk_size)
-            .expect("chunk_index < chunk_count, and max_data_tx_chunks * chunk_size fits u64");
+            .expect("chunk_index < chunk_count, and MAX_CHUNK_COUNT * chunk_size fits u64");
         let segment_offset = (segment_index as u64)
             .checked_mul(segment_size)
             .expect("segment_index < segments_per_chunk, so the offset is below chunk_size");
         let start = chunk_start
             .checked_add(segment_offset)
-            .expect("chunk start plus segment offset is at most max_data_tx_chunks * chunk_size");
+            .expect("chunk start plus segment offset is at most MAX_CHUNK_COUNT * chunk_size");
         if start >= data_size {
             return Ok(0);
         }

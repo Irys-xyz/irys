@@ -107,9 +107,7 @@ impl IngressTreeBuilder {
         let expected_count = self.range_chunk_count();
         if self.pushed >= expected_count {
             let Some(actual) = self.pushed.checked_add(1) else {
-                return Err(BuildError::TooManyChunks {
-                    max_data_tx_chunks: expected_count,
-                });
+                return Err(BuildError::TooManyChunks);
             };
             return Err(BuildError::WrongChunkCount {
                 expected: expected_count,

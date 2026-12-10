@@ -5863,7 +5863,8 @@ impl Rows<'_> {
         let Some(row) = self.interval_covering(offset)? else {
             return Ok(None);
         };
-        Ok((row.tx_path_hash != H256::zero()).then_some(row.tx_path_hash))
+        // A covered interval owns a root even when the signed root is zero.
+        Ok(Some(row.tx_path_hash))
     }
 
     fn path_hashes_from_row(
@@ -5911,7 +5912,6 @@ impl Rows<'_> {
                 (interval.start <= offset && interval.end >= offset)
                     .then_some(interval.tx_path_hash)
             });
-            let tx_path_hash = tx_path_hash.filter(|hash| *hash != H256::zero());
             rows.push((
                 offset,
                 ChunkPathHashes {
@@ -8532,6 +8532,159 @@ mod tests {
         let mut proof = vec![0_u8; 64];
         proof[..32].fill(byte);
         proof
+    }
+
+    fn test_commitment(data_root: H256, data_size: u64) -> DataCommitment {
+        irys_types::data_tree::data_commitment(
+            &irys_types::data_tree::Geometry::TESTING,
+            DataTreeRoot(data_root),
+            data_size,
+        )
+    }
+
+    fn write_test_placement(
+        tx: &mut dyn SubmoduleWrite,
+        start: u32,
+        data_root: H256,
+        data_commitment: DataCommitment,
+        path_hash: H256,
+        block_height: u64,
+        tx_index: u32,
+    ) -> eyre::Result<()> {
+        let end = start + 1;
+        tx.note_placement_origin(0, block_height, tx_index)?;
+        tx.add_tx_leaf_binding(
+            path_hash,
+            &TxLeafBinding {
+                data_root,
+                prefix_hash: H256::repeat_byte(1),
+                data_commitment,
+            },
+        )?;
+        tx.add_tx_path_hash_to_offset_range(
+            PartitionChunkOffset(start),
+            PartitionChunkOffset(end),
+            Some(path_hash),
+        )?;
+        tx.add_data_root_info(
+            data_commitment,
+            &DataRootInfo {
+                start_offset: RelativeChunkOffset(i32::try_from(start).expect("test offset")),
+                data_size: 64,
+                data_tree_root: DataTreeRoot(data_root),
+            },
+        )?;
+        tx.add_full_data_path(PartitionChunkOffset(start), stored_proof(start as u8))
+    }
+
+    #[test]
+    fn zero_data_root_placement_fills_and_reads_back() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_zero_data_root");
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let data_root = H256::zero();
+        let data_commitment = test_commitment(data_root, 64);
+        assert_ne!(data_commitment.0, H256::zero());
+
+        store.update(|tx| {
+            write_test_placement(
+                tx,
+                2,
+                data_root,
+                data_commitment,
+                H256::repeat_byte(11),
+                7,
+                0,
+            )
+        })?;
+
+        let placements = store.view(|tx| tx.placements_for_data_root(data_commitment))?;
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].data_tree_root, DataTreeRoot(data_root));
+        assert_eq!(placements[0].data_commitment, data_commitment);
+        assert_eq!(placements[0].data_size, 64);
+
+        store.view(|tx| {
+            let interval = tx
+                .tx_interval_at(PartitionChunkOffset(2))?
+                .expect("zero-root interval");
+            assert_eq!(tx.interval_data_root(&interval)?, data_root);
+            assert_eq!(tx.interval_data_commitment(&interval)?, data_commitment);
+            assert_eq!(
+                tx.get_path_hashes_by_offset(PartitionChunkOffset(2))?
+                    .expect("covered offset")
+                    .tx_path_hash,
+                Some(data_root)
+            );
+            let rows = tx
+                .path_hashes_in_inclusive_range(PartitionChunkOffset(2), PartitionChunkOffset(2))?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.tx_path_hash, Some(data_root));
+            Ok(())
+        })?;
+        assert_no_orphans(&store)
+    }
+
+    fn assert_zero_root_batch(zero_first: bool) -> eyre::Result<()> {
+        let dir = temp_dir(if zero_first {
+            "submodule_rocks_zero_root_first"
+        } else {
+            "submodule_rocks_zero_root_last"
+        });
+        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let zero_root = H256::zero();
+        let normal_root = H256::repeat_byte(9);
+        let zero_commitment = test_commitment(zero_root, 64);
+        let normal_commitment = test_commitment(normal_root, 64);
+        let placements = if zero_first {
+            [
+                (zero_root, zero_commitment, H256::repeat_byte(11)),
+                (normal_root, normal_commitment, H256::repeat_byte(12)),
+            ]
+        } else {
+            [
+                (normal_root, normal_commitment, H256::repeat_byte(12)),
+                (zero_root, zero_commitment, H256::repeat_byte(11)),
+            ]
+        };
+
+        store.update(|tx| {
+            for (index, (data_root, data_commitment, path_hash)) in
+                placements.into_iter().enumerate()
+            {
+                write_test_placement(
+                    tx,
+                    u32::try_from(index).expect("test index") * 2,
+                    data_root,
+                    data_commitment,
+                    path_hash,
+                    8,
+                    u32::try_from(index).expect("test index"),
+                )?;
+            }
+            Ok(())
+        })?;
+
+        for (data_root, data_commitment) in [
+            (zero_root, zero_commitment),
+            (normal_root, normal_commitment),
+        ] {
+            let indexed = store.view(|tx| tx.placements_for_data_root(data_commitment))?;
+            assert_eq!(indexed.len(), 1);
+            assert_eq!(indexed[0].data_tree_root, DataTreeRoot(data_root));
+            assert_eq!(indexed[0].data_size, 64);
+            assert_eq!(indexed[0].block_height, Some(8));
+        }
+        assert_no_orphans(&store)
+    }
+
+    #[test]
+    fn zero_data_root_then_normal_tx_index_in_one_batch() -> eyre::Result<()> {
+        assert_zero_root_batch(true)
+    }
+
+    #[test]
+    fn normal_then_zero_data_root_tx_index_in_one_batch() -> eyre::Result<()> {
+        assert_zero_root_batch(false)
     }
 
     fn place_span(

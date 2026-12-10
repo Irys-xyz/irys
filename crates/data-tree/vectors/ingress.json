@@ -4,8 +4,7 @@
     {
       "geometry": {
         "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 4
       },
       "pattern": "mod251",
       "data_size": 33,
@@ -19,8 +18,7 @@
     {
       "geometry": {
         "chunk_size": 262144,
-        "segments_per_chunk": 64,
-        "max_data_tx_chunks": 20971520
+        "segments_per_chunk": 64
       },
       "pattern": "mod251",
       "data_size": 262145,

@@ -3124,7 +3124,7 @@ mod tests {
     }
 
     fn far_root_byte(i: u32) -> u8 {
-        // Zero is not a data root on RocksDB v1. 3 and 9 are the roots this test names.
+        // 3 and 9 are the roots this test names.
         let mut byte = u8::try_from(i).expect("i fits").saturating_add(1);
         if byte >= 3 {
             byte += 1;
