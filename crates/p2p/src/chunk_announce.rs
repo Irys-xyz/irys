@@ -190,14 +190,22 @@ impl ChunkAnnounceState {
                 let claim = entry.get_mut();
                 let known =
                     claim.sources.contains(&announcer) || claim.backlog.contains(&announcer);
-                if !known && claim.sources.len() < self.limits.max_sources {
-                    if self.try_reserve_peer(announcer) {
-                        claim.sources.push(announcer);
-                    }
-                } else if !known
-                    && claim.backlog.len() < self.limits.max_backlog
-                    && self.try_reserve_peer(announcer)
+                if known {
+                    return AnnounceDecision::Joined;
+                }
+                if claim.sources.len() >= self.limits.max_sources
+                    && claim.backlog.len() >= self.limits.max_backlog
                 {
+                    crate::metrics::record_chunk_announcement_capacity("claim");
+                    return AnnounceDecision::OverCapacity;
+                }
+                if !self.try_reserve_peer(announcer) {
+                    crate::metrics::record_chunk_announcement_capacity("peer");
+                    return AnnounceDecision::OverCapacity;
+                }
+                if claim.sources.len() < self.limits.max_sources {
+                    claim.sources.push(announcer);
+                } else {
                     claim.backlog.push_back(announcer);
                 }
                 AnnounceDecision::Joined
@@ -558,20 +566,28 @@ mod tests {
     }
 
     #[test]
-    fn backlog_is_capped() {
-        let state = state_with_limits(ChunkAnnounceLimits {
-            max_backlog: 1,
-            ..limits(10, 10, 2)
-        });
+    fn full_claim_rejects_an_announcer_it_cannot_retain() {
+        let state = state();
         let announcement = claim(H256::random(), 0);
-        for byte in 1..=4 {
-            state.admit(&announcement, peer(byte));
-        }
-        assert_eq!(state.sources(&announcement), vec![peer(1), peer(2)]);
         assert_eq!(
-            state.backlog(&announcement),
-            vec![peer(3)],
-            "peer 4 is accepted but not kept"
+            state.admit(&announcement, peer(1)),
+            AnnounceDecision::StartFetch
+        );
+        for byte in 2..=16 {
+            assert_eq!(
+                state.admit(&announcement, peer(byte)),
+                AnnounceDecision::Joined
+            );
+        }
+        assert_eq!(
+            state.admit(&announcement, peer(17)),
+            AnnounceDecision::OverCapacity
+        );
+        assert_eq!(state.sources(&announcement).len(), 4);
+        assert_eq!(
+            state.backlog(&announcement).len(),
+            12,
+            "only retained announcers join the claim"
         );
     }
 

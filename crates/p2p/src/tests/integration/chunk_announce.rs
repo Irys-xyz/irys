@@ -622,6 +622,38 @@ async fn announcement_over_capacity_is_rate_limited_and_not_recorded() -> eyre::
     Ok(())
 }
 
+#[tokio::test]
+async fn unretained_announcer_is_rate_limited_and_not_recorded() -> eyre::Result<()> {
+    let mut receiver =
+        GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_fetch_delay_ms = 60_000);
+    let chunk = valid_chunk(chunk_size(&receiver), 13);
+    cache_root(&receiver, &chunk);
+    let (handle, _) = receiver.run_service();
+    let handler = receiver.data_handler().expect("handler");
+    let announcement = ChunkAnnouncement::from(&chunk);
+
+    for byte in 1..=16 {
+        let announcer = irys_types::IrysPeerId::from([byte; 20]);
+        handler.handle_chunk_announcement(announcer, announcement)?;
+    }
+    let rejected = irys_types::IrysPeerId::from([17; 20]);
+    assert!(matches!(
+        handler.handle_chunk_announcement(rejected, announcement),
+        Err(crate::GossipError::RateLimited)
+    ));
+    assert_eq!(handler.chunk_announce.sources(&announcement).len(), 4);
+    assert_eq!(handler.chunk_announce.backlog(&announcement).len(), 12);
+    assert!(
+        !handler
+            .cache
+            .peers_that_have_seen(&GossipCacheKey::Chunk(key(&receiver, &chunk)))?
+            .contains(&rejected),
+        "a rejected announcer must not be recorded as successful"
+    );
+    handle.stop().await?;
+    Ok(())
+}
+
 /// Short limits so the bounded rounds finish quickly in tests.
 ///
 /// The claim lifetime allows the client's 5s HTTP timeout and source rotation.
