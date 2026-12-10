@@ -14,7 +14,9 @@ use crate::storage_pricing::phantoms::{Irys, IrysPrice, NetworkFee, Usd};
 use crate::storage_pricing::{
     Amount, ReplicaCount, calculate_perm_fee_from_config, calculate_term_fee,
 };
-use crate::{DataLedger, H256, IrysPeerId, U256, UnixTimestamp};
+use crate::{
+    DataLedger, H256, IrysPeerId, MAX_STORED_INGRESS_PROOFS_PER_SIGNER, U256, UnixTimestamp,
+};
 
 /// Ergonomic and cheaply copyable Configuration that has the consensus and user-defined configs extracted out
 #[derive(Debug, Clone)]
@@ -480,6 +482,12 @@ impl Config {
             "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx \
              ({max_proofs_per_signer}) must be <= max_ingress_proofs_per_tx \
              ({max_proofs_per_tx})"
+        );
+        ensure!(
+            max_proofs_per_signer <= u16::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx \
+             ({max_proofs_per_signer}) must be <= MAX_STORED_INGRESS_PROOFS_PER_SIGNER \
+             ({MAX_STORED_INGRESS_PROOFS_PER_SIGNER})"
         );
         let max_proofs_per_block = self
             .consensus
@@ -2727,6 +2735,37 @@ mod validate_tests {
             ),
             "unexpected validation error: {error}"
         );
+    }
+
+    #[test]
+    fn validate_rejects_per_signer_ingress_proof_cap_above_store_limit() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 9;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "max_ingress_proofs_per_signer_per_tx (9) must be <= \
+                 MAX_STORED_INGRESS_PROOFS_PER_SIGNER (8)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_per_signer_ingress_proof_cap_at_store_limit() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 8;
+        });
+
+        cfg.validate().unwrap();
     }
 
     #[test]

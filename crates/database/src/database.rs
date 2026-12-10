@@ -25,8 +25,9 @@ use irys_types::irys::IrysSigner;
 use irys_types::{
     BlockHash, BlockHeight, BlockIndexItem, CommitmentTransaction, DataCommitment, DataLedger,
     DataTransactionHeader, DataTransactionMetadata, DatabaseVersion, H256, IngressProof,
-    IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionId, LedgerIndexItem, MEGABYTE,
-    PeerListItem, TxChunkOffset, UnixTimestamp, UnpackedChunk, generate_signer_chunk_root,
+    IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionId, LedgerIndexItem,
+    MAX_STORED_INGRESS_PROOFS_PER_SIGNER, MEGABYTE, PeerListItem, TxChunkOffset, UnixTimestamp,
+    UnpackedChunk, generate_signer_chunk_root,
 };
 use reth_db::TableSet;
 use reth_db::cursor::DbDupCursorRO as _;
@@ -2225,8 +2226,6 @@ pub enum StoreOutcome {
     RejectedOverLimit,
 }
 
-pub const MAX_STORED_INGRESS_PROOFS_PER_SIGNER: u8 = 8;
-
 pub fn store_ingress_proof(
     db: &DatabaseProvider,
     ingress_proof: &IngressProof,
@@ -3759,8 +3758,8 @@ mod tests {
 
     mod ingress_proof_storage_tests {
         use super::super::{
-            MAX_STORED_INGRESS_PROOFS_PER_SIGNER, StoreOutcome, delete_ingress_proof_if_unchanged,
-            ingress_proofs_by_tx_signer, store_external_ingress_proof_checked,
+            StoreOutcome, delete_ingress_proof_if_unchanged, ingress_proofs_by_tx_signer,
+            store_external_ingress_proof_checked,
         };
         use crate::{
             DatabaseProvider,
@@ -3769,7 +3768,8 @@ mod tests {
             tables::{CachedDataRoots, IngressProofs},
         };
         use irys_types::{
-            DataCommitment, DataTreeRoot, H256, IngressProof, IrysAddress, data_tree::Geometry,
+            DataCommitment, DataTreeRoot, H256, IngressProof, IrysAddress,
+            MAX_STORED_INGRESS_PROOFS_PER_SIGNER, data_tree::Geometry,
         };
         use proptest::prelude::*;
         use reth_db::cursor::DbDupCursorRO as _;

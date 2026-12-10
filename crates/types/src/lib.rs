@@ -74,6 +74,7 @@ pub use commitment_v2::*;
 pub use config::*;
 pub use difficulty_adjustment_config::*;
 pub use gossip::*;
+pub use hardfork_config::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
 pub use peer_id::*;
 pub use serialization::*;
 pub use shutdown::*;

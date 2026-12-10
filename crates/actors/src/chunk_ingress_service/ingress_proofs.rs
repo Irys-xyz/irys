@@ -2458,7 +2458,7 @@ mod ingest_tests {
             .build();
         let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
-        let maximum_proofs = irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
+        let maximum_proofs = irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
         let data_tree_root = irys_types::DataTreeRoot(H256::random());
         let data_size = u64::from(maximum_proofs + 1) * inner.config.consensus.chunk_size;
         let first = signed_proof(

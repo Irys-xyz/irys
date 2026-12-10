@@ -85,12 +85,15 @@ pub struct FrontierParams {
     pub number_of_ingress_proofs_from_assignees: u8,
 }
 
+/// Maximum number of ingress proofs one signer can retain per transaction.
+pub const MAX_STORED_INGRESS_PROOFS_PER_SIGNER: u8 = 8;
+
 fn default_max_ingress_proofs_per_tx() -> u16 {
     80
 }
 
 fn default_max_ingress_proofs_per_signer_per_tx() -> u16 {
-    8
+    u16::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER)
 }
 
 fn default_max_ingress_proofs_per_block() -> u16 {

@@ -721,7 +721,7 @@ impl IngressProofSweepService {
             )
         });
         runs.truncate(usize::from(
-            irys_database::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
+            irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
         ));
 
         for (start, end) in runs {
