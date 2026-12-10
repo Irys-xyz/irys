@@ -612,7 +612,7 @@ async fn partition_expiration_and_repacking_test() {
                 // TODO: remove this unwrap
                 .unwrap(),
         );
-        storage_modules.push(arc_module.clone());
+        storage_modules.push(arc_module);
     }
 
     let assign_submit_partition_hash = {
@@ -915,7 +915,7 @@ async fn epoch_blocks_reinitialization_test() {
         // Create a list of storage modules wrapping the storage files
         for info in storage_module_infos {
             let arc_module = Arc::new(StorageModule::new(&info, &config).unwrap());
-            storage_modules.push(arc_module.clone());
+            storage_modules.push(arc_module);
         }
     }
 
@@ -1053,7 +1053,7 @@ async fn epoch_blocks_reinitialization_test() {
         // Create a list of storage modules wrapping the storage files
         for info in storage_module_infos {
             let arc_module = Arc::new(StorageModule::new(&info, &config).unwrap());
-            storage_modules.push(arc_module.clone());
+            storage_modules.push(arc_module);
         }
     }
 }

@@ -25,7 +25,7 @@ use irys_types::{
 };
 use reth::{core::primitives::SealedBlock as RethSealedBlock, payload::EthBuiltPayload};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn delta_from_genesis_config() -> NodeConfig {
     NodeConfig::testing().with_consensus(|consensus| {
@@ -342,15 +342,15 @@ async fn header_reward_sum(
 /// starts on exactly that block.
 #[test_log::test(tokio::test)]
 async fn delta_midchain_activation_boundary() -> eyre::Result<()> {
-    // The accelerated test clock is anchored to real time, so the block
-    // timestamps cross the boundary after a few real seconds. At the 1s test
-    // block time, 100 seconds gives many pre-activation blocks. Real time
-    // would need 100+ real seconds, so the time mode is pinned.
-    let activation = UnixTimestamp::now()?.as_secs() + 100;
+    // Accelerated timestamps run at 25x, and node startup can consume more
+    // than 100s of virtual time before the first mine. Offset a day so the
+    // pre-activation blocks stay pre, then jump the virtual clock across.
+    let activation = UnixTimestamp::now()?.as_secs().saturating_add(86_400);
+    let activation_ts = UnixTimestamp::from_secs(activation);
     let config = NodeConfig::testing().with_consensus(|consensus| {
         consensus.chunk_size = 32;
         consensus.hardforks.delta = Some(Delta {
-            activation_timestamp: UnixTimestamp::from_secs(activation),
+            activation_timestamp: activation_ts,
             initial_slots_per_new_ledger: Delta::default_initial_slots_per_new_ledger(),
             capacity_chunk_reward_percent: Delta::default_capacity_chunk_reward_percent(),
             ingress_proof_reward_pool_percent: Delta::default_ingress_proof_reward_pool_percent(),
@@ -363,62 +363,65 @@ async fn delta_midchain_activation_boundary() -> eyre::Result<()> {
         .start()
         .await;
 
-    let wall_start = Instant::now();
-    let (mut pre, mut post) = (0_u32, 0_u32);
-    let mut boundary_checked = false;
-    loop {
-        eyre::ensure!(
-            wall_start.elapsed() < Duration::from_secs(180),
-            "did not cross the activation timestamp"
-        );
+    for _ in 0..5 {
         let block = node.mine_block().await?;
+        eyre::ensure!(
+            block.timestamp_secs() < activation_ts,
+            "height {}: expected pre-activation timestamp",
+            block.height
+        );
         let full = full_reward(&node, block.height - 1)?;
-        if block.timestamp_secs() < UnixTimestamp::from_secs(activation) {
-            pre += 1;
+        eyre::ensure!(
+            block.reward_amount == full,
+            "height {}: pre-activation reward {} != full {}",
+            block.height,
+            block.reward_amount,
+            full
+        );
+    }
+
+    let now = UnixTimestamp::now()?.as_secs();
+    if now < activation {
+        node.advance_time(Duration::from_secs(
+            activation.saturating_sub(now).saturating_add(2),
+        ));
+    }
+
+    let mut boundary_checked = false;
+    for _ in 0..3 {
+        let block = node.mine_block().await?;
+        eyre::ensure!(
+            block.timestamp_secs() >= activation_ts,
+            "height {}: expected post-activation timestamp",
+            block.height
+        );
+        let full = full_reward(&node, block.height - 1)?;
+        let expected = capacity_reward(&node, full)?;
+        eyre::ensure!(
+            block.reward_amount == expected,
+            "height {}: post-activation reward {} != expected {}",
+            block.height,
+            block.reward_amount,
+            expected
+        );
+        if !boundary_checked {
+            let parent = node.get_block_by_height(block.height - 1).await?;
             eyre::ensure!(
-                block.reward_amount == full,
-                "height {}: pre-activation reward {} != full {}",
+                parent.timestamp_secs() < activation_ts,
+                "boundary block {} has a post-activation parent",
+                block.height
+            );
+            eyre::ensure!(
+                block.treasury == parent.treasury + (full - expected),
+                "height {}: treasury {} != parent {} + share {}",
                 block.height,
-                block.reward_amount,
-                full
+                block.treasury,
+                parent.treasury,
+                full - expected
             );
-        } else {
-            eyre::ensure!(
-                pre >= 5,
-                "only {pre} blocks before the activation timestamp, need 5"
-            );
-            post += 1;
-            let expected = capacity_reward(&node, full)?;
-            eyre::ensure!(
-                block.reward_amount == expected,
-                "height {}: post-activation reward {} != expected {}",
-                block.height,
-                block.reward_amount,
-                expected
-            );
-            if !boundary_checked {
-                let parent = node.get_block_by_height(block.height - 1).await?;
-                eyre::ensure!(
-                    parent.timestamp_secs() < UnixTimestamp::from_secs(activation),
-                    "boundary block {} has a post-activation parent",
-                    block.height
-                );
-                eyre::ensure!(
-                    block.treasury == parent.treasury + (full - expected),
-                    "height {}: treasury {} != parent {} + share {}",
-                    block.height,
-                    block.treasury,
-                    parent.treasury,
-                    full - expected
-                );
-                boundary_checked = true;
-            }
-        }
-        if post >= 3 {
-            break;
+            boundary_checked = true;
         }
     }
-    tracing::info!(pre, post, "midchain Delta activation boundary crossed");
 
     node.stop().await;
     Ok(())

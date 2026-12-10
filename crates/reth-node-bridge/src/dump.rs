@@ -1,11 +1,12 @@
 use alloy_consensus::BlockHeader;
 use alloy_genesis::GenesisAccount;
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, keccak256};
 use irys_database::reth_db::{
-    self, Bytecodes, PlainAccountState, PlainStorageState, StageCheckpoints, cursor::*,
-    transaction::*,
+    self, AccountsHistory, Bytecodes, HashedAccounts, HashedStorages, Metadata, PlainAccountState,
+    PlainStorageState, StageCheckpoints, StoragesHistory, cursor::*,
+    models::storage_sharded_key::StorageShardedKey, transaction::*,
 };
-use reth_provider::HeaderProvider;
+use reth_provider::{HeaderProvider, RocksDBProviderFactory, StorageSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -45,39 +46,30 @@ pub fn dump_state<P>(
     dump_base_path: PathBuf,
 ) -> eyre::Result<PathBuf>
 where
-    P: HeaderProvider,
+    P: HeaderProvider + RocksDBProviderFactory,
     P::Header: BlockHeader,
 {
     let read_tx = reth_db.tx()?;
-    // read the latest block
+    let storage_settings = storage_settings_from_metadata(
+        read_tx
+            .get::<Metadata>(reth_storage_api::metadata::keys::STORAGE_SETTINGS.to_owned())?
+            .as_deref(),
+    )?;
     let latest_reth_block = read_tx
         .get::<StageCheckpoints>("Finish".to_owned())?
         .map(|ch| ch.block_number)
-        .expect("unable to get latest reth block");
+        .ok_or_else(|| eyre::eyre!("unable to get latest reth block from Finish checkpoint"))?;
 
     // Headers are stored in static files, so we need to use the HeaderProvider to access them
     let latest_reth_block_header = header_provider
         .header_by_number(latest_reth_block)?
-        .expect("To get latest block header");
-
-    let row_count = read_tx.entries::<PlainAccountState>()?;
-
-    let mut read_cursor = read_tx.cursor_read::<PlainAccountState>()?;
-
-    let mut walker = read_cursor.walk(None)?;
+        .ok_or_else(|| eyre::eyre!("latest block header not found at block {latest_reth_block}"))?;
 
     fs::create_dir_all(&dump_base_path)?;
 
     let dump_file_name = format!("accounts-{}.jsonl", latest_reth_block);
-
     let dump_path = dump_base_path.join(&dump_file_name);
     let file = File::create(&dump_path)?;
-
-    info!(
-        "Saving {} accounts @ block {} to {:?}",
-        &row_count, &latest_reth_block, &dump_path
-    );
-
     let mut writer = BufWriter::new(file);
 
     serde_json::to_writer(
@@ -86,61 +78,199 @@ where
             root: latest_reth_block_header.state_root(),
         },
     )?;
-
     writer.write_all(b"\n")?; // serde_json doesn't write a newline
 
-    let mut accounts_saved = 0;
-    let log_batch = 100;
-
-    while let Some((address, account)) = walker.next().transpose()? {
-        // bytecode
-        let bytecode = account.bytecode_hash.and_then(|bch| {
-            read_tx
-                .get::<Bytecodes>(bch)
-                .unwrap()
-                .map(|bc| bc.bytes().clone())
-        });
-
-        // storage
-        let mut dup_read_cursor = read_tx.cursor_dup_read::<PlainStorageState>()?;
-        let walk = dup_read_cursor.walk_dup(Some(address), None)?;
-
-        let mut storage_map = BTreeMap::new();
-        for v in walk {
-            let (_a, se) = v?;
-            storage_map.insert(se.key, se.value.into());
-        }
-
-        let genesis_account = GenesisAccount {
-            nonce: Some(account.nonce),
-            balance: account.balance,
-            code: bytecode,
-            storage: Some(storage_map),
-            private_key: None,
-        };
-
-        let account_with_address = GenesisAccountWithAddress {
-            genesis_account,
-            address,
-        };
-
-        serde_json::to_writer(&mut writer, &account_with_address)?;
-        writer.write_all(b"\n")?; // JSONL
-
-        accounts_saved += 1;
-
-        if accounts_saved % log_batch == 0 {
-            info!("Saved {}/{} accounts", &accounts_saved, &row_count);
-        }
+    if storage_settings.use_hashed_state() {
+        dump_accounts_v2(
+            &read_tx,
+            header_provider,
+            latest_reth_block,
+            &dump_path,
+            &mut writer,
+        )?;
+    } else {
+        let hashed_accounts = read_tx.entries::<HashedAccounts>()?;
+        let plain_accounts = read_tx.entries::<PlainAccountState>()?;
+        eyre::ensure!(
+            plain_accounts > 0 || hashed_accounts == 0,
+            "storage_settings indicate v1 but PlainAccountState is empty while \
+             HashedAccounts has {hashed_accounts} entries; refusing an empty dump"
+        );
+        dump_accounts_v1(&read_tx, latest_reth_block, &dump_path, &mut writer)?;
     }
 
     writer.flush()?;
-
     read_tx.commit()?;
 
     info!("Accounts saved to {:?}", &dump_path);
 
     Ok(dump_path)
+}
+
+/// Missing metadata means a pre-v2 database. Present but unparsable metadata is an error,
+/// not a silent v1 fallback: that path would dump 0 accounts from empty `PlainAccountState`.
+fn storage_settings_from_metadata(bytes: Option<&[u8]>) -> eyre::Result<StorageSettings> {
+    match bytes {
+        None => Ok(StorageSettings::v1()),
+        Some(bytes) => serde_json::from_slice(bytes)
+            .map_err(|err| eyre::eyre!("invalid storage_settings metadata: {err}")),
+    }
+}
+
+fn dump_accounts_v1<TX: DbTx>(
+    read_tx: &TX,
+    latest_reth_block: u64,
+    dump_path: &std::path::Path,
+    writer: &mut BufWriter<File>,
+) -> eyre::Result<()> {
+    let row_count = read_tx.entries::<PlainAccountState>()?;
+    info!(
+        "Saving {} accounts @ block {} to {:?}",
+        &row_count, &latest_reth_block, dump_path
+    );
+
+    let mut read_cursor = read_tx.cursor_read::<PlainAccountState>()?;
+    let mut dup_read_cursor = read_tx.cursor_dup_read::<PlainStorageState>()?;
+    let mut walker = read_cursor.walk(None)?;
+
+    let mut accounts_saved = 0_usize;
+    let log_batch = 100;
+
+    while let Some((address, account)) = walker.next().transpose()? {
+        let mut storage_map = BTreeMap::new();
+        for v in dup_read_cursor.walk_dup(Some(address), None)? {
+            let (_a, se) = v?;
+            storage_map.insert(se.key, se.value.into());
+        }
+
+        write_account_entry(read_tx, writer, address, account, storage_map)?;
+        accounts_saved += 1;
+
+        if accounts_saved.is_multiple_of(log_batch) {
+            info!("Saved {}/{} accounts", &accounts_saved, &row_count);
+        }
+    }
+
+    Ok(())
+}
+
+/// Dumps accounts under Reth storage v2, where `PlainAccountState` / `PlainStorageState`
+/// are not populated. Plain addresses and storage slot keys are recovered from RocksDB
+/// history indices (`AccountsHistory`, `StoragesHistory`), and current values are read
+/// from `HashedAccounts` / `HashedStorages`.
+fn dump_accounts_v2<TX: DbTx, P: RocksDBProviderFactory>(
+    read_tx: &TX,
+    provider: &P,
+    latest_reth_block: u64,
+    dump_path: &std::path::Path,
+    writer: &mut BufWriter<File>,
+) -> eyre::Result<()> {
+    let expected_accounts = read_tx.entries::<HashedAccounts>()?;
+    let expected_storage_slots = read_tx.entries::<HashedStorages>()?;
+    info!(
+        "Saving {} accounts @ block {} to {:?}",
+        &expected_accounts, &latest_reth_block, dump_path
+    );
+
+    let rocksdb = provider.rocksdb_provider();
+    let mut hashed_storage_cursor = read_tx.cursor_dup_read::<HashedStorages>()?;
+
+    let mut accounts_saved = 0_usize;
+    let mut storage_slots_saved = 0_usize;
+    let log_batch = 100;
+    let mut last_address: Option<Address> = None;
+
+    for entry in rocksdb.iter::<AccountsHistory>()? {
+        let (sharded_key, _blocks) = entry?;
+        let address = sharded_key.key;
+        if last_address == Some(address) {
+            continue;
+        }
+        last_address = Some(address);
+
+        let hashed_address = keccak256(address);
+        let Some(account) = read_tx.get::<HashedAccounts>(hashed_address)? else {
+            continue;
+        };
+
+        let mut storage_map = BTreeMap::new();
+        if hashed_storage_cursor.seek_exact(hashed_address)?.is_some() {
+            let start_key = StorageShardedKey::new(address, B256::ZERO, 0);
+            let mut last_slot: Option<B256> = None;
+            for storage_entry in rocksdb.iter_from::<StoragesHistory>(start_key)? {
+                let (storage_key, _blocks) = storage_entry?;
+                if storage_key.address != address {
+                    break;
+                }
+                let slot_key = storage_key.sharded_key.key;
+                if last_slot == Some(slot_key) {
+                    continue;
+                }
+                last_slot = Some(slot_key);
+
+                let hashed_slot = keccak256(slot_key);
+                if let Some(se) = hashed_storage_cursor
+                    .seek_by_key_subkey(hashed_address, hashed_slot)?
+                    .filter(|existing| existing.key == hashed_slot && !existing.value.is_zero())
+                {
+                    storage_map.insert(slot_key, se.value.into());
+                    storage_slots_saved += 1;
+                }
+            }
+        }
+
+        write_account_entry(read_tx, writer, address, account, storage_map)?;
+        accounts_saved += 1;
+
+        if accounts_saved.is_multiple_of(log_batch) {
+            info!("Saved {}/{} accounts", &accounts_saved, &expected_accounts);
+        }
+    }
+
+    eyre::ensure!(
+        accounts_saved == expected_accounts,
+        "storage v2 state dump recovered {accounts_saved}/{expected_accounts} accounts from \
+         RocksDB AccountsHistory; ensure account history is not pruned"
+    );
+    eyre::ensure!(
+        storage_slots_saved == expected_storage_slots,
+        "storage v2 state dump recovered {storage_slots_saved}/{expected_storage_slots} storage \
+         slots from RocksDB StoragesHistory; ensure storage history is not pruned"
+    );
+
+    Ok(())
+}
+
+fn write_account_entry<TX: DbTx>(
+    read_tx: &TX,
+    writer: &mut BufWriter<File>,
+    address: Address,
+    account: reth::primitives::Account,
+    storage_map: BTreeMap<B256, B256>,
+) -> eyre::Result<()> {
+    let bytecode = account
+        .bytecode_hash
+        .map(|bch| read_tx.get::<Bytecodes>(bch))
+        .transpose()?
+        .flatten()
+        .map(|bc| bc.bytes().clone());
+
+    let genesis_account = GenesisAccount {
+        nonce: Some(account.nonce),
+        balance: account.balance,
+        code: bytecode,
+        storage: Some(storage_map),
+        private_key: None,
+    };
+
+    let account_with_address = GenesisAccountWithAddress {
+        genesis_account,
+        address,
+    };
+
+    serde_json::to_writer(&mut *writer, &account_with_address)?;
+    writer.write_all(b"\n")?; // JSONL
+    Ok(())
 }
 
 #[cfg(test)]
@@ -156,5 +286,32 @@ mod tests {
             let decoded: StateRoot = serde_json::from_str(&json).unwrap();
             prop_assert_eq!(decoded, root);
         }
+
+        #[test]
+        fn storage_settings_json_roundtrip(storage_v2 in any::<bool>()) {
+            let settings = if storage_v2 {
+                StorageSettings::v2()
+            } else {
+                StorageSettings::v1()
+            };
+            let json = serde_json::to_vec(&settings).unwrap();
+            let decoded: StorageSettings = serde_json::from_slice(&json).unwrap();
+            prop_assert_eq!(decoded, settings);
+        }
+    }
+
+    #[test]
+    fn missing_storage_settings_metadata_defaults_to_v1() {
+        let settings = storage_settings_from_metadata(None).unwrap();
+        assert!(!settings.use_hashed_state());
+    }
+
+    #[test]
+    fn invalid_storage_settings_metadata_is_an_error() {
+        let err = storage_settings_from_metadata(Some(b"not-json")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid storage_settings metadata")
+        );
     }
 }

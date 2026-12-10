@@ -220,7 +220,7 @@ impl ChunkAnnounceState {
 
     fn try_reserve_claim(&self) -> bool {
         self.claim_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < self.limits.max_claims).then_some(count + 1)
             })
             .is_ok()

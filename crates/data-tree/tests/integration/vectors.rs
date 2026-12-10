@@ -2458,8 +2458,7 @@ fn commitment_of_unpinned_proof(
         .expect("the proof holds the in-chunk siblings");
     let mut root = leaf(segment);
     let mut walked = segment_index;
-    for sibling in in_chunk.chunks_exact(HASH_SIZE) {
-        let bytes = <[u8; HASH_SIZE]>::try_from(sibling).expect("one hash");
+    for &bytes in in_chunk.as_chunks::<HASH_SIZE>().0 {
         let sibling = NodeHash::from(bytes);
         root = if walked & 1 == 0 {
             node(&root, &sibling)
@@ -2487,9 +2486,8 @@ fn climb_without_empty_pin(
 ) -> NodeHash {
     let mut node_index = chunk_index;
     let mut last_index = chunk_count - 1;
-    for sibling in siblings.chunks_exact(HASH_SIZE) {
+    for &bytes in siblings.as_chunks::<HASH_SIZE>().0 {
         assert_ne!(last_index, 0, "the chunk-level sibling count is depth");
-        let bytes = <[u8; HASH_SIZE]>::try_from(sibling).expect("one hash");
         let sibling = NodeHash::from(bytes);
         if node_index & 1 == 1 || node_index == last_index {
             root = node(&sibling, &root);

@@ -15,7 +15,6 @@ use std::{
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
     str::FromStr,
-    u8,
 };
 
 use crate::ToBase58;

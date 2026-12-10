@@ -140,11 +140,12 @@ async fn test_oracle_price_too_high_gets_capped() -> eyre::Result<()> {
     );
     config.consensus.get_mut().token_price_safe_range = token_price_safe_range;
 
+    // Constant $10 is above every 10% cap through 3 blocks. MockOracle::current_price
+    // mutates on every poller tick, so a non-zero increment is poller-racey.
     config.oracles = vec![OracleConfig::Mock {
-        initial_price: Amount::token(dec!(1.0)).unwrap(),
-        incremental_change: Amount::token(dec!(1.0)).unwrap(),
-        // only change direction after 10 blocks
-        smoothing_interval: 10,
+        initial_price: Amount::token(dec!(10.0)).unwrap(),
+        incremental_change: Amount::token(dec!(0.0)).unwrap(),
+        smoothing_interval: 100,
         initial_direction_up: true,
         poll_interval_ms: 500,
     }];

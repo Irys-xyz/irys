@@ -3547,7 +3547,7 @@ dependencies = [
  "socket2 0.6.3",
  "tokio",
  "tracing",
- "uint 0.10.0",
+ "uint 0.10.2",
  "zeroize",
 ]
 
@@ -3977,10 +3977,11 @@ dependencies = [
 
 [[package]]
 name = "eyre"
-version = "0.6.12"
+version = "0.6.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cd915d99f24784cdc19fd37ef22b97e3ff0ae756c7e492e9fbfe897d61e2aec"
+checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
 dependencies = [
+ "autocfg",
  "indenter",
  "once_cell",
 ]
@@ -5594,7 +5595,6 @@ dependencies = [
  "libc",
  "metrics",
  "modular-bitfield",
- "paste",
  "proptest",
  "rand 0.8.5",
  "rayon",
@@ -5606,7 +5606,6 @@ dependencies = [
  "rstest",
  "serde",
  "static_assertions",
- "strum 0.27.2",
  "tempfile",
  "test-fuzz",
  "test-log",
@@ -5901,7 +5900,6 @@ dependencies = [
  "arbitrary",
  "borsh",
  "bytes",
- "either",
  "evm2",
  "eyre",
  "futures",
@@ -5951,7 +5949,6 @@ dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
  "clap",
- "evm2",
  "eyre",
  "irys-config",
  "irys-database",
@@ -5965,6 +5962,7 @@ dependencies = [
  "reth-cli",
  "reth-cli-commands",
  "reth-db",
+ "reth-db-common",
  "reth-ethereum-primitives",
  "reth-node-api",
  "reth-node-builder",
@@ -6144,7 +6142,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
- "uint 0.9.5",
+ "uint 0.10.2",
  "workspace-hack",
  "zerocopy",
 ]
@@ -14064,9 +14062,9 @@ dependencies = [
 
 [[package]]
 name = "uint"
-version = "0.10.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "909988d098b2f738727b161a106cfc7cab00c539c2687a8836f8e565976fb53e"
+checksum = "2833f28e3adbd1b867292ee4053252ea89ab85e44e5e4701ffead8cada0539fa"
 dependencies = [
  "byteorder",
  "crunchy",
@@ -15399,6 +15397,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "typenum",
+ "uint 0.10.2",
  "url",
  "winnow 0.7.15",
  "winnow 1.0.1",

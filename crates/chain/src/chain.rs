@@ -54,7 +54,7 @@ use irys_p2p::{
 use irys_price_oracle::IrysPriceOracle;
 use irys_price_oracle::SingleOracle;
 use irys_reth_node_bridge::IrysRethNodeAdapter;
-use irys_reth_node_bridge::node::{NodeProvider, RethNode, RethNodeHandle};
+use irys_reth_node_bridge::node::{NodeProvider, RethNodeHandle};
 pub use irys_reth_node_bridge::node::{RethNodeAddOns, RethNodeProvider};
 use irys_reward_curve::HalvingCurve;
 use irys_storage::irys_consensus_data_db::{
@@ -743,19 +743,19 @@ impl IrysNode {
 
         info!("Fetching genesis block from trusted peer: {}", trusted_peer);
 
-        let genesis_block = fetch_genesis_block(
+        let genesis_block = Box::pin(fetch_genesis_block(
             trusted_peer,
             self.config.node_config.max_peer_response_bytes,
-        )
+        ))
         .await
         .expect("expected genesis block from http api");
 
         // Fetch associated commitment transactions
-        let commitments = fetch_genesis_commitments(
+        let commitments = Box::pin(fetch_genesis_commitments(
             trusted_peer,
             &genesis_block,
             self.config.node_config.max_peer_response_bytes,
-        )
+        ))
         .await
         .expect("Must be able to read genesis commitment tx from trusted peer");
 

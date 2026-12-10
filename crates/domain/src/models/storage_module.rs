@@ -3999,7 +3999,7 @@ impl StorageModule {
         stored_data
             && !disk
                 .mid_write
-                .get(&submodule.start())
+                .get(submodule.start())
                 .is_some_and(|log| log.contains_point(offset))
     }
 
@@ -5236,7 +5236,7 @@ impl StorageModule {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::BeforeDataFsync)?;
         for (interval, submodule) in self.submodules.iter() {
-            if !touched.contains(&interval.start()) {
+            if !touched.contains(interval.start()) {
                 continue;
             }
             self.disk.yield_to_recall();
@@ -6262,12 +6262,12 @@ impl StorageModule {
         let mut touched = BTreeSet::new();
         for (interval, _) in submodules.iter() {
             let start = interval.start();
-            if !disk.dirty.contains(&start) {
+            if !disk.dirty.contains(start) {
                 continue;
             }
             let due = disk
                 .last_completion
-                .get(&start)
+                .get(start)
                 .is_none_or(|then| then.elapsed() >= period);
             if force || due {
                 touched.insert(*start);
@@ -6483,13 +6483,13 @@ impl StorageModule {
                 return Ok(());
             }
             let start = submodule_interval.start();
-            if only.is_some_and(|starts| !starts.contains(&start)) {
+            if only.is_some_and(|starts| !starts.contains(start)) {
                 continue;
             }
             // Truncation wrote this submodule's empty file. An empty slice
             // would otherwise be stored as `Uninitialized` over the whole span.
             if u64::from(start.0) >= self.retained_chunks.load(Ordering::Acquire) {
-                self.lock_interval_disk().dirty.remove(&start);
+                self.lock_interval_disk().dirty.remove(start);
                 continue;
             }
             let Some(slice) = Self::interval_slice_cow(image, *submodule_interval) else {
@@ -6512,7 +6512,7 @@ impl StorageModule {
                 ) {
                     return Ok(());
                 }
-                disk.dirty.remove(&start);
+                disk.dirty.remove(start);
                 drop(disk);
                 self.compact_mid_write(*start, submodule, snapshot_mid_seq);
                 continue;
@@ -6540,7 +6540,7 @@ impl StorageModule {
                 return Ok(());
             }
             Self::splice_interval_slice(&mut disk.written, *submodule_interval, slice.as_ref());
-            disk.dirty.remove(&start);
+            disk.dirty.remove(start);
             disk.last_completion.insert(*start, Instant::now());
             drop(disk);
             #[cfg(test)]
@@ -6557,7 +6557,7 @@ impl StorageModule {
         touched: &BTreeSet<PartitionChunkOffset>,
     ) -> bool {
         for (interval, _) in self.submodules.iter() {
-            if !touched.contains(&interval.start()) {
+            if !touched.contains(interval.start()) {
                 continue;
             }
             let file_slice = Self::interval_slice_cow(written, *interval);
@@ -9646,11 +9646,9 @@ impl StorageModule {
         // Let the runtime poll other tasks once before this thread blocks on
         // the index ACK. The drain itself is a std thread.
         tokio::task::yield_now().await;
-        let multi_thread = tokio::runtime::Handle::try_current()
-            .ok()
-            .is_some_and(|handle| {
-                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-            });
+        let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
         if multi_thread {
             tokio::task::block_in_place(|| self.drive_group(group))
         } else {
@@ -20065,7 +20063,7 @@ mod tests {
             "the later append was truncated"
         );
         let disk = storage.lock_interval_disk();
-        let log = disk.mid_write.get(&interval.start()).expect("log");
+        let log = disk.mid_write.get(interval.start()).expect("log");
         assert_eq!(log.recorded_spans(), vec![partition_chunk_offset_ii!(6, 6)]);
         Ok(())
     }
@@ -20192,7 +20190,7 @@ mod tests {
             "a replace that read the older sequence truncated the rearmed span"
         );
         let disk = storage.lock_interval_disk();
-        let log = disk.mid_write.get(&interval.start()).expect("log");
+        let log = disk.mid_write.get(interval.start()).expect("log");
         assert!(log.covers(partition_chunk_offset_ii!(3, 3)));
         Ok(())
     }

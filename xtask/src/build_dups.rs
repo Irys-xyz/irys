@@ -564,8 +564,9 @@ mod tests {
             ]
         );
         assert!(has_hack);
-        assert!(is_allowed(&("quanta@0.12.6".into(), "flaky_tests".into())));
-        assert!(!is_allowed(&("quanta@0.12.5".into(), "flaky_tests".into())));
+        assert!(is_allowed(&("quanta@0.13.0".into(), "flaky_tests".into())));
+        assert!(is_allowed(&("quanta@0.13.0".into(), "mock".into())));
+        assert!(!is_allowed(&("quanta@0.12.6".into(), "flaky_tests".into())));
         assert!(!is_allowed(&(
             "irys-types@0.1.0".into(),
             "test-utils".into()

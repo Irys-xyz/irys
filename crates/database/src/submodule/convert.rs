@@ -6579,7 +6579,7 @@ mod tests {
         assert!(!rocks.join("SCHEMA").is_file());
         assert!(!root.path().join(".rocks.close-scratch-marker").exists());
         let left = fs::read_dir(root.path())?.any(|entry| {
-            entry.ok().is_some_and(|entry| {
+            entry.is_ok_and(|entry| {
                 entry
                     .file_name()
                     .to_string_lossy()
@@ -6642,7 +6642,7 @@ mod tests {
         assert!(!moved.join("SCHEMA").is_file());
         assert!(!root.path().join(".rocks.close-scratch-marker").exists());
         let left = fs::read_dir(root.path())?.any(|entry| {
-            entry.ok().is_some_and(|entry| {
+            entry.is_ok_and(|entry| {
                 entry
                     .file_name()
                     .to_string_lossy()

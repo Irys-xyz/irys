@@ -26,7 +26,7 @@ db = [
 
 [dependencies]
 semver.workspace = true
-uint = "0.9.5"
+uint = "0.10.2"
 bs58.workspace = true
 base64-url.workspace = true
 derive_more = { version = "2.0.1", features = [

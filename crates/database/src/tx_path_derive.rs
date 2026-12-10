@@ -1282,7 +1282,7 @@ mod tests {
                     .expect("chunk range");
             let validator = validate_path(
                 tx_root.0,
-                &Base64(proof.proof.clone()),
+                &Base64(proof.proof),
                 raw_start + u128::from(data_byte),
             )
             .and_then(|tx_path| {

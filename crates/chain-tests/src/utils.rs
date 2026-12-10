@@ -609,7 +609,7 @@ impl IrysNodeTest<()> {
             .expect("Failed to create IrysNode")
             .with_runtime_handle(runtime.handle().clone());
 
-        let node_ctx = match node.start().await {
+        let node_ctx = match Box::pin(node.start()).await {
             Ok(node_ctx) => node_ctx,
             Err(err) => {
                 // Drop the node's runtime off the async thread and wait for

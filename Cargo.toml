@@ -196,7 +196,6 @@ tempfile = "3"
 csv = "1"
 futures-util = "0.3"
 lru = "0.14"
-paste = "1.0.15"
 async-trait = "0.1.83"
 strum = { version = "0.27", features = ["derive"] }
 priority-queue = "2.5"
@@ -269,6 +268,7 @@ reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.
 reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-db-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }

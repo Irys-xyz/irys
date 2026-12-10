@@ -38,7 +38,7 @@ fn padding_block_for_64_byte_message() -> Block {
 fn sha256_blocks(blocks: &[Block], out: &mut [u8]) {
     let mut state = SHA256_IV;
     compress256(&mut state, blocks);
-    for (word, bytes) in state.iter().zip(out.chunks_exact_mut(4)) {
+    for (word, bytes) in state.iter().zip(out.as_chunks_mut::<4>().0) {
         bytes.copy_from_slice(&word.to_be_bytes());
     }
 }
@@ -86,7 +86,7 @@ pub fn compute_entropy_chunk(
     // Phase 1: sequential hashing, segment[i] = SHA256(segment[i - 1]), segment[-1] = seed
     let mut block = block_for_32_byte_message();
     block[..SHA_HASH_SIZE].copy_from_slice(&seed);
-    for segment in out.chunks_exact_mut(SHA_HASH_SIZE) {
+    for segment in out.as_chunks_mut::<SHA_HASH_SIZE>().0 {
         sha256_blocks(core::slice::from_ref(&block), segment);
         block[..SHA_HASH_SIZE].copy_from_slice(segment);
     }

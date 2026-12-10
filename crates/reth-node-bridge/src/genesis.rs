@@ -4,7 +4,11 @@ use irys_reth::IrysEthereumNode;
 use irys_types::NodeConfig;
 use reth::primitives::SealedHeader;
 use reth_chainspec::ChainSpec;
-use reth_cli_commands::init_state::InitStateCommand;
+use reth_cli_commands::{
+    common::{AccessRights, Environment},
+    init_state::InitStateCommand,
+};
+use reth_provider::{StaticFileProviderFactory as _, StaticFileSegment};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -81,8 +85,35 @@ pub async fn init_state(
         ])
     });
 
-    // this initializes the genesis block & the state from the state dump
-    cmd.execute::<IrysEthereumNode>(runtime).await?;
+    let Environment {
+        config: reth_config,
+        provider_factory,
+        ..
+    } = cmd
+        .env
+        .init::<IrysEthereumNode>(AccessRights::RW, runtime)?;
+
+    // Workaround for upstream Reth v2.12.1 `reset_pre_snapshot_changesets`:
+    // `env.init` writes empty block-0 AccountChangeSets/StorageChangeSets static
+    // files under storage v2, and `reset_pre_snapshot_changesets` early-returns
+    // when `block == 0` before deleting them, causing `init_from_state_dump` to
+    // reject block #0 expecting block #1.
+    let static_file_provider = provider_factory.static_file_provider();
+    for segment in [
+        StaticFileSegment::AccountChangeSets,
+        StaticFileSegment::StorageChangeSets,
+    ] {
+        if static_file_provider.get_highest_static_file_block(segment) == Some(0) {
+            static_file_provider.delete_segment(segment)?;
+        }
+    }
+
+    let etl_config = reth_config.stages.etl;
+    tokio::task::spawn_blocking(move || {
+        let reader = BufReader::new(File::open(&state_path)?);
+        reth_db_common::init::init_from_state_dump(reader, &provider_factory, etl_config)
+    })
+    .await??;
 
     Ok(())
 }

@@ -64,12 +64,10 @@ pub(crate) fn climb(
     // `fn` / `sn` in RFC 9162 §2.1.3.2.
     let mut node_index = chunk_index;
     let mut last_index = chunk_count - 1;
-    for sibling in proof.chunks_exact(HASH_SIZE) {
+    for &bytes in proof.as_chunks::<HASH_SIZE>().0 {
         if last_index == 0 {
             return None;
         }
-        let bytes = <[u8; HASH_SIZE]>::try_from(sibling)
-            .expect("chunks_exact yields HASH_SIZE-byte slices");
         let sibling = NodeHash::from(bytes);
         // `fn` is odd, or it is the last index: the sibling is on the left (spec §5).
         if node_index & 1 == 1 || node_index == last_index {

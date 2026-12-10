@@ -161,7 +161,7 @@ fn store_be_words(v: __m128i, out: &mut [u8]) {
         _mm_extract_epi32::<2>(v),
         _mm_extract_epi32::<3>(v),
     ];
-    for (chunk, lane) in out.chunks_exact_mut(4).zip(lanes) {
+    for (chunk, lane) in out.as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
         chunk.copy_from_slice(&(lane as u32).to_be_bytes());
     }
 }
@@ -314,9 +314,7 @@ mod tests {
     }
 
     fn salt_le(salt: U256) -> [u8; 32] {
-        let mut bytes = [0_u8; 32];
-        salt.to_little_endian(&mut bytes);
-        bytes
+        salt.to_little_endian()
     }
 
     /// `(final seed, checkpoints)` from the `sha2::compress256` oracle.

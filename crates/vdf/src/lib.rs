@@ -38,7 +38,7 @@ const SHA256_64B_PADDING: [u8; 64] = {
 
 #[inline]
 fn state_to_bytes(state: &[u32; 8], out: &mut [u8]) {
-    for (chunk, word) in out.chunks_exact_mut(4).zip(state.iter()) {
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state.iter()) {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
 }
@@ -99,8 +99,7 @@ pub fn vdf_sha(
 
     #[cfg(target_arch = "x86_64")]
     if let Some(sha_ni) = sha_ni::ShaNi::detect() {
-        let mut salt = [0_u8; 32];
-        start_salt.to_little_endian(&mut salt);
+        let salt = start_salt.to_little_endian();
         sha_ni.chains(
             [salt],
             [seed],
@@ -129,7 +128,7 @@ fn vdf_sha_compress256(
     checkpoints: &mut [H256],
 ) {
     let mut blocks = [[0_u8; 64]; 2];
-    start_salt.to_little_endian(&mut blocks[0][..32]);
+    start_salt.write_as_little_endian(&mut blocks[0][..32]);
     blocks[1] = SHA256_64B_PADDING;
     blocks[0][32..64].copy_from_slice(seed.as_bytes());
 
@@ -160,11 +159,7 @@ pub(crate) fn vdf_sha_pair(
 
     #[cfg(target_arch = "x86_64")]
     if let Some(sha_ni) = sha_ni::ShaNi::detect() {
-        let salts = start_salts.map(|salt| {
-            let mut bytes = [0_u8; 32];
-            salt.to_little_endian(&mut bytes);
-            bytes
-        });
+        let salts = start_salts.map(|salt| U256::to_little_endian(&salt));
         sha_ni.chains(
             salts,
             [seed_a, seed_b],
@@ -228,7 +223,7 @@ pub fn vdf_sha_verification(
             local_seed = checkpoints[checkpoint_idx - 1];
         }
 
-        local_salt.to_little_endian(salt_bytes.as_mut());
+        local_salt.write_as_little_endian(salt_bytes.as_mut());
 
         for _ in 0..num_iterations_per_checkpoint {
             let mut hasher = Sha256::new();

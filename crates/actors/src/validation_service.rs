@@ -547,7 +547,7 @@ impl ValidationService {
                             }, parent_span) = traced.into_parts();
 
                             let task = block_validation_task::BlockValidationTask::new(
-                                block.clone(),
+                                block,
                                 Arc::clone(&self.inner),
                                 self.inner.block_tree_guard.clone(),
                                 skip_vdf_validation,

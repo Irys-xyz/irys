@@ -102,11 +102,11 @@ where
 
     /// Atomically reserve a slot using CAS.
     fn try_reserve_slot(&self, key: &K) -> bool {
-        let result =
-            self.active_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < self.capacity).then_some(count + 1)
-                });
+        let result = self
+            .active_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < self.capacity).then_some(count + 1)
+            });
 
         if result.is_ok() {
             return true;
@@ -114,11 +114,11 @@ where
 
         self.cleanup_stale();
 
-        let result =
-            self.active_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < self.capacity).then_some(count + 1)
-                });
+        let result = self
+            .active_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < self.capacity).then_some(count + 1)
+            });
 
         if result.is_err() {
             tracing::warn!(

@@ -252,17 +252,14 @@ impl Compact for U256 {
         B: bytes::BufMut + AsMut<[u8]>,
     {
         // Create a temporary byte array for the big-endian representation of `self`
-        let mut bytes = [0_u8; 32];
-        self.to_big_endian(&mut bytes);
+        let bytes = self.to_big_endian();
         bytes.to_compact(buf)
     }
 
     #[inline]
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-        // Disambiguate and call the correct H256::from method
         let (v, remaining_buf) = <[u8; 32]>::from_compact(buf, len);
-        // Fully qualify this call to avoid calling DecodeHash::from
-        (<Self as From<[u8; 32]>>::from(v), remaining_buf)
+        (Self::from_big_endian(&v), remaining_buf)
     }
 }
 
@@ -987,11 +984,7 @@ mod tests {
             let bytes_written = val.to_compact(&mut buf);
             prop_assert_eq!(bytes_written, 32);
 
-            let expected_bytes = {
-                let mut temp = [0_u8; 32];
-                val.to_big_endian(&mut temp);
-                temp
-            };
+            let expected_bytes = val.to_big_endian();
             prop_assert_eq!(&buf[..], &expected_bytes[..]);
 
             let (decoded, remaining) = U256::from_compact(&buf[..], buf.len());

@@ -278,11 +278,7 @@ impl BodyMigrationWorker {
             }
             for interval in sm.submodule_intervals() {
                 // One row tells us the submodule has work. The task pages the rest.
-                let nonempty = match sm.pending_body_migrations_page(
-                    PartitionChunkOffset::from(*interval.start()),
-                    None,
-                    1,
-                ) {
+                let nonempty = match sm.pending_body_migrations_page(*interval.start(), None, 1) {
                     Ok(rows) => !rows.is_empty(),
                     Err(error) => {
                         warn!(
@@ -355,11 +351,7 @@ impl BodyMigrationWorker {
 /// cannot publish a zero pending gauge.
 fn paused_module_has_pending(sm: &StorageModule) -> bool {
     for interval in sm.submodule_intervals() {
-        match sm.pending_body_migrations_page(
-            PartitionChunkOffset::from(*interval.start()),
-            None,
-            1,
-        ) {
+        match sm.pending_body_migrations_page(*interval.start(), None, 1) {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => return true,
             Err(error) => {
@@ -415,7 +407,7 @@ impl SubmoduleDrain {
                 break;
             }
             let page = match self.sm.pending_body_migrations_page(
-                PartitionChunkOffset::from(*self.interval.start()),
+                *self.interval.start(),
                 cursor,
                 self.rows_per_pass,
             ) {

@@ -375,10 +375,7 @@ pub(crate) fn segment_proof(
 
 /// Split a proof of `32 × k` bytes into its `k` hashes. The caller checked the length.
 fn proof_hashes(proof: &[u8]) -> Vec<Hash> {
-    proof
-        .chunks_exact(HASH_SIZE)
-        .map(|hash| Hash::try_from(hash).expect("chunks_exact yields whole hashes"))
-        .collect()
+    proof.as_chunks::<HASH_SIZE>().0.to_vec()
 }
 
 /// `climb(r, c, C, hashes)`: the RFC 9162 §2.1.3.2 inclusion walk with `node()` (spec §5).

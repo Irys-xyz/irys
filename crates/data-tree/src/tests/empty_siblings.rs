@@ -408,8 +408,7 @@ fn commitment_from_segment_proof(
     let (in_chunk, chunk_siblings) = siblings.split_at(in_chunk_bytes);
     let mut root = leaf(segment);
     let mut walked_index = segment_index;
-    for sibling in in_chunk.chunks_exact(HASH_SIZE) {
-        let bytes = <[u8; HASH_SIZE]>::try_from(sibling).unwrap();
+    for &bytes in in_chunk.as_chunks::<HASH_SIZE>().0 {
         let sibling = NodeHash::from(bytes);
         root = if walked_index & 1 == 0 {
             node(&root, &sibling)

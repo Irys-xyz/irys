@@ -2080,6 +2080,7 @@ pub trait BlockProdStrategy {
                 parent_block.oracle_irys_price,
                 fresh_price,
                 oracle_updated_at,
+                oracle_freshness_max_age_secs(),
             ),
 
             Err(irys_price_oracle::PriceOracleError::NoOraclesConfigured) => {
@@ -2471,10 +2472,27 @@ pub trait BlockProdStrategy {
     }
 }
 
+/// Wall-clock seconds an oracle quote may lag the parent block before the
+/// producer falls back to the parent price. Typical reporting delay.
+const ORACLE_FRESHNESS_WALL_SECS: u64 = 3 * 60;
+
+/// Freshness window in process-clock seconds. Production uses
+/// [`ORACLE_FRESHNESS_WALL_SECS`] directly. The accelerated test clock stamps
+/// both the parent and the quote in virtual time, so the same three real
+/// minutes is `WALL_SECS * factor` virtual seconds.
+fn oracle_freshness_max_age_secs() -> u64 {
+    match irys_types::global_clock() {
+        irys_types::Clock::Real => ORACLE_FRESHNESS_WALL_SECS,
+        irys_types::Clock::Test(clock) => ORACLE_FRESHNESS_WALL_SECS.saturating_mul(clock.factor()),
+    }
+}
+
 /// Chooses between parent block price and fresh oracle price for EMA calculation.
 ///
-/// Oracle prices are preferred if they were updated within the last 3 minutes,
-/// accounting for typical reporting delays from oracle providers.
+/// Oracle prices are preferred if they were updated within `max_age_secs` of
+/// the parent timestamp, accounting for typical reporting delays from oracle
+/// providers. Callers that run on the process clock should pass
+/// [`oracle_freshness_max_age_secs`].
 #[inline]
 #[tracing::instrument(level = "trace", skip_all)]
 fn choose_oracle_price(
@@ -2482,15 +2500,11 @@ fn choose_oracle_price(
     parent_price: IrysTokenPrice,
     oracle_price: IrysTokenPrice,
     oracle_updated_at: UnixTimestamp,
+    max_age_secs: u64,
 ) -> IrysTokenPrice {
-    // Allow 3 minutes grace period for oracle prices to account for reporting delays
-    const ORACLE_MAX_AGE_SECS: u64 = 3 * 60;
-
     // Prefer oracle if it was updated within the grace period
-    let oracle_is_fresh = parent_ts.as_secs()
-        <= oracle_updated_at
-            .as_secs()
-            .saturating_add(ORACLE_MAX_AGE_SECS);
+    let oracle_is_fresh =
+        parent_ts.as_secs() <= oracle_updated_at.as_secs().saturating_add(max_age_secs);
 
     let (chosen, source) = if oracle_is_fresh {
         (oracle_price, "oracle_fresh")
@@ -3077,18 +3091,21 @@ mod oracle_choice_tests {
 
     #[rstest]
     // Oracle is more than 3 minutes behind parent - use parent
-    #[case::stale_oracle(1000, 1000 - MAX_AGE_SECS - 1, true)]
+    #[case::stale_oracle(1000, 1000 - MAX_AGE_SECS - 1, MAX_AGE_SECS, true)]
     // Oracle is exactly at the 3-minute tolerance boundary - still use oracle
-    #[case::at_tolerance_boundary(1000, 1000 - MAX_AGE_SECS, false)]
+    #[case::at_tolerance_boundary(1000, 1000 - MAX_AGE_SECS, MAX_AGE_SECS, false)]
     // Oracle is fresher than parent - definitely use oracle
-    #[case::fresher_oracle(100, 200, false)]
+    #[case::fresher_oracle(100, 200, MAX_AGE_SECS, false)]
     // Both at same second - prefer oracle (authoritative source)
-    #[case::equal_timestamps(500, 500, false)]
+    #[case::equal_timestamps(500, 500, MAX_AGE_SECS, false)]
     // Timestamp near u64::MAX must not overflow - use oracle
-    #[case::max_oracle_timestamp(1000, u64::MAX, false)]
+    #[case::max_oracle_timestamp(1000, u64::MAX, MAX_AGE_SECS, false)]
+    // 200 virtual seconds is 8 real seconds at 25x, inside three real minutes
+    #[case::scaled_grace_keeps_virtual_age_fresh(1000, 1000 - 200, MAX_AGE_SECS * 25, false)]
     fn choose_oracle_price_scenarios(
         #[case] parent_ts_secs: u64,
         #[case] oracle_ts_secs: u64,
+        #[case] max_age_secs: u64,
         #[case] expect_parent: bool,
     ) {
         let parent_price = Amount::token(dec!(2.0)).unwrap();
@@ -3099,6 +3116,7 @@ mod oracle_choice_tests {
             parent_price,
             oracle_price,
             UnixTimestamp::from_secs(oracle_ts_secs),
+            max_age_secs,
         );
 
         let expected = if expect_parent {
@@ -3119,6 +3137,7 @@ mod oracle_choice_tests {
             parent_price,
             oracle_price,
             UnixTimestamp::from_secs(1000),
+            3 * 60,
         );
 
         assert_eq!(chosen, parent_price);

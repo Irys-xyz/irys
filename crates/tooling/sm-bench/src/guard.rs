@@ -349,9 +349,8 @@ fn extents_are_written(file: &File, len: u64) -> eyre::Result<ExtentCheck> {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File, OpenOptions};
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-    use std::os::unix::io::AsRawFd as _;
 
     use irys_testing_utils::TempDirBuilder;
 

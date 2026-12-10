@@ -1940,7 +1940,7 @@ impl DataSyncServiceInner {
             let chunk_fetcher = (self.chunk_fetcher_factory)(ledger_id);
 
             let Some(orchestrator) = ChunkOrchestrator::try_new_for_ledger(
-                sm.clone(),
+                sm,
                 self.active_peer_bandwidth_managers.clone(),
                 self.block_tree.clone(),
                 &self.service_senders,
@@ -2019,7 +2019,7 @@ impl DataSyncServiceInner {
             };
 
             // Skip the add_peer() orchestrator fn and update current_peers directly
-            orchestrator.current_peers = best_peers.clone();
+            orchestrator.current_peers = best_peers;
         }
     }
 

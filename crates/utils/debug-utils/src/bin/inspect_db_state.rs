@@ -108,7 +108,7 @@ fn main() -> eyre::Result<()> {
             for item in walker {
                 let (tx_id, compact) = item?;
                 scanned += 1;
-                let meta: irys_types::DataTransactionMetadata = compact.clone().into();
+                let meta: irys_types::DataTransactionMetadata = compact.into();
                 if let Some(ph) = meta.promoted_height
                     && ph >= low
                     && ph <= high

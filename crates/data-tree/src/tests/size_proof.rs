@@ -321,12 +321,15 @@ impl<'a> Claim<'a> {
     fn pins_hold(&self, in_chunk_siblings: &[u8]) -> bool {
         let data_segment_count = self.segment_index + 1;
         in_chunk_siblings
-            .chunks_exact(HASH_SIZE)
+            .as_chunks::<HASH_SIZE>()
+            .0
+            .iter()
             .enumerate()
             .all(|(level, sibling)| {
                 let level = u32::try_from(level).unwrap();
                 let start = ((self.segment_index >> level) ^ 1) << level;
-                start < data_segment_count || sibling == empty_at_height(level).as_bytes()
+                start < data_segment_count
+                    || sibling.as_slice() == empty_at_height(level).as_bytes()
             })
     }
 

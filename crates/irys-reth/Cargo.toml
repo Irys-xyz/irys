@@ -53,7 +53,6 @@ tracing.workspace = true
 arbitrary = { workspace = true, optional = true }
 bytes.workspace = true
 thiserror.workspace = true
-either = "1.15"
 sha2.workspace = true
 alloy-rlp.workspace = true
 

@@ -123,9 +123,7 @@ pub fn verify_segment(
     let mut root = leaf(bytes);
     // `node_index` starts as `j` and is `j >> ℓ` at level `ℓ` (spec §5).
     let mut node_index = segment_index;
-    for (level, sibling) in in_chunk.chunks_exact(HASH_SIZE).enumerate() {
-        let sibling_bytes = <[u8; HASH_SIZE]>::try_from(sibling)
-            .expect("chunks_exact yields HASH_SIZE-byte slices");
+    for (level, &sibling_bytes) in in_chunk.as_chunks::<HASH_SIZE>().0.iter().enumerate() {
         let sibling = NodeHash::from(sibling_bytes);
         // `level` is `ℓ`. `node_index` is `j >> ℓ`. The sibling subtree
         // starts at `((j >> ℓ) ^ 1) << ℓ` (spec §5). `ℓ < h`, and `h` is at
