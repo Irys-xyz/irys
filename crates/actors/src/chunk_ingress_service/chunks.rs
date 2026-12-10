@@ -27,10 +27,164 @@ use reth::revm::primitives::alloy_primitives::ChainId;
 use reth_db::cursor::DbDupCursorRO as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, debug, error, info, info_span, instrument, warn};
+
+// At most four holdings scans or proof builds may occupy the blocking pool.
+const INGRESS_PROOF_READINESS_WORKERS: usize = 4;
+// Bound queued commitments while leaving enough room for an ingress burst.
+const INGRESS_PROOF_READINESS_PENDING_CAPACITY: usize = 256;
+
+type IngressProofReadinessCheck = Arc<dyn Fn(DataCommitment) + Send + Sync>;
+
+#[derive(Clone)]
+pub(super) struct IngressProofReadinessScheduler {
+    sender: mpsc::Sender<DataCommitment>,
+    receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<DataCommitment>>>,
+    pending: Arc<Mutex<BTreeSet<DataCommitment>>>,
+    shutdown: CancellationToken,
+}
+
+impl IngressProofReadinessScheduler {
+    pub(super) fn new() -> Self {
+        let (sender, receiver) = mpsc::channel(INGRESS_PROOF_READINESS_PENDING_CAPACITY);
+        Self {
+            sender,
+            receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
+            pending: Arc::new(Mutex::new(BTreeSet::new())),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn closed_for_test() -> Self {
+        let scheduler = Self::new();
+        scheduler.shutdown();
+        scheduler
+    }
+
+    /// Queue one distinct commitment. Capacity is reserved before insertion,
+    /// so the pending set cannot exceed the channel's fixed bound. A full set
+    /// backpressures the chunk handler: there is no next-chunk trigger after a
+    /// final chunk, and the periodic sweep is a repair path rather than a
+    /// substitute for preserving this immediate readiness trigger.
+    async fn schedule(
+        &self,
+        generation_state: &super::ingress_proofs::IngressProofGenerationState,
+        data_commitment: DataCommitment,
+    ) {
+        if generation_state.record_pending_root_check_if_active(data_commitment)
+            || self
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&data_commitment)
+        {
+            return;
+        }
+
+        let permit = tokio::select! {
+            _ = self.shutdown.cancelled() => return,
+            permit = self.sender.reserve() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+        };
+
+        // State may have changed while capacity applied backpressure.
+        if generation_state.record_pending_root_check_if_active(data_commitment) {
+            return;
+        }
+        let mut pending = self
+            .pending
+            .lock()
+            .expect("readiness pending set lock poisoned");
+        if !pending.insert(data_commitment) {
+            return;
+        }
+        permit.send(data_commitment);
+    }
+
+    async fn next(&self) -> Option<DataCommitment> {
+        tokio::select! {
+            _ = self.shutdown.cancelled() => None,
+            commitment = async {
+                self.receiver.lock().await.recv().await
+            } => commitment,
+        }
+    }
+
+    fn remove_pending(&self, data_commitment: DataCommitment) {
+        self.pending
+            .lock()
+            .expect("readiness pending set lock poisoned")
+            .remove(&data_commitment);
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn run_ingress_proof_readiness_check_loop(
+    scheduler: &IngressProofReadinessScheduler,
+    generation_state: &super::ingress_proofs::IngressProofGenerationState,
+    data_commitment: DataCommitment,
+    check: &IngressProofReadinessCheck,
+) {
+    if scheduler.shutdown.is_cancelled() {
+        scheduler.remove_pending(data_commitment);
+        return;
+    }
+    let Some(mut check_lease) = generation_state.try_acquire_root_check(data_commitment) else {
+        scheduler.remove_pending(data_commitment);
+        return;
+    };
+    // Remove only after the lease is visible, so every later arrival either
+    // stays de-duplicated in the queue or records exactly one lease recheck.
+    scheduler.remove_pending(data_commitment);
+    loop {
+        check(data_commitment);
+        if scheduler.shutdown.is_cancelled() || !check_lease.take_pending_or_release() {
+            break;
+        }
+    }
+}
+
+async fn run_ingress_proof_readiness_worker(
+    scheduler: IngressProofReadinessScheduler,
+    generation_state: super::ingress_proofs::IngressProofGenerationState,
+    executor: reth::tasks::TaskExecutor,
+    check: IngressProofReadinessCheck,
+) {
+    while let Some(data_commitment) = scheduler.next().await {
+        let task_scheduler = scheduler.clone();
+        let task_generation_state = generation_state.clone();
+        let task_check = Arc::clone(&check);
+        let task = executor
+            .spawn_blocking(move || {
+                run_ingress_proof_readiness_check_loop(
+                    &task_scheduler,
+                    &task_generation_state,
+                    data_commitment,
+                    &task_check,
+                );
+            })
+            .in_current_span();
+        tokio::pin!(task);
+        tokio::select! {
+            _ = scheduler.shutdown.cancelled() => break,
+            result = &mut task => {
+                if let Err(error) = result {
+                    warn!(?error, %data_commitment, "Ingress-proof readiness worker failed");
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct IngressProofReadinessContext {
@@ -404,6 +558,30 @@ async fn remember_after_module_writes(
 }
 
 impl ChunkIngressServiceInner {
+    pub(super) fn start_ingress_proof_readiness_workers(
+        &self,
+        runtime_handle: &tokio::runtime::Handle,
+    ) {
+        let mut context = IngressProofReadinessContext::from(self);
+        context.generate_inline = true;
+        let executor = context.exec.clone();
+        let check: IngressProofReadinessCheck = Arc::new(move |data_commitment| {
+            if let Err(error) =
+                context.try_generate_ingress_proof_for_root(data_commitment, None, None)
+            {
+                warn!(%data_commitment, ?error, "Failed upload ingress-proof readiness check");
+            }
+        });
+        for _ in 0..INGRESS_PROOF_READINESS_WORKERS {
+            runtime_handle.spawn(run_ingress_proof_readiness_worker(
+                self.ingress_proof_readiness_scheduler.clone(),
+                self.ingress_proof_generation_state.clone(),
+                executor.clone(),
+                Arc::clone(&check),
+            ));
+        }
+    }
+
     /// After parking a chunk, re-check `CachedDataRoot` and schedule
     /// `ProcessPendingChunks` if the concurrent TX committed in the park window.
     ///
@@ -1009,7 +1187,8 @@ impl ChunkIngressServiceInner {
         // validates every chunk can produce the same proof it could before the
         // compact-leaf refactor. Storage-module durability separately authorizes
         // body reclamation; leaf presence alone is never an eviction fence.
-        self.schedule_ingress_proof_readiness_check(data_commitment);
+        self.schedule_ingress_proof_readiness_check(data_commitment)
+            .await;
 
         // Storage-module writes retain their normal batching/striping policy.
         Ok(())
@@ -1257,27 +1436,10 @@ impl ChunkIngressServiceInner {
         )
     }
 
-    fn schedule_ingress_proof_readiness_check(&self, data_commitment: DataCommitment) {
-        let Some(mut check_lease) = self
-            .ingress_proof_generation_state
-            .try_acquire_root_check(data_commitment)
-        else {
-            return;
-        };
-        let mut context = IngressProofReadinessContext::from(self);
-        context.generate_inline = true;
-        let executor = context.exec.clone();
-        let check = move || loop {
-            if let Err(error) =
-                context.try_generate_ingress_proof_for_root(data_commitment, None, None)
-            {
-                warn!(%data_commitment, ?error, "Failed upload ingress-proof readiness check");
-            }
-            if !check_lease.take_pending_or_release() {
-                break;
-            }
-        };
-        let _fut = executor.spawn_blocking(check).in_current_span();
+    async fn schedule_ingress_proof_readiness_check(&self, data_commitment: DataCommitment) {
+        self.ingress_proof_readiness_scheduler
+            .schedule(&self.ingress_proof_generation_state, data_commitment)
+            .await;
     }
 }
 
@@ -2490,6 +2652,206 @@ mod tests {
     use irys_types::TxChunkOffset;
     use irys_types::UnixTimestamp;
     use irys_types::{Base64, DataLedger, DataTreeRoot, SealedBlock};
+
+    fn readiness_test_commitment(index: usize) -> DataCommitment {
+        let mut bytes = [0_u8; 32];
+        bytes[..8].copy_from_slice(
+            &u64::try_from(index + 1)
+                .expect("test commitment index fits in u64")
+                .to_be_bytes(),
+        );
+        DataCommitment(H256::from(bytes))
+    }
+
+    fn spawn_test_readiness_workers(
+        scheduler: &IngressProofReadinessScheduler,
+        generation_state: &super::super::IngressProofGenerationState,
+        check: &IngressProofReadinessCheck,
+    ) {
+        for _ in 0..INGRESS_PROOF_READINESS_WORKERS {
+            tokio::spawn(run_ingress_proof_readiness_worker(
+                scheduler.clone(),
+                generation_state.clone(),
+                reth::tasks::TaskExecutor::test(),
+                Arc::clone(check),
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ingress_proof_readiness_workers_check_every_commitment_with_bounded_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const COMMITMENT_COUNT: usize = INGRESS_PROOF_READINESS_WORKERS + 3;
+        let scheduler = IngressProofReadinessScheduler::new();
+        let generation_state = super::super::IngressProofGenerationState::default();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+        let check: IngressProofReadinessCheck = Arc::new({
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let gate = Arc::clone(&gate);
+            move |data_commitment| {
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now_active, Ordering::SeqCst);
+                started_tx
+                    .send(data_commitment)
+                    .expect("test receiver open");
+                let (open, wake) = &*gate;
+                let mut open = open.lock().expect("test gate lock poisoned");
+                while !*open {
+                    open = wake.wait(open).expect("test gate lock poisoned");
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                finished_tx
+                    .send(data_commitment)
+                    .expect("test receiver open");
+            }
+        });
+        spawn_test_readiness_workers(&scheduler, &generation_state, &check);
+
+        for index in 0..COMMITMENT_COUNT {
+            scheduler
+                .schedule(&generation_state, readiness_test_commitment(index))
+                .await;
+        }
+        for _ in 0..INGRESS_PROOF_READINESS_WORKERS {
+            started_rx.recv().await.expect("worker must start");
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            INGRESS_PROOF_READINESS_WORKERS
+        );
+        assert!(started_rx.try_recv().is_err(), "a fifth check started");
+
+        {
+            let (open, wake) = &*gate;
+            *open.lock().expect("test gate lock poisoned") = true;
+            wake.notify_all();
+        }
+        let mut checked = BTreeSet::new();
+        for _ in 0..COMMITMENT_COUNT {
+            checked.insert(finished_rx.recv().await.expect("check must finish"));
+        }
+        assert_eq!(checked.len(), COMMITMENT_COUNT);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            INGRESS_PROOF_READINESS_WORKERS
+        );
+        scheduler.shutdown();
+    }
+
+    #[test]
+    fn ingress_proof_readiness_change_during_check_runs_exactly_once_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scheduler = IngressProofReadinessScheduler::new();
+        let generation_state = super::super::IngressProofGenerationState::default();
+        let data_commitment = readiness_test_commitment(0);
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let check: IngressProofReadinessCheck = Arc::new({
+            let invocations = Arc::clone(&invocations);
+            let release_rx = Arc::clone(&release_rx);
+            move |_| {
+                if invocations.fetch_add(1, Ordering::SeqCst) == 0 {
+                    started_tx.send(()).expect("test receiver open");
+                    release_rx
+                        .lock()
+                        .expect("release lock poisoned")
+                        .recv()
+                        .expect("test sender open");
+                }
+            }
+        });
+        let thread_state = generation_state.clone();
+        let worker = std::thread::spawn(move || {
+            run_ingress_proof_readiness_check_loop(
+                &scheduler,
+                &thread_state,
+                data_commitment,
+                &check,
+            );
+        });
+
+        started_rx.recv().expect("first check must start");
+        for _ in 0..8 {
+            assert!(
+                generation_state.record_pending_root_check_if_active(data_commitment),
+                "the active lease must coalesce the change"
+            );
+        }
+        release_tx.send(()).expect("worker receiver open");
+        worker.join().expect("readiness worker must not panic");
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ingress_proof_readiness_overflow_waits_until_a_worker_frees_capacity() {
+        let scheduler = IngressProofReadinessScheduler::new();
+        let generation_state = super::super::IngressProofGenerationState::default();
+        let permits = Arc::new((Mutex::new(0_usize), std::sync::Condvar::new()));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let check: IngressProofReadinessCheck = Arc::new({
+            let permits = Arc::clone(&permits);
+            move |data_commitment| {
+                started_tx
+                    .send(data_commitment)
+                    .expect("test receiver open");
+                let (available, wake) = &*permits;
+                let mut available = available.lock().expect("test permits lock poisoned");
+                while *available == 0 {
+                    available = wake.wait(available).expect("test permits lock poisoned");
+                }
+                *available -= 1;
+            }
+        });
+        spawn_test_readiness_workers(&scheduler, &generation_state, &check);
+
+        for index in 0..INGRESS_PROOF_READINESS_WORKERS {
+            scheduler
+                .schedule(&generation_state, readiness_test_commitment(index))
+                .await;
+        }
+        for _ in 0..INGRESS_PROOF_READINESS_WORKERS {
+            started_rx.recv().await.expect("worker must start");
+        }
+        for index in INGRESS_PROOF_READINESS_WORKERS
+            ..INGRESS_PROOF_READINESS_WORKERS + INGRESS_PROOF_READINESS_PENDING_CAPACITY
+        {
+            scheduler
+                .schedule(&generation_state, readiness_test_commitment(index))
+                .await;
+        }
+
+        let overflow_commitment = readiness_test_commitment(
+            INGRESS_PROOF_READINESS_WORKERS + INGRESS_PROOF_READINESS_PENDING_CAPACITY,
+        );
+        let overflow = scheduler.schedule(&generation_state, overflow_commitment);
+        tokio::pin!(overflow);
+        assert!(
+            futures::poll!(&mut overflow).is_pending(),
+            "a full pending set must apply backpressure"
+        );
+
+        {
+            let (available, wake) = &*permits;
+            *available.lock().expect("test permits lock poisoned") += 1;
+            wake.notify_one();
+        }
+        overflow.await;
+
+        scheduler.shutdown();
+        let (available, wake) = &*permits;
+        *available.lock().expect("test permits lock poisoned") += INGRESS_PROOF_READINESS_WORKERS;
+        wake.notify_all();
+    }
 
     async fn wait_for_module_write_attempts(
         observer: &std::sync::atomic::AtomicUsize,
@@ -7845,6 +8207,8 @@ mod tests {
         block_tree.mark_tip(&tip.block_hash)?;
         inner.block_tree_read_guard =
             irys_domain::BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(block_tree)));
+        inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
+        inner.start_ingress_proof_readiness_workers(&tokio::runtime::Handle::current());
 
         Ok((inner, receivers, data_commitment))
     }
@@ -7914,6 +8278,7 @@ mod tests {
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
             ingress_proof_generation_state,
+            ingress_proof_readiness_scheduler: IngressProofReadinessScheduler::closed_for_test(),
             http_ingress_open: std::sync::Arc::new(std::sync::Mutex::new(true)),
             ingress_address,
         };

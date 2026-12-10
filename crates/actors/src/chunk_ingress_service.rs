@@ -241,6 +241,7 @@ pub(crate) struct ChunkIngressServiceInner {
     pub(crate) pending_ingress_proofs: Mutex<PendingIngressProofs>,
     pub(crate) chunk_data_writer: chunk_data_writer::ChunkDataWriter,
     pub(crate) ingress_proof_generation_state: IngressProofGenerationState,
+    ingress_proof_readiness_scheduler: chunks::IngressProofReadinessScheduler,
     http_ingress_open: Arc<Mutex<bool>>,
     /// This node's signer address, derived once at start. The derivation is
     /// an EC public-key computation, too costly for each duplicate chunk.
@@ -490,36 +491,40 @@ impl ChunkIngressService {
                 );
                 let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
 
+                let inner = Arc::new(ChunkIngressServiceInner {
+                    block_tree_read_guard,
+                    config,
+                    exec: task_executor,
+                    irys_db,
+                    message_handler_semaphore: Arc::new(Semaphore::new(chunk_lane_tasks)),
+                    control_plane_semaphore: Arc::new(Semaphore::new(control_plane_tasks)),
+                    max_concurrent_tasks: u32::try_from(chunk_lane_tasks)
+                        .expect("clamped to u32::MAX above"),
+                    max_control_plane_tasks: u32::try_from(control_plane_tasks)
+                        .expect("clamped to u32::MAX above"),
+                    service_senders,
+                    storage_modules_guard,
+                    recent_valid_chunks,
+                    recent_placed_chunks: tokio::sync::RwLock::new(LruCache::new(
+                        RECENT_PLACED_CHUNKS_CAPACITY,
+                    )),
+                    pending_chunks,
+                    pending_ingress_proofs: Mutex::new(PendingIngressProofs::new(
+                        max_pending_ingress_proofs,
+                    )),
+                    chunk_data_writer,
+                    ingress_proof_generation_state,
+                    ingress_proof_readiness_scheduler: chunks::IngressProofReadinessScheduler::new(
+                    ),
+                    http_ingress_open,
+                    ingress_address,
+                });
+                inner.start_ingress_proof_readiness_workers(&handle_for_inner);
                 let service = Self {
                     shutdown: shutdown_rx,
                     msg_rx: rx,
                     reorg_rx,
-                    inner: Arc::new(ChunkIngressServiceInner {
-                        block_tree_read_guard,
-                        config,
-                        exec: task_executor,
-                        irys_db,
-                        message_handler_semaphore: Arc::new(Semaphore::new(chunk_lane_tasks)),
-                        control_plane_semaphore: Arc::new(Semaphore::new(control_plane_tasks)),
-                        max_concurrent_tasks: u32::try_from(chunk_lane_tasks)
-                            .expect("clamped to u32::MAX above"),
-                        max_control_plane_tasks: u32::try_from(control_plane_tasks)
-                            .expect("clamped to u32::MAX above"),
-                        service_senders,
-                        storage_modules_guard,
-                        recent_valid_chunks,
-                        recent_placed_chunks: tokio::sync::RwLock::new(LruCache::new(
-                            RECENT_PLACED_CHUNKS_CAPACITY,
-                        )),
-                        pending_chunks,
-                        pending_ingress_proofs: Mutex::new(PendingIngressProofs::new(
-                            max_pending_ingress_proofs,
-                        )),
-                        chunk_data_writer,
-                        ingress_proof_generation_state,
-                        http_ingress_open,
-                        ingress_address,
-                    }),
+                    inner,
                 };
                 let retry_inner = Arc::clone(&service.inner);
                 if let Err(error) = handle_for_inner
@@ -830,6 +835,10 @@ impl ChunkIngressService {
                 warn!("Timed out waiting for in-flight control-plane handlers");
             }
         }
+
+        // Stop idle workers and discard queued readiness work once all ingress
+        // handlers have quiesced; an in-progress blocking check finishes alone.
+        self.inner.ingress_proof_readiness_scheduler.shutdown();
 
         info!("ChunkIngressService shut down");
         Ok(())

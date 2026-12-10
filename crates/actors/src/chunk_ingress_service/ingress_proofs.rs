@@ -137,6 +137,23 @@ impl IngressProofGenerationState {
         })
     }
 
+    /// Coalesces an arrival into the active root check without acquiring a
+    /// second lease. The readiness queue uses this before applying backpressure.
+    pub(crate) fn record_pending_root_check_if_active(
+        &self,
+        data_commitment: DataCommitment,
+    ) -> bool {
+        let mut inner = self
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        if !inner.active_root_checks.contains(&data_commitment) {
+            return false;
+        }
+        inner.pending_root_checks.insert(data_commitment);
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn whole_range_check_count(&self) -> usize {
         self.inner
@@ -1533,6 +1550,8 @@ mod unknown_anchor_tests {
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
             ingress_proof_generation_state: IngressProofGenerationState::default(),
+            ingress_proof_readiness_scheduler:
+                super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
             http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
             ingress_address: config.irys_signer().address(),
         };
@@ -1743,6 +1762,8 @@ mod ingest_tests {
             ),
             chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
             ingress_proof_generation_state: IngressProofGenerationState::default(),
+            ingress_proof_readiness_scheduler:
+                super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
             http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
             ingress_address,
         };
