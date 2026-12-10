@@ -713,6 +713,19 @@ async fn wait_for_cached_containing_assignee_proofs(
     }
 }
 
+fn cached_proof_ids_and_anchors(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    target: &DataTransaction,
+) -> eyre::Result<BTreeSet<(H256, H256)>> {
+    Ok(node
+        .node_ctx
+        .db
+        .view_cache_eyre(|read_tx| irys_database::ingress_proofs_by_tx(read_tx, target.header.id))?
+        .into_iter()
+        .map(|(_, cached)| (cached.proof.id(), cached.proof.anchor))
+        .collect())
+}
+
 async fn promote_straddling_target(
     target_chunk_count: u32,
     expected_slot_count: usize,
@@ -1349,6 +1362,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
     let old_epoch_snapshot = network.genesis_node.get_canonical_epoch_snapshot();
     let old_slot_ranges = touched_slot_ranges(old_submit_start_offset, 15, partition_chunks);
     let mut common_proofs = BTreeSet::new();
+    let mut common_proof_ids_and_anchors = BTreeSet::new();
     for proof_signer in [
         network.genesis_node.cfg.signer(),
         network.first_peer_node.cfg.signer(),
@@ -1366,6 +1380,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             common_parent.block_hash,
         )?;
         common_proofs.insert((proof_signer.address(), proof.chunk_start, proof.chunk_end));
+        common_proof_ids_and_anchors.insert((proof.id(), proof.anchor));
         network.genesis_node.ingest_ingress_proof(proof).await?;
     }
     let old_proofs_by_slot = wait_for_cached_containing_assignee_proofs(
@@ -1424,6 +1439,12 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         );
     }
 
+    let pre_reorg_proofs = cached_proof_ids_and_anchors(&network.genesis_node, &target)?;
+    assert!(
+        common_proof_ids_and_anchors.is_subset(&pre_reorg_proofs),
+        "the exact common-ancestor proofs must be stored before the reorg: expected={common_proof_ids_and_anchors:?}, stored={pre_reorg_proofs:?}"
+    );
+
     let reorg_future = network.genesis_node.wait_for_reorg(SECONDS_TO_WAIT);
     for block in &winning_blocks {
         network.first_peer_node.gossip_block_to_peers(block)?;
@@ -1433,6 +1454,11 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
             .await?;
     }
     reorg_future.await?;
+    let post_reorg_proofs = cached_proof_ids_and_anchors(&network.genesis_node, &target)?;
+    assert!(
+        common_proof_ids_and_anchors.is_subset(&post_reorg_proofs),
+        "the branch switch must retain the exact common-ancestor proof ids and anchors: expected={common_proof_ids_and_anchors:?}, stored={post_reorg_proofs:?}"
+    );
     network
         .second_peer_node
         .wait_until_height(winning_tip.height, SECONDS_TO_WAIT)
