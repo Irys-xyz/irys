@@ -1740,7 +1740,8 @@ where
         address,
     };
     let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
-    let mut roots = Vec::with_capacity((chunk_end - chunk_start) as usize);
+    // Rows may be missing, so do not reserve the full range before the first read.
+    let mut roots = Vec::with_capacity(((chunk_end - chunk_start) as usize).min(1024));
     let mut walker = cursor.walk_dup(Some(key), Some(chunk_start))?;
     for raw_offset in chunk_start..chunk_end {
         let Some((walked_key, leaf)) = walker.next().transpose()? else {
