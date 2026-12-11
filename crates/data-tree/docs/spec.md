@@ -766,10 +766,11 @@ The node ledger `tx_root` and the gateway bundle root share this tree. Their lea
 ```
 noted_leaf(value, end) = H(0x06 ‖ value ‖ be64(end))
 noted_node(left, right, pivot) = H(0x07 ‖ left ‖ right ‖ be64(pivot))
-noted_count_root(inner_root, leaf_count) = H(0x14 ‖ inner_root ‖ be32(leaf_count))
+noted_count_root(inner_root, leaf_count) = H(0x14 ‖ inner_root ‖ be32(leaf_count))    when leaf_count > 0
+                                         = 32 zero bytes                               when leaf_count = 0
 ```
 
-The noted-leaf preimage is 41 bytes. The noted-node preimage is 73 bytes. The count-root preimage is 37 bytes. `end` is the cumulative exclusive end. It is the sum of the sizes from the first leaf through this leaf. `pivot` is the left child's end. Both notes are big-endian `u64` values. The leaf count must fit in `u32`.
+When `leaf_count` is 0, the result ignores `inner_root`. The noted-leaf preimage is 41 bytes. The noted-node preimage is 73 bytes. The count-root preimage is 37 bytes when `leaf_count` is greater than 0. `end` is the cumulative exclusive end. It is the sum of the sizes from the first leaf through this leaf. `pivot` is the left child's end. Both notes are big-endian `u64` values. The leaf count must fit in `u32`.
 
 The shape is the RFC 9162 shape. For `n` leaves, `k` is the largest power of two that is strictly below `n`.
 

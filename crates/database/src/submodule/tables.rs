@@ -142,8 +142,8 @@ tables! {
     }
 
     /// Maps a tx_path hash to its data identity and noted-tree claims.
-    /// A read checks the path against the stored root, position, leaf value,
-    /// and raw range width before it uses the data-tree root.
+    /// A read checks the step length and the leaf value before it uses the
+    /// data-tree root.
     table TxLeafBindingByTxPathHash {
         type Key = TxPathHash;
         type Value = TxLeafBinding;
@@ -423,7 +423,7 @@ mod tests {
         decoded
             .check_stored_path(&tree.proof(0).expect("one-leaf proof"))
             .expect("decoded binding matches its path");
-        assert_eq!(4 + 32 + 32 + 8 + 32 + 8 + 1, 117);
+        assert_eq!(4 + 32 + 32 + 8 + 8 + 1, 85);
     }
 
     /// Ansible greps the irys binary for this sentence. The formatted error

@@ -42,6 +42,10 @@ pub enum TreeDomainTag {
     ChunkKey = 0x03,
     /// Mining ticket. Defined by the segment-PoA spec. Not used by this tree (spec §3).
     Ticket = 0x04,
+    /// `0x06 ‖ value ‖ be64(end)` (41 B): a noted-tree leaf (spec §13).
+    NotedLeaf = 0x06,
+    /// `0x07 ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §13).
+    NotedNode = 0x07,
     /// `0x08 ‖ be32(c) ‖ R_c` (37 B): the chunk-level leaf, the chunk index and
     /// the chunk root (spec §3).
     ChunkIndex = 0x08,
@@ -51,10 +55,6 @@ pub enum TreeDomainTag {
     IngressChunk = 0x0a,
     /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
     IngressRange = 0x0b,
-    /// `0x06 ‖ value ‖ be64(end)` (41 B): a noted-tree leaf (spec §13).
-    NotedLeaf = 0x06,
-    /// `0x07 ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §13).
-    NotedNode = 0x07,
     /// `0x0c ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
     Commitment = 0x0c,
     /// `0x14 ‖ inner_root ‖ be32(leaf_count)` (37 B): a noted-tree count root (spec §13).
@@ -158,7 +158,10 @@ pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedEr
 /// wrapper is not applied. An empty ledger keeps this zero `tx_root`.
 /// Any other count is `H(0x14 ‖ inner_root ‖ be32(leaf_count))`.
 /// A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
-pub fn noted_count_root(inner_root: &NodeHash, leaf_count: usize) -> Result<NodeHash, NotedError> {
+pub(crate) fn noted_count_root(
+    inner_root: &NodeHash,
+    leaf_count: usize,
+) -> Result<NodeHash, NotedError> {
     if leaf_count == 0 {
         return Ok(NodeHash::from([0; HASH_SIZE]));
     }

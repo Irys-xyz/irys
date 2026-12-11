@@ -889,9 +889,6 @@ impl DataTransactionLedger {
         data_txs: &[DataTransactionHeader],
     ) -> Result<(H256, Vec<TxRootProof>), NotedError> {
         let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
-        if data_txs.is_empty() {
-            return Ok((H256(*tree.root().as_bytes()), vec![]));
-        }
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {

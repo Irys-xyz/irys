@@ -15,7 +15,7 @@ const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 /// An empty tree has no inner node. Its root is 32 zero bytes.
 #[derive(Debug)]
 pub struct NotedTree {
-    root: Option<TreeNode>,
+    inner: Option<TreeNode>,
     count_root: NodeHash,
 }
 
@@ -59,7 +59,7 @@ impl NotedTree {
     pub fn from_leaves(leaves: &[([u8; HASH_SIZE], u64)]) -> Result<Self, NotedError> {
         if leaves.is_empty() {
             return Ok(Self {
-                root: None,
+                inner: None,
                 count_root: noted_count_root(&NodeHash::from([0; HASH_SIZE]), 0)?,
             });
         }
@@ -83,10 +83,10 @@ impl NotedTree {
         while nodes.len() > 1 {
             nodes = build_layer(nodes);
         }
-        let root = nodes.pop().expect("the input has at least one leaf");
-        let count_root = noted_count_root(&root.hash, root.leaf_count)?;
+        let inner = nodes.pop().expect("the input has at least one leaf");
+        let count_root = noted_count_root(&inner.hash, inner.leaf_count)?;
         Ok(Self {
-            root: Some(root),
+            inner: Some(inner),
             count_root,
         })
     }
@@ -98,31 +98,34 @@ impl NotedTree {
 
     /// Return the number of leaves.
     pub fn leaf_count(&self) -> usize {
-        self.root.as_ref().map(|root| root.leaf_count).unwrap_or(0)
+        self.inner
+            .as_ref()
+            .map(|inner| inner.leaf_count)
+            .unwrap_or(0)
     }
 
     /// Return the leaf-to-root proof for `leaf_index` (spec §13).
     pub fn proof(&self, leaf_index: usize) -> Result<Vec<u8>, NotedError> {
-        let Some(root) = &self.root else {
+        let Some(inner) = &self.inner else {
             return Err(NotedError::LeafIndexOutOfRange {
                 leaf_index,
                 leaf_count: 0,
             });
         };
-        if leaf_index >= root.leaf_count {
+        if leaf_index >= inner.leaf_count {
             return Err(NotedError::LeafIndexOutOfRange {
                 leaf_index,
-                leaf_count: root.leaf_count,
+                leaf_count: inner.leaf_count,
             });
         }
-        let depth = path_steps(leaf_index, root.leaf_count)
+        let depth = path_steps(leaf_index, inner.leaf_count)
             .expect("the index is below the non-zero leaf count")
             .count();
         let capacity = (depth + 1)
             .checked_mul(STEP_SIZE)
             .expect("a proof for a materialized tree fits usize");
         let mut proof = Vec::with_capacity(capacity);
-        append_proof(root, leaf_index, &mut proof);
+        append_proof(inner, leaf_index, &mut proof);
         debug_assert_eq!(proof.len(), capacity);
         Ok(proof)
     }

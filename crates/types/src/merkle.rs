@@ -1,6 +1,7 @@
 //! Validates merkle tree proofs for Irys transaction data and proof chunks
 
 use crate::Base64;
+#[cfg(test)]
 use crate::H256;
 use crate::TxChunkOffset;
 use borsh::BorshDeserialize as _;
