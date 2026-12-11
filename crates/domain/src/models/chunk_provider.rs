@@ -77,6 +77,7 @@ fn warn_omitted_cache_read(
 thread_local! {
     static CACHE_READ_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static PLACEMENT_READ_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static MODULE_RANGE_READ_FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static CHUNK_READ_NOTES: std::cell::RefCell<Vec<(&'static str, &'static str, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Remaining `collect_data_root_infos` reads that fail before the database.
@@ -91,6 +92,11 @@ fn set_cache_read_fault(tx_offset: Option<u32>) {
 #[cfg(test)]
 fn set_placement_read_fault(partition_offset: Option<u32>) {
     PLACEMENT_READ_FAULT.with(|cell| cell.set(partition_offset));
+}
+
+#[cfg(test)]
+fn set_module_range_read_fault(module_id: Option<usize>) {
+    MODULE_RANGE_READ_FAULT.with(|cell| cell.set(module_id));
 }
 
 #[cfg(test)]
@@ -144,6 +150,27 @@ fn read_placement(
         return Err(eyre::eyre!("injected placement index error"));
     }
     module.data_root_and_tx_offset_at(partition_offset)
+}
+
+fn read_module_range(module: &crate::StorageModule) -> eyre::Result<LedgerChunkRange> {
+    #[cfg(test)]
+    if MODULE_RANGE_READ_FAULT.with(std::cell::Cell::get) == Some(module.id) {
+        return Err(eyre::eyre!("injected storage module range read error"));
+    }
+    module.get_storage_module_ledger_offsets()
+}
+
+/// The overlap is known, so each of its ledger offsets is a failed read.
+fn count_overlap_failed(
+    failed: &mut BTreeSet<LedgerChunkOffset>,
+    last_error: &mut Option<eyre::Report>,
+    overlap: LedgerChunkRange,
+    error: eyre::Report,
+) {
+    for offset in *overlap.start()..=*overlap.end() {
+        failed.insert(LedgerChunkOffset::from(offset));
+    }
+    *last_error = Some(error);
 }
 
 fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<UnpackedChunk> {
@@ -233,10 +260,10 @@ impl ChunkProvider {
     }
 
     /// Unpacked chunks for the inclusive ledger span `[from, to]`, ordered by
-    /// ledger offset. A storage read error is omitted when another offset is
-    /// present or absent, and returned when every offset failed to read. Two
-    /// modules can cover one offset during slot turnover: an offset fails only
-    /// when no module served it.
+    /// ledger offset. Each offset appears once. The first module that serves
+    /// it wins. A read error is returned only when every requested offset
+    /// failed. When no module range overlaps the request, a failed ledger-range
+    /// read fails the whole span.
     pub fn get_unpacked_chunks_by_ledger_span(
         &self,
         ledger: DataLedger,
@@ -257,17 +284,21 @@ impl ChunkProvider {
         let modules =
             get_overlapped_storage_modules(&self.storage_modules_guard, ledger, &requested);
         let mut out = Vec::new();
+        let mut served = BTreeSet::new();
         let mut failed_offsets = BTreeSet::new();
         let mut last_read_error: Option<eyre::Report> = None;
+        // Set when a module's ledger range cannot be read. The overlap is
+        // unknown, so the whole request counts as failed only if no other
+        // module range covers it.
+        let mut range_read_error: Option<eyre::Report> = None;
+        let mut known_overlap = false;
         for module in modules {
-            let module_range = match module.get_storage_module_ledger_offsets() {
+            let module_range = match read_module_range(&module) {
                 Ok(range) => range,
                 Err(error) => {
-                    debug!(
-                        error = %error,
-                        "storage module has no ledger range; skipping it"
-                    );
+                    debug!(error = %error, "storage module ledger range read failed");
                     note_chunk_read(SERVE_SPAN, "storage_module", "error");
+                    range_read_error = Some(error);
                     continue;
                 }
             };
@@ -275,14 +306,22 @@ impl ChunkProvider {
             else {
                 continue;
             };
+            known_overlap = true;
+            // The first module that served these offsets wins. Do not read them again.
+            if (*overlap.start()..=*overlap.end())
+                .all(|offset| served.contains(&LedgerChunkOffset::from(offset)))
+            {
+                continue;
+            }
             let partition_range = match module.make_range_partition_relative(overlap) {
                 Ok(range) => range,
                 Err(error) => {
                     debug!(
                         error = %error,
-                        "storage module range is not partition-relative; skipping it"
+                        "storage module partition range read failed"
                     );
                     note_chunk_read(SERVE_SPAN, "storage_module", "error");
+                    count_overlap_failed(&mut failed_offsets, &mut last_read_error, overlap, error);
                     continue;
                 }
             };
@@ -305,6 +344,13 @@ impl ChunkProvider {
             loop {
                 let partition_offset = PartitionChunkOffset(cursor);
                 let ledger_offset = LedgerChunkOffset::from(ledger_start + u64::from(cursor));
+                if served.contains(&ledger_offset) {
+                    if cursor == end.0 {
+                        break;
+                    }
+                    cursor += 1;
+                    continue;
+                }
                 // `Could not find chunk bytes on disk` is a hole: the index
                 // names a body this file does not hold. Any other error is a
                 // failed read.
@@ -339,6 +385,7 @@ impl ChunkProvider {
                     match unpack_packed(&self.config, &packed) {
                         Ok(unpacked) => {
                             note_chunk_read(SERVE_SPAN, "storage_module", "hit");
+                            served.insert(ledger_offset);
                             out.push((ledger_offset, unpacked));
                         }
                         Err(error) => {
@@ -349,7 +396,10 @@ impl ChunkProvider {
                     }
                 } else if let Some(error) = read_failed {
                     match self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset) {
-                        Ok(Some(cached)) => out.push((ledger_offset, cached)),
+                        Ok(Some(cached)) => {
+                            served.insert(ledger_offset);
+                            out.push((ledger_offset, cached));
+                        }
                         Ok(None) => {
                             failed_offsets.insert(ledger_offset);
                             last_read_error = Some(error);
@@ -369,7 +419,10 @@ impl ChunkProvider {
                     // A cache fault is this offset only. Single-offset callers
                     // still get the error from `get_chunk_from_cache`.
                     match self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset) {
-                        Ok(Some(cached)) => out.push((ledger_offset, cached)),
+                        Ok(Some(cached)) => {
+                            served.insert(ledger_offset);
+                            out.push((ledger_offset, cached));
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             warn_omitted_cache_read(ledger_offset, cursor, &error);
@@ -385,8 +438,17 @@ impl ChunkProvider {
             }
         }
         out.sort_by_key(|(offset, _)| *offset);
+        out.dedup_by_key(|(offset, _)| *offset);
         for (offset, _) in &out {
             failed_offsets.remove(offset);
+        }
+        // No module range overlapped the request, so this failed range read
+        // covers every requested offset.
+        if requested_len > 0
+            && !known_overlap
+            && let Some(error) = range_read_error
+        {
+            return Err(error);
         }
         if requested_len > 0 && failed_offsets.len() as u64 == requested_len {
             return Err(last_read_error.unwrap_or_else(|| eyre::eyre!("chunk span read failed")));
@@ -1560,6 +1622,68 @@ mod tests {
             "{error}"
         );
         Ok(())
+    }
+
+    /// During slot turnover two modules can serve one ledger offset.
+    /// The span returns that offset once.
+    #[test]
+    fn span_returns_an_overlapping_offset_once() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("span-overlap-deduplicated", 4);
+        let first = assigned(&config, 0, 0, "hdd0", 4);
+        let second = assigned(&config, 1, 0, "hdd1", 4);
+        let (tx, bytes) = one_chunk(&config, 5);
+        for module in [&first, &second] {
+            pack_entropy(module, &config, 0);
+            index_one(module, &tx, 0);
+            write_one(module, &tx, &bytes);
+            module.sync_pending_chunks()?;
+        }
+
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(first), Arc::new(second)], db);
+        let span = provider.get_unpacked_chunks_by_ledger_span(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            LedgerChunkOffset::from(0),
+        )?;
+
+        assert_eq!(span.len(), 1, "an overlapping offset was returned twice");
+        assert_eq!(*span[0].0, 0);
+        assert_eq!(span[0].1.bytes.0, bytes);
+        Ok(())
+    }
+
+    /// The only module that covers the span cannot read its ledger range.
+    /// The span returns that error.
+    #[test]
+    fn span_errors_when_only_module_range_read_fails() {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_module_range_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-module-range-read-error", 4);
+        let module = assigned(&config, 0, 0, "hdd0", 4);
+        set_module_range_read_fault(Some(module.id));
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(module)], db);
+
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect_err("a span whose only module range read fails returns the error");
+        assert!(
+            error
+                .to_string()
+                .contains("injected storage module range read error"),
+            "{error}"
+        );
     }
 
     /// During slot turnover two modules cover one ledger offset. When one
