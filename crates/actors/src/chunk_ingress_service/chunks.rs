@@ -161,14 +161,97 @@ pub fn select_data_size_from_storage_modules(
     }
 }
 
+fn lookup_data_size_in_storage_modules(
+    storage_modules: &[Arc<StorageModule>],
+    data_root: DataRoot,
+) -> Result<Option<DataSizeInfo>, CriticalChunkIngressError> {
+    // One span for the scan. Rayon workers inherit neither the span nor the
+    // caller thread-local, so each worker enters both.
+    let span = info_span!("index_read", caller = irys_domain::INGRESS_SIZE);
+    let module_results: Vec<_> = span.in_scope(|| {
+        storage_modules
+            .par_iter()
+            .map(|sm| {
+                let result: eyre::Result<Option<DataSizeInfo>> = span.in_scope(|| {
+                    irys_domain::with_index_caller(irys_domain::INGRESS_SIZE, || {
+                        let infos = sm.collect_data_root_infos(data_root)?;
+                        let Some(max_data_size) = infos.0.iter().map(|info| info.data_size).max()
+                        else {
+                            return Ok(None);
+                        };
+
+                        let is_from_publish_ledger = sm
+                            .partition_assignment()
+                            .is_some_and(|pa| pa.ledger_id == Some(DataLedger::Publish.get_id()));
+                        Ok(Some(DataSizeInfo {
+                            data_size: max_data_size,
+                            is_from_publish_ledger,
+                        }))
+                    })
+                });
+                (sm.id, result)
+            })
+            .collect()
+    });
+
+    let mut readable_any = false;
+    let mut failed_any = false;
+    let mut data_sizes = Vec::new();
+    for (storage_module, result) in module_results {
+        match result {
+            Ok(data_size) => {
+                readable_any = true;
+                data_sizes.extend(data_size);
+            }
+            Err(error) => {
+                failed_any = true;
+                error!(
+                    ?error,
+                    storage_module,
+                    ?data_root,
+                    "Storage module data-root lookup failed"
+                );
+            }
+        }
+    }
+
+    if failed_any && !readable_any {
+        return Err(CriticalChunkIngressError::DatabaseError);
+    }
+    Ok(select_data_size_from_storage_modules(data_sizes))
+}
+
 /// What the storage-module pass did with a chunk's placements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModuleWrites {
-    /// Written, skipped, or not assigned to any module.
+    /// Every readable placement was written, left to data sync, or absent.
     Settled,
-    /// Another write still occupies every placement. A later sender retry
-    /// must reach placement if that write fails.
+    /// Another write still occupies every readable placement. A later sender
+    /// retry must reach placement if that write fails.
     InFlight,
+}
+
+fn finish_module_writes(
+    completed_any: bool,
+    in_flight: bool,
+    checked_any: bool,
+    skipped_any: bool,
+    chunk: &UnpackedChunk,
+) -> Result<ModuleWrites, ChunkIngressError> {
+    if skipped_any && !checked_any {
+        return Err(ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError,
+        ));
+    }
+    if !completed_any && in_flight {
+        debug!(
+            data_root = %chunk.data_root,
+            tx_offset = %chunk.tx_offset,
+            "chunk placement already in flight; treating module pass as accepted"
+        );
+        return Ok(ModuleWrites::InFlight);
+    }
+    Ok(ModuleWrites::Settled)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +343,9 @@ fn validate_chunk_proof(
     })
 }
 
+/// Writes the chunk to each readable assigned placement. A module whose
+/// placement lookup fails is left to data sync. If every lookup fails, the
+/// module pass fails with a database error.
 async fn write_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
@@ -276,12 +362,12 @@ async fn write_chunk_to_assigned_modules(
             }
             Err(error) => {
                 skipped_any = true;
-                warn!(
+                error!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
-                    "Skipping storage module whose writeable offsets could not be resolved"
+                    "Storage module placement lookup failed; leaving the module to data sync"
                 );
                 continue;
             }
@@ -319,34 +405,13 @@ async fn write_chunk_to_assigned_modules(
             }
         }
     }
-    if skipped_any && !checked_any {
-        return Err(ChunkIngressError::Critical(
-            CriticalChunkIngressError::DatabaseError,
-        ));
-    }
-    if skipped_any {
-        // Keep healthy writes, but use the established local-retry signal so
-        // the skipped placement is checked again without penalizing a peer.
-        return Err(AdvisoryChunkIngressError::Overloaded.into());
-    }
-    if !wrote_any && in_flight {
-        // Another write already queued this placement, and the body is in
-        // the chunk cache. The caller finishes the post-write steps; the
-        // in-flight owner may be data sync, which does not broadcast.
-        debug!(
-            data_root = %chunk.data_root,
-            tx_offset = %chunk.tx_offset,
-            "chunk placement already in flight; treating as written"
-        );
-        return Ok(ModuleWrites::InFlight);
-    }
-    Ok(ModuleWrites::Settled)
+    finish_module_writes(wrote_any, in_flight, checked_any, skipped_any, chunk)
 }
 
 /// Publishes the body to each assigned module's disk lane and returns
 /// without waiting for the sweep. A module at its pending-memory ceiling is
-/// skipped: the body stays in the chunk cache, and data sync writes it from
-/// there. Outcomes otherwise match [`write_chunk_to_assigned_modules`].
+/// left to data sync. Placement lookup failures follow the same rules as
+/// [`write_chunk_to_assigned_modules`].
 fn enqueue_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
@@ -363,12 +428,12 @@ fn enqueue_chunk_to_assigned_modules(
             }
             Err(error) => {
                 skipped_any = true;
-                warn!(
+                error!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
-                    "Skipping storage module whose writeable offsets could not be resolved"
+                    "Storage module placement lookup failed; leaving the module to data sync"
                 );
                 continue;
             }
@@ -402,6 +467,9 @@ fn enqueue_chunk_to_assigned_modules(
             // Another writer took the placement after the offset check.
             Ok(_) => in_flight = true,
             Err(WriteDataChunkError::WritesPaused) => {}
+            Err(WriteDataChunkError::Backpressure) => {
+                return Err(AdvisoryChunkIngressError::Overloaded.into());
+            }
             Err(error) => {
                 error!(
                     "Failed to queue chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
@@ -416,25 +484,7 @@ fn enqueue_chunk_to_assigned_modules(
             }
         }
     }
-    if skipped_any && !checked_any {
-        return Err(ChunkIngressError::Critical(
-            CriticalChunkIngressError::DatabaseError,
-        ));
-    }
-    if skipped_any {
-        // Keep healthy enqueues, but do not let the skipped placement look
-        // settled to the sender.
-        return Err(AdvisoryChunkIngressError::Overloaded.into());
-    }
-    if !queued_any && in_flight {
-        debug!(
-            data_root = %chunk.data_root,
-            tx_offset = %chunk.tx_offset,
-            "chunk placement already in flight; treating as queued"
-        );
-        return Ok(ModuleWrites::InFlight);
-    }
-    Ok(ModuleWrites::Settled)
+    finish_module_writes(queued_any, in_flight, checked_any, skipped_any, chunk)
 }
 
 /// HTTP API ingest (the only path holding an admission guard) is the
@@ -546,7 +596,7 @@ impl ChunkIngressServiceInner {
         }
     }
 
-    /// Limits on a chunk parked before its proof is checked.
+    /// Cheap size limits checked before the chunk proof.
     /// The missing-header park and the oversized-claim park both use these
     /// limits: `bytes` at most `chunk_size`, `data_path` at most the configured
     /// max, and `tx_offset` valid for the claimed size.
@@ -871,41 +921,8 @@ impl ChunkIngressServiceInner {
                     "Checking SMs for data_size"
                 );
                 let storage_modules_guard = self.storage_modules_guard.read();
-
-                // One span for the scan. Rayon workers inherit neither the span
-                // nor the caller thread-local, so each worker enters both.
-                let span = info_span!("index_read", caller = irys_domain::INGRESS_SIZE);
-                let sm_data_sizes: Vec<DataSizeInfo> = span.in_scope(|| {
-                    storage_modules_guard
-                        .par_iter()
-                        .filter_map(|sm| {
-                            span.in_scope(|| {
-                                irys_domain::with_index_caller(irys_domain::INGRESS_SIZE, || {
-                                    let infos = sm.collect_data_root_infos(chunk.data_root).ok()?;
-                                    if infos.0.is_empty() {
-                                        return None;
-                                    }
-
-                                    let is_from_publish_ledger =
-                                        sm.partition_assignment().is_some_and(|pa| {
-                                            pa.ledger_id == Some(DataLedger::Publish.get_id())
-                                        });
-
-                                    // Find max data_size within this SM's infos
-                                    let max_data_size =
-                                        infos.0.iter().map(|info| info.data_size).max()?;
-
-                                    Some(DataSizeInfo {
-                                        data_size: max_data_size,
-                                        is_from_publish_ledger,
-                                    })
-                                })
-                            })
-                        })
-                        .collect()
-                });
-
-                match select_data_size_from_storage_modules(sm_data_sizes) {
+                match lookup_data_size_in_storage_modules(&storage_modules_guard, chunk.data_root)?
+                {
                     Some(selected) if selected.is_from_publish_ledger => {
                         (Some(selected.data_size), true, true)
                     }
@@ -1127,32 +1144,44 @@ impl ChunkIngressServiceInner {
                 return Err(CriticalChunkIngressError::DatabaseError.into());
             }
             Ok(CacheChunkOutcome::DataRootGone) if storage_module_placement => {
-                // The module index supplied the placement and data size, so
+                // The module index supplied a data size for the root, so
                 // this body can still be written without a cache root.
             }
             Ok(CacheChunkOutcome::DataRootGone) => {
-                // The cache transaction observed the same state as a chunk
-                // whose header has not arrived yet. Retain the already-validated
-                // body so a later header can drain it through the normal path.
-                self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
-                let preheader_chunks_per_item = std::cmp::min(
-                    max_chunks_per_item,
-                    self.config.mempool.max_preheader_chunks_per_item,
-                );
-                let data_root = chunk.data_root;
-                let tx_offset = chunk.tx_offset;
-                let during_drain = self
-                    .park_pending_chunk(chunk, preheader_chunks_per_item, role, "pruned-data-root")
-                    .await?;
-                info!(
-                    chunk.data_root = %data_root,
-                    chunk.tx_offset = %tx_offset,
-                    "Parked chunk: CachedDataRoot was pruned before the cache write"
-                );
-                if !during_drain {
-                    self.maybe_rescue_after_park(data_root, None);
+                let storage_module_placement = {
+                    let storage_modules_guard = self.storage_modules_guard.read();
+                    lookup_data_size_in_storage_modules(&storage_modules_guard, chunk.data_root)?
+                        .is_some()
+                };
+                if !storage_module_placement {
+                    // The cache transaction observed the same state as a chunk
+                    // whose header has not arrived yet. Retain the already-validated
+                    // body so a later header can drain it through the normal path.
+                    self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+                    let preheader_chunks_per_item = std::cmp::min(
+                        max_chunks_per_item,
+                        self.config.mempool.max_preheader_chunks_per_item,
+                    );
+                    let data_root = chunk.data_root;
+                    let tx_offset = chunk.tx_offset;
+                    let during_drain = self
+                        .park_pending_chunk(
+                            chunk,
+                            preheader_chunks_per_item,
+                            role,
+                            "pruned-data-root",
+                        )
+                        .await?;
+                    info!(
+                        chunk.data_root = %data_root,
+                        chunk.tx_offset = %tx_offset,
+                        "Parked chunk: CachedDataRoot was pruned before the cache write"
+                    );
+                    if !during_drain {
+                        self.maybe_rescue_after_park(data_root, None);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             Ok(CacheChunkOutcome::Written | CacheChunkOutcome::Duplicate) => {}
         }
@@ -2834,6 +2863,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunk_whose_cache_root_is_pruned_before_write_uses_module_placement() {
+        use irys_database::tables::CachedDataRoots;
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-pruned-before-module-write")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![7_u8; 32]);
+        let data_root = chunk.data_root;
+        let module = indexed_module(&inner.config, &[&chunk]);
+        inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
+            std::sync::RwLock::new(vec![Arc::clone(&module)]),
+        ));
+        insert_unconfirmed_cdr(&inner.irys_db, data_root, chunk.data_size);
+
+        let db = inner.irys_db.clone();
+        inner.chunk_data_writer =
+            super::super::chunk_data_writer::ChunkDataWriter::spawn_with_before_write_for_test(
+                inner.irys_db.clone(),
+                inner.config.irys_signer().address(),
+                8,
+                &tokio::runtime::Handle::current(),
+                Arc::new(move || {
+                    db.update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(data_root, None)?;
+                        Ok(())
+                    })
+                    .expect("prune cached data root before writer transaction");
+                }),
+            );
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("the storage-module placement remains writable after cache pruning");
+
+        module
+            .force_sync_pending_chunks()
+            .expect("sync module write");
+        assert!(module.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        assert!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&chunk.data_root)
+                .is_none(),
+            "a known storage-module placement must not be parked"
+        );
+    }
+
+    #[tokio::test]
     async fn chunk_indexed_only_in_a_storage_module_is_written_without_parking() {
         use irys_domain::StorageModulesReadGuard;
         use irys_types::PartitionChunkOffset;
@@ -4319,12 +4406,7 @@ mod tests {
             write_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk)
                 .await;
 
-        assert!(matches!(
-            result,
-            Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
-            ))
-        ));
+        assert_eq!(result?, ModuleWrites::Settled);
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
@@ -4352,20 +4434,22 @@ mod tests {
         let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
         failed.fail_data_root_index_reads(true);
 
-        let result = enqueue_chunk_to_assigned_modules(&[failed, Arc::clone(&healthy)], &chunk);
+        let result =
+            enqueue_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk);
 
+        assert_eq!(result?, ModuleWrites::Settled);
+        assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
-            result,
-            Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
+            enqueue_chunk_to_assigned_modules(&[failed], &chunk),
+            Err(ChunkIngressError::Critical(
+                CriticalChunkIngressError::DatabaseError
             ))
         ));
-        assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         Ok(())
     }
 
     #[tokio::test]
-    async fn ingress_retries_a_skipped_module_after_writing_a_healthy_module() -> eyre::Result<()> {
+    async fn ingress_continues_after_one_module_lookup_fails() -> eyre::Result<()> {
         use irys_domain::StorageModulesReadGuard;
         use irys_types::PartitionChunkOffset;
 
@@ -4376,39 +4460,39 @@ mod tests {
             .prefix("ingress-partial-module-lookup-failed")
             .build();
         let chunk = valid_single_chunk(vec![8_u8; 32]);
-        let (mut inner, _receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
+        let (mut inner, mut receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
         let (failed_inner, _receivers) = test_ingress_inner(&failed_tmp, 8, 8);
         let failed = indexed_module(&failed_inner.config, &[&chunk]);
         failed.fail_data_root_index_reads(true);
+        let chunk_path_hash = chunk.chunk_path_hash();
         inner.storage_modules_guard =
             StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
                 failed,
                 Arc::clone(&healthy),
             ])));
 
-        let result = inner
+        inner
             .handle_chunk_ingress_message(
                 chunk.clone(),
                 ChunkBroadcastMode::Push,
                 ModuleWritePolicy::Await,
             )
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
-            ))
-        ));
+            .await?;
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
-
-        inner.storage_modules_guard =
-            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![healthy])));
-        inner
-            .handle_chunk_ingress_message(chunk, ChunkBroadcastMode::Push, ModuleWritePolicy::Await)
-            .await
-            .expect("a normal settled module write remains successful");
+        let (broadcast, _) = receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("the accepted chunk is broadcast")
+            .into_parts();
+        assert_eq!(broadcast.chunk_mode, ChunkBroadcastMode::Push);
+        assert!(
+            inner
+                .recent_valid_chunks
+                .read()
+                .await
+                .contains(&chunk_path_hash)
+        );
         Ok(())
     }
 

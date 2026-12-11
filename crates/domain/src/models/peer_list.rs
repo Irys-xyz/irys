@@ -17,7 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 const UNSTAKED_PEER_PURGATORY_CAPACITY: usize = 500;
 const PENDING_HANDSHAKE_CAPACITY: usize = 1024;
@@ -1191,73 +1191,87 @@ impl PeerListDataInner {
     where
         F: FnOnce(&mut Self) -> Option<&mut PeerListItem>,
     {
-        if let Some(existing_peer) = cache_getter(self) {
-            let handshake_cooldown_expired =
-                existing_peer.last_seen + HANDSHAKE_COOLDOWN < peer.last_seen;
-            existing_peer.last_seen = peer.last_seen;
-            existing_peer.reputation_score = peer.reputation_score;
-            existing_peer.protocol_version = peer.protocol_version;
-            existing_peer.merge_handshake_meta(&peer);
-            if existing_peer.address != peer_address {
-                debug!(
-                    "Peer address mismatch, updating from {:?} to {:?}",
-                    existing_peer.address, peer_address
-                );
-                address_updater(
-                    self,
-                    mining_addr,
-                    peer_id,
-                    peer_address,
-                    peer.protocol_version,
-                );
-                if let Some(updated_peer) = self
-                    .persistent_peers_cache
-                    .get(&peer_id)
-                    .cloned()
-                    .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
-                {
-                    self.emit_peer_event(PeerEvent::PeerUpdated {
-                        mining_addr,
-                        peer: updated_peer,
-                    });
-                }
-                true
-            } else if handshake_cooldown_expired {
-                debug!(
-                    "Peer address {} is the same, but the handshake cooldown has expired, so we need to re-handshake",
-                    peer_address.gossip.ip()
-                );
-                address_updater(
-                    self,
-                    mining_addr,
-                    peer_id,
-                    peer_address,
-                    peer.protocol_version,
-                );
-                if let Some(updated_peer) = self
-                    .persistent_peers_cache
-                    .get(&peer_id)
-                    .cloned()
-                    .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
-                {
-                    self.emit_peer_event(PeerEvent::PeerUpdated {
-                        mining_addr,
-                        peer: updated_peer,
-                    });
-                }
-                true
-            } else {
-                debug!(
-                    "Peer {:?} ({}) address is the same, no update needed",
-                    mining_addr,
-                    peer_address.gossip.ip()
-                );
-                false
-            }
-        } else {
+        let Some(existing_peer) = cache_getter(self) else {
             warn!(
                 "Peer {:?} is not found in the {} cache, which shouldn't happen",
                 mining_addr, cache_name
+            );
+            return false;
+        };
+
+        let (handshake_cooldown_expired, old_mining_addr, old_address) = {
+            let handshake_cooldown_expired =
+                existing_peer.last_seen + HANDSHAKE_COOLDOWN < peer.last_seen;
+            let old_mining_addr = existing_peer.mining_address;
+            let old_address = existing_peer.address;
+            existing_peer.last_seen = peer.last_seen;
+            existing_peer.reputation_score = peer.reputation_score;
+            existing_peer.protocol_version = peer.protocol_version;
+            existing_peer.mining_address = mining_addr;
+            existing_peer.merge_handshake_meta(&peer);
+            (handshake_cooldown_expired, old_mining_addr, old_address)
+        };
+
+        let mining_address_changed = old_mining_addr != mining_addr;
+        if mining_address_changed {
+            self.update_mining_address_mappings(peer_id, old_mining_addr, mining_addr);
+        }
+
+        if old_address != peer_address {
+            debug!(
+                "Peer address mismatch, updating from {:?} to {:?}",
+                old_address, peer_address
+            );
+            address_updater(
+                self,
+                mining_addr,
+                peer_id,
+                peer_address,
+                peer.protocol_version,
+            );
+            if let Some(updated_peer) = self
+                .persistent_peers_cache
+                .get(&peer_id)
+                .cloned()
+                .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
+            {
+                self.emit_peer_event(PeerEvent::PeerUpdated {
+                    mining_addr,
+                    peer: updated_peer,
+                });
+            }
+            true
+        } else if handshake_cooldown_expired {
+            debug!(
+                "Peer address {} is the same, but the handshake cooldown has expired, so we need to re-handshake",
+                peer_address.gossip.ip()
+            );
+            address_updater(
+                self,
+                mining_addr,
+                peer_id,
+                peer_address,
+                peer.protocol_version,
+            );
+            if let Some(updated_peer) = self
+                .persistent_peers_cache
+                .get(&peer_id)
+                .cloned()
+                .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
+            {
+                self.emit_peer_event(PeerEvent::PeerUpdated {
+                    mining_addr,
+                    peer: updated_peer,
+                });
+            }
+            true
+        } else if mining_address_changed {
+            true
+        } else {
+            debug!(
+                "Peer {:?} ({}) address is the same, no update needed",
+                mining_addr,
+                peer_address.gossip.ip()
             );
             false
         }
@@ -1343,7 +1357,29 @@ impl PeerListDataInner {
         self.api_addr_to_peer_id_map
             .insert(new_address.api, peer_id);
         self.pending_handshake.pop(&old_address.api);
-        // miner_addr_to_peer_id_map doesn't change (unless miner address changes, which shouldn't happen)
+    }
+
+    fn update_mining_address_mappings(
+        &mut self,
+        peer_id: IrysPeerId,
+        old_mining_addr: IrysAddress,
+        new_mining_addr: IrysAddress,
+    ) {
+        info!(
+            peer_id = %peer_id,
+            old_mining_address = %old_mining_addr,
+            new_mining_address = %new_mining_addr,
+            "Peer changed mining address"
+        );
+
+        // The mining key signs a handshake covering the unproven peer id, matching address updates.
+        if self.miner_addr_to_peer_id_map.get(&old_mining_addr) == Some(&peer_id) {
+            self.miner_addr_to_peer_id_map.remove(&old_mining_addr);
+        }
+        self.miner_addr_to_peer_id_map
+            .insert(new_mining_addr, peer_id);
+        self.peer_id_to_miner_addr_map
+            .insert(peer_id, new_mining_addr);
     }
 
     fn advertised_addresses(&self) -> Vec<PeerAddress> {
@@ -1465,17 +1501,30 @@ impl PeerListDataInner {
             // Remove old entry, sync the inner peer_id field, then re-insert under
             // the new key. Without the field update, server.rs:check_peer_v2 keeps
             // reading the stale field and rejects every V2 gossip request.
-            if let Some(mut old_peer) = self.persistent_peers_cache.remove(&old_peer_id) {
-                old_peer.peer_id = peer_id;
-                self.persistent_peers_cache.insert(peer_id, old_peer);
-            } else if let Some(mut old_peer) = self.unstaked_peer_purgatory.pop(&old_peer_id) {
-                old_peer.peer_id = peer_id;
-                self.unstaked_peer_purgatory.put(peer_id, old_peer);
-            }
+            let old_mining_addr =
+                if let Some(mut old_peer) = self.persistent_peers_cache.remove(&old_peer_id) {
+                    let old_mining_addr = old_peer.mining_address;
+                    old_peer.peer_id = peer_id;
+                    self.persistent_peers_cache.insert(peer_id, old_peer);
+                    Some(old_mining_addr)
+                } else if let Some(mut old_peer) = self.unstaked_peer_purgatory.pop(&old_peer_id) {
+                    let old_mining_addr = old_peer.mining_address;
+                    old_peer.peer_id = peer_id;
+                    self.unstaked_peer_purgatory.put(peer_id, old_peer);
+                    Some(old_mining_addr)
+                } else {
+                    None
+                };
 
-            self.miner_addr_to_peer_id_map.insert(mining_addr, peer_id);
-            self.peer_id_to_miner_addr_map.remove(&old_peer_id);
-            self.peer_id_to_miner_addr_map.insert(peer_id, mining_addr);
+            if let Some(old_mining_addr) = old_mining_addr {
+                if self.miner_addr_to_peer_id_map.get(&old_mining_addr) == Some(&old_peer_id) {
+                    self.miner_addr_to_peer_id_map
+                        .insert(old_mining_addr, peer_id);
+                }
+                self.peer_id_to_miner_addr_map.remove(&old_peer_id);
+                self.peer_id_to_miner_addr_map
+                    .insert(peer_id, old_mining_addr);
+            }
             if let Some(peer_item) = self
                 .persistent_peers_cache
                 .get(&peer_id)
@@ -1564,6 +1613,12 @@ impl PeerListDataInner {
                     updated_peer.reputation_score = peer.reputation_score;
                     updated_peer.protocol_version = peer.protocol_version;
                     updated_peer.merge_handshake_meta(&peer);
+
+                    let old_mining_addr = updated_peer.mining_address;
+                    if old_mining_addr != mining_addr {
+                        updated_peer.mining_address = mining_addr;
+                        self.update_mining_address_mappings(peer_id, old_mining_addr, mining_addr);
+                    }
 
                     if old_address != peer_address {
                         updated_peer.address = peer_address;
@@ -2695,6 +2750,107 @@ mod tests {
     }
 
     #[test]
+    fn persistent_peer_handshake_updates_mining_address() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (old_mining_addr, peer_id, peer) = create_test_peer(1);
+        peer_list.add_or_update_peer(peer.clone(), true);
+
+        let new_mining_addr = IrysAddress::from([9_u8; 20]);
+        let mut updated = peer;
+        updated.mining_address = new_mining_addr;
+        peer_list.add_or_update_peer(updated, true);
+
+        assert_eq!(
+            peer_list.peer_by_id(&peer_id).unwrap().mining_address,
+            new_mining_addr
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(peer_list.peer_by_mining_address(&old_mining_addr).is_none());
+        assert_eq!(
+            peer_list
+                .persistable_peers()
+                .get(&peer_id)
+                .map(|peer| peer.mining_address),
+            Some(new_mining_addr),
+            "the next database flush must persist the new mining address"
+        );
+        let inner = peer_list.read();
+        assert_eq!(
+            inner.peer_id_to_miner_addr_map.get(&peer_id),
+            Some(&new_mining_addr)
+        );
+    }
+
+    #[test]
+    fn purgatory_peer_handshake_updates_mining_address() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (old_mining_addr, peer_id, peer) = create_test_peer(1);
+        peer_list.add_or_update_peer(peer.clone(), false);
+
+        let new_mining_addr = IrysAddress::from([9_u8; 20]);
+        let mut updated = peer;
+        updated.mining_address = new_mining_addr;
+        peer_list.add_or_update_peer(updated, false);
+
+        assert_eq!(
+            peer_list.peer_by_id(&peer_id).unwrap().mining_address,
+            new_mining_addr
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(peer_list.peer_by_mining_address(&old_mining_addr).is_none());
+        assert!(peer_list.temporary_peers().contains(&peer_id));
+    }
+
+    #[test]
+    fn mining_address_change_preserves_another_peers_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (shared_mining_addr, peer_a_id, peer_a) = create_test_peer(1);
+        let (_, peer_b_id, mut peer_b) = create_test_peer(2);
+        peer_b.mining_address = shared_mining_addr;
+
+        peer_list.add_or_update_peer(peer_a.clone(), true);
+        peer_list.add_or_update_peer(peer_b, true);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&shared_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_b_id)
+        );
+
+        let new_mining_addr = IrysAddress::from([9_u8; 20]);
+        let mut updated_a = peer_a;
+        updated_a.mining_address = new_mining_addr;
+        peer_list.add_or_update_peer(updated_a, true);
+
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&shared_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_b_id),
+            "peer A must not remove peer B's shared-address lookup"
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_a_id)
+        );
+    }
+
+    #[test]
     fn promoting_unstaked_peer_keeps_handshake_version_and_hash() {
         let peer_list =
             create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
@@ -2707,9 +2863,18 @@ mod tests {
         peer.protocol_version = ProtocolVersion::V2;
         peer.software_version = Some("4.0.6+irys-rs".parse().unwrap());
         peer.consensus_config_hash = Some(H256::from([7; 32]));
+        let new_mining_addr = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining_addr;
         peer_list.add_or_update_peer(peer, true);
 
         let stored = peer_list.peer_by_id(&peer_id).unwrap();
+        assert_eq!(stored.mining_address, new_mining_addr);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
         assert_eq!(stored.protocol_version, ProtocolVersion::V2);
         assert_eq!(stored.software_version_string(), "4.0.6+irys-rs");
         assert_eq!(stored.consensus_config_hash, Some(H256::from([7; 32])));

@@ -3080,6 +3080,60 @@ async fn dispatch_does_not_spin_when_ledger_offsets_are_gone() {
     );
 }
 
+fn assert_placement_read_failure_yields_to_next_offset(use_assignee: bool) {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let (tx, _) = signed_tx(&config, 2);
+    index_and_settle(&sm, &tx, 1);
+    let mut orch = make_orchestrator(Arc::clone(&sm), &config);
+    let peer = if use_assignee {
+        add_assigned_peer(&mut orch, &config, 44, 9044)
+    } else {
+        let other_slot = PartitionAssignment {
+            ledger_id: Some(DataLedger::Publish.into()),
+            slot_index: Some(9),
+            miner_address: IrysAddress::from([45_u8; 20]),
+            partition_hash: H256::random(),
+        };
+        add_peer_with_assignment(&mut orch, &config, 45, 9045, other_slot)
+    };
+    let failing = PartitionChunkOffset::from(0);
+    let next = PartitionChunkOffset::from(1);
+    insert_request(&mut orch, failing, ChunkRequestState::Pending, true);
+    insert_request(&mut orch, next, ChunkRequestState::Pending, true);
+    orch.fail_dispatch_placement_read = Some(failing);
+    let before = Instant::now();
+
+    assert!(
+        orch.dispatch_next(),
+        "a placement read failure must not stop the dispatch round"
+    );
+    let request = &orch.chunk_requests[&failing];
+    assert!(
+        matches!(
+            request.request_state,
+            ChunkRequestState::Delayed { retry_at } if retry_at > before
+        ),
+        "the failed offset must wait for the retry backoff"
+    );
+    assert!(
+        request.excluded.is_empty(),
+        "the local error blames no peer"
+    );
+    assert!(!orch.ready_offsets.contains(&failing));
+    assert!(matches!(
+        orch.chunk_requests[&next].request_state,
+        ChunkRequestState::Requested(requested_peer, _) if requested_peer == peer
+    ));
+}
+
+#[test_log::test(tokio::test)]
+async fn placement_read_failure_delays_offset_and_continues_round() {
+    assert_placement_read_failure_yields_to_next_offset(true);
+    assert_placement_read_failure_yields_to_next_offset(false);
+}
+
 /// The fetcher is created for one ledger, then the assignment is read again.
 /// A match builds. A clear, or a different live ledger, aborts the build.
 #[test_log::test(tokio::test)]

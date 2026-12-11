@@ -204,4 +204,74 @@ mod tests {
 
         assert!(cache.blocks.entry_count() <= GOSSIP_CACHE_MAX_BLOCKS);
     }
+
+    #[test]
+    fn chunks_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_CHUNKS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::Chunk(H256::from_low_u64_be(value)),
+                )
+                .unwrap();
+        }
+        cache.chunks.run_pending_tasks();
+
+        assert!(cache.chunks.entry_count() <= GOSSIP_CACHE_MAX_CHUNKS);
+    }
+
+    #[test]
+    fn transactions_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_TRANSACTIONS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::Transaction(H256::from_low_u64_be(value)),
+                )
+                .unwrap();
+        }
+        cache.transactions.run_pending_tasks();
+
+        assert!(cache.transactions.entry_count() <= GOSSIP_CACHE_MAX_TRANSACTIONS);
+    }
+
+    #[test]
+    fn payloads_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_PAYLOADS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::ExecutionPayload(B256::from(
+                        reth::revm::primitives::U256::from(value),
+                    )),
+                )
+                .unwrap();
+        }
+        cache.payloads.run_pending_tasks();
+
+        assert!(cache.payloads.entry_count() <= GOSSIP_CACHE_MAX_PAYLOADS);
+    }
+
+    #[test]
+    fn ingress_proofs_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_INGRESS_PROOFS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::IngressProof(H256::from_low_u64_be(value)),
+                )
+                .unwrap();
+        }
+        cache.ingress_proofs.run_pending_tasks();
+
+        assert!(cache.ingress_proofs.entry_count() <= GOSSIP_CACHE_MAX_INGRESS_PROOFS);
+    }
 }

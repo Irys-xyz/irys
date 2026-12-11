@@ -283,6 +283,9 @@ pub struct ChunkOrchestrator {
     /// When set, the next coverage read fails without touching the database.
     #[cfg(test)]
     fail_coverage_read: bool,
+    /// Placement reads for this offset fail before touching the storage module.
+    #[cfg(test)]
+    fail_dispatch_placement_read: Option<PartitionChunkOffset>,
     /// Local-cache lookups since the last [`Self::prepare_tick`].
     cache_lookups_this_tick: u32,
     /// What each assignee reports holding. The scan skips Entropy no assignee
@@ -409,6 +412,8 @@ impl ChunkOrchestrator {
             holds_started: 0,
             #[cfg(test)]
             fail_coverage_read: false,
+            #[cfg(test)]
+            fail_dispatch_placement_read: None,
             cache_lookups_this_tick: 0,
             assignee_intervals: AssigneeIntervals::new(HINT_FRONTIER_MARGIN),
             hint_slot,
@@ -2110,9 +2115,9 @@ impl ChunkOrchestrator {
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
     ) -> DispatchStart {
-        let Some(request) = self.chunk_requests.get_mut(&chunk_offset) else {
+        if !self.chunk_requests.contains_key(&chunk_offset) {
             return DispatchStart::Skip;
-        };
+        }
 
         let slot_index = self
             .storage_module
@@ -2139,20 +2144,16 @@ impl ChunkOrchestrator {
             )
         };
 
-        let expected_placement = match irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-            self.storage_module
-                .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
-        }) {
-            Ok(placements) => placements.into_iter().next().flatten(),
+        let expected_placement = match self.read_dispatch_placement(chunk_offset) {
+            Ok(placement) => placement,
             Err(error) if !use_ledger_offset => {
                 warn!(
                     chunk.offset = %chunk_offset,
                     peer.address = %peer_addr,
                     %error,
-                    "failed to capture placement for proof-signer fetch; excluding peer"
+                    "failed to capture placement for proof-signer fetch; deferring request"
                 );
-                request.excluded.insert(peer_addr);
-                self.ready_offsets.push_back(chunk_offset);
+                self.delay_request(chunk_offset, Instant::now());
                 return DispatchStart::Skip;
             }
             Err(error) => {
@@ -2162,8 +2163,8 @@ impl ChunkOrchestrator {
                     %error,
                     "failed to capture placement for assignee fetch; deferring request"
                 );
-                self.ready_offsets.push_back(chunk_offset);
-                return DispatchStart::Stop;
+                self.delay_request(chunk_offset, Instant::now());
+                return DispatchStart::Skip;
             }
         };
 
@@ -2196,12 +2197,21 @@ impl ChunkOrchestrator {
                         chunk_offset,
                         peer_addr
                     );
-                    request.excluded.insert(peer_addr);
+                    self.chunk_requests
+                        .get_mut(&chunk_offset)
+                        .expect("request still exists during dispatch")
+                        .excluded
+                        .insert(peer_addr);
                     self.ready_offsets.push_back(chunk_offset);
                     return DispatchStart::Skip;
                 }
             }
         };
+
+        let request = self
+            .chunk_requests
+            .get_mut(&chunk_offset)
+            .expect("request still exists during dispatch");
 
         // Accounting + state transition only once we know we will dispatch.
         if let Ok(mut peers) = self.active_sync_peers.write()
@@ -2294,6 +2304,21 @@ impl ChunkOrchestrator {
             .instrument(tracing::Span::current()),
         );
         DispatchStart::Started
+    }
+
+    fn read_dispatch_placement(
+        &self,
+        chunk_offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<(DataRoot, TxChunkOffset, u64)>> {
+        #[cfg(test)]
+        if self.fail_dispatch_placement_read == Some(chunk_offset) {
+            return Err(eyre::eyre!("injected dispatch placement read error"));
+        }
+        irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
+            self.storage_module
+                .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
+        })
+        .map(|placements| placements.into_iter().next().flatten())
     }
 
     /// Peer delivered the chunk body. Releases the peer slot and records the
