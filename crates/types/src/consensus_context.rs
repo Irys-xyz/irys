@@ -89,8 +89,8 @@ impl EpochConsensusContext {
     /// parent's `diff`): the normal old-regime adjustment if one is due, then
     /// the winning-hash scaling for the smaller recall range. After E,
     /// adjustments run on a window re-anchored at E. A genesis E is not built
-    /// here: the genesis builder sizes its difficulty for the resized recall
-    /// range directly.
+    /// here: the genesis builder uses the fixed `activation_difficulty` or
+    /// sizes its difficulty for the resized recall range directly.
     pub fn child_difficulty(
         &self,
         height: u64,
@@ -106,7 +106,7 @@ impl EpochConsensusContext {
         );
         match self.pending {
             Some(resize) if self.activates_at(height, timestamp.to_secs()) => (
-                resize.activation_difficulty(difficulty, self.legacy_geometry.recall_chunks),
+                resize.scaled_activation_difficulty(difficulty, self.legacy_geometry.recall_chunks),
                 stats,
             ),
             _ => (difficulty, stats),
@@ -195,6 +195,9 @@ mod tests {
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
+            activation_difficulty: None,
+            partition_ids_at_activation: None,
+            reserve_slots: None,
             ..Fission::proposed(UnixTimestamp::from_secs(10))
         });
         config

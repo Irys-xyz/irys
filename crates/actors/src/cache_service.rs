@@ -5745,6 +5745,9 @@ mod tests {
                 recall_chunks: 1,
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
+                activation_difficulty: None,
+                partition_ids_at_activation: None,
+                reserve_slots: None,
             }
         });
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();

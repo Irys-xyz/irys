@@ -159,6 +159,9 @@ mod tests {
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
+            activation_difficulty: None,
+            partition_ids_at_activation: None,
+            reserve_slots: None,
         });
         let mut snapshot = EpochSnapshot {
             config: Config::new_with_random_peer_id(node),
@@ -262,7 +265,7 @@ mod tests {
                 .hardforks
                 .fission
                 .unwrap()
-                .activation_difficulty(previous.diff, 10)
+                .scaled_activation_difficulty(previous.diff, 10)
         );
         block.diff = difficulty;
         block.last_diff_timestamp =
