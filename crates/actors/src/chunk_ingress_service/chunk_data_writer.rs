@@ -187,6 +187,11 @@ impl BackgroundWriter {
         }
         match self.write_batch(batch) {
             Ok(outcomes) => {
+                debug_assert_eq!(
+                    outcomes.len(),
+                    batch.len(),
+                    "cache outcome count must match batch size"
+                );
                 for (pending, outcome) in batch.drain(..).zip(outcomes) {
                     let _ = pending.done.send(Ok(outcome));
                 }
@@ -232,8 +237,8 @@ impl BackgroundWriter {
             for (pending, (chunk_path_hash, ingress_data_hash)) in batch.iter().zip(&hashes) {
                 match cache_chunk_verified(tx, &pending.chunk) {
                     Ok(CacheChunkOutcome::DataRootGone) => {
-                        warn!(
-                            "Dropping chunk {} of {} in write-behind batch: data root no longer cached",
+                        debug!(
+                            "Chunk {} of {} has no cache record; caller decides how to handle it",
                             chunk_path_hash, pending.chunk.data_root
                         );
                         outcomes.push(CacheChunkOutcome::DataRootGone);
