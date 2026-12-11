@@ -17,6 +17,12 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::error;
 
+pub(crate) fn announcement_is_possible(announcement: &ChunkAnnouncement, chunk_size: u64) -> bool {
+    announcement.data_size != 0
+        && chunk_size != 0
+        && u64::from(announcement.tx_offset.0) < announcement.data_size.div_ceil(chunk_size)
+}
+
 /// Caps and timings. `Default` is the production policy from the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkAnnounceLimits {
@@ -492,6 +498,20 @@ mod tests {
 
     fn peer(byte: u8) -> IrysPeerId {
         IrysPeerId::from(IrysAddress::repeat_byte(byte))
+    }
+
+    #[test]
+    fn impossible_announcements_are_rejected() {
+        let mut announcement = claim(H256::random(), 0);
+        announcement.data_size = 0;
+        assert!(!announcement_is_possible(&announcement, 32));
+
+        announcement.data_size = 32;
+        announcement.tx_offset = TxChunkOffset::from(1);
+        assert!(!announcement_is_possible(&announcement, 32));
+
+        announcement.tx_offset = TxChunkOffset::from(0);
+        assert!(announcement_is_possible(&announcement, 32));
     }
 
     fn limits(max_claims: usize, max_per_peer: usize, max_sources: usize) -> ChunkAnnounceLimits {

@@ -11,7 +11,7 @@ const MAX_BATCH_SIZE: usize = 64;
 
 struct PendingChunkWrite {
     chunk: Arc<UnpackedChunk>,
-    done: oneshot::Sender<Result<(), QueueError>>,
+    done: oneshot::Sender<Result<CacheChunkOutcome, QueueError>>,
 }
 
 /// Async write-behind buffer for chunk MDBX writes.
@@ -28,7 +28,7 @@ pub(crate) struct ChunkDataWriter {
 
 pub(crate) struct QueuedChunkWrite {
     is_duplicate: bool,
-    done: oneshot::Receiver<Result<(), QueueError>>,
+    done: oneshot::Receiver<Result<CacheChunkOutcome, QueueError>>,
 }
 
 impl QueuedChunkWrite {
@@ -36,7 +36,7 @@ impl QueuedChunkWrite {
         self.is_duplicate
     }
 
-    pub(crate) async fn committed(self) -> Result<(), QueueError> {
+    pub(crate) async fn committed(self) -> Result<CacheChunkOutcome, QueueError> {
         self.done.await.map_err(|_| QueueError::ChannelClosed)?
     }
 }
@@ -57,9 +57,31 @@ impl ChunkDataWriter {
             db,
             address,
             pending_hashes: Arc::clone(&pending_hashes),
+            before_write: None,
         };
         runtime_handle.spawn(writer.run());
 
+        Self { tx, pending_hashes }
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_with_before_write_for_test(
+        db: DatabaseProvider,
+        address: IrysAddress,
+        buffer_size: usize,
+        runtime_handle: &tokio::runtime::Handle,
+        before_write: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(buffer_size.max(1));
+        let pending_hashes = Arc::new(DashSet::new());
+        let writer = BackgroundWriter {
+            rx,
+            db,
+            address,
+            pending_hashes: Arc::clone(&pending_hashes),
+            before_write: Some(before_write),
+        };
+        runtime_handle.spawn(writer.run());
         Self { tx, pending_hashes }
     }
 
@@ -120,6 +142,7 @@ struct BackgroundWriter {
     db: DatabaseProvider,
     address: IrysAddress,
     pending_hashes: Arc<DashSet<ChunkPathHash>>,
+    before_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BackgroundWriter {
@@ -156,23 +179,35 @@ impl BackgroundWriter {
         }
     }
 
-    /// Commits one batch and reports the same transaction outcome to every
-    /// write it contained, so an auto-drain failure reaches each exact caller.
+    /// Commits one batch and reports each item's transaction outcome to its
+    /// exact caller. A transaction failure still reaches every batch member.
     fn commit_batch(&self, batch: &mut Vec<PendingChunkWrite>) -> Result<(), QueueError> {
         if batch.is_empty() {
             return Ok(());
         }
-        let result = self.write_batch(batch);
-        for pending in batch.drain(..) {
-            let _ = pending.done.send(result);
+        match self.write_batch(batch) {
+            Ok(outcomes) => {
+                for (pending, outcome) in batch.drain(..).zip(outcomes) {
+                    let _ = pending.done.send(Ok(outcome));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                for pending in batch.drain(..) {
+                    let _ = pending.done.send(Err(error));
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(batch_size = batch.len()))]
-    fn write_batch(&self, batch: &[PendingChunkWrite]) -> Result<(), QueueError> {
+    fn write_batch(
+        &self,
+        batch: &[PendingChunkWrite],
+    ) -> Result<Vec<CacheChunkOutcome>, QueueError> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let hashes: Vec<(ChunkPathHash, H256)> = batch
@@ -185,8 +220,15 @@ impl BackgroundWriter {
             })
             .collect();
 
+        // Tests use this point to reproduce a root pruned after ingress read it
+        // but before the cache transaction rechecks it.
+        if let Some(before_write) = &self.before_write {
+            before_write();
+        }
+
         let result = self.db.update_cache_eyre(|tx| {
             let mut written = 0_usize;
+            let mut outcomes = Vec::with_capacity(batch.len());
             for (pending, (chunk_path_hash, ingress_data_hash)) in batch.iter().zip(&hashes) {
                 match cache_chunk_verified(tx, &pending.chunk) {
                     Ok(CacheChunkOutcome::DataRootGone) => {
@@ -194,6 +236,7 @@ impl BackgroundWriter {
                             "Dropping chunk {} of {} in write-behind batch: data root no longer cached",
                             chunk_path_hash, pending.chunk.data_root
                         );
+                        outcomes.push(CacheChunkOutcome::DataRootGone);
                     }
                     Ok(outcome) => {
                         if outcome == CacheChunkOutcome::Duplicate {
@@ -212,6 +255,7 @@ impl BackgroundWriter {
                             *ingress_data_hash,
                         )
                         .map_err(eyre::Report::from)?;
+                        outcomes.push(outcome);
                     }
                     Err(e) => {
                         error!(
@@ -222,7 +266,7 @@ impl BackgroundWriter {
                     }
                 }
             }
-            Ok(written)
+            Ok((written, outcomes))
         });
 
         for (chunk_path_hash, _) in &hashes {
@@ -230,13 +274,13 @@ impl BackgroundWriter {
         }
 
         match result {
-            Ok(written) => {
+            Ok((written, outcomes)) => {
                 debug!(
                     "ChunkDataWriter committed batch of {} ({} written)",
                     batch.len(),
                     written
                 );
-                Ok(())
+                Ok(outcomes)
             }
             Err(e) => {
                 error!("ChunkDataWriter batch transaction failed: {:?}", e);
@@ -342,6 +386,7 @@ mod tests {
             db: db.clone(),
             address,
             pending_hashes,
+            before_write: None,
         };
         let (first_done_tx, first_done_rx) = oneshot::channel();
         let (second_done_tx, second_done_rx) = oneshot::channel();

@@ -664,7 +664,6 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let preheader_cap: u32 = 64;
         let chunk_size = consensus.chunk_size as usize;
         let tx_data = vec![5_u8; chunk_size * (preheader_cap as usize + 1)];
-        let chunk_bytes = vec![5_u8; chunk_size];
 
         let price_info = genesis_node
             .get_data_price(DataLedger::Publish, tx_data.len() as u64)
@@ -677,15 +676,12 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             price_info.term_fee.into(),
         )?;
         let tx = preheader_signer.sign_transaction(tx)?;
+        // A chunk must prove against its own root and size before it parks,
+        // so the cap is filled with chunks that carry their real proofs.
+        let mut chunks = tx.data_chunks()?;
+        let overflow_chunk = chunks.pop().expect("one chunk past the cap");
 
-        for offset in 0..preheader_cap {
-            let chunk = UnpackedChunk {
-                data_root: tx.header.data_root,
-                data_size: tx.header.data_size,
-                data_path: Base64(vec![]),
-                bytes: Base64(chunk_bytes.clone()),
-                tx_offset: TxChunkOffset::from(offset),
-            };
+        for chunk in chunks {
             let resp = test::call_service(
                 &app,
                 test::TestRequest::post()
@@ -702,13 +698,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
                 .await?;
         }
 
-        let overflow_chunk = UnpackedChunk {
-            data_root: tx.header.data_root,
-            data_size: tx.header.data_size,
-            data_path: Base64(vec![]),
-            bytes: Base64(chunk_bytes),
-            tx_offset: TxChunkOffset::from(preheader_cap),
-        };
+        assert_eq!(overflow_chunk.tx_offset, TxChunkOffset::from(preheader_cap));
         let resp = test::call_service(
             &app,
             test::TestRequest::post()

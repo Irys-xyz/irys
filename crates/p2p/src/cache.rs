@@ -13,6 +13,16 @@ use std::sync::{Arc, RwLock};
 
 /// TTL duration for cache entries
 const GOSSIP_CACHE_TTL: Duration = Duration::from_secs(300); // 5 minutes
+// Twice 20 MB/s target ingress divided by 256 KiB chunks over the TTL, rounded up.
+const GOSSIP_CACHE_MAX_CHUNKS: u64 = 50_000;
+// Twice 310 txs per 12-second block over the TTL, rounded up for burst headroom.
+const GOSSIP_CACHE_MAX_TRANSACTIONS: u64 = 20_000;
+// Chosen as 40 times the 25 target blocks per TTL; inbound blocks have no count limit.
+const GOSSIP_CACHE_MAX_BLOCKS: u64 = 1_000;
+// Matches the execution-payload cache bound and is 40 times the target payloads per TTL.
+const GOSSIP_CACHE_MAX_PAYLOADS: u64 = 1_000;
+// Twice 110 publish txs times 10 proofs per tx over 25 blocks, rounded up.
+const GOSSIP_CACHE_MAX_INGRESS_PROOFS: u64 = 64_000;
 
 /// Tracks which peers have seen what data to avoid sending duplicates
 #[derive(Debug)]
@@ -35,11 +45,26 @@ impl GossipCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            chunks: Cache::builder().time_to_live(GOSSIP_CACHE_TTL).build(),
-            transactions: Cache::builder().time_to_live(GOSSIP_CACHE_TTL).build(),
-            blocks: Cache::builder().time_to_live(GOSSIP_CACHE_TTL).build(),
-            payloads: Cache::builder().time_to_live(GOSSIP_CACHE_TTL).build(),
-            ingress_proofs: Cache::builder().time_to_live(GOSSIP_CACHE_TTL).build(),
+            chunks: Cache::builder()
+                .time_to_live(GOSSIP_CACHE_TTL)
+                .max_capacity(GOSSIP_CACHE_MAX_CHUNKS)
+                .build(),
+            transactions: Cache::builder()
+                .time_to_live(GOSSIP_CACHE_TTL)
+                .max_capacity(GOSSIP_CACHE_MAX_TRANSACTIONS)
+                .build(),
+            blocks: Cache::builder()
+                .time_to_live(GOSSIP_CACHE_TTL)
+                .max_capacity(GOSSIP_CACHE_MAX_BLOCKS)
+                .build(),
+            payloads: Cache::builder()
+                .time_to_live(GOSSIP_CACHE_TTL)
+                .max_capacity(GOSSIP_CACHE_MAX_PAYLOADS)
+                .build(),
+            ingress_proofs: Cache::builder()
+                .time_to_live(GOSSIP_CACHE_TTL)
+                .max_capacity(GOSSIP_CACHE_MAX_INGRESS_PROOFS)
+                .build(),
         }
     }
 
@@ -156,5 +181,27 @@ impl GossipCache {
         };
 
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_do_not_exceed_the_capacity() {
+        let cache = GossipCache::new();
+
+        for value in 0..=GOSSIP_CACHE_MAX_BLOCKS {
+            cache
+                .record_seen(
+                    IrysPeerId::ZERO,
+                    GossipCacheKey::Block(H256::from_low_u64_be(value)),
+                )
+                .unwrap();
+        }
+        cache.blocks.run_pending_tasks();
+
+        assert!(cache.blocks.entry_count() <= GOSSIP_CACHE_MAX_BLOCKS);
     }
 }
