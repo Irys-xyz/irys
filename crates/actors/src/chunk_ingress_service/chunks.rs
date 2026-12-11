@@ -1450,8 +1450,14 @@ impl IngressProofReadinessContext {
         data_commitment: DataCommitment,
     ) -> Result<(), ChunkIngressError> {
         let local_address = self.config.irys_signer().address();
-        let epoch_snapshot = self.block_tree_read_guard.read().canonical_epoch_snapshot();
-        if !epoch_snapshot.is_staked(local_address) {
+        // Cheap early out before the cache read. The snapshot used below is
+        // read again with the tip, so both come from one block-tree view.
+        if !self
+            .block_tree_read_guard
+            .read()
+            .canonical_epoch_snapshot()
+            .is_staked(local_address)
+        {
             return Ok(());
         }
 
@@ -1485,7 +1491,7 @@ impl IngressProofReadinessContext {
             .chunk_count(data_size)
             .map_err(|error| ChunkIngressError::other_display(error, true))?;
 
-        let (latest_hash, latest_height, latest_timestamp) = {
+        let (latest_hash, latest_height, latest_timestamp, epoch_snapshot) = {
             let block_tree = self.block_tree_read_guard.read();
             (
                 block_tree.get_latest_canonical_entry().block_hash(),
@@ -1495,8 +1501,12 @@ impl IngressProofReadinessContext {
                     .header()
                     .timestamp
                     .to_secs(),
+                block_tree.canonical_epoch_snapshot(),
             )
         };
+        if !epoch_snapshot.is_staked(local_address) {
+            return Ok(());
+        }
         let mut tx_ids = cdr.txid_set.clone();
         tx_ids.sort_unstable();
         tx_ids.dedup();
