@@ -113,6 +113,18 @@ impl BlockIndex {
             .ok()
     }
 
+    /// Fallible variant of [`Self::get_latest_item`] that also returns the
+    /// item's height. Both rows come from one read transaction. `Ok(None)`
+    /// means the index is empty; a read error propagates.
+    pub fn try_latest_item(&self) -> eyre::Result<Option<(u64, BlockIndexItem)>> {
+        self.db.view_eyre(|tx| {
+            let Some(height) = block_index_latest_height(tx)? else {
+                return Ok(None);
+            };
+            Ok(Some((height, block_index_item_by_height(tx, &height)?)))
+        })
+    }
+
     /// Retrieves the most recent [`BlockIndexItem`] from the block index
     pub fn get_latest_item(&self) -> Option<BlockIndexItem> {
         let latest_height = self

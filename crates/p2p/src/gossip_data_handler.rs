@@ -87,16 +87,16 @@ fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnno
 }
 
 enum SourceOutcome {
-    /// The row exists: the chunk is held.
-    Held,
+    /// Ingress accepted the body or the row already exists: the claim is complete.
+    Complete,
     /// The source had no usable body; a backlog announcer may take its slot.
     Failed,
     /// The source answered `RateLimited`: rotate it to the back of the backlog
     /// so a waiting announcer gets a turn this round while keeping the busy
     /// source eligible for later rounds.
     RateLimited,
-    /// The body was valid but no row exists yet (parked, still committing);
-    /// the source is not at fault. Try the next source.
+    /// Ingress rejected the valid body and no row exists; the source is not
+    /// necessarily at fault. Try the next source.
     NextSource,
     /// Local pressure must not consume a source round or rotate announcers.
     RetryLocal,
@@ -106,7 +106,9 @@ enum SourceOutcome {
 }
 
 enum FetchedIngest {
-    /// Ingress answered or rejected; check for the row.
+    /// Ingress accepted the body, whether or not it wrote a cache row.
+    Accepted,
+    /// Ingress rejected the body or another writer held it; check for the row.
     Settled,
     /// Local overload or timeout; retain the claim after releasing active resources.
     RetryLocal,
@@ -366,6 +368,19 @@ where
     ) -> GossipResult<()> {
         use crate::chunk_announce::AnnounceDecision;
         self.chunk_announce.record_announcement();
+        let chunk_size = self.config.consensus.chunk_size;
+        if !crate::chunk_announce::announcement_is_possible(&announcement, chunk_size) {
+            crate::metrics::record_chunk_announcement_received("invalid");
+            let error = if announcement.data_size == 0 {
+                InvalidDataError::ChunkInvalidDataSize
+            } else {
+                InvalidDataError::ChunkInvalidOffset(format!(
+                    "tx_offset {} exceeds the chunk count for data_size {}",
+                    announcement.tx_offset, announcement.data_size
+                ))
+            };
+            return Err(GossipError::InvalidData(error));
+        }
         let chunk_key = announced_chunk_key(&announcement, &self.config.data_tree_geometry());
         let key = GossipCacheKey::Chunk(chunk_key);
         if self.announcement_is_held(&announcement) {
@@ -431,7 +446,7 @@ where
         }
     }
 
-    /// `true` once the chunk is held, whoever delivered it.
+    /// `true` once the claim is complete, either through ingress or an existing row.
     async fn fetch_rounds(
         &self,
         claim: &crate::wire_types::ChunkAnnouncement,
@@ -452,7 +467,7 @@ where
             let mut tried = Vec::new();
             while let Some(source) = self.chunk_announce.next_source(claim, &tried) {
                 match self.fetch_from_source(claim, source).await {
-                    SourceOutcome::Held => return true,
+                    SourceOutcome::Complete => return true,
                     SourceOutcome::Failed => self.chunk_announce.source_failed(claim, source),
                     SourceOutcome::RateLimited => {
                         self.chunk_announce.source_rate_limited(claim, source);
@@ -479,7 +494,7 @@ where
         let geometry = self.config.data_tree_geometry();
         let chunk_key = announced_chunk_key(claim, &geometry);
         if self.announcement_is_held(claim) {
-            return SourceOutcome::Held;
+            return SourceOutcome::Complete;
         }
         let Some(peer) = self.peer_list.peer_by_id(&source) else {
             return SourceOutcome::Failed;
@@ -496,7 +511,7 @@ where
         };
         // A push or another source may have committed the row during the wait.
         if self.announcement_is_held(claim) {
-            return SourceOutcome::Held;
+            return SourceOutcome::Complete;
         }
         let fetched = {
             let _phase = crate::metrics::ChunkFetchPhase::start("network");
@@ -538,8 +553,7 @@ where
             let _phase = crate::metrics::ChunkFetchPhase::start("ingest");
             self.ingest_fetched_chunk(body).await
         };
-        // Possession, not the ingest reply, decides success.
-        if self.announcement_is_held(claim) {
+        if matches!(&ingest, FetchedIngest::Accepted) || self.announcement_is_held(claim) {
             self.chunk_announce.record_fetch_body();
             crate::metrics::record_chunk_body_received("fetch");
             if let Err(error) = self
@@ -548,11 +562,12 @@ where
             {
                 warn!(%error, "failed to record fetched chunk source");
             }
-            return SourceOutcome::Held;
+            return SourceOutcome::Complete;
         }
         match ingest {
             FetchedIngest::RetryLocal => SourceOutcome::RetryLocal,
-            FetchedIngest::Settled => SourceOutcome::NextSource,
+            // `Accepted` returned above; this arm only keeps the match total.
+            FetchedIngest::Settled | FetchedIngest::Accepted => SourceOutcome::NextSource,
         }
     }
 
@@ -588,7 +603,7 @@ where
                     };
                     tokio::time::sleep(*backoff).await;
                 }
-                Ok(Ok(())) => return FetchedIngest::Settled,
+                Ok(Ok(())) => return FetchedIngest::Accepted,
                 Ok(Err(error)) => {
                     debug!(?error, "fetched chunk rejected by ingress");
                     return FetchedIngest::Settled;
@@ -609,6 +624,10 @@ where
         request: &crate::wire_types::ChunkAnnouncement,
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> GossipResult<Option<UnpackedChunk>> {
+        let chunk_size = self.config.consensus.chunk_size;
+        if !crate::chunk_announce::announcement_is_possible(request, chunk_size) {
+            return Ok(None);
+        }
         let geometry = self.config.data_tree_geometry();
         let data_commitment = irys_types::data_tree::data_commitment(
             &geometry,
@@ -723,6 +742,7 @@ where
         );
 
         let proof = proof_request.data;
+        // The sender keys the proof the same way (`GossipCacheKey::ingress_proof`).
         let proof_id = proof.id();
 
         let already_seen = self.cache.seen_ingress_proof_from_any_peer(&proof_id)?;

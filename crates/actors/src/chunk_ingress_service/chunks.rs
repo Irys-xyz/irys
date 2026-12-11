@@ -10,11 +10,11 @@ use super::metrics::{
 use super::{ChunkIngressMessage, ChunkIngressSource};
 
 use irys_data_tree::{SizeError, VerifyError};
-use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::tables::{
     CachedChunksIndex, CachedDataRoots, IngressProofSubKey, IngressProofs,
 };
+use irys_database::{CacheChunkOutcome, DatabaseProvider};
 use irys_domain::{BatchEnqueueItem, StorageModule, StorageModulesReadGuard, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
@@ -316,6 +316,8 @@ async fn write_chunk_to_assigned_modules(
     let mut wrote_any = false;
     let mut paused = false;
     let mut in_flight = false;
+    let mut checked_any = false;
+    let mut skipped_any = false;
     for sm in modules {
         #[cfg(test)]
         tests::MODULE_WRITE_OBSERVER.with(|observer| {
@@ -328,18 +330,20 @@ async fn write_chunk_to_assigned_modules(
             barrier.wait().await;
         }
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
-            Ok(offsets) => offsets,
+            Ok(offsets) => {
+                checked_any = true;
+                offsets
+            }
             Err(error) => {
-                error!(
+                skipped_any = true;
+                warn!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_tree_root,
                     tx_offset = %chunk.tx_offset,
-                    "Failed to resolve writeable offsets"
+                    "Skipping storage module whose writeable offsets could not be resolved"
                 );
-                return Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::DatabaseError,
-                ));
+                continue;
             }
         };
         if writeable_offsets.is_empty() {
@@ -375,6 +379,15 @@ async fn write_chunk_to_assigned_modules(
             }
         }
     }
+    if skipped_any && !checked_any {
+        return Err(ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError,
+        ));
+    }
+    if skipped_any {
+        // Keep the writes that landed. The caller retries the skipped module.
+        return Err(AdvisoryChunkIngressError::Overloaded.into());
+    }
     if in_flight {
         // Another write already queued this placement. On the cached path
         // the body is in the chunk cache, so the caller finishes the
@@ -408,6 +421,8 @@ fn enqueue_chunk_to_assigned_modules(
     let mut queued_any = false;
     let mut paused = false;
     let mut in_flight = false;
+    let mut checked_any = false;
+    let mut skipped_any = false;
     for sm in modules {
         #[cfg(test)]
         tests::MODULE_WRITE_OBSERVER.with(|observer| {
@@ -416,18 +431,20 @@ fn enqueue_chunk_to_assigned_modules(
             }
         });
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
-            Ok(offsets) => offsets,
+            Ok(offsets) => {
+                checked_any = true;
+                offsets
+            }
             Err(error) => {
-                error!(
+                skipped_any = true;
+                warn!(
                     ?error,
                     storage_module = sm.id,
                     data_root = ?chunk.data_tree_root,
                     tx_offset = %chunk.tx_offset,
-                    "Failed to resolve writeable offsets"
+                    "Skipping storage module whose writeable offsets could not be resolved"
                 );
-                return Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::DatabaseError,
-                ));
+                continue;
             }
         };
         if writeable_offsets.is_empty() {
@@ -473,6 +490,15 @@ fn enqueue_chunk_to_assigned_modules(
                 ));
             }
         }
+    }
+    if skipped_any && !checked_any {
+        return Err(ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError,
+        ));
+    }
+    if skipped_any {
+        // Keep the enqueues that landed. The caller retries the skipped module.
+        return Err(AdvisoryChunkIngressError::Overloaded.into());
     }
     if in_flight {
         debug!(
@@ -1124,15 +1150,71 @@ impl ChunkIngressServiceInner {
         let commit_start = Instant::now();
         let commit_result = queued_write.committed().await;
         record_cache_commit_duration(commit_start.elapsed_ms());
-        if let Err(error) = commit_result {
-            error!(
-                %error,
-                data_root = %chunk.data_tree_root,
-                tx_offset = %chunk.tx_offset,
-                "Chunk cache batch failed"
-            );
-            record_flush_failure();
-            return Err(CriticalChunkIngressError::DatabaseError.into());
+        match commit_result {
+            Err(error) => {
+                error!(
+                    %error,
+                    data_root = %chunk.data_tree_root,
+                    tx_offset = %chunk.tx_offset,
+                    "Chunk cache batch failed"
+                );
+                record_flush_failure();
+                return Err(CriticalChunkIngressError::DatabaseError.into());
+            }
+            Ok(CacheChunkOutcome::DataRootGone) => {
+                // The row was present at the read and gone at the commit.
+                // Do not gossip, write a leaf, or schedule a proof.
+                match self
+                    .placement_data_size_by_commitment(data_commitment)
+                    .await
+                {
+                    Ok(Some(_data_size)) => {
+                        return self
+                            .ingest_placed_chunk(
+                                chunk,
+                                data_commitment,
+                                chunk_len,
+                                chunk_key,
+                                role,
+                                source,
+                                writes,
+                            )
+                            .await;
+                    }
+                    Ok(None)
+                        if source == ChunkIngressSource::Fetched
+                            && role == PendingDrainRole::External =>
+                    {
+                        return Err(AdvisoryChunkIngressError::Other(
+                            "fetched chunk has no local storage placement".to_string(),
+                        )
+                        .into());
+                    }
+                    Ok(None) => {
+                        return self.park_until_header(data_commitment, chunk, role).await;
+                    }
+                    Err(error)
+                        if source == ChunkIngressSource::Fetched
+                            && role == PendingDrainRole::External =>
+                    {
+                        warn!(
+                            ?error,
+                            chunk.data_commitment = %data_commitment,
+                            "Failed to read storage placements for a fetched chunk"
+                        );
+                        return Err(CriticalChunkIngressError::DatabaseError.into());
+                    }
+                    Err(error) => {
+                        warn!(
+                            ?error,
+                            chunk.data_commitment = %data_commitment,
+                            "Failed to read storage placements; parking the chunk"
+                        );
+                        return self.park_until_header(data_commitment, chunk, role).await;
+                    }
+                }
+            }
+            Ok(CacheChunkOutcome::Written | CacheChunkOutcome::Duplicate) => {}
         }
 
         record_chunk_ingested(chunk_len);
@@ -8816,5 +8898,212 @@ mod tests {
             module.get_chunk_type(&PartitionChunkOffset::from(0)),
             Some(ChunkType::Data)
         );
+    }
+
+    #[tokio::test]
+    async fn module_index_failure_does_not_block_a_healthy_module() -> eyre::Result<()> {
+        use irys_types::PartitionChunkOffset;
+
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_failed_module_index")
+            .build();
+        let healthy_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_healthy_module_index")
+            .build();
+        let chunk = five_byte_chunk(1);
+        let failed = indexed_module(&five_byte_config(failed_tmp.path(), None), &[&chunk]);
+        let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+
+        let result = write_chunk_to_assigned_modules(
+            &[Arc::clone(&failed), Arc::clone(&healthy)],
+            &chunk,
+            true,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::Overloaded
+            ))
+        ));
+        healthy.force_sync_pending_chunks()?;
+        assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        assert!(matches!(
+            write_chunk_to_assigned_modules(&[failed], &chunk, true).await,
+            Err(ChunkIngressError::Critical(
+                CriticalChunkIngressError::DatabaseError
+            ))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enqueue_skips_a_failed_module_index_and_queues_on_a_healthy_module() -> eyre::Result<()>
+    {
+        use irys_types::PartitionChunkOffset;
+
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_enqueue_failed_module_index")
+            .build();
+        let healthy_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_enqueue_healthy_module_index")
+            .build();
+        let chunk = five_byte_chunk(1);
+        let failed = indexed_module(&five_byte_config(failed_tmp.path(), None), &[&chunk]);
+        let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+
+        let result =
+            enqueue_chunk_to_assigned_modules(&[failed, Arc::clone(&healthy)], &chunk, true);
+
+        assert!(matches!(
+            result,
+            Err(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::Overloaded
+            ))
+        ));
+        assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingress_retries_a_skipped_module_after_writing_a_healthy_module() -> eyre::Result<()> {
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-partial-module-lookup")
+            .build();
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-partial-module-lookup-failed")
+            .build();
+        let chunk = valid_single_chunk(vec![8_u8; 32]);
+        let (mut inner, _receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
+        let (failed_inner, _receivers) = test_ingress_inner(&failed_tmp, 8, 8);
+        let failed = indexed_module(&failed_inner.config, &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
+                failed,
+                Arc::clone(&healthy),
+            ])));
+
+        let result = inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::Overloaded
+            ))
+        ));
+        healthy.force_sync_pending_chunks()?;
+        assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![healthy])));
+        inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("a settled module write remains successful");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunk_whose_cache_root_is_pruned_before_write_parks_without_side_effects() {
+        use irys_database::tables::CachedDataRoots;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-pruned-before-write")
+            .build();
+        let (mut inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![6_u8; 32]);
+        let geometry = inner.config.data_tree_geometry();
+        let commitment = chunk.data_commitment(&geometry);
+        let tx_offset = chunk.tx_offset;
+        insert_cached_data_root(&inner.irys_db, chunk.data_tree_root.0, chunk.data_size);
+
+        let db = inner.irys_db.clone();
+        let prune_key = commitment;
+        let writer_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_ran_flag = Arc::clone(&writer_ran);
+        inner.chunk_data_writer =
+            super::super::chunk_data_writer::ChunkDataWriter::spawn_with_before_write_for_test(
+                inner.irys_db.clone(),
+                inner.config.irys_signer().address(),
+                geometry,
+                8,
+                &tokio::runtime::Handle::current(),
+                Arc::new(move || {
+                    writer_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    db.update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(prune_key, None)?;
+                        Ok(())
+                    })
+                    .expect("prune cached data root before writer transaction");
+                }),
+            );
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("a sent chunk whose cache row disappeared should park");
+        assert!(
+            writer_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the cache write must run and observe the pruned row"
+        );
+
+        let pending = inner.pending_chunks.read().await;
+        assert!(
+            pending
+                .get(&commitment)
+                .and_then(|chunks| chunks.peek(&tx_offset))
+                .is_some(),
+            "the body remains recoverable when its header arrives again"
+        );
+        drop(pending);
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "an uncommitted body must not be gossiped"
+        );
+        let address = inner.config.irys_signer().address();
+        inner
+            .irys_db
+            .view_cache_eyre(|tx| {
+                assert!(
+                    irys_database::cached_chunk_by_chunk_offset(tx, commitment, tx_offset)?
+                        .is_none()
+                );
+                assert!(
+                    irys_database::cached_ingress_chunk_root(
+                        tx.inner(),
+                        commitment,
+                        address,
+                        tx_offset
+                    )?
+                    .is_none(),
+                    "the writer must not persist a leaf for a pruned commitment"
+                );
+                Ok(())
+            })
+            .expect("read cache");
     }
 }

@@ -1175,14 +1175,29 @@ pub fn gossip_ingress_proof(
     db: &DatabaseProvider,
     config: &Config,
 ) {
-    // Validate anchor freshness prior to broadcast
+    // Validate anchor freshness prior to broadcast. The store check accepts an
+    // anchor the current tip can see. The next block's minimum is one higher,
+    // so a proof at that floor must not leave this node.
     match ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
         block_tree_guard,
         db,
         config,
         ingress_proof,
     ) {
-        Ok(_) => {
+        Ok(anchor_height) => {
+            let live_tip = block_tree_guard.latest_canonical_block_height();
+            let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
+            let includable = live_tip.is_some_and(|live_tip| {
+                next_block_can_include_anchor(live_tip, anchor_height, expiry)
+            });
+            if !includable {
+                warn!(
+                    proof.anchor_height = anchor_height,
+                    proof.live_tip = ?live_tip,
+                    "Ingress proof anchor is not includable by the next block (not gossiped)"
+                );
+                return;
+            }
             let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
             if let Err(e) = gossip_sender.send_traced(msg) {
                 tracing::error!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Failed to gossip regenerated ingress proof: {e}");
@@ -1193,6 +1208,16 @@ pub fn gossip_ingress_proof(
             warn!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
         }
     }
+}
+
+/// The block after `live_tip` includes `anchor_height` when
+/// `live_tip + 1 <= anchor_height + expiry_depth`.
+pub(crate) fn next_block_can_include_anchor(
+    live_tip: u64,
+    anchor_height: u64,
+    expiry_depth: u64,
+) -> bool {
+    live_tip.saturating_add(1) <= anchor_height.saturating_add(expiry_depth)
 }
 
 /// Loads the exact gap-free compact leaf sequence for a confirmed commitment.
@@ -1245,6 +1270,13 @@ fn cached_data_size(
 #[cfg(test)]
 mod generation_state_tests {
     use super::*;
+
+    #[test]
+    fn next_block_rejects_an_anchor_the_current_tip_still_accepts() {
+        assert!(!next_block_can_include_anchor(10, 7, 3));
+        assert!(next_block_can_include_anchor(10, 8, 3));
+        assert!(next_block_can_include_anchor(10, 10, 3));
+    }
 
     #[test]
     fn root_check_lease_keeps_an_arrival_after_the_last_pending_check() {

@@ -20,8 +20,8 @@ use irys_domain::{
     WriteDataChunkError,
 };
 use irys_types::{
-    DataLedger, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset, SendTraced as _,
-    UnpackedChunk, hardfork_config::DataLedgerLookup,
+    DataLedger, DataTreeRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+    SendTraced as _, TxChunkOffset, UnpackedChunk, hardfork_config::DataLedgerLookup,
 };
 use nodit::interval::ii;
 use std::{
@@ -193,6 +193,10 @@ pub struct ChunkRequest {
     /// slot sweep must not release that slot again. Only meaningful while the
     /// state is `Requested`; a new dispatch clears it.
     pub body_in_ingress: bool,
+    /// Placement captured immediately before this request was dispatched.
+    /// A response is checked against this snapshot, while the live placement
+    /// is read only to decide whether a reorg moved it.
+    pub(super) expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
 }
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
@@ -1294,6 +1298,7 @@ impl ChunkOrchestrator {
             ready_since: now,
             local_cache_miss: false,
             body_in_ingress: false,
+            expected_placement: None,
         });
         if at_front {
             self.ready_offsets.push_front(chunk_offset);
@@ -2136,6 +2141,38 @@ impl ChunkOrchestrator {
             )
         };
 
+        let expected_placement = match irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
+            self.storage_module
+                .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
+        }) {
+            Ok(placements) => placements.into_iter().next().flatten().map(
+                |(_commitment, data_tree_root, tx_offset, data_size)| {
+                    (data_tree_root, tx_offset, data_size)
+                },
+            ),
+            Err(error) if !use_ledger_offset => {
+                warn!(
+                    chunk.offset = %chunk_offset,
+                    peer.address = %peer_addr,
+                    %error,
+                    "failed to capture placement for proof-signer fetch; excluding peer"
+                );
+                request.excluded.insert(peer_addr);
+                self.ready_offsets.push_back(chunk_offset);
+                return DispatchStart::Skip;
+            }
+            Err(error) => {
+                warn!(
+                    chunk.offset = %chunk_offset,
+                    peer.address = %peer_addr,
+                    %error,
+                    "failed to capture placement for assignee fetch; deferring request"
+                );
+                self.ready_offsets.push_back(chunk_offset);
+                return DispatchStart::Stop;
+            }
+        };
+
         // Dual addressing:
         // - Assignees → ledger-offset (existing)
         // - Ingress-proof signers (may lack SM) → data_root + tx_offset
@@ -2154,14 +2191,24 @@ impl ChunkOrchestrator {
                 LedgerChunkOffset::from(start_ledger_offset + u64::from(chunk_offset));
             FetchMode::LedgerOffset(ledger_chunk_offset)
         } else {
-            // The placement's commitment names the request, so the peer serves
-            // the chunk of this commitment and not another size of the root.
-            match irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-                self.storage_module
-                    .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
-                    .map(|span| span.into_iter().next().flatten())
-            }) {
-                Ok(Some((data_commitment, _, tx_offset, _))) => {
+            // The placement captured at dispatch names the request, so the
+            // peer serves this commitment and not another size of the root.
+            let Ok(geometry) = self.config.consensus_config().data_tree_geometry() else {
+                warn!(
+                    chunk.offset = %chunk_offset,
+                    "configured data tree geometry is invalid"
+                );
+                request.excluded.insert(peer_addr);
+                self.ready_offsets.push_back(chunk_offset);
+                return DispatchStart::Skip;
+            };
+            match expected_placement {
+                Some((data_tree_root, tx_offset, data_size)) => {
+                    let data_commitment = irys_types::data_tree::data_commitment(
+                        &geometry,
+                        data_tree_root,
+                        data_size,
+                    );
                     let signer_covers_chunk = self
                         .db
                         .view_cache_eyre(|tx| {
@@ -2206,22 +2253,11 @@ impl ChunkOrchestrator {
                         tx_offset,
                     }
                 }
-                Ok(None) => {
+                None => {
                     tracing::trace!(
                         "data_sync_probe no_data_root_for_proof_peer offset={} peer={}",
                         chunk_offset,
                         peer_addr
-                    );
-                    request.excluded.insert(peer_addr);
-                    self.ready_offsets.push_back(chunk_offset);
-                    return DispatchStart::Skip;
-                }
-                Err(e) => {
-                    warn!(
-                        chunk.offset = %chunk_offset,
-                        peer.address = %peer_addr,
-                        error = %e,
-                        "failed to resolve data_root for proof-signer fetch; excluding peer"
                     );
                     request.excluded.insert(peer_addr);
                     self.ready_offsets.push_back(chunk_offset);
@@ -2250,6 +2286,7 @@ impl ChunkOrchestrator {
         metrics::record_data_sync_attempt(self.ledger_id, attempt_kind);
         request.request_state = ChunkRequestState::Requested(peer_addr, start_instant);
         request.body_in_ingress = false;
+        request.expected_placement = expected_placement;
 
         let chunk_fetcher = self.chunk_fetcher.clone();
         let tx = self.service_senders.data_sync.clone();

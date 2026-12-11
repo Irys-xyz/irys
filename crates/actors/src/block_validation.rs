@@ -204,6 +204,11 @@ pub enum PreValidationError {
     /// signature cannot tell `ledger_id = None` from `Some(0)`.
     #[error("PoA carries a tx_path or data_path but no ledger_id")]
     PoALedgerIdMissing,
+    /// A PoA carries `tx_path` and `data_path` both non-empty, or neither.
+    /// PoA validation checks the paths of a data PoA only, so a path on any
+    /// other PoA would be unchecked bytes in the signed header.
+    #[error("PoA must carry tx_path and data_path both non-empty, or neither")]
+    PoAPathsNotCanonical,
     #[error(
         "PoA chunk length {got} exceeds packing limit {limit} (configured chunk size {chunk_size})"
     )]
@@ -700,6 +705,7 @@ impl PreValidationError {
             | Self::PoAChunkHashMismatch { .. }
             | Self::PoAChunkMissing
             | Self::PoALedgerIdMissing
+            | Self::PoAPathsNotCanonical
             | Self::PoAChunkTooLong { .. }
             | Self::PoAChunkTooShort { .. }
             | Self::PoAChunkPaddingNotZero { .. }
@@ -789,6 +795,7 @@ impl PreValidationError {
             Self::PoAChunkHashMismatch { .. } => "poa_chunk_hash_mismatch",
             Self::PoAChunkMissing => "poa_chunk_missing",
             Self::PoALedgerIdMissing => "poa_ledger_id_missing",
+            Self::PoAPathsNotCanonical => "poa_paths_not_canonical",
             Self::PoAChunkTooLong { .. } => "poa_chunk_too_long",
             Self::PoAChunkTooShort { .. } => "poa_chunk_too_short",
             Self::PoAChunkPaddingNotZero { .. } => "poa_chunk_padding_not_zero",
@@ -1654,27 +1661,23 @@ impl ValidationError {
     }
 }
 
-/// Require the canonical encoding of the header fields.
+/// Require the canonical form of the header fields.
 ///
-/// The block signature covers the RLP encoding of the header, and an absent
-/// `Option` field can share its encoding with a zero value. A header therefore
-/// has one canonical form:
-/// - a PoA with `tx_path` or `data_path` has `ledger_id = Some(_)`
-///   (a data PoA has all three; the producer takes `ledger_id` from the partition
-///   assignment in the parent epoch snapshot, and drops a solution whose partition
-///   has no data ledger there);
+/// The block signature covers the RLP encoding of the header. An absent
+/// `Option` field can share its encoding with a zero value, and a field that
+/// validation does not read would be unchecked bytes. A header therefore has
+/// one canonical form:
+/// - the PoA fields are canonical (see [`poa_fields_are_canonical`]);
 /// - `vdf_difficulty` is not `Some(0)` when `next_vdf_difficulty` is set;
 /// - the Publish ledger has `expires = None` (see `validate_term_ledger_expiry`).
 /// - only the Publish ledger may carry ingress proofs or a required proof count.
 ///
-/// Cheap and independent of chain state, so it runs before any signature work.
+/// Cheap and independent of chain state, so it runs first in `prevalidate_block`,
+/// before any signature work.
 pub fn block_header_fields_are_canonical(
     block: &IrysBlockHeader,
 ) -> Result<(), PreValidationError> {
-    let poa = &block.poa;
-    if (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none() {
-        return Err(PreValidationError::PoALedgerIdMissing);
-    }
+    poa_fields_are_canonical(&block.poa)?;
     if block.vdf_limiter_info.vdf_difficulty == Some(0)
         && block.vdf_limiter_info.next_vdf_difficulty.is_some()
     {
@@ -1699,6 +1702,33 @@ pub fn block_header_fields_are_canonical(
         }
     }
     Ok(())
+}
+
+/// Require the canonical form of the PoA fields.
+///
+/// - A PoA with `tx_path` or `data_path` has `ledger_id = Some(_)`. The header
+///   signature cannot tell `ledger_id = None` from `Some(0)`: with
+///   `#[rlp(trailing)]`, both encode as an empty string when a path follows.
+///   The producer takes `ledger_id` from the partition assignment in the parent
+///   epoch snapshot, and drops a solution whose partition has no data ledger there.
+/// - `tx_path` and `data_path` are both present and non-empty (a data PoA), or
+///   both absent (a capacity PoA, with or without `ledger_id`). `poa_is_valid`
+///   checks the paths only when it reads a data PoA ([`PoaData::is_data_poa`]),
+///   and checks any other PoA against entropy alone. So a path on a capacity
+///   PoA would be unchecked bytes in the signed header.
+///
+/// The producer applies the same rule before it signs.
+pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError> {
+    if (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none() {
+        return Err(PreValidationError::PoALedgerIdMissing);
+    }
+    match (&poa.tx_path, &poa.data_path) {
+        (None, None) => Ok(()),
+        (Some(tx_path), Some(data_path)) if !tx_path.0.is_empty() && !data_path.0.is_empty() => {
+            Ok(())
+        }
+        _ => Err(PreValidationError::PoAPathsNotCanonical),
+    }
 }
 
 /// Reject step counts that would underflow [`VDFLimiterInfo::first_step_number`].
@@ -5245,6 +5275,17 @@ pub fn poa_is_valid(
     if let (Some(data_path), Some(tx_path), Some(ledger_id)) =
         (poa.data_path.clone(), poa.tx_path.clone(), poa.ledger_id)
     {
+        // The solution hash covers every packed byte, so a short data chunk is
+        // invalid for every target. Reject it before the owning-header lookup,
+        // or a missing local header would turn a peer fault into a node fault.
+        let chunk_len = config.chunk_size as usize;
+        if poa_chunk.len() < chunk_len {
+            return Err(PreValidationError::PoAChunkTooShort {
+                expected: chunk_len,
+                got: poa_chunk.len(),
+            });
+        }
+
         // partition data -> ledger data
         let partition_assignment = epoch_snapshot
             .get_data_partition_assignment(poa.partition_hash)
@@ -5384,13 +5425,6 @@ pub fn poa_is_valid(
         // fixed: the chunk is exactly `chunk_size`, and the unpacked bytes after
         // a short last chunk's data are the zeros honest packing leaves.
         reject_poa_chunk_longer_than(&poa_chunk, config.chunk_size, entropy_chunk.len())?;
-        let chunk_len = config.chunk_size as usize;
-        if poa_chunk.len() < chunk_len {
-            return Err(PreValidationError::PoAChunkTooShort {
-                expected: chunk_len,
-                got: poa_chunk.len(),
-            });
-        }
         xor_vec_u8_arrays_in_place(&mut poa_chunk, &entropy_chunk);
 
         let span = usize::try_from(chunk_length).map_err(out_of_chunk)?;
@@ -11271,6 +11305,35 @@ mod tests {
         }
     }
 
+    /// A short data chunk is invalid for every target. It is rejected before
+    /// the owning header is read, so a missing header cannot make it a node
+    /// fault.
+    #[tokio::test]
+    async fn poa_rejects_a_short_chunk_before_the_header_fetch() {
+        use irys_database::tables::IrysBlockHeaders;
+        use reth_db::transaction::DbTxMut as _;
+
+        let (_tmp, _cache_tmp, context, built, mut tail) = tail_chunk_poa().await;
+        context
+            .block_index
+            .db()
+            .update_eyre(|tx| {
+                tx.delete::<IrysBlockHeaders>(H256::zero(), None)?;
+                Ok(())
+            })
+            .expect("delete the owning header");
+        let chunk = tail.poa.chunk.as_mut().expect("packed chunk");
+        chunk.0.truncate(8);
+
+        match validate_indexed_poa(&context, &built, &tail) {
+            Err(err @ PreValidationError::PoAChunkTooShort { expected, got }) => {
+                assert_eq!((expected, got), (32, 8));
+                assert!(!err.is_node_fault());
+            }
+            other => panic!("expected PoAChunkTooShort, got {other:?}"),
+        }
+    }
+
     /// Entropy is built from whole 32-byte hashes, so a chunk size that is not
     /// a multiple of 32 yields a shorter entropy chunk. Validation must reject
     /// the PoA, not panic on a data span longer than the chunk.
@@ -13889,6 +13952,108 @@ mod canonical_header_field_tests {
             block_header_fields_are_canonical(&only_tx_path),
             Err(PreValidationError::PoALedgerIdMissing)
         );
+    }
+
+    /// `Base64` encodes as an RLP list, so an absent `Option<Base64>` PoA field
+    /// (`0x80`) and an empty one have different signing bytes, even when a
+    /// later field is set. With a byte-string encoding they would share the
+    /// block hash, and validation reads the two forms differently.
+    #[test]
+    fn absent_and_empty_base64_poa_fields_have_different_signing_bytes() {
+        let honest = data_poa_header();
+
+        let mut absent_tx_path = honest.clone();
+        absent_tx_path.poa.tx_path = None;
+        let mut empty_tx_path = honest.clone();
+        empty_tx_path.poa.tx_path = Some(Base64(vec![]));
+        assert_ne!(
+            signing_bytes(&absent_tx_path),
+            signing_bytes(&empty_tx_path)
+        );
+
+        let mut absent_chunk = honest.clone();
+        absent_chunk.poa.chunk = None;
+        let mut empty_chunk = honest;
+        empty_chunk.poa.chunk = Some(Base64(vec![]));
+        assert_ne!(signing_bytes(&absent_chunk), signing_bytes(&empty_chunk));
+    }
+
+    /// Data PoA from `data_poa_header` with the given paths.
+    fn header_with_paths(tx_path: Option<Vec<u8>>, data_path: Option<Vec<u8>>) -> IrysBlockHeader {
+        let mut header = data_poa_header();
+        header.poa.tx_path = tx_path.map(Base64);
+        header.poa.data_path = data_path.map(Base64);
+        header
+    }
+
+    /// A mixed pair is not a data PoA, so `poa_is_valid` checks it against
+    /// entropy and never reads the path bytes.
+    #[test]
+    fn capacity_poa_with_a_path_is_rejected() {
+        let header = header_with_paths(None, Some(vec![0xAB; 1024]));
+        assert!(!header.poa.is_data_poa());
+        assert_eq!(
+            block_header_fields_are_canonical(&header),
+            Err(PreValidationError::PoAPathsNotCanonical)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::only_tx_path(Some(vec![1, 2, 3]), None)]
+    #[case::only_data_path(None, Some(vec![4, 5, 6]))]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]))]
+    #[case::empty_data_path(Some(vec![1, 2, 3]), Some(vec![]))]
+    #[case::both_paths_empty(Some(vec![]), Some(vec![]))]
+    #[case::only_empty_tx_path(Some(vec![]), None)]
+    #[case::only_empty_data_path(None, Some(vec![]))]
+    fn poa_paths_must_be_both_non_empty_or_both_absent(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+    ) {
+        assert_eq!(
+            block_header_fields_are_canonical(&header_with_paths(tx_path, data_path)),
+            Err(PreValidationError::PoAPathsNotCanonical)
+        );
+    }
+
+    /// The rule runs first in `prevalidate_block`, before any signature or PoA work.
+    #[rstest::rstest]
+    #[case::only_data_path(None, Some(vec![4, 5, 6]))]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]))]
+    #[tokio::test]
+    async fn prevalidate_block_rejects_non_canonical_poa_paths(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+    ) {
+        let block = header_with_paths(tx_path, data_path);
+        let sealed_block =
+            SealedBlock::new_unchecked(Arc::new(block), BlockTransactions::default());
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("a non-canonical PoA must be rejected");
+        assert_eq!(error, PreValidationError::PoAPathsNotCanonical);
+        assert_eq!(error.classify(), ErrorClass::Consensus);
+        assert_eq!(error.metric_reason(), "poa_paths_not_canonical");
     }
 
     #[test]
