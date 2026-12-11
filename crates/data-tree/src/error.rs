@@ -217,3 +217,54 @@ pub enum VerifyError {
     #[error("commitment does not match")]
     CommitmentMismatch,
 }
+
+/// A noted-tree build, proof request, or proof check failed (spec §13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NotedError {
+    /// A leaf size must be positive.
+    #[error("noted leaf {leaf_index} has size 0")]
+    ZeroSizeLeaf {
+        /// Index of the rejected leaf.
+        leaf_index: usize,
+    },
+    /// The cumulative exclusive end does not fit in `u64`.
+    #[error("noted leaf {leaf_index} end overflows u64")]
+    OffsetOverflow {
+        /// Index of the leaf whose end overflowed.
+        leaf_index: usize,
+    },
+    /// The leaf count does not fit in the count root's `u32` field.
+    #[error("noted leaf count {leaf_count} does not fit in u32")]
+    LeafCountOutOfRange {
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
+    /// The leaf index and count do not identify a leaf.
+    #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
+    LeafIndexOutOfRange {
+        /// Rejected leaf index.
+        leaf_index: usize,
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
+    /// The proof is not exactly one 40-byte leaf step and one 40-byte step per level.
+    #[error("noted proof length {actual} does not match {expected}")]
+    InvalidProofLength {
+        /// Byte length required by `(leaf_index, leaf_count)`.
+        expected: usize,
+        /// Supplied byte length.
+        actual: usize,
+    },
+    /// The leaf end is 0, or its derived start is not below its end.
+    #[error("noted leaf range is not positive")]
+    InvalidLeafNote,
+    /// A pivot for a current right child is not positive and strictly decreasing.
+    #[error("noted right-child pivot is not valid")]
+    InvalidRightPivot,
+    /// A pivot for a current left child does not start at the leaf end and increase.
+    #[error("noted left-child pivot is not valid")]
+    InvalidLeftPivot,
+    /// The proof does not open the supplied root.
+    #[error("noted root does not match")]
+    RootMismatch,
+}

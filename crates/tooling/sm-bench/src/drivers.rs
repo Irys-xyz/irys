@@ -712,11 +712,12 @@ fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
     let mut header = DataTransactionHeader::default();
     header.data_tree_root = DataTreeRoot(root);
     header.data_size = data_size;
-    header.prefix_hash = H256::zero();
-    let path_hash = keyed(b"tx-path", u64::from(start));
-    let mut tx_path = Vec::with_capacity(64);
-    tx_path.extend_from_slice(&path_hash.0);
-    tx_path.extend_from_slice(&path_hash.0);
+    let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+        header.ledger_id,
+        std::slice::from_ref(&header),
+    )
+    .expect("the bench transaction has a positive size");
+    let tx_path = proofs[0].proof.clone();
     let end = start + chunks - 1;
     let range = LedgerChunkRange(ledger_chunk_offset_ii!(u64::from(start), u64::from(end)));
     BuiltTx {

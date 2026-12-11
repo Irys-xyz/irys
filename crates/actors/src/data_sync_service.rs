@@ -2827,8 +2827,11 @@ mod ingress_proof_peer_tests {
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
@@ -3117,7 +3120,11 @@ mod write_outcome_tests {
         let tx = signer
             .create_transaction(vec![0xcd; chunk_size as usize], H256::zero())
             .expect("tx");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
@@ -3399,8 +3406,11 @@ mod peer_chunk_validation_tests {
             .expect("tx");
         let good = tx.data_chunks().expect("chunk").remove(0);
         let offset = PartitionChunkOffset::from(0_u32);
-        let (_root, proofs) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
@@ -3560,11 +3570,15 @@ mod peer_chunk_validation_tests {
             .expect("foreign tx");
         let foreign_tx = signer.sign_transaction(foreign_tx).expect("sign foreign");
         let (_root, local_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            local_tx.header.ledger_id,
             std::slice::from_ref(&local_tx.header),
-        );
+        )
+        .unwrap();
         let (_root, foreign_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            foreign_tx.header.ledger_id,
             std::slice::from_ref(&foreign_tx.header),
-        );
+        )
+        .unwrap();
         sm.index_transaction_data(
             &local_tx.header,
             &local_proofs[0].proof,
@@ -3707,8 +3721,10 @@ mod peer_chunk_validation_tests {
         let mut placed_header = delivered_tx.header.clone();
         placed_header.data_size = 3 * chunk_size;
         let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            placed_header.ledger_id,
             std::slice::from_ref(&placed_header),
-        );
+        )
+        .unwrap();
         sm.index_transaction_data(
             &placed_header,
             &placed_proofs[0].proof,
@@ -3847,8 +3863,10 @@ mod peer_chunk_validation_tests {
         let chunk = tx.data_chunks().expect("chunk").remove(0);
         if index {
             let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+                tx.header.ledger_id,
                 std::slice::from_ref(&tx.header),
-            );
+            )
+            .unwrap();
             sm.index_transaction_data(
                 &tx.header,
                 &proofs[0].proof,
@@ -4484,8 +4502,11 @@ mod residual_scan_tests {
             .create_transaction(data, H256::zero())
             .expect("transaction");
         let tx = signer.sign_transaction(tx).expect("signed transaction");
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,

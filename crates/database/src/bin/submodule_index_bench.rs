@@ -25,8 +25,8 @@ use irys_database::submodule::{
     RocksTuning, SubmoduleIndex, SubmoduleStore as _, encode_offset_meta,
 };
 use irys_types::{
-    DataCommitment, DataTreeRoot, DbSyncMode, H256, PartitionChunkOffset, RelativeChunkOffset,
-    TERABYTE,
+    DataCommitment, DataTransactionHeader, DataTreeRoot, DbSyncMode, H256, PartitionChunkOffset,
+    RelativeChunkOffset, TERABYTE, data_tree::Geometry,
 };
 use reth_db::mdbx::DatabaseArguments;
 
@@ -37,12 +37,11 @@ const MAX_DATA_TX_CHUNKS: u64 = 20_971_520;
 /// Mainnet max data transactions in one block. Sizes the tx-path proof.
 const MAX_DATA_TXS_PER_BLOCK: u64 = 100;
 const CHUNK_SIZE: u64 = 256 * 1024;
-/// Hash width. Tx proofs (v1 tree) also use 32-byte notes; data proofs
-/// (data tree v2) are hashes only.
+/// Hash width. Data proofs contain hashes only.
 const HASH_SIZE: usize = 32;
-const NOTE_SIZE: usize = 32;
-const BRANCH_SIZE: usize = HASH_SIZE * 2 + NOTE_SIZE;
-const LEAF_SIZE: usize = HASH_SIZE + NOTE_SIZE;
+/// A noted transaction-path step is one hash and one 8-byte note.
+const NOTE_SIZE: usize = 8;
+const NOTED_STEP_SIZE: usize = HASH_SIZE + NOTE_SIZE;
 /// Raw proof bytes above this need `IRYS_INDEX_BENCH_LARGE=1`.
 const LARGE_RAW_BYTES: u64 = 8 << 30;
 /// Filled run past a typical HDD cache. 4096-byte paths, about 4 GiB raw.
@@ -70,7 +69,7 @@ const fn pairing_layers(mut n: u64) -> usize {
 }
 
 const fn proof_bytes(layers: usize) -> usize {
-    layers * BRANCH_SIZE + LEAF_SIZE
+    (layers + 1) * NOTED_STEP_SIZE
 }
 
 /// Siblings in the deepest data chunk proof of a max-size transaction: 25.
@@ -446,14 +445,8 @@ fn run_index_span(args: &Args) -> eyre::Result<()> {
         store.update(|tx| {
             let hash = hash_at(1);
             let root = hash_at(0x1000_0000);
-            tx.add_tx_leaf_binding(
-                hash,
-                &TxLeafBinding {
-                    data_root: root,
-                    prefix_hash: H256::zero(),
-                    data_commitment: DataCommitment(root),
-                },
-            )?;
+            let binding = synthetic_binding(hash, root, u64::from(args.chunks) * CHUNK_SIZE);
+            tx.add_tx_leaf_binding(hash, &binding, &Geometry::MAINNET)?;
             tx.add_tx_path_hash_to_offset_range(PartitionChunkOffset::from(0), end, Some(hash))
         })
     })?;
@@ -519,14 +512,8 @@ fn write_offset_rows(store: &SubmoduleIndex, chunks: u32, batch: u32) -> eyre::R
         store.update(|tx| {
             for raw in offset..end {
                 let hash = hash_at(u64::from(raw).saturating_add(1));
-                tx.add_tx_leaf_binding(
-                    hash,
-                    &TxLeafBinding {
-                        data_root: hash,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(hash),
-                    },
-                )?;
+                let binding = synthetic_binding(hash, hash, CHUNK_SIZE);
+                tx.add_tx_leaf_binding(hash, &binding, &Geometry::MAINNET)?;
                 tx.set_path_hashes_by_offset(
                     PartitionChunkOffset::from(raw),
                     ChunkPathHashes {
@@ -744,6 +731,8 @@ struct IndexTx {
     tx_path: Vec<u8>,
     start_offset: RelativeChunkOffset,
     data_size: u64,
+    binding: TxLeafBinding,
+    data_commitment: DataCommitment,
 }
 
 fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> eyre::Result<()> {
@@ -763,31 +752,31 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
             let count = place.stored;
             let start = PartitionChunkOffset::from(place.start);
             let end = PartitionChunkOffset::from(place.start + count - 1);
+            let tx_hash = hash_at(u64::from(place.start));
+            let data_root = hash_at(u64::from(place.start) + 0x1000_0000);
+            let data_size = place.leaves.saturating_mul(CHUNK_SIZE);
+            let binding = synthetic_binding(tx_hash, data_root, data_size);
+            let data_commitment = binding.data_commitment(&Geometry::MAINNET);
             group.push(IndexTx {
                 start,
                 end,
-                tx_hash: hash_at(u64::from(place.start)),
-                data_root: hash_at(u64::from(place.start) + 0x1000_0000),
-                tx_path: tx_path_bytes(args, place.start),
+                tx_hash,
+                data_root,
+                tx_path: tx_path_bytes(args, place.start, &binding),
                 start_offset: RelativeChunkOffset(i32::try_from(place.start)?),
-                data_size: place.leaves.saturating_mul(CHUNK_SIZE),
+                data_size,
+                binding,
+                data_commitment,
             });
             offset += count;
         }
         store.update(|tx| {
             for piece in group {
                 tx.add_full_tx_path(piece.tx_hash, piece.tx_path)?;
-                tx.add_tx_leaf_binding(
-                    piece.tx_hash,
-                    &TxLeafBinding {
-                        data_root: piece.data_root,
-                        prefix_hash: H256::zero(),
-                        data_commitment: DataCommitment(piece.data_root),
-                    },
-                )?;
+                tx.add_tx_leaf_binding(piece.tx_hash, &piece.binding, &Geometry::MAINNET)?;
                 tx.add_tx_path_hash_to_offset_range(piece.start, piece.end, Some(piece.tx_hash))?;
                 tx.add_data_root_info(
-                    DataCommitment(piece.data_root),
+                    piece.data_commitment,
                     &DataRootInfo {
                         start_offset: piece.start_offset,
                         data_size: piece.data_size,
@@ -797,7 +786,7 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
                 tx.add_pending_body_migration(
                     piece.start,
                     &PendingBodyMigration {
-                        data_commitment: DataCommitment(piece.data_root),
+                        data_commitment: piece.data_commitment,
                         data_tree_root: DataTreeRoot(piece.data_root),
                         data_size: piece.data_size,
                         start_offset: piece.start_offset,
@@ -1179,7 +1168,12 @@ fn rmw_root_sample(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<
         data_size: indexed_data_size(args, 1).saturating_add(u64::from(i) + 1),
         data_tree_root: DataTreeRoot(root),
     };
-    store.update(|tx| tx.add_data_root_info(DataCommitment(root), &info))?;
+    let data_commitment = irys_types::data_tree::data_commitment(
+        &Geometry::MAINNET,
+        DataTreeRoot(root),
+        info.data_size,
+    );
+    store.update(|tx| tx.add_data_root_info(data_commitment, &info))?;
     Ok(RmwRoot::Wrote)
 }
 
@@ -1972,10 +1966,7 @@ fn data_path_bytes(args: &Args, offset: u32) -> Vec<u8> {
     )
 }
 
-fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
-    if !args.workload.is_tree() {
-        return fill(args.path_bytes, u64::from(tx_start));
-    }
+fn tx_path_bytes(args: &Args, tx_start: u32, binding: &TxLeafBinding) -> Vec<u8> {
     let leaf_end = if args.workload.is_worst() {
         let ordinal = u64::from(tx_start) / MAX_DATA_TX_CHUNKS;
         ordinal
@@ -1987,30 +1978,33 @@ fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
             .saturating_add(1)
             .saturating_mul(CHUNK_SIZE)
     };
-    shaped_proof(
-        TX_PROOF_LAYERS,
-        leaf_end,
-        u64::from(tx_start).wrapping_add(0x4000_0000),
-    )
+    let mut proof = if args.workload.is_tree() {
+        shaped_proof(
+            TX_PROOF_LAYERS,
+            leaf_end,
+            u64::from(tx_start).wrapping_add(0x4000_0000),
+        )
+    } else {
+        let length = args.path_bytes.div_ceil(NOTED_STEP_SIZE) * NOTED_STEP_SIZE;
+        fill(length, u64::from(tx_start))
+    };
+    proof[..HASH_SIZE].copy_from_slice(binding.tx_root_leaf().as_bytes());
+    proof
 }
 
-/// Root-to-leaf. A note is 24 zero bytes and a big-endian offset, the layout
-/// `to_note_vec` writes. Ids are not hashes; they only have to be incompressible.
+/// Leaf-to-root noted proof. IDs are not hashes. They only need to resist compression.
 fn shaped_proof(layers: usize, leaf_end: u64, seed: u64) -> Vec<u8> {
     let mut out = vec![0_u8; proof_bytes(layers)];
     let mut state = mix_seed(seed);
-    for level in 0..layers {
-        let at = level * BRANCH_SIZE;
-        fill_span(&mut out[at..at + HASH_SIZE], &mut state);
-        fill_span(&mut out[at + HASH_SIZE..at + HASH_SIZE * 2], &mut state);
-        write_note(
-            &mut out[at + HASH_SIZE * 2..at + BRANCH_SIZE],
-            branch_pivot(leaf_end, level, layers),
-        );
+    for (level, step) in out.chunks_exact_mut(NOTED_STEP_SIZE).enumerate() {
+        fill_span(&mut step[..HASH_SIZE], &mut state);
+        let note = if level == 0 {
+            leaf_end
+        } else {
+            branch_pivot(leaf_end, level - 1, layers)
+        };
+        write_note(&mut step[HASH_SIZE..], note);
     }
-    let leaf = layers * BRANCH_SIZE;
-    fill_span(&mut out[leaf..leaf + HASH_SIZE], &mut state);
-    write_note(&mut out[leaf + HASH_SIZE..leaf + LEAF_SIZE], leaf_end);
     out
 }
 
@@ -2127,6 +2121,14 @@ fn hash_at(n: u64) -> H256 {
     raw[..8].copy_from_slice(&n.to_be_bytes());
     raw[8..16].copy_from_slice(&n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
     H256(raw)
+}
+
+fn synthetic_binding(tx_id: H256, data_tree_root: H256, data_size: u64) -> TxLeafBinding {
+    let mut header = DataTransactionHeader::default();
+    header.id = tx_id;
+    header.data_tree_root = DataTreeRoot(data_tree_root);
+    header.data_size = data_size;
+    TxLeafBinding::from_header(0, &header)
 }
 
 /// SplitMix64, then force odd. A plain `seed | 1` maps 2k and 2k+1 onto one
@@ -2756,15 +2758,16 @@ mod tests {
     use irys_database::submodule::BLOCK_CACHE_BYTES;
 
     use super::{
-        Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING,
-        HASH_SIZE, HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
-        MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, PARTITION_CHUNKS, SubmoduleIndex, TX_PROOF_BYTES,
-        TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes,
-        hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans, pairing_layers,
-        parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status, percentile, place_tx,
-        proof_bytes, ranks, rewritten_data_path, sample_offset, seq_offset, shaped_proof,
-        shared_data_proof, shuffled_runs, tx_count, tx_path_bytes, write_data_paths,
-        write_entropy_rows, write_tx_index,
+        Args, CHUNK_SIZE, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines,
+        FILLED_MAP_CEILING, Geometry, HASH_SIZE, HEAD_SAMPLES, MAX_DATA_TX_CHUNKS, MID_CHUNKS,
+        MID_MDBX_PATH_BATCH, MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, NOTED_STEP_SIZE, PARTITION_CHUNKS,
+        SubmoduleIndex, TX_PROOF_BYTES, TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for,
+        crc_shape_proof, data_path_bytes, hash_at, head_tail, mdbx_map_bytes, memory_predict,
+        mid_spans, pairing_layers, parse_arg_list, parse_diskstats, parse_mount_line,
+        parse_proc_status, percentile, place_tx, proof_bytes, ranks, rewritten_data_path,
+        sample_offset, seq_offset, shaped_proof, shared_data_proof, shuffled_runs,
+        synthetic_binding, tx_count, tx_path_bytes, write_data_paths, write_entropy_rows,
+        write_tx_index,
     };
 
     #[test]
@@ -2920,9 +2923,9 @@ mod tests {
     #[test]
     fn max_proofs_match_the_tree_layouts() {
         assert_eq!(pairing_layers(1), 0);
-        assert_eq!(proof_bytes(0), LEAF_SIZE);
+        assert_eq!(proof_bytes(0), NOTED_STEP_SIZE);
         assert_eq!(pairing_layers(2), 1);
-        assert_eq!(proof_bytes(1), 160);
+        assert_eq!(proof_bytes(1), 80);
         assert_eq!(DATA_PROOF_SIBLINGS, 25);
         assert_eq!(DATA_PROOF_BYTES, 832);
         let max_chunks = u32::try_from(MAX_DATA_TX_CHUNKS).unwrap();
@@ -2931,8 +2934,8 @@ mod tests {
             irys_data_tree::depth(0, max_chunks).unwrap() as usize
         );
         assert_eq!(TX_PROOF_LAYERS, 7);
-        assert_eq!(TX_PROOF_BYTES, 736);
-        assert!((TX_PROOF_BYTES - LEAF_SIZE).is_multiple_of(HASH_SIZE * 2 + NOTE_SIZE));
+        assert_eq!(TX_PROOF_BYTES, 320);
+        assert!(TX_PROOF_BYTES.is_multiple_of(NOTED_STEP_SIZE));
     }
 
     /// Every synthetic data proof has the v2 length `32 × (depth + 1)`, and
@@ -2982,15 +2985,10 @@ mod tests {
         assert_eq!(first.len(), TX_PROOF_BYTES);
         assert_ne!(first, second);
         assert!(first[..HASH_SIZE].iter().any(|byte| *byte != 0));
-        let leaf = &first[first.len() - LEAF_SIZE..];
-        assert!(
-            leaf[HASH_SIZE..HASH_SIZE + NOTE_SIZE - 8]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-        assert_eq!(&leaf[leaf.len() - 8..], &262_144_u64.to_be_bytes());
-        let branch_note = &first[HASH_SIZE * 2..HASH_SIZE * 2 + NOTE_SIZE];
-        assert!(branch_note[..NOTE_SIZE - 8].iter().all(|byte| *byte == 0));
+        let leaf = &first[..NOTED_STEP_SIZE];
+        assert_eq!(&leaf[HASH_SIZE..], &262_144_u64.to_be_bytes());
+        let branch_note = &first[NOTED_STEP_SIZE + HASH_SIZE..NOTED_STEP_SIZE * 2];
+        assert_ne!(branch_note, &[0_u8; NOTE_SIZE]);
     }
 
     #[test]
@@ -3406,7 +3404,12 @@ VmHWM:\t   8600000 kB
             let place = place_tx(&small, at);
             assert_eq!(place.start, at);
             starts.push(place.start);
-            assert_eq!(tx_path_bytes(&small, at).len(), TX_PROOF_BYTES);
+            let binding = synthetic_binding(
+                hash_at(u64::from(at)),
+                hash_at(u64::from(at) + 0x1000_0000),
+                place.leaves * CHUNK_SIZE,
+            );
+            assert_eq!(tx_path_bytes(&small, at, &binding).len(), TX_PROOF_BYTES);
             at += place.stored;
         }
         assert_eq!(starts, vec![0, 3, 6, 9]);
@@ -3420,7 +3423,20 @@ VmHWM:\t   8600000 kB
         assert_ne!(left, right);
         let other = data_path_bytes(&small, 3);
         assert_ne!(&left[HASH_SIZE..], &other[HASH_SIZE..]);
-        assert_ne!(tx_path_bytes(&small, 0), tx_path_bytes(&small, 1));
+        let first_binding = synthetic_binding(
+            hash_at(0),
+            hash_at(0x1000_0000),
+            place_tx(&small, 0).leaves * CHUNK_SIZE,
+        );
+        let second_binding = synthetic_binding(
+            hash_at(1),
+            hash_at(0x1000_0001),
+            place_tx(&small, 1).leaves * CHUNK_SIZE,
+        );
+        assert_ne!(
+            tx_path_bytes(&small, 0, &first_binding),
+            tx_path_bytes(&small, 1, &second_binding)
+        );
 
         let spans = mid_spans(10_000);
         let mut covered = 0_u32;
@@ -3511,7 +3527,9 @@ VmHWM:\t   8600000 kB
             assert!(store.view(|tx| tx.get_full_tx_path(tx_hash))?.is_none());
             assert!(store.view(|tx| tx.get_tx_leaf_binding(tx_hash))?.is_none());
             let got = store
-                .view(|tx| tx.placement_at(PartitionChunkOffset::from(place.start)))?
+                .view(|tx| {
+                    tx.placement_at(PartitionChunkOffset::from(place.start), &Geometry::MAINNET)
+                })?
                 .expect("placement");
             assert_eq!(got.data_tree_root.0, root);
             assert_eq!(got.data_size, place.leaves * 256 * 1024);
@@ -3568,7 +3586,7 @@ VmHWM:\t   8600000 kB
         )?;
         write_tx_index(&store, &args, 8)?;
         let before = store
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
+            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0), &Geometry::MAINNET))?
             .expect("placement");
         let outcome = super::rmw_root_sample(&store, &args, 0)?;
         let super::RmwRoot::Skipped(reason) = outcome else {
@@ -3577,7 +3595,7 @@ VmHWM:\t   8600000 kB
         assert!(reason.contains("RocksDB v1"), "{reason}");
         assert!(reason.contains("read-modify-write"), "{reason}");
         let after = store
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
+            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0), &Geometry::MAINNET))?
             .expect("placement");
         assert_eq!(after.data_size, before.data_size);
         assert_eq!(after.data_tree_root.0, before.data_tree_root.0);
@@ -3740,7 +3758,8 @@ VmHWM:\t   8600000 kB
             );
             assert!(
                 store
-                    .view(|tx| tx.placement_at(PartitionChunkOffset::from(offset)))?
+                    .view(|tx| tx
+                        .placement_at(PartitionChunkOffset::from(offset), &Geometry::MAINNET))?
                     .is_some()
             );
         }
@@ -3752,7 +3771,8 @@ VmHWM:\t   8600000 kB
             assert!(meta.proof.is_none());
             assert!(
                 store
-                    .view(|tx| tx.placement_at(PartitionChunkOffset::from(offset)))?
+                    .view(|tx| tx
+                        .placement_at(PartitionChunkOffset::from(offset), &Geometry::MAINNET))?
                     .is_none()
             );
         }

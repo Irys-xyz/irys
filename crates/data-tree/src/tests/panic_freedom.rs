@@ -12,7 +12,8 @@ use crate::depth;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf};
-use crate::types::{HASH_SIZE, IngressRoot};
+use crate::noted::validate_noted_path;
+use crate::types::{HASH_SIZE, IngressRoot, NodeHash};
 use crate::verify::{
     verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
     verify_segment_range, verify_size,
@@ -132,6 +133,19 @@ proptest! {
             ),
             Err(VerifyError::CommitmentMismatch)
         );
+    }
+}
+
+proptest! {
+    #![proptest_config(strategies::case_config(UNTRUSTED_CASES))]
+
+    #[test]
+    fn noted_verifier_never_panics(
+        root in any::<[u8; 32]>(),
+        (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
+        proof in prop::collection::vec(any::<u8>(), 0..2048),
+    ) {
+        let _ = validate_noted_path(&NodeHash::from(root), leaf_index, leaf_count, &proof);
     }
 }
 

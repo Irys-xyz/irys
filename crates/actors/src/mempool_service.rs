@@ -2500,9 +2500,8 @@ pub enum TxIngressError {
     /// to mirror the `ZeroSizeDataTx` consensus prevalidation check.
     #[error("Data transaction {0} has zero data_size")]
     ZeroDataSize(H256),
-    /// Data transaction's committed `prefix_size` exceeds its `data_size`. `prefix_hash`
-    /// commits to the first `prefix_size` data bytes, so `prefix_size > data_size` is a
-    /// structurally impossible claim; rejected at ingress to mirror the
+    /// Data transaction's committed `prefix_size` exceeds its `data_size`. A prefix
+    /// cannot be longer than the data. This is rejected at ingress to mirror the
     /// `PrefixSizeExceedsDataSize` consensus prevalidation check.
     #[error("Data transaction {0} has prefix_size greater than data_size")]
     PrefixSizeExceedsDataSize(H256),
@@ -2990,7 +2989,6 @@ mod bounded_mempool_tests {
                 data_tree_root: DataTreeRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
-                prefix_hash: H256::zero(),
                 term_fee: U256::from(fee).into(),
                 perm_fee: Some(U256::from(100).into()),
                 ledger_id: DataLedger::Publish as u32,
@@ -3415,7 +3413,6 @@ mod test_helpers {
                 data_tree_root: DataTreeRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
-                prefix_hash: H256::zero(),
                 term_fee: U256::from(1_u64).into(),
                 perm_fee: Some(U256::from(1_u64).into()),
                 ledger_id: ledger as u32,

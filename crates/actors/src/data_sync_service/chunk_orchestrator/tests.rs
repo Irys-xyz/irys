@@ -1842,7 +1842,11 @@ fn signed_tx(config: &Config, num_chunks: u64) -> (DataTransaction, Vec<u8>) {
 
 /// Index the tx onto slot 0. Leaves the body-migration row the index write creates.
 fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
-    let (_root, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+    let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+        tx.header.ledger_id,
+        std::slice::from_ref(&tx.header),
+    )
+    .unwrap();
     sm.index_transaction_data(
         &tx.header,
         &proofs[0].proof,

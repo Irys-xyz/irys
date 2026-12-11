@@ -1464,9 +1464,11 @@ mod tests {
             binding: Some((
                 tx_a,
                 TxLeafBinding {
-                    data_root: h(40),
-                    prefix_hash: h(41),
-                    data_commitment: DataCommitment(h(40)),
+                    ledger_id: 1,
+                    tx_id: h(41),
+                    data_tree_root: h(40),
+                    data_size: 64,
+                    ..Default::default()
                 },
             )),
             pending: Some((
@@ -1571,9 +1573,11 @@ mod tests {
         assert_eq!(
             get_tx_leaf_binding(&tx, tx_a)?,
             Some(TxLeafBinding {
-                data_root: h(40),
-                prefix_hash: h(41),
-                data_commitment: DataCommitment(h(40)),
+                ledger_id: 1,
+                tx_id: h(41),
+                data_tree_root: h(40),
+                data_size: 64,
+                ..Default::default()
             })
         );
         assert_eq!(

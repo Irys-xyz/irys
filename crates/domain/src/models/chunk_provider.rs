@@ -439,6 +439,25 @@ impl ChunkProvider {
         })
     }
 
+    /// Unpacked chunk of the data with `data_commitment` at a tx-relative offset.
+    ///
+    /// This uses the same storage-module and cache lookup as
+    /// [`Self::get_chunk_by_commitment`]. A packed storage-module hit is
+    /// unpacked before it is returned.
+    pub fn get_unpacked_chunk_by_commitment(
+        &self,
+        ledger: DataLedger,
+        data_commitment: DataCommitment,
+        data_tx_offset: TxChunkOffset,
+    ) -> eyre::Result<Option<UnpackedChunk>> {
+        self.get_chunk_by_commitment(ledger, data_commitment, data_tx_offset)?
+            .map(|chunk| match chunk {
+                ChunkFormat::Unpacked(chunk) => Ok(chunk),
+                ChunkFormat::Packed(chunk) => unpack_packed(&self.config, &chunk),
+            })
+            .transpose()
+    }
+
     fn commitment_in_caller(
         &self,
         ledger: DataLedger,
@@ -908,8 +927,11 @@ mod tests {
             .collect();
 
         let index_header = |header: &DataTransactionHeader, ledger_start: u64, chunks: u64| {
-            let (_tx_root, proofs) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(header));
+            let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                header.ledger_id,
+                std::slice::from_ref(header),
+            )
+            .expect("positive test tx size");
             let range = LedgerChunkRange(ledger_chunk_offset_ii!(
                 ledger_start,
                 ledger_start + chunks - 1
@@ -1202,8 +1224,11 @@ mod tests {
         tx: &irys_types::DataTransaction,
         ledger_start: u64,
     ) -> eyre::Result<()> {
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .expect("positive test tx size");
         let chunk_count = tx.data_chunks().unwrap().len() as u64;
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(
             ledger_start,
@@ -1310,8 +1335,11 @@ mod tests {
     }
 
     fn index_one(sm: &StorageModule, tx: &DataTransaction, ledger_offset: u64) {
-        let (_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )
+        .expect("positive test tx size");
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,

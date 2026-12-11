@@ -9,7 +9,8 @@ use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node, size_witness};
 use crate::shape::climb;
 use crate::types::{DataCommitment, DataTreeRoot, NodeHash};
 use crate::{
-    DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth, verify_segment, verify_segment_range,
+    DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth, segment_range_proof_from_chunk_proofs,
+    verify_segment, verify_segment_range,
 };
 
 const RANGE_CASES: u32 = 512;
@@ -526,6 +527,94 @@ fn a_prehashed_builder_makes_the_same_range_proof() {
         byte_tree
             .segment_range_proof(first, count, first_chunk, last_chunk)
             .unwrap()
+    );
+}
+
+#[test]
+fn endpoint_chunk_proofs_make_the_full_tree_proof_for_every_range() {
+    let geometry = Geometry::TESTING;
+    // These sizes cover partial and complete last chunks in trees with one to
+    // five chunks. The odd widths exercise the pair-and-carry levels.
+    for data_size in [1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 117, 129] {
+        let data: Vec<u8> = (0..data_size).map(|value| value as u8).collect();
+        let tree = DataTree::from_bytes(geometry, &data).unwrap();
+        let segment_count = u64::try_from(data.len())
+            .unwrap()
+            .div_ceil(geometry.segment_size());
+
+        for first in 0..segment_count {
+            for count in 1..=segment_count - first {
+                let per_chunk = u64::from(geometry.segments_per_chunk());
+                let first_index = u32::try_from(first / per_chunk).unwrap();
+                let last_index = u32::try_from((first + count - 1) / per_chunk).unwrap();
+                let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
+                let from_paths = segment_range_proof_from_chunk_proofs(
+                    &geometry,
+                    &tree.data_commitment(),
+                    tree.data_size(),
+                    first,
+                    count,
+                    first_bytes,
+                    &tree.chunk_proof(first_index).unwrap(),
+                    last_bytes,
+                    &tree.chunk_proof(last_index).unwrap(),
+                )
+                .unwrap();
+                let from_tree = tree
+                    .segment_range_proof(first, count, first_bytes, last_bytes)
+                    .unwrap();
+                assert_eq!(
+                    from_paths, from_tree,
+                    "data_size={data_size} first={first} count={count}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn endpoint_chunk_proof_builder_rejects_changed_bytes_and_paths() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let first = 3;
+    let count = 7;
+    let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
+    let first_path = tree.chunk_proof(0).unwrap();
+    let last_path = tree.chunk_proof(2).unwrap();
+
+    let mut changed_bytes = first_bytes.to_vec();
+    changed_bytes[0] ^= 1;
+    assert!(
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &changed_bytes,
+            &first_path,
+            last_bytes,
+            &last_path,
+        )
+        .is_err()
+    );
+
+    let mut changed_path = last_path;
+    changed_path[0] ^= 1;
+    assert!(
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            first_bytes,
+            &first_path,
+            last_bytes,
+            &changed_path,
+        )
+        .is_err()
     );
 }
 

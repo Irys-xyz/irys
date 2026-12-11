@@ -179,6 +179,48 @@ A packed response includes `packingIterations`. Receivers do not check this
 value yet. Variable packing difficulty will add this check. Until then,
 receivers unpack with the local consensus value.
 
+## Transaction receipt: `GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}&length={n}`
+
+This public route returns a transaction inclusion receipt. `ledger` is
+required. Use `submit` for the first inclusion block. Use `publish` for the
+promotion block. `length` is optional. It is the minimum number of data bytes
+to prove from offset 0. Its default is the transaction `prefixSize`.
+
+The receipt verifier needs the signed block header. A version 1 header must
+contain its signed PoA chunk. A version 2 header can have `poa.chunk` set to
+`null`. The version 2 signing preimage contains `chunkHash`, but it does not
+contain `poa.chunk`. Block validation binds the chunk bytes to this hash.
+
+`length` must be at least `prefixSize` and at most `dataSize`. It must not be
+larger than 16,777,216 bytes. This is 64 protocol chunks and matches the
+internal chunk-span limit. A segment range proof covers complete 4 KiB
+segments. Thus, the response can contain more bytes than `length`. The excess
+is less than one segment, unless the data ends first.
+
+Hashes use the normal base58 JSON strings. `txPath`, `bytes`, and `rangeProof`
+use base64url JSON strings. `dataSize` and `prefixSize` use decimal JSON
+strings. Example:
+
+```json
+{
+  "blockHash": "base58-block-hash",
+  "ledgerId": 1,
+  "txId": "base58-transaction-id",
+  "dataRoot": "base58-data-tree-root",
+  "dataSize": "524289",
+  "prefixSize": "32",
+  "metadataFormat": 1,
+  "txPath": "base64url-noted-proof",
+  "bytes": "base64url-covered-bytes",
+  "rangeProof": "base64url-range-proof"
+}
+```
+
+When `length` and `prefixSize` are 0, `bytes` and `rangeProof` are absent. The
+route returns `404` when the transaction is not in the requested ledger, the
+canonical inclusion block is not available, or this node does not store a
+required chunk. It returns `400` for an invalid `ledger` or `length`.
+
 ## Error and probe conventions
 
 - `200` for any valid `from_seq` / `limit`, including every cursor regime above, and for any well-formed

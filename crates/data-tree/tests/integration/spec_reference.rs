@@ -24,12 +24,13 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 11] = [
+const VECTOR_FILE_NAMES: [&str; 12] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress.json",
     "multi_segment.json",
     "negative.json",
+    "noted_tree.json",
     "primitives.json",
     "roots_mainnet.json",
     "roots_testing.json",
@@ -99,6 +100,41 @@ struct VectorFile<T> {
 struct GeometryJson {
     chunk_size: u64,
     segments_per_chunk: u32,
+}
+
+#[derive(Deserialize)]
+struct NotedLeafVector {
+    value: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum NotedTreeCase {
+    Positive {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        proofs: Vec<NotedProofVector>,
+    },
+    Negative {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        leaf_index: usize,
+        leaf_count: usize,
+        proof: String,
+        expected_error: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct NotedProofVector {
+    leaf_index: usize,
+    value: String,
+    start: u64,
+    end: u64,
+    proof: String,
 }
 
 impl GeometryJson {
@@ -554,6 +590,76 @@ fn reference_matches_primitive_vectors() {
     }
 }
 
+#[test]
+fn reference_matches_noted_tree_vectors() {
+    let file = read_vector_file::<NotedTreeCase>("noted_tree.json");
+    for case in file.cases {
+        match case {
+            NotedTreeCase::Positive {
+                name,
+                leaves,
+                root,
+                proofs,
+            } => {
+                let leaves = reference_noted_leaves(&leaves);
+                let expected_root = reference::noted_root(&leaves);
+                assert_eq!(hex_of(&expected_root), root, "{name}");
+                for vector in proofs {
+                    let proof = reference::noted_proof(&leaves, vector.leaf_index);
+                    assert_eq!(hex_of(&proof), vector.proof, "{name}");
+                    assert_eq!(
+                        reference::validate_noted(
+                            &expected_root,
+                            vector.leaf_index,
+                            leaves.len(),
+                            &proof,
+                        ),
+                        Ok((hash_of(&vector.value), vector.start, vector.end)),
+                        "{name}"
+                    );
+                }
+            }
+            NotedTreeCase::Negative {
+                name,
+                leaves,
+                root,
+                leaf_index,
+                leaf_count,
+                proof,
+                expected_error,
+            } => {
+                let leaves = reference_noted_leaves(&leaves);
+                let proof = hex::decode(proof).expect("proof hex");
+                let honest = reference::noted_root(&leaves);
+                if matches!(
+                    name.as_str(),
+                    "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
+                ) {
+                    let forged = reference::forged_noted_root(leaf_index, leaf_count, &proof);
+                    assert_eq!(hex_of(&forged), root, "{name}");
+                    assert_ne!(hex_of(&honest), root, "{name}");
+                } else if name == "nonzero_root_at_zero_count" {
+                    assert_ne!(hex_of(&honest), root, "{name}");
+                } else {
+                    assert_eq!(hex_of(&honest), root, "{name}");
+                }
+                assert_eq!(
+                    reference::validate_noted(&hash_of(&root), leaf_index, leaf_count, &proof),
+                    Err(expected_error.as_str()),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+fn reference_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<(Hash, u64)> {
+    leaves
+        .iter()
+        .map(|leaf| (hash_of(&leaf.value), leaf.size))
+        .collect()
+}
+
 fn check_root_file(file_name: &str) {
     let file = read_vector_file::<RootCase>(file_name);
     let geometry = file.geometry.expect("root file geometry");
@@ -648,15 +754,15 @@ fn reference_rederives_every_printed_ingress_value() {
             Geometry::new(32, 4).unwrap(),
             "4b904bdf79780c1e567865174b000f4f44ab0df700ab89300784058635317bc3",
             "79edcae98d1bd3ef9ebe4ca9a4c5f001a3537a6066e65c3d441ba947a6e3da19",
-            "633d830868991d9b86ef79df2e928c616ada8ad1abd913917eccb0e79b111a99",
-            "6c90b455c5d71bac420b0eb78c41203660f7aaaaf9b79fc3b3696ca0e9478695",
+            "057cbb287badea4af311673e3b181b2b819536a4ddd991f1fd4efbfa037ca8aa",
+            "e4769eb187baa5c948582b7a646a68043eae64b3903ecf6d4f344255eb35a71d",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
             "b967f765443088decff43bcb6f19d3236444250ba75226770d969811721d1c3c",
             "925c26cd6607ae2f94a8b22eb4cdc4a62ab0ebb128fbe2b8976a61f78810bdb1",
-            "dc676f02c212c9df1568c924bcb121c48ba04591f5bb929475da23654e2b067c",
-            "f9b0ff08aa24e0918f696be7f8cdf898d64b6e611d4c9642ef04d7b0573fb85e",
+            "0561051cd9f1fc96852571d251d236489117d8d3e9099681f88458d421355907",
+            "6bad7a1f92e34cace8d891feb652e2bc64522715cee01b8733ce89abaf970e7e",
         ),
     ];
     for (geometry, expected_empty, expected_chunk, expected_witness, expected_root) in cases {
@@ -1029,9 +1135,10 @@ fn claimed_inputs(
             let source = uploads.get(geometry, pattern, case.source_data_size);
             assert_eq!(source.chunk_count(), 1, "{name}: one chunk");
             let bytes = source.chunk_bytes(case.chunk_index);
-            let commitment = reference::node(
+            let commitment = reference::data_commitment(
+                &source.geometry,
                 &reference::chunk_root(&source.geometry, &bytes),
-                &source.size_witness(),
+                case.data_size,
             );
             (bytes, source.chunk_proof(case.chunk_index), commitment)
         }

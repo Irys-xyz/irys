@@ -1062,7 +1062,10 @@ mod tests {
         let tx = signer
             .sign_transaction(signer.create_transaction(vec![9_u8; 64], H256::repeat_byte(1))?)?;
         let chunks = tx.data_chunks()?;
-        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+        )?;
         module.index_transaction_data(
             &tx.header,
             &paths[0].proof,

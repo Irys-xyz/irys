@@ -1,6 +1,6 @@
 //! Synthetic index rows so the submodule index is not an empty hot cache.
 //!
-//! Keys are `sha256("irys-sm-bench-prepop-v1" || index)`. One tx path covers 32
+//! Keys are `sha256("irys-sm-bench-prepop-v2" || index)`. One tx path covers 32
 //! chunk rows. Puts are idempotent. The counter in `bench-prepop.json` advances
 //! only after a commit. One data root keeps one data size: a count that ends
 //! inside a tx is final, and a batch that would write a different size for a
@@ -15,15 +15,17 @@ use eyre::{WrapErr as _, eyre};
 use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
 use irys_database::submodule::{SubmoduleStore as _, SubmoduleWrite};
 use irys_domain::StorageModule;
+use irys_types::data_tree::{Geometry, NotedTree};
 use irys_types::{
-    DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
+    DataTransactionHeader, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
+    hash_sha256,
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const TX_CHUNKS: u64 = 32;
 const BATCH: u64 = 1024;
-const PREFIX: &[u8] = b"irys-sm-bench-prepop-v1";
+const PREFIX: &[u8] = b"irys-sm-bench-prepop-v2";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct State {
@@ -53,6 +55,7 @@ pub(crate) fn prepopulate(
     let submodule = module
         .get_submodule(PartitionChunkOffset::from(0_u32))
         .ok_or_else(|| eyre!("storage module has no submodule at offset 0"))?;
+    let geometry = module.config.data_tree_geometry();
     // MDBX appends a DataRootInfo when the data_size differs. A count that
     // already ends inside a tx must not grow: that write would store a second
     // size for the same data root. The same count replays equal infos.
@@ -86,7 +89,9 @@ pub(crate) fn prepopulate(
                 "refusing to write --prepopulate-index {from}..{batch_end} toward {target}: a stored data size for the tx at {tx_start} differs from the size this batch would write, and the put would store a second data size for that data root"
             ));
         }
-        submodule.db.update(|tx| write_batch(tx, from, batch_end))?;
+        submodule
+            .db
+            .update(|tx| write_batch(tx, from, batch_end, &geometry))?;
         done = batch_end;
         write_state(&path, done)?;
         eprintln!("irys-sm-bench: prepopulate index {done} / {target}");
@@ -94,7 +99,12 @@ pub(crate) fn prepopulate(
     Ok(done)
 }
 
-fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<()> {
+fn write_batch(
+    tx: &mut dyn SubmoduleWrite,
+    from: u64,
+    to: u64,
+    geometry: &Geometry,
+) -> eyre::Result<()> {
     let mut updates = Vec::new();
     let mut offset = from;
     while offset < to {
@@ -103,24 +113,20 @@ fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<
         let tx_end = tx_start.saturating_add(TX_CHUNKS - 1).min(to - 1);
         let tx_hash = keyed(b"tx", tx_index);
         let data_root = H256::from(tx_hash);
-        let tx_path = {
-            let mut bytes = Vec::with_capacity(64);
-            bytes.extend_from_slice(&tx_hash);
-            bytes.extend_from_slice(&tx_hash);
-            bytes
-        };
+        let chunk_count = tx_end - tx_start + 1;
+        let data_size = chunk_count.saturating_mul(crate::guard::CHUNK_SIZE);
+        let mut header = DataTransactionHeader::default();
+        header.id = H256(tx_hash);
+        header.data_tree_root = DataTreeRoot(data_root);
+        header.data_size = data_size;
+        let binding = TxLeafBinding::from_header(0, &header);
+        let data_commitment = binding.data_commitment(geometry);
+        let tree = NotedTree::from_leaves(&[(binding.tx_root_leaf().0, data_size)])?;
+        let tx_path = tree.proof(0)?;
         let tx_path_hash = H256::from(hash_sha256(&tx_path));
         tx.add_full_tx_path(tx_path_hash, tx_path)?;
-        tx.add_tx_leaf_binding(
-            tx_path_hash,
-            &TxLeafBinding {
-                data_root,
-                prefix_hash: H256::zero(),
-                data_commitment: DataCommitment(data_root),
-            },
-        )?;
+        tx.add_tx_leaf_binding(tx_path_hash, &binding, geometry)?;
         let start_i32 = i32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds i32"))?;
-        let chunk_count = tx_end - tx_start + 1;
         let start = PartitionChunkOffset::from(
             u32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds u32"))?,
         );
@@ -130,12 +136,11 @@ fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<
         // The interval creates the unfilled placement. Rocks fills that
         // placement in this batch, so the data size follows the interval.
         tx.add_tx_path_hash_to_offset_range(start, end, Some(tx_path_hash))?;
-        // Prepopulated rows are synthetic: the bench keys them by the root bytes.
         tx.add_data_root_info(
-            DataCommitment(data_root),
+            data_commitment,
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(start_i32),
-                data_size: chunk_count.saturating_mul(crate::guard::CHUNK_SIZE),
+                data_size,
                 data_tree_root: DataTreeRoot(data_root),
             },
         )?;
@@ -217,13 +222,15 @@ fn stored_size_conflict(module: &StorageModule, from: u64, to: u64) -> eyre::Res
         let tx_start = tx_index * TX_CHUNKS;
         let tx_end = tx_start.saturating_add(TX_CHUNKS - 1).min(to - 1);
         let written = (tx_end - tx_start + 1).saturating_mul(crate::guard::CHUNK_SIZE);
-        let root = H256::from(keyed(b"tx", tx_index));
-        let infos = module.collect_data_root_infos(DataCommitment(root))?;
-        let start = i32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds i32"))?;
-        for info in &infos.0 {
-            if info.start_offset.0 == start && info.data_size != written {
-                return Ok(Some(tx_start));
-            }
+        let root = DataTreeRoot(H256::from(keyed(b"tx", tx_index)));
+        let start = PartitionChunkOffset::from(
+            u32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds u32"))?,
+        );
+        if let Some((_, stored_root, stored_size, _)) = module.data_chunk_location(start)?
+            && stored_root == root
+            && stored_size != written
+        {
+            return Ok(Some(tx_start));
         }
         offset = tx_end + 1;
     }
@@ -236,10 +243,10 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
 
-    use irys_database::submodule::RocksTuning;
+    use irys_database::submodule::{RocksTuning, SubmoduleStore as _};
     use irys_domain::{BenchIndex, StorageModule};
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::{DataCommitment, H256};
+    use irys_types::{H256, PartitionChunkOffset};
 
     use super::{TX_CHUNKS, prepopulate};
     use crate::guard::CHUNK_SIZE;
@@ -299,12 +306,16 @@ mod tests {
 
     fn sizes(module: &StorageModule, tx_index: u64) -> Vec<(i32, u64)> {
         let root = H256::from(super::keyed(b"tx", tx_index));
-        let infos = module
-            .collect_data_root_infos(DataCommitment(root))
-            .unwrap_or_else(|error| panic!("infos for tx {tx_index}: {error:#}"));
-        let mut pairs: Vec<(i32, u64)> = infos
-            .0
-            .iter()
+        let submodule = module
+            .get_submodule(PartitionChunkOffset::from(0))
+            .expect("submodule at offset zero");
+        let mut pairs: Vec<(i32, u64)> = submodule
+            .db
+            .view(|tx| tx.data_root_entries())
+            .unwrap_or_else(|error| panic!("infos for tx {tx_index}: {error:#}"))
+            .into_iter()
+            .flat_map(|(_, infos)| infos.0)
+            .filter(|info| info.data_tree_root.0 == root)
             .map(|info| (info.start_offset.0, info.data_size))
             .collect();
         pairs.sort_unstable();

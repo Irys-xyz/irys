@@ -13,15 +13,242 @@ use irys_actors::{
     block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel},
     mempool_service::{MempoolServiceMessage, TxIngressError},
 };
-use irys_database::{database, db::IrysDatabaseExt as _};
+use irys_database::{canonical_header_at_height, database, db::IrysDatabaseExt as _};
 use irys_domain::EpochSnapshot;
 use irys_types::{
-    CommitmentTransaction, DataLedger, DataTransactionHeader, DataTreeRoot, H256,
-    IrysTransactionResponse, UnixTimestamp, option_u64_stringify, u64_stringify,
+    Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTransactionLedger,
+    DataTreeRoot, H256, IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt,
+    UnixTimestamp, data_tree::segment_range_proof_from_chunk_proofs, option_u64_stringify,
+    u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, info};
+
+/// The receipt endpoint uses the existing internal response limit of 64 chunks.
+pub const MAX_TX_RECEIPT_LENGTH: u64 = 64 * TX_RECEIPT_GEOMETRY.chunk_size();
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptLedger {
+    Submit,
+    Publish,
+}
+
+impl From<ReceiptLedger> for DataLedger {
+    fn from(value: ReceiptLedger) -> Self {
+        match value {
+            ReceiptLedger::Submit => Self::Submit,
+            ReceiptLedger::Publish => Self::Publish,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct TxReceiptQuery {
+    pub ledger: ReceiptLedger,
+    pub length: Option<u64>,
+}
+
+/// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}[&length=n]
+pub async fn get_tx_receipt(
+    state: web::Data<ApiState>,
+    path: web::Path<H256>,
+    query: web::Query<TxReceiptQuery>,
+) -> Result<Json<TxReceipt>, ApiError> {
+    let tx_id = path.into_inner();
+    let query = query.into_inner();
+    let ledger = DataLedger::from(query.ledger);
+    let tx = lookup_data_tx_header(&state, tx_id).await?;
+    let receipt = build_tx_receipt(&state, ledger, &tx, query.length).await?;
+    Ok(Json(receipt))
+}
+
+async fn build_tx_receipt(
+    state: &web::Data<ApiState>,
+    ledger: DataLedger,
+    tx: &DataTransactionHeader,
+    requested_length: Option<u64>,
+) -> Result<TxReceipt, ApiError> {
+    if state.config.data_tree_geometry() != TX_RECEIPT_GEOMETRY {
+        return Err(ApiError::Internal {
+            err: String::from("the node does not use the receipt protocol geometry"),
+        });
+    }
+    let height = match ledger {
+        DataLedger::Submit => tx.metadata().included_height,
+        DataLedger::Publish => tx.metadata().promoted_height,
+        _ => None,
+    }
+    .ok_or_else(|| ApiError::ErrNoId {
+        id: tx.id.to_string(),
+        err: format!("transaction is not included in the {ledger:?} ledger"),
+    })?;
+    let block = canonical_block_at_height(state, height)?.ok_or_else(|| ApiError::ErrNoId {
+        id: tx.id.to_string(),
+        err: format!("canonical inclusion block at height {height} is not available"),
+    })?;
+    let ledger_entry = block
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .ok_or_else(|| ApiError::Internal {
+            err: format!("inclusion block has no {ledger:?} ledger"),
+        })?;
+    let leaf_index = ledger_entry
+        .tx_ids
+        .iter()
+        .position(|tx_id| *tx_id == tx.id)
+        .ok_or_else(|| ApiError::ErrNoId {
+            id: tx.id.to_string(),
+            err: format!("transaction is not in the {ledger:?} inclusion block"),
+        })?;
+    let headers = get_data_tx_in_parallel(
+        ledger_entry.tx_ids.iter().copied().collect(),
+        &state.mempool_guard,
+        &state.db,
+    )
+    .await
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot load inclusion block transaction headers: {error:#}"),
+    })?;
+    let (tx_root, tx_paths) =
+        DataTransactionLedger::merklize_tx_root(ledger_entry.ledger_id, &headers).map_err(
+            |error| ApiError::Internal {
+                err: format!("cannot build transaction path: {error}"),
+            },
+        )?;
+    if tx_root != ledger_entry.tx_root {
+        return Err(ApiError::Internal {
+            err: String::from("rebuilt transaction root does not match the block header"),
+        });
+    }
+    let tx_path = tx_paths
+        .get(leaf_index)
+        .ok_or_else(|| ApiError::Internal {
+            err: String::from("rebuilt transaction path is missing"),
+        })?
+        .proof
+        .clone();
+
+    let minimum_length = requested_length.unwrap_or(tx.prefix_size);
+    if minimum_length < tx.prefix_size {
+        return Err(ApiError::Custom(format!(
+            "length {minimum_length} is less than prefix_size {}",
+            tx.prefix_size
+        )));
+    }
+    if minimum_length > tx.data_size {
+        return Err(ApiError::Custom(format!(
+            "length {minimum_length} exceeds data_size {}",
+            tx.data_size
+        )));
+    }
+    if minimum_length > MAX_TX_RECEIPT_LENGTH {
+        return Err(ApiError::Custom(format!(
+            "length {minimum_length} exceeds the receipt limit {MAX_TX_RECEIPT_LENGTH}"
+        )));
+    }
+
+    let (bytes, range_proof) = if minimum_length == 0 {
+        (None, None)
+    } else {
+        let geometry = TX_RECEIPT_GEOMETRY;
+        let segment_count = minimum_length.div_ceil(geometry.segment_size());
+        let covered_length = tx
+            .data_size
+            .min(segment_count.saturating_mul(geometry.segment_size()));
+        let last_chunk_index = u32::try_from(
+            (segment_count - 1) / u64::from(geometry.segments_per_chunk()),
+        )
+        .map_err(|_| ApiError::Internal {
+            err: String::from("receipt chunk index does not fit in u32"),
+        })?;
+        let commitment = tx.data_commitment(&geometry);
+        let chunk_count = usize::try_from(last_chunk_index)
+            .ok()
+            .and_then(|last| last.checked_add(1))
+            .ok_or_else(|| ApiError::Internal {
+                err: String::from("receipt chunk count does not fit this server"),
+            })?;
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for chunk_index in 0..=last_chunk_index {
+            let chunk = state
+                .chunk_provider
+                .get_unpacked_chunk_by_commitment(ledger, commitment, chunk_index.into())
+                .map_err(|error| ApiError::Internal {
+                    err: format!("cannot read receipt chunk {chunk_index}: {error:#}"),
+                })?
+                .ok_or_else(|| ApiError::ErrNoId {
+                    id: tx.id.to_string(),
+                    err: format!("transaction data chunk {chunk_index} is not stored by this node"),
+                })?;
+            chunks.push(chunk);
+        }
+        let first = chunks.first().expect("a non-empty receipt has one chunk");
+        let last = chunks.last().expect("a non-empty receipt has one chunk");
+        let tree_commitment: irys_types::data_tree::RawDataCommitment = commitment.into();
+        let proof = segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree_commitment,
+            tx.data_size,
+            0,
+            segment_count,
+            first.bytes.as_ref(),
+            first.data_path.as_ref(),
+            last.bytes.as_ref(),
+            last.data_path.as_ref(),
+        )
+        .map_err(|error| ApiError::Internal {
+            err: format!("stored chunks cannot build a receipt proof: {error}"),
+        })?;
+        let covered_length = usize::try_from(covered_length).map_err(|_| ApiError::Internal {
+            err: String::from("receipt length does not fit this server"),
+        })?;
+        let mut covered = Vec::with_capacity(covered_length);
+        for chunk in chunks {
+            covered.extend_from_slice(chunk.bytes.as_ref());
+        }
+        covered.truncate(covered_length);
+        (Some(Base64(covered)), Some(Base64(proof)))
+    };
+
+    Ok(TxReceipt {
+        block_hash: block.block_hash(),
+        ledger_id: u32::from(ledger),
+        tx_id: tx.id,
+        data_tree_root: tx.data_tree_root,
+        data_size: tx.data_size,
+        prefix_size: tx.prefix_size,
+        metadata_format: tx.metadata_format,
+        tx_path: Base64(tx_path),
+        bytes,
+        range_proof,
+    })
+}
+
+fn canonical_block_at_height(
+    state: &ApiState,
+    height: u64,
+) -> Result<Option<IrysBlockHeader>, ApiError> {
+    if let Some(header) = state
+        .block_tree
+        .read()
+        .get_canonical_chain()
+        .0
+        .iter()
+        .find(|entry| entry.height() == height)
+        .map(|entry| entry.header().as_ref().clone())
+    {
+        return Ok(Some(header));
+    }
+    state
+        .db
+        .view_eyre(|db_tx| canonical_header_at_height(db_tx, height))
+        .map_err(|error| ApiError::Internal {
+            err: format!("cannot read canonical block at height {height}: {error:#}"),
+        })
+}
 
 /// Handles the HTTP POST request for adding a transaction to the mempool.
 /// This function takes in a JSON payload of a `DataTransactionHeader` type,

@@ -282,7 +282,8 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                 ))
             })
             .collect::<eyre::Result<Vec<_>>>()?;
-        let (tx_root, paths) = DataTransactionLedger::merklize_tx_root(&headers);
+        let (tx_root, paths) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &headers)?;
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = height;
         block.previous_block_hash = previous;

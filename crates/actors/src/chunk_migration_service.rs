@@ -14,8 +14,8 @@ use irys_storage::ie;
 use irys_types::DataTreeRoot;
 use irys_types::{
     Base64, BlockHash, Config, DataCommitment, DataLedger, DataTransactionHeader,
-    DataTransactionLedger, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange, Proof,
-    SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, UnpackedChunk,
+    DataTransactionLedger, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange,
+    SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, TxRootProof, UnpackedChunk,
     data_tree::{Geometry, data_commitment, verify_data_chunk},
 };
 use reth::tasks::shutdown::Shutdown;
@@ -723,8 +723,8 @@ fn get_tx_path_pairs<'a>(
     block: &'a IrysBlockHeader,
     ledger: DataLedger,
     txs: &'a [DataTransactionHeader],
-) -> eyre::Result<Vec<((H256, Proof), &'a DataTransactionHeader)>> {
-    let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(txs);
+) -> eyre::Result<Vec<((H256, TxRootProof), &'a DataTransactionHeader)>> {
+    let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs)?;
 
     let block_tx_root = block.data_ledgers[ledger].tx_root;
     if tx_root != block_tx_root {
@@ -1158,8 +1158,10 @@ mod tests {
         let data = vec![7_u8; (chunk_size * num_chunks) as usize];
         let signer = IrysSigner::random_signer(&config.consensus);
         let tx = signer.sign_transaction(signer.create_transaction(data.clone(), H256::zero())?)?;
-        let (tx_root, _) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            std::slice::from_ref(&tx.header),
+        )?;
 
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 0;
@@ -1195,14 +1197,20 @@ mod tests {
     ) -> eyre::Result<()> {
         let (_, submodule) = storage.get_submodule_for_offset(offset)?;
         let tx_path_hash = H256::random();
+        let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_path_hash,
+                data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
-                &TxLeafBinding {
-                    data_root: data_tree_root.0,
-                    prefix_hash: H256::zero(),
-                    data_commitment,
-                },
+                &TxLeafBinding::from_header(0, &header),
+                &storage.config.data_tree_geometry(),
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(tx_path_hash))?;
             tx.add_data_root_info(
@@ -1885,7 +1893,7 @@ mod tests {
             let (_, submodule) = f.sm.get_submodule_for_offset(sibling)?;
             submodule
                 .db
-                .view(|tx| tx.placement_at(sibling))?
+                .view(|tx| tx.placement_at(sibling, &f.config.data_tree_geometry()))?
                 .expect("sibling placement")
         };
         assert_eq!(stored.data_size, f.tx.header.data_size);
@@ -2661,8 +2669,11 @@ mod tests {
         f.ensure_block_indexed()
             .map_err(|err| MigrationError::Other(err.to_string()))?;
         let mut block = (*f.block).clone();
-        let (tx_root, _) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&f.tx.header));
+        let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&f.tx.header),
+        )
+        .map_err(|err| MigrationError::Other(err.to_string()))?;
         {
             let publish = &mut block.data_ledgers[DataLedger::Publish];
             publish.tx_root = tx_root;

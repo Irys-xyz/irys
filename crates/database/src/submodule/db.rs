@@ -4,6 +4,7 @@ use std::path::Path;
 
 use irys_types::{
     ChunkDataPath, ChunkPathHash, DataCommitment, H256, PartitionChunkOffset, TxPath, TxPathHash,
+    data_tree::Geometry,
 };
 use reth_db::{
     DatabaseEnv,
@@ -212,7 +213,7 @@ pub fn add_full_tx_path<T: DbTxMut>(
     Ok(())
 }
 
-/// Get the `(data_root, prefix_hash)` binding for a tx_path hash.
+/// Get the data identity and noted-tree claims for a tx_path hash.
 pub fn get_tx_leaf_binding<T: DbTx>(
     tx: &T,
     path_hash: TxPathHash,
@@ -220,13 +221,12 @@ pub fn get_tx_leaf_binding<T: DbTx>(
     Ok(tx.get::<TxLeafBindingByTxPathHash>(path_hash)?)
 }
 
-/// Store the `(data_root, prefix_hash)` a tx_path leaf folds from, keyed by the tx_path
-/// hash, so the real `data_root` can be recovered (and the proof leaf re-verified via the
-/// fold) on read once `prefix_hash` is folded into the ledger `tx_root` leaf.
+/// Store the data identity and noted-tree claims for a tx_path hash.
 pub fn add_tx_leaf_binding<T: DbTxMut>(
     tx: &T,
     path_hash: TxPathHash,
     binding: &TxLeafBinding,
+    _geometry: &Geometry,
 ) -> eyre::Result<()> {
     tx.put::<TxLeafBindingByTxPathHash>(path_hash, binding.clone())?;
     Ok(())
@@ -877,16 +877,23 @@ fn assign_tx_interval<T: DbTxMut + DbTx>(
                 continue;
             }
             let incoming = get_tx_leaf_binding(tx, hash)?
-                .ok_or_else(|| eyre::eyre!("incoming interval has no data-root binding"))?
-                .data_commitment;
+                .ok_or_else(|| eyre::eyre!("incoming interval has no data-root binding"))?;
             let existing = get_tx_leaf_binding(tx, row.tx_path_hash)?
-                .ok_or_else(|| eyre::eyre!("live interval has no data-root binding"))?
-                .data_commitment;
-            if incoming != existing {
-                tracing::error!(%start, %end, %existing, %incoming,
-                    "refusing placement over a different data commitment");
+                .ok_or_else(|| eyre::eyre!("live interval has no data-root binding"))?;
+            if incoming.data_tree_root != existing.data_tree_root
+                || incoming.data_size != existing.data_size
+            {
+                tracing::error!(
+                    %start,
+                    %end,
+                    incoming_root = %incoming.data_tree_root,
+                    incoming_size = incoming.data_size,
+                    existing_root = %existing.data_tree_root,
+                    existing_size = existing.data_size,
+                    "refusing placement over different data"
+                );
                 eyre::bail!(
-                    "placement [{start}, {end}] for {incoming} overlaps live commitment {existing}"
+                    "placement [{start}, {end}] overlaps live data with another root or size"
                 );
             }
         }
@@ -1038,11 +1045,12 @@ mod tests {
     };
     use crate::{
         IrysDatabaseArgs as _, open_or_create_db,
-        submodule::tables::{DataRootInfo, SubmoduleTables},
+        submodule::tables::{DataRootInfo, SubmoduleTables, TxLeafBinding},
     };
     use irys_types::H256;
     use irys_types::PartitionChunkOffset;
     use irys_types::RelativeChunkOffset;
+    use irys_types::data_tree::Geometry;
     use irys_types::{DataCommitment, DataTreeRoot};
     use reth_db::Database as _;
     use reth_db::mdbx::DatabaseArguments;
@@ -1389,9 +1397,20 @@ mod tests {
     }
 
     fn put_path_hashes(db: &reth_db::DatabaseEnv, offsets: &[u32]) -> eyre::Result<()> {
-        use super::set_path_hashes_by_offset;
+        use super::{add_tx_leaf_binding, set_path_hashes_by_offset};
         let path_hashes = sample_hashes();
+        let tx_path_hash = path_hashes.tx_path_hash.expect("sample tx path hash");
         let tx = db.tx_mut()?;
+        add_tx_leaf_binding(
+            &tx,
+            tx_path_hash,
+            &TxLeafBinding {
+                data_tree_root: tx_path_hash,
+                data_size: 1,
+                ..Default::default()
+            },
+            &Geometry::TESTING,
+        )?;
         for off in offsets {
             set_path_hashes_by_offset(&tx, o(*off), path_hashes.clone())?;
         }

@@ -2856,7 +2856,10 @@ mod tests {
         range: LedgerChunkRange,
         block_height: u64,
     ) -> eyre::Result<()> {
-        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(header));
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(header),
+        )?;
         storage.index_transaction_data(header, &paths[0].proof, range, block_height)
     }
 
@@ -2866,13 +2869,13 @@ mod tests {
     /// module's own interval state, so an empty guard can never evict.
     fn storage_modules_guard_with_durable(
         base_directory: std::path::PathBuf,
-        data_root: DataCommitment,
+        data_tree_root: DataTreeRoot,
         data_size: u64,
         offsets: &[u32],
     ) -> eyre::Result<StorageModulesReadGuard> {
         storage_modules_guard_with_durable_on(
             base_directory,
-            data_root,
+            data_tree_root,
             data_size,
             offsets,
             DataLedger::Submit,
@@ -2883,7 +2886,7 @@ mod tests {
     /// 0 of `ledger`.
     fn storage_modules_guard_with_durable_on(
         base_directory: std::path::PathBuf,
-        data_root: DataCommitment,
+        data_tree_root: DataTreeRoot,
         data_size: u64,
         offsets: &[u32],
         ledger: DataLedger,
@@ -2933,22 +2936,20 @@ mod tests {
                 .saturating_sub(1),
         )?;
         let tx_path_hash = H256::random();
-        // Callers look this placement up by the commitment they pass. The
-        // tree root is a different value, so a check that mixes the two fails.
-        let data_commitment = data_root;
-        let mut root_bytes = data_commitment.0.0;
-        root_bytes[0] ^= 0xff;
-        let data_tree_root = H256(root_bytes);
+        let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_path_hash,
+                data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let binding = TxLeafBinding::from_header(0, &header);
+        let data_commitment = binding.data_commitment(&sm_config.data_tree_geometry());
         let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0_u32))?;
         submodule.db.update(|tx| {
-            tx.add_tx_leaf_binding(
-                tx_path_hash,
-                &TxLeafBinding {
-                    data_root: data_tree_root,
-                    prefix_hash: H256::zero(),
-                    data_commitment,
-                },
-            )?;
+            tx.add_tx_leaf_binding(tx_path_hash, &binding, &sm_config.data_tree_geometry())?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0_u32),
                 PartitionChunkOffset::from(placement_end),
@@ -2959,7 +2960,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset::from(0_i32),
                     data_size,
-                    data_tree_root: DataTreeRoot(data_tree_root),
+                    data_tree_root,
                 },
             )
         })?;
@@ -3430,8 +3431,10 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("fixture transaction has no chunk"))?;
         let geometry = config.data_tree_geometry();
         let data_commitment = chunk.data_commitment(&geometry);
-        let (_, old_paths) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&old_tx.header));
+        let (_, old_paths) = DataTransactionLedger::merklize_tx_root(
+            old_tx.header.ledger_id,
+            std::slice::from_ref(&old_tx.header),
+        )?;
         storage.index_transaction_data(
             &old_tx.header,
             &old_paths[0].proof,
@@ -3444,8 +3447,10 @@ mod tests {
         let new_offset = PartitionChunkOffset::from(4);
         assert!(storage.is_data_chunk_persisted_at(old_offset));
 
-        let (_, new_paths) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&new_tx.header));
+        let (_, new_paths) = DataTransactionLedger::merklize_tx_root(
+            new_tx.header.ledger_id,
+            std::slice::from_ref(&new_tx.header),
+        )?;
         let new_ledger_offset = u64::try_from(new_slot)? * 8 + 4;
         new_storage.index_transaction_data(
             &new_tx.header,
@@ -3743,7 +3748,7 @@ mod tests {
             let durable_offsets: &[u32] = if durable { &[0] } else { &[] };
             storage_modules_guard_with_durable(
                 _temp_dir.path().join("sm"),
-                tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+                tx_header.data_tree_root,
                 tx_header.data_size,
                 durable_offsets,
             )?
@@ -4979,7 +4984,7 @@ mod tests {
         let storage_modules_guard = match persisted_offsets {
             Some(offsets) => storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                data_key,
+                data_root,
                 data_size,
                 offsets,
             )?,
@@ -5121,7 +5126,7 @@ mod tests {
         let storage_modules_guard = if persist_data {
             let guard = storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                data_key,
+                data_root,
                 chunk_size,
                 &[0],
             )?;
@@ -5331,7 +5336,7 @@ mod tests {
         let storage_modules_guard = if case.persisted_own {
             storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                data_key,
+                cached.data_tree_root,
                 chunk_size,
                 &[0],
             )?
@@ -5774,8 +5779,10 @@ mod tests {
                     old_tx.header.data_tree_root != data_root,
                     "fixture old root collided with the cached root"
                 );
-                let (_tx_root, proofs) =
-                    DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&old_tx.header));
+                let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                    old_tx.header.ledger_id,
+                    std::slice::from_ref(&old_tx.header),
+                )?;
                 sm.index_transaction_data(
                     &old_tx.header,
                     &proofs[0].proof,
@@ -6020,7 +6027,7 @@ mod tests {
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let storage_modules_guard = storage_modules_guard_with_durable(
             sm_dir.path().to_path_buf(),
-            tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+            tx_header.data_tree_root,
             32,
             &[0],
         )?;
@@ -6458,7 +6465,7 @@ mod tests {
             cache_sender: tx,
             storage_modules_guard: storage_modules_guard_with_durable(
                 sm_dir.path().to_path_buf(),
-                tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING),
+                tx_header.data_tree_root,
                 tx_header.data_size,
                 &[0, 1],
             )?,
@@ -7795,7 +7802,7 @@ mod tests {
         let storage_modules_guard = match case.module {
             Some(copy) => storage_modules_guard_with_durable_on(
                 sm_dir.path().to_path_buf(),
-                data_root,
+                data_tree_root,
                 copy.placement_size,
                 copy.offsets,
                 copy.ledger,

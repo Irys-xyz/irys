@@ -306,7 +306,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         // solution or our own key, and checked against the same inputs. The
         // tx checks compare the header with the body, which the producer
         // builds from the same tx lists.
-        PreValidationError::BlockSignatureInvalid
+        PreValidationError::BlockHeaderVersionMismatch { .. }
+        | PreValidationError::BlockSignatureInvalid
         | PreValidationError::CumulativeDifficultyMismatch { .. }
         | PreValidationError::DataLedgersNotEmptyWhilePendingResize { .. }
         | PreValidationError::DifficultyMismatch { .. }
@@ -1790,8 +1791,10 @@ pub trait BlockProdStrategy {
             vec![]
         };
 
-        // build a new block header
-        let mut irys_block = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1 {
+        // Build the common fields before the branch-local Fission state selects
+        // the signing format. Activation block E uses version 1. Its children
+        // and later descendants use version 2.
+        let header = irys_types::IrysBlockHeaderV1 {
             block_hash: H256::zero(), // block_hash is initialized after signing
             height: block_height,
             diff,
@@ -1807,7 +1810,8 @@ pub trait BlockProdStrategy {
             reward_address,
             reward_amount: block_reward.amount,
             miner_address: solution.mining_address,
-            signature: Signature::test_signature().into(), // temp value until block is signed with the mining singer
+            // The mining signer replaces this temporary value.
+            signature: Signature::test_signature().into(),
             timestamp: current_timestamp,
             system_ledgers,
             data_ledgers: {
@@ -1815,10 +1819,11 @@ pub trait BlockProdStrategy {
                     // Permanent Publish Ledger
                     DataTransactionLedger {
                         ledger_id: DataLedger::Publish.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::Publish.get_id(),
                             &mempool_bundle.publish_txs.txs,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .publish_txs
@@ -1843,10 +1848,11 @@ pub trait BlockProdStrategy {
                     // Term Submit Ledger
                     DataTransactionLedger {
                         ledger_id: DataLedger::Submit.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::Submit.get_id(),
                             &mempool_bundle.submit_txs,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .submit_txs
@@ -1889,10 +1895,11 @@ pub trait BlockProdStrategy {
 
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::OneYear.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::OneYear.get_id(),
                             &mempool_bundle.one_year_txs,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .one_year_txs
@@ -1907,10 +1914,11 @@ pub trait BlockProdStrategy {
                     });
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::ThirtyDay.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
+                        tx_root: DataTransactionLedger::compute_tx_root(
+                            DataLedger::ThirtyDay.get_id(),
                             &mempool_bundle.thirty_day_txs,
                         )
-                        .0,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .thirty_day_txs
@@ -1936,7 +1944,11 @@ pub trait BlockProdStrategy {
             oracle_irys_price: ema_calculation.oracle_price_for_block_inclusion,
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
-        });
+        };
+        let mut irys_block = match consensus_context.fission() {
+            irys_types::hardfork_config::Activation::Active(_) => IrysBlockHeader::V2(header),
+            irys_types::hardfork_config::Activation::Inactive => IrysBlockHeader::V1(header),
+        };
 
         // Validators reject a header whose signed bytes fit more than one value;
         // the producer must emit the one form they accept.
@@ -1946,7 +1958,7 @@ pub trait BlockProdStrategy {
             crate::block_validation::block_header_fields_are_canonical(&irys_block)
         );
 
-        // Now that all fields are initialized, Sign the block and initialize its block_hash
+        // Sign the complete canonical header and set its block hash.
         let block_signer = self.inner().config.irys_signer();
         block_signer
             .sign_block_header(&mut irys_block)

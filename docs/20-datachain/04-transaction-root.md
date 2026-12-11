@@ -1,0 +1,192 @@
+# Ledger transaction root
+
+Each data-ledger entry has a `tx_root`. The root commits to the ordered
+transactions in that ledger entry. An empty ledger has `tx_root = 0x00...00`.
+
+The node uses this format for every block, with no fork switch. This is safe
+because no existing block has a non-empty data ledger: mainnet has only
+commitment transactions, and validation keeps data ledgers empty while the
+Fission activation is pending. An empty ledger has the same zero root in the
+old and the new format, so existing blocks still validate.
+
+## Leaf value
+
+The node uses `TX_ROOT_LEAF_TAG = 0x05`. The L1 tag table is in
+`crates/data-tree/docs/spec.md` section 3.
+
+For transaction `tx` in ledger `ledger_id`, the leaf value is:
+
+```text
+SHA-256(
+  0x05
+  || be32(ledger_id)
+  || tx.id[32]
+  || data_tree_root[32]
+  || be64(data_size)
+  || be64(prefix_size)
+  || u8(metadata_format)
+)
+```
+
+The preimage is 86 bytes. The node hashes the preimage one time.
+`ledger_id` is the ledger entry that holds the leaf. Thus, the Submit leaf and
+the Publish leaf for one transaction are different.
+
+The leaf identifies the transaction, the inclusion ledger, the data tree, the
+raw data size, and the prefix format. A receipt verifier can use block-header
+data only. The verifier does not need a transaction-header lookup. The
+verifier does not need a transaction-signature check. The gateway copies these
+leaf bytes without a change.
+
+## Prefix commitment decision
+
+The protocol removes `prefix_hash` from the data transaction header and from
+all values that come from the header. The prefix is `data[0..prefix_size]`.
+The data tree already commits to these bytes. The node did not check
+`prefix_hash` against the data. Thus, this field was a second commitment from
+the signer, and it could disagree with the data permanently.
+
+The transaction-root leaf binds `data_tree_root`, `data_size`, and
+`prefix_size`. A receipt can prove the prefix bytes with one segment range
+proof. The proof starts at offset 0 and uses the data commitment. The verifier
+only needs the receipt and the block header. It does not need a transaction
+header lookup, a transaction signature check, or a second prefix commitment.
+
+The node does not use a fork switch for this change, for the same reason as
+the leaf format: no existing block includes a data transaction. The node does
+not accept data transaction headers that contain the removed field. Database
+schema V5 is not released, so the node changes the V5 formats in place.
+
+## Tree and path
+
+The node makes a noted tree as specified in
+`crates/data-tree/docs/spec.md` section 13. The leaves have ledger transaction
+order. Each leaf size is the raw `data_size`. The note is the cumulative raw
+size. The note does not use chunk padding. Zero leaves give a root of 32 zero
+bytes. The count wrapper is not applied.
+
+The noted tree does not accept a zero-size leaf. Structural transaction
+validation rejects `data_size == 0` before the mempool or a block producer can
+use the transaction.
+
+A `tx_path` is `NotedTree::proof(leaf_index)`. A verifier gets `leaf_index`
+and `leaf_count` from trusted block data. The verifier must not get either
+value from the proof. The count root binds `leaf_count` into `tx_root`, so a
+wrong count fails even when it gives the same proof shape.
+
+The verifier does these checks:
+
+1. Call `validate_noted_path(tx_root, leaf_index, leaf_count, tx_path)`.
+2. Require the returned value to equal `tx_root_leaf(ledger_id, owning_tx)`.
+3. Require the returned `[start, end)` range to equal the transaction raw byte
+   range in the ledger entry.
+4. Require `end - start == data_size`.
+
+PoA still selects the owning transaction from the chunk layout. It then maps
+that transaction to its raw byte range. This rule keeps the existing mapping
+from padded chunks to raw transaction bytes.
+
+## Stored path binding
+
+The V5 submodule record stores the inputs of one transaction-root leaf:
+
+- `ledger_id`
+- `tx_id`
+- `data_tree_root`
+- `data_size`
+- `prefix_size`
+- `metadata_format`
+
+These fields use 85 bytes. The record does not store `data_commitment`,
+`tx_root`, the leaf value, `leaf_index`, or `leaf_count`.
+
+When the node reads a stored `tx_path`, it first checks the path format. The
+path length must be more than zero and must be a multiple of 40 bytes. The
+first 40-byte step contains the 32-byte leaf value and its 8-byte note. The
+node builds the leaf value from all fields in the record. It requires this
+value to equal the value in the first step. Thus, the check binds
+`data_tree_root` and all other leaf inputs to the stored path.
+
+This local check does not walk the path to a `tx_root`. It does not prove the
+leaf position or the leaf count. PoA validation gets these values and the
+`tx_root` from trusted block data. It checks the full path against that root.
+The node derives `data_commitment` from `data_tree_root` and `data_size` with
+the active consensus geometry.
+
+## Shared vectors
+
+The gateway vectors are in
+`crates/types/vectors/tx_root_noted.json`. A unit test generates the same JSON
+values and compares them with the file. The file includes one empty ledger.
+Its root is 32 zero bytes and it has no proofs.
+
+## Transaction receipt
+
+A `TxReceipt` proves that one data transaction is in one data ledger of one
+block. The verifier needs the receipt and the block header. It does not need a
+transaction header. It does not check a transaction signature.
+
+The block signature covers the RLP signing preimage of the header. The header
+version selects this preimage. A version 1 preimage contains `PoaData.chunk`
+and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
+contains `chunk_hash`, which is `SHA-256(poa.chunk)`. Block validation must
+check that the chunk has this hash before it uses the chunk.
+
+Fission activates this change on each branch. The activation block E uses
+version 1. Each child of E and each later block uses version 2. Validation gets
+this state from the parent block's epoch snapshot. Block production uses the
+same state.
+
+Version 2 removes 256 KiB from the signing preimage. The block hash is
+`keccak(signature)`. A receipt for a version 2 header does not need the PoA
+chunk. It can use a header with `poa.chunk = None`. A receipt for a version 1
+header needs the signed PoA chunk.
+
+The receipt has these fields:
+
+- `blockHash`: The base58 block hash.
+- `ledgerId`: The numeric data ledger ID.
+- `txId`: The base58 transaction ID.
+- `dataRoot`: The base58 data-tree root.
+- `dataSize`: The raw data size as a decimal JSON string.
+- `prefixSize`: The prefix size as a decimal JSON string.
+- `metadataFormat`: The metadata format as a JSON number.
+- `txPath`: The base64url noted-tree proof.
+- `bytes`: The optional base64url bytes from data offset 0.
+- `rangeProof`: The optional base64url segment range proof for `bytes`.
+
+`bytes` and `rangeProof` are both present or both absent. They are absent when
+the requested length and `prefixSize` are both 0. The proof format proves
+complete segments. Thus, the covered byte count can be larger than the
+requested minimum. It is smaller than the requested minimum plus one segment.
+The last data segment can be short.
+
+The verifier does these steps in this order:
+
+1. Check the block-header signature. Check that `blockHash` equals the header
+   block hash. The caller must also check that the header is on a chain that
+   the caller trusts. Receipt verification does not check chain membership.
+2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
+   `txIds`. The position is `leaf_index`. The list length is `leaf_count`.
+3. Call `validate_noted_path(tx_root, leaf_index, leaf_count, txPath)`. Require
+   the opened value to equal the transaction-root leaf from the receipt fields.
+   Require `end - start == dataSize`. Keep the proved ledger range
+   `[start, end)`.
+4. If `bytes` is present, compute
+   `data_commitment(Geometry::MAINNET, dataRoot, dataSize)`. Mainnet and testnet
+   use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
+   `verify_segment_range` with `first_segment = 0`. Require the covered byte
+   count to be at least `prefixSize`.
+
+The result contains all bound leaf fields, the proved ledger range, the prefix
+bytes, and all covered bytes.
+
+The node builds `txPath` again from the transaction headers in the selected
+block ledger. It checks the new root against the signed block header. For the
+data proof, it reads the unpacked covered chunks from storage modules or the
+chunk cache. It uses each stored chunk proof. The
+`segment_range_proof_from_chunk_proofs` helper selects the outside siblings
+from the first and last chunk proofs. It builds the in-chunk boundary hashes
+from the first and last chunk bytes. The helper output is byte-for-byte equal
+to `DataTree::segment_range_proof`. The node returns `404` if a required chunk
+is not stored.

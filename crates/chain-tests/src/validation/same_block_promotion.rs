@@ -157,7 +157,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     )?;
     let proofs_list = IngressProofsList(vec![manual_proof]);
     let mut older_tx = tx.clone();
-    older_tx.header.prefix_hash = irys_types::H256::repeat_byte(0xa5);
+    older_tx.header.metadata_format = 0xa5;
     let older_tx = test_signer.sign_transaction(older_tx)?;
     let older_proof = generate_ingress_proof(
         &genesis_signer,

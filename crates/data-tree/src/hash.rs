@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::error::SizeError;
+use crate::error::{NotedError, SizeError};
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::types::{
     ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
@@ -16,11 +16,19 @@ use crate::types::{
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
 const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
 
+/// Domain tag for a node ledger `tx_root` leaf (spec §3, §13).
+pub const TX_ROOT_LEAF_TAG: u8 = 0x05;
+
 /// Data-tree domain tags (spec §3).
 ///
-/// Every data-tree preimage starts with one of these bytes. Tags `0x05` to
-/// `0x07` are reserved for proposed designs. Do not assign them. `0x08` is the
-/// data chunk leaf. `0x09` to `0x0b` are the signer-bound ingress tree.
+/// The L1 registry is `0x00` leaf, `0x01` node, `0x02` size, `0x03` chunk key,
+/// `0x04` ticket, `0x05` tx-root leaf ([`TX_ROOT_LEAF_TAG`]), `0x06` noted
+/// leaf, `0x07` noted node, `0x08` chunk index, `0x09` ingress segment,
+/// `0x0a` ingress chunk, `0x0b` ingress range, `0x0c` data commitment, and
+/// `0x14` noted-tree count root. `0x0d` and `0x0e` are free. `0x0f..=0x13` is
+/// reserved for the L1 header signing commitment. The miner signs it. `0xff`
+/// is the L2 escape. L1 never assigns it. No tagged L1 preimage starts with
+/// `0xff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TreeDomainTag {
@@ -34,6 +42,10 @@ pub enum TreeDomainTag {
     ChunkKey = 0x03,
     /// Mining ticket. Defined by the segment-PoA spec. Not used by this tree (spec §3).
     Ticket = 0x04,
+    /// `0x06 ‖ value ‖ be64(end)` (41 B): a noted-tree leaf (spec §13).
+    NotedLeaf = 0x06,
+    /// `0x07 ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §13).
+    NotedNode = 0x07,
     /// `0x08 ‖ be32(c) ‖ R_c` (37 B): the chunk-level leaf, the chunk index and
     /// the chunk root (spec §3).
     ChunkIndex = 0x08,
@@ -43,6 +55,10 @@ pub enum TreeDomainTag {
     IngressChunk = 0x0a,
     /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
     IngressRange = 0x0b,
+    /// `0x0c ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
+    Commitment = 0x0c,
+    /// `0x14 ‖ inner_root ‖ be32(leaf_count)` (37 B): a noted-tree count root (spec §13).
+    NotedCount = 0x14,
 }
 
 impl TreeDomainTag {
@@ -114,6 +130,46 @@ pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
         TreeDomainTag::ChunkIndex.as_byte(),
         &[&chunk_index.to_be_bytes(), chunk_root.as_bytes()],
     ))
+}
+
+/// `H(0x06 ‖ value ‖ be64(end))`: a noted-tree leaf (spec §13).
+pub(crate) fn noted_leaf(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::NotedLeaf.as_byte(),
+        &[value, &end.to_be_bytes()],
+    ))
+}
+
+/// `H(0x07 ‖ left ‖ right ‖ be64(pivot))`: a noted-tree node (spec §13).
+pub(crate) fn noted_node(left: &NodeHash, right: &NodeHash, pivot: u64) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::NotedNode.as_byte(),
+        &[left.as_bytes(), right.as_bytes(), &pivot.to_be_bytes()],
+    ))
+}
+
+pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedError> {
+    u32::try_from(leaf_count).map_err(|_| NotedError::LeafCountOutOfRange { leaf_count })
+}
+
+/// Noted-tree root (spec §13).
+///
+/// `leaf_count == 0` returns 32 zero bytes and ignores `inner_root`. The count
+/// wrapper is not applied. An empty ledger keeps this zero `tx_root`.
+/// Any other count is `H(0x14 ‖ inner_root ‖ be32(leaf_count))`.
+/// A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
+pub(crate) fn noted_count_root(
+    inner_root: &NodeHash,
+    leaf_count: usize,
+) -> Result<NodeHash, NotedError> {
+    if leaf_count == 0 {
+        return Ok(NodeHash::from([0; HASH_SIZE]));
+    }
+    let leaf_count = checked_noted_leaf_count(leaf_count)?;
+    Ok(NodeHash::from(digest(
+        TreeDomainTag::NotedCount.as_byte(),
+        &[inner_root.as_bytes(), &leaf_count.to_be_bytes()],
+    )))
 }
 
 /// `H(0x09 ‖ signer[20] ‖ bytes)`. Segment bytes keep their exact length (spec §12).
@@ -231,9 +287,14 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// `node(data_tree_root, size_witness(G, data_size))` (spec §4).
+/// `H(0x0c ‖ data_tree_root ‖ size_witness(G, data_size))` (spec §4).
+///
+/// A commitment has its own tag. Thus, a commitment cannot have the same hash
+/// form as an internal tree node.
 pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64) -> DataCommitment {
-    let root_hash = NodeHash::from(*root.as_bytes());
-    let witness = NodeHash::from(*size_witness(geometry, data_size).as_bytes());
-    DataCommitment::from(*node(&root_hash, &witness).as_bytes())
+    let witness = size_witness(geometry, data_size);
+    DataCommitment::from(digest(
+        TreeDomainTag::Commitment.as_byte(),
+        &[root.as_bytes(), witness.as_bytes()],
+    ))
 }

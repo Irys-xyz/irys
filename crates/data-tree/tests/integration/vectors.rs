@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
-    MAX_SUBTREE_HEIGHT, NodeHash, SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf,
-    chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node, size_witness,
-    verify_chunk, verify_segment, verify_segment_range,
+    MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedPath, NotedTree, SizeError, SubtreeHeight,
+    VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
+    ingress_range_witness, leaf, node, size_witness, validate_noted_path, verify_chunk,
+    verify_segment, verify_segment_range,
 };
 use serde::Deserialize;
 
@@ -46,6 +47,9 @@ const MULTI_SEGMENT_CASES: usize = 6;
 /// spec §10 negative list, with one case per sibling bit of the printed segment proof,
 /// plus the spec §5 verifier-rule cases.
 const FIXED_NEGATIVE_CASES: usize = 23;
+
+/// Six positive shapes, including the empty tree, and nine negative cases (spec §10).
+const NOTED_TREE_CASES: usize = 17;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -131,12 +135,13 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 11] = [
+const FILE_NAMES: [&str; 12] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress.json",
     "multi_segment.json",
     "negative.json",
+    "noted_tree.json",
     "primitives.json",
     "roots_mainnet.json",
     "roots_testing.json",
@@ -160,6 +165,7 @@ fn shared_vectors_match_the_crate_and_spec() {
         read_json("segment_range_negative.json");
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
+    let noted: VectorFile<NotedTreeCase> = read_json("noted_tree.json");
 
     assert_eq!(primitives.cases.len(), PRIMITIVE_CASES);
     assert_eq!(roots_testing.cases.len(), TESTING_ROOT_CASES);
@@ -201,6 +207,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     );
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
+    assert_eq!(noted.cases.len(), NOTED_TREE_CASES);
     assert_descriptions(
         &primitives.description,
         &roots_testing.description,
@@ -225,6 +232,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert!(chunk_proofs.geometry.is_none());
     assert!(ingress.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
+    assert!(noted.geometry.is_none());
     assert_same_geometry(
         segment_range_proofs.geometry.as_ref().unwrap(),
         Geometry::TESTING,
@@ -257,6 +265,107 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_segment_range_negative(&segment_range_negative);
     check_multi_segment(&multi_segment);
     check_negative(&negative);
+    check_noted(&noted);
+}
+
+fn check_noted(file: &VectorFile<NotedTreeCase>) {
+    assert_eq!(
+        file.description,
+        "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
+    );
+    for case in &file.cases {
+        match case {
+            NotedTreeCase::Positive {
+                name,
+                leaves,
+                root,
+                proofs,
+            } => {
+                let leaves = decode_noted_leaves(leaves);
+                let tree = NotedTree::from_leaves(&leaves).unwrap();
+                assert_eq!(tree.leaf_count(), leaves.len(), "{name}");
+                assert_eq!(hex_of(tree.root()), *root, "{name}");
+                for vector in proofs {
+                    let proof = decode_hex(&vector.proof, name);
+                    assert_eq!(
+                        hex_of(tree.proof(vector.leaf_index).unwrap()),
+                        vector.proof,
+                        "{name} leaf {}",
+                        vector.leaf_index
+                    );
+                    assert_eq!(
+                        validate_noted_path(
+                            &NodeHash::from(decode_hash(root)),
+                            vector.leaf_index,
+                            leaves.len(),
+                            &proof,
+                        ),
+                        Ok(NotedPath {
+                            value: decode_hash(&vector.value),
+                            start: vector.start,
+                            end: vector.end,
+                        }),
+                        "{name} leaf {}",
+                        vector.leaf_index
+                    );
+                }
+            }
+            NotedTreeCase::Negative {
+                name,
+                leaves,
+                root,
+                leaf_index,
+                leaf_count,
+                proof,
+                expected_error,
+            } => {
+                let tree = NotedTree::from_leaves(&decode_noted_leaves(leaves)).unwrap();
+                // Note-rule cases store the count root of the mutated proof.
+                // A non-zero root at count 0 is not the empty-tree root.
+                let root_is_not_the_leaf_root = matches!(
+                    name.as_str(),
+                    "rule_a_leaf_note"
+                        | "rule_b_right_pivot"
+                        | "rule_c_left_pivot"
+                        | "nonzero_root_at_zero_count"
+                );
+                if root_is_not_the_leaf_root {
+                    assert_ne!(hex_of(tree.root()), *root, "{name}");
+                } else {
+                    assert_eq!(hex_of(tree.root()), *root, "{name}");
+                }
+                let result = validate_noted_path(
+                    &NodeHash::from(decode_hash(root)),
+                    *leaf_index,
+                    *leaf_count,
+                    &decode_hex(proof, name),
+                );
+                let error = result.expect_err("negative noted vector must fail");
+                assert_eq!(noted_error_kind(&error), *expected_error, "{name}");
+            }
+        }
+    }
+}
+
+fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)> {
+    leaves
+        .iter()
+        .map(|leaf| (decode_hash(&leaf.value), leaf.size))
+        .collect()
+}
+
+fn noted_error_kind(error: &NotedError) -> &'static str {
+    match error {
+        NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
+        NotedError::OffsetOverflow { .. } => "OffsetOverflow",
+        NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
+        NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
+        NotedError::InvalidProofLength { .. } => "InvalidProofLength",
+        NotedError::InvalidLeafNote => "InvalidLeafNote",
+        NotedError::InvalidRightPivot => "InvalidRightPivot",
+        NotedError::InvalidLeftPivot => "InvalidLeftPivot",
+        NotedError::RootMismatch => "RootMismatch",
+    }
 }
 
 /// Generator description text (`examples/gen_vectors.rs`). A wording change
@@ -374,11 +483,11 @@ fn assert_descriptions(
             "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
             "size_proof_wrong_size_<check>_<n>_as_<n'>: for n in 1, 8, 9, 32, 33, 112, and 157, ",
             "the honest rightmost chunk or rightmost data segment of the n'-byte upload and its proof, ",
-            "at the indexes computed from n', against node(data_tree_root(n), size_witness(G, n')). ",
+            "at the indexes computed from n', against H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n')). ",
             "n' is n - 1, n + 1, the nearest size with another chunk count, and the nearest segment ",
             "boundary with the same chunk count (spec §9 size proof). ",
             "chunk_root_as_leaf: honest one-chunk bytes and proof against ",
-            "node(chunk_root(bytes), size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). ",
+            "H(0x0c ‖ chunk_root(bytes) ‖ size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). ",
             "rightmost_segment_padding_slot: the honest siblings of segment 3 of n = 20, the last hash ",
             "size_witness(G, 25), and the one byte of segment 3 of the 25-byte upload, shown as the ",
             "rightmost data segment of n' = 25 against the commitment re-derived for 25."
@@ -520,43 +629,43 @@ const TESTING_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
         1,
         1,
         "0f5fe2ca48d3d3f37848fc851257fc094c8b27feaa82c905b2b8ffbd177f6543",
-        "6766c8a6ed3afeaeb38d74b508b774ee33c8396d1061ac2bd272bedd02f5c421",
+        "1484789ef786ac19d899870f09c570e3b30fe569357bd172b51042e87735ab87",
     ),
     (
         8,
         1,
         "bed46322520adad4b5c1808a4a30269e4fdbf89e89b83a1b8439442c01db2c83",
-        "e35809d4fdba5e31164f9e58ac91d659a117776eb7748cd7e518239039a92f2b",
+        "4c36a645fd462ec81947122bc1c8b0a943867677cc71b9bab829b11f0dafebb6",
     ),
     (
         9,
         1,
         "ffa37bcad0b5968333e8f06b23b1f4cc430d4ae8a37a344de34ffc631dd8bf21",
-        "515b428e3fa513840a5cf842a30d364a47d3cba26d7a483c845431d7ffebc852",
+        "bca6ca8075a805cba8ad4bfb37bf75aac9c1a3fed412d9b0b11168741e3cd723",
     ),
     (
         32,
         1,
         "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0d",
-        "c21dea135c5673eb07cf2d641d7893b22ca83dd0986dc51b09b99b29026fdd6f",
+        "7687e7107bc1fb06ec30d9511d9fde36dd6593290c2f987deeba1ec96798d9fc",
     ),
     (
         33,
         2,
         "3bf5a0750be0980d8941fdf6778ba8b61b633599aee08a7d710d8566a4baa787",
-        "c6ae46330fe254aebad232ff69bd954da161053bf629b8a64f130a4b2a4eb54d",
+        "77c6b9844bda984296e32693cb0e2e476318b0e5f0815372e89a0d4759756d32",
     ),
     (
         112,
         4,
         "0a22641c8d9f53afbe333e832a5187307f4d4f31a0b43dad7ea3dfc0f84deb6e",
-        "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620",
+        "0e3fd80b79b948ba038780b224bbde1ffa99e68982ebd3f1934b37d7be64715b",
     ),
     (
         157,
         5,
         "ca4c355dba86031d9f6eb8d8955305abf03cdc51de06ed264873a247148d64e1",
-        "74e1e5bff4f5047875b49f5d20afc762335d3c07002b8e55acba6e65357ba20d",
+        "bee0d214ef6d2eaad82388b88e0177ec34ba4c6d7b59a4b280b8dd2bc8517df3",
     ),
 ];
 
@@ -566,55 +675,55 @@ const MAINNET_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
         1,
         1,
         "646847d975529f524fd1f887a1dbdfb4514bece22e63e115d8a27b596bc5b827",
-        "a345efb5e682e6b6d54bf57e9d5632976c1ccef897b0214a1c4c2b4cece7eb5a",
+        "6b37e8d38bffbd2f6c6d98fdb751c5336e3989d3df58c5f7839794b27fcda179",
     ),
     (
         4_095,
         1,
         "ead4d363fdb5a39a35e89c15b67574c9116018ad3f02264c1ab7a7248f44b632",
-        "8994d60a594d001d6511afd273403fdc41c48e5e7b744a640ffab046737959b0",
+        "02dd57454fc5f775d271430b72ff9371391b0820951268eb9b6f0b0d11b83102",
     ),
     (
         4_096,
         1,
         "b298a715260a196611a1a200298372756ad785dd459933d83ddfde245cd93bed",
-        "46e6159e0bfad886ad65fd1a4c48ae7f93160944353e7d678a6d2a2f14178d30",
+        "7002aa691c604d33274d43a38e11a9f18c8095584c437a7a7c6fa2061fb0c519",
     ),
     (
         4_097,
         1,
         "2a6d480a36e68670061d18861bb2c4308663b7c26963d4b13fbc5ccf42b463d2",
-        "d57e36e3153ab9be17bd7cb1421909fbfe4360ee9d6d126d6a8705dcdf1e030f",
+        "95f947072ba1acfbf3282ea46c9251a2362804367539464103c2e8aa9187f431",
     ),
     (
         262_143,
         1,
         "32ca509db863c5bccc517b8f6e94927da71404e1023f89c93390ff58af9326da",
-        "2bb9b4b7a3b6eeecb1e99eae46cd85efd969619f2d65e649628c10f4d53d544c",
+        "fef86c8f6698ed0472d3d2e429b3449553903bd145ce66e78cdb528ed69b4c78",
     ),
     (
         262_144,
         1,
         "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d",
-        "9821bdbe69355f8a624164e5d73fb676e2cfb7af7483327cf6fc922c0b873b39",
+        "b261308eaced11c8415adc30130caa81b0176866d10f3b7d605b221c842b20d4",
     ),
     (
         262_145,
         2,
         "5504c86e3cf316bf05ecd96a2585c3b09781382c25f6c664b5330a5a444c3101",
-        "d9243949c7c500fa0606a8a7d4ad4285c727e81944f42d283f49f0d0544e770c",
+        "6d8c4b4e8b74e1fe76fd271673dcd9122c8237deab746d581947c0e33265d28c",
     ),
     (
         917_504,
         4,
         "7f4f92981ff51822adf2c7f7a394a9536e764256c8bd8b4d5daef31a62b8de07",
-        "0e751421c6429cba0e9ac6edc8c32edb88006e0d052518f6bd933d4b2a000d5e",
+        "9e8167dfda6281659470abcf2a89e0529e79142f29d7e198061b41c6d1bb907d",
     ),
     (
         1_310_720,
         5,
         "29f12d7ecbcface82c0ca4787c60bd6d6a0fb271a173599c977eee68aff59731",
-        "bac42e0026f41eff11d056d4ee30904dcf963734eef88c310c9a950f72ab0069",
+        "c6802612d7ac5f95b10733288ddba51dbc85f83844c0863337fdc69c6c6f41c0",
     ),
 ];
 
@@ -665,7 +774,7 @@ fn assert_spec_chunk_proof(file: &VectorFile<ChunkProofCase>) {
     );
     assert_eq!(
         case.data_commitment,
-        "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620"
+        "0e3fd80b79b948ba038780b224bbde1ffa99e68982ebd3f1934b37d7be64715b"
     );
 }
 
@@ -721,11 +830,11 @@ fn assert_spec_chunk_key(file: &VectorFile<PrimitiveCase>) {
     assert_eq!(*chunk_index, 3);
     assert_eq!(
         *commitment,
-        "82204503a718db465b3eeecea24b2896411211af0080555657eb2098fb969620"
+        "0e3fd80b79b948ba038780b224bbde1ffa99e68982ebd3f1934b37d7be64715b"
     );
     assert_eq!(
         *hash,
-        "507655a3cf308a380bd30de15bade83e504e6271cbba0482de73d5e58fe37bbc"
+        "27529e20d53a20340c56e189d82a0d5eeaabbd7eb71679a7b4a6685fef753d76"
     );
 }
 
@@ -1924,6 +2033,43 @@ struct GeometryJson {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NotedLeafVector {
+    value: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum NotedTreeCase {
+    Positive {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        proofs: Vec<NotedProofVector>,
+    },
+    Negative {
+        name: String,
+        leaves: Vec<NotedLeafVector>,
+        root: String,
+        leaf_index: usize,
+        leaf_count: usize,
+        proof: String,
+        expected_error: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotedProofVector {
+    leaf_index: usize,
+    value: String,
+    start: u64,
+    end: u64,
+    proof: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LeafInput {
     pattern: String,
     data_size: u64,
@@ -2169,7 +2315,7 @@ enum Mutation {
     ChunkProofAtMovedIndex,
     /// The claimed upload's honest rightmost proof against the source root (spec §9).
     RightmostProofOfClaimedSize,
-    /// One-chunk proof against `node(R_0, size_witness(G, n))` (spec §4).
+    /// One-chunk proof against `H(0x0c ‖ R_0 ‖ size_witness(G, n))` (spec §4).
     CommitmentOverChunkRoot,
     /// The source siblings of a padding slot as the claimed rightmost data segment (spec §9).
     PaddingSlotAsRightmostSegment,
@@ -2457,7 +2603,8 @@ fn check_chunk_proof_at_moved_index(geometry: &Geometry, case: &NegativeCase) {
 }
 
 /// spec §9 size proof: the `n'`-byte upload's honest rightmost proof, at the
-/// indexes computed from `n'`, against `node(data_tree_root(n), size_witness(G, n'))`.
+/// indexes computed from `n'`, against
+/// `H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n'))`.
 fn check_rightmost_proof_of_claimed_size(geometry: &Geometry, case: &NegativeCase) {
     let claims = SIZE_PROOF_CLAIMS
         .iter()

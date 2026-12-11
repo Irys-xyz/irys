@@ -2,24 +2,20 @@
 //!
 //! Mining calls [`derive_tx_path_at_offset_with`] when a submodule index has no
 //! stored tx path. The bench binary times the same function. The bytes are the
-//! folded tree from [`DataTransactionLedger::merklize_tx_root`], with only the
+//! noted tree from [`DataTransactionLedger::merklize_tx_root`], with only the
 //! requested leaf encoded.
-//!
-//! The leaf is [`DataTransactionLedger::tx_root_leaf_value`] at every height.
-//! PoA validation uses that function with no height gate, so a block from
-//! before the prefix-hash fold and a block from after it take the same leaf.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use eyre::eyre;
 use irys_types::{
-    Base64, ChunkDataPath, DataCommitment, DataLedger, DataRootLeaf, DataTransactionHeader,
-    DataTransactionLedger, DataTreeRoot, H256, HASH_SIZE, Helpers as _, Node, PartitionChunkOffset,
-    Proof, ProofDeserialize as _, TxChunkOffset, TxPath,
-    data_tree::{Geometry, data_commitment, verify_data_chunk},
-    expected_chunk_byte_range, generate_data_root, generate_leaves_from_data_roots, hash_sha256,
-    validate_path,
+    ChunkDataPath, DataCommitment, DataLedger, DataTransactionHeader, DataTransactionLedger,
+    DataTreeRoot, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
+    data_tree::{
+        Geometry, NodeHash, NotedTree, data_commitment, validate_noted_path, verify_data_chunk,
+    },
+    expected_chunk_byte_range, hash_sha256,
 };
 use reth_db::DatabaseEnv;
 use reth_db::cursor::DbCursorRO as _;
@@ -57,7 +53,7 @@ pub struct DerivedTxPath {
     pub tx_id: H256,
     /// Number of txs in the ledger at that height. This is the tree width.
     pub tx_count: usize,
-    /// `data_root` of the tx. The proof leaf is the fold, not this hash.
+    /// `data_tree_root` of the tx. The proof leaf commits to the complete receipt identity.
     pub data_root: H256,
     /// Recomputed ledger `tx_root`.
     pub tx_root: H256,
@@ -72,7 +68,7 @@ pub struct DerivedTxPath {
     /// `data_size` of the tx.
     pub data_size: u64,
     /// Proof for `tx_index` only.
-    pub proof: Proof,
+    pub proof: TxRootProof,
     /// Consensus reads, including the read-transaction commit.
     pub db_nanos: u64,
     /// Tree build, one proof, and the root / leaf checks.
@@ -134,7 +130,7 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
 /// Rebuild the tx path for the tx that owns `chunk_offset` in `ledger`.
 ///
 /// Checks the recomputed root against the block header's ledger `tx_root`, and
-/// checks the proof leaf against `fold_tx_root_leaf` of that tx. `chunk_size`
+/// checks the proof leaf against `tx_root_leaf` of that tx. `chunk_size`
 /// must be the chain chunk size: the ledger span counts chunks, and the tree
 /// sizes leaves by `data_size` bytes.
 pub fn derive_tx_path_at_offset(
@@ -228,7 +224,7 @@ fn derive_tx_path_at_offset_timed(
         let cpu_at = Instant::now();
         let (tx_index, tx_ledger_start) =
             assign_tx_index(&headers, &bounds, chunk_offset, chunk_size)?;
-        let (tx_root, proof) = proof_for_headers(&headers, tx_index)?;
+        let (tx_root, proof) = proof_for_headers(ledger.get_id(), &headers, tx_index)?;
         let committed = committed_tx_root(&header, ledger)?;
         eyre::ensure!(
             tx_root == committed,
@@ -266,7 +262,7 @@ struct LoadedBlock {
     bounds: BlockBounds,
     headers: Vec<DataTransactionHeader>,
     tx_root: H256,
-    root: Node,
+    root: NotedTree,
 }
 
 impl TxPathBlockCache {
@@ -306,14 +302,19 @@ pub fn derive_tx_path_at_offset_cached(
     let cpu_at = Instant::now();
     let (tx_index, tx_ledger_start) =
         assign_tx_index(&block.headers, &block.bounds, chunk_offset, chunk_size)?;
-    let proof = resolve_proof_at(&block.root, tx_index)?;
+    let proof = proof_at(&block.root, &block.headers, tx_index)?;
     let chosen = &block.headers[tx_index];
-    let leaf = proof_leaf_hash(&proof)?;
-    let expected =
-        DataTransactionLedger::fold_tx_root_leaf(chosen.data_tree_root.0, chosen.prefix_hash);
+    let opened = validate_noted_path(
+        &NodeHash::from(block.tx_root.0),
+        tx_index,
+        block.headers.len(),
+        &proof.proof,
+    )?;
+    let expected = DataTransactionLedger::tx_root_leaf(ledger.get_id(), chosen);
     eyre::ensure!(
-        leaf == expected,
-        "proof leaf {leaf} != fold of tx {}",
+        H256(opened.value) == expected,
+        "proof leaf {} != leaf of tx {}",
+        H256(opened.value),
         chosen.id
     );
     let cpu_nanos = fit_nanos(cpu_at.elapsed())?;
@@ -345,7 +346,7 @@ fn load_block(
 ) -> eyre::Result<LoadedBlock> {
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
     let headers = db.view_eyre(|tx| block_ledger_tx_headers(tx, &header, ledger))?;
-    let (tx_root, root) = tree_for_headers(&headers)?;
+    let (tx_root, root) = tree_for_headers(ledger.get_id(), &headers)?;
     let committed = committed_tx_root(&header, ledger)?;
     eyre::ensure!(
         tx_root == committed,
@@ -482,7 +483,8 @@ pub fn derive_tx_path_synthetic_with(
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
         let cpu_at = Instant::now();
-        let (tx_root, proof) = proof_for_headers(&headers, leaf_index)?;
+        let (tx_root, proof) =
+            proof_for_headers(DataLedger::Publish.get_id(), &headers, leaf_index)?;
         cpu_nanos = fit_nanos(cpu_at.elapsed())?;
         let chosen = &headers[leaf_index];
         BuiltPath {
@@ -567,115 +569,67 @@ fn tx_byte_start(headers: &[DataTransactionHeader], index: usize) -> u128 {
         .sum()
 }
 
-fn tree_for_headers(headers: &[DataTransactionHeader]) -> eyre::Result<(H256, Node)> {
+fn tree_for_headers(
+    ledger_id: u32,
+    headers: &[DataTransactionHeader],
+) -> eyre::Result<(H256, NotedTree)> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
-    let leaves = folded_leaves(headers)?;
-    let nodes = generate_leaves_from_data_roots(&leaves)?;
-    let root = generate_data_root(nodes)?;
-    let tx_root = H256(root.id);
-    Ok((tx_root, root))
+    let leaves = headers
+        .iter()
+        .map(|header| {
+            (
+                DataTransactionLedger::tx_root_leaf(ledger_id, header).0,
+                header.data_size,
+            )
+        })
+        .collect::<Vec<_>>();
+    let tree = NotedTree::from_leaves(&leaves)?;
+    Ok((H256(*tree.root().as_bytes()), tree))
 }
 
 fn proof_for_headers(
+    ledger_id: u32,
     headers: &[DataTransactionHeader],
     index: usize,
-) -> eyre::Result<(H256, Proof)> {
+) -> eyre::Result<(H256, TxRootProof)> {
     eyre::ensure!(
         index < headers.len(),
         "tx index {index} >= {}",
         headers.len()
     );
-    let (tx_root, root) = tree_for_headers(headers)?;
-    let proof = resolve_proof_at(&root, index)?;
-    let leaf = proof_leaf_hash(&proof)?;
-    let expected = DataTransactionLedger::fold_tx_root_leaf(
-        headers[index].data_tree_root.0,
-        headers[index].prefix_hash,
-    );
+    let (tx_root, root) = tree_for_headers(ledger_id, headers)?;
+    let proof = proof_at(&root, headers, index)?;
+    let opened = validate_noted_path(
+        &NodeHash::from(tx_root.0),
+        index,
+        headers.len(),
+        &proof.proof,
+    )?;
+    let expected = DataTransactionLedger::tx_root_leaf(ledger_id, &headers[index]);
     eyre::ensure!(
-        leaf == expected,
-        "proof leaf {leaf} != fold of tx {}",
+        H256(opened.value) == expected,
+        "proof leaf {} != leaf of tx {}",
+        H256(opened.value),
         headers[index].id
     );
     Ok((tx_root, proof))
 }
 
-/// Encode the proof `resolve_proofs` would store at `index`.
-///
-/// Walks the existing tree and counts leaves under the left child. That count
-/// is `O(N)` pointer follows and does not hash.
-fn resolve_proof_at(node: &Node, index: usize) -> eyre::Result<Proof> {
-    let mut proof = Proof {
-        last_byte_index: 0,
-        proof: Vec::new(),
-    };
-    descend(node, index, &mut proof)?;
-    Ok(proof)
-}
-
-fn descend(node: &Node, index: usize, proof: &mut Proof) -> eyre::Result<()> {
-    if node.left_child.is_none() && node.right_child.is_none() {
-        let data_hash = node
-            .data_hash
-            .ok_or_else(|| eyre!("leaf missing data hash"))?;
-        eyre::ensure!(index == 0, "leaf index {index}");
-        proof.last_byte_index = node
-            .max_byte_range
+fn proof_at(
+    tree: &NotedTree,
+    headers: &[DataTransactionHeader],
+    index: usize,
+) -> eyre::Result<TxRootProof> {
+    let end = headers[..=index].iter().try_fold(0_u64, |end, header| {
+        end.checked_add(header.data_size)
+            .ok_or_else(|| eyre!("tx byte range overflow"))
+    })?;
+    Ok(TxRootProof {
+        last_byte_index: end
             .checked_sub(1)
-            .ok_or_else(|| eyre!("leaf max_byte_range is 0"))?;
-        proof.proof.extend(data_hash);
-        proof.proof.extend(node.max_byte_range.to_note_vec());
-        return Ok(());
-    }
-    let left = node
-        .left_child
-        .as_deref()
-        .ok_or_else(|| eyre!("branch missing left child"))?;
-    let right = node
-        .right_child
-        .as_deref()
-        .ok_or_else(|| eyre!("branch missing right child"))?;
-    proof.proof.extend(left.id);
-    proof.proof.extend(right.id);
-    proof.proof.extend(left.max_byte_range.to_note_vec());
-    let left_leaves = leaf_count(left);
-    if index < left_leaves {
-        descend(left, index, proof)
-    } else {
-        descend(right, index - left_leaves, proof)
-    }
-}
-
-fn leaf_count(node: &Node) -> usize {
-    if let (Some(left), Some(right)) = (&node.left_child, &node.right_child) {
-        leaf_count(left).saturating_add(leaf_count(right))
-    } else {
-        1
-    }
-}
-
-fn proof_leaf_hash(proof: &Proof) -> eyre::Result<H256> {
-    let leaf_len = HASH_SIZE.saturating_add(32);
-    eyre::ensure!(proof.proof.len() >= leaf_len, "proof shorter than a leaf");
-    let start = proof.proof.len() - leaf_len;
-    let leaf = irys_types::LeafProof::try_from_proof_slice(&proof.proof[start..])?;
-    let hash = leaf
-        .hash()
-        .ok_or_else(|| eyre!("leaf proof has no data hash"))?;
-    Ok(H256(hash))
-}
-
-fn folded_leaves(headers: &[DataTransactionHeader]) -> eyre::Result<Vec<DataRootLeaf>> {
-    let mut leaves = Vec::with_capacity(headers.len());
-    for header in headers {
-        let tx_size = usize::try_from(header.data_size)
-            .map_err(|_| eyre!("data_size {} exceeds usize", header.data_size))?;
-        leaves.push(DataRootLeaf {
-            data_root: DataTransactionLedger::tx_root_leaf_value(header),
-            tx_size,
-        });
-    }
-    Ok(leaves)
+            .ok_or_else(|| eyre!("tx has zero data_size"))?,
+        proof: tree.proof(index)?,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -832,7 +786,7 @@ struct BuiltPath {
     tx_ledger_start: u64,
     tx_byte_start: u128,
     data_size: u64,
-    proof: Proof,
+    proof: TxRootProof,
 }
 
 fn finish(started: Instant, cpu_nanos: u64, built: BuiltPath) -> eyre::Result<DerivedTxPath> {
@@ -885,7 +839,7 @@ pub fn cross_check_derived(
         .checked_sub(derived.tx_ledger_start)
         .and_then(|index| u32::try_from(index).ok())
         .ok_or_else(|| eyre!("ledger offset {ledger_offset} is not inside the derived tx"))?;
-    let chunk_range =
+    let _chunk_range =
         expected_chunk_byte_range(TxChunkOffset(chunk_index), derived.data_size, chunk_size)
             .map_err(|error| {
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
@@ -894,13 +848,16 @@ pub fn cross_check_derived(
         .tx_byte_start
         .checked_add(u128::from(derived.data_size))
         .ok_or_else(|| eyre!("derived tx byte range overflow"))?;
-    let tx_path = validate_path(
-        derived.tx_root.0,
-        &Base64(derived.proof.proof.clone()),
-        derived.tx_byte_start + u128::from(chunk_range.0),
+    let tx_path = validate_noted_path(
+        &NodeHash::from(derived.tx_root.0),
+        derived.tx_index,
+        derived.tx_count,
+        &derived.proof.proof,
     )
     .map_err(|error| eyre!("derived tx path does not prove offset {ledger_offset}: {error}"))?;
-    if (tx_path.min_byte_range, tx_path.max_byte_range) != (derived.tx_byte_start, tx_end) {
+    if (u128::from(tx_path.start), u128::from(tx_path.end)) != (derived.tx_byte_start, tx_end)
+        || tx_path.end - tx_path.start != derived.data_size
+    {
         eyre::bail!("derived tx path range does not match offset {ledger_offset}");
     }
     let derived_commitment =
@@ -968,7 +925,7 @@ pub fn tx_path_hash(proof: &[u8]) -> H256 {
 mod tests {
     use super::{
         consensus_is_behind, derive_tx_path_at_offset, derive_tx_path_synthetic, proof_for_headers,
-        read_stored_tx_data_path, resolve_proof_at, tx_header_schema, tx_path_hash,
+        read_stored_tx_data_path, tx_header_schema, tx_path_hash,
     };
     use crate::db::IrysDatabaseExt as _;
     use crate::submodule::{SubmoduleIndex, SubmoduleStore as _};
@@ -981,9 +938,8 @@ mod tests {
     use irys_types::DataTreeRoot;
     use irys_types::data_tree::Geometry;
     use irys_types::{
-        Base64, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
-        IrysBlockHeader, PartitionChunkOffset, Proof, TxChunkOffset, expected_chunk_byte_range,
-        generate_data_root, generate_leaves_from_data_roots, resolve_proofs, validate_path,
+        DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysBlockHeader,
+        PartitionChunkOffset, TxChunkOffset, TxRootProof, expected_chunk_byte_range,
     };
     use reth_db::mdbx::DatabaseArguments;
 
@@ -997,7 +953,6 @@ mod tests {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
         header.data_tree_root = DataTreeRoot(hid(n.saturating_add(100)));
-        header.prefix_hash = hid(n.saturating_add(200));
         header.data_size = size;
         header
     }
@@ -1128,8 +1083,12 @@ mod tests {
         let data_path = tree.chunk_proof(0).expect("chunk proof");
         let mut header = tx_at(1, chunk_size);
         header.data_tree_root = DataTreeRoot(data_root);
-        let (tx_root, proof) =
-            proof_for_headers(std::slice::from_ref(&header), 0).expect("tx path");
+        let (tx_root, proof) = proof_for_headers(
+            DataLedger::Publish.get_id(),
+            std::slice::from_ref(&header),
+            0,
+        )
+        .expect("tx path");
         let derived = super::DerivedTxPath {
             height: 4,
             block_hash: hid(4),
@@ -1253,16 +1212,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_proof_at_matches_resolve_proofs() {
+    fn proof_at_matches_merklize_tx_root() {
         for count in 1..=64 {
             let headers = headers_sized(count);
-            let leaves = super::folded_leaves(&headers).expect("leaves");
-            let nodes = generate_leaves_from_data_roots(&leaves).expect("nodes");
-            let root = generate_data_root(nodes).expect("root");
-            let all = resolve_proofs(root.clone(), None).expect("all proofs");
+            let (root, all) =
+                DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers)
+                    .expect("tree");
             assert_eq!(all.len(), count);
             for index in 0..count {
-                let one = resolve_proof_at(&root, index).expect("one proof");
+                let (one_root, one) =
+                    proof_for_headers(DataLedger::Publish.get_id(), &headers, index)
+                        .expect("one proof");
+                assert_eq!(one_root, root);
                 assert_eq!(one, all[index], "count {count} index {index}");
             }
         }
@@ -1294,7 +1255,6 @@ mod tests {
                 Some(&[true, true, true]),
             ),
             ("mixed", &[32, 40, 32], 7, Some(&[true, true, true, true])),
-            ("zero-middle", &[32, 0, 32], 0, Some(&[true, true])),
             ("five-leaves", &[40, 32, 1, 64, 33], 3, None),
             ("four-widths", &[10, 20, 32, 31], 10, None),
         ];
@@ -1327,14 +1287,17 @@ mod tests {
             start,
             end: start.saturating_add(chunk_total),
         };
-        let (merkle_root, merkle_proofs) = DataTransactionLedger::merklize_tx_root(&headers);
+        let (merkle_root, merkle_proofs) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers)
+                .expect("tree");
         let mut accepted = Vec::new();
         for offset in start..bounds.end {
             let (tx_index, tx_start) =
                 super::assign_tx_index(&headers, &bounds, offset, chunk_size)
                     .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
-            let (tx_root, proof) = proof_for_headers(&headers, tx_index)
-                .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
+            let (tx_root, proof) =
+                proof_for_headers(DataLedger::Publish.get_id(), &headers, tx_index)
+                    .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
             assert_eq!(tx_root, merkle_root, "{name} offset {offset} root");
             assert_eq!(
                 proof.proof, merkle_proofs[tx_index].proof,
@@ -1369,17 +1332,19 @@ mod tests {
             // node's chunk seam that `cross_check_derived` uses.
             let raw_start = super::tx_byte_start(&headers, tx_index);
             let raw_end = raw_start + u128::from(size);
-            let data_byte = (offset - tx_start) * chunk_size;
-            let validator = validate_path(
-                tx_root.0,
-                &Base64(proof.proof.clone()),
-                raw_start + u128::from(data_byte),
+            let validator = irys_data_tree::validate_noted_path(
+                &irys_data_tree::NodeHash::from(tx_root.0),
+                tx_index,
+                headers.len(),
+                &proof.proof,
             )
+            .map_err(eyre::Report::new)
             .and_then(|tx_path| {
                 eyre::ensure!(
-                    (tx_path.min_byte_range, tx_path.max_byte_range) == (raw_start, raw_end),
+                    (u128::from(tx_path.start), u128::from(tx_path.end)) == (raw_start, raw_end),
                     "tx leaf range"
                 );
+                eyre::ensure!(tx_path.end - tx_path.start == size, "tx leaf width");
                 let derived_commitment = irys_data_tree::data_commitment(
                     &geometry,
                     &irys_data_tree::DataTreeRoot::from(derived.data_root.0),
@@ -1446,7 +1411,7 @@ mod tests {
     fn derived_for(
         headers: &[DataTransactionHeader],
         tx_index: usize,
-        proof: &Proof,
+        proof: &TxRootProof,
         tx_root: H256,
         data_root: H256,
         ledger_start: u64,
@@ -1477,7 +1442,8 @@ mod tests {
         txs: &[DataTransactionHeader],
         total: u64,
     ) {
-        let (root, _) = DataTransactionLedger::merklize_tx_root(txs);
+        let (root, _) =
+            DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs).expect("fixture tree");
         let slot = block
             .data_ledgers
             .iter_mut()
@@ -1574,9 +1540,10 @@ mod tests {
             } else {
                 vec![publish_3.clone()]
             };
-            let (_, proofs) = DataTransactionLedger::merklize_tx_root(&txs);
+            let (_, proofs) =
+                DataTransactionLedger::merklize_tx_root(ledger.get_id(), &txs).expect("tree");
             assert_eq!(derived.proof, proofs[tx_index]);
-            assert_eq!(derived.tx_root, proofs_root(&txs));
+            assert_eq!(derived.tx_root, proofs_root(ledger, &txs));
         }
 
         let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, 32);
@@ -1592,8 +1559,10 @@ mod tests {
         assert!(message.contains("not inside a tx"), "{message}");
     }
 
-    fn proofs_root(txs: &[DataTransactionHeader]) -> H256 {
-        DataTransactionLedger::merklize_tx_root(txs).0
+    fn proofs_root(ledger: DataLedger, txs: &[DataTransactionHeader]) -> H256 {
+        DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs)
+            .expect("tree")
+            .0
     }
 
     #[test]
@@ -1603,9 +1572,12 @@ mod tests {
         // data-path rows are what the body worker adds before mining's read
         // returns both paths.
         let headers = [tx_at(1, 32), tx_at(2, 64), tx_at(3, 32)];
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(&headers);
-        let (root, derived) = proof_for_headers(&headers, 1).expect("proof");
-        assert_eq!(root, proofs_root(&headers));
+        let (_, proofs) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers)
+                .expect("tree");
+        let (root, derived) =
+            proof_for_headers(DataLedger::Publish.get_id(), &headers, 1).expect("proof");
+        assert_eq!(root, proofs_root(DataLedger::Publish, &headers));
         assert_eq!(derived, proofs[1]);
 
         let dir = TempDirBuilder::new().build();
@@ -1731,7 +1703,9 @@ mod tests {
 
         let ids = [headers[0].id, headers[1].id, headers[2].id];
         let derived = derive_tx_path_synthetic(&db, &ids, &block.block_hash, 1).expect("synthetic");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(&headers);
+        let (_, proofs) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers)
+                .expect("tree");
         assert_eq!(derived.proof, proofs[1]);
         assert_ne!(derived.tx_root, block.data_ledgers[0].tx_root);
 
@@ -1744,7 +1718,9 @@ mod tests {
     // MDBX-SUBMODULE-INDEX: delete this test. It stores a tx path in an MDBX submodule index. The derive against the consensus database stays.
     fn derived_equals_stored_equals_merklize() {
         let headers = [tx_at(1, 32), tx_at(2, 64), tx_at(3, 32)];
-        let (root, proofs) = DataTransactionLedger::merklize_tx_root(&headers);
+        let (root, proofs) =
+            DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &headers)
+                .expect("tree");
         let dir = TempDirBuilder::new().build();
         let db = open_or_create_db(
             dir.path(),

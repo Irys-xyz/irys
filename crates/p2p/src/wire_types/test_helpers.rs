@@ -271,7 +271,6 @@ pub(crate) fn canonical_data_tx_header_v1_inner() -> DataTransactionHeaderV1 {
         data_tree_root: DataTreeRoot(test_h256(0x04)),
         data_size: 1048576,
         prefix_size: 256,
-        prefix_hash: test_h256(0x05),
         term_fee: 1_000_000_u64.into(),
         perm_fee: Some(500_000_u64.into()),
         ledger_id: 1,

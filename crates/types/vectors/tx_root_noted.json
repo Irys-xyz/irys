@@ -1,0 +1,113 @@
+{
+  "empty_ledger": {
+    "ledger_id": 1,
+    "paths": [],
+    "root_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "format": "irys-tx-root-noted-v1",
+  "leaf_tag_hex": "05",
+  "leaf_vectors": [
+    {
+      "data_size": 3,
+      "data_tree_root": "2121212121212121212121212121212121212121212121212121212121212121",
+      "leaf_hex": "823a313c5931a5411831585331b866a220b880fa2f0af879ff086b92eb0f8797",
+      "ledger_id": 0,
+      "metadata_format": 1,
+      "name": "same_tx_publish",
+      "prefix_size": 2,
+      "preimage_hex": "0500000000111111111111111111111111111111111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121210000000000000003000000000000000201",
+      "tx_id": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "data_size": 3,
+      "data_tree_root": "2121212121212121212121212121212121212121212121212121212121212121",
+      "leaf_hex": "a7ea6299dd2ec7028aa2d086ec3337ca97d261e048ab4b1b056a54e2b8b37996",
+      "ledger_id": 1,
+      "metadata_format": 1,
+      "name": "same_tx_submit",
+      "prefix_size": 2,
+      "preimage_hex": "0500000001111111111111111111111111111111111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121210000000000000003000000000000000201",
+      "tx_id": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "data_size": 5,
+      "data_tree_root": "2222222222222222222222222222222222222222222222222222222222222222",
+      "leaf_hex": "1a5dde66f74b0c1a6beef0039a568fe377b9da3289d00455e0130367f0be22a2",
+      "ledger_id": 1,
+      "metadata_format": 2,
+      "name": "second_tx_submit",
+      "prefix_size": 3,
+      "preimage_hex": "0500000001121212121212121212121212121212121212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222220000000000000005000000000000000302",
+      "tx_id": "1212121212121212121212121212121212121212121212121212121212121212"
+    }
+  ],
+  "negative_vectors": [
+    {
+      "expected": "leaf_mismatch",
+      "name": "wrong_ledger_id",
+      "path_index": 1,
+      "wrong_ledger_id": 0
+    },
+    {
+      "expected": "leaf_mismatch",
+      "name": "wrong_tx",
+      "path_index": 1,
+      "wrong_tx_index": 2
+    },
+    {
+      "claimed_data_size": 6,
+      "expected": "range_width_mismatch",
+      "name": "wrong_range_width",
+      "path_index": 1
+    },
+    {
+      "claimed_leaf_index": 0,
+      "expected": "validation_error",
+      "name": "wrong_leaf_index",
+      "path_index": 1
+    },
+    {
+      "claimed_leaf_count": 2,
+      "expected": "validation_error",
+      "name": "wrong_leaf_count",
+      "path_index": 1
+    }
+  ],
+  "tree_vector": {
+    "leaves_hex": [
+      "a7ea6299dd2ec7028aa2d086ec3337ca97d261e048ab4b1b056a54e2b8b37996",
+      "1a5dde66f74b0c1a6beef0039a568fe377b9da3289d00455e0130367f0be22a2",
+      "f81512fe2b370a0df8022f76a210eec7f3e14c9b914c8d514d2060a540128646"
+    ],
+    "ledger_id": 1,
+    "paths": [
+      {
+        "expected_end": 3,
+        "expected_start": 0,
+        "leaf_count": 3,
+        "leaf_index": 0,
+        "tx_path_hex": "a7ea6299dd2ec7028aa2d086ec3337ca97d261e048ab4b1b056a54e2b8b3799600000000000000038aebce0132b1bfb44e393d3ce0113e4dcf5001dc57028efcea10cefdf94720560000000000000003a5437de716f7bb38b3ff00ec81c36af5a3ebe9dda139417de9574da38cb6e6bc0000000000000008"
+      },
+      {
+        "expected_end": 8,
+        "expected_start": 3,
+        "leaf_count": 3,
+        "leaf_index": 1,
+        "tx_path_hex": "1a5dde66f74b0c1a6beef0039a568fe377b9da3289d00455e0130367f0be22a20000000000000008e6f0173900637ab61ac301c234598bf8b33f818572b899165048b44aa63906970000000000000003a5437de716f7bb38b3ff00ec81c36af5a3ebe9dda139417de9574da38cb6e6bc0000000000000008"
+      },
+      {
+        "expected_end": 17,
+        "expected_start": 8,
+        "leaf_count": 3,
+        "leaf_index": 2,
+        "tx_path_hex": "f81512fe2b370a0df8022f76a210eec7f3e14c9b914c8d514d2060a54012864600000000000000115febd8075ab212fcbbd720579c9353940cc52e1b5180667884ca313b32045d030000000000000008"
+      }
+    ],
+    "root_hex": "db04269ea9be1b9f5229130cb86a0f422b379f8eef831b817ed5b0b83b7edd1f",
+    "sizes": [
+      3,
+      5,
+      9
+    ]
+  }
+}
