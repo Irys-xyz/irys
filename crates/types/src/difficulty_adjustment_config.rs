@@ -11,16 +11,16 @@ pub fn calculate_initial_difficulty(
     // fractional to support 0-packing bootstrapping
     fully_packed_storage_modules: f64,
 ) -> eyre::Result<U256> {
+    let hashes_per_sec = (recall_chunks as f64 * fully_packed_storage_modules).round() as u64;
     let block_time = consensus_config.difficulty_adjustment.block_time;
+    eyre::ensure!(block_time != 0, "block_time cannot be zero");
+    // Refuse a rate that rounds to zero; do not round it up. The Fission
+    // genesis guard compares difficulties, and a raised rate would match a
+    // legacy genesis whose rate rounds to one hash.
     eyre::ensure!(
-        recall_chunks != 0 && fully_packed_storage_modules > 0.0 && block_time != 0,
-        "Input values cannot be zero"
+        hashes_per_sec != 0,
+        "initial hash rate rounds to zero ({recall_chunks} recall chunks x {fully_packed_storage_modules} packed partitions): raise consensus.genesis.initial_packed_partitions"
     );
-    // A fractional bootstrap value can round to zero hashes, more easily under
-    // Fission's smaller recall range. Floor it at one hash; a rate that rounds
-    // to one or more is unchanged, so no existing genesis changes.
-    let hashes_per_sec =
-        ((recall_chunks as f64 * fully_packed_storage_modules).round() as u64).max(1);
 
     let max_diff = U256::MAX;
     let block_hashrate = U256::from(hashes_per_sec) * U256::from(block_time);
@@ -228,23 +228,19 @@ mod tests {
         assert_eq!(difficulty, expected, "initial difficulty formula drifted");
     }
 
-    /// A positive packed count whose hash rate rounds to zero gets the rate of
-    /// one hash; zero inputs are still refused.
+    /// A hash rate that rounds to zero is refused, not rounded up, so the
+    /// Fission genesis guard cannot match it with a legacy one-hash rate.
     #[test]
-    fn initial_difficulty_floors_fractional_rate_at_one_hash() {
+    fn initial_difficulty_refuses_rate_that_rounds_to_zero() {
         let config = ConsensusConfig::testing();
+        let err = calculate_initial_difficulty(&config, 2, 0.1).unwrap_err();
+        assert!(err.to_string().contains("rounds to zero"), "{err}");
+        assert!(calculate_initial_difficulty(&config, 0, 1.0).is_err());
         let block_time = config.difficulty_adjustment.block_time;
-        let one_hash = U256::MAX - U256::MAX / U256::from(block_time);
-        assert_eq!(
-            calculate_initial_difficulty(&config, 2, 0.1).unwrap(),
-            one_hash
-        );
         assert_eq!(
             calculate_initial_difficulty(&config, 2, 0.5).unwrap(),
-            one_hash
+            U256::MAX - U256::MAX / U256::from(block_time)
         );
-        assert!(calculate_initial_difficulty(&config, 2, 0.0).is_err());
-        assert!(calculate_initial_difficulty(&config, 0, 1.0).is_err());
     }
 
     #[test]
