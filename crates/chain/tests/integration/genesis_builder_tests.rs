@@ -647,3 +647,47 @@ async fn fission_genesis_uses_fixed_activation_values() {
         );
     }
 }
+
+/// One miner with 20 partitions and a genesis E whose ingress reserve is 800
+/// chunks: the derived reserve gives each ledger 100 slots, and Publish, which
+/// is filled first, takes every partition. With `reserve_slots = 0` each data
+/// ledger keeps one slot, and the partitions reach Submit and the term ledgers.
+#[tokio::test]
+async fn fission_genesis_zero_reserve_slots_gives_every_ledger_a_partition() {
+    use irys_types::{DataLedger, hardfork_config::Fission};
+
+    let miners = vec![GenesisMinerEntry {
+        signing_key: SigningKey::from_slice(&hex::decode(KEY_A).unwrap()).unwrap(),
+        pledge_count: 20,
+    }];
+    let mut node_config = test_config_with_fission(0).node_config.clone();
+    let consensus = node_config.consensus.get_mut();
+    let fission = consensus.hardforks.fission.as_mut().unwrap();
+    *fission = Fission {
+        partition_chunks: 8,
+        target_ingress_bytes_per_second: 256,
+        reserve_slots: Some(0),
+        ..*fission
+    };
+    let fission = *fission;
+    assert_eq!(fission.reserve_chunks(consensus).unwrap(), 800);
+    let config = Config::new_with_random_peer_id(node_config);
+    let output = build_signed_genesis_block(&config, &miners).await.unwrap();
+    let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
+    assert!(snapshot.partition_resize.is_some(), "genesis is E");
+
+    for ledger in snapshot.ledgers.active_ledgers() {
+        let slots = snapshot.ledgers.get_slots(ledger);
+        assert_eq!(slots.len(), 1, "{ledger:?} keeps only its epoch-0 slot");
+        assert!(
+            !slots[0].partitions.is_empty(),
+            "{ledger:?} slot 0 has no partition"
+        );
+    }
+    assert!(
+        snapshot
+            .ledgers
+            .active_ledgers()
+            .contains(&DataLedger::Submit)
+    );
+}
