@@ -197,6 +197,49 @@ pub(super) fn edge_biased_segment_index(segments_per_chunk: u32) -> impl Strateg
     edge_biased_around(segments_per_chunk)
 }
 
+/// `(leaf_index, leaf_count)` for the noted verifier.
+///
+/// Counts include 0, small values, `u32::MAX`, `u32::MAX + 1`, and `usize::MAX`.
+/// One arm draws an index below the count. Other arms draw the same edges, so
+/// an index at or above the count still appears.
+pub(super) fn noted_leaf_index_and_count() -> impl Strategy<Value = (usize, usize)> {
+    noted_count_edge().prop_flat_map(|leaf_count| {
+        let index = if leaf_count == 0 {
+            prop_oneof![
+                EXTREME_VALUE_WEIGHT => Just(0_usize),
+                UNIFORM_VALUE_WEIGHT => noted_count_edge(),
+            ]
+            .boxed()
+        } else {
+            prop_oneof![
+                EXTREME_VALUE_WEIGHT => Just(0_usize),
+                EXTREME_VALUE_WEIGHT => Just(leaf_count - 1),
+                UNIFORM_VALUE_WEIGHT => 0..leaf_count,
+                UNIFORM_VALUE_WEIGHT => noted_count_edge(),
+            ]
+            .boxed()
+        };
+        index.prop_map(move |leaf_index| (leaf_index, leaf_count))
+    })
+}
+
+/// `0`, small counts, `u32::MAX`, `u32::MAX + 1`, `usize::MAX`, and a uniform `usize`.
+fn noted_count_edge() -> impl Strategy<Value = usize> {
+    let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+    let above_u32 = max_u32.saturating_add(1);
+    prop_oneof![
+        EXTREME_VALUE_WEIGHT => Just(0_usize),
+        EXTREME_VALUE_WEIGHT => Just(1_usize),
+        EXTREME_VALUE_WEIGHT => Just(2_usize),
+        EXTREME_VALUE_WEIGHT => Just(3_usize),
+        EXTREME_VALUE_WEIGHT => Just(8_usize),
+        EXTREME_VALUE_WEIGHT => Just(max_u32),
+        EXTREME_VALUE_WEIGHT => Just(above_u32),
+        EXTREME_VALUE_WEIGHT => Just(usize::MAX),
+        UNIFORM_VALUE_WEIGHT => any::<usize>(),
+    ]
+}
+
 /// `(chunk_index, chunk_count)` with `chunk_count >= 1` and
 /// `chunk_index < chunk_count`. That is `depth`'s precondition (spec §5).
 pub(super) fn chunk_index_below_count() -> impl Strategy<Value = (u32, u32)> {

@@ -1,4 +1,9 @@
 {
+  "empty_ledger": {
+    "ledger_id": 1,
+    "paths": [],
+    "root_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
   "format": "irys-tx-root-noted-v1",
   "leaf_tag_hex": "05",
   "leaf_vectors": [

@@ -156,7 +156,7 @@ fn verifier_enforces_leaf_and_pivot_notes() {
     let mut zero_end = Vec::from(value);
     zero_end.extend_from_slice(&0_u64.to_be_bytes());
     assert_eq!(
-        validate_noted_path(&noted_leaf(&value, 0), 0, 1, &zero_end),
+        validate_noted_path(&unchecked_root(0, 1, &zero_end), 0, 1, &zero_end),
         Err(NotedError::InvalidLeafNote)
     );
 

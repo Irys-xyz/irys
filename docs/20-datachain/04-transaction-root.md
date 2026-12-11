@@ -117,7 +117,8 @@ the active consensus geometry.
 
 The gateway vectors are in
 `crates/types/vectors/tx_root_noted.json`. A unit test generates the same JSON
-values and compares them with the file.
+values and compares them with the file. The file includes one empty ledger.
+Its root is 32 zero bytes and it has no proofs.
 
 ## Transaction receipt
 

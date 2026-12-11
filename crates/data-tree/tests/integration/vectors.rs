@@ -49,7 +49,7 @@ const MULTI_SEGMENT_CASES: usize = 6;
 const FIXED_NEGATIVE_CASES: usize = 23;
 
 /// Six positive shapes, including the empty tree, and nine negative cases (spec §10).
-const NOTED_TREE_CASES: usize = 15;
+const NOTED_TREE_CASES: usize = 17;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -271,7 +271,7 @@ fn shared_vectors_match_the_crate_and_spec() {
 fn check_noted(file: &VectorFile<NotedTreeCase>) {
     assert_eq!(
         file.description,
-        "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant."
+        "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
     );
     for case in &file.cases {
         match case {
@@ -320,7 +320,20 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 expected_error,
             } => {
                 let tree = NotedTree::from_leaves(&decode_noted_leaves(leaves)).unwrap();
-                assert_eq!(hex_of(tree.root()), *root, "{name}");
+                // Note-rule cases store the count root of the mutated proof.
+                // A non-zero root at count 0 is not the empty-tree root.
+                let root_is_not_the_leaf_root = matches!(
+                    name.as_str(),
+                    "rule_a_leaf_note"
+                        | "rule_b_right_pivot"
+                        | "rule_c_left_pivot"
+                        | "nonzero_root_at_zero_count"
+                );
+                if root_is_not_the_leaf_root {
+                    assert_ne!(hex_of(tree.root()), *root, "{name}");
+                } else {
+                    assert_eq!(hex_of(tree.root()), *root, "{name}");
+                }
                 let result = validate_noted_path(
                     &NodeHash::from(decode_hash(root)),
                     *leaf_index,

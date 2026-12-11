@@ -1,5 +1,5 @@
 {
-  "description": "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant.",
+  "description": "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32.",
   "cases": [
     {
       "kind": "positive",
@@ -331,7 +331,7 @@
           "size": 1
         }
       ],
-      "root": "86a8934c1767ccea9b1bf860d9f0533e787f67c492f196c84730abc756caadcc",
+      "root": "64afd54c60433f5c1fc127775624085c4d8d8209d4bba5f692377e4afb89d3ec",
       "leaf_index": 0,
       "leaf_count": 1,
       "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000000000000",
@@ -374,7 +374,7 @@
           "size": 1
         }
       ],
-      "root": "6f4a98511143d4520e993024ebbd2a14bb71a202ce5963a610a242284b296093",
+      "root": "0c0b2f9b41c4f3edaa582f9639b2b684aa6a9c90dda1f1b06744e826ac7c86ef",
       "leaf_index": 6,
       "leaf_count": 8,
       "proof": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf000000000000001ca97f274331f4fb2fae7bb071aec3a7061af4e57dfa94de43c21a103665cf685d000000000000001cbd84081a81bce4c6d5ac43be2c351da310a67aa6babfcc6731c6516b81feb2e30000000000000015509957612c07770731af4940133f9f84095387e3bcd19ef2808fd0cd449875230000000000000015",
@@ -417,7 +417,7 @@
           "size": 1
         }
       ],
-      "root": "6f4a98511143d4520e993024ebbd2a14bb71a202ce5963a610a242284b296093",
+      "root": "2635a81d14b82a3347d32fcad0cbb680bc88e8609e7899abdc7fc4d088a0599c",
       "leaf_index": 0,
       "leaf_count": 8,
       "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000000000001e1d819192f94dc0e950b333da19312bac83fa50504cc98852572138c92b7efe600000000000000018adfc50217e985f3ea86e80cd2aee8bd4b5c34f2b4fc651d1ab649510376076200000000000000012f9512eafc17c95d3159a80d8bb842df4d2fcb16b594ca776e6f6d6d9dbba113000000000000000a",
@@ -551,6 +551,26 @@
       "leaf_count": 8,
       "proof": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000000000001e1d819192f94dc0e950b333da19312bac83fa50504cc98852572138c92b7efe600000000000000018adfc50217e985f3ea86e80cd2aee8bd4b5c34f2b4fc651d1ab649510376076200000000000000032f9512eafc17c95d3159a80d8bb842df4d2fcb16b594ca776e6f6d6d9dbba113000000000000000a",
       "expected_error": "LeafIndexOutOfRange"
+    },
+    {
+      "kind": "negative",
+      "name": "nonzero_root_at_zero_count",
+      "leaves": [],
+      "root": "0101010101010101010101010101010101010101010101010101010101010101",
+      "leaf_index": 0,
+      "leaf_count": 0,
+      "proof": "",
+      "expected_error": "RootMismatch"
+    },
+    {
+      "kind": "negative",
+      "name": "leaf_count_above_u32",
+      "leaves": [],
+      "root": "0000000000000000000000000000000000000000000000000000000000000000",
+      "leaf_index": 0,
+      "leaf_count": 4294967296,
+      "proof": "",
+      "expected_error": "LeafCountOutOfRange"
     }
   ]
 }

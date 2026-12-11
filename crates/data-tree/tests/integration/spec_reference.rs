@@ -629,14 +629,22 @@ fn reference_matches_noted_tree_vectors() {
                 expected_error,
             } => {
                 let leaves = reference_noted_leaves(&leaves);
-                assert_eq!(hex_of(&reference::noted_root(&leaves)), root, "{name}");
+                let proof = hex::decode(proof).expect("proof hex");
+                let honest = reference::noted_root(&leaves);
+                if matches!(
+                    name.as_str(),
+                    "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
+                ) {
+                    let forged = reference::forged_noted_root(leaf_index, leaf_count, &proof);
+                    assert_eq!(hex_of(&forged), root, "{name}");
+                    assert_ne!(hex_of(&honest), root, "{name}");
+                } else if name == "nonzero_root_at_zero_count" {
+                    assert_ne!(hex_of(&honest), root, "{name}");
+                } else {
+                    assert_eq!(hex_of(&honest), root, "{name}");
+                }
                 assert_eq!(
-                    reference::validate_noted(
-                        &hash_of(&root),
-                        leaf_index,
-                        leaf_count,
-                        &hex::decode(proof).expect("proof hex"),
-                    ),
+                    reference::validate_noted(&hash_of(&root), leaf_index, leaf_count, &proof),
                     Err(expected_error.as_str()),
                     "{name}"
                 );

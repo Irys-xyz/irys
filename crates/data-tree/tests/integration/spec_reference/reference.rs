@@ -230,6 +230,32 @@ pub(crate) fn noted_proof(leaves: &[(Hash, u64)], leaf_index: usize) -> Vec<u8> 
     proof
 }
 
+/// Count root of a proof with the note rules skipped (spec §13).
+///
+/// The walk is the RFC 9162 inclusion walk. A verifier that skips the note
+/// rules accepts this root. Only the rule check rejects the proof.
+pub(crate) fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Hash {
+    assert!(leaf_count > 0);
+    assert!(leaf_index < leaf_count);
+    assert!(proof.len().is_multiple_of(40) && proof.len() >= 40);
+    let value = Hash::try_from(&proof[..HASH_SIZE]).expect("leaf value is one hash");
+    let end = u64::from_be_bytes(proof[HASH_SIZE..40].try_into().expect("leaf end is u64"));
+    let mut running = noted_leaf(&value, end);
+    let mut directions = Vec::new();
+    noted_directions(leaf_index, leaf_count, &mut directions);
+    let steps = proof[40..].chunks_exact(40);
+    assert_eq!(steps.len(), directions.len());
+    for (step, direction) in steps.zip(directions) {
+        let sibling = Hash::try_from(&step[..HASH_SIZE]).expect("sibling is one hash");
+        let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("pivot is u64"));
+        running = match direction {
+            NotedDirection::CurrentRight => noted_node(&sibling, &running, pivot),
+            NotedDirection::CurrentLeft => noted_node(&running, &sibling, pivot),
+        };
+    }
+    noted_count_root(&running, leaf_count)
+}
+
 /// Check a noted proof with the rules in spec §13.
 pub(crate) fn validate_noted(
     root: &Hash,

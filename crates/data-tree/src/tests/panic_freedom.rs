@@ -142,8 +142,7 @@ proptest! {
     #[test]
     fn noted_verifier_never_panics(
         root in any::<[u8; 32]>(),
-        leaf_index in any::<usize>(),
-        leaf_count in any::<usize>(),
+        (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
         proof in prop::collection::vec(any::<u8>(), 0..2048),
     ) {
         let _ = validate_noted_path(&NodeHash::from(root), leaf_index, leaf_count, &proof);

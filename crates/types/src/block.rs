@@ -2379,10 +2379,20 @@ mod tests {
             .is_err()
         );
 
+        let (empty_root, empty_paths) =
+            DataTransactionLedger::merklize_tx_root(ledger_id, &[]).unwrap();
+        assert_eq!(empty_root, H256::zero());
+        assert!(empty_paths.is_empty());
+
         json!({
             "format": "irys-tx-root-noted-v1",
             "leaf_tag_hex": "05",
             "leaf_vectors": leaf_vectors,
+            "empty_ledger": {
+                "ledger_id": ledger_id,
+                "root_hex": hex::encode(empty_root.0),
+                "paths": [],
+            },
             "tree_vector": {
                 "ledger_id": ledger_id,
                 "leaves_hex": leaves,

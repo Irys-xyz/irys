@@ -16,11 +16,12 @@ use std::process::ExitCode;
 
 use irys_data_tree::{
     DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash,
-    NotedError, NotedTree, SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf,
-    chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node, size_witness,
-    validate_noted_path, verify_chunk, verify_segment, verify_segment_range,
+    NotedError, NotedTree, SizeError, SubtreeHeight, TreeDomainTag, VerifyError, chunk_key,
+    chunk_leaf, chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node,
+    size_witness, validate_noted_path, verify_chunk, verify_segment, verify_segment_range,
 };
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 /// spec §10: `b[i] = i mod 251`.
 const MOD251_MODULUS: usize = 251;
@@ -197,7 +198,9 @@ const NOTED_TREE_DESCRIPTION: &str = concat!(
     "The empty tree root is 32 zero bytes and has no proof. ",
     "Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. ",
     "Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. ",
-    "Negative cases record the exact NotedError variant."
+    "Negative cases record the exact NotedError variant. ",
+    "The note-rule cases use the count root of the mutated proof. ",
+    "Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
 );
 
 fn main() -> ExitCode {
@@ -552,11 +555,13 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let one_tree = NotedTree::from_leaves(&one_input).unwrap();
     let mut bad_leaf_note = one_tree.proof(0).unwrap();
     set_noted_note(&mut bad_leaf_note, 0, 0);
+    let forged_leaf_root = forged_noted_root(0, 1, &bad_leaf_note);
+    assert_ne!(forged_leaf_root, one_tree.root());
     push_noted_negative(
         &mut cases,
         "rule_a_leaf_note",
         &one_leaf,
-        one_tree.root(),
+        forged_leaf_root,
         0,
         1,
         bad_leaf_note,
@@ -565,11 +570,13 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let mut bad_right_pivot = tree.proof(6).unwrap();
     let previous = noted_note(&bad_right_pivot, 2);
     set_noted_note(&mut bad_right_pivot, 3, previous);
+    let forged_right_root = forged_noted_root(6, 8, &bad_right_pivot);
+    assert_ne!(forged_right_root, root);
     push_noted_negative(
         &mut cases,
         "rule_b_right_pivot",
         &leaves,
-        root,
+        forged_right_root,
         6,
         8,
         bad_right_pivot,
@@ -578,11 +585,13 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let mut bad_left_pivot = valid.clone();
     let previous = noted_note(&bad_left_pivot, 1);
     set_noted_note(&mut bad_left_pivot, 2, previous);
+    let forged_left_root = forged_noted_root(0, 8, &bad_left_pivot);
+    assert_ne!(forged_left_root, root);
     push_noted_negative(
         &mut cases,
         "rule_c_left_pivot",
         &leaves,
-        root,
+        forged_left_root,
         0,
         8,
         bad_left_pivot,
@@ -601,6 +610,26 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         8,
         8,
         valid,
+    );
+    push_noted_negative(
+        &mut cases,
+        "nonzero_root_at_zero_count",
+        &[],
+        NodeHash::from([1; HASH_SIZE]),
+        0,
+        0,
+        Vec::new(),
+    );
+    let above_u32 = usize::try_from(u64::from(u32::MAX) + 1)
+        .expect("the vector generator runs where usize holds 2^32");
+    push_noted_negative(
+        &mut cases,
+        "leaf_count_above_u32",
+        &[],
+        NodeHash::from([0; HASH_SIZE]),
+        0,
+        above_u32,
+        Vec::new(),
     );
     cases
 }
@@ -651,6 +680,96 @@ fn noted_note(proof: &[u8], step: usize) -> u64 {
 fn set_noted_note(proof: &mut [u8], step: usize, note: u64) {
     let start = step * 40 + HASH_SIZE;
     proof[start..start + 8].copy_from_slice(&note.to_be_bytes());
+}
+
+/// Sibling side in the RFC 9162 walk. `Left` means the sibling is on the left.
+#[derive(Clone, Copy)]
+enum ForgedSiblingSide {
+    Left,
+    Right,
+}
+
+/// The same walk `path_steps` uses. The example cannot call that function.
+struct ForgedPathSteps {
+    node_index: usize,
+    last_index: usize,
+}
+
+impl Iterator for ForgedPathSteps {
+    type Item = ForgedSiblingSide;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.last_index == 0 {
+            return None;
+        }
+        let side = if self.node_index & 1 == 1 || self.node_index == self.last_index {
+            while self.node_index & 1 == 0 && self.node_index != 0 {
+                self.node_index >>= 1;
+                self.last_index >>= 1;
+            }
+            ForgedSiblingSide::Left
+        } else {
+            ForgedSiblingSide::Right
+        };
+        self.node_index >>= 1;
+        self.last_index >>= 1;
+        Some(side)
+    }
+}
+
+/// Count root of a mutated proof, with the note rules skipped.
+///
+/// A verifier that skips those rules accepts this root. Only the rule check
+/// rejects the vector.
+fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> NodeHash {
+    assert!(leaf_count > 0 && leaf_index < leaf_count);
+    let (value, end) = proof[..40].split_at(HASH_SIZE);
+    let value: [u8; HASH_SIZE] = value.try_into().expect("the leaf value is one hash");
+    let end = u64::from_be_bytes(end.try_into().expect("the leaf note is u64"));
+    let mut inner = tagged_digest(
+        TreeDomainTag::NotedLeaf.as_byte(),
+        &[&value, &end.to_be_bytes()],
+    );
+    assert!(
+        proof[40..].len().is_multiple_of(40),
+        "a forged proof is whole steps"
+    );
+    let mut steps = ForgedPathSteps {
+        node_index: leaf_index,
+        last_index: leaf_count - 1,
+    };
+    for step in proof[40..].chunks_exact(40) {
+        let side = steps.next().expect("the proof has one step per path side");
+        let sibling = NodeHash::from(
+            <[u8; HASH_SIZE]>::try_from(&step[..HASH_SIZE]).expect("a sibling is one hash"),
+        );
+        let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("a pivot is u64"));
+        inner = match side {
+            ForgedSiblingSide::Left => tagged_digest(
+                TreeDomainTag::NotedNode.as_byte(),
+                &[sibling.as_bytes(), inner.as_bytes(), &pivot.to_be_bytes()],
+            ),
+            ForgedSiblingSide::Right => tagged_digest(
+                TreeDomainTag::NotedNode.as_byte(),
+                &[inner.as_bytes(), sibling.as_bytes(), &pivot.to_be_bytes()],
+            ),
+        };
+    }
+    assert!(steps.next().is_none(), "the path has no step left");
+    let count = u32::try_from(leaf_count).expect("a forged vector count fits u32");
+    tagged_digest(
+        TreeDomainTag::NotedCount.as_byte(),
+        &[inner.as_bytes(), &count.to_be_bytes()],
+    )
+}
+
+fn tagged_digest(tag: u8, parts: &[&[u8]]) -> NodeHash {
+    let mut hasher = Sha256::new();
+    hasher.update([tag]);
+    for part in parts {
+        hasher.update(part);
+    }
+    NodeHash::from(<[u8; HASH_SIZE]>::from(hasher.finalize()))
 }
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
