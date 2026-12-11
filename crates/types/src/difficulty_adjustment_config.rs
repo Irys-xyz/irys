@@ -3,19 +3,23 @@ use std::time::Duration;
 use crate::{ConsensusConfig, DifficultyAdjustmentConfig, U256, UnixTimestampMs};
 use rust_decimal_macros::dec;
 
+/// `recall_chunks` is the recall range size genesis's children are mined
+/// under: Fission's when genesis is its activation block, else the legacy size.
 pub fn calculate_initial_difficulty(
     consensus_config: &ConsensusConfig,
+    recall_chunks: u64,
     // fractional to support 0-packing bootstrapping
     fully_packed_storage_modules: f64,
 ) -> eyre::Result<U256> {
-    let hashes_per_sec = (consensus_config.num_chunks_in_recall_range as f64
-        * fully_packed_storage_modules)
-        .round() as u64;
+    let hashes_per_sec = (recall_chunks as f64 * fully_packed_storage_modules).round() as u64;
     let block_time = consensus_config.difficulty_adjustment.block_time;
-
+    eyre::ensure!(block_time != 0, "block_time cannot be zero");
+    // Refuse a rate that rounds to zero; do not round it up. The Fission
+    // genesis guard compares difficulties, and a raised rate would match a
+    // legacy genesis whose rate rounds to one hash.
     eyre::ensure!(
-        !(hashes_per_sec == 0 || block_time == 0),
-        "Input values cannot be zero"
+        hashes_per_sec != 0,
+        "initial hash rate rounds to zero ({recall_chunks} recall chunks x {fully_packed_storage_modules} packed partitions): raise consensus.genesis.initial_packed_partitions"
     );
 
     let max_diff = U256::MAX;
@@ -215,13 +219,28 @@ mod tests {
         config.num_chunks_in_recall_range = recall_range;
         config.difficulty_adjustment.block_time = block_time;
 
-        let difficulty = calculate_initial_difficulty(&config, packed_partitions)
+        let difficulty = calculate_initial_difficulty(&config, recall_range, packed_partitions)
             .expect("initial difficulty must not panic on large genesis hashrates");
 
         let hashes_per_sec = (recall_range as f64 * packed_partitions).round() as u64;
         let block_hashrate = U256::from(hashes_per_sec) * U256::from(block_time);
         let expected = U256::MAX - (U256::MAX / block_hashrate);
         assert_eq!(difficulty, expected, "initial difficulty formula drifted");
+    }
+
+    /// A hash rate that rounds to zero is refused, not rounded up, so the
+    /// Fission genesis guard cannot match it with a legacy one-hash rate.
+    #[test]
+    fn initial_difficulty_refuses_rate_that_rounds_to_zero() {
+        let config = ConsensusConfig::testing();
+        let err = calculate_initial_difficulty(&config, 2, 0.1).unwrap_err();
+        assert!(err.to_string().contains("rounds to zero"), "{err}");
+        assert!(calculate_initial_difficulty(&config, 0, 1.0).is_err());
+        let block_time = config.difficulty_adjustment.block_time;
+        assert_eq!(
+            calculate_initial_difficulty(&config, 2, 0.5).unwrap(),
+            U256::MAX - U256::MAX / U256::from(block_time)
+        );
     }
 
     #[test]
@@ -244,8 +263,12 @@ mod tests {
         let seed = hash_sha256("test".as_bytes());
         let hashes_per_second = consensus_config.num_chunks_in_recall_range * storage_module_count;
 
-        let difficulty =
-            calculate_initial_difficulty(&consensus_config, storage_module_count as f64).unwrap();
+        let difficulty = calculate_initial_difficulty(
+            &consensus_config,
+            consensus_config.num_chunks_in_recall_range,
+            storage_module_count as f64,
+        )
+        .unwrap();
 
         let num_blocks = 2000;
         let (block_time, seed) = simulate_mining(num_blocks, hashes_per_second, seed, difficulty);

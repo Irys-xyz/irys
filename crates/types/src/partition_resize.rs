@@ -54,8 +54,8 @@ impl PartitionGeometry {
 #[serde(deny_unknown_fields)]
 pub struct Fission {
     /// Timestamp (seconds since epoch) at which this hardfork activates. Like
-    /// Cascade, activation block E is the first positive-height epoch block
-    /// whose timestamp meets or exceeds it.
+    /// Cascade, activation block E is the first epoch block whose timestamp
+    /// meets or exceeds it. Genesis is E when its timestamp meets it.
     #[serde(with = "unix_timestamp_string_serde")]
     pub activation_timestamp: UnixTimestamp,
     pub partition_chunks: u64,
@@ -121,17 +121,15 @@ impl Fission {
     }
 
     /// Whether an epoch block at `height` with `timestamp` meets this fork's
-    /// activation timestamp. E is the first such block on a branch; callers
-    /// track whether the fork already activated.
+    /// activation timestamp. E is the first such block on a branch, genesis
+    /// included; callers track whether the fork already activated.
     pub fn is_activation_block(
         &self,
         num_blocks_in_epoch: u64,
         height: u64,
         timestamp: UnixTimestamp,
     ) -> bool {
-        height > 0
-            && height.is_multiple_of(num_blocks_in_epoch)
-            && timestamp >= self.activation_timestamp
+        height.is_multiple_of(num_blocks_in_epoch) && timestamp >= self.activation_timestamp
     }
 
     pub fn reserve_chunks(&self, config: &ConsensusConfig) -> Result<u64, PartitionResizeError> {
