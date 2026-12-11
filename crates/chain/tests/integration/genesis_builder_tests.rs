@@ -3,7 +3,7 @@ use irys_chain::genesis_builder::{
     build_genesis_block_from_commitments, build_signed_genesis_block,
 };
 use irys_domain::EpochSnapshot;
-use irys_types::{Config, IrysAddress, NodeConfig};
+use irys_types::{CommitmentTransaction, Config, IrysAddress, NodeConfig};
 use k256::ecdsa::SigningKey;
 
 const KEY_A: &str = "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0";
@@ -356,4 +356,177 @@ async fn build_genesis_from_commitments_rejects_missing_stake() {
         msg.contains("stake"),
         "error should mention 'stake', got: {msg}"
     );
+}
+
+/// Testing geometry is 10-chunk partitions with 2-chunk recall ranges: this
+/// resize halves the recall range, so a second scaling would show as a 2x error.
+fn test_config_with_fission(activation_secs: u64) -> Config {
+    use irys_types::{UnixTimestamp, hardfork_config::Fission};
+    let mut config = test_config().node_config.clone();
+    config.consensus.get_mut().hardforks.fission = Some(Fission {
+        activation_timestamp: UnixTimestamp::from_secs(activation_secs),
+        partition_chunks: 4,
+        recall_chunks: 1,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+    });
+    Config::new_with_random_peer_id(config)
+}
+
+/// Genesis at 1_700_000_000 s is activation block E when Fission's timestamp
+/// is at or before it. Its difficulty is computed for the resized recall range
+/// once; neither genesis nor its children scale it again.
+#[rstest::rstest]
+#[case::before_genesis(1_600_000_000, true)]
+#[case::at_exact_genesis_timestamp(1_700_000_000, true)]
+#[case::after_genesis(1_800_000_000, false)]
+#[tokio::test]
+async fn fission_genesis_difficulty_is_sized_once(
+    #[case] activation_secs: u64,
+    #[case] activates_at_genesis: bool,
+) {
+    let config = test_config_with_fission(activation_secs);
+    let consensus = &config.consensus;
+    let fission = consensus.hardforks.fission.unwrap();
+    let output = build_signed_genesis_block(&config, &test_miners())
+        .await
+        .unwrap();
+    let genesis = output.block.clone();
+    let packed = consensus.genesis.initial_packed_partitions.unwrap();
+    let legacy_diff = irys_types::calculate_initial_difficulty(
+        consensus,
+        consensus.num_chunks_in_recall_range,
+        packed,
+    )
+    .unwrap();
+    let resized_diff =
+        irys_types::calculate_initial_difficulty(consensus, fission.recall_chunks, packed).unwrap();
+    assert_ne!(legacy_diff, resized_diff);
+
+    let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
+    let context = snapshot.consensus_context();
+    if activates_at_genesis {
+        let state = snapshot.partition_resize.expect("genesis is E");
+        assert_eq!(state.activation_height, 0);
+        assert_eq!(state.activation_hash, genesis.block_hash);
+        assert_eq!(
+            state.sampling_origin,
+            genesis.vdf_limiter_info.global_step_number + 1
+        );
+        assert_eq!(genesis.diff, resized_diff);
+        assert_ne!(
+            genesis.diff,
+            fission.activation_difficulty(resized_diff, consensus.num_chunks_in_recall_range),
+            "the resized genesis difficulty must not be scaled again"
+        );
+        assert_eq!(context.geometry().recall_chunks, fission.recall_chunks);
+        assert_eq!(
+            context.geometry().partition_chunks,
+            fission.partition_chunks
+        );
+    } else {
+        assert!(snapshot.partition_resize.is_none());
+        assert_eq!(genesis.diff, legacy_diff);
+        assert!(context.pending_activation());
+    }
+    // Height 1 is neither an epoch block nor an adjustment block.
+    let (child_diff, stats) = context.child_difficulty(1, genesis.timestamp, &genesis);
+    assert!(stats.is_none());
+    assert_eq!(child_diff, genesis.diff);
+
+    // The first positive-height epoch block, past the activation timestamp, is
+    // a second E only when genesis was not E. After a genesis E it gets the
+    // normal adjustment, with no activation scaling on top.
+    let epoch_height = consensus.epoch.num_blocks_in_epoch;
+    let later = irys_types::UnixTimestampMs::from_millis(1_900_000_000_000);
+    assert_eq!(
+        context.activates_at(epoch_height, later.to_secs()),
+        !activates_at_genesis
+    );
+    let (normal, _) = irys_types::calculate_difficulty(
+        epoch_height,
+        genesis.last_diff_timestamp,
+        later,
+        genesis.diff,
+        &consensus.difficulty_adjustment,
+    );
+    let (epoch_diff, _) = context.child_difficulty(epoch_height, later, &genesis);
+    if activates_at_genesis {
+        assert_eq!(epoch_diff, normal);
+    } else {
+        assert_eq!(
+            epoch_diff,
+            fission.activation_difficulty(normal, consensus.num_chunks_in_recall_range)
+        );
+    }
+}
+
+/// Activating Fission at genesis keeps the epoch-0 inventory and its pledge
+/// assignments, so drives packed for a legacy genesis stay valid; the pool
+/// only grows past them, to at least the byte-preserving floor.
+#[tokio::test]
+async fn fission_genesis_keeps_epoch_zero_assignments() {
+    let miners = test_miners();
+    let legacy_config = test_config();
+    let fission_config = test_config_with_fission(0);
+    let legacy_output = build_signed_genesis_block(&legacy_config, &miners)
+        .await
+        .unwrap();
+    let fission_output = build_signed_genesis_block(&fission_config, &miners)
+        .await
+        .unwrap();
+    // Same commitments, so the partition-hash chain and pledges are the same.
+    let legacy_ids: Vec<_> = legacy_output
+        .commitments
+        .iter()
+        .map(CommitmentTransaction::id)
+        .collect();
+    let fission_ids: Vec<_> = fission_output
+        .commitments
+        .iter()
+        .map(CommitmentTransaction::id)
+        .collect();
+    assert_eq!(legacy_ids, fission_ids);
+
+    let legacy = EpochSnapshot::new(
+        legacy_output.block,
+        legacy_output.commitments,
+        &legacy_config,
+    );
+    let resized = EpochSnapshot::new(
+        fission_output.block,
+        fission_output.commitments,
+        &fission_config,
+    );
+    let state = resized.partition_resize.expect("genesis is E");
+    assert!(legacy.partition_resize.is_none());
+
+    let shared = legacy
+        .all_active_partitions
+        .len()
+        .min(resized.all_active_partitions.len());
+    assert_eq!(
+        legacy.all_active_partitions[..shared],
+        resized.all_active_partitions[..shared]
+    );
+    assert!(resized.all_active_partitions.len() as u64 >= state.preserved_id_floor);
+    assert!(
+        resized.all_active_partitions.len() > legacy.all_active_partitions.len(),
+        "the epoch-0 pool must expand"
+    );
+
+    let pledges = |snapshot: &EpochSnapshot| {
+        let mut pledges: Vec<_> = snapshot
+            .commitment_state
+            .pledge_commitments
+            .values()
+            .flatten()
+            .map(|p| (p.id, p.signer, p.partition_hash))
+            .collect();
+        pledges.sort_unstable();
+        pledges
+    };
+    let legacy_pledges = pledges(&legacy);
+    assert!(legacy_pledges.iter().all(|(_, _, hash)| hash.is_some()));
+    assert_eq!(legacy_pledges, pledges(&resized));
 }

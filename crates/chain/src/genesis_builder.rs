@@ -261,6 +261,26 @@ fn prepare_unsigned_genesis(config: &Config) -> eyre::Result<GenesisPrelude> {
     })
 }
 
+/// Recall range size of genesis's children. When genesis is Fission's
+/// activation block, its children mine under the resized recall range. The
+/// difficulty computed from this size is final: Fission's activation scaling
+/// applies only to a later activation block, where the parent difficulty was
+/// sized for the legacy recall range.
+fn genesis_children_recall_chunks(consensus: &ConsensusConfig, genesis: &IrysBlockHeader) -> u64 {
+    match consensus.hardforks.fission {
+        Some(fission)
+            if fission.is_activation_block(
+                consensus.epoch.num_blocks_in_epoch,
+                genesis.height,
+                genesis.timestamp_secs(),
+            ) =>
+        {
+            fission.recall_chunks
+        }
+        _ => consensus.num_chunks_in_recall_range,
+    }
+}
+
 /// Finalize a genesis block: set difficulty, run VDF, sign, and log.
 fn finalize_genesis_block(
     genesis_block: &mut IrysBlockHeader,
@@ -271,8 +291,12 @@ fn finalize_genesis_block(
     label: &str,
 ) -> eyre::Result<()> {
     let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
-    let difficulty = calculate_initial_difficulty(&config.consensus, packed_partitions)
-        .wrap_err("failed to calculate initial difficulty")?;
+    let difficulty = calculate_initial_difficulty(
+        &config.consensus,
+        genesis_children_recall_chunks(&config.consensus, genesis_block),
+        packed_partitions,
+    )
+    .wrap_err("failed to calculate initial difficulty")?;
     genesis_block.diff = difficulty;
     genesis_block.treasury = initial_treasury;
 

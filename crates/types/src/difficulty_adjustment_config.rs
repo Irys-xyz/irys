@@ -3,14 +3,15 @@ use std::time::Duration;
 use crate::{ConsensusConfig, DifficultyAdjustmentConfig, U256, UnixTimestampMs};
 use rust_decimal_macros::dec;
 
+/// `recall_chunks` is the recall range size genesis's children are mined
+/// under: Fission's when genesis is its activation block, else the legacy size.
 pub fn calculate_initial_difficulty(
     consensus_config: &ConsensusConfig,
+    recall_chunks: u64,
     // fractional to support 0-packing bootstrapping
     fully_packed_storage_modules: f64,
 ) -> eyre::Result<U256> {
-    let hashes_per_sec = (consensus_config.num_chunks_in_recall_range as f64
-        * fully_packed_storage_modules)
-        .round() as u64;
+    let hashes_per_sec = (recall_chunks as f64 * fully_packed_storage_modules).round() as u64;
     let block_time = consensus_config.difficulty_adjustment.block_time;
 
     eyre::ensure!(
@@ -215,7 +216,7 @@ mod tests {
         config.num_chunks_in_recall_range = recall_range;
         config.difficulty_adjustment.block_time = block_time;
 
-        let difficulty = calculate_initial_difficulty(&config, packed_partitions)
+        let difficulty = calculate_initial_difficulty(&config, recall_range, packed_partitions)
             .expect("initial difficulty must not panic on large genesis hashrates");
 
         let hashes_per_sec = (recall_range as f64 * packed_partitions).round() as u64;
@@ -244,8 +245,12 @@ mod tests {
         let seed = hash_sha256("test".as_bytes());
         let hashes_per_second = consensus_config.num_chunks_in_recall_range * storage_module_count;
 
-        let difficulty =
-            calculate_initial_difficulty(&consensus_config, storage_module_count as f64).unwrap();
+        let difficulty = calculate_initial_difficulty(
+            &consensus_config,
+            consensus_config.num_chunks_in_recall_range,
+            storage_module_count as f64,
+        )
+        .unwrap();
 
         let num_blocks = 2000;
         let (block_time, seed) = simulate_mining(num_blocks, hashes_per_second, seed, difficulty);

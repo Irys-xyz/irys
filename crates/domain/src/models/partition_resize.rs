@@ -46,11 +46,10 @@ impl ResizeJournal {
             self.old_chunks == config.consensus.num_chunks_in_partition,
             "partition resize journal has different original geometry"
         );
+        // Height 0 is valid: Fission can activate at genesis.
         ensure!(
-            self.activation_height > 0
-                && self
-                    .activation_height
-                    .is_multiple_of(config.consensus.epoch.num_blocks_in_epoch),
+            self.activation_height
+                .is_multiple_of(config.consensus.epoch.num_blocks_in_epoch),
             "invalid partition resize activation height"
         );
         ensure!(
@@ -524,6 +523,93 @@ mod tests {
         let mut other = state;
         other.activation_hash = H256::repeat_byte(8);
         assert!(StorageModule::new_with_finalized_resize(&info, &config, Some(other)).is_err());
+        Ok(())
+    }
+
+    /// A drive packed under the legacy size, with no resize journal, opened on
+    /// a chain whose genesis is activation block E: the activation is already
+    /// final, so the open writes the journal and keeps only the packed prefix.
+    #[test]
+    fn packed_drive_without_journal_is_resized_by_genesis_activation() -> Result<()> {
+        let dir = TempDirBuilder::new()
+            .prefix("partition_resize_genesis")
+            .build();
+        let mut node = NodeConfig::testing();
+        node.base_directory = dir.path().to_path_buf();
+        let c = node.consensus.get_mut();
+        c.chunk_size = 32;
+        c.num_chunks_in_partition = 10;
+        c.hardforks.fission = Some(Fission {
+            activation_timestamp: UnixTimestamp::from_secs(0),
+            partition_chunks: 4,
+            recall_chunks: 1,
+            target_ingress_bytes_per_second: 1,
+            minimum_partition_ids: 0,
+        });
+        let config = Config::new_with_random_peer_id(node);
+        let state = PartitionResizeState {
+            params: config.consensus.hardforks.fission.unwrap(),
+            activation_height: 0,
+            activation_hash: H256::repeat_byte(7),
+            sampling_origin: 1,
+            preserved_id_floor: 3,
+            reference_partition_chunks: 10,
+        };
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(irys_types::partition::PartitionAssignment {
+                partition_hash: H256::repeat_byte(1),
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+            }),
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 4), "a".into()),
+                (partition_chunk_offset_ii!(5, 9), "b".into()),
+            ],
+        };
+        let module = StorageModule::new(&info, &config)?;
+        for offset in 0..10 {
+            assert!(module.write_chunk(
+                PartitionChunkOffset(offset),
+                vec![offset as u8; 32],
+                ChunkType::Entropy
+            ));
+        }
+        module.force_sync_pending_chunks()?;
+        drop(module);
+        assert!(!dir.path().join("a").join(RESIZE_JOURNAL).exists());
+
+        let module = StorageModule::new_with_finalized_resize(&info, &config, Some(state))?;
+        assert_eq!(module.partition_chunks(), 4);
+        assert_eq!(
+            module.get_intervals(ChunkType::Entropy),
+            vec![partition_chunk_offset_ii!(0, 3)]
+        );
+        let chunks = module.read_chunks(partition_chunk_offset_ii!(0, 3))?;
+        for offset in 0..4 {
+            assert_eq!(
+                chunks.get(&PartitionChunkOffset(offset)).unwrap().0,
+                vec![offset as u8; 32]
+            );
+        }
+        for (path, length) in [("a", 128), ("b", 0)] {
+            assert_eq!(
+                fs::metadata(dir.path().join(path).join("chunks.dat"))?.len(),
+                length
+            );
+        }
+        drop(module);
+        let journal = StorageModule::read_resize_journal(&info, &config)?
+            .expect("the open wrote the journal");
+        assert_eq!(
+            journal,
+            ResizeJournal::new(&state, config.consensus.chain_id)
+        );
+        // A restart finds the migration done.
+        let reopened = StorageModule::new_with_finalized_resize(&info, &config, Some(state))?;
+        assert!(!reopened.finalize_partition_resize(&state)?);
+        assert_eq!(reopened.partition_chunks(), 4);
         Ok(())
     }
 }

@@ -2453,6 +2453,8 @@ impl StorageModule {
     /// Fresh submodule directories added after Fission finality do not yet have a
     /// `partition_resize.json` journal; passing the finalized state clamps file
     /// allocation to the resized prefix rather than reserving the legacy partition size.
+    /// When genesis is the activation block, a drive packed under the legacy size
+    /// with no journal also gets the journal here and is cut to the resized prefix.
     pub fn new_with_finalized_resize(
         storage_module_info: &StorageModuleInfo,
         config: &Config,
