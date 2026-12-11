@@ -11,13 +11,16 @@ pub fn calculate_initial_difficulty(
     // fractional to support 0-packing bootstrapping
     fully_packed_storage_modules: f64,
 ) -> eyre::Result<U256> {
-    let hashes_per_sec = (recall_chunks as f64 * fully_packed_storage_modules).round() as u64;
     let block_time = consensus_config.difficulty_adjustment.block_time;
-
     eyre::ensure!(
-        !(hashes_per_sec == 0 || block_time == 0),
+        recall_chunks != 0 && fully_packed_storage_modules > 0.0 && block_time != 0,
         "Input values cannot be zero"
     );
+    // A fractional bootstrap value can round to zero hashes, more easily under
+    // Fission's smaller recall range. Floor it at one hash; a rate that rounds
+    // to one or more is unchanged, so no existing genesis changes.
+    let hashes_per_sec =
+        ((recall_chunks as f64 * fully_packed_storage_modules).round() as u64).max(1);
 
     let max_diff = U256::MAX;
     let block_hashrate = U256::from(hashes_per_sec) * U256::from(block_time);
@@ -223,6 +226,25 @@ mod tests {
         let block_hashrate = U256::from(hashes_per_sec) * U256::from(block_time);
         let expected = U256::MAX - (U256::MAX / block_hashrate);
         assert_eq!(difficulty, expected, "initial difficulty formula drifted");
+    }
+
+    /// A positive packed count whose hash rate rounds to zero gets the rate of
+    /// one hash; zero inputs are still refused.
+    #[test]
+    fn initial_difficulty_floors_fractional_rate_at_one_hash() {
+        let config = ConsensusConfig::testing();
+        let block_time = config.difficulty_adjustment.block_time;
+        let one_hash = U256::MAX - U256::MAX / U256::from(block_time);
+        assert_eq!(
+            calculate_initial_difficulty(&config, 2, 0.1).unwrap(),
+            one_hash
+        );
+        assert_eq!(
+            calculate_initial_difficulty(&config, 2, 0.5).unwrap(),
+            one_hash
+        );
+        assert!(calculate_initial_difficulty(&config, 2, 0.0).is_err());
+        assert!(calculate_initial_difficulty(&config, 0, 1.0).is_err());
     }
 
     #[test]
