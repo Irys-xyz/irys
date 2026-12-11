@@ -63,6 +63,19 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
+    /// Fixed difficulty for activation block E. Unset: E's adjusted difficulty
+    /// with `old recall / new recall` times the winning hashes, or for a
+    /// genesis E the initial difficulty sized for the resized recall range.
+    #[serde(default)]
+    pub activation_difficulty: Option<U256>,
+    /// Fixed partition-ID floor set at E. Unset: the byte-preserving floor,
+    /// the partition inventory at E times `old size / new size`.
+    #[serde(default)]
+    pub partition_ids_at_activation: Option<u64>,
+    /// Fixed number of empty slots each data ledger keeps past its reserved
+    /// chunks. Unset: one epoch of `target_ingress_bytes_per_second`.
+    #[serde(default)]
+    pub reserve_slots: Option<u64>,
 }
 
 impl Fission {
@@ -76,6 +89,9 @@ impl Fission {
             recall_chunks: 80,
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
+            activation_difficulty: None,
+            partition_ids_at_activation: None,
+            reserve_slots: None,
         }
     }
 
@@ -148,8 +164,14 @@ impl Fission {
         allocated_slots: u64,
         config: &ConsensusConfig,
     ) -> Result<u64, PartitionResizeError> {
-        let required = (u128::from(reserved_chunks) + u128::from(self.reserve_chunks(config)?))
-            .div_ceil(u128::from(self.partition_chunks));
+        let partition_chunks = u128::from(self.partition_chunks);
+        let required = match self.reserve_slots {
+            Some(slots) => {
+                u128::from(reserved_chunks).div_ceil(partition_chunks) + u128::from(slots)
+            }
+            None => (u128::from(reserved_chunks) + u128::from(self.reserve_chunks(config)?))
+                .div_ceil(partition_chunks),
+        };
         u64::try_from(required)
             .map(|required| required.saturating_sub(allocated_slots))
             .map_err(|_| PartitionResizeError::Overflow("slot requirement"))
@@ -167,9 +189,13 @@ impl Fission {
         .map_err(|_| PartitionResizeError::Overflow("partition-ID floor"))
     }
 
-    /// Mining accepts hash >= difficulty: there are MAX - difficulty + 1 winners.
-    /// Widen that inclusive set, saturating at the entire 256-bit hash space.
+    /// The configured fixed difficulty when set. Otherwise: mining accepts
+    /// hash >= difficulty, so there are MAX - difficulty + 1 winners; widen that
+    /// inclusive set, saturating at the entire 256-bit hash space.
     pub fn activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
+        if let Some(fixed) = self.activation_difficulty {
+            return fixed;
+        }
         let factor = U256::from(old_recall_chunks / self.recall_chunks);
         (U256::MAX - difficulty)
             .checked_add(U256::from(1))
@@ -211,8 +237,10 @@ impl PartitionResizeState {
                 .global_step_number
                 .checked_add(1)
                 .ok_or(PartitionResizeError::Overflow("sampling origin"))?,
-            preserved_id_floor: params
-                .preserved_id_floor(inventory, config.num_chunks_in_partition)?,
+            preserved_id_floor: match params.partition_ids_at_activation {
+                Some(fixed) => fixed,
+                None => params.preserved_id_floor(inventory, config.num_chunks_in_partition)?,
+            },
             reference_partition_chunks: config.num_chunks_in_partition,
         })
     }
@@ -288,6 +316,41 @@ mod tests {
         for diff in [U256::zero(), U256::from(1), U256::MAX / U256::from(2)] {
             assert_eq!(resize.activation_difficulty(diff, 400), U256::zero());
         }
+    }
+
+    /// Each fixed value replaces the value activation otherwise derives.
+    #[test]
+    fn fixed_activation_values_replace_scaling() -> Result<()> {
+        let config = ConsensusConfig::mainnet();
+        let block = IrysBlockHeader::new_mock_header();
+        let scaled = Fission::proposed(UnixTimestamp::from_secs(0));
+        let fixed = Fission {
+            activation_difficulty: Some(U256::from(12_345)),
+            partition_ids_at_activation: Some(42),
+            reserve_slots: Some(2),
+            ..scaled
+        };
+        fixed.validate(&config)?;
+
+        let diff = U256::MAX - U256::from(99);
+        assert_ne!(scaled.activation_difficulty(diff, 400), U256::from(12_345));
+        assert_eq!(fixed.activation_difficulty(diff, 400), U256::from(12_345));
+
+        let floor = |params| -> Result<u64> {
+            Ok(PartitionResizeState::activate(params, &config, &block, 1000)?.preserved_id_floor)
+        };
+        assert_eq!(floor(scaled)?, 5210);
+        assert_eq!(floor(fixed)?, 42);
+
+        // Fixed reserve: slots for the reserved chunks, plus two empty slots.
+        assert_eq!(fixed.additional_slots(0, 0, &config)?, 2);
+        assert_eq!(fixed.additional_slots(1, 0, &config)?, 3);
+        assert_eq!(
+            fixed.additional_slots(fixed.partition_chunks + 1, 4, &config)?,
+            0
+        );
+        assert_eq!(scaled.additional_slots(0, 0, &config)?, 1);
+        Ok(())
     }
 
     #[test]

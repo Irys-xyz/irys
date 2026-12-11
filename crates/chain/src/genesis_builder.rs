@@ -277,19 +277,22 @@ fn fission_activated_at_genesis(
 }
 
 /// Initial difficulty of `genesis`. When genesis is Fission's activation
-/// block, its children mine under the resized recall range. The difficulty
-/// computed from this size is final: Fission's activation scaling applies only
-/// to a later activation block, where the parent difficulty was sized for the
-/// legacy recall range.
+/// block, it is Fission's fixed `activation_difficulty` if set; otherwise it is
+/// computed for the resized recall range its children mine under. Either value
+/// is final: Fission's activation scaling applies only to a later activation
+/// block, where the parent difficulty was sized for the legacy recall range.
 fn genesis_difficulty(
     config: &Config,
     genesis: &IrysBlockHeader,
     packed_partitions: f64,
 ) -> eyre::Result<U256> {
-    let recall_chunks = fission_activated_at_genesis(&config.consensus, genesis)
-        .map_or(config.consensus.num_chunks_in_recall_range, |fission| {
-            fission.recall_chunks
-        });
+    let fission = fission_activated_at_genesis(&config.consensus, genesis);
+    if let Some(fixed) = fission.and_then(|fission| fission.activation_difficulty) {
+        return Ok(fixed);
+    }
+    let recall_chunks = fission.map_or(config.consensus.num_chunks_in_recall_range, |fission| {
+        fission.recall_chunks
+    });
     calculate_initial_difficulty(&config.consensus, recall_chunks, packed_partitions)
         .wrap_err("failed to calculate initial difficulty")
 }
@@ -306,6 +309,15 @@ pub fn ensure_genesis_matches_fission_activation(
     let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
         return Ok(());
     };
+    if let Some(fixed) = fission.activation_difficulty {
+        eyre::ensure!(
+            genesis.diff == fixed,
+            "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the configured activation_difficulty {}: this genesis was built without it. Set an activation_timestamp after the genesis timestamp",
+            genesis.diff,
+            fixed
+        );
+        return Ok(());
+    }
     let total_pledges = commitments
         .iter()
         .filter(|c| matches!(c.commitment_type(), CommitmentTypeV2::Pledge { .. }))

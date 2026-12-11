@@ -369,6 +369,9 @@ fn test_config_with_fission(activation_secs: u64) -> Config {
         recall_chunks: 1,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
+        activation_difficulty: None,
+        partition_ids_at_activation: None,
+        reserve_slots: None,
     });
     Config::new_with_random_peer_id(config)
 }
@@ -591,4 +594,56 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("built without Fission"), "{err}");
+}
+
+/// A genesis E with fixed activation values uses them, not the scaled ones:
+/// the genesis difficulty, the partition-ID floor and the ledger slots are
+/// exactly what the config sets. With no reserve slots, every data ledger
+/// keeps its epoch-0 slot and partition.
+#[tokio::test]
+async fn fission_genesis_uses_fixed_activation_values() {
+    use irys_chain::genesis_builder::ensure_genesis_matches_fission_activation;
+    use irys_types::{U256, hardfork_config::Fission};
+
+    let miners = test_miners();
+    let mut node_config = test_config_with_fission(0).node_config.clone();
+    let fission = node_config
+        .consensus
+        .get_mut()
+        .hardforks
+        .fission
+        .as_mut()
+        .unwrap();
+    *fission = Fission {
+        activation_difficulty: Some(U256::from(1_000_000_u64)),
+        partition_ids_at_activation: Some(40),
+        reserve_slots: Some(0),
+        ..*fission
+    };
+    let config = Config::new_with_random_peer_id(node_config);
+    let output = build_signed_genesis_block(&config, &miners).await.unwrap();
+    assert_eq!(output.block.diff, U256::from(1_000_000_u64));
+    ensure_genesis_matches_fission_activation(&config, &output.block, &output.commitments).unwrap();
+
+    let legacy_config = test_config();
+    let legacy = build_signed_genesis_block(&legacy_config, &miners)
+        .await
+        .unwrap();
+    let err =
+        ensure_genesis_matches_fission_activation(&config, &legacy.block, &legacy.commitments)
+            .unwrap_err();
+    assert!(err.to_string().contains("activation_difficulty"), "{err}");
+
+    let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
+    let state = snapshot.partition_resize.expect("genesis is E");
+    assert_eq!(state.preserved_id_floor, 40);
+    assert!(snapshot.all_active_partitions.len() >= 40);
+    for ledger in snapshot.ledgers.active_ledgers() {
+        let slots = snapshot.ledgers.get_slots(ledger);
+        assert_eq!(slots.len(), 1, "{ledger:?} keeps only its epoch-0 slot");
+        assert!(
+            !slots[0].partitions.is_empty(),
+            "{ledger:?} slot 0 keeps its partition"
+        );
+    }
 }
