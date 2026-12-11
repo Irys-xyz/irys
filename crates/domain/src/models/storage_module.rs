@@ -2440,10 +2440,11 @@ fn recover_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 impl StorageModule {
     /// Initializes a new StorageModule. The submodule index is RocksDB v1.
     ///
-    /// Open never changes what a drive holds. An assignment is accepted for
+    /// Open never changes a drive's assignment. An assignment is accepted for
     /// a drive whose file is missing (a fresh drive) or already records
     /// exactly that assignment; any other is refused. Startup opens every
     /// drive parked, and the storage module service applies the verdict.
+    /// A partition resize journal on the drive still truncates it during open.
     pub fn new(storage_module_info: &StorageModuleInfo, config: &Config) -> eyre::Result<Self> {
         Self::new_with_finalized_resize(storage_module_info, config, None)
     }
@@ -2453,6 +2454,8 @@ impl StorageModule {
     /// Fresh submodule directories added after Fission finality do not yet have a
     /// `partition_resize.json` journal; passing the finalized state clamps file
     /// allocation to the resized prefix rather than reserving the legacy partition size.
+    /// When genesis is the activation block, a drive packed under the legacy size
+    /// with no journal also gets the journal here and is cut to the resized prefix.
     pub fn new_with_finalized_resize(
         storage_module_info: &StorageModuleInfo,
         config: &Config,

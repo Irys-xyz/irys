@@ -445,4 +445,44 @@ mod tests {
         assert_eq!(finalized, snapshot.partition_resize);
         Ok(())
     }
+
+    /// Genesis is final from the start: a genesis activation needs no stored
+    /// finalized record and no descendants.
+    #[test]
+    fn genesis_partition_resize_is_final_at_once() -> Result<()> {
+        use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut snapshot = parent();
+        let mut node = snapshot.config.node_config.clone();
+        node.base_directory = dir.path().to_path_buf();
+        snapshot.config = Config::new_with_random_peer_id(node);
+
+        let mut genesis = activation();
+        genesis.height = 0;
+        snapshot.activate_partition_resize(&genesis)?;
+        let state = snapshot.partition_resize.expect("genesis is E");
+        assert_eq!(state.activation_height, 0);
+        assert_eq!(state.sampling_origin, 32);
+
+        let db = DatabaseProvider::for_testing(
+            &snapshot.config.node_config.base_directory,
+            &snapshot.config.node_config.irys_cache_data_dir(),
+        )?;
+        let block_index = crate::BlockIndex::new_for_testing(db);
+        block_index.push_item(
+            &irys_types::BlockIndexItem {
+                block_hash: genesis.block_hash,
+                num_ledgers: 0,
+                ledgers: vec![],
+            },
+            0,
+        )?;
+        assert_eq!(
+            snapshot.finalized_partition_resize(&block_index)?,
+            Some(state)
+        );
+        Ok(())
+    }
 }

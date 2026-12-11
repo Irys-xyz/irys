@@ -20,7 +20,8 @@ use irys_config::chain::chainspec::build_unsigned_irys_genesis_block;
 use irys_types::{
     CommitmentTransaction, CommitmentTypeV2, Config, ConsensusConfig, H256, IrysAddress,
     IrysBlockHeader, IrysTransactionCommon as _, U256, UnixTimestamp, UnixTimestampMs,
-    calculate_initial_difficulty, chainspec::irys_chain_spec, irys::IrysSigner,
+    calculate_initial_difficulty, chainspec::irys_chain_spec, hardfork_config::Fission,
+    irys::IrysSigner,
 };
 use irys_vdf::vdf::run_vdf_for_genesis_block;
 use k256::ecdsa::SigningKey;
@@ -261,6 +262,69 @@ fn prepare_unsigned_genesis(config: &Config) -> eyre::Result<GenesisPrelude> {
     })
 }
 
+/// Fission's parameters when `genesis` is its activation block.
+fn fission_activated_at_genesis(
+    consensus: &ConsensusConfig,
+    genesis: &IrysBlockHeader,
+) -> Option<Fission> {
+    consensus.hardforks.fission.filter(|fission| {
+        fission.is_activation_block(
+            consensus.epoch.num_blocks_in_epoch,
+            genesis.height,
+            genesis.timestamp_secs(),
+        )
+    })
+}
+
+/// Initial difficulty of `genesis`. When genesis is Fission's activation
+/// block, its children mine under the resized recall range. The difficulty
+/// computed from this size is final: Fission's activation scaling applies only
+/// to a later activation block, where the parent difficulty was sized for the
+/// legacy recall range.
+fn genesis_difficulty(
+    config: &Config,
+    genesis: &IrysBlockHeader,
+    packed_partitions: f64,
+) -> eyre::Result<U256> {
+    let recall_chunks = fission_activated_at_genesis(&config.consensus, genesis)
+        .map_or(config.consensus.num_chunks_in_recall_range, |fission| {
+            fission.recall_chunks
+        });
+    calculate_initial_difficulty(&config.consensus, recall_chunks, packed_partitions)
+        .wrap_err("failed to calculate initial difficulty")
+}
+
+/// Refuses to start when the config makes genesis Fission's activation block
+/// but genesis was built without Fission (its difficulty is the legacy one).
+/// Such a config is an activation timestamp set at or before the genesis of an
+/// existing chain; starting would cut every drive to the resized partition.
+pub fn ensure_genesis_matches_fission_activation(
+    config: &Config,
+    genesis: &IrysBlockHeader,
+    commitments: &[CommitmentTransaction],
+) -> eyre::Result<()> {
+    let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
+        return Ok(());
+    };
+    let total_pledges = commitments
+        .iter()
+        .filter(|c| matches!(c.commitment_type(), CommitmentTypeV2::Pledge { .. }))
+        .count() as u64;
+    let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
+    // A Fission rate that rounds to zero is a mismatch, not a config error:
+    // a legacy genesis can have a nonzero rate here, and raising the packed
+    // count to clear the error can make the two rates equal.
+    let matches =
+        calculate_initial_difficulty(&config.consensus, fission.recall_chunks, packed_partitions)
+            .is_ok_and(|expected| expected == genesis.diff);
+    eyre::ensure!(
+        matches,
+        "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the Fission genesis difficulty for this config: this genesis was built without Fission. Set an activation_timestamp after the genesis timestamp",
+        genesis.diff
+    );
+    Ok(())
+}
+
 /// Finalize a genesis block: set difficulty, run VDF, sign, and log.
 fn finalize_genesis_block(
     genesis_block: &mut IrysBlockHeader,
@@ -271,8 +335,7 @@ fn finalize_genesis_block(
     label: &str,
 ) -> eyre::Result<()> {
     let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
-    let difficulty = calculate_initial_difficulty(&config.consensus, packed_partitions)
-        .wrap_err("failed to calculate initial difficulty")?;
+    let difficulty = genesis_difficulty(config, genesis_block, packed_partitions)?;
     genesis_block.diff = difficulty;
     genesis_block.treasury = initial_treasury;
 
