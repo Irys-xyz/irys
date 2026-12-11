@@ -2079,6 +2079,7 @@ impl IrysNode {
                 irys_db.clone(),
                 storage_modules_guard.clone(),
                 &block_tree_guard,
+                &block_index_guard,
                 receivers.chunk_ingress,
                 &config,
                 &service_senders,
@@ -2209,6 +2210,7 @@ impl IrysNode {
             irys_actors::ingress_proof_sweep_service::IngressProofSweepService::spawn_service(
                 irys_db.clone(),
                 block_tree_guard.clone(),
+                block_index_guard.clone(),
                 config.clone(),
                 service_senders.gossip_broadcast.clone(),
                 storage_modules_guard.clone(),

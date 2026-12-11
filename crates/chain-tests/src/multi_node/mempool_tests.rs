@@ -950,11 +950,11 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
         .wait_until_block_index_height(network_height - block_migration_depth, seconds_to_wait)
         .await?;
 
-    // Wait for mempool to stabilize with expected shape after reorg.
-    // a_blk1_tx1 returns as a submit candidate only (not publish, since it’s not in the
-    // canonical submit ledger yet — single-block promotion is not supported).
+    // The proof is anchored at the migrated block on the common prefix, so the
+    // reorg leaves it includable. The orphaned tx is selected for submit in the
+    // next block, and that same-block submit makes it a publish candidate too.
     a_node
-        .wait_for_mempool_best_txs_shape(1, 0, 0, seconds_to_wait.try_into()?)
+        .wait_for_mempool_best_txs_shape(1, 1, 0, seconds_to_wait.try_into()?)
         .await?;
 
     let a_canonical_tip = a_node.get_canonical_chain().last().unwrap().block_hash();
@@ -969,6 +969,11 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     assert_eq!(
         a1_b2_reorg_mempool_txs.submit_tx[0].id, a_blk1_tx1.header.id,
         "Expected submit tx to be {:?}",
+        a_blk1_tx1.header.id
+    );
+    assert_eq!(a1_b2_reorg_mempool_txs.publish_tx.txs.len(), 1);
+    assert_eq!(
+        a1_b2_reorg_mempool_txs.publish_tx.txs[0].id,
         a_blk1_tx1.header.id
     );
 

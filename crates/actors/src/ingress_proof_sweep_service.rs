@@ -1,6 +1,7 @@
 use crate::chunk_ingress_service::ingress_proofs::{
-    IngressProofGenerationLease, IngressProofGenerationState, gossip_ingress_proof,
-    reanchor_and_store_held_ingress_proof,
+    IngressProofGenerationError, IngressProofGenerationLease, IngressProofGenerationState,
+    gossip_ingress_proof, latest_migrated_anchor, reanchor_and_store_held_ingress_proof,
+    reject_if_anchor_too_old_for_live_tip, reject_stored_proof_below_signing_floor,
 };
 use crate::ingress_proof_coverage::{
     assigned_slot_ranges_to_prove, live_submit_module_intervals, live_submit_modules,
@@ -13,7 +14,9 @@ use irys_database::tables::{
     CacheMetadata, CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
 };
 use irys_database::{DatabaseProvider, StoreOutcome, get_cache_size, ingress_proofs_by_tx_signer};
-use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard};
+use irys_domain::{
+    BlockIndexReadGuard, BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard,
+};
 use irys_types::ingress::generate_ingress_proof_from_root;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
@@ -102,6 +105,8 @@ struct BuildResult {
 enum BuildDisposition {
     Stored(StoreOutcome),
     SkippedFresh,
+    /// The block index lags the tip, so the migrated anchor is below the signing floor.
+    SkippedAnchorLag,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +118,7 @@ struct ProcessResult {
 pub struct IngressProofSweepService {
     db: DatabaseProvider,
     block_tree: BlockTreeReadGuard,
+    block_index: BlockIndexReadGuard,
     config: Config,
     gossip: UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     modules: StorageModulesReadGuard,
@@ -131,6 +137,7 @@ impl IngressProofSweepService {
     pub fn spawn_service(
         db: DatabaseProvider,
         block_tree: BlockTreeReadGuard,
+        block_index: BlockIndexReadGuard,
         config: Config,
         gossip: UnboundedSender<Traced<GossipBroadcastMessageV2>>,
         modules: StorageModulesReadGuard,
@@ -161,6 +168,7 @@ impl IngressProofSweepService {
             let mut service = Self {
                 db,
                 block_tree,
+                block_index,
                 config,
                 gossip,
                 modules,
@@ -758,6 +766,7 @@ impl IngressProofSweepService {
                 .find(|proof| proof.chunk_start == start && proof.chunk_end == end)
             {
                 let block_tree = self.block_tree.clone();
+                let block_index = self.block_index.clone();
                 let db = self.db.clone();
                 let config = self.config.clone();
                 let proof = proof.clone();
@@ -769,6 +778,7 @@ impl IngressProofSweepService {
                     .spawn_blocking(move || {
                         reanchor_and_store_held_ingress_proof(
                             &block_tree,
+                            &block_index,
                             &db,
                             &config,
                             &storage_modules,
@@ -796,7 +806,10 @@ impl IngressProofSweepService {
                         }
                     }
                     Ok(Ok(None)) => stats.skipped += 1,
-                    Ok(Err(crate::chunk_ingress_service::ingress_proofs::IngressProofGenerationError::NodeNotStaked)) => {
+                    Ok(Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })) => {
+                        stats.skipped += 1;
+                    }
+                    Ok(Err(IngressProofGenerationError::NodeNotStaked)) => {
                         stats.skipped += 1;
                     }
                     Ok(Err(error)) if error.is_benign() => stats.lease_deferred += 1,
@@ -837,6 +850,7 @@ impl IngressProofSweepService {
             let build = BuildRequest {
                 db: self.db.clone(),
                 block_tree: self.block_tree.clone(),
+                block_index: self.block_index.clone(),
                 config: self.config.clone(),
                 gossip: self.gossip.clone(),
                 modules: modules.clone(),
@@ -900,7 +914,9 @@ impl IngressProofSweepService {
                 .await
             {
                 Ok(Ok(result)) => match result.disposition {
-                    BuildDisposition::SkippedFresh => stats.skipped += 1,
+                    BuildDisposition::SkippedFresh | BuildDisposition::SkippedAnchorLag => {
+                        stats.skipped += 1;
+                    }
                     BuildDisposition::Stored(outcome) => {
                         *signatures_left -= 1;
                         *leaf_hashes_left -= end - start;
@@ -1400,6 +1416,7 @@ fn cached_body_still_unpersisted(
 struct BuildRequest {
     db: DatabaseProvider,
     block_tree: BlockTreeReadGuard,
+    block_index: BlockIndexReadGuard,
     config: Config,
     gossip: UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     modules: Vec<Arc<StorageModule>>,
@@ -1493,6 +1510,17 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             body_chunks,
         });
     }
+    let (anchor_height, anchor) =
+        match latest_migrated_anchor(&request.block_tree, &request.block_index, &request.config) {
+            Ok(anchor) => anchor,
+            Err(IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
+                return Ok(BuildResult {
+                    disposition: BuildDisposition::SkippedAnchorLag,
+                    body_chunks,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
     let signer = request.config.irys_signer();
     let proof = generate_ingress_proof_from_root(
         &signer,
@@ -1503,7 +1531,7 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
         request.chunk_end,
         root,
         request.config.consensus.chain_id,
-        readiness.anchor,
+        anchor,
     )?;
     let expiry = u64::from(
         request
@@ -1512,12 +1540,18 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             .mempool
             .ingress_proof_anchor_expiry_depth,
     );
-    let outcome = crate::chunk_ingress_service::chunks::store_ingress_proof_with_retry(
+    let tip_height = request
+        .block_tree
+        .latest_canonical_block_height()
+        .unwrap_or(readiness.tip_height)
+        .max(readiness.tip_height);
+    let minimum = tip_height.saturating_sub(expiry);
+    let outcome = match crate::chunk_ingress_service::chunks::store_ingress_proof_with_retry(
         &request.db,
         request.tx_id,
         signer.address(),
         proof.anchor,
-        Some(readiness.height),
+        Some(anchor_height),
         |anchor| {
             crate::anchor_validation::get_anchor_height(
                 &request.block_tree,
@@ -1527,19 +1561,55 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             )
         },
         |tx, anchor_heights| {
+            reject_if_anchor_too_old_for_live_tip(
+                &request.block_tree,
+                &request.config,
+                anchor_height,
+                proof.anchor,
+            )
+            .map_err(eyre::Report::new)?;
             irys_database::store_ingress_proof_checked(
                 tx,
                 &proof,
                 &signer,
                 &request.config.data_tree_geometry(),
-                Some(readiness.height),
-                readiness.height.saturating_sub(expiry),
+                Some(anchor_height),
+                minimum,
                 expiry / 2,
                 |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )
         },
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) if is_migrated_anchor_lag(&error) => {
+            return Ok(BuildResult {
+                disposition: BuildDisposition::SkippedAnchorLag,
+                body_chunks,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
+        if let Err(error) = reject_stored_proof_below_signing_floor(
+            &request.block_tree,
+            &request.db,
+            &request.config,
+            signer.address(),
+            &proof,
+            anchor_height,
+            None,
+        ) {
+            if matches!(
+                error,
+                IngressProofGenerationError::MigratedAnchorTooOld { .. }
+            ) {
+                return Ok(BuildResult {
+                    disposition: BuildDisposition::SkippedAnchorLag,
+                    body_chunks,
+                });
+            }
+            return Err(error.into());
+        }
         gossip_ingress_proof(
             &request.gossip,
             &proof,
@@ -1553,6 +1623,17 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
         disposition: BuildDisposition::Stored(outcome),
         body_chunks,
     })
+}
+
+fn is_migrated_anchor_lag(error: &eyre::Report) -> bool {
+    error
+        .downcast_ref::<IngressProofGenerationError>()
+        .is_some_and(|error| {
+            matches!(
+                error,
+                IngressProofGenerationError::MigratedAnchorTooOld { .. }
+            )
+        })
 }
 
 fn for_leaf_batches(
@@ -1649,8 +1730,8 @@ fn reusable_ingress_root(request: &BuildRequest) -> eyre::Result<Option<irys_typ
 }
 
 struct BuildReadiness {
-    anchor: H256,
-    height: u64,
+    /// Canonical tip height. Placement and the store expiry floor use this height.
+    tip_height: u64,
     fresh: bool,
 }
 
@@ -1722,8 +1803,7 @@ fn revalidate_build_request(request: &mut BuildRequest) -> eyre::Result<BuildRea
         "ingress proof range is no longer held"
     );
     Ok(BuildReadiness {
-        anchor: latest_hash,
-        height: latest_height,
+        tip_height: latest_height,
         fresh: fresh_covering_proof_at_height(request, latest_height)?,
     })
 }
@@ -1897,7 +1977,9 @@ fn classify_store_outcome(outcome: StoreOutcome, stats: &mut SweepStats) {
 fn classify_build_disposition(disposition: BuildDisposition, stats: &mut SweepStats) {
     match disposition {
         BuildDisposition::Stored(outcome) => classify_store_outcome(outcome, stats),
-        BuildDisposition::SkippedFresh => stats.skipped += 1,
+        BuildDisposition::SkippedFresh | BuildDisposition::SkippedAnchorLag => {
+            stats.skipped += 1;
+        }
     }
 }
 
@@ -1972,6 +2054,16 @@ mod tests {
             genesis.height = 0;
             genesis.test_sign();
             let anchor = genesis.block_hash;
+            let block_index = irys_domain::BlockIndex::new_for_testing(db.clone());
+            block_index.push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: anchor,
+                    num_ledgers: 0,
+                    ledgers: Vec::new(),
+                },
+                0,
+            )?;
+            let block_index = irys_domain::BlockIndexReadGuard::new(block_index);
             let local_address = config.irys_signer().address();
             let mut snapshot = EpochSnapshot::default();
             snapshot.commitment_state.stake_commitments.insert(
@@ -1997,6 +2089,7 @@ mod tests {
             let service = IngressProofSweepService {
                 db,
                 block_tree,
+                block_index,
                 config,
                 gossip,
                 modules,
@@ -2154,6 +2247,7 @@ mod tests {
             BuildRequest {
                 db: self.service.db.clone(),
                 block_tree: self.service.block_tree.clone(),
+                block_index: self.service.block_index.clone(),
                 config: self.service.config.clone(),
                 gossip: self.service.gossip.clone(),
                 modules: Vec::new(),
@@ -2184,6 +2278,117 @@ mod tests {
                 ),
                 batch_observer: None,
             }
+        }
+
+        fn stored_local_anchors(&self, tx_id: H256) -> eyre::Result<Vec<H256>> {
+            let address = self.service.config.irys_signer().address();
+            self.service.db.view_cache_eyre(|tx| {
+                Ok(ingress_proofs_by_tx_signer(tx, tx_id, address)?
+                    .into_iter()
+                    .map(|compact| compact.proof.anchor)
+                    .collect())
+            })
+        }
+
+        fn index_block(&self, hash: H256, height: u64) {
+            self.service
+                .block_index
+                .read()
+                .push_item(
+                    &irys_types::BlockIndexItem {
+                        block_hash: hash,
+                        num_ledgers: 0,
+                        ledgers: Vec::new(),
+                    },
+                    height,
+                )
+                .expect("index block");
+        }
+
+        /// Adds one canonical child. `tx_id` is recorded on that child only.
+        fn push_child(&self, tx_id: Option<H256>, chunk_count: u32) -> H256 {
+            let mut tree = self.service.block_tree.write();
+            let parent = tree.get_latest_canonical_entry().header().clone();
+            let mut child = new_mock_signed_header();
+            child.height = parent.height + 1;
+            child.previous_block_hash = parent.block_hash;
+            child.cumulative_diff = parent.cumulative_diff + U256::from(1);
+            let mut transactions = BlockTransactions::default();
+            if let Some(tx_id) = tx_id {
+                child.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx_id]);
+                child.data_ledgers[DataLedger::Submit].total_chunks =
+                    parent.data_ledgers[DataLedger::Submit].total_chunks + u64::from(chunk_count);
+                let mut submit_tx = DataTransactionHeader::default();
+                submit_tx.id = tx_id;
+                submit_tx.data_size =
+                    u64::from(chunk_count) * self.service.config.consensus.chunk_size;
+                transactions
+                    .data_txs
+                    .insert(DataLedger::Submit, vec![submit_tx]);
+            } else {
+                child.data_ledgers[DataLedger::Submit].total_chunks =
+                    parent.data_ledgers[DataLedger::Submit].total_chunks;
+            }
+            child.test_sign();
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(child.clone()),
+                transactions,
+            ));
+            tree.add_common(
+                child.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::clone(&self.snapshot),
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )
+            .expect("add canonical child");
+            tree.mark_tip(&child.block_hash)
+                .expect("mark canonical child");
+            child.block_hash
+        }
+
+        /// Indexes through height 5 and leaves the tx on the tip.
+        ///
+        /// Height 5 is past the re-anchor margin of a proof anchored at genesis,
+        /// so the store replaces that proof instead of dropping the new one.
+        fn migrated_parent_under_tip(&self, tx_id: H256, chunk_count: u32) -> (H256, u64, H256) {
+            let mut indexed = self.anchor;
+            let mut indexed_height = 0_u64;
+            for height in 1..=5 {
+                let hash = self.push_child(None, 0);
+                self.index_block(hash, height);
+                indexed = hash;
+                indexed_height = height;
+            }
+            let tip = self.push_child(Some(tx_id), chunk_count);
+            (indexed, indexed_height, tip)
+        }
+
+        fn replace_tip_with_sibling(&self) -> H256 {
+            let mut tree = self.service.block_tree.write();
+            let tip = tree.get_latest_canonical_entry().header().clone();
+            let mut sibling = new_mock_signed_header();
+            sibling.height = tip.height;
+            sibling.previous_block_hash = tip.previous_block_hash;
+            sibling.cumulative_diff = tip.cumulative_diff + U256::from(1);
+            sibling.test_sign();
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(sibling.clone()),
+                BlockTransactions::default(),
+            ));
+            tree.add_common(
+                sibling.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::clone(&self.snapshot),
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )
+            .expect("add sibling tip");
+            tree.mark_tip(&sibling.block_hash)
+                .expect("sibling becomes the tip");
+            sibling.block_hash
         }
 
         fn tip_advance_hook(
@@ -2990,27 +3195,9 @@ mod tests {
     async fn exact_live_stale_held_run_reanchors() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(4, 0, 4)?;
-        fixture.tip_advance_hook(cached.txid_set[0], 4, false)(0, 4);
-        {
-            let mut tree = fixture.service.block_tree.write();
-            let tip = tree.tip;
-            let metadata = tree.blocks.get_mut(&tip).expect("advanced tip");
-            let mut header = (**metadata.block.header()).clone();
-            header.height = 5;
-            metadata.block = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header),
-                (**metadata.block.transactions()).clone(),
-            ));
-            tree.mark_tip(&tip)?;
-        }
+        let (indexed_hash, indexed_height, latest_hash) =
+            fixture.migrated_parent_under_tip(cached.txid_set[0], 4);
         fixture.store_local_proof(&cached, 0, 4, fixture.anchor)?;
-        let latest = fixture
-            .service
-            .block_tree
-            .read()
-            .get_latest_canonical_entry()
-            .clone();
-        let latest_hash = latest.block_hash();
         let mut signatures = 4;
         let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
         let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
@@ -3024,7 +3211,7 @@ mod tests {
                 &cached,
                 &[(0, 4)],
                 latest_hash,
-                5,
+                indexed_height + 1,
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
@@ -3048,7 +3235,8 @@ mod tests {
             .map(|compact| compact.proof.anchor)
             .collect::<Vec<_>>())
         })?;
-        assert_eq!(anchors, vec![latest_hash]);
+        assert_eq!(anchors, vec![indexed_hash]);
+        assert_ne!(indexed_hash, latest_hash);
         Ok(())
     }
 
@@ -3613,7 +3801,8 @@ mod tests {
             )
         })?;
         assert_eq!(proofs.len(), 1);
-        assert_eq!(proofs[0].proof.anchor, tip);
+        assert_eq!(proofs[0].proof.anchor, fixture.anchor);
+        assert_ne!(proofs[0].proof.anchor, tip);
         Ok(())
     }
 
@@ -3837,34 +4026,17 @@ mod tests {
     }
 
     #[test]
-    fn reanchor_live_stale_proof_uses_the_latest_canonical_anchor() -> eyre::Result<()> {
+    fn reanchor_live_stale_proof_uses_the_latest_migrated_anchor() -> eyre::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let fixture = runtime.block_on(async { SweepFixture::new() })?;
         let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        fixture.tip_advance_hook(cached.txid_set[0], 2, false)(0, 2);
-        {
-            let mut tree = fixture.service.block_tree.write();
-            let tip = tree.tip;
-            let metadata = tree.blocks.get_mut(&tip).expect("advanced tip");
-            let mut header = (**metadata.block.header()).clone();
-            header.height = 5;
-            metadata.block = Arc::new(SealedBlock::new_unchecked(
-                Arc::new(header),
-                (**metadata.block.transactions()).clone(),
-            ));
-            tree.mark_tip(&tip)?;
-        }
-        let latest_anchor = fixture
-            .service
-            .block_tree
-            .read()
-            .get_latest_canonical_entry()
-            .block_hash();
+        let (indexed_hash, _, tip_hash) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         let refreshed = reanchor_and_store_held_ingress_proof(
             &fixture.service.block_tree,
+            &fixture.service.block_index,
             &fixture.service.db,
             &fixture.service.config,
             &fixture.service.modules,
@@ -3874,8 +4046,136 @@ mod tests {
         )?
         .expect("live proof past the refresh margin is reanchored")
         .0;
-        assert_eq!(refreshed.anchor, latest_anchor);
+        assert_eq!(refreshed.anchor, indexed_hash);
+        assert_ne!(refreshed.anchor, tip_hash);
         assert_eq!((refreshed.chunk_start, refreshed.chunk_end), (0, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn build_range_signs_at_the_latest_migrated_block() -> eyre::Result<()> {
+        let fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { SweepFixture::new() })?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let (indexed_hash, _, tip_hash) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
+        let result = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+        assert!(matches!(result.disposition, BuildDisposition::Stored(_)));
+        let proofs = fixture.stored_local_anchors(cached.txid_set[0])?;
+        assert_eq!(proofs, vec![indexed_hash]);
+        assert_ne!(indexed_hash, tip_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn build_range_skips_until_the_index_meets_the_signing_floor() -> eyre::Result<()> {
+        let fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { SweepFixture::new() })?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let mut parent = fixture.anchor;
+        for _ in 0..4 {
+            parent = fixture.push_child(None, 0);
+        }
+        let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
+        let lagged = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+        assert!(matches!(
+            lagged.disposition,
+            BuildDisposition::SkippedAnchorLag
+        ));
+        assert!(fixture.stored_local_anchors(cached.txid_set[0])?.is_empty());
+
+        fixture.index_block(parent, 4);
+        let signed = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+        assert!(matches!(signed.disposition, BuildDisposition::Stored(_)));
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![parent]
+        );
+        assert_ne!(parent, tip);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_sweep_anchor_stays_canonical_after_one_block_reorg() -> eyre::Result<()> {
+        let fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { SweepFixture::new() })?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
+        let result = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+        assert!(matches!(result.disposition, BuildDisposition::Stored(_)));
+        let anchors = fixture.stored_local_anchors(cached.txid_set[0])?;
+        assert_eq!(anchors, vec![fixture.anchor]);
+        let sibling = fixture.replace_tip_with_sibling();
+        assert_ne!(sibling, tip);
+        let anchor_height = crate::anchor_validation::get_anchor_height(
+            &fixture.service.block_tree,
+            &fixture.service.db,
+            fixture.anchor,
+            true,
+        )?;
+        let orphan_height = crate::anchor_validation::get_anchor_height(
+            &fixture.service.block_tree,
+            &fixture.service.db,
+            tip,
+            true,
+        )?;
+        assert_eq!(anchor_height, Some(0));
+        assert_eq!(orphan_height, None);
+        Ok(())
+    }
+
+    #[test]
+    fn reanchor_skips_until_the_index_meets_the_signing_floor() -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let mut parent = fixture.anchor;
+        for _ in 0..4 {
+            parent = fixture.push_child(None, 0);
+        }
+        let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
+        let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
+        let lagged = reanchor_and_store_held_ingress_proof(
+            &fixture.service.block_tree,
+            &fixture.service.block_index,
+            &fixture.service.db,
+            &fixture.service.config,
+            &fixture.service.modules,
+            &proof,
+            &fixture.service.gossip,
+            &fixture.service.generation_state,
+        );
+        assert!(matches!(
+            lagged,
+            Err(crate::chunk_ingress_service::ingress_proofs::IngressProofGenerationError::MigratedAnchorTooOld { .. })
+        ));
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![fixture.anchor]
+        );
+
+        fixture.index_block(parent, 4);
+        let refreshed = reanchor_and_store_held_ingress_proof(
+            &fixture.service.block_tree,
+            &fixture.service.block_index,
+            &fixture.service.db,
+            &fixture.service.config,
+            &fixture.service.modules,
+            &proof,
+            &fixture.service.gossip,
+            &fixture.service.generation_state,
+        )?
+        .expect("the next attempt signs once the index catches up")
+        .0;
+        assert_eq!(refreshed.anchor, parent);
+        assert_ne!(refreshed.anchor, tip);
         Ok(())
     }
 
@@ -3892,6 +4192,7 @@ mod tests {
         assert!(
             reanchor_and_store_held_ingress_proof(
                 &promoted.service.block_tree,
+                &promoted.service.block_index,
                 &promoted.service.db,
                 &promoted.service.config,
                 &promoted.service.modules,
@@ -3914,6 +4215,7 @@ mod tests {
         assert!(
             reanchor_and_store_held_ingress_proof(
                 &unheld.service.block_tree,
+                &unheld.service.block_index,
                 &unheld.service.db,
                 &unheld.service.config,
                 &unheld.service.modules,

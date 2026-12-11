@@ -408,11 +408,15 @@ impl GossipServiceTestFixture {
                 &genesis,
                 config.consensus.clone(),
             ))));
+            let block_index = irys_domain::BlockIndexReadGuard::new(
+                irys_domain::BlockIndex::new_for_testing(db.clone()),
+            );
             let (handle, _state) =
                 irys_actors::chunk_ingress_service::ChunkIngressService::spawn_service(
                     db.clone(),
                     modules,
                     &block_tree,
+                    &block_index,
                     chunk_ingress_rx,
                     &config,
                     &service_senders,

@@ -189,6 +189,7 @@ async fn run_ingress_proof_readiness_worker(
 #[derive(Clone)]
 struct IngressProofReadinessContext {
     block_tree_read_guard: irys_domain::BlockTreeReadGuard,
+    block_index_guard: irys_domain::BlockIndexReadGuard,
     config: irys_types::Config,
     exec: reth::tasks::TaskExecutor,
     irys_db: DatabaseProvider,
@@ -202,6 +203,7 @@ impl From<&ChunkIngressServiceInner> for IngressProofReadinessContext {
     fn from(inner: &ChunkIngressServiceInner) -> Self {
         Self {
             block_tree_read_guard: inner.block_tree_read_guard.clone(),
+            block_index_guard: inner.block_index_guard.clone(),
             config: inner.config.clone(),
             exec: inner.exec.clone(),
             irys_db: inner.irys_db.clone(),
@@ -1761,6 +1763,7 @@ impl IngressProofReadinessContext {
                 };
                 let db = self.irys_db.clone();
                 let block_tree_read_guard = self.block_tree_read_guard.clone();
+                let block_index_guard = self.block_index_guard.clone();
                 let config = self.config.clone();
                 let gossip_sender = self.service_senders.gossip_broadcast.clone();
                 let retry_sender = self.service_senders.chunk_ingress.clone();
@@ -1783,6 +1786,7 @@ impl IngressProofReadinessContext {
                 .and_then(|(copied_root, leaves)| {
                     generate_and_store_upload_ingress_proof_from_chunk_roots(
                         &block_tree_read_guard,
+                        &block_index_guard,
                         &db,
                         &config,
                         &storage_modules,
@@ -2445,6 +2449,7 @@ fn cache_holds_upload_offsets_not_in_modules(
 #[expect(clippy::too_many_arguments)]
 fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     block_tree: &irys_domain::BlockTreeReadGuard,
+    block_index: &irys_domain::BlockIndexReadGuard,
     db: &DatabaseProvider,
     config: &irys_types::Config,
     storage_modules: &StorageModulesReadGuard,
@@ -2465,6 +2470,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
 ) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
     generate_and_store_ingress_proof_from_chunk_roots(
         block_tree,
+        block_index,
         db,
         config,
         tx_id,
@@ -2478,7 +2484,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
         generation_lease,
         after_fold,
         || {
-            let (modules, placements, anchor, height) = revalidate_upload_range(
+            let (modules, placements, _tip_hash, tip_height) = revalidate_upload_range(
                 block_tree,
                 db,
                 config,
@@ -2497,7 +2503,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
                 tx_id,
                 chunk_start,
                 chunk_end,
-                height,
+                tip_height,
             )?;
             let module_intervals = crate::ingress_proof_coverage::live_submit_module_intervals(
                 &modules,
@@ -2509,7 +2515,8 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
             )
             .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
             after_revalidation();
-            Ok((anchor, height, module_intervals))
+            // The anchor is selected after this snapshot, index first.
+            Ok((tip_height, module_intervals))
         },
         |tx, module_intervals| {
             // Module-held chunks are checked at the final revalidation only.
@@ -2532,7 +2539,10 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
 /// persisted compact leaves. Cached chunk bodies are not read on this path.
 #[must_use = "the generated ingress proof should be used or stored"]
 pub fn generate_ingress_proof(
+    block_tree: &irys_domain::BlockTreeReadGuard,
+    block_index: &irys_domain::BlockIndexReadGuard,
     db: DatabaseProvider,
+    config: &irys_types::Config,
     tx_id: H256,
     data_commitment: DataCommitment,
     chunk_roots: Vec<H256>,
@@ -2545,10 +2555,13 @@ pub fn generate_ingress_proof(
     anchor_expiry_depth: u64,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
     after_fold: impl FnOnce(),
-    signing_snapshot: impl FnOnce() -> eyre::Result<(H256, u64)>,
+    signing_snapshot: impl FnOnce() -> eyre::Result<u64>,
 ) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
     generate_ingress_proof_with_store_check(
+        block_tree,
+        block_index,
         db,
+        config,
         tx_id,
         data_commitment,
         chunk_roots,
@@ -2561,14 +2574,17 @@ pub fn generate_ingress_proof(
         anchor_expiry_depth,
         anchor_height,
         after_fold,
-        || signing_snapshot().map(|(anchor, height)| (anchor, height, ())),
+        || signing_snapshot().map(|tip_height| (tip_height, ())),
         |_, ()| Ok(()),
     )
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn generate_ingress_proof_with_store_check<S>(
+    block_tree: &irys_domain::BlockTreeReadGuard,
+    block_index: &irys_domain::BlockIndexReadGuard,
     db: DatabaseProvider,
+    config: &irys_types::Config,
     tx_id: H256,
     data_commitment: DataCommitment,
     chunk_roots: Vec<H256>,
@@ -2581,7 +2597,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
     anchor_expiry_depth: u64,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
     after_fold: impl FnOnce(),
-    signing_snapshot: impl FnOnce() -> eyre::Result<(H256, u64, S)>,
+    signing_snapshot: impl FnOnce() -> eyre::Result<(u64, S)>,
     mut store_check: impl FnMut(
         &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
         &S,
@@ -2621,13 +2637,28 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         builder.finish()?.into()
     };
     after_fold();
-    let (latest_anchor, latest_height, signing_snapshot) = signing_snapshot()?;
-    let anchor = anchor_hint.unwrap_or(latest_anchor);
-    let new_anchor_height = anchor_height(anchor)?;
-    eyre::ensure!(
-        new_anchor_height.is_some(),
-        "unable to resolve ingress proof anchor {anchor}"
-    );
+    let (tip_height, signing_snapshot) = signing_snapshot()?;
+    let (new_anchor_height, anchor) = match anchor_hint {
+        Some(hint) => {
+            let height = anchor_height(hint)?
+                .ok_or_else(|| eyre::eyre!("unable to resolve ingress proof anchor {hint}"))?;
+            let live_tip = block_tree.latest_canonical_block_height().ok_or_else(|| {
+                eyre::eyre!(
+                    "block tree has no canonical tip; cannot check the ingress proof anchor"
+                )
+            })?;
+            super::ingress_proofs::select_migrated_anchor(live_tip, height, hint, config)
+                .map_err(eyre::Report::new)?;
+            (height, hint)
+        }
+        None => super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config)
+            .map_err(eyre::Report::new)?,
+    };
+    // A tip rise after the snapshot tightens the store floor.
+    let minimum_tip = block_tree
+        .latest_canonical_block_height()
+        .unwrap_or(tip_height)
+        .max(tip_height);
     let proof = irys_types::ingress::generate_ingress_proof_from_root(
         &signer,
         tx_id,
@@ -2649,22 +2680,44 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         tx_id,
         signer.address(),
         anchor,
-        new_anchor_height,
+        Some(new_anchor_height),
         &anchor_height,
         |rw_tx, anchor_heights| {
             store_check(rw_tx, &signing_snapshot)?;
+            super::ingress_proofs::reject_if_anchor_too_old_for_live_tip(
+                block_tree,
+                config,
+                new_anchor_height,
+                anchor,
+            )
+            .map_err(eyre::Report::new)?;
             irys_database::store_ingress_proof_checked(
                 rw_tx,
                 &proof,
                 &signer,
                 &geometry,
-                new_anchor_height,
-                latest_height.saturating_sub(anchor_expiry_depth),
+                Some(new_anchor_height),
+                minimum_tip.saturating_sub(anchor_expiry_depth),
                 anchor_expiry_depth / 2,
                 |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )
         },
     )?;
+    if matches!(
+        store_outcome,
+        irys_database::StoreOutcome::Stored | irys_database::StoreOutcome::Replaced
+    ) {
+        super::ingress_proofs::reject_stored_proof_below_signing_floor(
+            block_tree,
+            &db,
+            config,
+            signer.address(),
+            &proof,
+            new_anchor_height,
+            None,
+        )
+        .map_err(eyre::Report::new)?;
+    }
 
     Ok((proof, store_outcome))
 }
@@ -8002,6 +8055,7 @@ mod tests {
             .expect("test generation lease");
         let result = generate_and_store_upload_ingress_proof_from_chunk_roots(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8073,6 +8127,7 @@ mod tests {
             .expect("test generation lease");
         let result = generate_and_store_upload_ingress_proof_from_chunk_roots(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8160,6 +8215,7 @@ mod tests {
             .expect("test generation lease");
         let (_, outcome) = generate_and_store_upload_ingress_proof_from_chunk_roots(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8234,6 +8290,7 @@ mod tests {
             .expect("test generation lease");
         let result = generate_and_store_upload_ingress_proof_from_chunk_roots(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8444,10 +8501,381 @@ mod tests {
         block_tree.mark_tip(&tip.block_hash)?;
         inner.block_tree_read_guard =
             irys_domain::BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(block_tree)));
+        // Depth 1 drops the parent. Index the tip that remains in the tree.
+        inner
+            .block_index_guard
+            .read()
+            .push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: tip.block_hash,
+                    num_ledgers: 0,
+                    ledgers: Vec::new(),
+                },
+                tip.height,
+            )
+            .expect("index the live tip");
         inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
         inner.start_ingress_proof_readiness_workers(&tokio::runtime::Handle::current());
 
         Ok((inner, receivers, data_commitment))
+    }
+
+    /// Chain whose block-index tip is `indexed_through` and whose canonical tip is higher.
+    /// `tight_window` sets the signing floor to `tip + 2 - 5`.
+    fn upload_chain_fixture(
+        tmp: &impl AsRef<std::path::Path>,
+        tight_window: bool,
+        tip_height: u64,
+        indexed_through: u64,
+    ) -> eyre::Result<(
+        ChunkIngressServiceInner,
+        crate::services::ServiceReceivers,
+        DataCommitment,
+        Vec<H256>,
+    )> {
+        use irys_database::tables::CachedDataRoots;
+        use irys_domain::{BlockTree, ChainState, EpochSnapshot};
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+        use irys_types::partition::PartitionAssignment;
+        use irys_types::{
+            BlockIndexItem, CommitmentStatus, Config, DataLedger, H256List, NodeConfig, SealedBlock,
+        };
+
+        let (mut inner, receivers) = test_ingress_inner(tmp, 8, 8);
+        let mut node_config = NodeConfig::testing();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.chunk_size = 32;
+            consensus.num_chunks_in_partition = 10;
+            consensus.num_chunks_in_recall_range = 2;
+            consensus.block_tree_depth = 40;
+            if tight_window {
+                consensus.block_migration_depth = 2;
+                consensus.mempool.tx_anchor_expiry_depth = 5;
+                consensus.mempool.ingress_proof_anchor_expiry_depth = 5;
+            }
+        }
+        node_config
+            .consensus
+            .get_mut()
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_total = 1;
+        node_config
+            .consensus
+            .get_mut()
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+        let local_address = config.irys_signer().address();
+        inner.config = config.clone();
+        inner.ingress_address = local_address;
+
+        let data_tree_root = DataTreeRoot(H256::random());
+        let data_size = 64;
+        let data_commitment = irys_types::data_tree::data_commitment(
+            &config.data_tree_geometry(),
+            data_tree_root,
+            data_size,
+        );
+        let txid = H256::random();
+        let chunk_count = config.data_tree_geometry().chunk_count(data_size)?;
+        inner.irys_db.update_cache_eyre(|cache_tx| {
+            cache_tx.put::<CachedDataRoots>(
+                data_commitment,
+                CachedDataRoot {
+                    data_size,
+                    txid_set: vec![txid],
+                    block_set: vec![H256::zero()],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_tree_root,
+                },
+            )?;
+            for chunk_index in 0..chunk_count {
+                irys_database::cache_chunk(
+                    cache_tx,
+                    &UnpackedChunk {
+                        data_tree_root,
+                        data_size,
+                        data_path: Base64::default(),
+                        bytes: Base64(vec![u8::try_from(chunk_index).unwrap_or(0); 32]),
+                        tx_offset: TxChunkOffset::from(chunk_index),
+                    },
+                    &config.data_tree_geometry(),
+                )?;
+                irys_database::store_signer_chunk_root(
+                    cache_tx,
+                    data_commitment,
+                    local_address,
+                    TxChunkOffset::from(chunk_index),
+                    H256::random(),
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let mut snapshot = EpochSnapshot::default();
+        snapshot.commitment_state.stake_commitments.insert(
+            local_address,
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer: local_address,
+                amount: irys_types::U256::from(10_000_u64),
+                reward_address: local_address,
+            },
+        );
+        snapshot.ledgers[DataLedger::Submit].allocate_slots(2, 0);
+        for slot_index in 0..2_usize {
+            let assignment = PartitionAssignment {
+                partition_hash: H256::random(),
+                miner_address: local_address,
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(slot_index),
+            };
+            snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+        let snapshot = Arc::new(snapshot);
+
+        let mut genesis = new_mock_signed_header();
+        genesis.height = 0;
+        genesis.test_sign();
+        let mut hashes = vec![genesis.block_hash];
+        let mut block_tree = BlockTree::new(&genesis, config.consensus.clone());
+        block_tree
+            .blocks
+            .get_mut(&genesis.block_hash)
+            .expect("genesis entry")
+            .epoch_snapshot = Arc::clone(&snapshot);
+        let mut parent_hash = genesis.block_hash;
+        let mut parent_diff = genesis.cumulative_diff;
+        let mut parent_chunks = 0_u64;
+        for height in 1..=tip_height {
+            let mut child = new_mock_signed_header();
+            child.height = height;
+            child.previous_block_hash = parent_hash;
+            child.cumulative_diff = parent_diff + irys_types::U256::from(1);
+            let mut transactions = irys_types::BlockTransactions::default();
+            if height == tip_height {
+                child.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
+                child.data_ledgers[DataLedger::Submit].total_chunks =
+                    parent_chunks + u64::from(chunk_count);
+                let mut submit_tx = irys_types::DataTransactionHeader::default();
+                submit_tx.id = txid;
+                submit_tx.data_tree_root = data_tree_root;
+                submit_tx.data_size = data_size;
+                transactions
+                    .data_txs
+                    .insert(DataLedger::Submit, vec![submit_tx]);
+            } else {
+                child.data_ledgers[DataLedger::Submit].total_chunks = parent_chunks;
+            }
+            child.test_sign();
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(child.clone()),
+                transactions,
+            ));
+            block_tree.add_common(
+                child.block_hash,
+                &sealed,
+                Arc::new(irys_domain::CommitmentSnapshot::default()),
+                Arc::clone(&snapshot),
+                irys_domain::dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )?;
+            block_tree.mark_tip(&child.block_hash)?;
+            parent_chunks = child.data_ledgers[DataLedger::Submit].total_chunks;
+            parent_diff = child.cumulative_diff;
+            parent_hash = child.block_hash;
+            hashes.push(child.block_hash);
+        }
+        inner.block_tree_read_guard =
+            irys_domain::BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(block_tree)));
+        // The shared test inner indexes its own mock header. Drop that row so
+        // the latest index item is a block on this chain.
+        inner.block_index_guard.read().truncate_to_height(0)?;
+        for (height, hash) in hashes.iter().copied().enumerate() {
+            if u64::try_from(height).expect("height") > indexed_through {
+                break;
+            }
+            inner.block_index_guard.read().push_item(
+                &BlockIndexItem {
+                    block_hash: hash,
+                    num_ledgers: 0,
+                    ledgers: Vec::new(),
+                },
+                u64::try_from(height).expect("height"),
+            )?;
+        }
+        inner.irys_db.update_cache_eyre(|tx| {
+            let mut cached = tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("cached root");
+            cached.block_set = vec![hashes[0]];
+            tx.put::<CachedDataRoots>(data_commitment, cached)?;
+            Ok(())
+        })?;
+        Ok((inner, receivers, data_commitment, hashes))
+    }
+
+    fn sign_upload_range(
+        inner: &ChunkIngressServiceInner,
+        data_commitment: DataCommitment,
+    ) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
+        let cached = inner
+            .irys_db
+            .view_cache_eyre(|tx| Ok(tx.get::<CachedDataRoots>(data_commitment)?.expect("root")))
+            .expect("read cached root");
+        let tx_id = cached.txid_set[0];
+        let (copied_root, leaves) = prepare_upload_proof_material(
+            &inner.block_tree_read_guard,
+            &inner.irys_db,
+            &inner.config,
+            &inner.storage_modules_guard,
+            tx_id,
+            data_commitment,
+            cached.data_tree_root,
+            cached.data_size,
+            0,
+            2,
+        )?;
+        let lease = inner
+            .ingress_proof_generation_state
+            .try_acquire(tx_id, data_commitment, 0, 2)
+            .expect("generation lease");
+        generate_and_store_upload_ingress_proof_from_chunk_roots(
+            &inner.block_tree_read_guard,
+            &inner.block_index_guard,
+            &inner.irys_db,
+            &inner.config,
+            &inner.storage_modules_guard,
+            tx_id,
+            data_commitment,
+            cached.data_tree_root,
+            cached.data_size,
+            0,
+            2,
+            copied_root,
+            leaves,
+            &inner.service_senders.gossip_broadcast,
+            lease,
+            || {},
+            || {},
+        )
+    }
+
+    #[tokio::test]
+    async fn upload_readiness_signs_at_the_latest_migrated_block() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-migrated-anchor")
+            .build();
+        let (inner, mut receivers, data_commitment, hashes) =
+            upload_chain_fixture(&tmp, false, 2, 1)?;
+        inner.try_generate_ingress_proof_for_root(data_commitment)?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receivers.gossip_broadcast.recv(),
+        )
+        .await?
+        .expect("readiness generation gossips the proof");
+        let tx_id = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        let anchor = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(irys_database::ingress_proofs_by_tx_signer(
+                tx,
+                tx_id,
+                inner.config.irys_signer().address(),
+            )?
+            .into_iter()
+            .next()
+            .map(|compact| compact.proof.anchor))
+        })?;
+        assert_eq!(anchor, Some(hashes[1]));
+        assert_ne!(hashes[1], hashes[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn upload_generation_skips_until_the_index_meets_the_signing_floor() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-anchor-floor")
+            .build();
+        let (inner, _receivers, data_commitment, hashes) = upload_chain_fixture(&tmp, true, 6, 0)?;
+        let lagged = sign_upload_range(&inner, data_commitment);
+        assert!(matches!(
+            lagged,
+            Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })
+        ));
+        let tx_id = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        let address = inner.config.irys_signer().address();
+        assert!(
+            inner
+                .irys_db
+                .view_cache_eyre(|tx| {
+                    irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)
+                })?
+                .is_empty()
+        );
+
+        inner.block_index_guard.read().push_item(
+            &irys_types::BlockIndexItem {
+                block_hash: hashes[5],
+                num_ledgers: 0,
+                ledgers: Vec::new(),
+            },
+            5,
+        )?;
+        let (proof, outcome) = sign_upload_range(&inner, data_commitment)?;
+        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(proof.anchor, hashes[5]);
+        assert_ne!(proof.anchor, hashes[6]);
+        Ok(())
+    }
+
+    #[test]
+    fn generate_and_store_signs_at_the_latest_migrated_block() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("public-migrated-anchor")
+            .build();
+        let (inner, _receivers, data_commitment, hashes) = upload_chain_fixture(&tmp, false, 2, 1)?;
+        let tx_id = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        let (proof, outcome) =
+            crate::chunk_ingress_service::ingress_proofs::generate_and_store_ingress_proof(
+                &inner.block_tree_read_guard,
+                &inner.block_index_guard,
+                &inner.irys_db,
+                &inner.config,
+                tx_id,
+                data_commitment,
+                0,
+                2,
+                None,
+                &inner.service_senders.gossip_broadcast,
+                &inner.ingress_proof_generation_state,
+            )?;
+        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(proof.anchor, hashes[1]);
+        assert_ne!(proof.anchor, hashes[2]);
+        Ok(())
     }
 
     fn test_ingress_inner(
@@ -8481,15 +8909,27 @@ mod tests {
         let (service_senders, receivers) = crate::test_helpers::build_test_service_senders();
         let ingress_proof_generation_state =
             super::super::IngressProofGenerationState::new(service_senders.chunk_ingress.clone());
-        let block_tree_read_guard =
-            BlockTreeReadGuard::new(std::sync::Arc::new(std::sync::RwLock::new(BlockTree::new(
-                &new_mock_signed_header(),
-                config.consensus.clone(),
-            ))));
+        let genesis = new_mock_signed_header();
+        let block_tree_read_guard = BlockTreeReadGuard::new(std::sync::Arc::new(
+            std::sync::RwLock::new(BlockTree::new(&genesis, config.consensus.clone())),
+        ));
+        let block_index = irys_domain::BlockIndex::new_for_testing(irys_db.clone());
+        block_index
+            .push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: genesis.block_hash,
+                    num_ledgers: 0,
+                    ledgers: Vec::new(),
+                },
+                genesis.height,
+            )
+            .expect("index the test genesis block");
+        let block_index_guard = irys_domain::BlockIndexReadGuard::new(block_index);
         let ingress_address = config.irys_signer().address();
         let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
         let inner = ChunkIngressServiceInner {
             block_tree_read_guard,
+            block_index_guard,
             config,
             exec: TaskExecutor::test(),
             irys_db,
