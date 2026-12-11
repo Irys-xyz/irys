@@ -636,8 +636,8 @@ impl InnerCacheTask {
 
     /// Capacity-prunes cached bodies older than the migration age.
     ///
-    /// A body stays when this node holds a local ingress proof, a placement
-    /// row, or a module assignment that has not persisted this chunk.
+    /// A body stays when a local ingress-proof range contains its offset, a
+    /// placement row contains it, or a module assignment has not persisted it.
     /// Open drops the placement row when the file is not `Data`. The assignment
     /// remains, and the cached body is what a replica reads back until the
     /// file says `Data` for this chunk. A `Data` label whose index names
@@ -6935,6 +6935,7 @@ mod tests {
                 // Two valid proofs (known anchor → not expired).
                 let make_proof = |anchor: H256| {
                     let mut p = test_ingress_proof(data_tree_root, 64);
+                    p.tx_id = txid;
                     p.anchor = anchor;
                     p
                 };
@@ -6963,9 +6964,8 @@ mod tests {
         })??;
 
         // Sanity: three proofs inserted.
-        let initial_count = db.view_cache_eyre(|rtx| {
-            Ok(irys_database::ingress_proofs_by_tx(rtx, H256::zero())?.len())
-        })?;
+        let initial_count =
+            db.view_cache_eyre(|rtx| Ok(irys_database::ingress_proofs_by_tx(rtx, txid)?.len()))?;
         assert_eq!(initial_count, 3, "expected 3 proofs before pruning");
 
         let block_tree = BlockTree::new(&genesis_block, config.consensus.clone());
@@ -6992,7 +6992,7 @@ mod tests {
         service_task.prune_ingress_proofs()?;
 
         db.view_cache(|rtx| -> eyre::Result<()> {
-            let remaining = irys_database::ingress_proofs_by_tx(rtx, H256::zero())?;
+            let remaining = irys_database::ingress_proofs_by_tx(rtx, txid)?;
             assert_eq!(
                 remaining.len(),
                 2,
@@ -7899,6 +7899,7 @@ mod tests {
 
                 let make_proof = |anchor: H256| {
                     let mut p = test_ingress_proof(data_tree_root, 64);
+                    p.tx_id = txid;
                     p.anchor = anchor;
                     p
                 };
@@ -7929,9 +7930,8 @@ mod tests {
         })??;
 
         // Sanity: three proofs inserted.
-        let initial_count = db.view_cache_eyre(|rtx| {
-            Ok(irys_database::ingress_proofs_by_tx(rtx, H256::zero())?.len())
-        })?;
+        let initial_count =
+            db.view_cache_eyre(|rtx| Ok(irys_database::ingress_proofs_by_tx(rtx, txid)?.len()))?;
         assert_eq!(initial_count, 3, "expected 3 proofs before pruning");
 
         let block_tree = BlockTree::new(&genesis_block, config.consensus.clone());
@@ -7959,7 +7959,7 @@ mod tests {
 
         db.view_cache(|rtx| -> eyre::Result<()> {
             // Exactly one proof must remain — addr_a's.
-            let remaining = irys_database::ingress_proofs_by_tx(rtx, H256::zero())?;
+            let remaining = irys_database::ingress_proofs_by_tx(rtx, txid)?;
             assert_eq!(
                 remaining.len(),
                 1,
@@ -7973,15 +7973,15 @@ mod tests {
 
             // Per-key checks using ingress_proofs_by_tx_signer.
             assert!(
-                !irys_database::ingress_proofs_by_tx_signer(rtx, H256::zero(), addr_a)?.is_empty(),
+                !irys_database::ingress_proofs_by_tx_signer(rtx, txid, addr_a)?.is_empty(),
                 "addr_a proof must survive"
             );
             assert!(
-                irys_database::ingress_proofs_by_tx_signer(rtx, H256::zero(), addr_b)?.is_empty(),
+                irys_database::ingress_proofs_by_tx_signer(rtx, txid, addr_b)?.is_empty(),
                 "addr_b expired proof must be deleted"
             );
             assert!(
-                irys_database::ingress_proofs_by_tx_signer(rtx, H256::zero(), addr_c)?.is_empty(),
+                irys_database::ingress_proofs_by_tx_signer(rtx, txid, addr_c)?.is_empty(),
                 "addr_c expired proof must be deleted"
             );
             Ok(())

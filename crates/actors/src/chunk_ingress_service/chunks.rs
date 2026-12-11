@@ -2687,6 +2687,27 @@ mod tests {
         }
     }
 
+    struct ReadinessWorkerCleanup<F: Fn()> {
+        scheduler: IngressProofReadinessScheduler,
+        release_workers: F,
+    }
+
+    impl<F: Fn()> ReadinessWorkerCleanup<F> {
+        fn new(scheduler: IngressProofReadinessScheduler, release_workers: F) -> Self {
+            Self {
+                scheduler,
+                release_workers,
+            }
+        }
+    }
+
+    impl<F: Fn()> Drop for ReadinessWorkerCleanup<F> {
+        fn drop(&mut self) {
+            self.scheduler.shutdown();
+            (self.release_workers)();
+        }
+    }
+
     #[tokio::test]
     async fn confirmed_transactions_schedule_one_readiness_check_per_commitment() -> eyre::Result<()>
     {
@@ -2791,6 +2812,12 @@ mod tests {
             }
         });
         spawn_test_readiness_workers(&scheduler, &generation_state, &check);
+        let cleanup_gate = Arc::clone(&gate);
+        let _cleanup = ReadinessWorkerCleanup::new(scheduler.clone(), move || {
+            let (open, wake) = &*cleanup_gate;
+            *open.lock().expect("test gate lock poisoned") = true;
+            wake.notify_all();
+        });
 
         for index in 0..COMMITMENT_COUNT {
             scheduler
@@ -2821,7 +2848,6 @@ mod tests {
             max_active.load(Ordering::SeqCst),
             INGRESS_PROOF_READINESS_WORKERS
         );
-        scheduler.shutdown();
     }
 
     #[test]
@@ -2892,6 +2918,13 @@ mod tests {
             }
         });
         spawn_test_readiness_workers(&scheduler, &generation_state, &check);
+        let cleanup_permits = Arc::clone(&permits);
+        let _cleanup = ReadinessWorkerCleanup::new(scheduler.clone(), move || {
+            let (available, wake) = &*cleanup_permits;
+            *available.lock().expect("test permits lock poisoned") +=
+                INGRESS_PROOF_READINESS_WORKERS;
+            wake.notify_all();
+        });
 
         for index in 0..INGRESS_PROOF_READINESS_WORKERS {
             scheduler
@@ -2925,11 +2958,6 @@ mod tests {
             wake.notify_one();
         }
         overflow.await;
-
-        scheduler.shutdown();
-        let (available, wake) = &*permits;
-        *available.lock().expect("test permits lock poisoned") += INGRESS_PROOF_READINESS_WORKERS;
-        wake.notify_all();
     }
 
     async fn wait_for_module_write_attempts(

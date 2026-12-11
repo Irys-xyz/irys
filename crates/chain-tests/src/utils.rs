@@ -1868,7 +1868,18 @@ impl IrysNodeTest<IrysNodeCtx> {
                 break 'wait;
             }
             if mine_blocks {
-                self.mine_block().await?;
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break 'wait;
+                };
+                match tokio::time::timeout(remaining, self.mine_block()).await {
+                    Ok(result) => {
+                        result?;
+                    }
+                    Err(_) => {
+                        self.stop_test_mining()?;
+                        break 'wait;
+                    }
+                }
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
@@ -2008,10 +2019,16 @@ impl IrysNodeTest<IrysNodeCtx> {
             .unwrap();
         let height = self.get_max_difficulty_block().height;
         self.node_ctx.start_mining()?;
-        let _block_hash = self
+        let wait_result = self
             .wait_for_block_at_height(height + num_blocks as u64, 60 * num_blocks)
-            .await?;
-        // stop mining immediately after reaching the correct height
+            .await;
+        let stop_mining_result = self.stop_test_mining();
+        wait_result?;
+        stop_mining_result
+    }
+
+    fn stop_test_mining(&self) -> eyre::Result<()> {
+        // Stop mining immediately after reaching the correct height or timing out.
         let stop_mining_result = self.node_ctx.stop_mining();
         // Keep the test mining guard active at Some(0) to avoid a queued SolutionFound
         // being accepted after stop_mining but before the guard is reset. The next call

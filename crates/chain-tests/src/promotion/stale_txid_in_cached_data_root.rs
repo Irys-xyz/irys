@@ -73,7 +73,7 @@ async fn select_best_txs_in_task(
 async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
     let seconds_to_wait = 30;
 
-    let config = NodeConfig::testing()
+    let mut config = NodeConfig::testing()
         .with_consensus(|consensus| {
             consensus.chunk_size = 32;
             consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
@@ -82,6 +82,8 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
         })
         .with_genesis_peer_discovery_timeout(1000);
+    let control_signer = config.new_random_signer();
+    config.fund_genesis_accounts([&control_signer]);
 
     let genesis_signer = config.signer();
 
@@ -290,7 +292,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             .await?;
 
         let data_tx = genesis_signer.create_publish_transaction(
-            data,
+            data.clone(),
             genesis_node.get_anchor().await?,
             price_info.perm_fee.into(),
             price_info.term_fee.into(),
@@ -362,26 +364,24 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             Ok(())
         })?;
 
-        let control_chunks: Vec<[u8; 32]> = vec![[13; 32], [23; 32], [33; 32]];
-        let control_data = control_chunks
-            .iter()
-            .flat_map(|chunk| chunk.iter())
-            .copied()
-            .collect::<Vec<_>>();
-        let control_tx = genesis_signer.create_publish_transaction(
-            control_data,
+        let control_tx = control_signer.create_publish_transaction(
+            data,
             anchor,
             price_info.perm_fee.into(),
             price_info.term_fee.into(),
         )?;
-        let control_tx = genesis_signer.sign_transaction(control_tx)?;
+        let control_tx = control_signer.sign_transaction(control_tx)?;
         let control_txid = control_tx.header.id;
+        assert_ne!(
+            control_txid, stale_txid,
+            "the control must share the payload without sharing the orphan transaction ID"
+        );
         genesis_node.post_data_tx_raw(&control_tx.header).await;
         genesis_node
             .wait_for_mempool(control_txid, seconds_to_wait)
             .await?;
         let control_proof = generate_ingress_proof(
-            &genesis_signer,
+            &control_signer,
             control_txid,
             control_tx.header.data_tree_root,
             control_tx.header.data_size,
@@ -390,7 +390,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
                 .consensus_config()
                 .data_tree_geometry()?
                 .chunk_count(control_tx.header.data_size)?,
-            control_chunks.iter().copied().map(Ok),
+            chunks.iter().copied().map(Ok),
             config.consensus_config().chain_id,
             anchor,
         )?;
@@ -398,13 +398,23 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             irys_database::store_ingress_proof_checked(
                 db_tx,
                 &control_proof,
-                &genesis_signer,
+                &control_signer,
                 &config.consensus_config().data_tree_geometry()?,
                 Some(u64::MAX),
                 0,
                 0,
                 |_| Ok(Some(0)),
             )
+        })?;
+        genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
+            let cdr = irys_database::cached_data_root_by_commitment(db_tx, data_commitment)?
+                .expect("the shared CachedDataRoot exists");
+            assert_eq!(
+                cdr.txid_set.as_slice(),
+                [control_txid],
+                "the shared CachedDataRoot must list only the valid control transaction"
+            );
+            Ok(())
         })?;
 
         let _ = irys_actors::tx_selector::take_publish_header_lookup_batches();

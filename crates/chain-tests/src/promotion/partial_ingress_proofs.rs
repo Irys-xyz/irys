@@ -1577,7 +1577,9 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
                 let coverage = status
                     .coverage
                     .expect("the canonical Submit transaction reports coverage");
-                if coverage.lowest_chunk_coverage >= coverage.required {
+                if coverage.lowest_chunk_coverage >= coverage.required
+                    && status.proof_requirements_met == Some(true)
+                {
                     break 'ready producer;
                 }
             }
@@ -1626,6 +1628,19 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         1,
         false,
     )?;
+    let published_proofs = &promotion_block.data_ledgers[DataLedger::Publish]
+        .proofs
+        .as_ref()
+        .expect("the promotion block carries ingress proofs")
+        .0;
+    let published_proof_ranges = published_proofs
+        .iter()
+        .map(|proof| Ok((proof.recover_signer()?, proof.chunk_start, proof.chunk_end)))
+        .collect::<eyre::Result<BTreeSet<_>>>()?;
+    assert!(
+        !published_proof_ranges.is_disjoint(&common_proofs),
+        "the promotion block must publish a common-ancestor signer and range: common={common_proofs:?}, published={published_proof_ranges:?}"
+    );
 
     network.stop().await;
     Ok(())

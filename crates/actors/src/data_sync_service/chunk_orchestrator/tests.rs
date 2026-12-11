@@ -1917,13 +1917,16 @@ async fn wait_for_ledger_requests(fetcher: &MockChunkFetcher, n: usize) {
 }
 
 async fn wait_for_commitment_requests(fetcher: &MockChunkFetcher, n: usize) {
-    for _ in 0..100 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let notified = fetcher.commitment_request_notify.notified();
         if fetcher.commitment_request_log.read().unwrap().len() >= n {
             return;
         }
-        tokio::task::yield_now().await;
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {n} commitment-addressed requests"));
     }
-    panic!("timed out waiting for {n} commitment-addressed chunk requests");
 }
 
 #[test_log::test(tokio::test)]

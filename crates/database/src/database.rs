@@ -3820,6 +3820,8 @@ mod tests {
         const MAX_PROOFS: u8 = MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
         const MINIMUM_VALID_ANCHOR_HEIGHT: u64 = 50;
         const REANCHOR_MARGIN: u64 = 10;
+        const TEN_CHUNK_DATA_SIZE: u64 = 320;
+        const CAP_TEST_DATA_SIZE: u64 = 1024;
 
         fn test_tx_id() -> H256 {
             H256::repeat_byte(0x24)
@@ -3827,10 +3829,15 @@ mod tests {
 
         fn open_cache_with_data_root()
         -> eyre::Result<(tempfile::TempDir, DatabaseProvider, DataCommitment)> {
+            open_cache_with_data_root_for_size(TEN_CHUNK_DATA_SIZE)
+        }
+
+        fn open_cache_with_data_root_for_size(
+            data_size: u64,
+        ) -> eyre::Result<(tempfile::TempDir, DatabaseProvider, DataCommitment)> {
             let path = irys_testing_utils::utils::TempDirBuilder::new().build();
             let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
             let data_tree_root = DataTreeRoot(H256::repeat_byte(0x42));
-            let data_size = 320;
             let data_commitment = irys_types::data_tree::data_commitment(
                 &Geometry::TESTING,
                 data_tree_root,
@@ -3852,16 +3859,38 @@ mod tests {
         }
 
         fn proof(chunk_start: u32, chunk_end: u32, anchor_byte: u8) -> IngressProof {
+            proof_for_size(chunk_start, chunk_end, anchor_byte, TEN_CHUNK_DATA_SIZE)
+        }
+
+        fn cap_test_proof(chunk_start: u32, chunk_end: u32, anchor_byte: u8) -> IngressProof {
+            proof_for_size(chunk_start, chunk_end, anchor_byte, CAP_TEST_DATA_SIZE)
+        }
+
+        fn proof_for_size(
+            chunk_start: u32,
+            chunk_end: u32,
+            anchor_byte: u8,
+            data_size: u64,
+        ) -> IngressProof {
             let mut proof = IngressProof::default();
             proof.tx_id = test_tx_id();
             proof.data_tree_root = DataTreeRoot(H256::repeat_byte(0x42));
-            proof.data_size = 320;
+            proof.data_size = data_size;
             proof.chunk_start = chunk_start;
             proof.chunk_end = chunk_end;
             proof.anchor = H256::repeat_byte(anchor_byte);
             proof.ingress_root =
                 irys_types::IngressRoot(H256::repeat_byte(anchor_byte.wrapping_add(1)));
             proof
+        }
+
+        fn valid_proof_range(data_size: u64) -> impl Strategy<Value = (u32, u32)> {
+            let chunk_count = Geometry::TESTING
+                .chunk_count(data_size)
+                .expect("the fixture data size is valid");
+            (0..chunk_count).prop_flat_map(move |chunk_start| {
+                (Just(chunk_start), chunk_start + 1..=chunk_count)
+            })
         }
 
         fn store(
@@ -4428,16 +4457,18 @@ mod tests {
 
         #[test]
         fn signer_at_limit_replaces_its_oldest_proof_with_a_newer_anchor() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let (_path, db, data_commitment) =
+                open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
             let mut anchor_heights = Vec::new();
             for index in 0..MAX_PROOFS {
-                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let stored =
+                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
                 let height = if index < 2 { 90 } else { 100 };
                 store(&db, &stored, address, Some(height), &anchor_heights)?;
                 anchor_heights.push((stored.anchor, height));
             }
-            let replacement = proof(16, 17, 20);
+            let replacement = cap_test_proof(16, 17, 20);
 
             assert_eq!(
                 store(&db, &replacement, address, Some(91), &anchor_heights,)?,
@@ -4452,15 +4483,17 @@ mod tests {
 
         #[test]
         fn signer_at_limit_with_equal_anchor_is_rejected() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let (_path, db, data_commitment) =
+                open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
             let mut anchor_heights = Vec::new();
             for index in 0..MAX_PROOFS {
-                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let stored =
+                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
                 store(&db, &stored, address, Some(100), &anchor_heights)?;
                 anchor_heights.push((stored.anchor, 100));
             }
-            let rejected = proof(16, 17, 20);
+            let rejected = cap_test_proof(16, 17, 20);
 
             assert_eq!(
                 store(&db, &rejected, address, Some(100), &anchor_heights,)?,
@@ -4474,15 +4507,17 @@ mod tests {
 
         #[test]
         fn live_proof_at_limit_replaces_the_lowest_dead_proof() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let (_path, db, data_commitment) =
+                open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
             let mut anchor_heights = Vec::new();
             for index in 0..MAX_PROOFS {
-                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let stored =
+                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
                 store(&db, &stored, address, Some(49), &anchor_heights)?;
                 anchor_heights.push((stored.anchor, 49));
             }
-            let replacement = proof(16, 17, 20);
+            let replacement = cap_test_proof(16, 17, 20);
 
             assert_eq!(
                 store(&db, &replacement, address, Some(100), &anchor_heights)?,
@@ -4497,16 +4532,18 @@ mod tests {
 
         #[test]
         fn live_proof_at_limit_replaces_dead_before_live() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let (_path, db, data_commitment) =
+                open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
             let mut anchor_heights = Vec::new();
             for index in 0..MAX_PROOFS {
-                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let stored =
+                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
                 let height = if index == 0 { 49 } else { 100 };
                 store(&db, &stored, address, Some(height), &anchor_heights)?;
                 anchor_heights.push((stored.anchor, height));
             }
-            let replacement = proof(16, 17, 20);
+            let replacement = cap_test_proof(16, 17, 20);
 
             assert_eq!(
                 store(&db, &replacement, address, Some(101), &anchor_heights)?,
@@ -4528,17 +4565,19 @@ mod tests {
 
         #[test]
         fn dead_proof_at_limit_does_not_evict_dead_proofs() -> eyre::Result<()> {
-            let (_path, db, data_commitment) = open_cache_with_data_root()?;
+            let (_path, db, data_commitment) =
+                open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE)?;
             let address = IrysAddress::random();
             let mut original = Vec::new();
             let mut anchor_heights = Vec::new();
             for index in 0..MAX_PROOFS {
-                let stored = proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
+                let stored =
+                    cap_test_proof(u32::from(index) * 2, u32::from(index) * 2 + 1, index + 1);
                 store(&db, &stored, address, Some(49), &anchor_heights)?;
                 anchor_heights.push((stored.anchor, 49));
                 original.push(stored);
             }
-            let rejected = proof(16, 17, 20);
+            let rejected = cap_test_proof(16, 17, 20);
 
             assert_eq!(
                 store(&db, &rejected, address, None, &anchor_heights)?,
@@ -4558,14 +4597,18 @@ mod tests {
         proptest! {
             #[test]
             fn stored_proofs_of_one_signer_never_overlap(
-                stores in prop::collection::vec((0_u32..24, 1_u32..8, 0_u64..180, any::<bool>()), 1..48)
+                stores in prop::collection::vec(
+                    (valid_proof_range(CAP_TEST_DATA_SIZE), 0_u64..180, any::<bool>()),
+                    1..48,
+                )
             ) {
-                let (_path, db, data_commitment) = open_cache_with_data_root().unwrap();
+                let (_path, db, data_commitment) =
+                    open_cache_with_data_root_for_size(CAP_TEST_DATA_SIZE).unwrap();
                 let address = IrysAddress::random();
                 let mut anchor_heights = Vec::new();
 
-                for (index, (chunk_start, length, height, is_canonical)) in stores.into_iter().enumerate() {
-                    let candidate = proof(chunk_start, chunk_start + length, (index + 1) as u8);
+                for (index, ((chunk_start, chunk_end), height, is_canonical)) in stores.into_iter().enumerate() {
+                    let candidate = cap_test_proof(chunk_start, chunk_end, (index + 1) as u8);
                     let new_anchor_height = is_canonical.then_some(height);
                     store(
                         &db,

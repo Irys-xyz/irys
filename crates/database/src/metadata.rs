@@ -36,7 +36,8 @@ pub enum MetadataKey {
     /// Absent until the first fork-choice update. Its height only increases,
     /// except when an operator rollback deletes it.
     FinalizedBlock = 7,
-    /// Raw 32-byte last completed commitment for the ingress-proof sweep.
+    /// Raw 64-byte ingress-proof sweep cursor: the 32-byte last completed data
+    /// commitment followed by the 32-byte last completed transaction ID.
     IngressProofSweepCursor = 8,
 }
 

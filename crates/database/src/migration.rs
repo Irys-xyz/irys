@@ -2364,7 +2364,7 @@ mod tests {
         Ok(())
     }
 
-    fn assert_restart_with_v5_consensus_and_v6_cache(
+    fn assert_restart_after_cache_v6_step_finishes_consensus_v6_stamp(
         entry_cache_version: Option<DatabaseVersion>,
     ) -> eyre::Result<()> {
         use crate::db::IrysDatabaseExt as _;
@@ -2387,6 +2387,7 @@ mod tests {
         )?;
         let (cache, _cache_dir) = open_test_cache_db();
         let data_commitment = DataCommitment(H256::repeat_byte(1));
+        let post_step_data_commitment = DataCommitment(H256::repeat_byte(6));
         let chunk_key = irys_types::ChunkKey(H256::repeat_byte(2));
         let address = IrysAddress::from([3_u8; 20]);
 
@@ -2437,6 +2438,10 @@ mod tests {
             crate::cache_database_schema_version(&mut cache.tx()?)?,
             Some(DatabaseVersion::V6 as u32)
         );
+        cache.update_eyre(|tx| {
+            tx.put::<CachedDataRoots>(post_step_data_commitment, CachedDataRoot::default())?;
+            Ok(())
+        })?;
 
         crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
 
@@ -2449,7 +2454,13 @@ mod tests {
             Some(DatabaseVersion::V6 as u32)
         );
         let cache_tx = cache.tx()?;
-        assert_eq!(cache_tx.entries::<CachedDataRoots>()?, 0);
+        assert_eq!(cache_tx.entries::<CachedDataRoots>()?, 1);
+        assert!(
+            cache_tx
+                .get::<CachedDataRoots>(post_step_data_commitment)?
+                .is_some(),
+            "a cache row written after the committed cache step must survive restart"
+        );
         assert_eq!(cache_tx.entries::<CachedChunksIndex>()?, 0);
         assert_eq!(cache_tx.entries::<CachedChunks>()?, 0);
         assert_eq!(cache_tx.entries::<CachedIngressChunkRoots>()?, 0);
@@ -2458,13 +2469,13 @@ mod tests {
     }
 
     #[test]
-    fn restart_with_v5_consensus_and_v6_cache_clears_unstamped_data_cache() -> eyre::Result<()> {
-        assert_restart_with_v5_consensus_and_v6_cache(None)
+    fn restart_after_unstamped_cache_step_finishes_consensus_v6_stamp() -> eyre::Result<()> {
+        assert_restart_after_cache_v6_step_finishes_consensus_v6_stamp(None)
     }
 
     #[test]
-    fn restart_with_v5_consensus_and_v6_cache_clears_v4_data_cache() -> eyre::Result<()> {
-        assert_restart_with_v5_consensus_and_v6_cache(Some(DatabaseVersion::V4))
+    fn restart_after_v4_cache_step_finishes_consensus_v6_stamp() -> eyre::Result<()> {
+        assert_restart_after_cache_v6_step_finishes_consensus_v6_stamp(Some(DatabaseVersion::V4))
     }
 
     #[test]

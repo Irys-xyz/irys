@@ -137,6 +137,10 @@ async fn spiky_heavy3_reanchor_duplicate_ingress_proof_signers() -> eyre::Result
     peer_node
         .wait_for_block_at_height(restore_block.height, seconds_to_wait)
         .await?;
+    let complete_range_end = genesis_config
+        .consensus_config()
+        .data_tree_geometry()?
+        .chunk_count(data_tx.header.data_size)?;
     let deadline = Instant::now() + Duration::from_secs(seconds_to_wait as u64);
     loop {
         let proofs = peer_node
@@ -147,7 +151,12 @@ async fn spiky_heavy3_reanchor_duplicate_ingress_proof_signers() -> eyre::Result
             .iter()
             .map(|(_, proof)| proof.address)
             .collect::<BTreeSet<_>>();
-        if signers.len() >= 2 {
+        let has_complete_genesis_proof = proofs.iter().any(|(_, proof)| {
+            proof.address == genesis_signer.address()
+                && proof.proof.chunk_start == 0
+                && proof.proof.chunk_end == complete_range_end
+        });
+        if signers.len() >= 2 && has_complete_genesis_proof {
             assert_eq!(
                 proofs.len(),
                 signers.len(),
@@ -157,7 +166,7 @@ async fn spiky_heavy3_reanchor_duplicate_ingress_proof_signers() -> eyre::Result
         }
         eyre::ensure!(
             Instant::now() < deadline,
-            "timed out waiting for two ingress-proof signers; found {signers:?}"
+            "timed out waiting for two ingress-proof signers and genesis's complete-range proof; found {signers:?}, complete_genesis_proof={has_complete_genesis_proof}"
         );
         sleep(Duration::from_millis(100)).await;
     }
