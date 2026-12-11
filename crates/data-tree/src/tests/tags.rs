@@ -1,4 +1,4 @@
-use crate::hash::TreeDomainTag;
+use crate::hash::{TX_ROOT_LEAF_TAG, TreeDomainTag};
 
 /// Spec §3 bytes. A reorder or a renumber fails here.
 #[test]
@@ -12,5 +12,27 @@ fn domain_tags_match_the_spec_bytes() {
     assert_eq!(TreeDomainTag::IngressSegment.as_byte(), 0x09);
     assert_eq!(TreeDomainTag::IngressChunk.as_byte(), 0x0a);
     assert_eq!(TreeDomainTag::IngressRange.as_byte(), 0x0b);
-    assert_eq!(TreeDomainTag::Commitment.as_byte(), 0x0e);
+    assert_eq!(TX_ROOT_LEAF_TAG, 0x05);
+    assert_eq!(TreeDomainTag::NotedLeaf.as_byte(), 0x06);
+    assert_eq!(TreeDomainTag::NotedNode.as_byte(), 0x07);
+    assert_eq!(TreeDomainTag::Commitment.as_byte(), 0x0c);
+
+    let mut tags = [
+        TreeDomainTag::Leaf.as_byte(),
+        TreeDomainTag::Node.as_byte(),
+        TreeDomainTag::Size.as_byte(),
+        TreeDomainTag::ChunkKey.as_byte(),
+        TreeDomainTag::Ticket.as_byte(),
+        TreeDomainTag::ChunkIndex.as_byte(),
+        TreeDomainTag::IngressSegment.as_byte(),
+        TreeDomainTag::IngressChunk.as_byte(),
+        TreeDomainTag::IngressRange.as_byte(),
+        TreeDomainTag::NotedLeaf.as_byte(),
+        TreeDomainTag::NotedNode.as_byte(),
+        TX_ROOT_LEAF_TAG,
+        TreeDomainTag::Commitment.as_byte(),
+    ];
+    tags.sort_unstable();
+    assert!(tags.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(tags.iter().all(|tag| !matches!(*tag, 0x0d..=0x13)));
 }

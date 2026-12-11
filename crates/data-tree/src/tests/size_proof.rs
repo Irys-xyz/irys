@@ -2,7 +2,7 @@
 //!
 //! A verifier computes `rightmost_chunk(n')` and `rightmost_segment(n')` from
 //! the size `n'` it checks. A proof at those indexes that opens
-//! `H(0x0E ‖ data_tree_root ‖ size_witness(G, n'))` fixes `n'`: for the honest root
+//! `H(0x0c ‖ data_tree_root ‖ size_witness(G, n'))` fixes `n'`: for the honest root
 //! of `n` bytes, only `n' = n` passes.
 //!
 //! The candidates for each claimed `n' ≠ n` are every honest chunk proof and
@@ -200,7 +200,7 @@ impl<'a> Claim<'a> {
             chunk_count: geometry.chunk_count(data_size).unwrap(),
             chunk_index,
             segment_index,
-            // `H(0x0E ‖ data_tree_root(n) ‖ size_witness(G, n'))` (spec §9).
+            // `H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n'))` (spec §9).
             commitment: data_commitment(geometry, &tree.data_tree_root(), data_size),
         }
     }

@@ -218,7 +218,7 @@ pub enum VerifyError {
     CommitmentMismatch,
 }
 
-/// A noted-tree build, proof request, or proof check failed (spec §12).
+/// A noted-tree build, proof request, or proof check failed (spec §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NotedError {
     /// A noted tree must contain at least one leaf.

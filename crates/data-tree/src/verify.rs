@@ -435,7 +435,7 @@ pub fn verify_segment_range(
     commitment_matches(geometry, commitment, root, data_size)
 }
 
-/// `H(0x0E ‖ data_tree_root ‖ size_witness(G, n)) == commitment` (spec §5).
+/// `H(0x0c ‖ data_tree_root ‖ size_witness(G, n)) == commitment` (spec §5).
 ///
 /// `n` is `data_size`. The geometry is the one the caller is checking under.
 /// Any `u64` `data_size` is accepted: this check does not range-check it.

@@ -776,7 +776,7 @@ pub type TxRoot = H256;
 /// Domain tag for a node ledger `tx_root` leaf.
 ///
 /// The shared tag table is in `crates/data-tree/docs/spec.md` section 3.
-pub const TX_ROOT_LEAF_TAG: u8 = 0x0D;
+pub use irys_data_tree::TX_ROOT_LEAF_TAG;
 
 /// One transaction proof in a ledger `tx_root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -832,7 +832,7 @@ impl DataTransactionLedger {
     /// Return the value of one transaction leaf in a ledger `tx_root`.
     ///
     /// The 86-byte preimage is
-    /// `0x0D || be32(ledger_id) || tx.id || data_tree_root || be64(data_size) ||
+    /// `0x05 || be32(ledger_id) || tx.id || data_tree_root || be64(data_size) ||
     /// be64(prefix_size) || metadata_format`.
     ///
     /// This leaf lets a receipt identify the transaction and its inclusion ledger from
@@ -2263,7 +2263,7 @@ mod tests {
 
     fn independent_tx_root_preimage(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(86);
-        bytes.push(0x0D);
+        bytes.push(0x05);
         bytes.extend_from_slice(&ledger_id.to_be_bytes());
         bytes.extend_from_slice(tx.id.as_bytes());
         bytes.extend_from_slice(tx.data_tree_root.0.as_bytes());
@@ -2279,7 +2279,7 @@ mod tests {
         let tx = receipt_tx(H256::from([1; 32]), 0x0102_0304_0506_0708);
         let ledger_id = 0x1122_3344;
         let bytes = independent_tx_root_preimage(ledger_id, &tx);
-        assert_eq!(&bytes[0..5], &[0x0D, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&bytes[0..5], &[0x05, 0x11, 0x22, 0x33, 0x44]);
         assert_eq!(
             DataTransactionLedger::tx_root_leaf(ledger_id, &tx),
             H256(hash_sha256(&bytes))
@@ -2384,7 +2384,7 @@ mod tests {
 
         json!({
             "format": "irys-tx-root-noted-v1",
-            "leaf_tag_hex": "0d",
+            "leaf_tag_hex": "05",
             "leaf_vectors": leaf_vectors,
             "tree_vector": {
                 "ledger_id": ledger_id,
@@ -2409,6 +2409,15 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_str(include_str!("../vectors/tx_root_noted.json")).unwrap();
         assert_eq!(stored, generated);
+    }
+
+    #[test]
+    #[ignore = "regenerates the shared tx-root vectors"]
+    fn generate_tx_root_shared_vectors() {
+        let crate_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let output = crate_dir.join("vectors/tx_root_noted.json");
+        let json = serde_json::to_string_pretty(&tx_root_vector_json()).unwrap();
+        std::fs::write(output, format!("{json}\n")).unwrap();
     }
 
     #[test]

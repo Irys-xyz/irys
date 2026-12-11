@@ -86,37 +86,37 @@ fn testing_root_vectors() {
         (
             1,
             "0f5fe2ca48d3d3f37848fc851257fc094c8b27feaa82c905b2b8ffbd177f6543",
-            "5293f2e5f1b563640d83b1b5063e5b0b07cc5e4c78f8e7926bda846fd09bffa4",
+            "1484789ef786ac19d899870f09c570e3b30fe569357bd172b51042e87735ab87",
         ),
         (
             8,
             "bed46322520adad4b5c1808a4a30269e4fdbf89e89b83a1b8439442c01db2c83",
-            "afc39abf354a81498a9b5b3c37ed0e0a19eed89e37538a497d235e12d7343dc9",
+            "4c36a645fd462ec81947122bc1c8b0a943867677cc71b9bab829b11f0dafebb6",
         ),
         (
             9,
             "ffa37bcad0b5968333e8f06b23b1f4cc430d4ae8a37a344de34ffc631dd8bf21",
-            "efaf271d873b1c50df98bee16fd80e31da257b688e17fe1e03c06ea6a47bd8c6",
+            "bca6ca8075a805cba8ad4bfb37bf75aac9c1a3fed412d9b0b11168741e3cd723",
         ),
         (
             32,
             "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0d",
-            "8634ac4340cf1652d0b3a33f3a40ca1c01fa69e51990503f94cb28b2085c6749",
+            "7687e7107bc1fb06ec30d9511d9fde36dd6593290c2f987deeba1ec96798d9fc",
         ),
         (
             33,
             "3bf5a0750be0980d8941fdf6778ba8b61b633599aee08a7d710d8566a4baa787",
-            "63ffd7676c4d52384f62da3a57ce7c4235f24302546233e15d53eec4df0fdc24",
+            "77c6b9844bda984296e32693cb0e2e476318b0e5f0815372e89a0d4759756d32",
         ),
         (
             112,
             "0a22641c8d9f53afbe333e832a5187307f4d4f31a0b43dad7ea3dfc0f84deb6e",
-            "2b31a545ca0215ab3094ddecd004cdedfb4f342d7796568e6d1b433ae1b207de",
+            "0e3fd80b79b948ba038780b224bbde1ffa99e68982ebd3f1934b37d7be64715b",
         ),
         (
             157,
             "ca4c355dba86031d9f6eb8d8955305abf03cdc51de06ed264873a247148d64e1",
-            "b870a38294637553278d0e5fb7d3b037d8fa659adabb3d88cf0401924addab8d",
+            "bee0d214ef6d2eaad82388b88e0177ec34ba4c6d7b59a4b280b8dd2bc8517df3",
         ),
     ];
     for (data_size, root, commitment) in rows {
@@ -130,47 +130,47 @@ fn mainnet_root_vectors() {
         (
             1,
             "646847d975529f524fd1f887a1dbdfb4514bece22e63e115d8a27b596bc5b827",
-            "33c9997813fdd67463a7e9fa2d911484c677848494d88b5fcf2a835a66da0025",
+            "6b37e8d38bffbd2f6c6d98fdb751c5336e3989d3df58c5f7839794b27fcda179",
         ),
         (
             4095,
             "ead4d363fdb5a39a35e89c15b67574c9116018ad3f02264c1ab7a7248f44b632",
-            "00af6d9e9c69cf05bbcbe117321aefd730f6c3e0d118f0bc8ced30f7ab7aee0b",
+            "02dd57454fc5f775d271430b72ff9371391b0820951268eb9b6f0b0d11b83102",
         ),
         (
             4096,
             "b298a715260a196611a1a200298372756ad785dd459933d83ddfde245cd93bed",
-            "980542154e0afe3c4338fe750bab8f57251b11dec59fae0478832e3fd6eac35c",
+            "7002aa691c604d33274d43a38e11a9f18c8095584c437a7a7c6fa2061fb0c519",
         ),
         (
             4097,
             "2a6d480a36e68670061d18861bb2c4308663b7c26963d4b13fbc5ccf42b463d2",
-            "77806ce858d65a9c9d2bf5bc4abb0c1ddc9f5c1156dd9a86c6502b9c674670a7",
+            "95f947072ba1acfbf3282ea46c9251a2362804367539464103c2e8aa9187f431",
         ),
         (
             262_143,
             "32ca509db863c5bccc517b8f6e94927da71404e1023f89c93390ff58af9326da",
-            "eafc95d1ad19e47fb2c7b1c2127bb1d169f62c2390a5c680a07122507c50d731",
+            "fef86c8f6698ed0472d3d2e429b3449553903bd145ce66e78cdb528ed69b4c78",
         ),
         (
             262_144,
             "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d",
-            "2e30777d2cf86ccaf9a71b5e273b3302155d6e5fe4aa6d5d38b99a1184a8c68f",
+            "b261308eaced11c8415adc30130caa81b0176866d10f3b7d605b221c842b20d4",
         ),
         (
             262_145,
             "5504c86e3cf316bf05ecd96a2585c3b09781382c25f6c664b5330a5a444c3101",
-            "93cd82e9bd9043ab6664975500931a313e9bb82a6691baff5977bc78a0685f81",
+            "6d8c4b4e8b74e1fe76fd271673dcd9122c8237deab746d581947c0e33265d28c",
         ),
         (
             917_504,
             "7f4f92981ff51822adf2c7f7a394a9536e764256c8bd8b4d5daef31a62b8de07",
-            "29ba89eb98a950fa7a00618a933ac6e23e5fef2b3d1787c0913a6cec802f2c49",
+            "9e8167dfda6281659470abcf2a89e0529e79142f29d7e198061b41c6d1bb907d",
         ),
         (
             1_310_720,
             "29f12d7ecbcface82c0ca4787c60bd6d6a0fb271a173599c977eee68aff59731",
-            "f9b8269704549a7278995c608fa5b6cf487fa8bdd446d76b0504d03dd5422ad0",
+            "c6802612d7ac5f95b10733288ddba51dbc85f83844c0863337fdc69c6c6f41c0",
         ),
     ];
     for (data_size, root, commitment) in rows {
@@ -232,7 +232,7 @@ fn testing_n112_proof_vectors() {
 
     assert_hex(
         tree.chunk_key(3).unwrap().as_bytes(),
-        "16d06cc6cb92333cf4b03a971fea1e13b265c655bc357d11538b22f9736b82a7",
+        "27529e20d53a20340c56e189d82a0d5eeaabbd7eb71679a7b4a6685fef753d76",
     );
 }
 

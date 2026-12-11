@@ -16,18 +16,18 @@ use crate::types::{
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
 const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
 
-// These retain the noted-tree branch's pre-merge assignments. They cannot be
-// enum discriminants while the merged ingress tree owns the same bytes.
-const NOTED_LEAF_TAG: u8 = 0x09;
-const NOTED_NODE_TAG: u8 = 0x0a;
+/// Domain tag for a node ledger `tx_root` leaf (spec §3, §13).
+pub const TX_ROOT_LEAF_TAG: u8 = 0x05;
 
 /// Data-tree domain tags (spec §3).
 ///
-/// Every data-tree preimage starts with one of these bytes. Tags `0x05` to
-/// `0x07` are reserved for proposed designs. Do not assign them. `0x08` is the
-/// data chunk leaf. `0x09` to `0x0b` are the signer-bound ingress tree;
-/// `0x09` and `0x0a` are also used by the noted tree pending renumbering.
-/// `0x0e` is the data commitment.
+/// The registry is `0x00` leaf, `0x01` node, `0x02` size, `0x03` chunk key,
+/// `0x04` ticket, `0x05` tx-root leaf ([`TX_ROOT_LEAF_TAG`]), `0x06` noted
+/// leaf, `0x07` noted node, `0x08` chunk index, `0x09` ingress segment,
+/// `0x0a` ingress chunk, `0x0b` ingress range, and `0x0c` data commitment.
+/// The gateway reserves `0x0d` for item ids, `0x0e` for definition hashes,
+/// and `0x0f..=0x13` for its draft header signing commitment. `0x14` is the
+/// noted-tree count root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TreeDomainTag {
@@ -50,8 +50,12 @@ pub enum TreeDomainTag {
     IngressChunk = 0x0a,
     /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
     IngressRange = 0x0b,
-    /// `0x0e ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
-    Commitment = 0x0e,
+    /// `0x06 ‖ value ‖ be64(end)` (41 B): a noted-tree leaf (spec §13).
+    NotedLeaf = 0x06,
+    /// `0x07 ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §13).
+    NotedNode = 0x07,
+    /// `0x0c ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
+    Commitment = 0x0c,
 }
 
 impl TreeDomainTag {
@@ -125,15 +129,18 @@ pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
     ))
 }
 
-/// `H(0x09 ‖ value ‖ be64(end))`: a noted-tree leaf (spec §12).
+/// `H(0x06 ‖ value ‖ be64(end))`: a noted-tree leaf (spec §13).
 pub(crate) fn noted_leaf(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
-    NodeHash::from(digest(NOTED_LEAF_TAG, &[value, &end.to_be_bytes()]))
+    NodeHash::from(digest(
+        TreeDomainTag::NotedLeaf.as_byte(),
+        &[value, &end.to_be_bytes()],
+    ))
 }
 
-/// `H(0x0A ‖ left ‖ right ‖ be64(pivot))`: a noted-tree node (spec §12).
+/// `H(0x07 ‖ left ‖ right ‖ be64(pivot))`: a noted-tree node (spec §13).
 pub(crate) fn noted_node(left: &NodeHash, right: &NodeHash, pivot: u64) -> NodeHash {
     NodeHash::from(digest(
-        NOTED_NODE_TAG,
+        TreeDomainTag::NotedNode.as_byte(),
         &[left.as_bytes(), right.as_bytes(), &pivot.to_be_bytes()],
     ))
 }
@@ -253,7 +260,7 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// `H(0x0E ‖ data_tree_root ‖ size_witness(G, data_size))` (spec §4).
+/// `H(0x0c ‖ data_tree_root ‖ size_witness(G, data_size))` (spec §4).
 ///
 /// A commitment has its own tag. Thus, a commitment cannot have the same hash
 /// form as an internal tree node.

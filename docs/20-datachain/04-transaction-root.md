@@ -11,14 +11,14 @@ old and the new format, so existing blocks still validate.
 
 ## Leaf value
 
-The node uses `TX_ROOT_LEAF_TAG = 0x0D`. The shared tag table is in
+The node uses `TX_ROOT_LEAF_TAG = 0x05`. The shared tag table is in
 `crates/data-tree/docs/spec.md` section 3.
 
 For transaction `tx` in ledger `ledger_id`, the leaf value is:
 
 ```text
 SHA-256(
-  0x0D
+  0x05
   || be32(ledger_id)
   || tx.id[32]
   || data_tree_root[32]
@@ -60,7 +60,7 @@ schema V5 is not released, so the node changes the V5 formats in place.
 ## Tree and path
 
 The node makes a noted tree as specified in
-`crates/data-tree/docs/spec.md` section 12. The leaves have ledger transaction
+`crates/data-tree/docs/spec.md` section 13. The leaves have ledger transaction
 order. Each leaf size is the raw `data_size`. The note is the cumulative raw
 size. The note does not use chunk padding.
 

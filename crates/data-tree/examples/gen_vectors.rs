@@ -181,18 +181,18 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
     "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
     "size_proof_wrong_size_<check>_<n>_as_<n'>: for n in 1, 8, 9, 32, 33, 112, and 157, ",
     "the honest rightmost chunk or rightmost data segment of the n'-byte upload and its proof, ",
-    "at the indexes computed from n', against H(0x0E ‖ data_tree_root(n) ‖ size_witness(G, n')). ",
+    "at the indexes computed from n', against H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n')). ",
     "n' is n - 1, n + 1, the nearest size with another chunk count, and the nearest segment ",
     "boundary with the same chunk count (spec §9 size proof). ",
     "chunk_root_as_leaf: honest one-chunk bytes and proof against ",
-    "H(0x0E ‖ chunk_root(bytes) ‖ size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). ",
+    "H(0x0c ‖ chunk_root(bytes) ‖ size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). ",
     "rightmost_segment_padding_slot: the honest siblings of segment 3 of n = 20, the last hash ",
     "size_witness(G, 25), and the one byte of segment 3 of the 25-byte upload, shown as the ",
     "rightmost data segment of n' = 25 against the commitment re-derived for 25."
 );
 
 const NOTED_TREE_DESCRIPTION: &str = concat!(
-    "Noted trees and leaf-to-root proofs (spec §10, §12). ",
+    "Noted trees and leaf-to-root proofs (spec §10, §13). ",
     "Positive trees have 1, 2, 3, 5, and 8 leaves. ",
     "Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. ",
     "Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. ",
@@ -2032,7 +2032,7 @@ fn chunk_proof_at_moved_index_case() -> NegativeCase {
 
 /// spec §9 size proof: for each printed testing size `n`, a rightmost proof
 /// for another size `n'` fails against
-/// `H(0x0E ‖ data_tree_root(n) ‖ size_witness(G, n'))`.
+/// `H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n'))`.
 ///
 /// The claimed sizes are `n − 1`, `n + 1`, the nearest size with another chunk
 /// count, and the nearest segment boundary with the same chunk count. The
@@ -2182,7 +2182,7 @@ fn size_proof_wrong_size_case(
 
 /// spec §4: for `C = 1` the root is `chunk_leaf(0, R_0)`, not `R_0`.
 ///
-/// Honest one-chunk bytes and proof against `H(0x0E ‖ R_0 ‖ size_witness(G, n))`.
+/// Honest one-chunk bytes and proof against `H(0x0c ‖ R_0 ‖ size_witness(G, n))`.
 fn chunk_root_as_leaf_case() -> NegativeCase {
     let name = "chunk_root_as_leaf";
     let geometry = Geometry::TESTING;
@@ -3480,7 +3480,7 @@ enum Mutation {
     /// size (spec §5, §9 size proof).
     RightmostProofOfClaimedSize,
     /// Honest one-chunk bytes and proof. The commitment is
-    /// `H(0x0E ‖ chunk_root(bytes) ‖ size_witness(G, data_size))`: a climb that starts
+    /// `H(0x0c ‖ chunk_root(bytes) ‖ size_witness(G, data_size))`: a climb that starts
     /// at the chunk root, not at `chunk_leaf(0, R_0)` (spec §4).
     CommitmentOverChunkRoot,
     /// The source upload's honest in-chunk siblings of a padding slot, shown as

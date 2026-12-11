@@ -24,12 +24,12 @@ const SIZE_TAG: u8 = 0x02;
 const CHUNK_KEY_TAG: u8 = 0x03;
 /// Tag of a chunk leaf (spec §3).
 const CHUNK_LEAF_TAG: u8 = 0x08;
-/// Tag of a noted-tree leaf (spec §12).
-const NOTED_LEAF_TAG: u8 = 0x09;
-/// Tag of a noted-tree node (spec §12).
-const NOTED_NODE_TAG: u8 = 0x0A;
+/// Tag of a noted-tree leaf (spec §13).
+const NOTED_LEAF_TAG: u8 = 0x06;
+/// Tag of a noted-tree node (spec §13).
+const NOTED_NODE_TAG: u8 = 0x07;
 /// Tag of a data commitment (spec §3).
-const COMMITMENT_TAG: u8 = 0x0E;
+const COMMITMENT_TAG: u8 = 0x0c;
 /// Tag of a signer-bound ingress segment (spec §12).
 const INGRESS_SEGMENT_TAG: u8 = 0x09;
 /// Tag of an absolute-index ingress chunk leaf (spec §12).
@@ -181,7 +181,7 @@ pub(crate) fn chunk_leaf(chunk_index: u32, chunk_root: &Hash) -> Hash {
     sha256(&preimage)
 }
 
-/// `noted_leaf(value, end) = H(0x09 ‖ value ‖ be64(end))` (spec §12).
+/// `noted_leaf(value, end) = H(0x06 ‖ value ‖ be64(end))` (spec §13).
 pub(crate) fn noted_leaf(value: &Hash, end: u64) -> Hash {
     let mut preimage = vec![NOTED_LEAF_TAG];
     preimage.extend_from_slice(value);
@@ -189,7 +189,7 @@ pub(crate) fn noted_leaf(value: &Hash, end: u64) -> Hash {
     sha256(&preimage)
 }
 
-/// `noted_node(left, right, pivot) = H(0x0A ‖ left ‖ right ‖ be64(pivot))` (spec §12).
+/// `noted_node(left, right, pivot) = H(0x07 ‖ left ‖ right ‖ be64(pivot))` (spec §13).
 pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
     let mut preimage = vec![NOTED_NODE_TAG];
     preimage.extend_from_slice(left);
@@ -198,13 +198,13 @@ pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
     sha256(&preimage)
 }
 
-/// Build the noted-tree root from `(value, size)` leaves (spec §12).
+/// Build the noted-tree root from `(value, size)` leaves (spec §13).
 pub(crate) fn noted_root(leaves: &[(Hash, u64)]) -> Hash {
     let noted = noted_leaves(leaves);
     noted_subtree(&noted)
 }
 
-/// Build one leaf-to-root noted proof (spec §12).
+/// Build one leaf-to-root noted proof (spec §13).
 pub(crate) fn noted_proof(leaves: &[(Hash, u64)], leaf_index: usize) -> Vec<u8> {
     let noted = noted_leaves(leaves);
     assert!(leaf_index < noted.len());
@@ -213,7 +213,7 @@ pub(crate) fn noted_proof(leaves: &[(Hash, u64)], leaf_index: usize) -> Vec<u8> 
     proof
 }
 
-/// Check a noted proof with the rules in spec §12.
+/// Check a noted proof with the rules in spec §13.
 pub(crate) fn validate_noted(
     root: &Hash,
     leaf_index: usize,
@@ -542,7 +542,7 @@ pub(crate) fn data_tree_root(chunk_leaves: &[Hash]) -> Hash {
     )
 }
 
-/// `data_commitment = H(0x0E ‖ data_tree_root ‖ size_witness(G, n))` (spec §4).
+/// `data_commitment = H(0x0c ‖ data_tree_root ‖ size_witness(G, n))` (spec §4).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
     let mut preimage = vec![COMMITMENT_TAG];
     preimage.extend_from_slice(root);

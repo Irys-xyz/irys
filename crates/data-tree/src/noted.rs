@@ -1,4 +1,4 @@
-//! Offset-annotated Merkle tree (spec §12).
+//! Offset-annotated Merkle tree (spec §13).
 //!
 //! Each leaf has a positive size and a cumulative exclusive end. A proof opens
 //! the leaf value and proves the half-open byte range that the leaf covers.
@@ -51,7 +51,7 @@ impl NotedTree {
     /// Build a tree from `(value, size)` leaves in order.
     ///
     /// The builder rejects an empty list, a size of 0 at any position, and a
-    /// cumulative end that does not fit in `u64` (spec §12).
+    /// cumulative end that does not fit in `u64` (spec §13).
     pub fn from_leaves(leaves: &[([u8; HASH_SIZE], u64)]) -> Result<Self, NotedError> {
         if leaves.is_empty() {
             return Err(NotedError::Empty);
@@ -90,7 +90,7 @@ impl NotedTree {
         self.root.leaf_count
     }
 
-    /// Return the leaf-to-root proof for `leaf_index` (spec §12).
+    /// Return the leaf-to-root proof for `leaf_index` (spec §13).
     pub fn proof(&self, leaf_index: usize) -> Result<Vec<u8>, NotedError> {
         if leaf_index >= self.leaf_count() {
             return Err(NotedError::LeafIndexOutOfRange {
@@ -111,7 +111,7 @@ impl NotedTree {
     }
 }
 
-/// Check a leaf-to-root noted proof against `root` (spec §12).
+/// Check a leaf-to-root noted proof against `root` (spec §13).
 ///
 /// Directions come only from `leaf_index` and `leaf_count`. Pivots are checked
 /// as range notes. They never select a direction.

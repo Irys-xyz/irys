@@ -1,4 +1,4 @@
-//! Noted-tree examples, rejection cases, and properties (spec §12).
+//! Noted-tree examples, rejection cases, and properties (spec §13).
 
 use proptest::prelude::*;
 
