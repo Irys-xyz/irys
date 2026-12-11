@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796989051095,
+  "lastUpdate": 1797011795632,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26605,6 +26605,114 @@ window.BENCHMARK_DATA = {
             "name": "parallel_verification/mainnet",
             "value": 180.68758,
             "range": "± 1.107174",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000091,
+            "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ff67e7ba8eccba52bb163a1881d041aeaa3a1a5f",
+          "message": "feat(consensus): allow Fission to activate at genesis (#1906)\n\n* feat(consensus): allow Fission to activate at genesis\n\nGenesis is now activation block E when its timestamp meets Fission's\nactivation_timestamp, like Cascade and Delta. A new chain then runs the\nresized rules from block 1, and no block uses the legacy geometry.\n\n- Remove the height > 0 rule from Fission::is_activation_block.\n- Activate after genesis init. The epoch-0 pool and its pledge\n  assignments stay, and the preserved-ID floor expands the pool from\n  that inventory, as at a later E.\n- Size the genesis difficulty for Fission's recall range. Genesis\n  children do not scale it again.\n- Accept activation height 0 in the drive resize journal. A genesis\n  activation is final at once, so each drive with no journal gets one\n  at startup and is cut to the new size.\n\nTests that need E at a later epoch block now put genesis before the\nactivation timestamp.\n\n* test(chain): peer syncs and mines on a chain with Fission active from genesis\n\nA peer that joins rebuilds the genesis activation, gets the resize journal\non its drives at startup, validates the resized blocks of the genesis node,\nand mines a block that the genesis node accepts.\n\n* fix(chain): refuse a Fission activation at genesis on a legacy genesis\n\nAn activation_timestamp at or before the genesis of an existing chain makes\ngenesis the activation block, and startup would then cut every drive. Before\nany drive opens, recompute the Fission genesis difficulty and stop when the\nstored genesis difficulty differs: that genesis was built without Fission.\n\n* fix(types): floor a fractional genesis hash rate at one hash\n\nA positive initial_packed_partitions can round to zero hashes per second,\nmore easily under Fission's smaller recall range, and genesis creation then\nfails. Floor the rate at one hash. A rate that rounds to one or more is\nunchanged, so no existing genesis changes. Zero inputs are still refused.\n\n* docs(fission): scope the old-geometry rules and state genesis-activation limits\n\nThe old-geometry and difficulty-scaling paragraph applies only when E is\nafter genesis. At a genesis E, legacy drives keep their prefix only when\ntheir recorded genesis matches, pledges past the pool may get no partition,\nand the startup guard compares difficulties only.\n\n* fix(types): refuse a genesis hash rate that rounds to zero\n\nRounding a zero rate up to one hash made it equal to a legacy genesis whose\nrate rounds to one, so the Fission genesis guard could accept a legacy\ngenesis and startup would cut every drive. Refuse the zero rate again, with\nan error that names initial_packed_partitions.\n\n* fix(chain): run the Fission genesis guard before genesis is persisted\n\nThe guard ran after the node had written genesis to the database and\nstarted Reth, so a refused start left that state behind. Run it right after\nthe expected genesis hash check.\n\n* fix(chain): refuse a zero Fission genesis rate with the activation message\n\nWhen the guard's Fission hash rate rounded to zero, it returned the genesis\nbuilder's error, which says to raise initial_packed_partitions. On a legacy\ngenesis that advice can make the two rates equal, so the guard passes and\nstartup cuts every drive. Treat a zero rate as a mismatch and give the\nactivation-timestamp refusal. Drop the legacy-drive claim from the\nassignment test's doc.\n\n* docs(fission): state that open can truncate a resized drive and share post-E rules\n\nOpen never changes a drive's assignment, but a resize journal truncates the\ndrive during open. In the operations doc, scope only the old-geometry E rules\nto an E after genesis; adjustment schedule, cumulative-difficulty credit and\nchild geometry apply to a genesis E too.",
+          "timestamp": "2026-12-11T17:38:06Z",
+          "tree_id": "c2781c01621962c71bc71af067928a95328ab194",
+          "url": "https://github.com/Irys-xyz/irys/commit/ff67e7ba8eccba52bb163a1881d041aeaa3a1a5f"
+        },
+        "date": 1797011794266,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008999,
+            "range": "± 0.000827",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078723,
+            "range": "± 0.002109",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.960581,
+            "range": "± 0.008659",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.262139,
+            "range": "± 0.128592",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.0656,
+            "range": "± 0.000535",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 660.892357,
+            "range": "± 25.198932",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 854.938683,
+            "range": "± 52.649045",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.092071,
+            "range": "± 0.0012",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 928.994424,
+            "range": "± 3.673959",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1204.894107,
+            "range": "± 8.197267",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026804,
+            "range": "± 0.001309",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.219644,
+            "range": "± 1.195097",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.599762,
+            "range": "± 1.270746",
             "unit": "ms/iter"
           },
           {
