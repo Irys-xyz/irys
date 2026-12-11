@@ -16,6 +16,7 @@ fn domain_tags_match_the_spec_bytes() {
     assert_eq!(TreeDomainTag::NotedLeaf.as_byte(), 0x06);
     assert_eq!(TreeDomainTag::NotedNode.as_byte(), 0x07);
     assert_eq!(TreeDomainTag::Commitment.as_byte(), 0x0c);
+    assert_eq!(TreeDomainTag::NotedCount.as_byte(), 0x14);
 
     let mut tags = [
         TreeDomainTag::Leaf.as_byte(),
@@ -31,6 +32,7 @@ fn domain_tags_match_the_spec_bytes() {
         TreeDomainTag::NotedNode.as_byte(),
         TX_ROOT_LEAF_TAG,
         TreeDomainTag::Commitment.as_byte(),
+        TreeDomainTag::NotedCount.as_byte(),
     ];
     tags.sort_unstable();
     assert!(tags.windows(2).all(|pair| pair[0] != pair[1]));

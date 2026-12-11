@@ -236,6 +236,12 @@ pub enum NotedError {
         /// Index of the leaf whose end overflowed.
         leaf_index: usize,
     },
+    /// The leaf count does not fit in the count root's `u32` field.
+    #[error("noted leaf count {leaf_count} does not fit in u32")]
+    LeafCountOutOfRange {
+        /// Supplied leaf count.
+        leaf_count: usize,
+    },
     /// The leaf index and count do not identify a leaf.
     #[error("noted leaf index {leaf_index} is outside 0..{leaf_count}")]
     LeafIndexOutOfRange {

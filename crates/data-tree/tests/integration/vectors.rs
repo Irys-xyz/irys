@@ -48,8 +48,8 @@ const MULTI_SEGMENT_CASES: usize = 6;
 /// plus the spec §5 verifier-rule cases.
 const FIXED_NEGATIVE_CASES: usize = 23;
 
-/// Five positive shapes and eight required negative noted-tree cases (spec §10).
-const NOTED_TREE_CASES: usize = 13;
+/// Five positive shapes and nine required negative noted-tree cases (spec §10).
+const NOTED_TREE_CASES: usize = 14;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -346,6 +346,7 @@ fn noted_error_kind(error: &NotedError) -> &'static str {
         NotedError::Empty => "Empty",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
+        NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
         NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
         NotedError::InvalidProofLength { .. } => "InvalidProofLength",
         NotedError::InvalidLeafNote => "InvalidLeafNote",

@@ -3,7 +3,7 @@
 use proptest::prelude::*;
 
 use crate::error::NotedError;
-use crate::hash::{noted_leaf, noted_node};
+use crate::hash::{noted_count_root, noted_leaf, noted_node};
 use crate::noted::{NotedPath, NotedTree, validate_noted_path};
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
@@ -97,6 +97,27 @@ fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
 }
 
 #[test]
+fn count_root_rejects_an_out_of_range_leaf_count() {
+    let Some(leaf_count) = usize::try_from(u64::from(u32::MAX) + 1).ok() else {
+        return;
+    };
+    assert_eq!(
+        noted_count_root(&NodeHash::from([0; HASH_SIZE]), leaf_count),
+        Err(NotedError::LeafCountOutOfRange { leaf_count })
+    );
+}
+
+#[test]
+fn wrong_count_fails_when_the_path_shape_is_the_same() {
+    let tree = NotedTree::from_leaves(&leaves(&[1, 2, 3])).unwrap();
+    let proof = tree.proof(0).unwrap();
+    assert_eq!(
+        validate_noted_path(&tree.root(), 0, 4, &proof),
+        Err(NotedError::RootMismatch)
+    );
+}
+
+#[test]
 fn verifier_enforces_leaf_and_pivot_notes() {
     let value = [7_u8; HASH_SIZE];
     let mut zero_end = Vec::from(value);
@@ -152,7 +173,7 @@ fn unchecked_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> NodeHas
             SiblingSide::Right => noted_node(&root, &sibling, pivot),
         };
     }
-    root
+    noted_count_root(&root, leaf_count).unwrap()
 }
 
 fn noted_input() -> impl Strategy<Value = Vec<([u8; HASH_SIZE], u64)>> {
@@ -198,7 +219,7 @@ proptest! {
         let other_index = if leaves.len() == 1 { 1 } else { (leaf_index + 1) % leaves.len() };
         prop_assert!(validate_noted_path(&tree.root(), other_index, leaves.len(), &proof).is_err());
 
-        // Doubling the count adds one RFC 9162 level, so the exact length check fails.
+        // A different count fails through either its shape or the count root.
         let other_count = leaves.len().checked_mul(2).unwrap();
         prop_assert!(validate_noted_path(&tree.root(), leaf_index, other_count, &proof).is_err());
     }

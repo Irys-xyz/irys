@@ -522,6 +522,22 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         valid.clone(),
     );
 
+    let three_leaves = noted_leaves(3);
+    let three_input: Vec<([u8; HASH_SIZE], u64)> = three_leaves
+        .iter()
+        .map(|leaf| (leaf.value, leaf.size))
+        .collect();
+    let three_tree = NotedTree::from_leaves(&three_input).unwrap();
+    push_noted_negative(
+        &mut cases,
+        "wrong_leaf_count_same_shape",
+        &three_leaves,
+        three_tree.root(),
+        0,
+        4,
+        three_tree.proof(0).unwrap(),
+    );
+
     let one_leaf = noted_leaves(1);
     let one_input = [(one_leaf[0].value, one_leaf[0].size)];
     let one_tree = NotedTree::from_leaves(&one_input).unwrap();
@@ -633,6 +649,7 @@ fn noted_error_kind(error: &NotedError) -> &'static str {
         NotedError::Empty => "Empty",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
+        NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
         NotedError::LeafIndexOutOfRange { .. } => "LeafIndexOutOfRange",
         NotedError::InvalidProofLength { .. } => "InvalidProofLength",
         NotedError::InvalidLeafNote => "InvalidLeafNote",

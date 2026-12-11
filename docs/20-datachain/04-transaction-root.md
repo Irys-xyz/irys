@@ -70,7 +70,8 @@ use the transaction.
 
 A `tx_path` is `NotedTree::proof(leaf_index)`. A verifier gets `leaf_index`
 and `leaf_count` from trusted block data. The verifier must not get either
-value from the proof.
+value from the proof. The count root binds `leaf_count` into `tx_root`, so a
+wrong count fails even when it gives the same proof shape.
 
 The verifier does these checks:
 

@@ -28,6 +28,8 @@ const CHUNK_LEAF_TAG: u8 = 0x08;
 const NOTED_LEAF_TAG: u8 = 0x06;
 /// Tag of a noted-tree node (spec §13).
 const NOTED_NODE_TAG: u8 = 0x07;
+/// Tag of a noted-tree count root (spec §13).
+const NOTED_COUNT_TAG: u8 = 0x14;
 /// Tag of a data commitment (spec §3).
 const COMMITMENT_TAG: u8 = 0x0c;
 /// Tag of a signer-bound ingress segment (spec §12).
@@ -198,10 +200,19 @@ pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
     sha256(&preimage)
 }
 
+/// `noted_count_root(inner, count) = H(0x14 ‖ inner ‖ be32(count))` (spec §13).
+fn noted_count_root(inner_root: &Hash, leaf_count: usize) -> Hash {
+    let leaf_count = u32::try_from(leaf_count).expect("vector leaf count fits u32");
+    let mut preimage = vec![NOTED_COUNT_TAG];
+    preimage.extend_from_slice(inner_root);
+    preimage.extend_from_slice(&leaf_count.to_be_bytes());
+    sha256(&preimage)
+}
+
 /// Build the noted-tree root from `(value, size)` leaves (spec §13).
 pub(crate) fn noted_root(leaves: &[(Hash, u64)]) -> Hash {
     let noted = noted_leaves(leaves);
-    noted_subtree(&noted)
+    noted_count_root(&noted_subtree(&noted), noted.len())
 }
 
 /// Build one leaf-to-root noted proof (spec §13).
@@ -220,6 +231,9 @@ pub(crate) fn validate_noted(
     leaf_count: usize,
     proof: &[u8],
 ) -> Result<(Hash, u64, u64), &'static str> {
+    if u32::try_from(leaf_count).is_err() {
+        return Err("LeafCountOutOfRange");
+    }
     if leaf_count == 0 || leaf_index >= leaf_count {
         return Err("LeafIndexOutOfRange");
     }
@@ -264,7 +278,7 @@ pub(crate) fn validate_noted(
     if start >= end {
         return Err("InvalidLeafNote");
     }
-    if running != *root {
+    if noted_count_root(&running, leaf_count) != *root {
         return Err("RootMismatch");
     }
     Ok((value, start, end))

@@ -4,17 +4,18 @@
 //! the leaf value and proves the half-open byte range that the leaf covers.
 
 use crate::error::NotedError;
-use crate::hash::{noted_leaf, noted_node};
+use crate::hash::{checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node};
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
 
 /// One proof step: a 32-byte value or sibling and one big-endian `u64` note.
 const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 
-/// A built noted tree. A one-leaf tree has the noted leaf hash as its root.
+/// A built noted tree. Its root binds the inner root and the leaf count.
 #[derive(Debug)]
 pub struct NotedTree {
     root: TreeNode,
+    count_root: NodeHash,
 }
 
 /// The leaf and half-open byte range opened by a noted proof.
@@ -56,6 +57,7 @@ impl NotedTree {
         if leaves.is_empty() {
             return Err(NotedError::Empty);
         }
+        checked_noted_leaf_count(leaves.len())?;
         let mut end = 0_u64;
         let mut nodes = Vec::with_capacity(leaves.len());
         for (leaf_index, (value, size)) in leaves.iter().enumerate() {
@@ -75,14 +77,14 @@ impl NotedTree {
         while nodes.len() > 1 {
             nodes = build_layer(nodes);
         }
-        Ok(Self {
-            root: nodes.pop().expect("the input has at least one leaf"),
-        })
+        let root = nodes.pop().expect("the input has at least one leaf");
+        let count_root = noted_count_root(&root.hash, root.leaf_count)?;
+        Ok(Self { root, count_root })
     }
 
     /// Return the tree root.
     pub fn root(&self) -> NodeHash {
-        self.root.hash
+        self.count_root
     }
 
     /// Return the number of leaves.
@@ -121,6 +123,7 @@ pub fn validate_noted_path(
     leaf_count: usize,
     proof: &[u8],
 ) -> Result<NotedPath, NotedError> {
+    checked_noted_leaf_count(leaf_count)?;
     let mut steps = path_steps(leaf_index, leaf_count).ok_or(NotedError::LeafIndexOutOfRange {
         leaf_index,
         leaf_count,
@@ -177,7 +180,7 @@ pub fn validate_noted_path(
     if start >= end {
         return Err(NotedError::InvalidLeafNote);
     }
-    if running_hash != *root {
+    if noted_count_root(&running_hash, leaf_count)? != *root {
         return Err(NotedError::RootMismatch);
     }
     Ok(NotedPath { value, start, end })

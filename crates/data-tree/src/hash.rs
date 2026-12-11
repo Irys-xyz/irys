@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::error::SizeError;
+use crate::error::{NotedError, SizeError};
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::types::{
     ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
@@ -56,6 +56,8 @@ pub enum TreeDomainTag {
     NotedNode = 0x07,
     /// `0x0c ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
     Commitment = 0x0c,
+    /// `0x14 ‖ inner_root ‖ be32(leaf_count)` (37 B): a noted-tree count root (spec §13).
+    NotedCount = 0x14,
 }
 
 impl TreeDomainTag {
@@ -143,6 +145,19 @@ pub(crate) fn noted_node(left: &NodeHash, right: &NodeHash, pivot: u64) -> NodeH
         TreeDomainTag::NotedNode.as_byte(),
         &[left.as_bytes(), right.as_bytes(), &pivot.to_be_bytes()],
     ))
+}
+
+pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedError> {
+    u32::try_from(leaf_count).map_err(|_| NotedError::LeafCountOutOfRange { leaf_count })
+}
+
+/// `H(0x14 ‖ inner_root ‖ be32(leaf_count))`: a noted-tree count root (spec §13).
+pub fn noted_count_root(inner_root: &NodeHash, leaf_count: usize) -> Result<NodeHash, NotedError> {
+    let leaf_count = checked_noted_leaf_count(leaf_count)?;
+    Ok(NodeHash::from(digest(
+        TreeDomainTag::NotedCount.as_byte(),
+        &[inner_root.as_bytes(), &leaf_count.to_be_bytes()],
+    )))
 }
 
 /// `H(0x09 ‖ signer[20] ‖ bytes)`. Segment bytes keep their exact length (spec §12).
