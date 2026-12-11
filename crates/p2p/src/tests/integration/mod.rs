@@ -181,7 +181,7 @@ async fn should_broadcast_chunk_data() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn should_handle_offline_peer_gracefully() -> eyre::Result<()> {
+async fn long_should_handle_offline_peer_gracefully() -> eyre::Result<()> {
     let mut fixture1 = GossipServiceTestFixture::new();
     let fixture2 = GossipServiceTestFixture::new();
 

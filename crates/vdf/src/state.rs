@@ -915,7 +915,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_mid_execution_cancellation() {
+    async fn long_test_mid_execution_cancellation() {
         // Create node config and extract VDF config
         let mut node_config = NodeConfig::testing();
         // Set moderately high computational cost for longer computation
@@ -1072,7 +1072,7 @@ mod tests {
         }
     }
 
-    /// Worker-thread subscriber for `test_mid_execution_cancellation`. On each
+    /// Worker-thread subscriber for `long_test_mid_execution_cancellation`. On each
     /// event it signals the test, then holds the task until cancel is set.
     struct HoldStartedTask {
         task_started: tokio::sync::mpsc::UnboundedSender<()>,

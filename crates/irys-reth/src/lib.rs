@@ -433,7 +433,7 @@ mod tests {
     /// - The shadow tx from node b is not included in the block.
     /// - The normal tx from node a is included in the block.
     #[test_log::test(tokio::test)]
-    async fn heavy_stale_shadow_txs_dont_get_included_in_fcus() -> eyre::Result<()> {
+    async fn heavy_long_stale_shadow_txs_dont_get_included_in_fcus() -> eyre::Result<()> {
         let ctx = TestContext::new().await?;
         let ((mut node_a, mut node_b), ctx) = ctx.get_two_nodes()?;
 
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn heavy_block_with_shadow_txs_gets_broadcasted_between_peers() -> eyre::Result<()> {
+    async fn heavy_long_block_with_shadow_txs_gets_broadcasted_between_peers() -> eyre::Result<()> {
         let ctx = TestContext::new().await?;
         let ((mut node_a, mut node_b), ctx) = ctx.get_two_nodes()?;
 
@@ -550,7 +550,7 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn heavy_rollback_state_revert_on_fork_switch() -> eyre::Result<()> {
+    async fn heavy_long_rollback_state_revert_on_fork_switch() -> eyre::Result<()> {
         let ctx = TestContext::new().await?;
         let ((mut node_a, mut node_b), ctx) = ctx.get_two_nodes()?;
         // Use the producer B address for checking rewards (it's the beneficiary for node B's blocks)
@@ -692,7 +692,7 @@ mod tests {
     /// safe/finalized-at-target forkchoice updates, plus shadow tx pool exclusion during reorgs
     /// and direct RPC injection.
     #[test_log::test(tokio::test)]
-    async fn rollback_state_and_pool_exclusion() -> eyre::Result<()> {
+    async fn long_rollback_state_and_pool_exclusion() -> eyre::Result<()> {
         let parent_tracker = Arc::new(Mutex::new(B256::ZERO));
         let payload_attributes = {
             let parent_tracker = parent_tracker.clone();
@@ -1597,7 +1597,7 @@ mod tests {
     }
 
     #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-    async fn single_node_shadow_tx_and_mempool_suite() -> eyre::Result<()> {
+    async fn long_single_node_shadow_tx_and_mempool_suite() -> eyre::Result<()> {
         let ctx = TestContext::new_single_node().await?;
         let (mut node, ctx) = ctx.get_single_node()?;
 
@@ -1616,7 +1616,7 @@ mod tests {
     /// Irys has no EIP-7685 requests. A block with calls to the request predeploys (code present,
     /// Prague active) has an empty requests hash and is valid.
     #[test_log::test(tokio::test)]
-    async fn request_predeploy_calls_give_empty_requests_hash() -> eyre::Result<()> {
+    async fn long_request_predeploy_calls_give_empty_requests_hash() -> eyre::Result<()> {
         use alloy_consensus::TxEip1559;
         use alloy_eips::eip7002::{
             WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE,

@@ -22,6 +22,12 @@ pub struct MemorySample {
     pub rss_bytes: u64,
 }
 
+/// Busy fraction of all host cores at and above which the host is saturated.
+/// A test that uses more CPU than its allocation slows other tests only when the
+/// host has no idle cores left, so `nextest-report` reads saturation, not the
+/// test's own use, to decide whether a test needs more threads.
+pub const HOST_SATURATED_BUSY: f64 = 0.90;
+
 /// Unified statistics for a single test run.
 ///
 /// Always-present fields capture pass/fail and timing. Optional CPU and memory
@@ -68,6 +74,15 @@ pub struct TestStats {
     pub time_above_4t_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_samples: Option<Vec<CpuSample>>,
+
+    // -- Host CPU fields (optional, Linux only) --
+    /// Average busy fraction of all host cores while the test ran (0.0 to 1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_avg_cpu: Option<f64>,
+    /// Time while the test ran during which the host was saturated: at least
+    /// [`HOST_SATURATED_BUSY`] of all host cores were busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_saturated_ms: Option<u64>,
 
     // -- Memory fields (optional) --
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +234,8 @@ mod tests {
             time_above_3t_ms: Some(0),
             time_above_4t_ms: Some(0),
             cpu_samples: None,
+            host_avg_cpu: Some(0.5),
+            host_saturated_ms: Some(0),
             peak_rss_bytes: Some(100_000_000),
             avg_rss_bytes: Some(50_000_000),
             p50_rss_bytes: Some(45_000_000),
@@ -238,5 +255,7 @@ mod tests {
         assert!(loaded.tests[0].passed);
         assert_eq!(loaded.tests[0].peak_cpu, Some(3.0));
         assert_eq!(loaded.tests[0].peak_rss_bytes, Some(100_000_000));
+        assert_eq!(loaded.tests[0].host_avg_cpu, Some(0.5));
+        assert_eq!(loaded.tests[0].host_saturated_ms, Some(0));
     }
 }
