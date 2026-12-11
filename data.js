@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796942195828,
+  "lastUpdate": 1796989051095,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26503,6 +26503,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000001",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "550228caf83d205d82202fc0a358df803aa1d40e",
+          "message": "fix: mainnet hardening (ingress, gossip, block validation) (#1893)\n\n* fix(chunk-ingress): verify a chunk's proof before it parks\n\nA chunk that arrives before its header parked with no proof check, and\na later chunk at the same offset replaced it. Junk bytes for the same\nroot, size and offset could so evict an honest parked chunk, which the\ndrain then never stored. A chunk now proves against the root, size and\noffset of its own message before it parks, so only bytes that belong to\nthat root can take the offset. The cached path uses the same check.\n\n* fix(validation): reject a short data PoA chunk before the header lookup\n\nA data PoA chunk shorter than chunk_size is invalid for every target, but\nthe length check ran after the owning-header lookup. With the header row\nmissing, that lookup failed as a node fault, which stops the node, and a\nre-gossip of the same block stopped it again. The length check now runs\nfirst, so the block is rejected as a peer fault.\n\n* fix(p2p): end an announced-chunk fetch when ingress accepts the body\n\nThe fetch loop judged success only by a CachedChunks row, but ingress can\naccept a chunk without one (a chunk parked until its header arrives). The\nloop then fetched the same chunk from every other source for three\nrounds and reported it as a failed pull. An accepted ingress reply now\ncompletes the claim and counts as a fetched body; a cache row written by\na concurrent push still completes it too.\n\n* fix(chunk-ingress): skip a module whose index lookup fails and write the others\n\nA failed get_writeable_offsets on one storage module aborted the whole\nwrite, so one broken module index blocked writes to healthy modules. The\nwrite and enqueue passes now skip that module with a warning and write\nthe rest. A partial pass reports in-flight, so the sender retries; the\npass fails only when no module lookup succeeded.\n\n* fix(storage-module): use checked arithmetic for the tx offset in a placement\n\nThe i32 subtraction overflowed on a corrupt placement row: a panic in\ndebug builds and a wrap in release. It is now checked and an overflow is\nan error.\n\n* fix(p2p): reject chunk announcements that cannot name a chunk\n\nAn announcement with data_size 0 or a tx_offset past the last chunk\nopened a claim, took a fetch permit and sent up to three fetches for a\nchunk that cannot exist. It is now rejected as invalid data before\nadmission, and the fetch server answers such a request with no body\nbefore any database read.\n\n* fix(chunk-ingress): report the chunk writer outcome per item\n\nThe batch writer only warned when a chunk's cache row was pruned between\nthe ingress read and the write, and acked the whole batch. Ingress then\nran module writes, gossip and proof generation for a chunk with no body\nor leaf, and the client got an ack. The writer now returns each item's\noutcome. A chunk whose row is gone parks until a header arrives, with no\ncached-path side effects.\n\n* fix(data-sync): compare a delivered body with the placement read at dispatch\n\nThe expected placement was read only when the response arrived. If a\nreorg moved the offset after the request, an honest body for the old\nplacement was rejected and the peer was blamed. The placement is now\ncaptured when the request is sent. A body is compared with it, and a\nplacement that moved during delivery requeues the request with no blame.\n\n* test(chain): fill the pre-header cap with chunks that carry real proofs\n\nA chunk now proves against its own root and size before it parks, so\nthe cap test's empty data paths were rejected instead of parked.\n\n* fix(chunk-ingress): report a skipped module lookup as retryable\n\nA pass that skipped a module whose index lookup failed returned\nin-flight, and ingress turned that into success. The sender then had no\nsignal to retry, and the skipped placement waited for data sync. The\npass still writes the healthy modules, then returns the existing\nretryable overload error, so the sender retries with no peer penalty.\n\n* fix(chunk-ingress): write a chunk known only from a module index\n\nWith no cached data root, ingress takes the data size and placement\nfrom the storage-module indices. The cache writer then reports the data\nroot as gone, and ingress parked the chunk. The park waits for a cached\ndata root that may never come, so the known placement stayed empty.\nIngress now goes on to the module write when the module index gave the\nplacement, and parks only when no placement is known.\n\n* fix(p2p): reject a gossip request whose miner address is not the peer's\n\nThe V2 peer check found the sender by peer id and checked its IP, but\nnot that the request's miner address belongs to that peer. Handlers use\nthat address to mark a peer online and to cut its score, so a peer\ncould cut another peer's score. A mismatch now needs a handshake, as a\npeer id mismatch does.\n\n* fix(validation): check the block signature before proof signers\n\nPrevalidation recovered every ingress proof signer before it checked\nthe block's own signature, so a forged block could force that work on\nevery peer. Authenticate the block first.\n\n* fix(chunk-provider): report read failures instead of an empty result\n\nAn index or cache read error became an empty success, so a range whose\nlookups all failed looked like data that is not there.\n\n* fix(types): copy only the current item when decoding a versioned value\n\nThe decoder copied the whole remaining buffer for each versioned RLP\nvalue, so a list of them was decoded with quadratic copying.\n\n* fix(p2p): bound the gossip seen-cache\n\nEach gossip seen-cache expired entries only by age, so its size grew\nwith the gossip rate. Give each a capacity derived from the inbound\nlimits, so honest traffic still expires by age first.\n\n* fix(chunk-provider): count failed offsets, not failed module reads\n\nDuring slot turnover two modules can cover one ledger offset. The span\ncounted each failed module read, so two failed reads of one offset\nreturned an empty success, and one failure beside a good read returned\nan error and dropped the chunk. Track failures by ledger offset, and\nlet a read from either module clear the offset.",
+          "timestamp": "2026-12-11T11:17:32Z",
+          "tree_id": "914d8a86fcbf07c3ee546988cc9551e97b9c85c5",
+          "url": "https://github.com/Irys-xyz/irys/commit/550228caf83d205d82202fc0a358df803aa1d40e"
+        },
+        "date": 1796989049690,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007949,
+            "range": "± 0.000094",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079566,
+            "range": "± 0.002746",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.96684,
+            "range": "± 0.014414",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.232795,
+            "range": "± 0.215999",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065538,
+            "range": "± 0.000275",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 658.86946,
+            "range": "± 23.898302",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 891.22848,
+            "range": "± 57.107634",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090152,
+            "range": "± 0.001427",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 909.443627,
+            "range": "± 5.235883",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1181.46612,
+            "range": "± 5.903371",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026061,
+            "range": "± 0.001218",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.332348,
+            "range": "± 0.905389",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.68758,
+            "range": "± 1.107174",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000091,
+            "range": "± 0.000002",
             "unit": "ms/iter"
           }
         ]
