@@ -315,6 +315,7 @@ async fn prevalidate(
         parent_ema_snapshot,
     )
     .await
+    .map(|_| ())
 }
 
 /// Validates PoA partition ownership and ledger matching across a single node's

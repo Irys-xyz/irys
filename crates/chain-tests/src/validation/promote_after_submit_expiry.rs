@@ -74,23 +74,36 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
     let genesis_signer = genesis_config.signer();
     let chain_id = genesis_config.consensus_config().chain_id;
     let proof_anchor = genesis_node.get_anchor().await?;
+    let geometry = genesis_node.node_ctx.config.data_tree_geometry();
+    let chunk_size = usize::try_from(genesis_config.consensus_config().chunk_size)?;
     for tx in &txs {
-        let chunks: Vec<Vec<u8>> = vec![
-            tx.data
-                .clone()
-                .expect("posted tx must carry data bytes")
-                .into(),
-        ];
+        let data: Vec<u8> = tx
+            .data
+            .clone()
+            .expect("posted tx must carry data bytes")
+            .into();
         let proof = generate_ingress_proof(
             &genesis_signer,
-            tx.header
-                .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry()),
-            chunks.iter().map(|c| Ok(c.as_slice())),
+            tx.header.id,
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            geometry.chunk_count(tx.header.data_size)?,
+            data.chunks(chunk_size).map(Ok),
             chain_id,
             proof_anchor,
         )?;
         genesis_node.node_ctx.db.update_cache_eyre(|rw_tx| {
-            store_external_ingress_proof_checked(rw_tx, &proof, genesis_signer.address())?;
+            store_external_ingress_proof_checked(
+                rw_tx,
+                &proof,
+                genesis_signer.address(),
+                &geometry,
+                Some(u64::MAX),
+                0,
+                0,
+                |_| Ok(Some(0)),
+            )?;
             Ok(())
         })?;
     }
@@ -280,7 +293,14 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
     let chunks: Vec<Vec<u8>> = vec![target_data.into()];
     let proof = generate_ingress_proof(
         &genesis_signer,
-        expired_tx.data_commitment(&genesis_config.consensus_config().data_tree_geometry()?),
+        expired_tx.id,
+        expired_tx.data_tree_root,
+        expired_tx.data_size,
+        0,
+        genesis_config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(expired_tx.data_size)?,
         chunks.iter().map(|c| Ok(c.as_slice())),
         genesis_config.consensus_config().chain_id,
         proof_anchor,

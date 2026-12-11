@@ -77,6 +77,8 @@ async fn block_insufficient_fees_get_rejected() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
+                    recovered_signers: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -149,7 +151,7 @@ async fn block_insufficient_fees_get_rejected() -> eyre::Result<()> {
         );
     }
 
-    // 2. Insufficient term_fee (50% of expected) -> ShadowTransactionInvalid
+    // 2. Insufficient term_fee (50% of expected) -> PreValidation(InsufficientTermFee)
     {
         let data = vec![7_u8; 2048];
         let price_info = genesis_node
@@ -186,7 +188,12 @@ async fn block_insufficient_fees_get_rejected() -> eyre::Result<()> {
         let outcome = send_block_and_read_state(&genesis_node.node_ctx, block, false).await?;
         assert_validation_error(
             outcome,
-            |e| matches!(e, ValidationError::ShadowTransactionInvalid(_)),
+            |e| {
+                matches!(
+                    e,
+                    ValidationError::PreValidation(PreValidationError::InsufficientTermFee { .. })
+                )
+            },
             "block with insufficient term_fee should be rejected",
         );
     }
@@ -230,6 +237,8 @@ async fn block_insufficient_perm_fee_pre_validation_only() -> eyre::Result<()> {
                 publish_txs: PublishLedgerWithTxs {
                     txs: vec![],
                     proofs: None,
+                    submit_start_offsets: vec![],
+                    recovered_signers: vec![],
                 },
                 aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                 commitment_refund_events: vec![],
@@ -458,6 +467,14 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
                     publish_txs: PublishLedgerWithTxs {
                         txs: vec![self.data_tx.clone()],
                         proofs: Some(self.proofs.clone()),
+                        submit_start_offsets: vec![0],
+                        recovered_signers: vec![
+                            self.proofs
+                                .0
+                                .iter()
+                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .collect(),
+                        ],
                     },
                     aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                     commitment_refund_events: vec![],
@@ -524,8 +541,15 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
             data_for_proof.chunks(chunk_size).map(Vec::from).collect();
         let manual_proof = irys_types::ingress::generate_ingress_proof(
             &genesis_signer,
-            tx.header
-                .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry()),
+            tx.header.id,
+            tx.header.data_tree_root,
+            tx.header.data_size,
+            0,
+            genesis_node
+                .node_ctx
+                .config
+                .data_tree_geometry()
+                .chunk_count(tx.header.data_size)?,
             chunks_for_proof.iter().map(|c| Ok(c.as_slice())),
             genesis_config.consensus_config().chain_id,
             genesis_node.get_anchor().await?,

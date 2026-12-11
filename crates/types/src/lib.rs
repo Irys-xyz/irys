@@ -74,6 +74,7 @@ pub use commitment_v2::*;
 pub use config::*;
 pub use difficulty_adjustment_config::*;
 pub use gossip::*;
+pub use hardfork_config::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
 pub use peer_id::*;
 pub use serialization::*;
 pub use shutdown::*;
@@ -96,7 +97,9 @@ pub use arbiter_handle::*;
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
 pub use conversions::{AddressParseError, parse_address, u256_from_le_bytes};
-pub use data_tree::{ChunkKey, DataCommitment, DataTreeRoot};
+pub use data_tree::{
+    ChunkKey, DataCommitment, DataTreeRoot, IngressRoot, generate_signer_chunk_root,
+};
 pub use merkle::*;
 pub use node_version::*;
 pub use nodit::Interval;

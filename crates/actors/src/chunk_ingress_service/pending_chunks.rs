@@ -202,6 +202,11 @@ impl PriorityPendingChunks {
         let tx_offset = chunk.tx_offset;
 
         if let Some(chunks) = self.entries.get_mut(&data_commitment) {
+            // The first validated body for an offset remains authoritative
+            // until the pending entry is drained or evicted.
+            if chunks.get(&tx_offset).is_some() {
+                return;
+            }
             chunks.put(tx_offset, chunk);
             return;
         }
@@ -357,6 +362,43 @@ mod tests {
 
         // Only 3 chunks should be kept (max_chunks_per_entry = 3)
         assert_eq!(cache.entries.get(&key(root)).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn keeps_first_chunk_at_an_existing_offset() {
+        let mut cache = PriorityPendingChunks::new(10, 3);
+        let root = [1_u8; 32];
+        let commitment = key(root);
+        let first = make_chunk(root, 0, 32);
+        let mut replacement = make_chunk(root, 0, 32);
+        replacement.bytes = vec![9_u8; 32].into();
+
+        cache.put(commitment, first.clone());
+        cache.put(commitment, replacement);
+
+        let stored = cache
+            .get(&commitment)
+            .and_then(|chunks| chunks.peek(&TxChunkOffset::from(0)))
+            .expect("first chunk remains parked");
+        assert_eq!(stored, &first);
+    }
+
+    #[test]
+    fn different_claimed_size_keeps_first_chunk_at_an_existing_offset() {
+        let mut cache = PriorityPendingChunks::new(10, 3);
+        let root = [2_u8; 32];
+        let commitment = key(root);
+        let first = make_chunk(root, 0, 32);
+        let replacement = make_chunk(root, 0, 64);
+
+        cache.put(commitment, first.clone());
+        cache.put(commitment, replacement);
+
+        let stored = cache
+            .get(&commitment)
+            .and_then(|chunks| chunks.peek(&TxChunkOffset::from(0)))
+            .expect("first chunk remains parked");
+        assert_eq!(stored, &first);
     }
 
     /// Map-level illustration of the TX/chunk TOCTOU order (drain-empty then

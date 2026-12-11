@@ -22,12 +22,24 @@ fn plant_submit_inclusion(
     height: u64,
     prev_block_hash: H256,
 ) -> eyre::Result<()> {
+    let chunk_size = node.node_ctx.config.consensus.chunk_size;
+    let (prev_total_chunks, tx_chunks) = node.node_ctx.db.view_eyre(|db_tx| {
+        let prev = irys_database::block_header_by_hash(db_tx, &prev_block_hash, false)?
+            .ok_or_else(|| eyre::eyre!("missing planted Submit parent {prev_block_hash}"))?;
+        let tx = irys_database::tx_header_by_txid(db_tx, &txid)?
+            .ok_or_else(|| eyre::eyre!("missing planted Submit tx {txid}"))?;
+        Ok((
+            prev.data_ledgers[DataLedger::Submit].total_chunks,
+            tx.data_size.div_ceil(chunk_size),
+        ))
+    })?;
     let mut planted = IrysBlockHeader::new_mock_header();
     planted.height = height;
     planted.block_hash = H256::random();
     planted.previous_block_hash = prev_block_hash;
     planted.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![txid]);
-    planted.data_ledgers[DataLedger::Submit].total_chunks = 0;
+    planted.data_ledgers[DataLedger::Submit].total_chunks =
+        prev_total_chunks.saturating_add(tx_chunks);
     let planted_hash = planted.block_hash;
 
     node.node_ctx.db.update_eyre(|db_tx| {
@@ -95,13 +107,29 @@ async fn make_publish_candidate(
     let anchor = node.get_anchor().await?;
     let ingress_proof = generate_ingress_proof(
         signer,
-        data_commitment,
+        data_tx.header.id,
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         anchor,
     )?;
     node.node_ctx.db.update_cache_eyre(|db_tx| {
-        irys_database::store_ingress_proof_checked(db_tx, &ingress_proof, signer)
+        irys_database::store_ingress_proof_checked(
+            db_tx,
+            &ingress_proof,
+            signer,
+            &config.consensus_config().data_tree_geometry()?,
+            Some(u64::MAX),
+            0,
+            0,
+            |_| Ok(Some(0)),
+        )
     })?;
 
     Ok(txid)

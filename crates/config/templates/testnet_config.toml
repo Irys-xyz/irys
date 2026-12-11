@@ -139,6 +139,9 @@ max_valid_chunks = 10000
 max_valid_submit_txs = 3000  # Conservative: max_data_txs_per_block * block_migration_depth * 3
 max_valid_commitment_addresses = 300  # Conservative: ~100 miners * 3
 max_commitments_per_address = 20  # Limit per-address resource consumption
+max_pending_ingress_proofs = 4096
+max_pending_ingress_proofs_per_signer = 8
+max_pending_ingress_proofs_per_submit_assigned_signer = 64
 
 [vdf]
 # Threads for parallel VDF verification, per pool. Defaults to available cores

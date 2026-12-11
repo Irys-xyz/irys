@@ -27,11 +27,10 @@
 /// - term_fee: Processed identically to regular term data transactions.
 /// - Ingress proof reward pool: from Delta, `Delta::ingress_proof_reward_pool_percent` of
 ///   term_fee in total; before Delta, one `immediate_tx_inclusion_reward_percent` share for
-///   each required ingress proof. Promotion splits the pool into equal shares across the tx's
-///   ingress proofs; the division remainder goes to the first proof. The pool is part of the
-///   transaction's `perm_fee` field, with the base permanent storage cost.
+///   each required ingress proof. Promotion splits the pool by credited coverage bytes; the
+///   division remainder goes to the first credited proof. The pool is part of the transaction's
+///   `perm_fee` field, with the base permanent storage cost.
 /// - perm_fee total value: Prepaid amount covering `safe_minimum_number_of_years` x the Publish replica count with `decay_rate` annual decline in storage costs PLUS the ingress proof reward pool
-use crate::ingress::IngressProof;
 use crate::storage_pricing::{PRECISION_SCALE, mul_div};
 pub use crate::{
     Base64, BoundedFee, Compact, ConsensusConfig, H256, IrysAddress, IrysSignature, Node, Proof,
@@ -207,53 +206,24 @@ impl PublishFeeCharges {
         })
     }
 
-    /// Provided a list of ingress proofs, figure out the fee allocations for each of them
+    /// Creates one fee charge per participating signer and precomputed reward amount.
     pub fn ingress_proof_rewards(
         &self,
-        ingress_proofs: &[IngressProof],
+        signer_amounts: &[(IrysAddress, U256)],
     ) -> eyre::Result<Vec<FeeCharge>> {
-        // Check for empty proofs
         ensure!(
-            !ingress_proofs.is_empty(),
-            "Cannot distribute rewards to empty ingress proofs list"
+            !signer_amounts.is_empty(),
+            "Cannot distribute rewards to an empty ingress proof participant list"
         );
 
-        // Calculate base reward per proof
-        let num_proofs = U256::from(ingress_proofs.len());
-        let base_per_proof_reward = self
-            .ingress_proof_reward
-            .checked_div(num_proofs)
-            .ok_or_else(|| eyre!("Failed to calculate per-proof reward"))?;
-
-        // Calculate remainder from integer division
-        let total_base_distribution = base_per_proof_reward.saturating_mul(num_proofs);
-        let remainder = self
-            .ingress_proof_reward
-            .saturating_sub(total_base_distribution);
-
-        // Extract addresses and create fee charges
-        let mut fee_charges = Vec::with_capacity(ingress_proofs.len());
-
-        for (i, proof) in ingress_proofs.iter().enumerate() {
-            // Recover the address from the ingress proof signature
-            let address = proof.recover_signer()?;
-
-            // First proof gets base + remainder, others get base
-            let amount = if i == 0 && remainder > U256::from(0) {
-                base_per_proof_reward.saturating_add(remainder)
-            } else {
-                base_per_proof_reward
-            };
-
-            fee_charges.push(FeeCharge { address, amount });
-        }
-
-        // Validate that we're distributing exactly what was allocated
-        let total_distributed: U256 = fee_charges.iter().map(|fc| fc.amount).fold(
+        let total_distributed = signer_amounts.iter().try_fold(
             U256::from(0),
-            super::super::serialization::U256::saturating_add,
-        );
-
+            |total, (_, amount)| -> eyre::Result<U256> {
+                total
+                    .checked_add(*amount)
+                    .ok_or_else(|| eyre!("Ingress proof reward sum overflowed"))
+            },
+        )?;
         ensure!(
             total_distributed == self.ingress_proof_reward,
             "Total distributed fees must equal total allocated rewards: {} != {}",
@@ -261,7 +231,10 @@ impl PublishFeeCharges {
             self.ingress_proof_reward
         );
 
-        Ok(fee_charges)
+        Ok(signer_amounts
+            .iter()
+            .map(|&(address, amount)| FeeCharge { address, amount })
+            .collect())
     }
 }
 
@@ -431,7 +404,6 @@ mod tests {
 
     #[test]
     fn test_publish_fee_ingress_proof_rewards() {
-        use crate::ingress::generate_ingress_proof;
         use crate::irys::IrysSigner;
 
         let mut config = ConsensusConfig::testing();
@@ -442,39 +414,19 @@ mod tests {
         let perm_fee = BoundedFee::from(10000_u64);
         let charges = PublishFeeCharges::new(perm_fee, pre_delta_pool(&config, term_fee)).unwrap();
 
-        // Create some test ingress proofs
         let signer1 = IrysSigner::random_signer(&config);
         let signer2 = IrysSigner::random_signer(&config);
-        let data_commitment = crate::DataCommitment(H256::random());
-        let anchor = H256::random();
-
-        // Generate actual ingress proofs
-        let proof1 = generate_ingress_proof(
-            &signer1,
-            data_commitment,
-            [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
-            config.chain_id,
-            anchor,
-        )
-        .unwrap();
-
-        let proof2 = generate_ingress_proof(
-            &signer2,
-            data_commitment,
-            [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
-            config.chain_id,
-            anchor,
-        )
-        .unwrap();
-
-        let proofs = vec![proof1, proof2];
-        let fee_charges = charges.ingress_proof_rewards(&proofs).unwrap();
+        let expected_per_proof = charges.ingress_proof_reward / U256::from(2);
+        let signer_amounts = [
+            (signer1.address(), expected_per_proof),
+            (signer2.address(), expected_per_proof),
+        ];
+        let fee_charges = charges.ingress_proof_rewards(&signer_amounts).unwrap();
 
         // Should have 2 fee charges
         assert_eq!(fee_charges.len(), 2);
 
         // Each should get half of total (75 each)
-        let expected_per_proof = charges.ingress_proof_reward / U256::from(2);
         assert_eq!(fee_charges[0].amount, expected_per_proof);
         assert_eq!(fee_charges[1].amount, expected_per_proof);
 
@@ -537,7 +489,6 @@ mod tests {
 
     #[test]
     fn test_publish_fee_ingress_proof_rewards_with_remainder() {
-        use crate::ingress::generate_ingress_proof;
         use crate::irys::IrysSigner;
 
         let mut config = ConsensusConfig::testing();
@@ -548,33 +499,18 @@ mod tests {
         let perm_fee = BoundedFee::from(10000_u64);
         let charges = PublishFeeCharges::new(perm_fee, pre_delta_pool(&config, term_fee)).unwrap();
 
-        // Create 3 test ingress proofs
         let signers: Vec<_> = (0..3).map(|_| IrysSigner::random_signer(&config)).collect();
-        let data_commitment = crate::DataCommitment(H256::random());
-        let anchor = H256::random();
-
-        let proofs: Vec<_> = signers
-            .iter()
-            .map(|signer| {
-                generate_ingress_proof(
-                    signer,
-                    data_commitment,
-                    [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
-                    config.chain_id,
-                    anchor,
-                )
-                .unwrap()
-            })
-            .collect();
-
-        let fee_charges = charges.ingress_proof_rewards(&proofs).unwrap();
+        let base_per_proof = charges.ingress_proof_reward / U256::from(3);
+        let remainder = charges.ingress_proof_reward % U256::from(3);
+        let signer_amounts = [
+            (signers[0].address(), base_per_proof + remainder),
+            (signers[1].address(), base_per_proof),
+            (signers[2].address(), base_per_proof),
+        ];
+        let fee_charges = charges.ingress_proof_rewards(&signer_amounts).unwrap();
 
         // Should have 3 fee charges
         assert_eq!(fee_charges.len(), 3);
-
-        // Calculate expected values
-        let base_per_proof = charges.ingress_proof_reward / U256::from(3);
-        let remainder = charges.ingress_proof_reward % U256::from(3);
 
         // First proof should get base + remainder
         assert_eq!(fee_charges[0].amount, base_per_proof + remainder);
@@ -596,7 +532,6 @@ mod tests {
     #[test]
     fn test_publish_fee_pool_split_across_proofs_from_delta() {
         use crate::hardfork_config::Delta;
-        use crate::ingress::generate_ingress_proof;
         use crate::irys::IrysSigner;
 
         let mut config = ConsensusConfig::testing();
@@ -621,23 +556,16 @@ mod tests {
         let charges = PublishFeeCharges::new(perm_fee, pool).unwrap();
         assert_eq!(charges.perm_fee_treasury, U256::from(9950));
 
-        let data_commitment = crate::DataCommitment(H256::random());
-        let anchor = H256::random();
-        let proofs: Vec<_> = (0..3)
-            .map(|_| {
-                generate_ingress_proof(
-                    &IrysSigner::random_signer(&config),
-                    data_commitment,
-                    [vec![0_u8; 32]].iter().map(|c| Ok(c.as_slice())),
-                    config.chain_id,
-                    anchor,
-                )
-                .unwrap()
-            })
-            .collect();
+        let signers = (0..3)
+            .map(|_| IrysSigner::random_signer(&config))
+            .collect::<Vec<_>>();
 
         let amounts: Vec<U256> = charges
-            .ingress_proof_rewards(&proofs)
+            .ingress_proof_rewards(&[
+                (signers[0].address(), U256::from(18)),
+                (signers[1].address(), U256::from(16)),
+                (signers[2].address(), U256::from(16)),
+            ])
             .unwrap()
             .into_iter()
             .map(|charge| charge.amount)

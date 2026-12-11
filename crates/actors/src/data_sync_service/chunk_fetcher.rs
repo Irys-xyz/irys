@@ -584,6 +584,7 @@ pub struct MockChunkFetcher {
         Arc<RwLock<HashMap<(DataCommitment, u32), Result<ChunkFormat, ChunkFetchError>>>>,
     pub request_log: Arc<RwLock<Vec<(LedgerChunkOffset, SocketAddr)>>>,
     pub commitment_request_log: Arc<RwLock<Vec<(DataCommitment, u32, SocketAddr)>>>,
+    pub commitment_request_notify: Arc<tokio::sync::Notify>,
     /// Answer per peer. A peer with no entry has no intervals route.
     pub interval_responses:
         Arc<RwLock<HashMap<SocketAddr, Result<DataIntervalsPage, ChunkFetchError>>>>,
@@ -631,6 +632,7 @@ impl ChunkFetcher for MockChunkFetcher {
             .write()
             .unwrap()
             .push((data_commitment, *tx_offset, api_addr));
+        self.commitment_request_notify.notify_waiters();
 
         let responses = self.commitment_responses.read().unwrap();
         match responses.get(&key) {
@@ -713,6 +715,7 @@ impl MockChunkFetcher {
             commitment_responses: Default::default(),
             request_log: Default::default(),
             commitment_request_log: Default::default(),
+            commitment_request_notify: Default::default(),
             interval_responses: Default::default(),
             interval_request_log: Default::default(),
             persisted_responses: Default::default(),

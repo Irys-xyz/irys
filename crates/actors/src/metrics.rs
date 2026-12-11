@@ -21,8 +21,17 @@ irys_utils::define_metrics! {
     gauge CACHE_CHUNK_COUNT("irys.cache.chunk_count", "Number of cached chunks");
     gauge CACHE_CHUNK_SIZE_BYTES("irys.cache.chunk_size_bytes", "Total size of cached chunks in bytes");
     gauge CACHE_PRUNE_PASS_BODIES("irys.cache.prune_pass_bodies", "Cached bodies the last chunk-pruning pass deleted or kept, by outcome");
-    counter CACHE_INGRESS_PROOFS_KEPT_STORED_COPY("irys.cache.ingress_proofs_kept_stored_copy_total", "Expired local ingress proofs kept at cache capacity because a live Submit module stores the full data root");
-    counter CACHE_INGRESS_PROOF_RESTORES("irys.cache.ingress_proof_restores_total", "Restore-sweep generations for a data root a live Submit module stores, by outcome (restored, skipped, failed)");
+    counter CACHE_INGRESS_PROOFS_KEPT_STORED_COPY("irys.cache.ingress_proofs_kept_stored_copy_total", "Expired local ingress proofs kept at cache capacity because live Submit modules store the proof range");
+    counter INGRESS_PROOF_SWEEP_TICKS("irys.ingress_proof_sweep.ticks_total", "Ingress-proof sweep ticks");
+    counter INGRESS_PROOF_SWEEP_TXS("irys.ingress_proof_sweep.txs_checked_total", "Transactions checked by the ingress-proof sweep");
+    counter INGRESS_PROOF_SWEEP_COMMITMENTS_PAGED("irys.ingress_proof_sweep.commitments_paged_total", "Cached commitments paged by the ingress-proof sweep");
+    counter INGRESS_PROOF_SWEEP_WRAPS("irys.ingress_proof_sweep.wraps_total", "Ingress-proof sweep cursor wraps");
+    counter INGRESS_PROOF_SWEEP_OUTCOMES("irys.ingress_proof_sweep.outcomes_total", "Ingress-proof sweep results by outcome");
+    counter INGRESS_PROOF_SWEEP_BODY_CHUNKS("irys.ingress_proof_sweep.body_chunks_read_total", "Module body chunks read by the ingress-proof sweep");
+    counter INGRESS_PROOF_SWEEP_LARGE_BUILDS("irys.ingress_proof_sweep.large_builds_total", "Large ingress-proof builds by outcome");
+    gauge INGRESS_PROOF_SWEEP_LAST_TICK_AGE("irys.ingress_proof_sweep.last_tick_age_secs", "Monotonic age of the last completed ingress-proof sweep tick");
+    gauge INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS("irys.ingress_proof_sweep.cached_commitments", "Cached commitments visible to the ingress-proof sweep");
+    gauge INGRESS_PROOF_SWEEP_ACTIVE_REMAINING("irys.ingress_proof_sweep.active_build_remaining_chunks", "Chunks remaining in the active ingress-proof build");
     counter BLOCK_DISCOVERY_ERRORS("irys.block_discovery.errors_total", "Block discovery errors by type");
     counter BLOCK_DISCOVERY_SUCCESS("irys.block_discovery.success_total", "Successful block pre-validations");
     // `chunks_completed_total` is kept as a durable-store success counter (historical name).
@@ -72,7 +81,6 @@ irys_utils::define_metrics! {
     counter BLOCK_PRE_VALIDATION_FAILED("irys.block.pre_validation_failed_total", "Block pre-validation failures by reason (labelled)");
     counter BLOCK_VALIDATION_FAILED("irys.block.validation_failed_total", "Block full-validation failures (post pre-validation) by reason (labelled)");
     counter CHAIN_SYNC_BLOCK_REJECTED("irys.chain_sync.block_rejected_total", "Chain-sync block rejections by reason (labelled)");
-    counter BLOCK_PRODUCTION_LOOKUP_FAILED("irys.block_production.lookup_failed_total", "Block-production canonical DB lookup failures by site (labelled). Currently observed: tx_selector silently skips affected publish candidates.");
     counter CACHE_TXID_SCRUB_FAILED("irys.cache.txid_scrub_failed_total", "CachedDataRoot.txid_set scrub batches that returned Err. Visible signal that stale tombstones may pin CDRs until the next scrub trigger.");
 
     histogram PREVALIDATION_DURATION_MS(
@@ -240,9 +248,31 @@ pub(crate) fn record_ingress_proof_kept_stored_copy() {
     CACHE_INGRESS_PROOFS_KEPT_STORED_COPY.add(1, &[]);
 }
 
-/// `outcome`: `restored`, `skipped` (a benign generation error), or `failed`.
-pub(crate) fn record_ingress_proof_restore(outcome: &'static str) {
-    CACHE_INGRESS_PROOF_RESTORES.add(1, &[KeyValue::new("outcome", outcome)]);
+pub(crate) fn record_ingress_proof_sweep(
+    txs_checked: u64,
+    commitments_paged: u64,
+    wraps: u64,
+    outcomes: &[(&'static str, u64)],
+    body_chunks_read: u64,
+    large_builds: &[(&'static str, u64)],
+    cached_commitments: u64,
+    active_build_remaining_chunks: u64,
+    last_tick_age_secs: u64,
+) {
+    INGRESS_PROOF_SWEEP_TICKS.add(1, &[]);
+    INGRESS_PROOF_SWEEP_TXS.add(txs_checked, &[]);
+    INGRESS_PROOF_SWEEP_COMMITMENTS_PAGED.add(commitments_paged, &[]);
+    INGRESS_PROOF_SWEEP_WRAPS.add(wraps, &[]);
+    for (outcome, count) in outcomes {
+        INGRESS_PROOF_SWEEP_OUTCOMES.add(*count, &[KeyValue::new("outcome", *outcome)]);
+    }
+    INGRESS_PROOF_SWEEP_BODY_CHUNKS.add(body_chunks_read, &[]);
+    for (outcome, count) in large_builds {
+        INGRESS_PROOF_SWEEP_LARGE_BUILDS.add(*count, &[KeyValue::new("outcome", *outcome)]);
+    }
+    INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS.record(cached_commitments, &[]);
+    INGRESS_PROOF_SWEEP_ACTIVE_REMAINING.record(active_build_remaining_chunks, &[]);
+    INGRESS_PROOF_SWEEP_LAST_TICK_AGE.record(last_tick_age_secs, &[]);
 }
 
 pub(crate) fn record_cache_prune_pass(tally: &crate::cache_service::PruneTally) {
@@ -584,10 +614,6 @@ pub(crate) fn record_block_validation_failed(reason: &'static str) {
 
 pub fn record_chain_sync_block_rejected(reason: &'static str) {
     CHAIN_SYNC_BLOCK_REJECTED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub(crate) fn record_block_production_lookup_failed(site: &'static str) {
-    BLOCK_PRODUCTION_LOOKUP_FAILED.add(1, &[KeyValue::new("site", site)]);
 }
 
 pub(crate) fn record_cache_txid_scrub_failed() {

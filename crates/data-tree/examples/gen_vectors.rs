@@ -3,9 +3,9 @@
 //! One JSON file per group under `<out_dir>`. Data bytes are not stored: a case
 //! names `mod251` (`b[i] = i mod 251`) or `zeros`, and the byte length.
 //!
-//! Groups: primitives, mainnet roots, testing roots, chunk proofs, segment
-//! proofs, segment range proofs, negative segment range proofs, multi-segment
-//! proofs (option B, spec §5 and §11 Q2), and negative cases.
+//! Groups: primitives, ingress roots, mainnet roots, testing roots, chunk
+//! proofs, segment proofs, segment range proofs, negative segment range proofs,
+//! multi-segment proofs (option B, spec §5 and §11 Q2), and negative cases.
 //!
 //! Run: `cargo run -p irys-data-tree --example gen_vectors -- <out_dir>`.
 
@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use irys_data_tree::{
-    DataTree, DataTreeRoot, Geometry, HASH_SIZE, MAX_SUBTREE_HEIGHT, NodeHash, SizeError,
-    SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
-    leaf, node, size_witness, verify_chunk, verify_segment, verify_segment_range,
+    DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash,
+    SizeError, SubtreeHeight, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
+    depth, empty, ingress_range_witness, leaf, node, size_witness, verify_chunk, verify_segment,
+    verify_segment_range,
 };
 use serde::Serialize;
 
@@ -25,6 +26,9 @@ use serde::Serialize;
 const MOD251_MODULUS: usize = 251;
 const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
+
+/// Signer used by the spec §10 ingress vectors.
+const INGRESS_SIGNER: [u8; 20] = [0x31; 20];
 
 /// spec §10: `size_witness` of `2^40`.
 const TWO_TO_THE_40: u64 = 1 << 40;
@@ -98,6 +102,13 @@ const ROOTS_TESTING_DESCRIPTION: &str = concat!(
     "Bytes are mod251, the pattern of the printed root table. ",
     "The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_tree_root, ",
     "size_witness, and data_commitment."
+);
+
+const INGRESS_DESCRIPTION: &str = concat!(
+    "Signer-bound ingress roots (spec §10, §12). ",
+    "Testing and mainnet geometry each use mod251 bytes of length chunk_size + 1, ",
+    "signer 0x31 repeated 20 times, and range [0, 2). ",
+    "The second chunk is one byte and uses signer-bound empty tail subtrees."
 );
 
 const CHUNK_PROOFS_DESCRIPTION: &str = concat!(
@@ -200,6 +211,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         &out_dir,
         "primitives.json",
         &group(PRIMITIVES_DESCRIPTION, None, primitives),
+    )?;
+    let ingress = ingress_cases();
+    write_group(
+        &out_dir,
+        "ingress.json",
+        &group(INGRESS_DESCRIPTION, None, ingress),
     )?;
     let testing_roots = testing_root_cases();
     write_group(
@@ -425,6 +442,63 @@ fn primitive_cases() -> Vec<PrimitiveCase> {
         "spec §10: the printed chunk leaf is the stored chunk leaf"
     );
     cases
+}
+
+fn ingress_cases() -> Vec<IngressCase> {
+    [Geometry::TESTING, Geometry::MAINNET]
+        .into_iter()
+        .map(|geometry| {
+            let data_size = geometry.chunk_size() + 1;
+            let bytes = data_bytes(MOD251, data_size);
+            let tree = DataTree::from_bytes(geometry, &bytes).expect("ingress vector tree");
+            let commitment = tree.data_commitment();
+            let chunk_start = 0;
+            let chunk_end = 2;
+            let mut builder = IngressTreeBuilder::new(
+                geometry,
+                commitment,
+                data_size,
+                INGRESS_SIGNER,
+                chunk_start,
+                chunk_end,
+            )
+            .expect("ingress vector range");
+            for chunk_index in chunk_start..chunk_end {
+                let start = usize::try_from(u64::from(chunk_index) * geometry.chunk_size())
+                    .expect("chunk start fits usize");
+                let length = usize::try_from(
+                    geometry
+                        .chunk_len(data_size, chunk_index)
+                        .expect("vector chunk exists"),
+                )
+                .expect("chunk length fits usize");
+                builder
+                    .push_chunk(&bytes[start..start + length])
+                    .expect("vector chunk has the exact length");
+            }
+            let witness = ingress_range_witness(
+                &geometry,
+                &commitment,
+                data_size,
+                &INGRESS_SIGNER,
+                chunk_start,
+                chunk_end,
+            )
+            .expect("ingress vector witness");
+            let root = builder.finish().expect("ingress vector is complete");
+            IngressCase {
+                geometry: geometry.into(),
+                pattern: MOD251,
+                data_size,
+                signer: hex_of(INGRESS_SIGNER),
+                chunk_start,
+                chunk_end,
+                data_commitment: hex_of(commitment.as_bytes()),
+                range_witness: hex_of(witness.as_bytes()),
+                ingress_root: hex_of(root.as_bytes()),
+            }
+        })
+        .collect()
 }
 
 fn leaf_lengths() -> [u64; 4] {
@@ -2886,6 +2960,7 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::Size(SizeError::DataSizeOutOfRange { .. }) => "DataSizeOutOfRange",
         VerifyError::Size(SizeError::ChunkIndexOutOfRange { .. }) => "ChunkIndexOutOfRange",
         VerifyError::Size(SizeError::SegmentIndexOutOfRange { .. }) => "SegmentIndexOutOfRange",
+        VerifyError::Size(SizeError::ChunkRangeOutOfRange { .. }) => "ChunkRangeOutOfRange",
         VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }) => "SegmentRangeOutOfRange",
         VerifyError::InvalidChunkLength { .. } => "InvalidChunkLength",
         VerifyError::InvalidSegmentLength { .. } => "InvalidSegmentLength",
@@ -2972,6 +3047,19 @@ struct RootCase {
     data_tree_root: String,
     size_witness: String,
     data_commitment: String,
+}
+
+#[derive(Serialize)]
+struct IngressCase {
+    geometry: GeometryJson,
+    pattern: &'static str,
+    data_size: u64,
+    signer: String,
+    chunk_start: u32,
+    chunk_end: u32,
+    data_commitment: String,
+    range_witness: String,
+    ingress_root: String,
 }
 
 #[derive(Serialize)]

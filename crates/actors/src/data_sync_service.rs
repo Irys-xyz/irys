@@ -18,7 +18,7 @@ use chunk_orchestrator::{ChunkBlockReason, ChunkOrchestrator, ChunkRequestState}
 use futures::FutureExt as _;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::ingress_proofs_by_commitment;
+use irys_database::ingress_proofs_by_tx;
 use irys_domain::{BatchEnqueueItem, BlockTreeReadGuard, ChunkType, PeerList, StorageModule};
 use irys_packing::unpack;
 use irys_types::DataTreeRoot;
@@ -1848,14 +1848,16 @@ impl DataSyncServiceInner {
     }
 
     /// Sample residual Entropy offsets that already have tx migration
-    /// (`data_root_and_tx_offset_at` succeeds) and collect unique data_roots.
-    fn residual_data_roots_for_proof_lookup(storage_module: &StorageModule) -> Vec<DataCommitment> {
+    /// (`data_root_and_tx_offset_at` succeeds) and collect unique root/offset pairs.
+    fn residual_data_roots_for_proof_lookup(
+        storage_module: &StorageModule,
+    ) -> Vec<(DataCommitment, u32)> {
         irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
             Self::residual_data_roots_in_caller(storage_module)
         })
     }
 
-    fn residual_data_roots_in_caller(storage_module: &StorageModule) -> Vec<DataCommitment> {
+    fn residual_data_roots_in_caller(storage_module: &StorageModule) -> Vec<(DataCommitment, u32)> {
         // Sample a bounded prefix of each entropy span. Walking a packing tail
         // offset by offset is one iteration per chunk in the partition.
         let (low, high) = sample_residual_entropy_offsets(storage_module);
@@ -1875,7 +1877,7 @@ impl DataSyncServiceInner {
         roots
     }
 
-    /// Online peers that signed accepted local ingress proofs for residual data_roots.
+    /// Online peers whose accepted ingress proofs cover sampled residual chunks.
     ///
     /// Ingress-proof gossip is **not** chunk replication — these addresses are
     /// hints for data_sync dual-fetch (data-commitment path). Cap at
@@ -1893,11 +1895,21 @@ impl DataSyncServiceInner {
         let mut signers = Vec::new();
         let mut seen = HashSet::new();
 
-        for data_root in data_roots {
-            let proofs = match self
-                .db
-                .view_cache_eyre(|tx| ingress_proofs_by_commitment(tx, data_root))
-            {
+        for (data_root, tx_offset) in data_roots {
+            let proofs = match self.db.view_cache_eyre(|tx| {
+                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_root)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut tx_ids = cdr.txid_set;
+                tx_ids.sort_unstable();
+                tx_ids.dedup();
+                let mut proofs = Vec::new();
+                for tx_id in tx_ids {
+                    proofs.extend(ingress_proofs_by_tx(tx, tx_id)?);
+                }
+                Ok(proofs)
+            }) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(
@@ -1910,6 +1922,9 @@ impl DataSyncServiceInner {
             };
 
             for (_root, compact) in proofs {
+                if tx_offset < compact.proof.chunk_start || tx_offset >= compact.proof.chunk_end {
+                    continue;
+                }
                 let address = compact.0.address;
                 if address == local_miner || !seen.insert(address) {
                     continue;
@@ -2163,14 +2178,15 @@ fn storage_module_has_entropy_at_or_below(
 fn push_residual_root(
     storage_module: &StorageModule,
     offset: u32,
-    roots: &mut Vec<DataCommitment>,
-    seen: &mut HashSet<DataCommitment>,
+    roots: &mut Vec<(DataCommitment, u32)>,
+    seen: &mut HashSet<(DataCommitment, u32)>,
 ) {
     let part_off = PartitionChunkOffset::from(offset);
-    if let Ok(Some((data_commitment, _, _))) = storage_module.data_root_and_tx_offset_at(part_off)
-        && seen.insert(data_commitment)
+    if let Ok(Some((data_commitment, _, tx_offset))) =
+        storage_module.data_root_and_tx_offset_at(part_off)
+        && seen.insert((data_commitment, tx_offset.0))
     {
-        roots.push(data_commitment);
+        roots.push((data_commitment, tx_offset.0));
     }
 }
 
@@ -2778,7 +2794,7 @@ mod ingress_proof_peer_tests {
     /// `get_best_available_peers` beyond assignees-only — otherwise empty×empty
     /// assignee loops never try the proof generator that holds the body in cache.
     #[tokio::test]
-    async fn get_best_available_peers_includes_online_proof_signer() {
+    async fn data_sync_uses_a_signer_only_for_chunks_in_its_range() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let chunk_size = 32_u64;
         let node_config = super::sync_test_node_config(tmp.path(), 20);
@@ -2806,7 +2822,7 @@ mod ingress_proof_peer_tests {
         );
         sm.pack_with_zeros();
 
-        let data_size = chunk_size as usize; // 1 chunk
+        let data_size = (chunk_size * 2) as usize;
         let data_bytes = vec![7_u8; data_size];
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
@@ -2816,10 +2832,16 @@ mod ingress_proof_peer_tests {
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
         )
         .expect("index");
+        assert!(sm.write_chunk(
+            PartitionChunkOffset::from(1),
+            vec![9_u8; chunk_size as usize],
+            irys_domain::ChunkType::Data,
+        ));
+        sm.force_sync_pending_chunks().expect("persist chunk 1");
 
         // Main DB: CDR + ingress proof from prover (non-assignee).
         let db = DatabaseProvider::for_testing(
@@ -2829,14 +2851,27 @@ mod ingress_proof_peer_tests {
         .unwrap();
         db.update_cache_eyre(|wtx| {
             cache_data_root(wtx, &tx.header, None, &config.data_tree_geometry())?;
-            let proof = IngressProof::V1(irys_types::ingress::IngressProofV1 {
+            let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                 signature: Default::default(),
-                data_commitment: tx.header.data_commitment(&config.data_tree_geometry()),
-                proof: H256::random(),
+                tx_id: tx.header.id,
+                data_tree_root: tx.header.data_tree_root,
+                data_size: tx.header.data_size,
+                chunk_start: 1,
+                chunk_end: 2,
+                ingress_root: irys_types::IngressRoot(H256::random()),
                 chain_id: config.consensus.chain_id,
                 anchor: H256::zero(),
             });
-            store_external_ingress_proof_checked(wtx, &proof, prover)?;
+            store_external_ingress_proof_checked(
+                wtx,
+                &proof,
+                prover,
+                &config.data_tree_geometry(),
+                Some(u64::MAX),
+                0,
+                0,
+                |_| Ok(Some(0)),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -2935,6 +2970,40 @@ mod ingress_proof_peer_tests {
             inner.chunk_orchestrators.contains_key(&sm.id),
             "orchestrator must exist for residual-hole peer selection"
         );
+
+        let peers = inner.get_best_available_peers(&sm, 4);
+        assert!(
+            !peers.contains(&prover),
+            "the signer proves chunk 1, but the residual hole is chunk 0"
+        );
+
+        inner
+            .db
+            .update_cache_eyre(|wtx| {
+                let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+                    signature: Default::default(),
+                    tx_id: tx.header.id,
+                    data_tree_root: tx.header.data_tree_root,
+                    data_size: tx.header.data_size,
+                    chunk_start: 0,
+                    chunk_end: 1,
+                    ingress_root: irys_types::IngressRoot(H256::random()),
+                    chain_id: inner.config.consensus.chain_id,
+                    anchor: H256::zero(),
+                });
+                store_external_ingress_proof_checked(
+                    wtx,
+                    &proof,
+                    prover,
+                    &inner.config.data_tree_geometry(),
+                    Some(u64::MAX),
+                    0,
+                    0,
+                    |_| Ok(Some(0)),
+                )?;
+                Ok(())
+            })
+            .expect("store matching range proof");
 
         let peers = inner.get_best_available_peers(&sm, 4);
         assert!(
@@ -4444,7 +4513,9 @@ mod residual_scan_tests {
         let elapsed = started.elapsed();
         eprintln!("scale_residual roots={} elapsed={elapsed:?}", roots.len());
         assert!(
-            roots.contains(&tx.header.data_commitment(&config.data_tree_geometry())),
+            roots.iter().any(|(data_commitment, _)| {
+                *data_commitment == tx.header.data_commitment(&config.data_tree_geometry())
+            }),
             "the low indexed hole must still be reported"
         );
         assert!(

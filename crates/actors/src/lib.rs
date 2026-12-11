@@ -15,6 +15,8 @@ pub mod commitment_dedup;
 pub mod commitment_refunds;
 pub mod data_sync_service;
 pub mod data_tx_validation;
+pub mod ingress_proof_coverage;
+pub mod ingress_proof_sweep_service;
 pub mod ingress_status;
 pub mod mempool_guard;
 pub mod mempool_service;

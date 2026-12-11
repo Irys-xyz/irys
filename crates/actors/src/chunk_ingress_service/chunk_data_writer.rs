@@ -1,9 +1,9 @@
 use dashmap::DashSet;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::{CacheChunkOutcome, cache_chunk_verified, store_ingress_data_hash};
+use irys_database::{CacheChunkOutcome, cache_chunk_verified, store_signer_chunk_root};
 use irys_types::data_tree::Geometry;
-use irys_types::{ChunkKey, H256, IrysAddress, UnpackedChunk, generate_ingress_data_hash};
+use irys_types::{ChunkKey, H256, IrysAddress, UnpackedChunk, generate_signer_chunk_root};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, warn};
@@ -189,17 +189,22 @@ impl BackgroundWriter {
 
         let chunk_key_ingress_hashes: Vec<(ChunkKey, H256)> = batch
             .iter()
-            .map(|pending| {
-                (
+            .map(|pending| -> eyre::Result<_> {
+                Ok((
                     pending.chunk.chunk_key(&self.geometry),
-                    generate_ingress_data_hash(&pending.chunk.bytes.0, self.address),
-                )
+                    generate_signer_chunk_root(
+                        &self.geometry,
+                        &pending.chunk.bytes.0,
+                        self.address,
+                    )?,
+                ))
             })
-            .collect();
+            .collect::<eyre::Result<_>>()
+            .map_err(|_| QueueError::WriteFailed)?;
 
         let result = self.db.update_cache_eyre(|tx| {
             let mut written = 0_usize;
-            for (pending, (chunk_key, ingress_data_hash)) in
+            for (pending, (chunk_key, signer_chunk_root)) in
                 batch.iter().zip(&chunk_key_ingress_hashes)
             {
                 match cache_chunk_verified(tx, &pending.chunk, &self.geometry) {
@@ -218,12 +223,12 @@ impl BackgroundWriter {
                         } else {
                             written += 1;
                         }
-                        store_ingress_data_hash(
+                        store_signer_chunk_root(
                             tx,
                             pending.chunk.data_commitment(&self.geometry),
                             self.address,
                             pending.chunk.tx_offset,
-                            *ingress_data_hash,
+                            *signer_chunk_root,
                         )
                         .map_err(eyre::Report::from)?;
                     }
@@ -264,8 +269,8 @@ impl BackgroundWriter {
 mod tests {
     use super::*;
     use irys_database::{
-        DatabaseProviderTestExt as _, cached_chunk_by_chunk_offset, cached_ingress_leaf,
-        complete_ingress_leaves, db_cache::CachedDataRoot, tables::CachedDataRoots,
+        DatabaseProviderTestExt as _, cached_chunk_by_chunk_offset, cached_ingress_chunk_root,
+        complete_ingress_chunk_roots, db_cache::CachedDataRoot, tables::CachedDataRoots,
     };
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataTreeRoot;
@@ -319,8 +324,11 @@ mod tests {
             tx_offset,
         });
         let data_key = chunk.data_commitment(&irys_types::data_tree::Geometry::TESTING);
-        let ingress_data_hash = generate_ingress_data_hash(&chunk.bytes.0, address);
-        let leaf = irys_types::generate_ingress_leaf_from_data_hash(ingress_data_hash, 8)?;
+        let signer_chunk_root = generate_signer_chunk_root(
+            &irys_types::data_tree::Geometry::TESTING,
+            &chunk.bytes.0,
+            address,
+        )?;
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
                 data_key,
@@ -346,14 +354,13 @@ mod tests {
 
         db.view_cache_eyre(|tx| {
             assert!(cached_chunk_by_chunk_offset(tx, data_key, tx_offset)?.is_some());
-            let cached_leaf = cached_ingress_leaf(tx.inner(), data_key, address, tx_offset)?
+            let cached_leaf = cached_ingress_chunk_root(tx.inner(), data_key, address, tx_offset)?
                 .expect("validated leaf must be stored without any storage assignment");
-            assert_eq!(cached_leaf.ingress_data_hash, ingress_data_hash);
-            assert_eq!(
-                complete_ingress_leaves(tx.inner(), data_key, address, 8, 8)?.unwrap(),
-                vec![leaf],
-                "a non-assignee's validated leaves must satisfy proof readiness"
-            );
+            assert_eq!(cached_leaf.signer_chunk_root, signer_chunk_root);
+            let roots = complete_ingress_chunk_roots(tx.inner(), data_key, address, 8, 8)?
+                .expect("complete roots");
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].signer_chunk_root, signer_chunk_root);
             Ok(())
         })
     }
@@ -382,7 +389,7 @@ mod tests {
                     ..Default::default()
                 },
             )?;
-            store_ingress_data_hash(tx, data_key, address, tx_offset, H256::repeat_byte(9))?;
+            store_signer_chunk_root(tx, data_key, address, tx_offset, H256::repeat_byte(9))?;
             Ok(())
         })?;
 
@@ -413,9 +420,9 @@ mod tests {
         db.view_cache_eyre(|tx| {
             assert!(cached_chunk_by_chunk_offset(tx, data_key, tx_offset)?.is_none());
             assert_eq!(
-                cached_ingress_leaf(tx.inner(), data_key, address, tx_offset)?
+                cached_ingress_chunk_root(tx.inner(), data_key, address, tx_offset)?
                     .expect("pre-existing leaf remains after rollback")
-                    .ingress_data_hash,
+                    .signer_chunk_root,
                 H256::repeat_byte(9)
             );
             Ok(())

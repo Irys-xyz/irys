@@ -52,13 +52,26 @@ pub enum SizeError {
         /// Chunk count for the data size.
         chunk_count: u32,
     },
-    /// Segment index `j` is not strictly below `segments_per_chunk`.
+    /// Segment index `j` is not strictly below the applicable segment count.
+    ///
+    /// For ingress segment openings this is the chunk's real, non-empty
+    /// segment count. Other APIs use the geometry's `segments_per_chunk`.
     #[error("segment index {segment_index} is outside 0..{segments_per_chunk}")]
     SegmentIndexOutOfRange {
         /// Rejected segment index (`j`).
         segment_index: u32,
-        /// Segments per chunk.
+        /// Exclusive upper bound used by the rejecting API.
         segments_per_chunk: u32,
+    },
+    /// The half-open chunk range is empty, reversed, or extends past the upload (spec §12).
+    #[error("chunk range [{chunk_start}, {chunk_end}) is outside a tree with {chunk_count} chunks")]
+    ChunkRangeOutOfRange {
+        /// First chunk in the range.
+        chunk_start: u32,
+        /// First chunk after the range.
+        chunk_end: u32,
+        /// Chunk count for the data size.
+        chunk_count: u32,
     },
     /// A global segment range is empty, overflows, or reaches past the last
     /// segment that holds data.
@@ -91,9 +104,12 @@ pub enum ChunkLengthError {
     },
 }
 
-/// The streaming builder rejected a push or a finish (spec §4).
+/// The streaming builder rejected a push or a finish (spec §4, §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum BuildError {
+    /// The data size, an index, or an ingress range is outside the tree.
+    #[error(transparent)]
+    Size(#[from] SizeError),
     /// The chunk length is 0 or above `chunk_size`.
     #[error(transparent)]
     ChunkLength(#[from] ChunkLengthError),
@@ -103,6 +119,23 @@ pub enum BuildError {
     /// The upload would exceed [`crate::MAX_CHUNK_COUNT`].
     #[error("chunk count exceeds MAX_CHUNK_COUNT {max_chunk_count}", max_chunk_count = crate::MAX_CHUNK_COUNT)]
     TooManyChunks,
+    /// An ingress chunk does not have its exact geometry-derived length (spec §12).
+    #[error("chunk length {actual} does not match {expected}")]
+    InvalidChunkLength {
+        /// Required length for the next absolute chunk index.
+        expected: u64,
+        /// Supplied byte length.
+        actual: u64,
+    },
+    /// An ingress range received fewer or more chunks than its fixed count (spec §12).
+    #[error("chunk count {actual} does not match {expected}")]
+    WrongChunkCount {
+        /// Number of chunks in the fixed range.
+        expected: u32,
+        /// Number of accepted chunks. An excess push reports this number plus one.
+        /// A rejected push does not change it.
+        actual: u32,
+    },
     /// `finish` with no chunks. `data_size` must be at least 1.
     #[error("data tree has no chunks")]
     Empty,
@@ -128,7 +161,7 @@ pub enum ProofError {
     ChunkRootMismatch,
 }
 
-/// A chunk, segment, or size proof failed (spec §5).
+/// A chunk, segment, or size proof failed (spec §5, §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum VerifyError {
     /// The data size or an index is outside the geometry.
@@ -176,10 +209,11 @@ pub enum VerifyError {
     /// A supplied witness is not climbed until it matches that value.
     #[error("size witness does not match")]
     SizeWitnessMismatch,
-    /// The proof does not open the anchored commitment (spec §5).
+    /// The proof does not open the anchored commitment or ingress root (spec §5, §12).
     ///
     /// A bad climb, a climbed root that does not match the commitment, and an
-    /// in-chunk sibling that must be `empty(ℓ)` but is not, all fail here.
+    /// in-chunk sibling that must be empty but is not, and an index outside a
+    /// valid ingress range all fail here.
     #[error("commitment does not match")]
     CommitmentMismatch,
 }

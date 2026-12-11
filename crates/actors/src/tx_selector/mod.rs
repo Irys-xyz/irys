@@ -2,9 +2,6 @@ pub(crate) mod helpers;
 
 use crate::block_discovery::{TxLookupResult, get_data_tx_in_parallel_inner};
 use crate::block_producer::ledger_expiry::LedgerExpiryError;
-use crate::block_validation::{
-    clamped_assigned_requirement, get_assigned_ingress_proofs, required_ingress_proofs_total,
-};
 use crate::chunk_ingress_service::ChunkIngressState;
 use crate::data_tx_validation::data_tx_structural_defect;
 use crate::mempool_guard::MempoolReadGuard;
@@ -12,16 +9,12 @@ use crate::mempool_service::{AtomicMempoolState, MempoolTxs, validate_commitment
 use crate::shadow_tx_generator::PublishLedgerWithTxs;
 use eyre::{OptionExt as _, eyre};
 use futures::FutureExt as _;
-use helpers::{
-    anchor_valid_ingress_proofs, dedup_ingress_proofs_by_signer, min_ingress_proof_anchor_height,
-    same_chain_ingress_proofs, unexpired_ingress_proofs,
-};
+use helpers::{PublishCoverageInput, build_publish_coverage_input};
 use irys_database::DatabaseProvider;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
-use irys_database::tables::IngressProofs;
+use irys_database::tables::{CachedDataRoots, IngressProofs};
 use irys_database::{
-    cached_data_root_by_commitment, canonical_commitment_included_height, canonical_submit_height,
-    ingress_proofs_by_commitment, tx_header_by_txid,
+    canonical_commitment_included_height, ingress_proofs_by_tx, tx_header_by_txid,
 };
 use irys_domain::{
     BlockIndex, BlockTreeEntry, BlockTreeReadGuard, CommitmentSnapshotStatus, EpochSnapshot,
@@ -32,16 +25,34 @@ use irys_types::ingress::IngressProof;
 use irys_types::transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges};
 use irys_types::{
     BlockHash, BoundedFee, CommitmentTypeV2, DataLedger, DataTransactionHeader, IngressProofsList,
-    IrysTransactionId, TxKnownStatus,
+    IrysTransactionId,
 };
 use irys_types::{Config, H256, IrysTransactionCommon as _, U256};
 use irys_types::{IrysAddress, SystemLedger, UnixTimestamp};
 use reth::rpc::types::BlockId;
 use reth_db::Database as _;
 use reth_db::cursor::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, instrument, trace, warn};
+
+/// Publish header lookup batches, recorded only after a test opts in. `None`
+/// means off, so test builds that never read it do not grow it.
+#[cfg(feature = "test-utils")]
+static PUBLISH_HEADER_LOOKUP_BATCHES: std::sync::Mutex<Option<Vec<Vec<IrysTransactionId>>>> =
+    std::sync::Mutex::new(None);
+
+/// Returns the batches recorded since the last call and keeps recording on.
+/// The first call turns recording on and returns an empty list. The record is
+/// process-wide: use it only in a test with one node.
+#[cfg(feature = "test-utils")]
+pub fn take_publish_header_lookup_batches() -> Vec<Vec<IrysTransactionId>> {
+    PUBLISH_HEADER_LOOKUP_BATCHES
+        .lock()
+        .expect("publish header lookup observer lock poisoned")
+        .replace(Vec::new())
+        .unwrap_or_default()
+}
 
 /// Errors from mempool transaction selection and bundling.
 #[derive(Debug, thiserror::Error)]
@@ -844,14 +855,19 @@ pub async fn select_best_txs(
             .await;
     }
 
+    // The block producer seals Submit ledgers in `compare_tx` order. Same-block
+    // Publish offsets must walk that exact order or proof ranges selected here
+    // can differ from the ranges validators derive from the produced ledger.
+    submit_tx.sort_by(DataTransactionHeader::compare_tx);
+
     // note: publish txs are sorted internally by the get_publish_txs_and_proofs fn
     let publish_txs_and_proofs = get_publish_txs_and_proofs(
         ctx,
         &canonical,
         current_height,
-        tip_block_height,
         current_timestamp,
         &parent_epoch_snapshot,
+        &submit_tx,
     )
     .await?;
 
@@ -919,18 +935,87 @@ pub async fn select_best_txs(
     })
 }
 
+struct PublishCoverageGroup {
+    input: PublishCoverageInput,
+    tx_header: DataTransactionHeader,
+    submit_start_offset: u64,
+}
+
+struct PublishCoverageSelection {
+    txs: Vec<DataTransactionHeader>,
+    proofs: Vec<IngressProof>,
+    signers: Vec<Vec<IrysAddress>>,
+    submit_start_offsets: Vec<u64>,
+}
+
+fn select_publish_coverage_groups(
+    coverage_groups: Vec<PublishCoverageGroup>,
+    chunk_size: u64,
+    publish_cap: usize,
+    max_proofs_per_block: usize,
+) -> eyre::Result<PublishCoverageSelection> {
+    let mut selected = PublishCoverageSelection {
+        txs: Vec::new(),
+        proofs: Vec::new(),
+        signers: Vec::new(),
+        submit_start_offsets: Vec::new(),
+    };
+    for group in coverage_groups {
+        if selected.txs.len() >= publish_cap {
+            info!(
+                publish_selection.selected = selected.txs.len(),
+                publish_selection.cap = publish_cap,
+                "Publish-ledger cap reached; remaining candidates stay eligible for a later block"
+            );
+            break;
+        }
+        let Some(proofs) = group.input.select(chunk_size) else {
+            continue;
+        };
+        if !try_reserve_ingress_proof_group(
+            selected.proofs.len(),
+            proofs.len(),
+            max_proofs_per_block,
+        ) {
+            continue;
+        }
+        let selected_signers = proofs
+            .iter()
+            .map(|proof| {
+                group
+                    .input
+                    .candidates
+                    .iter()
+                    .find(|(candidate, _)| candidate.id() == proof.id())
+                    .map(|(_, signer)| *signer)
+                    .ok_or_else(|| eyre!("selected ingress proof lost its recovered signer"))
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
+        info!(
+            tx.id = ?group.tx_header.id,
+            proof_count = proofs.len(),
+            "Promoting tx with selected ingress proof coverage"
+        );
+        selected.txs.push(group.tx_header);
+        selected
+            .submit_start_offsets
+            .push(group.submit_start_offset);
+        selected.signers.push(selected_signers);
+        selected.proofs.extend(proofs);
+    }
+    Ok(selected)
+}
+
 #[tracing::instrument(level = "trace", skip_all, fields(canonical.len = canonical.len()))]
 async fn get_publish_txs_and_proofs(
     ctx: &TxSelectionContext<'_>,
     canonical: &[BlockTreeEntry],
     current_height: u64,
-    tip_block_height: u64,
     current_timestamp: UnixTimestamp,
     epoch_snapshot: &Arc<EpochSnapshot>,
+    own_submit_txs: &[DataTransactionHeader],
 ) -> Result<PublishLedgerWithTxs, eyre::Error> {
-    let mut publish_txs: Vec<DataTransactionHeader> = Vec::new();
-    let mut publish_proofs: Vec<IngressProof> = Vec::new();
-    // IMPORTANT: must be valid for THE HEIGHT WE ARE ABOUT TO PRODUCE
+    let mut coverage_groups = Vec::<PublishCoverageGroup>::new();
     let next_block_height = current_height + 1;
     // Parent of the block we're producing (`select_best_txs` truncates the
     // canonical chain at the parent, so it is the last entry). Bounds the §4b
@@ -940,11 +1025,8 @@ async fn get_publish_txs_and_proofs(
         .ok_or_eyre("canonical chain must contain the parent block")?
         .header();
 
-    // only max anchor age is constrained for ingress proofs
-    let min_ingress_proof_anchor_height =
-        min_ingress_proof_anchor_height(next_block_height, ctx.config);
-
-    {
+    let selected = {
+        let geometry = ctx.config.data_tree_geometry();
         let publish_txids = ctx
             .db
             .view_cache_eyre(|tx| {
@@ -956,29 +1038,25 @@ async fn get_publish_txs_and_proofs(
                     .walk(None)
                     .map_err(|e| eyre!("Failed to create DB read cursor walker: {}", e))?;
 
-                let ingress_proofs = walker
-                    .collect::<Result<HashMap<_, _>, _>>()
-                    .map_err(|e| eyre!("Failed to collect ingress proofs from database: {}", e))?;
-
-                let mut publish_txids: Vec<H256> = Vec::new();
-
-                // Loop through all the data commitments with ingress proofs and find corresponding transaction ids
-                for data_commitment in ingress_proofs.keys() {
-                    let cached_data_root = cached_data_root_by_commitment(tx, *data_commitment)
-                        .map_err(|e| {
-                            eyre!(
-                                "Failed to read cached data root for {}: {}",
-                                data_commitment,
-                                e
-                            )
-                        })?;
-                    if let Some(cached_data_root) = cached_data_root {
-                        let txids = cached_data_root.txid_set;
-                        trace!(tx.ids = ?txids, "Publish candidates");
-                        publish_txids.extend(txids);
+                let mut publish_txids = BTreeSet::new();
+                for entry in walker {
+                    let (tx_id, cached) = entry.map_err(|e| {
+                        eyre!("Failed to collect ingress proofs from database: {}", e)
+                    })?;
+                    let Ok(data_commitment) = cached.proof.data_commitment(&geometry) else {
+                        continue;
+                    };
+                    let Some(cdr) = tx.get::<CachedDataRoots>(data_commitment)? else {
+                        continue;
+                    };
+                    if cdr.txid_set.contains(&tx_id)
+                        && (cdr.data_tree_root, cdr.data_size)
+                            == (cached.proof.data_tree_root, cached.proof.data_size)
+                    {
+                        publish_txids.insert(tx_id);
                     }
                 }
-                Ok(publish_txids)
+                Ok(publish_txids.into_iter().collect::<Vec<_>>())
             })
             .map_err(|e| eyre!("Failed to create DB transaction: {}", e))?;
 
@@ -989,6 +1067,14 @@ async fn get_publish_txs_and_proofs(
         //       db as publishing can happen to a tx that is no longer in the mempool
         // TODO: improve this
         let publish_txids_for_lookup = publish_txids.clone();
+        #[cfg(feature = "test-utils")]
+        if let Some(batches) = PUBLISH_HEADER_LOOKUP_BATCHES
+            .lock()
+            .expect("publish header lookup observer lock poisoned")
+            .as_mut()
+        {
+            batches.push(publish_txids.clone());
+        }
         let TxLookupResult {
             found: mut tx_headers,
             missing,
@@ -1017,49 +1103,12 @@ async fn get_publish_txs_and_proofs(
                 missing.txids = ?missing,
                 "Skipping txids not found in mempool or DB (stale CachedDataRoot references)"
             );
-            // The mempool prune removes a tx first, and the cache service
-            // scrubs it from `txid_set` later on its own thread. Until the
-            // scrub ends, the pruned txid is still a candidate. The prune
-            // marks the tx invalid in the same write, so a missing txid that
-            // the mempool knows as invalid is expected. Any other missing
-            // txid is a stale reference, and this debug assert makes tests
-            // that cause one hard-fail. Limit: a pruned txid whose scrub is
-            // lost (the worker returned an error) also passes while the txid
-            // stays in the mempool's bounded invalid-tx cache.
-            if cfg!(debug_assertions) {
-                let mut unexplained = Vec::new();
-                for txid in &missing {
-                    let status = ctx.mempool_state.mempool_data_tx_status(txid).await;
-                    if !matches!(status, Some(TxKnownStatus::InvalidSeen)) {
-                        unexplained.push(*txid);
-                    }
-                }
-                debug_assert!(
-                    unexplained.is_empty(),
-                    "Stale txids found in publish candidate lookup — \
-                     CachedDataRoot.txid_set contains txids not in mempool or DB: {:?}",
-                    unexplained
-                );
-            }
         }
 
         // Same priority as the Submit ledger: highest fee first, then tx id.
         // The Publish cap below selects in this order.
         tx_headers.sort_by(|a, b| {
             BoundedFee::cmp_fee_then_id((&a.user_fee(), &a.id), (&b.user_fee(), &b.id)).reverse()
-        });
-
-        // Reduce down the parent ancestry to the txs in the Submit ledger — the
-        // fast-path prior-Submit gate for publish candidates. Iterates every
-        // entry in `canonical` (all ancestors of the parent) regardless of
-        // `ChainState`, matching the validator's by-hash inclusion walk; skipping
-        // a transiently-`Validated` ancestor here would drop a genuine prior
-        // Submit and make the producer promote a tx the validator rejects. A miss
-        // still falls through to the content-verified `canonical_submit_height` DB
-        // check below.
-        let submit_txs_from_canonical = canonical.iter().fold(HashSet::new(), |mut acc, v| {
-            acc.extend(v.header().data_ledgers[DataLedger::Submit].tx_ids.0.clone());
-            acc
         });
 
         // NC-0042 §4b: the expired-Submit range is the same for every candidate,
@@ -1089,6 +1138,18 @@ async fn get_publish_txs_and_proofs(
         // branch-correct signal the validator's duplicate-inclusion walk uses, so
         // an honest producer cannot select a tx the validator will reject.
         let candidate_txids: Vec<IrysTransactionId> = tx_headers.iter().map(|tx| tx.id).collect();
+        let own_submit_txs = own_submit_txs
+            .iter()
+            .map(|tx| (tx.id, tx.data_size))
+            .collect::<Vec<_>>();
+        let submit_start_offsets = crate::tx_inclusion::submit_start_offsets_on_branch(
+            &candidate_txids,
+            parent_block_header.block_hash,
+            &own_submit_txs,
+            ctx.block_tree,
+            ctx.db,
+            ctx.config,
+        )?;
         let promoted_on_branch = crate::block_producer::ledger_expiry::resolve_promoted_on_branch(
             &candidate_txids,
             parent_block_header.block_hash,
@@ -1098,21 +1159,15 @@ async fn get_publish_txs_and_proofs(
             ctx.db,
         )?;
 
-        // Sorted by priority above. Stop once the cap is full so later candidates
-        // skip ingress-proof work. Ineligible candidates do not count, and
-        // anything not selected stays eligible for a later block.
         let publish_cap = usize::try_from(ctx.config.consensus.mempool.max_publish_txs_per_block)
             .expect("max_publish_txs_per_block to fit into usize");
-
+        let max_proofs_per_block = usize::from(
+            ctx.config
+                .consensus
+                .hardforks
+                .max_ingress_proofs_per_block_at(current_timestamp),
+        );
         for tx_header in &tx_headers {
-            if publish_txs.len() >= publish_cap {
-                info!(
-                    publish_selection.selected = publish_txs.len(),
-                    publish_selection.cap = publish_cap,
-                    "Publish-ledger cap reached; remaining candidates stay eligible for a later block"
-                );
-                break;
-            }
             debug!(
                 "Processing publish candidate tx {} {:#?}",
                 &tx_header.id, &tx_header
@@ -1127,58 +1182,14 @@ async fn get_publish_txs_and_proofs(
                 );
                 continue;
             }
-            // check for previous submit inclusion in a parent block.
-            // The Publish-targeting tx (ledger_id == Publish) can only have
-            // gotten `included_height` set via Submit-ledger inclusion: term
-            // ledgers (OneYear / ThirtyDay) reject `ledger_id == Publish` at
-            // structural validation, so a `Some` from the canonical DB index
-            // is sufficient evidence of prior Submit.
-            //
-            // Prior-Submit gate: live-tree candidates are in the canonical fold;
-            // others must have a canonical (migrated) Submit inclusion. The §4b
-            // expiry check below resolves the inclusion itself (branch-correct),
-            // so we only need the gate's continue-on-missing side effect here.
-            //
-            // Cap the DB lookup at the tip's reorg floor: the fold already
-            // covers the parent's ancestry down to the cache floor, so any
-            // in-band (reorg-mutable) inclusion is answered from the fold and
-            // the DB is only consulted for finalized, branch-invariant heights
-            // — mirroring `commitment_finalized_floor` above and the validator's
-            // strictly-below-walk-window cap (keep the cap forms in sync).
-            if !submit_txs_from_canonical.contains(&tx_header.id) {
-                let submit_finalized_floor =
-                    tip_block_height.saturating_sub(ctx.config.consensus.block_tree_depth);
-                match ctx.db.view_eyre(|tx| {
-                    canonical_submit_height(tx, &tx_header.id, submit_finalized_floor)
-                }) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        warn!(
-                            tx.id = ?tx_header.id,
-                            tx.data_root = ?tx_header.data_tree_root,
-                            "Unable to find previous submit inclusion for publish candidate"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        // TODO(block-producer-errors): the validator path
-                        // (`data_txs_are_valid`) classifies this `Err` as a
-                        // node-fault and panics+restarts.  The producer here
-                        // still warn+continues.  Resolve via the block-producer
-                        // error-handling pass (tracked as a followup, F3).
-                        crate::metrics::record_block_production_lookup_failed(
-                            "publish_prior_submit",
-                        );
-                        warn!(
-                            tx.id = ?tx_header.id,
-                            tx.data_root = ?tx_header.data_tree_root,
-                            error = %e,
-                            "canonical_submit_height failed for publish candidate; skipping"
-                        );
-                        continue;
-                    }
-                }
-            }
+            let Some(&submit_start_offset) = submit_start_offsets.get(&tx_header.id) else {
+                warn!(
+                    tx.id = ?tx_header.id,
+                    tx.data_root = ?tx_header.data_tree_root,
+                    "Unable to find Submit inclusion on the parent branch or in this block"
+                );
+                continue;
+            };
 
             // NC-0042 §4b: drop publish candidates whose Submit-ledger storage has
             // expired as of the block we're producing. `submit_tx_expired` is the
@@ -1208,179 +1219,44 @@ async fn get_publish_txs_and_proofs(
                 continue;
             }
 
-            // If it's not promoted, validate the proofs
-
-            // Get all the proofs for this tx
             let stored_proofs = ctx
                 .db
-                .view_cache_eyre(|read_tx| {
-                    ingress_proofs_by_commitment(
-                        read_tx,
-                        tx_header.data_commitment(&ctx.config.data_tree_geometry()),
-                    )
-                })?
+                .view_cache_eyre(|read_tx| ingress_proofs_by_tx(read_tx, tx_header.id))?
                 .into_iter()
-                .map(|(_root, cached_proof)| cached_proof);
-            // External ingest rejects foreign-chain proofs, but direct or
-            // pre-existing cache rows can bypass that path.
-            let stored_proofs =
-                same_chain_ingress_proofs(stored_proofs, ctx.config.consensus.chain_id);
-            let non_expired =
-                unexpired_ingress_proofs(stored_proofs, ctx.block_tree, ctx.db, ctx.config);
-            // Dedup by signer address, keeping the first proof per address.
-            let (all_proofs, dropped) = dedup_ingress_proofs_by_signer(non_expired);
-            if dropped > 0 {
-                warn!(
-                    tx.id = ?tx_header.id,
-                    tx.data_root = ?tx_header.data_tree_root,
-                    before = all_proofs.len() + dropped,
-                    after = all_proofs.len(),
-                    "Duplicate ingress proof signers detected for data root, deduplicating"
-                );
-            }
-
-            // Check for minimum number of ingress proofs
-            let number_of_ingress_proofs_total = required_ingress_proofs_total(
-                &ctx.config.consensus.hardforks,
+                .map(|(_root, cached_proof)| cached_proof)
+                .collect();
+            let Some(input) = build_publish_coverage_input(
+                tx_header,
+                stored_proofs,
+                Some(submit_start_offset),
+                next_block_height,
                 current_timestamp,
                 epoch_snapshot,
-            );
-            let proofs_per_tx = usize::from(number_of_ingress_proofs_total);
-
-            if all_proofs.len() < proofs_per_tx {
-                info!(
-                    "Not promoting tx {} - insufficient proofs (got {} wanted {})",
-                    &tx_header.id,
-                    &all_proofs.len(),
-                    proofs_per_tx
-                );
-                continue;
-            }
-
-            // Filter these ingress proofs by anchor validity.
-            // note: data root lifecycle work includes code to handle ingress proofs we find as invalid
-            let all_tx_proofs = anchor_valid_ingress_proofs(
-                all_proofs,
-                ctx.block_tree,
-                ctx.db,
-                min_ingress_proof_anchor_height,
-            )?;
-
-            // Extract IngressProofs for get_assigned_ingress_proofs API
-            let proofs_only: Vec<IngressProof> =
-                all_tx_proofs.iter().map(|c| c.proof.clone()).collect();
-
-            // Get assigned and unassigned proofs using the existing utility function.
-            let (assigned_proofs, assigned_miners) = match get_assigned_ingress_proofs(
-                &proofs_only,
-                tx_header,
-                current_height,
                 ctx.block_tree,
                 ctx.db,
                 ctx.config,
-                epoch_snapshot,
-            ) {
-                Ok(result) => result,
-                Err(e) => {
-                    // TODO(block-producer-errors): same asymmetry as the
-                    // `canonical_submit_height` call above — the validator
-                    // path (`get_assigned_ingress_proofs`) classifies this `Err`
-                    // as a node-fault and panics+restarts.  The producer here
-                    // still warn+continues.  Resolve via the block-producer
-                    // error-handling pass (tracked as a followup, F3).
-                    crate::metrics::record_block_production_lookup_failed(
-                        "assigned_ingress_proofs",
-                    );
-                    warn!(
-                        tx.id = %tx_header.id,
-                        data_root = %tx_header.data_tree_root,
-                        current_height,
-                        error = %e,
-                        "tx_selector.assigned_proofs_lookup_failed"
-                    );
-                    continue;
-                }
+            )?
+            else {
+                continue;
             };
-
-            // Calculate expected assigned proofs, clamping to available miners
-            let number_of_ingress_proofs_from_assignees = ctx
-                .config
-                .number_of_ingress_proofs_from_assignees_at(current_timestamp);
-            let configured_assigned_proofs = usize::from(number_of_ingress_proofs_from_assignees);
-            let expected_assigned_proofs =
-                clamped_assigned_requirement(configured_assigned_proofs, assigned_miners);
-            if expected_assigned_proofs < configured_assigned_proofs {
-                warn!(
-                    "Clamping expected_assigned_proofs from {} to {} for tx {}",
-                    configured_assigned_proofs, expected_assigned_proofs, &tx_header.id
-                );
-            }
-
-            // Check if we have enough assigned proofs
-            if assigned_proofs.len() < expected_assigned_proofs {
-                info!(
-                    "Not promoting tx {} - insufficient assigned proofs (got {} wanted {})",
-                    &tx_header.id,
-                    assigned_proofs.len(),
-                    expected_assigned_proofs
-                );
-                continue;
-            }
-
-            // Separate assigned and unassigned proofs
-            let assigned_proof_set: HashSet<_> = assigned_proofs
-                .iter()
-                .map(|p| &p.proof.0) // Use signature as unique identifier
-                .collect();
-
-            let unassigned_proofs: Vec<IngressProof> = all_tx_proofs
-                .iter()
-                .filter(|c| !assigned_proof_set.contains(&c.proof.proof.0))
-                .filter(|c| {
-                    // Filter out proofs from unstaked signers
-                    epoch_snapshot.is_staked(c.address)
-                })
-                .map(|c| c.proof.clone())
-                .collect();
-
-            // Build the final proof list
-            let mut final_proofs = Vec::new();
-
-            // First, add assigned proofs up to the clamped total limit
-            // Use all available assigned proofs, but don't exceed the clamped network total
-            let assigned_to_use = std::cmp::min(assigned_proofs.len(), proofs_per_tx);
-            final_proofs.extend_from_slice(&assigned_proofs[..assigned_to_use]);
-
-            // Then fill remaining slots with unassigned proofs if needed
-            let remaining_slots = proofs_per_tx - final_proofs.len();
-            if remaining_slots > 0 {
-                let unassigned_to_use = std::cmp::min(unassigned_proofs.len(), remaining_slots);
-                final_proofs.extend_from_slice(&unassigned_proofs[..unassigned_to_use]);
-            }
-
-            // Final check - do we have enough total proofs (using clamped limit)?
-            if final_proofs.len() < proofs_per_tx {
-                info!(
-                    "Not promoting tx {} - insufficient total proofs after assignment filtering (got {} wanted {})",
-                    &tx_header.id,
-                    final_proofs.len(),
-                    proofs_per_tx
-                );
-                continue;
-            }
-
-            // Success - add this transaction and its proofs
-            publish_txs.push(tx_header.clone());
-            publish_proofs.extend(final_proofs.clone()); // Clone to avoid moving final_proofs
-
-            info!(
-                "Promoting tx {} with {} assigned proofs and {} total proofs",
-                &tx_header.id,
-                assigned_to_use, // Show actual assigned proofs used (capped by network limit)
-                final_proofs.len()
-            );
+            coverage_groups.push(PublishCoverageGroup {
+                input,
+                tx_header: tx_header.clone(),
+                submit_start_offset,
+            });
         }
-    }
+
+        select_publish_coverage_groups(
+            coverage_groups,
+            ctx.config.consensus.chunk_size,
+            publish_cap,
+            max_proofs_per_block,
+        )?
+    };
+    let publish_txs = selected.txs;
+    let publish_proofs = selected.proofs;
+    let publish_signers = selected.signers;
+    let publish_submit_start_offsets = selected.submit_start_offsets;
 
     let txs = &publish_txs.iter().map(|h| h.id).collect::<Vec<_>>();
     debug!(tx.ids = ?txs, "Publish transactions");
@@ -1394,7 +1270,13 @@ async fn get_publish_txs_and_proofs(
         } else {
             Some(IngressProofsList::from(publish_proofs))
         },
+        submit_start_offsets: publish_submit_start_offsets,
+        recovered_signers: publish_signers,
     })
+}
+
+fn try_reserve_ingress_proof_group(used: usize, group_size: usize, capacity: usize) -> bool {
+    group_size <= capacity.saturating_sub(used)
 }
 
 /// Returns all Submit ledger transactions that are pending inclusion in future blocks.
@@ -1557,4 +1439,27 @@ fn retain_unconfirmed_submit_candidates(
 ) {
     pending_valid_submit_ledger_tx
         .retain(|_, tx| tx.metadata().included_height.is_none() && tx.promoted_height().is_none());
+}
+
+#[cfg(test)]
+mod ingress_proof_block_budget_tests {
+    use super::try_reserve_ingress_proof_group;
+
+    #[test]
+    fn selector_defers_whole_two_and_three_proof_transactions_at_ten() {
+        let mut used = 0;
+        let mut selected = Vec::new();
+        let mut deferred = Vec::new();
+        for group_size in [2, 3, 2, 3, 2, 3] {
+            if try_reserve_ingress_proof_group(used, group_size, 10) {
+                used += group_size;
+                selected.push(group_size);
+            } else {
+                deferred.push(group_size);
+            }
+        }
+        assert_eq!(selected, [2, 3, 2, 3]);
+        assert_eq!(deferred, [2, 3]);
+        assert_eq!(used, 10);
+    }
 }

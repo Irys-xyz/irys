@@ -24,8 +24,8 @@
 use crate::block_tree_service::ValidationResult;
 use crate::block_validation::{
     RecallRangeError, SubmitPayloadError, ValidationCancelReason, ValidationError,
-    commitment_txs_are_valid, data_txs_are_valid, poa_is_valid, shadow_transactions_are_valid,
-    submit_payload_to_reth,
+    commitment_txs_are_valid, data_txs_are_valid, poa_is_valid, recover_validated_ingress_signers,
+    shadow_transactions_are_valid, submit_payload_to_reth,
 };
 use crate::metrics;
 use crate::validation_service::ValidationServiceInner;
@@ -643,6 +643,38 @@ impl BlockValidationTask {
         };
         tracing::debug!("Using parent epoch snapshot for PoA validation");
 
+        let validated_ingress_signers = {
+            let cache_key = (
+                block.block_hash,
+                crate::block_validation::ValidatedIngressSigners::ordered_proof_ids(block),
+            );
+            let cached = crate::validation_service::cached_ingress_signers(
+                &self.service_inner.ingress_signer_cache.lock().unwrap(),
+                &cache_key,
+            );
+            match cached {
+                Some(artifact) => artifact,
+                None => match recover_validated_ingress_signers(
+                    &self.sealed_block,
+                    Arc::clone(&parent_epoch_snapshot),
+                    self.service_inner.config.clone(),
+                    Arc::clone(&self.service_inner.pool),
+                )
+                .await
+                {
+                    Ok(artifact) => {
+                        let mut cache = self.service_inner.ingress_signer_cache.lock().unwrap();
+                        crate::validation_service::store_ingress_signers(
+                            &mut cache,
+                            Arc::clone(&artifact),
+                        );
+                        artifact
+                    }
+                    Err(error) => return error.into(),
+                },
+            }
+        };
+
         // Recall range validation, under the parent snapshot's geometry: the
         // activation block E itself is still sampled under the legacy layout.
         let geometry = parent_epoch_snapshot.geometry();
@@ -841,6 +873,7 @@ impl BlockValidationTask {
         let data_txs_ema_snapshot = parent_ema_snapshot.clone();
 
         let sealed_block_for_shadow = self.sealed_block.clone();
+        let shadow_ingress_signers = Arc::clone(&validated_ingress_signers);
         let shadow_tx_captures = Arc::clone(&stage_captures);
         let shadow_tx_task = async move {
             let started = Instant::now();
@@ -961,6 +994,7 @@ impl BlockValidationTask {
                 block_index,
                 sealed_block_for_shadow.transactions(),
                 &self.service_inner.reward_curve,
+                shadow_ingress_signers,
             )
             .instrument(tracing::info_span!(
                 "shadow_tx_validation",
@@ -1117,6 +1151,7 @@ impl BlockValidationTask {
         // Data transaction fee validation. Snapshots were cloned up-front
         // alongside the shadow_tx clones (see comment above shadow_tx_task).
         let sealed_block_for_data = self.sealed_block.clone();
+        let data_ingress_signers = Arc::clone(&validated_ingress_signers);
         let data_txs_captures = Arc::clone(&stage_captures);
         let data_txs_validation_task = async move {
             let started = Instant::now();
@@ -1131,6 +1166,7 @@ impl BlockValidationTask {
                 data_txs_epoch_snapshot,
                 data_txs_ema_snapshot,
                 &self.service_inner.storage_modules_guard,
+                data_ingress_signers,
             )
             .instrument(tracing::info_span!(
                 "data_txs_validation",
@@ -1351,13 +1387,16 @@ impl BlockValidationTask {
             }
             _ => {
                 tracing::debug!("Consensus validation failed, not submitting to reth");
+                // A data-transaction failure is the authoritative cause when a
+                // malformed ingress layout also makes its derived shadow transactions
+                // disagree. Preserve that direct consensus error for diagnostics.
                 let stage_results = [
                     &recall_result,
                     &poa_result,
+                    &data_txs_result,
                     &shadow_tx_result,
                     &seeds_validation_result,
                     &commitment_ordering_result,
-                    &data_txs_result,
                 ];
                 merge_stage_results(&stage_results)
             }

@@ -279,8 +279,14 @@ async fn slow_heavy_promote_after_activation_straddle_rejected() -> eyre::Result
     );
     let proof = generate_ingress_proof(
         &genesis_signer,
-        tx.header
-            .data_commitment(&genesis_config.consensus_config().data_tree_geometry()?),
+        tx.header.id,
+        tx.header.data_tree_root,
+        tx.header.data_size,
+        0,
+        genesis_config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(tx.header.data_size)?,
         chunks.iter().map(|c| Ok(c.as_slice())),
         genesis_config.consensus_config().chain_id,
         proof_anchor,

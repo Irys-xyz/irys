@@ -98,6 +98,7 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
     let published_commitment = tx
         .header
         .data_commitment(&node.node_ctx.config.data_tree_geometry());
+    let published_tx_id = tx.header.id;
 
     // post data tx
     let resp = client
@@ -214,7 +215,7 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
     node.wait_for_chunk_cache_count(1, 10).await?;
     node.node_ctx.db.view_cache_eyre(|rtx| {
         assert!(rtx.get::<CachedDataRoots>(published_commitment)?.is_some());
-        assert!(rtx.get::<IngressProofs>(published_commitment)?.is_none());
+        assert!(rtx.get::<IngressProofs>(published_tx_id)?.is_none());
         Ok(())
     })?;
 

@@ -765,41 +765,6 @@ impl IndexMut<DataLedger> for Vec<DataTransactionLedger> {
     }
 }
 
-/// Retrieves the [`IngressProofsList`] for the given txid.
-///
-/// Checks for the correct number of proofs based on the `required_proof_count` field of the [`DataTransactionLedger`]
-pub fn get_ingress_proofs(
-    data_ledger: &DataTransactionLedger,
-    txid: &H256,
-) -> eyre::Result<IngressProofsList> {
-    let index = data_ledger
-        .tx_ids
-        .iter()
-        .position(|id| id == txid)
-        .ok_or_else(|| eyre::eyre!("Transaction {} not found in ledger", txid))?;
-
-    let proof_count = data_ledger
-        .required_proof_count
-        .ok_or_else(|| eyre::eyre!("Required proof count not set for ledger"))?
-        as usize;
-
-    let proofs_list = data_ledger
-        .proofs
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("No proofs available in ledger"))?;
-
-    let start_index = index * proof_count;
-    let end_index = start_index + proof_count;
-
-    // Check bounds
-    if end_index > proofs_list.len() {
-        eyre::bail!("Not enough proofs available for transaction");
-    }
-
-    let proofs = IngressProofsList((proofs_list[start_index..end_index]).to_vec());
-    Ok(proofs)
-}
-
 #[derive(
     Default,
     Clone,
@@ -1612,7 +1577,7 @@ impl SealedBlock {
 )]
 mod tests {
     use crate::DataTreeRoot;
-    use crate::ingress::{IngressProof, IngressProofV1};
+    use crate::ingress::{IngressProof, IngressProofV2};
     use crate::{Config, DataTransactionHeaderV1, NodeConfig, validate_path};
 
     use super::*;
@@ -1698,10 +1663,14 @@ mod tests {
             tx_ids: H256List(vec![]),
             total_chunks: 55,
             expires: None,
-            proofs: Some(IngressProofsList(vec![IngressProof::V1(IngressProofV1 {
-                proof: H256::random(),
-                signature: Default::default(), // signature is ignored by RLP & substituted with the default value
-                data_commitment: crate::DataCommitment(H256::random()),
+            proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
+                signature: IrysSignature::new(Signature::test_signature()),
+                tx_id: H256::random(),
+                data_tree_root: DataTreeRoot(H256::random()),
+                data_size: 1,
+                chunk_start: 0,
+                chunk_end: 1,
+                ingress_root: crate::IngressRoot(H256::random()),
                 chain_id: 1,
                 anchor: H256::from([10_u8; 32]),
             })])),
@@ -1751,6 +1720,9 @@ mod tests {
     fn test_irys_block_header_rlp_round_trip() {
         // setup
         let mut data = mock_header();
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        data.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
 
         // action
         let mut buffer = vec![];
@@ -1851,6 +1823,26 @@ mod tests {
 
         // assert that changing the block hash changes the validation result to invalid
         header.block_hash = H256::random();
+        assert!(!header.is_signature_valid());
+    }
+
+    #[test]
+    fn block_signature_covers_ingress_proof_signatures() {
+        let mut header = IrysBlockHeader::V1(mock_header());
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+        assert!(header.is_signature_valid());
+
+        header.data_ledgers[DataLedger::Publish]
+            .proofs
+            .as_mut()
+            .unwrap()
+            .0[0]
+            .signature = IrysSignature::default();
+
         assert!(!header.is_signature_valid());
     }
 

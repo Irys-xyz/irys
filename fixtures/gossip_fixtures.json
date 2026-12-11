@@ -714,11 +714,15 @@
   "v1_gossip_data_ingress_proof": {
     "IngressProof": {
       "anchor": "G4uuv9rGsWEX7BnBGcjttD77SQutCB6rbzdKzkzbcHve",
-      "chain_id": 1270,
-      "data_root": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
-      "proof": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
+      "chainId": 1270,
+      "chunkEnd": 2,
+      "chunkStart": 1,
+      "dataSize": 262145,
+      "dataTreeRoot": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
+      "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
       "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
-      "version": 1
+      "txId": "FsA2VFTF6cLqgv2exim91anphwHHAz3PvmdMpcroNHxX",
+      "version": 2
     }
   },
   "v1_gossip_data_transaction": {
@@ -1118,11 +1122,15 @@
   "v2_gossip_data_ingress_proof": {
     "IngressProof": {
       "anchor": "G4uuv9rGsWEX7BnBGcjttD77SQutCB6rbzdKzkzbcHve",
-      "chain_id": 1270,
-      "data_root": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
-      "proof": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
+      "chainId": 1270,
+      "chunkEnd": 2,
+      "chunkStart": 1,
+      "dataSize": 262145,
+      "dataTreeRoot": "Fw5KdYvFgue4q1HAQ264JTZax6VUr3jDVBJ1szuQ7dHE",
+      "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
       "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
-      "version": 1
+      "txId": "FsA2VFTF6cLqgv2exim91anphwHHAz3PvmdMpcroNHxX",
+      "version": 2
     }
   },
   "v2_gossip_data_transaction": {

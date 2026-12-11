@@ -4,8 +4,8 @@ use irys_reth::shadow_tx::{
     UnstakeDebit,
 };
 use irys_types::{
-    BoundedFee, CommitmentTransaction, ConsensusConfig, DataTransactionHeader, H256,
-    IngressProofsList, IrysAddress, U256, UnixTimestamp,
+    BoundedFee, CommitmentTransaction, ConsensusConfig, DataTransactionHeader,
+    DataTransactionLedger, H256, IngressProofsList, IrysAddress, U256, UnixTimestamp,
     hardfork_config::Activation,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
 };
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::block_producer::ledger_expiry::LedgerExpiryBalanceDelta;
 use crate::block_producer::{UnpledgeRefundEvent, UnstakeRefundEvent};
+use crate::ingress_proof_coverage::coverage_rewards;
 
 /// Typed error for shadow-transaction generation.
 ///
@@ -97,6 +98,8 @@ type Result<T> = std::result::Result<T, ShadowTxGenError>;
 pub struct PublishLedgerWithTxs {
     pub txs: Vec<DataTransactionHeader>,
     pub proofs: Option<IngressProofsList>,
+    pub submit_start_offsets: Vec<u64>,
+    pub recovered_signers: Vec<Vec<IrysAddress>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -350,6 +353,7 @@ impl<'a> ShadowTxGenerator<'a> {
             config,
             block_timestamp_secs,
             epoch_snapshot,
+            &publish_ledger.recovered_signers,
         )?;
         let publish_ledger_txs = if !aggregated_rewards.is_empty() {
             generator.create_publish_shadow_txs(aggregated_rewards)?
@@ -448,109 +452,146 @@ impl<'a> ShadowTxGenerator<'a> {
         config: &ConsensusConfig,
         block_timestamp_secs: UnixTimestamp,
         epoch_snapshot: &EpochSnapshot,
+        recovered_signers: &[Vec<IrysAddress>],
     ) -> Result<BTreeMap<IrysAddress, (RewardAmount, RollingHash)>> {
-        // Required ingress proofs per publish tx (N), taken at the block's own
-        // timestamp and clamped to the parent epoch's active stakes. Block
-        // production and validation size the block's proof list by this same
-        // N, so the generator must slice with it too.
-        let number_of_ingress_proofs_total = crate::block_validation::required_ingress_proofs_total(
+        if publish_ledger.submit_start_offsets.len() != publish_ledger.txs.len() {
+            return Err(ShadowTxGenError::Structural(format!(
+                "publish ledger has {} transactions but {} Submit start offsets",
+                publish_ledger.txs.len(),
+                publish_ledger.submit_start_offsets.len(),
+            )));
+        }
+
+        // Required ingress proofs per Publish tx, taken at the block's own
+        // timestamp and clamped to the parent epoch's active stakes.
+        let required_count = crate::block_validation::required_ingress_proofs_total(
             &config.hardforks,
             block_timestamp_secs,
             epoch_snapshot,
         );
-        // Fission is active for children of an epoch snapshot that has
-        // activated it. Producer and validator both pass the parent epoch
-        // snapshot, so both resolve the same state.
-        let fission = epoch_snapshot.consensus_context().fission();
         let mut rewards_map: BTreeMap<IrysAddress, (RewardAmount, RollingHash)> = BTreeMap::new();
 
-        // Get ingress proofs if available
-        let proofs = publish_ledger
-            .proofs
-            .as_ref()
-            .map(|p| &p.0[..])
-            .unwrap_or(&[]);
-
-        // Skip processing if no proofs (nothing to reward)
-        if proofs.is_empty() {
-            return Ok(BTreeMap::new());
+        // The producer and validators must interpret the flat proof list in
+        // exactly the same way because the resulting shadow transactions are
+        // consensus bytes. Construct the ledger fields owned by the block
+        // header and use the validation decoder with the same parent snapshot
+        // geometry and block-timestamp limit.
+        let publish_data_ledger = DataTransactionLedger {
+            proofs: publish_ledger.proofs.clone(),
+            required_proof_count: Some(required_count),
+            ..Default::default()
+        };
+        let geometry = config
+            .data_tree_geometry()
+            .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+        let groups = crate::block_validation::decode_publish_ingress_proof_groups(
+            &publish_data_ledger,
+            &publish_ledger.txs,
+            &geometry,
+            config
+                .hardforks
+                .max_ingress_proofs_per_tx_at(block_timestamp_secs),
+        )
+        .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+        #[cfg(test)]
+        let recovered_signers_owned;
+        #[cfg(test)]
+        let recovered_signers = if recovered_signers.is_empty() && !groups.is_empty() {
+            recovered_signers_owned = groups
+                .iter()
+                .map(|group| {
+                    group
+                        .proofs
+                        .iter()
+                        .map(|proof| {
+                            proof
+                                .recover_signer()
+                                .map_err(|error| ShadowTxGenError::Structural(error.to_string()))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            recovered_signers_owned.as_slice()
+        } else {
+            recovered_signers
+        };
+        if recovered_signers.len() != groups.len()
+            || recovered_signers
+                .iter()
+                .zip(&groups)
+                .any(|(signers, group)| signers.len() != group.proofs.len())
+        {
+            return Err(ShadowTxGenError::Structural(
+                "recovered ingress signer vector does not match proof groups".to_string(),
+            ));
         }
 
-        // Process all transactions (MUST BE SORTED)
-        for (index, tx) in publish_ledger.txs.iter().enumerate() {
-            // CRITICAL: All publish ledger txs MUST have perm_fee
-            let perm_fee = tx.perm_fee.ok_or_else(|| {
-                ShadowTxGenError::Structural(format!(
-                    "publish ledger tx missing perm_fee {}",
-                    tx.id
-                ))
-            })?;
-
-            // Calculate fee distribution using PublishFeeCharges. The reward pool is
-            // taken at this (promotion) block's timestamp. Errors here reflect
-            // peer-supplied fee values outside the valid range → structural /
-            // consensus rejection.
-            let publish_charges = config
-                .ingress_proof_reward_pool_at(block_timestamp_secs, tx.term_fee.get())
-                .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
-                .map_err(|e| ShadowTxGenError::Structural(e.to_string()))?;
-
-            // Get all the ingress proofs for the transaction. The span is
-            // sized from `number_of_ingress_proofs_total` (N), but the flat
-            // `proofs` list is peer-supplied — a short/mis-sized list is a
-            // consensus-invalid block, not a node fault. A raw slice would
-            // panic on out-of-bounds input, letting one crafted block crash
-            // every honest validator; classify as `Structural` instead.
-            // Compute the slice bounds with checked arithmetic. Overflow is
-            // unreachable for a valid block (index and N are bounded), so classify
-            // it as Structural.
-            let n = usize::from(number_of_ingress_proofs_total);
-            let (start_index, end_index) = index
-                .checked_mul(n)
-                .and_then(|start| Some((start, start.checked_add(n)?)))
-                .ok_or_else(|| {
+        for (group, signers) in groups.iter().zip(recovered_signers) {
+            // Credit assumes a group that passed the group-order rules (sorted,
+            // no overlap per signer, per-signer cap). Block validation and the
+            // producer's selection both run that check before this point.
+            {
+                let tx_index = group.tx_index;
+                let tx = &publish_ledger.txs[tx_index];
+                let perm_fee = tx.perm_fee.ok_or_else(|| {
                     ShadowTxGenError::Structural(format!(
-                        "publish ledger tx {} ingress-proof slice offset overflowed for N={}",
-                        tx.id, number_of_ingress_proofs_total,
+                        "publish ledger tx missing perm_fee {}",
+                        tx.id
                     ))
                 })?;
-            let ingress_proofs = proofs.get(start_index..end_index).ok_or_else(|| {
-                ShadowTxGenError::Structural(format!(
-                    "publish ledger tx {} expects {} ingress proofs at offset {}, but the \
-                     proofs list has length {}",
-                    tx.id,
-                    number_of_ingress_proofs_total,
-                    start_index,
-                    proofs.len(),
-                ))
-            })?;
+                let publish_charges = config
+                    .ingress_proof_reward_pool_at(block_timestamp_secs, tx.term_fee.get())
+                    .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
+                    .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+                let credited_bytes = crate::block_validation::credit_ingress_proof_tx(
+                    config,
+                    block_timestamp_secs,
+                    epoch_snapshot,
+                    required_count,
+                    tx,
+                    publish_ledger.submit_start_offsets[tx_index],
+                    group,
+                    signers,
+                )
+                .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+                let amounts = coverage_rewards(
+                    &credited_bytes,
+                    usize::from(required_count),
+                    tx.data_size,
+                    publish_charges.ingress_proof_reward,
+                )
+                .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+                let signer_amounts = signers
+                    .iter()
+                    .copied()
+                    .zip(credited_bytes)
+                    .zip(amounts)
+                    .filter_map(|((signer, credited_bytes), amount)| {
+                        (credited_bytes > 0).then_some((signer, amount))
+                    })
+                    .collect::<Vec<_>>();
+                let fee_charges = publish_charges
+                    .ingress_proof_rewards(&signer_amounts)
+                    .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
 
-            // Get fee charges for all ingress proofs
-            let fee_charges = publish_charges
-                .ingress_proof_rewards(ingress_proofs)
-                .map_err(|e| ShadowTxGenError::Structural(e.to_string()))?;
+                let mut reward_addresses_hashed_for_tx = BTreeSet::new();
 
-            let mut reward_addresses_hashed_for_tx = BTreeSet::new();
-
-            // Aggregate rewards by address and update rolling hash
-            for charge in fee_charges {
-                // Resolve to reward_address (falls back to miner address if no stake entry)
-                let reward_addr = epoch_snapshot.resolve_reward_address(charge.address);
-
-                let entry = rewards_map
-                    .entry(reward_addr)
-                    .or_insert((RewardAmount::zero(), RollingHash::zero()));
-                entry.0.checked_add_assign(charge.amount)?; // Add to total amount
-                // XOR the rolling hash with the transaction ID. Before Fission
-                // every charge does this, so an even number of charges to one
-                // reward address for one tx cancels the tx id. From Fission
-                // the tx id goes in once per (reward address, tx).
-                let add_tx_id_to_hash = match fission {
-                    Activation::Active(_) => reward_addresses_hashed_for_tx.insert(reward_addr),
-                    Activation::Inactive => true,
-                };
-                if add_tx_id_to_hash {
-                    entry.1.xor_assign(U256::from_be_bytes(tx.id.0));
+                // Aggregate rewards by address and update rolling hash. Each
+                // charge is one proof credited for this tx.
+                for charge in fee_charges {
+                    // Resolve to reward_address (falls back to miner address if no stake entry)
+                    let reward_addr = epoch_snapshot.resolve_reward_address(charge.address);
+                    let entry = rewards_map
+                        .entry(reward_addr)
+                        .or_insert((RewardAmount::zero(), RollingHash::zero()));
+                    entry.0.checked_add_assign(charge.amount)?;
+                    // XOR the tx id into the rolling hash once per (reward
+                    // address, tx). One signer can hold several credited range
+                    // proofs for one tx, and several signers can share a reward
+                    // address; a per-charge XOR would cancel the tx id.
+                    if reward_addresses_hashed_for_tx.insert(reward_addr) {
+                        entry.1.xor_assign(U256::from_be_bytes(tx.id.0));
+                    }
                 }
             }
         }
@@ -1071,7 +1112,10 @@ impl RollingHash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::ingress::IngressProofV1;
+    use crate::ingress_proof_coverage::{
+        IngressProofGroup, check_group_order, ingress_proof_credit_order_key,
+    };
+    use irys_types::ingress::IngressProofV2;
     use irys_types::{BlockHash, CommitmentStatus, CommitmentTransactionV2, CommitmentTypeV1};
     use irys_types::{
         ConsensusConfig, H256, IrysSignature, Signature, ingress::IngressProof, irys::IrysSigner,
@@ -1151,7 +1195,15 @@ mod tests {
         term_fee: U256,
         perm_fee: Option<U256>,
     ) -> DataTransactionHeader {
-        let data = vec![0_u8; 1024];
+        create_data_tx_header_with_data(signer, term_fee, perm_fee, vec![0_u8; 32])
+    }
+
+    fn create_data_tx_header_with_data(
+        signer: &IrysSigner,
+        term_fee: U256,
+        perm_fee: Option<U256>,
+        data: Vec<u8>,
+    ) -> DataTransactionHeader {
         let anchor = H256::from([9_u8; 32]);
 
         // Always create with perm_fee for publish ledger (ledger_id = 0)
@@ -1182,13 +1234,19 @@ mod tests {
 
     fn create_test_ingress_proof(
         signer: &IrysSigner,
-        data_root: H256,
+        tx: &DataTransactionHeader,
+        chunk_start: u32,
+        chunk_end: u32,
         anchor: BlockHash,
     ) -> IngressProof {
-        let mut proof = IngressProof::V1(IngressProofV1 {
+        let mut proof = IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
-            data_commitment: irys_types::DataCommitment(data_root),
-            proof: H256::from([12_u8; 32]),
+            tx_id: tx.id,
+            data_tree_root: tx.data_tree_root,
+            data_size: tx.data_size,
+            chunk_start,
+            chunk_end,
+            ingress_root: irys_types::IngressRoot(H256::from([12_u8; 32])),
             chain_id: 1_u64,
             anchor,
         });
@@ -1210,6 +1268,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
 
         let solution_hash = H256::zero();
@@ -1377,6 +1437,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
         let solution_hash = H256::zero();
         let empty_fees = LedgerExpiryBalanceDelta {
@@ -1471,6 +1533,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
 
         // Create expected shadow transactions for all commitment types
@@ -1586,6 +1650,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
 
         // Calculate expected values
@@ -1714,9 +1780,13 @@ mod tests {
                 txs: submit_txs.clone(),
                 proofs: Some(IngressProofsList(vec![create_test_ingress_proof(
                     &proof_signer,
-                    H256::from([10_u8; 32]),
+                    &publish_tx,
+                    0,
+                    1,
                     H256::from([14_u8; 32]),
                 )])),
+                submit_start_offsets: vec![0],
+                recovered_signers: Vec::new(),
             }
         } else {
             PublishLedgerWithTxs::default()
@@ -1826,7 +1896,9 @@ mod tests {
             .map(|i| {
                 create_test_ingress_proof(
                     &IrysSigner::random_signer(&config),
-                    H256::from([10 + i; 32]),
+                    &publish_tx,
+                    0,
+                    1,
                     H256::from([14 + i; 32]),
                 )
             })
@@ -1834,6 +1906,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
             proofs: Some(IngressProofsList(proofs)),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
         };
 
         let block_height = 101;
@@ -1841,7 +1915,7 @@ mod tests {
         let reward_amount = U256::from(5000);
         let initial_treasury = U256::from(20_000_000);
         let solution_hash = H256::zero();
-        let epoch_snapshot = test_epoch_snapshot();
+        let epoch_snapshot = with_bystander_stakes(test_epoch_snapshot(), 3);
         let no_expiry = LedgerExpiryBalanceDelta::default();
         let mut generator = ShadowTxGenerator::new(
             &block_height,
@@ -1881,23 +1955,26 @@ mod tests {
     }
 
     #[test]
-    fn test_publish_tx_with_reward_address_redirection() {
+    fn publish_reward_redirection_aggregates_disjoint_proofs_per_signer() {
         let mut config = ConsensusConfig::testing();
-        // Use custom hardfork params with 4 proofs for this test
-        config.hardforks.frontier.number_of_ingress_proofs_total = 4;
+        config.hardforks.frontier.number_of_ingress_proofs_total = 3;
         let block_timestamp_secs = UnixTimestamp::from_secs(0);
 
         // Calculate proper fees for publish transaction
         let term_fee = U256::from(30000);
-        // We need to account for 4 proofs now
         let ingress_reward_per_proof =
             (term_fee * config.immediate_tx_inclusion_reward_percent.amount) / U256::from(10000);
-        let total_ingress_reward = ingress_reward_per_proof * U256::from(4); // 4 proofs total
+        let total_ingress_reward = ingress_reward_per_proof * U256::from(3);
         let perm_fee = U256::from(1000000) + total_ingress_reward;
 
         // Create transaction signer
         let tx_signer = IrysSigner::random_signer(&config);
-        let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
+        let publish_tx = create_data_tx_header_with_data(
+            &tx_signer,
+            term_fee,
+            Some(perm_fee),
+            vec![0_u8; usize::try_from(config.chunk_size * 2).unwrap()],
+        );
         let submit_txs = vec![publish_tx.clone()];
 
         // Create three different proof signers
@@ -1906,28 +1983,66 @@ mod tests {
         let proof_signer3 = IrysSigner::random_signer(&config);
 
         // Create 4 proofs - signer2 has 2 proofs to test aggregation
-        let proofs = vec![
-            create_test_ingress_proof(
-                &proof_signer1,
-                H256::from([10_u8; 32]),
-                H256::from([14_u8; 32]),
+        let mut signed_proofs = vec![
+            (
+                create_test_ingress_proof(
+                    &proof_signer1,
+                    &publish_tx,
+                    0,
+                    2,
+                    H256::from([14_u8; 32]),
+                ),
+                proof_signer1.address(),
             ),
-            create_test_ingress_proof(
-                &proof_signer2,
-                H256::from([11_u8; 32]),
-                H256::from([15_u8; 32]),
+            (
+                create_test_ingress_proof(
+                    &proof_signer2,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([15_u8; 32]),
+                ),
+                proof_signer2.address(),
             ),
-            create_test_ingress_proof(
-                &proof_signer3,
-                H256::from([12_u8; 32]),
-                H256::from([16_u8; 32]),
+            (
+                create_test_ingress_proof(
+                    &proof_signer3,
+                    &publish_tx,
+                    0,
+                    2,
+                    H256::from([16_u8; 32]),
+                ),
+                proof_signer3.address(),
             ),
-            create_test_ingress_proof(
-                &proof_signer2,
-                H256::from([13_u8; 32]),
-                H256::from([17_u8; 32]),
-            ), // Extra proof for signer2
+            (
+                create_test_ingress_proof(
+                    &proof_signer2,
+                    &publish_tx,
+                    1,
+                    2,
+                    H256::from([17_u8; 32]),
+                ),
+                proof_signer2.address(),
+            ),
         ];
+        signed_proofs.sort_by_key(|(proof, signer)| (proof.chunk_start, *signer));
+        let (proofs, proof_signers): (Vec<_>, Vec<_>) = signed_proofs.into_iter().unzip();
+        check_group_order(
+            0,
+            &IngressProofGroup {
+                tx_id: publish_tx.id,
+                tx_index: 0,
+                data_tree_root: publish_tx.data_tree_root,
+                data_size: publish_tx.data_size,
+                proofs: &proofs,
+            },
+            &proof_signers,
+            config
+                .hardforks
+                .max_ingress_proofs_per_signer_per_tx_at(block_timestamp_secs)
+                .into(),
+        )
+        .expect("the reward fixture must be a valid production proof group");
 
         let block_height = 101;
         let reward_address = IrysAddress::from([20_u8; 20]);
@@ -1936,12 +2051,13 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: submit_txs.clone(),
             proofs: Some(IngressProofsList(proofs)),
+            submit_start_offsets: vec![0],
+            recovered_signers: vec![proof_signers.clone()],
         };
 
         // Calculate expected values
         let term_charges = TermFeeCharges::new(term_fee.into(), &config).unwrap();
 
-        // Since perm_fee was calculated with 4 proofs in mind
         let publish_charges = PublishFeeCharges::new(
             perm_fee.into(),
             config
@@ -1949,18 +2065,6 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-
-        // Calculate individual ingress rewards (4 proofs total)
-        let base_reward_per_proof = publish_charges.ingress_proof_reward / U256::from(4);
-        let remainder = publish_charges.ingress_proof_reward % U256::from(4);
-
-        // Calculate aggregated rewards per signer
-        // signer1: 1 proof = base_reward + remainder (first proof gets remainder)
-        // signer2: 2 proofs = base_reward * 2
-        // signer3: 1 proof = base_reward
-        let signer1_reward = base_reward_per_proof + remainder;
-        let signer2_reward = base_reward_per_proof * U256::from(2);
-        let signer3_reward = base_reward_per_proof;
 
         // Key difference: Create separate reward addresses for signers 1 and 2
         let reward_dest1 = IrysAddress::random(); // Different from signer1
@@ -1984,12 +2088,42 @@ mod tests {
         // - signer3's reward → proof_signer3.address()
 
         // Sort by reward destination address for deterministic ordering
-        let mut signer_rewards = [
-            (reward_dest1, signer1_reward),
-            (reward_dest2, signer2_reward),
-            (proof_signer3.address(), signer3_reward),
-        ];
-        signer_rewards.sort_by_key(|(addr, _)| *addr);
+        let reward_destinations = BTreeMap::from([
+            (proof_signer1.address(), reward_dest1),
+            (proof_signer2.address(), reward_dest2),
+            (proof_signer3.address(), proof_signer3.address()),
+        ]);
+        let mut signer_rewards = BTreeMap::<IrysAddress, U256>::new();
+        let credited_bytes = proof_signers
+            .iter()
+            .map(|signer| {
+                if *signer == proof_signer2.address() {
+                    config.chunk_size
+                } else {
+                    publish_tx.data_size
+                }
+            })
+            .collect::<Vec<_>>();
+        let denominator = U256::from(3 * publish_tx.data_size);
+        let mut proof_rewards = credited_bytes
+            .iter()
+            .map(|credited| {
+                publish_charges.ingress_proof_reward * U256::from(*credited) / denominator
+            })
+            .collect::<Vec<_>>();
+        let allocated = proof_rewards
+            .iter()
+            .copied()
+            .fold(U256::zero(), |sum, reward| sum + reward);
+        proof_rewards[0] += publish_charges.ingress_proof_reward - allocated;
+        for (signer, reward) in proof_signers.iter().zip(proof_rewards) {
+            *signer_rewards.entry(*signer).or_default() += reward;
+        }
+        let mut signer_rewards = signer_rewards
+            .into_iter()
+            .map(|(signer, reward)| (reward_destinations[&signer], reward))
+            .collect::<Vec<_>>();
+        signer_rewards.sort_by_key(|(address, _)| *address);
 
         // Create expected shadow transactions directly
         let expected_shadow_txs: Vec<ShadowMetadata> = vec![
@@ -2126,6 +2260,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
 
         // Create expected shadow transactions (sorted by miner address)
@@ -2232,6 +2368,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
 
         // Create expected shadow transactions
@@ -2318,6 +2456,8 @@ mod tests {
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![],
             proofs: None,
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
         };
 
         // Only expect block reward
@@ -2408,15 +2548,14 @@ mod tests {
         let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
 
         let proof_signer = IrysSigner::random_signer(&config);
-        let proof = create_test_ingress_proof(
-            &proof_signer,
-            H256::from([21_u8; 32]),
-            H256::from([22_u8; 32]),
-        );
+        let proof =
+            create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([22_u8; 32]));
 
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
             proofs: Some(IngressProofsList(vec![proof])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
         };
 
         // Snapshot-derived expired-ledger miner reward that drains the
@@ -2531,15 +2670,14 @@ mod tests {
         let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
 
         let proof_signer = IrysSigner::random_signer(&config);
-        let proof = create_test_ingress_proof(
-            &proof_signer,
-            H256::from([21_u8; 32]),
-            H256::from([22_u8; 32]),
-        );
+        let proof =
+            create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([22_u8; 32]));
 
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
             proofs: Some(IngressProofsList(vec![proof])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
         };
 
         // Initial treasury is below the ingress reward. No expired-ledger
@@ -2601,13 +2739,653 @@ mod tests {
         );
     }
 
-    /// Remote-panic DoS regression: a peer block whose flat ingress-proof
-    /// list is shorter than `publish_txs.len() * number_of_ingress_proofs_total`
+    #[test]
+    fn range_proofs_are_paid_by_credited_bytes() {
+        let mut config = ConsensusConfig::testing();
+        config.chunk_size = 16;
+        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let perm_fee = U256::from(10_000_000_u64);
+        let mut publish_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(perm_fee),
+        );
+        publish_tx.id = H256::from([1_u8; 32]);
+        publish_tx.data_size = 24;
+        assert_ne!(publish_tx.id, H256::zero());
+
+        let first_signer = IrysSigner::random_signer(&config);
+        let second_signer = IrysSigner::random_signer(&config);
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![publish_tx.clone()],
+            proofs: Some(IngressProofsList(vec![
+                create_test_ingress_proof(
+                    &first_signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([41_u8; 32]),
+                ),
+                create_test_ingress_proof(
+                    &second_signer,
+                    &publish_tx,
+                    1,
+                    2,
+                    H256::from([42_u8; 32]),
+                ),
+            ])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
+        };
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &test_epoch_snapshot(),
+            &publish_ledger.recovered_signers,
+        )
+        .expect("range proofs form one complete copy");
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        let second_reward = pool * U256::from(8) / U256::from(24);
+        assert_eq!(
+            rewards
+                .get(&first_signer.address())
+                .expect("first proof reward")
+                .0
+                .into_inner(),
+            pool - second_reward,
+        );
+        assert_eq!(
+            rewards
+                .get(&second_signer.address())
+                .expect("second proof reward")
+                .0
+                .into_inner(),
+            second_reward,
+        );
+    }
+
+    #[test]
+    fn ingress_rewards_follow_each_submit_placement_and_assignee() {
+        let mut node_config = irys_types::NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.chunk_size = 32;
+        consensus.num_chunks_in_partition = 2;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        consensus
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 1;
+        let snapshot_config = irys_types::Config::new_with_random_peer_id(node_config);
+        let config = snapshot_config.consensus.clone();
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let mut first_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        first_tx.id = H256::repeat_byte(71);
+        first_tx.data_size = 64;
+        let mut second_tx = first_tx.clone();
+        second_tx.id = H256::repeat_byte(72);
+
+        let first_assignee = IrysSigner::random_signer(&config);
+        let second_assignee = IrysSigner::random_signer(&config);
+        let proofs = vec![
+            create_test_ingress_proof(&first_assignee, &first_tx, 0, 2, H256::repeat_byte(73)),
+            create_test_ingress_proof(&first_assignee, &second_tx, 0, 1, H256::repeat_byte(74)),
+            create_test_ingress_proof(&second_assignee, &second_tx, 1, 2, H256::repeat_byte(75)),
+        ];
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![first_tx.clone(), second_tx.clone()],
+            proofs: Some(IngressProofsList(proofs)),
+            // The first placement touches slot 0 only; the second touches slots 0 and 1.
+            submit_start_offsets: vec![0, 1],
+            recovered_signers: vec![
+                vec![first_assignee.address()],
+                vec![first_assignee.address(), second_assignee.address()],
+            ],
+        };
+
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_assignee.address(), first_assignee.address()),
+            (second_assignee.address(), second_assignee.address()),
+        ]);
+        epoch_snapshot.config = snapshot_config;
+        for (slot_index, miner_address) in [
+            (0, first_assignee.address()),
+            (1, second_assignee.address()),
+        ] {
+            let assignment = irys_types::partition::PartitionAssignment {
+                partition_hash: H256::random(),
+                miner_address,
+                ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                slot_index: Some(slot_index),
+            };
+            epoch_snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &publish_ledger.recovered_signers,
+        )
+        .expect("placement-specific assignees cover both transactions");
+        let first = rewards
+            .get(&first_assignee.address())
+            .expect("slot-zero assignee is credited for both placements");
+        let second = rewards
+            .get(&second_assignee.address())
+            .expect("slot-one assignee is credited only for the crossing placement");
+        assert_eq!(
+            first.1.0,
+            U256::from_be_bytes(first_tx.id.0) ^ U256::from_be_bytes(second_tx.id.0)
+        );
+        assert_eq!(second.1.0, U256::from_be_bytes(second_tx.id.0));
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        assert_eq!(
+            first.0.into_inner() + second.0.into_inner(),
+            pool * U256::from(2)
+        );
+        assert!(first.0.into_inner() > second.0.into_inner());
+
+        let mut invalid_signatures = publish_ledger;
+        for proof in invalid_signatures
+            .proofs
+            .as_mut()
+            .expect("fixture proofs")
+            .0
+            .iter_mut()
+        {
+            proof.signature = Default::default();
+        }
+        let from_artifact = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &invalid_signatures,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &invalid_signatures.recovered_signers,
+        )
+        .expect("shadow generation consumes recovered signer artifacts");
+        let reward_values = |values: &BTreeMap<IrysAddress, (RewardAmount, RollingHash)>| {
+            values
+                .iter()
+                .map(|(address, (amount, hash))| (*address, amount.into_inner(), hash.0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reward_values(&from_artifact), reward_values(&rewards));
+    }
+
+    /// A signer paid by two proofs for one tx puts the tx id into its rolling
+    /// hash once, with or without Fission.
+    #[rstest::rstest]
+    #[case::before_fission(false)]
+    #[case::fission_active(true)]
+    fn two_proofs_of_one_signer_hash_the_tx_once(#[case] fission_active: bool) {
+        let mut config = ConsensusConfig::testing();
+        config.chunk_size = 16;
+        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let mut publish_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        publish_tx.id = H256::from([2_u8; 32]);
+        publish_tx.data_size = 32;
+        assert_ne!(publish_tx.id, H256::zero());
+
+        let proof_signer = IrysSigner::random_signer(&config);
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![publish_tx.clone()],
+            proofs: Some(IngressProofsList(vec![
+                create_test_ingress_proof(
+                    &proof_signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([43_u8; 32]),
+                ),
+                create_test_ingress_proof(
+                    &proof_signer,
+                    &publish_tx,
+                    1,
+                    2,
+                    H256::from([44_u8; 32]),
+                ),
+            ])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
+        };
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[(
+            proof_signer.address(),
+            proof_signer.address(),
+        )]);
+        if fission_active {
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+        }
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &publish_ledger.recovered_signers,
+        )
+        .expect("two ranges cover the transaction");
+        let (reward, rolling_hash) = rewards
+            .get(&proof_signer.address())
+            .expect("proof signer reward");
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        assert_eq!(reward.into_inner(), pool);
+        assert_eq!(rolling_hash.0, U256::from_be_bytes(publish_tx.id.0));
+    }
+
+    #[test]
+    fn rewards_follow_credit_not_list_order() {
+        let mut config = ConsensusConfig::testing();
+        config.hardforks.frontier.number_of_ingress_proofs_total = 2;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let mut publish_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        publish_tx.id = H256::from([61_u8; 32]);
+
+        let mut proof_signers = (0..3)
+            .map(|_| IrysSigner::random_signer(&config))
+            .collect::<Vec<_>>();
+        proof_signers.sort_unstable_by_key(IrysSigner::address);
+        let proofs = proof_signers
+            .iter()
+            .enumerate()
+            .map(|(index, signer)| {
+                create_test_ingress_proof(
+                    signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([62 + u8::try_from(index).unwrap(); 32]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![publish_tx.clone()],
+            proofs: Some(IngressProofsList(proofs)),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
+        };
+        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(
+            &proof_signers
+                .iter()
+                .map(|signer| (signer.address(), signer.address()))
+                .collect::<Vec<_>>(),
+        );
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &publish_ledger.recovered_signers,
+        )
+        .expect("one group with extra coverage is valid");
+        let mut credit_order = (0..proof_signers.len()).collect::<Vec<_>>();
+        credit_order.sort_unstable_by_key(|&index| {
+            ingress_proof_credit_order_key(proof_signers[index].address(), publish_tx.id)
+        });
+        let uncredited = proof_signers[credit_order[2]].address();
+        assert!(!rewards.contains_key(&uncredited));
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        assert_eq!(
+            rewards
+                .values()
+                .map(|(amount, _)| amount.into_inner())
+                .fold(U256::zero(), |sum, amount| sum + amount),
+            pool
+        );
+    }
+
+    #[test]
+    fn missing_offsets_is_structural_error() {
+        let mut config = ConsensusConfig::testing();
+        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let publish_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            U256::from(100_000_u64),
+            Some(U256::from(10_000_000_u64)),
+        );
+        let proof_signer = IrysSigner::random_signer(&config);
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![publish_tx.clone()],
+            proofs: Some(IngressProofsList(vec![create_test_ingress_proof(
+                &proof_signer,
+                &publish_tx,
+                0,
+                1,
+                H256::from([65_u8; 32]),
+            )])),
+            submit_start_offsets: vec![],
+            recovered_signers: Vec::new(),
+        };
+
+        let error = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &test_epoch_snapshot(),
+            &publish_ledger.recovered_signers,
+        )
+        .expect_err("a missing Submit offset must be rejected");
+        assert!(matches!(error, ShadowTxGenError::Structural(_)));
+    }
+
+    #[test]
+    fn zero_amount_credited_proof_still_participates() {
+        let mut config = ConsensusConfig::testing();
+        config.chunk_size = 16;
+        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(20_u64);
+        let mut publish_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        publish_tx.id = H256::from([66_u8; 32]);
+        publish_tx.data_size = 32;
+        let first_signer = IrysSigner::random_signer(&config);
+        let second_signer = IrysSigner::random_signer(&config);
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![publish_tx.clone()],
+            proofs: Some(IngressProofsList(vec![
+                create_test_ingress_proof(
+                    &first_signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([67_u8; 32]),
+                ),
+                create_test_ingress_proof(
+                    &second_signer,
+                    &publish_tx,
+                    1,
+                    2,
+                    H256::from([68_u8; 32]),
+                ),
+            ])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
+        };
+        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_signer.address(), first_signer.address()),
+            (second_signer.address(), second_signer.address()),
+        ]);
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &publish_ledger.recovered_signers,
+        )
+        .expect("both credited proofs participate");
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        assert_eq!(pool, U256::one());
+        assert_eq!(rewards.len(), 2);
+        assert!(
+            rewards
+                .values()
+                .any(|(amount, _)| amount.into_inner().is_zero())
+        );
+        for (_, rolling_hash) in rewards.values() {
+            assert_eq!(rolling_hash.0, U256::from_be_bytes(publish_tx.id.0));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fission_inactive(false)]
+    #[case::fission_active(true)]
+    fn two_signers_with_one_reward_address_hash_the_tx_once(#[case] fission_active: bool) {
+        let mut config = ConsensusConfig::testing();
+        config.hardforks.frontier.number_of_ingress_proofs_total = 2;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let mut publish_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        publish_tx.id = H256::from([3_u8; 32]);
+        assert_ne!(publish_tx.id, H256::zero());
+
+        let first_signer = IrysSigner::random_signer(&config);
+        let second_signer = IrysSigner::random_signer(&config);
+        let reward_address = IrysAddress::random();
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![publish_tx.clone()],
+            proofs: Some(IngressProofsList(vec![
+                create_test_ingress_proof(
+                    &first_signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([45_u8; 32]),
+                ),
+                create_test_ingress_proof(
+                    &second_signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([46_u8; 32]),
+                ),
+            ])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
+        };
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_signer.address(), reward_address),
+            (second_signer.address(), reward_address),
+        ]);
+        if fission_active {
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+        }
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &publish_ledger.recovered_signers,
+        )
+        .expect("two whole-tx copies decode");
+        let (reward, rolling_hash) = rewards.get(&reward_address).expect("redirected reward");
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        let reward_per_proof = pool / U256::from(2);
+        let first_proof_reward = reward_per_proof + pool % U256::from(2);
+        assert_eq!(reward.into_inner(), first_proof_reward + reward_per_proof);
+        assert_eq!(rolling_hash.0, U256::from_be_bytes(publish_tx.id.0));
+    }
+
+    #[test]
+    fn one_group_per_tx_pays_from_each_tx_pool() {
+        let mut config = ConsensusConfig::testing();
+        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let term_fee = U256::from(100_000_u64);
+        let mut first_tx = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            term_fee,
+            Some(U256::from(10_000_000_u64)),
+        );
+        first_tx.id = H256::from([4_u8; 32]);
+        let mut second_tx = first_tx.clone();
+        second_tx.id = H256::from([5_u8; 32]);
+        assert_ne!(first_tx.id, H256::zero());
+        assert_ne!(second_tx.id, H256::zero());
+        assert_eq!(first_tx.data_tree_root, second_tx.data_tree_root);
+        assert_eq!(first_tx.data_size, second_tx.data_size);
+
+        let proof_signer = IrysSigner::random_signer(&config);
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![first_tx.clone(), second_tx.clone()],
+            proofs: Some(IngressProofsList(vec![
+                create_test_ingress_proof(&proof_signer, &first_tx, 0, 1, H256::from([47_u8; 32])),
+                create_test_ingress_proof(&proof_signer, &second_tx, 0, 1, H256::from([47_u8; 32])),
+            ])),
+            submit_start_offsets: vec![0, 0],
+            recovered_signers: Vec::new(),
+        };
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &test_epoch_snapshot(),
+            &publish_ledger.recovered_signers,
+        )
+        .expect("each transaction has a proof group");
+        let (reward, rolling_hash) = rewards
+            .get(&proof_signer.address())
+            .expect("proof signer reward");
+        let pool = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+            .expect("reward pool");
+        assert_eq!(reward.into_inner(), pool * U256::from(2));
+        assert_eq!(
+            rolling_hash.0,
+            U256::from_be_bytes(first_tx.id.0) ^ U256::from_be_bytes(second_tx.id.0),
+        );
+    }
+
+    #[test]
+    fn interleaved_commitments_reward() {
+        let mut config = ConsensusConfig::testing();
+        config.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        let block_timestamp_secs = UnixTimestamp::from_secs(0);
+        let terms = [100_000_u64, 200_000, 300_000, 400_000].map(U256::from);
+
+        let mut first_a = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            terms[0],
+            Some(U256::from(10_000_000_u64)),
+        );
+        let mut second_a = first_a.clone();
+        second_a.term_fee = terms[2].into();
+        let mut b = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            terms[1],
+            Some(U256::from(10_000_000_u64)),
+        );
+        let mut c = create_data_tx_header(
+            &IrysSigner::random_signer(&config),
+            terms[3],
+            Some(U256::from(10_000_000_u64)),
+        );
+        b.data_tree_root = irys_types::DataTreeRoot(H256::from([81_u8; 32]));
+        c.data_tree_root = irys_types::DataTreeRoot(H256::from([82_u8; 32]));
+        assert_ne!(first_a.data_tree_root, b.data_tree_root);
+        assert_ne!(first_a.data_tree_root, c.data_tree_root);
+        assert_ne!(b.data_tree_root, c.data_tree_root);
+
+        let mut a_signers = [
+            IrysSigner::random_signer(&config),
+            IrysSigner::random_signer(&config),
+        ];
+        a_signers.sort_unstable_by_key(IrysSigner::address);
+        let mut ids_by_winner = [None, None];
+        for byte in 1_u8..=u8::MAX {
+            let tx_id = H256::from([byte; 32]);
+            let winner = usize::from(
+                ingress_proof_credit_order_key(a_signers[1].address(), tx_id)
+                    < ingress_proof_credit_order_key(a_signers[0].address(), tx_id),
+            );
+            ids_by_winner[winner].get_or_insert(tx_id);
+            if ids_by_winner.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        first_a.id = ids_by_winner[0].expect("a tx id must credit the first signer");
+        second_a.id = ids_by_winner[1].expect("a tx id must credit the second signer");
+        b.id = H256::from([251_u8; 32]);
+        c.id = H256::from([252_u8; 32]);
+
+        let b_signer = IrysSigner::random_signer(&config);
+        let c_signer = IrysSigner::random_signer(&config);
+        let proofs = vec![
+            create_test_ingress_proof(&a_signers[0], &first_a, 0, 1, H256::from([71_u8; 32])),
+            create_test_ingress_proof(&b_signer, &b, 0, 1, H256::from([73_u8; 32])),
+            create_test_ingress_proof(&a_signers[1], &second_a, 0, 1, H256::from([72_u8; 32])),
+            create_test_ingress_proof(&c_signer, &c, 0, 1, H256::from([74_u8; 32])),
+        ];
+        let publish_ledger = PublishLedgerWithTxs {
+            txs: vec![first_a.clone(), b.clone(), second_a.clone(), c.clone()],
+            proofs: Some(IngressProofsList(proofs)),
+            submit_start_offsets: vec![0, 0, 0, 0],
+            recovered_signers: Vec::new(),
+        };
+        let epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (a_signers[0].address(), a_signers[0].address()),
+            (a_signers[1].address(), a_signers[1].address()),
+            (b_signer.address(), b_signer.address()),
+            (c_signer.address(), c_signer.address()),
+        ]);
+
+        let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
+            &publish_ledger,
+            &config,
+            block_timestamp_secs,
+            &epoch_snapshot,
+            &publish_ledger.recovered_signers,
+        )
+        .expect("interleaved commitments decode as four transaction groups");
+        let pools = terms.map(|term_fee| {
+            config
+                .ingress_proof_reward_pool_at(block_timestamp_secs, term_fee)
+                .expect("reward pool")
+        });
+        for (address, pool, tx_id) in [
+            (a_signers[0].address(), pools[0], first_a.id),
+            (b_signer.address(), pools[1], b.id),
+            (a_signers[1].address(), pools[2], second_a.id),
+            (c_signer.address(), pools[3], c.id),
+        ] {
+            let (amount, rolling_hash) = rewards.get(&address).expect("credited proof reward");
+            assert_eq!(amount.into_inner(), pool);
+            assert_eq!(rolling_hash.0, U256::from_be_bytes(tx_id.0));
+        }
+    }
+
+    /// Remote-panic DoS regression: a peer block whose ingress-proof group
+    /// contains fewer covering proofs than the stake-clamped required total
     /// must surface as a peer-attributable `Structural` consensus rejection —
-    /// NEVER an out-of-bounds slice panic. The generator slices the flat
-    /// proofs list by `N` (`number_of_ingress_proofs_total`, at the block
-    /// timestamp); a short list is fully peer-controlled input, so panicking
-    /// on it would let one crafted block crash every honest validator.
+    /// never a panic. The decoder walks the peer-controlled flat proof list,
+    /// so a missing copy must remain an ordinary consensus error.
     #[test]
     fn publish_ingress_short_proof_list_is_structural_not_panic() {
         let mut config = ConsensusConfig::testing();
@@ -2624,16 +3402,15 @@ mod tests {
         let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
 
         let proof_signer = IrysSigner::random_signer(&config);
-        let proof = create_test_ingress_proof(
-            &proof_signer,
-            H256::from([21_u8; 32]),
-            H256::from([22_u8; 32]),
-        );
+        let proof =
+            create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([22_u8; 32]));
 
         // One tx, one proof — needs 3, has 1.
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
             proofs: Some(IngressProofsList(vec![proof])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
         };
 
         let initial_treasury = U256::from(100_000_000_u64);
@@ -2649,8 +3426,8 @@ mod tests {
         // Three stakes, so N stays 3 and one proof is short.
         let epoch_snapshot = with_bystander_stakes(test_epoch_snapshot(), 3);
 
-        // `accumulate_ingress_rewards_for_init` runs inside `new`, so the OOB
-        // slice would panic here on pre-fix code. Post-fix it is a clean Err.
+        // `accumulate_ingress_rewards_for_init` runs inside `new`, so coverage
+        // validation must return a clean error here.
         let result = ShadowTxGenerator::new(
             &block_height,
             &reward_address,
@@ -2680,17 +3457,16 @@ mod tests {
             "short ingress-proof list must classify as Structural (peer-attributable \
              consensus rejection) — a panic here is a network-wide DoS; got: {err:?}",
         );
-        // Pin the failure to the ingress-proof slice specifically, so a future
-        // earlier `Structural` (e.g. from `PublishFeeCharges::new`) can't silently
-        // shadow this coverage and let the OOB slice regress unnoticed.
+        // Pin the failure to coverage validation so a future earlier `Structural`
+        // cannot silently shadow this coverage.
         assert!(
-            err.to_string().contains("ingress proofs at offset"),
-            "Structural error must originate at the ingress-proof slice; got: {err:?}",
+            err.to_string().contains("covering proofs"),
+            "Structural error must originate at ingress-proof coverage; got: {err:?}",
         );
     }
 
-    /// The proof list is sliced by the total clamped to the active stakes.
-    /// Configured 3, one active stake: one proof per tx is a complete list,
+    /// The proof list is decoded with the total clamped to the active stakes.
+    /// Configured 3, one active stake: one whole-tx copy is a complete list,
     /// and that proof gets the whole reward pool.
     #[test]
     fn publish_ingress_slice_uses_the_stake_clamped_total() {
@@ -2703,14 +3479,13 @@ mod tests {
         let tx_signer = IrysSigner::random_signer(&config);
         let publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
         let proof_signer = IrysSigner::random_signer(&config);
-        let proof = create_test_ingress_proof(
-            &proof_signer,
-            H256::from([31_u8; 32]),
-            H256::from([32_u8; 32]),
-        );
+        let proof =
+            create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([32_u8; 32]));
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
             proofs: Some(IngressProofsList(vec![proof])),
+            submit_start_offsets: vec![0],
+            recovered_signers: Vec::new(),
         };
         let expired_fees = LedgerExpiryBalanceDelta {
             reward_balance_increment: BTreeMap::new(),
@@ -2766,9 +3541,7 @@ mod tests {
     }
 
     /// Runs the generator over one publish tx per byte offset in `tx_id_offsets`,
-    /// with one ingress proof per signer in `proof_signers` for each tx, and
-    /// returns the txs, the per-tx ingress proof reward pool, and the emitted
-    /// ingress proof reward packets.
+    /// all with one data commitment and one proof group per transaction.
     fn ingress_proof_reward_increments_for_txs(
         mut config: ConsensusConfig,
         proof_signers: &[&IrysSigner],
@@ -2783,26 +3556,44 @@ mod tests {
 
         let tx_signer = IrysSigner::random_signer(&config);
         let mut txs = Vec::with_capacity(tx_id_offsets.len());
-        let mut proofs = Vec::with_capacity(tx_id_offsets.len() * proof_signers.len());
-        for (tx_idx, &offset) in tx_id_offsets.iter().enumerate() {
+        for &offset in tx_id_offsets {
             let mut publish_tx = create_data_tx_header(&tx_signer, term_fee, Some(perm_fee));
             publish_tx.id = H256(std::array::from_fn(|index| {
                 u8::try_from(index + offset).expect("32 bytes")
             }));
             txs.push(publish_tx);
-            for (signer_idx, signer) in proof_signers.iter().enumerate() {
-                let proof_idx =
-                    u8::try_from(tx_idx * proof_signers.len() + signer_idx).expect("few proofs");
-                proofs.push(create_test_ingress_proof(
-                    signer,
-                    H256::repeat_byte(40 + proof_idx),
-                    H256::repeat_byte(60 + proof_idx),
-                ));
-            }
         }
+        let chunk_count = config
+            .data_tree_geometry()
+            .expect("geometry")
+            .chunk_count(txs[0].data_size)
+            .expect("chunk count");
+        let mut sorted_signers = proof_signers.to_vec();
+        sorted_signers.sort_unstable_by_key(|signer| signer.address());
+        let proofs = txs
+            .iter()
+            .flat_map(|tx| {
+                sorted_signers
+                    .iter()
+                    .enumerate()
+                    .map(move |(signer_idx, signer)| {
+                        create_test_ingress_proof(
+                            signer,
+                            tx,
+                            0,
+                            chunk_count,
+                            H256::repeat_byte(60 + u8::try_from(signer_idx).expect("few proofs")),
+                        )
+                    })
+            })
+            .collect();
         let publish_ledger = PublishLedgerWithTxs {
             txs: txs.clone(),
             proofs: Some(IngressProofsList(proofs)),
+            submit_start_offsets: (0..txs.len())
+                .map(|index| u64::try_from(index).expect("few txs") * u64::from(chunk_count))
+                .collect(),
+            recovered_signers: Vec::new(),
         };
         let expired_fees = LedgerExpiryBalanceDelta::default();
 
@@ -2903,12 +3694,12 @@ mod tests {
     }
 
     /// Before Fission (unscheduled, or scheduled but not activated on the
-    /// branch of the parent epoch), each charge XORs the tx id, so two charges
-    /// to one reward address cancel it.
+    /// branch of the parent epoch), two charges to one reward address for one
+    /// tx put the tx id into its rolling hash once.
     #[rstest::rstest]
     #[case::fission_unscheduled(false)]
     #[case::fission_pending(true)]
-    fn before_fission_shared_reward_address_hash_cancels_the_tx(#[case] fission_scheduled: bool) {
+    fn before_fission_shared_reward_address_hashes_the_tx_once(#[case] fission_scheduled: bool) {
         let mut config = ConsensusConfig::testing();
         if fission_scheduled {
             config.hardforks.fission =
@@ -2934,7 +3725,7 @@ mod tests {
             Activation::Inactive
         ));
 
-        let (_, reward_pool, increments) = ingress_proof_reward_increments(
+        let (publish_tx, reward_pool, increments) = ingress_proof_reward_increments(
             config,
             &[&first_signer, &second_signer],
             &epoch_snapshot,
@@ -2943,7 +3734,8 @@ mod tests {
         assert_eq!(increments.len(), 1);
         let amount: reth::revm::primitives::U256 = reward_pool.into();
         assert_eq!(increments[0].amount, amount);
-        assert_eq!(increments[0].irys_ref, reth::revm::primitives::B256::ZERO);
+        let tx_id_ref: reth::revm::primitives::B256 = publish_tx.id.into();
+        assert_eq!(increments[0].irys_ref, tx_id_ref);
     }
 
     /// One signer paid once for one tx: Fission does not change the packet.
@@ -2970,21 +3762,21 @@ mod tests {
         assert_eq!(after_fission, before_fission);
     }
 
-    /// After Fission, dedup is scoped per transaction: two distinct publish txs
-    /// paying the same shared reward address (via two signers each) XOR both tx
-    /// ids into that address's rolling hash.
-    #[test]
-    fn fission_hashes_multiple_txs_for_shared_reward_address() {
+    #[rstest::rstest]
+    #[case::fission_inactive(false)]
+    #[case::fission_active(true)]
+    fn shared_reward_address_hashes_each_of_several_txs_once(#[case] fission_active: bool) {
         let config = ConsensusConfig::testing();
         let first_signer = IrysSigner::random_signer(&config);
         let second_signer = IrysSigner::random_signer(&config);
         let shared_reward_address = IrysAddress::random();
-        let epoch_snapshot = crate::test_helpers::with_fission_activated(
-            test_epoch_snapshot_with_reward_addresses(&[
-                (first_signer.address(), shared_reward_address),
-                (second_signer.address(), shared_reward_address),
-            ]),
-        );
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_signer.address(), shared_reward_address),
+            (second_signer.address(), shared_reward_address),
+        ]);
+        if fission_active {
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+        }
 
         let (txs, _, increments) = ingress_proof_reward_increments_for_txs(
             config,
@@ -3012,6 +3804,11 @@ mod tests {
         assert!(
             matches!(err, ShadowTxGenError::TreasuryArithmetic(_)),
             "got: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("ingress proof reward sum overflow"),
+            "overflow error must identify the reward aggregation site: {err}",
         );
         assert_eq!(reward_sum.into_inner(), U256::MAX);
     }

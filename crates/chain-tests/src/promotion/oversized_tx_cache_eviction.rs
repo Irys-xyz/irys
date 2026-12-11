@@ -26,7 +26,7 @@ fn ingress_leaf_count(
         (0..expected_chunks).try_fold(0_usize, |count, offset| {
             Ok(count
                 + usize::from(
-                    irys_database::cached_ingress_leaf(
+                    irys_database::cached_ingress_chunk_root(
                         tx.inner(),
                         data_commitment,
                         address,
@@ -174,6 +174,8 @@ async fn heavy_test_oversized_tx_cache_eviction_allows_promotion() -> eyre::Resu
     // resident: proof generation uses the three persisted compact leaves.
     node.post_chunk_32b(&tx, 2, &data_chunks).await;
 
+    // The final leaf completes the transaction, so the upload path can build
+    // the full proof without a restore pass or cached chunk bodies.
     let proof = node
         .wait_for_ingress_proofs_no_mining(vec![tx.header.id], 10)
         .await;
@@ -183,10 +185,7 @@ async fn heavy_test_oversized_tx_cache_eviction_allows_promotion() -> eyre::Resu
     );
 
     node.mine_blocks(3).await?;
-    assert!(
-        node.get_is_promoted(&tx.header.id).await?,
-        "oversized submit tx should promote after compact ingress proof generation"
-    );
+    node.wait_for_promotion(&tx.header.id, 10).await?;
 
     // Cached Submit bodies were reclaimed before promotion. Publish migration
     // must therefore read the validated durable Submit copy, not silently

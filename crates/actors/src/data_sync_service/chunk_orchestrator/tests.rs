@@ -5,15 +5,18 @@ use crate::{
     test_helpers::build_test_service_senders,
 };
 use irys_database::DatabaseProvider;
-use irys_database::{DatabaseProviderTestExt as _, cache_chunk, cache_data_root};
+use irys_database::{
+    DatabaseProviderTestExt as _, cache_chunk, cache_data_root,
+    store_external_ingress_proof_checked,
+};
 use irys_domain::ChunkType;
 use irys_domain::{BlockTree, StorageModuleInfo};
 use irys_testing_utils::TempDirBuilder;
 use irys_types::{
-    Config, ConsensusConfig, DataLedger, DataTransaction, DataTransactionLedger, H256, IrysAddress,
-    LedgerChunkOffset, LedgerChunkRange, NodeConfig, PeerAddress, PeerListItem, TxChunkOffset,
-    UnixTimestamp, hardfork_config::Cascade, irys::IrysSigner, ledger_chunk_offset_ii,
-    partition::PartitionAssignment, partition_chunk_offset_ie,
+    Config, ConsensusConfig, DataLedger, DataTransaction, DataTransactionLedger, H256,
+    IngressProof, IrysAddress, LedgerChunkOffset, LedgerChunkRange, NodeConfig, PeerAddress,
+    PeerListItem, TxChunkOffset, UnixTimestamp, hardfork_config::Cascade, irys::IrysSigner,
+    ledger_chunk_offset_ii, partition::PartitionAssignment, partition_chunk_offset_ie,
 };
 use nodit::interval::ii;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1913,6 +1916,19 @@ async fn wait_for_ledger_requests(fetcher: &MockChunkFetcher, n: usize) {
     panic!("timed out waiting for {n} peer chunk requests");
 }
 
+async fn wait_for_commitment_requests(fetcher: &MockChunkFetcher, n: usize) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let notified = fetcher.commitment_request_notify.notified();
+        if fetcher.commitment_request_log.read().unwrap().len() >= n {
+            return;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {n} commitment-addressed requests"));
+    }
+}
+
 #[test_log::test(tokio::test)]
 async fn local_cache_hit_writes_without_a_peer_request() {
     let tmp = TempDirBuilder::new().with_tracing().build();
@@ -3041,6 +3057,94 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
         0,
         "a local addressing failure is not a peer request"
     );
+}
+
+#[test_log::test(tokio::test)]
+async fn dispatch_rejects_a_proof_signer_outside_its_range() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let storage_module = packed_sm(&config, 4);
+    let db = open_test_db(&config);
+    let (data_transaction, _) = signed_tx(&config, 2);
+    index_and_settle(&storage_module, &data_transaction, 1);
+
+    let signer = IrysAddress::from([44_u8; 20]);
+    db.update_cache_eyre(|tx| {
+        cache_data_root(
+            tx,
+            &data_transaction.header,
+            None,
+            &config.data_tree_geometry(),
+        )?;
+        let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+            signature: Default::default(),
+            tx_id: data_transaction.header.id,
+            data_tree_root: data_transaction.header.data_tree_root,
+            data_size: data_transaction.header.data_size,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: irys_types::IngressRoot(H256::random()),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::zero(),
+        });
+        store_external_ingress_proof_checked(
+            tx,
+            &proof,
+            signer,
+            &config.data_tree_geometry(),
+            Some(1),
+            0,
+            0,
+            |_| Ok(Some(0)),
+        )?;
+        Ok(())
+    })
+    .expect("store proof range");
+
+    let (mut orchestrator, fetcher) =
+        make_orchestrator_with_db(Arc::clone(&storage_module), &config, db);
+    let unrelated_assignment = PartitionAssignment {
+        ledger_id: Some(DataLedger::Submit.into()),
+        slot_index: Some(9),
+        miner_address: signer,
+        partition_hash: H256::random(),
+    };
+    let signer =
+        add_peer_with_assignment(&mut orchestrator, &config, 44, 9044, unrelated_assignment);
+    let covered_offset = PartitionChunkOffset::from(0);
+    insert_pending(&mut orchestrator, covered_offset);
+    orchestrator.ready_offsets.clear();
+
+    assert_eq!(
+        orchestrator.dispatch_chunk_request(covered_offset, signer),
+        DispatchStart::Started
+    );
+    wait_for_commitment_requests(&fetcher, 1).await;
+    assert_eq!(
+        fetcher.commitment_request_log.read().unwrap().as_slice(),
+        &[(
+            data_transaction
+                .header
+                .data_commitment(&config.data_tree_geometry()),
+            0,
+            "127.0.0.1:9044".parse().unwrap(),
+        )]
+    );
+
+    let uncovered_offset = PartitionChunkOffset::from(1);
+    insert_pending(&mut orchestrator, uncovered_offset);
+    orchestrator.ready_offsets.clear();
+
+    assert_eq!(
+        orchestrator.dispatch_chunk_request(uncovered_offset, signer),
+        DispatchStart::Skip
+    );
+    let request = &orchestrator.chunk_requests[&uncovered_offset];
+    assert!(matches!(request.request_state, ChunkRequestState::Pending));
+    assert_eq!(request.attempt_count, 0);
+    assert!(request.excluded.contains(&signer));
+    assert_eq!(orchestrator.ready_offsets.front(), Some(&uncovered_offset));
+    assert_eq!(fetcher.commitment_request_log.read().unwrap().len(), 1);
 }
 
 /// `dispatch_next` pops the offset it just put back. Stopping the round is

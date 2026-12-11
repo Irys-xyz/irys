@@ -263,6 +263,14 @@ impl BlockProdStrategy for EvilPublishStrategy {
             publish_txs: PublishLedgerWithTxs {
                 txs: vec![self.publish_tx.clone()],
                 proofs: Some(self.proofs.clone()),
+                submit_start_offsets: vec![0],
+                recovered_signers: vec![
+                    self.proofs
+                        .0
+                        .iter()
+                        .map(|proof| proof.recover_signer().expect("valid test proof"))
+                        .collect(),
+                ],
             },
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
@@ -302,6 +310,8 @@ impl BlockProdStrategy for EvilCommitmentsStrategy {
             publish_txs: PublishLedgerWithTxs {
                 txs: vec![],
                 proofs: None,
+                submit_start_offsets: vec![],
+                recovered_signers: vec![],
             },
             aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
             commitment_refund_events: vec![],
@@ -888,19 +898,20 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
     // 12. Publish tx whose DB submit inclusion height exceeds parent height -> PublishTxMissingPriorSubmit
     // (Writes synthetic MigratedBlockHashes DB rows, so this case must stay last.)
     {
-        struct EvilPublishNoProofsStrategy {
+        struct EvilPublishOneProofStrategy {
             pub prod: ProductionStrategy,
             pub publish_tx: DataTransactionHeader,
+            pub proofs: IngressProofsList,
         }
 
         #[async_trait::async_trait]
-        impl BlockProdStrategy for EvilPublishNoProofsStrategy {
+        impl BlockProdStrategy for EvilPublishOneProofStrategy {
             fn inner(&self) -> &BlockProducerInner {
                 &self.prod.inner
             }
             async fn get_mempool_txs(
                 &self,
-                _prev_block_header: &IrysBlockHeader,
+                prev_block_header: &IrysBlockHeader,
                 _block_timestamp: UnixTimestampMs,
             ) -> Result<
                 irys_actors::block_producer::MempoolTxsBundle,
@@ -914,12 +925,25 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
                     thirty_day_txs: vec![],
                     publish_txs: PublishLedgerWithTxs {
                         txs: vec![self.publish_tx.clone()],
-                        proofs: None,
+                        proofs: Some(self.proofs.clone()),
+                        submit_start_offsets: vec![0],
+                        recovered_signers: vec![
+                            self.proofs
+                                .0
+                                .iter()
+                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .collect(),
+                        ],
                     },
                     aggregated_miner_fees: LedgerExpiryBalanceDelta::default(),
                     commitment_refund_events: vec![],
                     unstake_refund_events: vec![],
-                    epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+                    epoch_snapshot: self
+                        .inner()
+                        .block_tree_guard
+                        .read()
+                        .get_epoch_snapshot(&prev_block_header.block_hash)
+                        .expect("forged producer parent must have an epoch snapshot"),
                 })
             }
         }
@@ -929,11 +953,30 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
                 tx: DataTransactionHeaderV1::new(consensus_config),
                 metadata: Default::default(),
             });
-        fake_tx.data_size = 32;
-        fake_tx.data_tree_root = irys_types::DataTreeRoot(H256::random());
-        fake_tx.anchor = genesis_node.get_anchor().await?;
+        // The Publish ledger decoder needs one proof group per commitment, so
+        // the tx carries a real data root and a whole-tx proof.
+        let data = vec![0_u8; 32];
+        let anchor = genesis_node.get_anchor().await?;
+        fake_tx.data_size = data.len() as u64;
+        fake_tx.data_tree_root = genesis_signer
+            .create_transaction(data.clone(), anchor)?
+            .header
+            .data_tree_root;
+        fake_tx.perm_fee = Some(U256::from(1_000).into());
+        fake_tx.anchor = anchor;
         let fake_tx = fake_tx.sign(&genesis_signer)?;
         let fake_tx_id = fake_tx.id();
+        let proof = irys_types::ingress::generate_ingress_proof(
+            &genesis_signer,
+            fake_tx.id,
+            fake_tx.data_tree_root,
+            fake_tx.data_size,
+            0,
+            1,
+            std::iter::once(Ok(data.as_slice())),
+            consensus_config.chain_id,
+            anchor,
+        )?;
 
         let fake_block_hash = H256::random();
         genesis_node.node_ctx.db.update_eyre(|tx| {
@@ -943,8 +986,9 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
             Ok(())
         })?;
 
-        let strategy = EvilPublishNoProofsStrategy {
+        let strategy = EvilPublishOneProofStrategy {
             publish_tx: fake_tx,
+            proofs: IngressProofsList(vec![proof]),
             prod: ProductionStrategy {
                 inner: genesis_node.node_ctx.block_producer_inner.clone(),
             },

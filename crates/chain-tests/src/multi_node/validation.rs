@@ -540,9 +540,14 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
 
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        data_tx
-            .header
-            .data_commitment(&config.consensus_config().data_tree_geometry()?),
+        data_tx.header.id,
+        data_tx.header.data_tree_root,
+        data_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(data_tx.header.data_size)?,
         chunks.iter().copied().map(Ok),
         config.consensus_config().chain_id,
         genesis_hash,
@@ -733,6 +738,8 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![data_tx.header.clone()],
                 proofs: Some(IngressProofsList(vec![too_old_ingress_proof])),
+                submit_start_offsets: vec![0],
+                recovered_signers: vec![vec![genesis_signer.address()]],
             },
             one_year_tx: vec![],
             thirty_day_tx: vec![],
@@ -801,9 +808,14 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
 
     let edge_case_ingress_proof = generate_ingress_proof(
         &genesis_signer,
-        fresh_publish_tx
-            .header
-            .data_commitment(&config.consensus_config().data_tree_geometry()?),
+        fresh_publish_tx.header.id,
+        fresh_publish_tx.header.data_tree_root,
+        fresh_publish_tx.header.data_size,
+        0,
+        config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(fresh_publish_tx.header.data_size)?,
         [[88; 32], [88; 32], [88; 32]].iter().copied().map(Ok),
         config.consensus_config().chain_id,
         edge_case_block.block_hash,
@@ -817,6 +829,8 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
             publish_tx: PublishLedgerWithTxs {
                 txs: vec![fresh_publish_tx.header.clone()],
                 proofs: Some(IngressProofsList(vec![edge_case_ingress_proof])),
+                submit_start_offsets: vec![0],
+                recovered_signers: vec![vec![genesis_signer.address()]],
             },
             one_year_tx: vec![],
             thirty_day_tx: vec![],

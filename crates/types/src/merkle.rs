@@ -2,7 +2,6 @@
 
 use crate::Base64;
 use crate::H256;
-use crate::IrysAddress;
 use crate::TxChunkOffset;
 use borsh::BorshDeserialize as _;
 use borsh_derive::BorshDeserialize;
@@ -21,16 +20,6 @@ pub struct Node {
     pub max_byte_range: usize,
     pub left_child: Option<Box<Self>>,
     pub right_child: Option<Box<Self>>,
-}
-
-/// Minimal in-memory representation of a miner-specific ingress Merkle leaf.
-/// Persisted compact state stores only the ingress data hash; callers derive
-/// this identity and boundary from that hash and authoritative transaction
-/// metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IngressMerkleLeaf {
-    pub id: H256,
-    pub max_byte_range: u64,
 }
 
 /// Returns the exact transaction-relative byte range assigned to a chunk
@@ -348,107 +337,6 @@ pub fn print_debug(
     Ok((leaf_proof.data_hash, min_byte_range, max_byte_range))
 }
 
-/// Generates the address-bound ingress leaves: each chunk's data hash
-/// interleaves the provided address.
-pub fn generate_ingress_leaves<C: AsRef<[u8]>>(
-    chunks: impl Iterator<Item = eyre::Result<C>>,
-    address: IrysAddress,
-) -> Result<Vec<Node>, Error> {
-    let mut leaves = Vec::<Node>::new();
-    let mut min_byte_range = 0;
-    for chunk in chunks {
-        let chunk = chunk?;
-        let bytes = chunk.as_ref();
-        let max_byte_range = min_byte_range + bytes.len();
-        let ingress_data_hash = generate_ingress_data_hash(bytes, address);
-        let compact_leaf = generate_ingress_leaf_from_data_hash(
-            ingress_data_hash,
-            max_byte_range
-                .try_into()
-                .map_err(|_| eyre!("ingress leaf byte range exceeds u64"))?,
-        )?;
-
-        leaves.push(Node {
-            id: compact_leaf.id.0,
-            data_hash: Some(ingress_data_hash.0),
-            min_byte_range,
-            max_byte_range,
-            left_child: None,
-            right_child: None,
-        });
-
-        min_byte_range += bytes.len();
-    }
-    Ok(leaves)
-}
-
-/// Computes the miner-specific hash that cannot be reconstructed after the
-/// chunk body is reclaimed.
-pub fn generate_ingress_data_hash(chunk: impl AsRef<[u8]>, address: IrysAddress) -> H256 {
-    H256(hash_ingress_sha256(chunk.as_ref(), address))
-}
-
-/// Constructs an ingress leaf from its miner-specific data hash and an
-/// authoritative transaction-relative byte boundary.
-pub fn generate_ingress_leaf_from_data_hash(
-    ingress_data_hash: H256,
-    max_byte_range: u64,
-) -> Result<IngressMerkleLeaf, Error> {
-    let max_byte_range_usize: usize = max_byte_range
-        .try_into()
-        .map_err(|_| eyre!("ingress leaf byte range exceeds usize"))?;
-    let id = hash_all_sha256(vec![
-        &ingress_data_hash.0,
-        &max_byte_range_usize.to_note_vec(),
-    ]);
-    Ok(IngressMerkleLeaf {
-        id: H256(id),
-        max_byte_range,
-    })
-}
-
-/// Rebuilds the existing ingress Merkle root from ordered compact leaves.
-///
-/// Callers that know the transaction size/chunk size must additionally verify
-/// that every expected position is present and has its exact expected byte
-/// boundary before calling this helper. This function still rejects duplicate
-/// or decreasing boundaries so malformed persisted state cannot be folded into
-/// a root silently.
-pub fn generate_ingress_root_from_leaves(
-    leaves: impl IntoIterator<Item = IngressMerkleLeaf>,
-) -> Result<Node, Error> {
-    let mut min_byte_range = 0_usize;
-    let nodes = leaves
-        .into_iter()
-        .map(|leaf| {
-            let max_byte_range: usize = leaf
-                .max_byte_range
-                .try_into()
-                .map_err(|_| eyre!("ingress leaf byte range exceeds usize"))?;
-            if max_byte_range <= min_byte_range {
-                return Err(eyre!(
-                    "ingress leaf boundaries must be strictly increasing: {} then {}",
-                    min_byte_range,
-                    max_byte_range
-                ));
-            }
-            let node = Node {
-                id: leaf.id.0,
-                // Compact leaves intentionally omit the intermediate data hash.
-                // `generate_data_root` only consumes leaf ids and byte ranges.
-                data_hash: None,
-                min_byte_range,
-                max_byte_range,
-                left_child: None,
-                right_child: None,
-            };
-            min_byte_range = max_byte_range;
-            Ok(node)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    generate_data_root(nodes)
-}
-
 pub struct DataRootLeaf {
     pub data_root: H256,
     pub tx_size: usize,
@@ -566,13 +454,6 @@ pub fn resolve_proofs(node: Node, proof: Option<Proof>) -> Result<Vec<Proof>, Er
 
 pub fn hash_sha256(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
-}
-
-pub fn hash_ingress_sha256(message: &[u8], address: IrysAddress) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(message);
-    hasher.update(address.as_slice());
-    hasher.finalize().into()
 }
 
 /// Returns a SHA256 hash of the the concatenated SHA256 hashes of a vector of messages.

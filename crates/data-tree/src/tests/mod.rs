@@ -6,6 +6,7 @@ mod empty_siblings;
 mod geometry;
 mod geometry_binding;
 mod geometry_props;
+mod ingress;
 mod negative;
 mod panic_freedom;
 mod props;

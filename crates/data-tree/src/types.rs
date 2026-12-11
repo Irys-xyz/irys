@@ -153,3 +153,13 @@ hash_id!(
     /// Chunk identity key. Not a tree node (spec §3, §7).
     ChunkKey
 );
+
+hash_id!(
+    /// Signer-bound root of one exact ingress chunk range (spec §12).
+    IngressRoot
+);
+
+hash_id!(
+    /// Witness binding an ingress root to its commitment, signer, geometry, and range (spec §12).
+    IngressRangeWitness
+);

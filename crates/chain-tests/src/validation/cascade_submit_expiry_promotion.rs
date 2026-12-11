@@ -397,7 +397,14 @@ async fn heavy_cascade_block_promoting_already_expired_submit_tx_gets_rejected()
     let chunks: Vec<Vec<u8>> = vec![target_data.into()];
     let proof = generate_ingress_proof(
         &genesis_signer,
-        expired_tx.data_commitment(&genesis_config.consensus_config().data_tree_geometry()?),
+        expired_tx.id,
+        expired_tx.data_tree_root,
+        expired_tx.data_size,
+        0,
+        genesis_config
+            .consensus_config()
+            .data_tree_geometry()?
+            .chunk_count(expired_tx.data_size)?,
         chunks.iter().map(|c| Ok(c.as_slice())),
         genesis_config.consensus_config().chain_id,
         proof_anchor,

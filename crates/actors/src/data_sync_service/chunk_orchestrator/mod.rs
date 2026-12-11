@@ -12,7 +12,9 @@ use crate::{
     services::ServiceSenders,
 };
 use irys_database::DatabaseProvider;
-use irys_database::{cached_chunk_by_chunk_offset, db::DatabaseProviderCacheExt as _};
+use irys_database::{
+    cached_chunk_by_chunk_offset, db::DatabaseProviderCacheExt as _, ingress_proofs_by_tx_signer,
+};
 use irys_domain::{
     BlockTreeReadGuard, ChunkTimeRecord, ChunkType, CircularBuffer, StorageModule,
     WriteDataChunkError,
@@ -2159,10 +2161,51 @@ impl ChunkOrchestrator {
                     .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
                     .map(|span| span.into_iter().next().flatten())
             }) {
-                Ok(Some((data_commitment, _, tx_offset, _))) => FetchMode::DataCommitment {
-                    data_commitment,
-                    tx_offset,
-                },
+                Ok(Some((data_commitment, _, tx_offset, _))) => {
+                    let signer_covers_chunk = self
+                        .db
+                        .view_cache_eyre(|tx| {
+                            let Some(cdr) =
+                                irys_database::cached_data_root_by_commitment(tx, data_commitment)?
+                            else {
+                                return Ok(false);
+                            };
+                            let mut tx_ids = cdr.txid_set;
+                            tx_ids.sort_unstable();
+                            tx_ids.dedup();
+                            for tx_id in tx_ids {
+                                if ingress_proofs_by_tx_signer(tx, tx_id, peer_addr)?
+                                    .iter()
+                                    .any(|compact| {
+                                        compact.proof.chunk_start <= tx_offset.0
+                                            && tx_offset.0 < compact.proof.chunk_end
+                                    })
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        })
+                        .unwrap_or_else(|error| {
+                            warn!(
+                                %data_commitment,
+                                %tx_offset,
+                                peer.address = %peer_addr,
+                                %error,
+                                "failed to check ingress-proof range for data-sync peer"
+                            );
+                            false
+                        });
+                    if !signer_covers_chunk {
+                        request.excluded.insert(peer_addr);
+                        self.ready_offsets.push_back(chunk_offset);
+                        return DispatchStart::Skip;
+                    }
+                    FetchMode::DataCommitment {
+                        data_commitment,
+                        tx_offset,
+                    }
+                }
                 Ok(None) => {
                     tracing::trace!(
                         "data_sync_probe no_data_root_for_proof_peer offset={} peer={}",

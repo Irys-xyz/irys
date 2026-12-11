@@ -157,7 +157,7 @@ pub(crate) enum SnapshotMode {
         output: PathBuf,
 
         /// Include cache tables (CachedDataRoots, CachedChunksIndex, CachedChunks,
-        /// CachedIngressLeaves, IngressProofs). Off by default — caches are rebuildable
+        /// CachedIngressChunkRoots, IngressProofs). Off by default — caches are rebuildable
         /// from canonical data.
         #[arg(long)]
         include_caches: bool,

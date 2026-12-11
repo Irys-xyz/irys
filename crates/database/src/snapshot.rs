@@ -13,7 +13,7 @@ use std::ffi::CString;
 use std::path::Path;
 
 use crate::tables::{
-    CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressLeaves, IngressProofs,
+    CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots, IngressProofs,
     IrysBlockStreamEvents, PeerListItems,
 };
 
@@ -142,7 +142,7 @@ pub fn strip_node_local(env: &DatabaseEnv, include_caches: bool) -> eyre::Result
             CachedDataRoots::NAME,
             CachedChunksIndex::NAME,
             CachedChunks::NAME,
-            CachedIngressLeaves::NAME,
+            CachedIngressChunkRoots::NAME,
             IngressProofs::NAME,
         ] {
             let table = match tx.inner().open_db(Some(name)) {

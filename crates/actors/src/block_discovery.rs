@@ -1,6 +1,8 @@
 use crate::{
     block_tree_service::BlockTreeServiceMessage,
-    block_validation::{PreValidationError, prevalidate_block},
+    block_validation::{
+        PreValidationError, decode_publish_ingress_proof_groups, prevalidate_block,
+    },
     mempool_guard::MempoolReadGuard,
     services::ServiceSenders,
 };
@@ -20,7 +22,7 @@ use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     BlockBody, BlockHash, CommitmentTransaction, Config, DataLedger, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
-    TokioServiceHandle, Traced, get_ingress_proofs,
+    TokioServiceHandle, Traced,
 };
 use irys_vdf::state::VdfStateReadonly;
 use reth::tasks::shutdown::Shutdown;
@@ -31,6 +33,21 @@ use tokio::sync::{
     oneshot::{self, error::RecvError},
 };
 use tracing::{Instrument as _, debug, info, trace, warn};
+
+fn decode_discovered_publish_groups<'a>(
+    publish_ledger: &'a irys_types::DataTransactionLedger,
+    publish_txs: &'a [DataTransactionHeader],
+    max_ingress_proofs_per_tx: u16,
+    geometry: &irys_data_tree::Geometry,
+) -> Result<Vec<crate::ingress_proof_coverage::IngressProofGroup<'a>>, BlockDiscoveryError> {
+    decode_publish_ingress_proof_groups(
+        publish_ledger,
+        publish_txs,
+        geometry,
+        max_ingress_proofs_per_tx,
+    )
+    .map_err(BlockDiscoveryError::BlockValidationError)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BlockDiscoveryError {
@@ -390,15 +407,29 @@ impl BlockDiscoveryServiceInner {
         .ok_or_else(|| BlockDiscoveryError::PreviousBlockNotFound {
             previous_block_hash: parent_block_hash,
         })?;
+        let (parent_ema_snapshot, parent_epoch_snapshot) = {
+            let read = block_tree_guard.read();
+            let Some(parent_block) = read.blocks.get(&parent_block_hash) else {
+                return Err(BlockDiscoveryError::PreviousBlockNotFound {
+                    previous_block_hash: parent_block_hash,
+                });
+            };
+            (
+                parent_block.ema_snapshot.clone(),
+                parent_block.epoch_snapshot.clone(),
+            )
+        };
 
         //====================================
-        // Submit ledger TX validation
+        // Publish ledger TX validation
         //------------------------------------
-        // Get all the submit ledger transactions for the new block, error if not found
-        // this is how we validate that the TXIDs in the Submit Ledger are real transactions.
+        // Get all the Publish ledger transactions for the new block, error if not found.
+        // The ingress-proof cap and decoder must read the Publish entry by ledger id;
+        // peer-controlled header order does not identify a ledger.
         let publish_ledger = new_block_header
             .data_ledgers
-            .get(DataLedger::Publish as usize)
+            .iter()
+            .find(|ledger| ledger.ledger_id == DataLedger::Publish as u32)
             .ok_or_else(|| {
                 BlockDiscoveryError::InvalidDataLedgersLength(
                     DataLedger::Publish.into(),
@@ -419,28 +450,37 @@ impl BlockDiscoveryServiceInner {
             return Err(BlockDiscoveryError::MissingTransactions(missing_txs));
         }
 
-        if !publish_txs.is_empty() {
-            // Pre-Validate the ingress-proofs for each published transaction
-            for tx_header in publish_txs.iter() {
-                // Get the ingress proofs for the transaction
-                let tx_proofs =
-                    get_ingress_proofs(publish_ledger, &tx_header.id).map_err(|_| {
-                        BlockDiscoveryError::BlockValidationError(
-                            PreValidationError::IngressProofsMissing,
-                        )
-                    })?;
-                // Validate the signatures and data commitments. The commitment comes from the
-                // signed header; block validity must not depend on node-local cache state.
-                let data_commitment = tx_header.data_commitment(&config.data_tree_geometry());
-                for proof in tx_proofs.iter() {
-                    proof.pre_validate(&data_commitment).map_err(|e| {
-                        BlockDiscoveryError::BlockValidationError(
-                            PreValidationError::IngressProofSignatureInvalid(e.to_string()),
-                        )
-                    })?;
-                }
-            }
+        let max_ingress_proofs_per_tx = config
+            .consensus
+            .hardforks
+            .max_ingress_proofs_per_tx_at(new_block_header.timestamp_secs());
+        let max_ingress_proofs_per_block = config
+            .consensus
+            .hardforks
+            .max_ingress_proofs_per_block_at(new_block_header.timestamp_secs());
+        let proof_count = publish_ledger
+            .proofs
+            .as_ref()
+            .map_or(0, |proofs| proofs.len());
+        if proof_count > usize::from(max_ingress_proofs_per_block) {
+            return Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::TooManyIngressProofs {
+                    max: max_ingress_proofs_per_block,
+                    got: proof_count,
+                },
+            ));
         }
+        #[cfg(feature = "test-utils")]
+        DISCOVERY_POST_INGRESS_CAP_BLOCKS
+            .lock()
+            .unwrap()
+            .insert(block_hash);
+        let decoded_ingress_proofs = decode_discovered_publish_groups(
+            publish_ledger,
+            publish_txs,
+            max_ingress_proofs_per_tx,
+            &config.data_tree_geometry(),
+        )?;
 
         let binding = new_block_header.get_data_ledger_tx_ids().map_err(|e| {
             BlockDiscoveryError::BlockValidationError(
@@ -739,12 +779,10 @@ impl BlockDiscoveryServiceInner {
         }
 
         // and for ingress proofs
-        for tx_header in publish_txs.iter() {
-            let tx_proofs = get_ingress_proofs(publish_ledger, &tx_header.id).map_err(|_| {
-                BlockDiscoveryError::BlockValidationError(PreValidationError::IngressProofsMissing)
-            })?;
+        for group in &decoded_ingress_proofs {
+            let promotion_target_id = publish_txs[group.tx_index].id;
             // Validate the anchors (bounded by the ingress-proof window)
-            for proof in tx_proofs.iter() {
+            for proof in group.proofs {
                 if !anchor_valid_for(&proof.anchor, min_ingress_proof_anchor_height)? {
                     info!(
                         "valid anchor blocks: {:?},  bt_finished_height {} min_ingress_proof_anchor_height {} anchor {}, ID {}",
@@ -756,7 +794,7 @@ impl BlockDiscoveryServiceInner {
                     );
                     return Err(BlockDiscoveryError::InvalidAnchor {
                         item_type: AnchorItemType::IngressProof {
-                            promotion_target_id: tx_header.id,
+                            promotion_target_id,
                             id: proof.id(),
                         },
                         anchor: proof.anchor,
@@ -764,29 +802,6 @@ impl BlockDiscoveryServiceInner {
                 }
             }
         }
-
-        let (parent_ema_snapshot, parent_epoch_snapshot) = {
-            let read = block_tree_guard.read();
-
-            let Some(parent_block) = read.blocks.get(&parent_block_hash) else {
-                warn!(
-                    block.hash = %new_block_header.block_hash,
-                    block.height = new_block_header.height,
-                    parent.hash = %parent_block_hash,
-                    // The block may already be gone if an invalid ancestor was removed recursively.
-                    "Parent block disappeared from the block tree before prevalidation completed"
-                );
-                return Err(BlockDiscoveryError::PreviousBlockNotFound {
-                    previous_block_hash: parent_block_hash,
-                });
-            };
-
-            let ema_snapshot = parent_block.ema_snapshot.clone();
-            // FIXME: Does this need to be for the current block if it's an epoch block?
-            let epoch_snapshot = parent_block.epoch_snapshot.clone();
-
-            (ema_snapshot, epoch_snapshot)
-        };
 
         let validation_result = prevalidate_block(
             &block,
@@ -801,7 +816,13 @@ impl BlockDiscoveryServiceInner {
         .await;
 
         match validation_result {
-            Ok(()) => {
+            Ok(validated_ingress_signers) => {
+                let _ = self
+                    .service_senders
+                    .validation_service
+                    .send_traced(crate::validation_service::ValidationServiceMessage::StoreValidatedIngressSigners(
+                        validated_ingress_signers,
+                    ));
                 // Check if we've reached the end of an epoch and should finalize commitments
 
                 let (epoch_snapshot, mut parent_commitment_snapshot) = {
@@ -977,6 +998,19 @@ impl BlockDiscoveryServiceInner {
             }
         }
     }
+}
+
+#[cfg(feature = "test-utils")]
+static DISCOVERY_POST_INGRESS_CAP_BLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeSet<BlockHash>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(feature = "test-utils")]
+pub fn discovery_post_ingress_cap_work_seen(block_hash: BlockHash) -> bool {
+    DISCOVERY_POST_INGRESS_CAP_BLOCKS
+        .lock()
+        .unwrap()
+        .contains(&block_hash)
 }
 
 /// Query database for commitment transactions by IDs
@@ -1244,10 +1278,187 @@ where
 #[cfg(test)]
 mod data_tx_lookup_tests {
     use super::*;
+    use crate::ingress_proof_coverage::CoverageRuleError;
     use irys_database::DatabaseProviderTestExt as _;
     use irys_database::insert_tx_header;
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::{ConsensusConfig, H256};
+    use irys_types::ingress::{IngressProof, IngressProofV2};
+    use irys_types::{
+        ConsensusConfig, DataTransactionLedger, DataTreeRoot, H256, H256List, IngressProofsList,
+    };
+
+    fn discovery_test_tx(id: u8, root: u8) -> DataTransactionHeader {
+        let mut tx = DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(id);
+        tx.data_tree_root = DataTreeRoot(H256::repeat_byte(root));
+        tx.data_size = 10;
+        tx
+    }
+
+    fn discovery_test_proof(tx_id: H256, root: u8) -> IngressProof {
+        IngressProof::V2(IngressProofV2 {
+            tx_id,
+            data_tree_root: DataTreeRoot(H256::repeat_byte(root)),
+            data_size: 10,
+            chunk_start: 0,
+            chunk_end: 1,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn hostile_groups_fail_in_discovery_before_signature_recovery() {
+        let consensus = ConsensusConfig::testing();
+        let max_proofs_per_tx = consensus.hardforks.frontier.max_ingress_proofs_per_tx;
+        let over_limit = usize::from(max_proofs_per_tx) + 1;
+        let txs = vec![discovery_test_tx(1, 11), discovery_test_tx(2, 12)];
+        let ledger = |proofs| DataTransactionLedger {
+            tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
+            proofs: Some(IngressProofsList(proofs)),
+            required_proof_count: Some(1),
+            ..Default::default()
+        };
+        let proof_a = discovery_test_proof(txs[0].id, 11);
+        let proof_b = discovery_test_proof(txs[1].id, 12);
+        let geometry = irys_types::data_tree::Geometry::TESTING;
+
+        assert!(matches!(
+            decode_discovered_publish_groups(
+                &ledger(vec![proof_a.clone(); over_limit]),
+                &txs,
+                max_proofs_per_tx,
+                &geometry
+            ),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::GroupTooLarge { actual, limit, .. },
+                    ..
+                }
+            )) if actual == over_limit && limit == usize::from(max_proofs_per_tx)
+        ));
+        assert!(matches!(
+            decode_discovered_publish_groups(
+                &ledger(vec![proof_a.clone(), proof_b, proof_a]),
+                &txs,
+                max_proofs_per_tx,
+                &geometry,
+            ),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::ProofsAfterLastGroup { count: 1 },
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_discovered_publish_groups(
+                &ledger(vec![discovery_test_proof(txs[0].id, 13)]),
+                std::slice::from_ref(&txs[0]),
+                max_proofs_per_tx,
+                &geometry,
+            ),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 },
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn swapped_ledgers_over_cap_is_rejected_before_post_cap_work() -> eyre::Result<()> {
+        use crate::mempool_service::{AtomicMempoolState, create_state};
+        use crate::services::ServiceSenders;
+        use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
+        use irys_reward_curve::HalvingCurve;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{NodeConfig, U256};
+        use irys_vdf::state::VdfState;
+        use std::sync::{RwLock, atomic::AtomicBool};
+
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        genesis.height = 0;
+        genesis.previous_block_hash = H256::zero();
+        genesis.cumulative_diff = U256::from(0);
+        genesis.test_sign();
+
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = 2;
+        header.previous_block_hash = genesis.block_hash;
+        let max_proofs = config
+            .consensus
+            .hardforks
+            .max_ingress_proofs_per_block_at(header.timestamp_secs());
+        let proof_count = usize::from(max_proofs) + 1;
+        header.data_ledgers = vec![
+            DataTransactionLedger {
+                ledger_id: DataLedger::Submit as u32,
+                ..Default::default()
+            },
+            DataTransactionLedger {
+                ledger_id: DataLedger::Publish as u32,
+                proofs: Some(IngressProofsList(vec![
+                    IngressProof::default();
+                    proof_count
+                ])),
+                ..Default::default()
+            },
+        ];
+        header.test_sign();
+        let body = BlockBody {
+            block_hash: header.block_hash,
+            data_transactions: vec![],
+            commitment_transactions: vec![],
+        };
+        let block = Arc::new(SealedBlock::new(header, body)?);
+        let block_hash = block.header().block_hash;
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("discovery_swapped_ledgers")
+            .build();
+        let db = DatabaseProvider::for_testing(tmp_dir.path(), &tmp_dir.path().join("cache"))?;
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            config.consensus.clone(),
+        ))));
+        let mempool_guard =
+            MempoolReadGuard::new(AtomicMempoolState::new(create_state(&config.mempool, &[])));
+        let (service_senders, _receivers) = ServiceSenders::new();
+        let validator = BlockDiscoveryServiceInner {
+            block_index_guard,
+            block_tree_guard,
+            mempool_guard,
+            pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build()?),
+            reward_curve: Arc::new(HalvingCurve {
+                inflation_cap: config.consensus.block_reward_config.inflation_cap,
+                half_life_secs: config.consensus.block_reward_config.half_life_secs as u128,
+            }),
+            db,
+            vdf_steps_guard: VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
+                10,
+                0,
+                Arc::new(AtomicBool::new(false)),
+            )))),
+            service_senders,
+            config,
+        };
+
+        let verdict = validator.block_discovered(block, true).await;
+        assert!(matches!(
+            verdict,
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::TooManyIngressProofs { max, got }
+            )) if max == max_proofs && got == proof_count
+        ));
+        assert!(
+            !discovery_post_ingress_cap_work_seen(block_hash),
+            "group decoding or ancestry work started for an over-cap block"
+        );
+        Ok(())
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn db_lookup_finds_stored_txs_and_reports_missing() -> eyre::Result<()> {
@@ -1302,30 +1513,35 @@ mod data_tx_lookup_tests {
         genesis.cumulative_diff = U256::from(0);
         genesis.test_sign();
 
-        // Build a promotion block carrying a signed Publish tx with a valid ingress proof,
-        // and set height = 2 so both validators pass the publish-proof loop and reach
-        // the exact same downstream InvalidBlockHeight verdict.
+        // Build a height-correct promotion block with a signed Publish transaction
+        // and a valid ingress proof.
         let signer = IrysSigner::random_signer(&config.consensus);
+        let data = vec![7_u8; 256];
         let unsigned_tx = signer.create_publish_transaction(
-            vec![7_u8; 256],
+            data.clone(),
             genesis.block_hash,
             BoundedFee::new(U256::from(1000)),
             BoundedFee::new(U256::from(1000)),
         )?;
         let publish_tx = signer.sign_transaction(unsigned_tx)?.header;
-        let data_commitment = publish_tx.data_commitment(&config.data_tree_geometry());
+        let geometry = config.data_tree_geometry();
+        let data_commitment = publish_tx.data_commitment(&geometry);
 
-        let chunk_bytes = [7_u8; 32];
+        let chunk_size = usize::try_from(config.consensus.chunk_size)?;
         let proof = generate_ingress_proof(
             &signer,
-            data_commitment,
-            std::iter::once(Ok::<_, eyre::Report>(chunk_bytes.as_slice())),
+            publish_tx.id,
+            publish_tx.data_tree_root,
+            publish_tx.data_size,
+            0,
+            geometry.chunk_count(publish_tx.data_size)?,
+            data.chunks(chunk_size).map(Ok::<_, eyre::Report>),
             config.consensus.chain_id,
             genesis.block_hash,
         )?;
 
         let mut header = IrysBlockHeader::new_mock_header();
-        header.height = 2;
+        header.height = 1;
         header.previous_block_hash = genesis.block_hash;
         header.data_ledgers = vec![
             DataTransactionLedger {
@@ -1423,20 +1639,24 @@ mod data_tx_lookup_tests {
         assert!(
             matches!(
                 verdict_with_cdr,
-                Err(BlockDiscoveryError::InvalidBlockHeight {
-                    expected: 1,
-                    got: 2
-                })
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::PreviousCumulativeDifficultyMismatch {
+                        expected,
+                        got
+                    }
+                )) if expected == U256::from(0) && got == U256::from(4000)
             ),
             "validator with local CachedDataRoot must not reject on local cache state; got {verdict_with_cdr:?}"
         );
         assert!(
             matches!(
                 verdict_without_cdr,
-                Err(BlockDiscoveryError::InvalidBlockHeight {
-                    expected: 1,
-                    got: 2
-                })
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::PreviousCumulativeDifficultyMismatch {
+                        expected,
+                        got
+                    }
+                )) if expected == U256::from(0) && got == U256::from(4000)
             ),
             "validator without CachedDataRoot must reach the same verdict; got {verdict_without_cdr:?}"
         );
