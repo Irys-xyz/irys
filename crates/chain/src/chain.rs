@@ -1781,6 +1781,12 @@ impl IrysNode {
         // start the epoch service
         let replay_data =
             EpochReplayData::query_replay_data(&irys_db, &block_index_guard, config).await?;
+        // Before any drive opens: a misconfigured genesis activation would cut them.
+        crate::genesis_builder::ensure_genesis_matches_fission_activation(
+            config,
+            &replay_data.genesis_block_header,
+            &replay_data.genesis_commitments,
+        )?;
 
         let storage_submodules_config = StorageSubmodulesConfig::load(
             config.node_config.base_directory.clone(),

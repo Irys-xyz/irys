@@ -530,3 +530,42 @@ async fn fission_genesis_keeps_epoch_zero_assignments() {
     assert!(legacy_pledges.iter().all(|(_, _, hash)| hash.is_some()));
     assert_eq!(legacy_pledges, pledges(&resized));
 }
+
+/// A config that makes genesis Fission's activation block is refused for a
+/// genesis built without Fission, and accepted for one built with it.
+#[tokio::test]
+async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
+    use irys_chain::genesis_builder::ensure_genesis_matches_fission_activation;
+    let miners = test_miners();
+    let legacy_config = test_config();
+    let fission_config = test_config_with_fission(0);
+    let legacy = build_signed_genesis_block(&legacy_config, &miners)
+        .await
+        .unwrap();
+    let resized = build_signed_genesis_block(&fission_config, &miners)
+        .await
+        .unwrap();
+
+    ensure_genesis_matches_fission_activation(&legacy_config, &legacy.block, &legacy.commitments)
+        .unwrap();
+    ensure_genesis_matches_fission_activation(
+        &fission_config,
+        &resized.block,
+        &resized.commitments,
+    )
+    .unwrap();
+    // Activation after genesis: E is a later epoch block, nothing to check.
+    ensure_genesis_matches_fission_activation(
+        &test_config_with_fission(1_800_000_000),
+        &legacy.block,
+        &legacy.commitments,
+    )
+    .unwrap();
+    let err = ensure_genesis_matches_fission_activation(
+        &fission_config,
+        &legacy.block,
+        &legacy.commitments,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("built without Fission"), "{err}");
+}
