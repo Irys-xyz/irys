@@ -11,7 +11,7 @@ old and the new format, so existing blocks still validate.
 
 ## Leaf value
 
-The node uses `TX_ROOT_LEAF_TAG = 0x05`. The shared tag table is in
+The node uses `TX_ROOT_LEAF_TAG = 0x05`. The L1 tag table is in
 `crates/data-tree/docs/spec.md` section 3.
 
 For transaction `tx` in ledger `ledger_id`, the leaf value is:

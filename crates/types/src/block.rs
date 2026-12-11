@@ -775,7 +775,7 @@ pub type TxRoot = H256;
 
 /// Domain tag for a node ledger `tx_root` leaf.
 ///
-/// The shared tag table is in `crates/data-tree/docs/spec.md` section 3.
+/// The L1 tag table is in `crates/data-tree/docs/spec.md` section 3.
 pub use irys_data_tree::TX_ROOT_LEAF_TAG;
 
 /// One transaction proof in a ledger `tx_root`.

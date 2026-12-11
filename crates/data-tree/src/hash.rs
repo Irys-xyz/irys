@@ -21,13 +21,14 @@ pub const TX_ROOT_LEAF_TAG: u8 = 0x05;
 
 /// Data-tree domain tags (spec §3).
 ///
-/// The registry is `0x00` leaf, `0x01` node, `0x02` size, `0x03` chunk key,
+/// The L1 registry is `0x00` leaf, `0x01` node, `0x02` size, `0x03` chunk key,
 /// `0x04` ticket, `0x05` tx-root leaf ([`TX_ROOT_LEAF_TAG`]), `0x06` noted
 /// leaf, `0x07` noted node, `0x08` chunk index, `0x09` ingress segment,
-/// `0x0a` ingress chunk, `0x0b` ingress range, and `0x0c` data commitment.
-/// The gateway reserves `0x0d` for item ids, `0x0e` for definition hashes,
-/// and `0x0f..=0x13` for its draft header signing commitment. `0x14` is the
-/// noted-tree count root.
+/// `0x0a` ingress chunk, `0x0b` ingress range, `0x0c` data commitment, and
+/// `0x14` noted-tree count root. `0x0d` and `0x0e` are free. `0x0f..=0x13` is
+/// reserved for the L1 header signing commitment. The miner signs it. `0xff`
+/// is the L2 escape. L1 never assigns it. No tagged L1 preimage starts with
+/// `0xff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TreeDomainTag {

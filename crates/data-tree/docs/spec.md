@@ -42,7 +42,7 @@ Read it from the bottom up: each chunk's 64 segments hash into a chunk root; eac
 | Hash function `H` | SHA-256. Each leaf and node first hashes its parts, then hashes their concatenation (4 SHA-256 calls per node) | SHA-256, one call per leaf or node |
 | Leaf | one chunk: `H(H(chunk) ‖ H(note))` | one 4 KiB segment: `H(0x00 ‖ bytes)` |
 | Node | `H(H(left) ‖ H(right) ‖ H(note))`, with a 32-byte offset note | `H(0x01 ‖ left ‖ right)`, no note |
-| Domain separation | none: a leaf and a node differ only in how many parts they hash | one-byte tags from one registry shared with the gateway: `0x00` leaf, `0x01` node, `0x02` size witness, `0x03` chunk key, `0x05` tx-root leaf, `0x06` and `0x07` noted-tree values, `0x08` chunk leaf, `0x09` to `0x0b` signer-bound ingress values, `0x0c` data commitment, gateway reservations through `0x13`, and `0x14` noted count (§3, §12, §13) |
+| Domain separation | none: a leaf and a node differ only in how many parts they hash | one-byte tags from the L1 registry: `0x00` leaf, `0x01` node, `0x02` size witness, `0x03` chunk key, `0x05` tx-root leaf, `0x06` and `0x07` noted-tree values, `0x08` chunk leaf, `0x09` to `0x0b` signer-bound ingress values, `0x0c` data commitment, `0x0f` to `0x13` reserved for the L1 header signing commitment, `0x14` noted count, and `0xff` the L2 escape (§3, §12, §13) |
 | Tree shape | `build_layer`: pair nodes left to right, carry an unpaired node up a level | the same shape at the chunk level; inside each chunk, a perfect subtree of 64 segment leaves, with empty leaves past the data |
 | Position in a proof | read from the byte-offset notes | computed from the chunk index `c` and the chunk count `C`; `c` is also hashed into the chunk leaf (§3) |
 | Proof contents | at each level, both children and a note (96 B), plus the leaf (64 B) | at each level, only the sibling (32 B), then the size witness (32 B) |
@@ -117,7 +117,7 @@ segment_len(n, c, j) = 0                                 if seg_start(c, j) ≥ 
 
 ## 3. Hashing
 
-Every hash input starts with a one-byte domain tag. This table is the single registry shared by this crate, the node ledger `tx_root`, and the external gateway. Gateway-only tags have no enum variant in this crate. The next free tag is `0x15`.
+Every tagged L1 hash input starts with a one-byte domain tag. This table is the L1 registry for this crate and the node ledger `tx_root`. No tagged L1 preimage starts with `0xff`. L1 also has untagged hashes over raw bytes (for example the packed-chunk hash, the v1 merkle tree, VDF steps, block and tx ids). Their first byte can be any value, so they are not domain-separated from L2 hashes, and L2 must not compare its hashes with them. The gateway owns its own name registry for L2 hashes. `0x0d` and `0x0e` are free. L1 does not list gateway tags. The next free tag after the count root is `0x15`.
 
 | Tag | Name | Preimage | Use |
 | --- | --- | --- | --- |
@@ -134,10 +134,9 @@ Every hash input starts with a one-byte domain tag. This table is the single reg
 | `0x0a` | INGRESS_CHUNK | `0x0a ‖ be32(c) ‖ R_c^(S)` (37 B) | absolute chunk index and signer-bound chunk root |
 | `0x0b` | INGRESS_RANGE | `0x0b ‖ D ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC) ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_count) ‖ be64(range_size)` (87 B) | signer, commitment, geometry, position, count, and byte-size witness for one range |
 | `0x0c` | DATA_COMMITMENT | `0x0c ‖ data_tree_root ‖ size_witness` (65 B) | identity of a v2 upload; not an internal tree node |
-| `0x0d` | GATEWAY_ITEM_ID | defined by the gateway | reserved for the external gateway |
-| `0x0e` | GATEWAY_DEFINITION_HASH | defined by the gateway | reserved for the external gateway |
-| `0x0f`–`0x13` | GATEWAY_HEADER_SIGNING | draft gateway formats | reserved for the external gateway |
+| `0x0f`–`0x13` | HEADER_SIGNING | draft | L1 header signing commitment (draft, reserved). The miner signs it. |
 | `0x14` | NOTED_COUNT | `0x14 ‖ inner_root ‖ be32(leaf_count)` (37 B) | noted-tree count root (§13) |
+| `0xff` | L2_ESCAPE | external | External domain. Never an L1 structure. L1 never assigns it. Every hash input that a non-L1 component of the Irys protocol family defines starts with `0xff`. |
 
 ```
 leaf(bytes)     = H(0x00 ‖ bytes)
@@ -628,6 +627,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | Current | One registry is shared with the gateway to prevent further collisions. It assigns `0x05` to node-ledger `tx_root` leaves, `0x06` and `0x07` to the noted tree, `0x09` through `0x0b` to the ingress tree, `0x0c` to data commitments, `0x0d` through `0x13` to gateway values, and `0x14` to the noted count root. Tags `0x05` through `0x07` were reserved for an earlier `tx_root` design that this work replaces. The ingress tree took `0x09` through `0x0b`. |
 | Current | The noted root is `H(0x14 ‖ inner_root ‖ be32(leaf_count))`. The verifier already has the leaf count, so this costs one hash and no proof bytes. It closes the shape ambiguity and lets the root alone fix the tree shape and count. Receipts remain valid if headers later drop the transaction id list. The root has no total-size witness. The last leaf's note proves the total, the raw total is not in the header, and a second total could disagree with the notes. This supersedes only the no-wrapper rule in the earlier noted-tree row. |
 | Current | An empty noted tree has leaf count 0 and a root of 32 zero bytes. The count wrapper is not applied. An empty ledger uses this root, so the wrapper must not change it. A proof has no leaf to open, so every leaf index fails. |
+| Current | L1 and L2 use separate hash-tag spaces. `0xff` is the L2 escape. It is an external domain, never an L1 structure, and L1 never assigns it. Every hash input that a non-L1 component of the Irys protocol family defines starts with `0xff`. No tagged L1 preimage starts with `0xff`. L1 also has untagged hashes over raw bytes (for example the packed-chunk hash, the v1 merkle tree, VDF steps, block and tx ids). Their first byte can be any value, so they are not domain-separated from L2 hashes, and L2 must not compare its hashes with them. The gateway owns its own name registry for L2 hashes. `0x0d` and `0x0e` are free. `0x0f` to `0x13` stay reserved for the L1 header signing commitment, because the miner signs it. |
 
 Status: binding. The last chunk is a perfect subtree with empty leaves, and the chunk level keeps today's RFC 6962 shape over chunk leaves. Those shape rules are part of the confirmed data tree. They are not a separate log row.
 
@@ -752,7 +752,7 @@ When `sibling_start >= real_segment_count`, the whole sibling subtree is unused 
 
 The noted tree is an offset-annotated Merkle tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive size. A proof of a leaf also proves the half-open byte range that the leaf covers.
 
-The node ledger `tx_root` and the gateway bundle root share this tree. Their leaf values start with different tags. Thus, a node ledger leaf and a gateway bundle leaf are in separate domains.
+The node ledger `tx_root` and the gateway bundle root share this tree. Their leaf values start with different tags. Thus, a node ledger leaf and a gateway bundle leaf are in separate domains. A gateway leaf is an L2 hash. Its preimage starts with `0xff`. The L1 registry does not assign that byte.
 
 ### 13.1 Hashes and shape
 

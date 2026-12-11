@@ -36,5 +36,7 @@ fn domain_tags_match_the_spec_bytes() {
     ];
     tags.sort_unstable();
     assert!(tags.windows(2).all(|pair| pair[0] != pair[1]));
-    assert!(tags.iter().all(|tag| !matches!(*tag, 0x0d..=0x13)));
+    assert_ne!(TX_ROOT_LEAF_TAG, 0xff);
+    assert!(tags.iter().all(|tag| *tag != 0xff));
+    assert!(tags.iter().all(|tag| !matches!(*tag, 0x0f..=0x13)));
 }
