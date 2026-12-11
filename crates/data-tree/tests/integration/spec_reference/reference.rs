@@ -200,8 +200,11 @@ pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
     sha256(&preimage)
 }
 
-/// `noted_count_root(inner, count) = H(0x14 ‖ inner ‖ be32(count))` (spec §13).
+/// Noted-tree root (spec §13). A count of 0 is 32 zero bytes, with no wrapper.
 fn noted_count_root(inner_root: &Hash, leaf_count: usize) -> Hash {
+    if leaf_count == 0 {
+        return [0; HASH_SIZE];
+    }
     let leaf_count = u32::try_from(leaf_count).expect("vector leaf count fits u32");
     let mut preimage = vec![NOTED_COUNT_TAG];
     preimage.extend_from_slice(inner_root);
@@ -211,6 +214,9 @@ fn noted_count_root(inner_root: &Hash, leaf_count: usize) -> Hash {
 
 /// Build the noted-tree root from `(value, size)` leaves (spec §13).
 pub(crate) fn noted_root(leaves: &[(Hash, u64)]) -> Hash {
+    if leaves.is_empty() {
+        return noted_count_root(&[0; HASH_SIZE], 0);
+    }
     let noted = noted_leaves(leaves);
     noted_count_root(&noted_subtree(&noted), noted.len())
 }
@@ -234,7 +240,13 @@ pub(crate) fn validate_noted(
     if u32::try_from(leaf_count).is_err() {
         return Err("LeafCountOutOfRange");
     }
-    if leaf_count == 0 || leaf_index >= leaf_count {
+    if leaf_count == 0 {
+        if *root != noted_count_root(&[0; HASH_SIZE], 0) {
+            return Err("RootMismatch");
+        }
+        return Err("LeafIndexOutOfRange");
+    }
+    if leaf_index >= leaf_count {
         return Err("LeafIndexOutOfRange");
     }
     let mut directions = Vec::new();

@@ -62,7 +62,8 @@ schema V5 is not released, so the node changes the V5 formats in place.
 The node makes a noted tree as specified in
 `crates/data-tree/docs/spec.md` section 13. The leaves have ledger transaction
 order. Each leaf size is the raw `data_size`. The note is the cumulative raw
-size. The note does not use chunk padding.
+size. The note does not use chunk padding. Zero leaves give a root of 32 zero
+bytes. The count wrapper is not applied.
 
 The noted tree does not accept a zero-size leaf. Structural transaction
 validation rejects `data_size == 0` before the mempool or a block producer can

@@ -12,9 +12,10 @@ use crate::types::{HASH_SIZE, NodeHash};
 const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 
 /// A built noted tree. Its root binds the inner root and the leaf count.
+/// An empty tree has no inner node. Its root is 32 zero bytes.
 #[derive(Debug)]
 pub struct NotedTree {
-    root: TreeNode,
+    root: Option<TreeNode>,
     count_root: NodeHash,
 }
 
@@ -51,11 +52,16 @@ enum TreeNodeKind {
 impl NotedTree {
     /// Build a tree from `(value, size)` leaves in order.
     ///
-    /// The builder rejects an empty list, a size of 0 at any position, and a
-    /// cumulative end that does not fit in `u64` (spec §13).
+    /// An empty list has a root of 32 zero bytes. The count wrapper is not
+    /// applied. The builder rejects a size of 0 at any position, a leaf count
+    /// above `u32::MAX`, and a cumulative end that does not fit in `u64`
+    /// (spec §13).
     pub fn from_leaves(leaves: &[([u8; HASH_SIZE], u64)]) -> Result<Self, NotedError> {
         if leaves.is_empty() {
-            return Err(NotedError::Empty);
+            return Ok(Self {
+                root: None,
+                count_root: noted_count_root(&NodeHash::from([0; HASH_SIZE]), 0)?,
+            });
         }
         checked_noted_leaf_count(leaves.len())?;
         let mut end = 0_u64;
@@ -79,7 +85,10 @@ impl NotedTree {
         }
         let root = nodes.pop().expect("the input has at least one leaf");
         let count_root = noted_count_root(&root.hash, root.leaf_count)?;
-        Ok(Self { root, count_root })
+        Ok(Self {
+            root: Some(root),
+            count_root,
+        })
     }
 
     /// Return the tree root.
@@ -89,25 +98,31 @@ impl NotedTree {
 
     /// Return the number of leaves.
     pub fn leaf_count(&self) -> usize {
-        self.root.leaf_count
+        self.root.as_ref().map(|root| root.leaf_count).unwrap_or(0)
     }
 
     /// Return the leaf-to-root proof for `leaf_index` (spec §13).
     pub fn proof(&self, leaf_index: usize) -> Result<Vec<u8>, NotedError> {
-        if leaf_index >= self.leaf_count() {
+        let Some(root) = &self.root else {
             return Err(NotedError::LeafIndexOutOfRange {
                 leaf_index,
-                leaf_count: self.leaf_count(),
+                leaf_count: 0,
+            });
+        };
+        if leaf_index >= root.leaf_count {
+            return Err(NotedError::LeafIndexOutOfRange {
+                leaf_index,
+                leaf_count: root.leaf_count,
             });
         }
-        let depth = path_steps(leaf_index, self.leaf_count())
+        let depth = path_steps(leaf_index, root.leaf_count)
             .expect("the index is below the non-zero leaf count")
             .count();
         let capacity = (depth + 1)
             .checked_mul(STEP_SIZE)
             .expect("a proof for a materialized tree fits usize");
         let mut proof = Vec::with_capacity(capacity);
-        append_proof(&self.root, leaf_index, &mut proof);
+        append_proof(root, leaf_index, &mut proof);
         debug_assert_eq!(proof.len(), capacity);
         Ok(proof)
     }
@@ -123,6 +138,16 @@ pub fn validate_noted_path(
     leaf_count: usize,
     proof: &[u8],
 ) -> Result<NotedPath, NotedError> {
+    if leaf_count == 0 {
+        let empty_root = noted_count_root(&NodeHash::from([0; HASH_SIZE]), 0)?;
+        if *root != empty_root {
+            return Err(NotedError::RootMismatch);
+        }
+        return Err(NotedError::LeafIndexOutOfRange {
+            leaf_index,
+            leaf_count,
+        });
+    }
     checked_noted_leaf_count(leaf_count)?;
     let mut steps = path_steps(leaf_index, leaf_count).ok_or(NotedError::LeafIndexOutOfRange {
         leaf_index,

@@ -888,10 +888,10 @@ impl DataTransactionLedger {
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
     ) -> Result<(H256, Vec<TxRootProof>), NotedError> {
-        if data_txs.is_empty() {
-            return Ok((H256::zero(), vec![]));
-        }
         let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
+        if data_txs.is_empty() {
+            return Ok((H256(*tree.root().as_bytes()), vec![]));
+        }
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {
@@ -911,9 +911,6 @@ impl DataTransactionLedger {
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
     ) -> Result<H256, NotedError> {
-        if data_txs.is_empty() {
-            return Ok(H256::zero());
-        }
         let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
         Ok(H256(*tree.root().as_bytes()))
     }

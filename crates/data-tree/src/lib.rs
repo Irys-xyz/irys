@@ -3,7 +3,7 @@
 //! One tree commits to uploaded bytes, to `data_size`, and to the geometry:
 //! chunk proofs, segment proofs, and the size witness (spec §1–§5). This crate
 //! also provides the noted tree for indexes whose leaves have no fixed position
-//! (spec §12). This crate has no L1 types.
+//! (spec §13). This crate has no L1 types.
 //! Only `docs/spec.md` binds this crate. Everything in that file is implemented
 //! here.
 //!

@@ -151,8 +151,16 @@ pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedEr
     u32::try_from(leaf_count).map_err(|_| NotedError::LeafCountOutOfRange { leaf_count })
 }
 
-/// `H(0x14 ‖ inner_root ‖ be32(leaf_count))`: a noted-tree count root (spec §13).
+/// Noted-tree root (spec §13).
+///
+/// `leaf_count == 0` returns 32 zero bytes and ignores `inner_root`. The count
+/// wrapper is not applied. An empty ledger keeps this zero `tx_root`.
+/// Any other count is `H(0x14 ‖ inner_root ‖ be32(leaf_count))`.
+/// A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
 pub fn noted_count_root(inner_root: &NodeHash, leaf_count: usize) -> Result<NodeHash, NotedError> {
+    if leaf_count == 0 {
+        return Ok(NodeHash::from([0; HASH_SIZE]));
+    }
     let leaf_count = checked_noted_leaf_count(leaf_count)?;
     Ok(NodeHash::from(digest(
         TreeDomainTag::NotedCount.as_byte(),

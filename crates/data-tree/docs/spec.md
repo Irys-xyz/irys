@@ -593,7 +593,7 @@ ingress_empty(S, 0)                 = 0b61b49d1022b3768ea85ae73f92d2995b189eb012
 | Segment range proofs | testing geometry, `n = 117`: one segment; a range inside one chunk; a range across a chunk boundary; one whole chunk; multiple chunks; the first segment; the last partial segment; and the whole data. The one-segment proof equals the segment-proof format |
 | Multi-segment | option B. In one chunk, `m` = 1, 2, 4 and 64: each case is `m` segment proofs (the `h` in-chunk siblings each) and one shared chunk proof. The full segment proof is those siblings concatenated with the chunk proof, including when `C = 1`. An adjacent pair in one chunk. A pair in two chunks, which is two chunk proofs |
 | Negative | wrong `data_size` with the same `C` and with another `C`; `c ≥ C`; proof one hash too long and too short; empty proof for `C > 1`; chunk length ±1; one flipped bit per sibling; a zero-padded segment; `data_size = 0`; a valid proof shown at another index with different bytes; a 64 B segment equal to `l ‖ r`; a commitment re-derived from an unauthenticated pair (§6); a pinned sibling that is not `empty(ℓ)`, one at level 0 and one at a higher level, each under its malicious commitment; test geometry, `n = 20`, a hash other than `empty(0)` at leaf 3: segments 0 and 1 verify and segments 2 and 3 fail (§5); an honest chunk proof and an honest segment proof whose last hash is `size_witness(G, n+1)`; `n = 96` chunk 2 shown as chunk 1 of `n' = 64` against the re-derived commitment (§6); `size_proof_wrong_size`: for `n` in {1, 8, 9, 32, 33, 112, 157}, test geometry, the honest rightmost chunk proof and rightmost segment proof of the `n'`-byte upload against `H(0x0C ‖ data_tree_root(n) ‖ size_witness(G, n'))`, for `n' = n − 1`, `n + 1`, the nearest size with another `C`, and the nearest segment boundary with the same `C`; `chunk_root_as_leaf`: a one-chunk proof against `H(0x0C ‖ R_0 ‖ size_witness(G, n))`, a climb that starts at `R_0` instead of `chunk_leaf(0, R_0)`; `rightmost_segment_padding_slot`: `n = 20`, claimed `n' = 25` (`s' = 4`, `j = 3`, one byte), the honest siblings of position 3 and the re-derived commitment for 25, which fails because the honest leaf 3 is `leaf("")`. Each of the last four fails with `CommitmentMismatch` |
-| Noted tree | positive trees with 1, 2, 3, 5, and 8 leaves; first, middle, and last proofs for each applicable shape. Negative cases use a wrong leaf index, a wrong leaf count that changes the path length, a wrong count with the same path shape (`N = 3` against `N = 4`), one bad note for each of rules a, b, and c in §13, one extra step, one missing step, and `leaf_index >= leaf_count` |
+| Noted tree | positive trees with 0, 1, 2, 3, 5, and 8 leaves; first, middle, and last proofs for each applicable non-empty shape. The empty tree root is 32 zero bytes and has no proof. Negative cases use a wrong leaf index, a wrong leaf count that changes the path length, a wrong count with the same path shape (`N = 3` against `N = 4`), one bad note for each of rules a, b, and c in §13, one extra step, one missing step, and `leaf_index >= leaf_count` |
 
 ## 11. Decision log
 
@@ -627,6 +627,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-08 | The data commitment uses its own tag: `data_commitment = H(0x0E ‖ data_tree_root ‖ size_witness(G, n))`. It does not use the internal-node tag `0x01`. A commitment that uses the node form can also be named as a tree root for an honest upload of `2^k` chunks. No hash work is necessary to name it, and its chunks open under that name. A store or an API that keeps tree roots and commitments together can then use one type as the other type. The distinct tag makes the two preimage forms different by construction. The external gateway requested this rule and uses the same vectors. Proof bytes do not change. Commitments, chunk keys, and values derived from them change. This rule supersedes the commitment formulas in the 2026-10-18 witness-layout row, Q10, the 2026-10-22 size-witness rows, and the 2026-10-28 chunk-leaf row. |
 | Current | One registry is shared with the gateway to prevent further collisions. It assigns `0x05` to node-ledger `tx_root` leaves, `0x06` and `0x07` to the noted tree, `0x09` through `0x0b` to the ingress tree, `0x0c` to data commitments, `0x0d` through `0x13` to gateway values, and `0x14` to the noted count root. Tags `0x05` through `0x07` were reserved for an earlier `tx_root` design that this work replaces. The ingress tree took `0x09` through `0x0b`. |
 | Current | The noted root is `H(0x14 ‖ inner_root ‖ be32(leaf_count))`. The verifier already has the leaf count, so this costs one hash and no proof bytes. It closes the shape ambiguity and lets the root alone fix the tree shape and count. Receipts remain valid if headers later drop the transaction id list. The root has no total-size witness. The last leaf's note proves the total, the raw total is not in the header, and a second total could disagree with the notes. This supersedes only the no-wrapper rule in the earlier noted-tree row. |
+| Current | An empty noted tree has leaf count 0 and a root of 32 zero bytes. The count wrapper is not applied. An empty ledger uses this root, so the wrapper must not change it. A proof has no leaf to open, so every leaf index fails. |
 
 Status: binding. The last chunk is a perfect subtree with empty leaves, and the chunk level keeps today's RFC 6962 shape over chunk leaves. Those shape rules are part of the confirmed data tree. They are not a separate log row.
 
@@ -771,10 +772,11 @@ T(L):
     k = largest power of two below |L|
     return noted_node(T(L[0..k]), T(L[k..]), L[k - 1].end)
 
-root(L) = noted_count_root(T(L), |L|)
+root(L) = 32 zero bytes                    if |L| = 0
+        = noted_count_root(T(L), |L|)      if |L| > 0
 ```
 
-A one-leaf inner tree is its noted leaf hash. The count root wraps every inner tree, including a one-leaf tree. The builder rejects an empty leaf list and a leaf count above `u32::MAX`. It rejects a size of 0 at every position. It uses checked addition for each cumulative end. It rejects a sum that is greater than `u64::MAX`.
+A one-leaf inner tree is its noted leaf hash. The count root wraps every non-empty inner tree, including a one-leaf tree. An empty leaf list has a root of 32 zero bytes. The builder does not apply the count wrapper. It rejects a leaf count above `u32::MAX`. It rejects a size of 0 at every position. It uses checked addition for each cumulative end. It rejects a sum that is greater than `u64::MAX`.
 
 ### 13.2 Proof format
 
@@ -796,13 +798,13 @@ Each step is 40 bytes. `leaf_index` and `leaf_count` are verifier inputs. They a
 40 + 40 × depth(leaf_index, leaf_count)
 ```
 
-The verifier rejects any other length before it hashes. It rejects `leaf_count == 0`, a count above `u32::MAX`, and `leaf_index >= leaf_count`.
+The verifier rejects any other length before it hashes. It rejects a count above `u32::MAX` and `leaf_index >= leaf_count`. For `leaf_count == 0` the root must be 32 zero bytes. There is no leaf, so the path check then fails. The verifier does not hash a proof for an empty tree.
 
 ### 13.3 Verification
 
 The verifier does these steps in order:
 
-1. Check `leaf_count` and `leaf_index`.
+1. If `leaf_count` is 0, require the supplied root to be 32 zero bytes. Then reject the path: no leaf index is valid. Do not apply the count wrapper. Otherwise check that `leaf_count` fits in `u32` and that `leaf_index < leaf_count`.
 2. Compute the RFC 9162 depth. Check the exact proof length.
 3. Read the leaf value and `end`. Require `end > 0`. Start with `noted_leaf(value, end)`.
 4. Get all directions from `(leaf_index, leaf_count)` with the RFC 9162 inclusion walk. A pivot does not select a direction.
@@ -838,7 +840,7 @@ It writes one checked size witness last. The result is byte-for-byte equal to
 
 ### 13.5 Cost
 
-For `n` leaves, the builder hashes `n` leaves, `n - 1` nodes, and one count root. It uses `O(n)` memory. A proof has `depth + 1` steps and uses `40 × (depth + 1)` bytes. Verification hashes one leaf, one node for each path step, and one count root. It uses `O(depth)` proof bytes and constant working memory.
+For zero leaves the builder hashes nothing and returns 32 zero bytes. For `n > 0` leaves, the builder hashes `n` leaves, `n - 1` nodes, and one count root. It uses `O(n)` memory. A proof has `depth + 1` steps and uses `40 × (depth + 1)` bytes. Verification hashes one leaf, one node for each path step, and one count root. It uses `O(depth)` proof bytes and constant working memory. An empty path check hashes nothing.
 
 ## Appendix A. Measurements
 

@@ -193,7 +193,8 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
 
 const NOTED_TREE_DESCRIPTION: &str = concat!(
     "Noted trees and leaf-to-root proofs (spec §10, §13). ",
-    "Positive trees have 1, 2, 3, 5, and 8 leaves. ",
+    "Positive trees have 0, 1, 2, 3, 5, and 8 leaves. ",
+    "The empty tree root is 32 zero bytes and has no proof. ",
     "Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. ",
     "Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. ",
     "Negative cases record the exact NotedError variant."
@@ -459,6 +460,14 @@ fn primitive_cases() -> Vec<PrimitiveCase> {
 
 fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let mut cases = Vec::new();
+    let empty = NotedTree::from_leaves(&[]).expect("an empty noted tree has a zero root");
+    assert_eq!(empty.root().as_bytes(), &[0; HASH_SIZE]);
+    cases.push(NotedTreeCase::Positive {
+        name: "0_leaves".to_string(),
+        leaves: Vec::new(),
+        root: hex_of(empty.root()),
+        proofs: Vec::new(),
+    });
     for leaf_count in [1_usize, 2, 3, 5, 8] {
         let leaves = noted_leaves(leaf_count);
         let input: Vec<([u8; HASH_SIZE], u64)> =
@@ -646,7 +655,6 @@ fn set_noted_note(proof: &mut [u8], step: usize, note: u64) {
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
-        NotedError::Empty => "Empty",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",

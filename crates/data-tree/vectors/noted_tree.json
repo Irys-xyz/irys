@@ -1,6 +1,13 @@
 {
-  "description": "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 1, 2, 3, 5, and 8 leaves. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant.",
+  "description": "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant.",
   "cases": [
+    {
+      "kind": "positive",
+      "name": "0_leaves",
+      "leaves": [],
+      "root": "0000000000000000000000000000000000000000000000000000000000000000",
+      "proofs": []
+    },
     {
       "kind": "positive",
       "name": "1_leaves",

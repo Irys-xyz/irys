@@ -48,8 +48,8 @@ const MULTI_SEGMENT_CASES: usize = 6;
 /// plus the spec §5 verifier-rule cases.
 const FIXED_NEGATIVE_CASES: usize = 23;
 
-/// Five positive shapes and nine required negative noted-tree cases (spec §10).
-const NOTED_TREE_CASES: usize = 14;
+/// Six positive shapes, including the empty tree, and nine negative cases (spec §10).
+const NOTED_TREE_CASES: usize = 15;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -271,7 +271,7 @@ fn shared_vectors_match_the_crate_and_spec() {
 fn check_noted(file: &VectorFile<NotedTreeCase>) {
     assert_eq!(
         file.description,
-        "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 1, 2, 3, 5, and 8 leaves. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant."
+        "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant."
     );
     for case in &file.cases {
         match case {
@@ -343,7 +343,6 @@ fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
-        NotedError::Empty => "Empty",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",

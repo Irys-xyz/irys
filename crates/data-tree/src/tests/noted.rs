@@ -2,8 +2,10 @@
 
 use proptest::prelude::*;
 
+use sha2::{Digest as _, Sha256};
+
 use crate::error::NotedError;
-use crate::hash::{noted_count_root, noted_leaf, noted_node};
+use crate::hash::{TreeDomainTag, noted_count_root, noted_leaf, noted_node};
 use crate::noted::{NotedPath, NotedTree, validate_noted_path};
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
@@ -52,11 +54,45 @@ fn every_leaf_returns_its_exact_range() {
 }
 
 #[test]
-fn builder_rejects_empty_zero_sizes_and_overflow() {
-    assert!(matches!(
-        NotedTree::from_leaves(&[]),
-        Err(NotedError::Empty)
-    ));
+fn empty_noted_tree_root_is_32_zero_bytes() {
+    assert_eq!(
+        NotedTree::from_leaves(&[]).map(|tree| (tree.leaf_count(), *tree.root().as_bytes())),
+        Ok((0, [0; HASH_SIZE]))
+    );
+    let tree = NotedTree::from_leaves(&[]).unwrap();
+    assert_eq!(
+        noted_count_root(&NodeHash::from([9; HASH_SIZE]), 0).unwrap(),
+        tree.root()
+    );
+
+    let mut wrapped = Vec::with_capacity(37);
+    wrapped.push(TreeDomainTag::NotedCount.as_byte());
+    wrapped.extend_from_slice(&[0; HASH_SIZE]);
+    wrapped.extend_from_slice(&0_u32.to_be_bytes());
+    assert_ne!(tree.root().as_bytes(), Sha256::digest(&wrapped).as_slice());
+
+    assert_eq!(
+        validate_noted_path(&tree.root(), 0, 0, &[]),
+        Err(NotedError::LeafIndexOutOfRange {
+            leaf_index: 0,
+            leaf_count: 0,
+        })
+    );
+    assert_eq!(
+        validate_noted_path(&NodeHash::from([1; HASH_SIZE]), 0, 0, &[]),
+        Err(NotedError::RootMismatch)
+    );
+    assert_eq!(
+        tree.proof(0),
+        Err(NotedError::LeafIndexOutOfRange {
+            leaf_index: 0,
+            leaf_count: 0,
+        })
+    );
+}
+
+#[test]
+fn builder_rejects_zero_sizes_and_overflow() {
     for (sizes, leaf_index) in [(&[0, 1, 1][..], 0), (&[1, 0, 1], 1), (&[1, 1, 0], 2)] {
         assert!(matches!(
             NotedTree::from_leaves(&leaves(sizes)),
@@ -75,10 +111,7 @@ fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
     let proof = tree.proof(1).unwrap();
     assert_eq!(
         validate_noted_path(&tree.root(), 0, 0, &proof),
-        Err(NotedError::LeafIndexOutOfRange {
-            leaf_index: 0,
-            leaf_count: 0,
-        })
+        Err(NotedError::RootMismatch)
     );
     assert_eq!(
         validate_noted_path(&tree.root(), 3, 3, &proof),
