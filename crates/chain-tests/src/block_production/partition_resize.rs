@@ -93,7 +93,10 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         previous.diff,
         &parent.config.consensus.difficulty_adjustment,
     );
-    assert_eq!(activation.diff, resize.activation_difficulty(normal, 10));
+    assert_eq!(
+        activation.diff,
+        resize.scaled_activation_difficulty(normal, 10)
+    );
     assert_eq!(activation.last_diff_timestamp, activation.timestamp);
     let geometry = epoch.geometry();
     assert_eq!(geometry.partition_chunks, 8);

@@ -419,7 +419,8 @@ async fn fission_genesis_difficulty_is_sized_once(
         assert_eq!(genesis.diff, resized_diff);
         assert_ne!(
             genesis.diff,
-            fission.activation_difficulty(resized_diff, consensus.num_chunks_in_recall_range),
+            fission
+                .scaled_activation_difficulty(resized_diff, consensus.num_chunks_in_recall_range),
             "the resized genesis difficulty must not be scaled again"
         );
         assert_eq!(context.geometry().recall_chunks, fission.recall_chunks);
@@ -459,7 +460,7 @@ async fn fission_genesis_difficulty_is_sized_once(
     } else {
         assert_eq!(
             epoch_diff,
-            fission.activation_difficulty(normal, consensus.num_chunks_in_recall_range)
+            fission.scaled_activation_difficulty(normal, consensus.num_chunks_in_recall_range)
         );
     }
 }
@@ -633,6 +634,46 @@ async fn fission_genesis_uses_fixed_activation_values() {
         ensure_genesis_matches_fission_activation(&config, &legacy.block, &legacy.commitments)
             .unwrap_err();
     assert!(err.to_string().contains("activation_difficulty"), "{err}");
+
+    // E after genesis: the fixed difficulty is refused, and the genesis
+    // builder does not use it.
+    let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
+    if let Some(fission) = later_config.consensus.get_mut().hardforks.fission.as_mut() {
+        fission.activation_difficulty = Some(U256::from(1_000_000_u64));
+    }
+    let later_config = Config::new_with_random_peer_id(later_config);
+    let later = build_signed_genesis_block(&later_config, &miners)
+        .await
+        .unwrap();
+    assert_eq!(later.block.diff, legacy.block.diff);
+    let err =
+        ensure_genesis_matches_fission_activation(&later_config, &later.block, &later.commitments)
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("not the Fission activation block"),
+        "{err}"
+    );
+
+    // A fixed value equal to the legacy genesis difficulty would let a legacy
+    // genesis pass as a Fission one.
+    let mut same_as_legacy = config.node_config.clone();
+    if let Some(fission) = same_as_legacy
+        .consensus
+        .get_mut()
+        .hardforks
+        .fission
+        .as_mut()
+    {
+        fission.activation_difficulty = Some(legacy.block.diff);
+    }
+    let same_as_legacy = Config::new_with_random_peer_id(same_as_legacy);
+    let err = ensure_genesis_matches_fission_activation(
+        &same_as_legacy,
+        &legacy.block,
+        &legacy.commitments,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot tell"), "{err}");
 
     let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
     let state = snapshot.partition_resize.expect("genesis is E");

@@ -301,15 +301,43 @@ fn genesis_difficulty(
 /// but genesis was built without Fission (its difficulty is the legacy one).
 /// Such a config is an activation timestamp set at or before the genesis of an
 /// existing chain; starting would cut every drive to the resized partition.
+/// With a fixed `activation_difficulty`, genesis must have that difficulty,
+/// and it must differ from the legacy one. The fixed value is refused when
+/// genesis is not the activation block: only a genesis activation uses it.
 pub fn ensure_genesis_matches_fission_activation(
     config: &Config,
     genesis: &IrysBlockHeader,
     commitments: &[CommitmentTransaction],
 ) -> eyre::Result<()> {
     let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
+        eyre::ensure!(
+            config
+                .consensus
+                .hardforks
+                .fission
+                .is_none_or(|fission| fission.activation_difficulty.is_none()),
+            "[hardforks.fission] activation_difficulty is set, but genesis is not the Fission activation block: the fixed difficulty applies only to a genesis activation. Remove activation_difficulty"
+        );
         return Ok(());
     };
+    let total_pledges = commitments
+        .iter()
+        .filter(|c| matches!(c.commitment_type(), CommitmentTypeV2::Pledge { .. }))
+        .count() as u64;
+    let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
     if let Some(fixed) = fission.activation_difficulty {
+        // The legacy difficulty is the fingerprint of a genesis built without
+        // Fission. A fixed value equal to it cannot tell the two apart.
+        let legacy = calculate_initial_difficulty(
+            &config.consensus,
+            config.consensus.num_chunks_in_recall_range,
+            packed_partitions,
+        );
+        eyre::ensure!(
+            !legacy.is_ok_and(|legacy| legacy == fixed),
+            "[hardforks.fission] activation_difficulty {} equals the genesis difficulty without Fission for this config, so startup cannot tell a Fission genesis from a legacy one. Choose another activation_difficulty",
+            fixed
+        );
         eyre::ensure!(
             genesis.diff == fixed,
             "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the configured activation_difficulty {}: this genesis was built without it. Set an activation_timestamp after the genesis timestamp",
@@ -318,11 +346,6 @@ pub fn ensure_genesis_matches_fission_activation(
         );
         return Ok(());
     }
-    let total_pledges = commitments
-        .iter()
-        .filter(|c| matches!(c.commitment_type(), CommitmentTypeV2::Pledge { .. }))
-        .count() as u64;
-    let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
     // A Fission rate that rounds to zero is a mismatch, not a config error:
     // a legacy genesis can have a nonzero rate here, and raising the packed
     // count to clear the error can make the two rates equal.

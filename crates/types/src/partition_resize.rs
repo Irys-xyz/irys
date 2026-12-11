@@ -63,9 +63,10 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
-    /// Fixed difficulty for activation block E. Unset: E's adjusted difficulty
-    /// with `old recall / new recall` times the winning hashes, or for a
-    /// genesis E the initial difficulty sized for the resized recall range.
+    /// Fixed genesis difficulty when genesis is activation block E. Startup
+    /// refuses it when E is a later block: a fixed difficulty there would
+    /// change E's fork-choice weight against a sibling that does not activate.
+    /// Unset: the initial difficulty sized for the resized recall range.
     #[serde(default)]
     pub activation_difficulty: Option<U256>,
     /// Fixed partition-ID floor set at E. Unset: the byte-preserving floor,
@@ -201,13 +202,10 @@ impl Fission {
         .map_err(|_| PartitionResizeError::Overflow("partition-ID floor"))
     }
 
-    /// The configured fixed difficulty when set. Otherwise: mining accepts
-    /// hash >= difficulty, so there are MAX - difficulty + 1 winners; widen that
-    /// inclusive set, saturating at the entire 256-bit hash space.
-    pub fn activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
-        if let Some(fixed) = self.activation_difficulty {
-            return fixed;
-        }
+    /// Mining accepts hash >= difficulty, so there are MAX - difficulty + 1
+    /// winners; widen that inclusive set, saturating at the entire 256-bit hash
+    /// space.
+    pub fn scaled_activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
         let factor = U256::from(old_recall_chunks / self.recall_chunks);
         (U256::MAX - difficulty)
             .checked_add(U256::from(1))
@@ -322,15 +320,16 @@ mod tests {
         let resize = Fission::proposed(UnixTimestamp::from_secs(0));
         for winners in [1_u64, 2, 100, 1_000_000] {
             let diff = U256::MAX - U256::from(winners - 1);
-            let new = resize.activation_difficulty(diff, 400);
+            let new = resize.scaled_activation_difficulty(diff, 400);
             assert_eq!(U256::MAX - new + U256::from(1), U256::from(winners * 5));
         }
         for diff in [U256::zero(), U256::from(1), U256::MAX / U256::from(2)] {
-            assert_eq!(resize.activation_difficulty(diff, 400), U256::zero());
+            assert_eq!(resize.scaled_activation_difficulty(diff, 400), U256::zero());
         }
     }
 
-    /// Each fixed value replaces the value activation otherwise derives.
+    /// The fixed floor and reserve replace the values activation otherwise
+    /// derives. The fixed difficulty is used by the genesis builder only.
     #[test]
     fn fixed_activation_values_replace_scaling() -> Result<()> {
         let config = ConsensusConfig::mainnet();
@@ -343,10 +342,6 @@ mod tests {
             ..scaled
         };
         fixed.validate(&config)?;
-
-        let diff = U256::MAX - U256::from(99);
-        assert_ne!(scaled.activation_difficulty(diff, 400), U256::from(12_345));
-        assert_eq!(fixed.activation_difficulty(diff, 400), U256::from(12_345));
 
         let floor = |params| -> Result<u64> {
             Ok(PartitionResizeState::activate(params, &config, &block, 1000)?.preserved_id_floor)

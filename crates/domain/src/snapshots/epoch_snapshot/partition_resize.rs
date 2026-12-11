@@ -265,7 +265,7 @@ mod tests {
                 .hardforks
                 .fission
                 .unwrap()
-                .activation_difficulty(previous.diff, 10)
+                .scaled_activation_difficulty(previous.diff, 10)
         );
         block.diff = difficulty;
         block.last_diff_timestamp =
