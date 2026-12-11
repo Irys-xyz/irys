@@ -562,9 +562,10 @@ fn refuse_duplicate_drive_paths(paths: &[PathBuf]) -> eyre::Result<()> {
 /// Reads every configured drive's packing params before any is opened. A
 /// drive whose file cannot be read or parsed, or that is foreign (newer
 /// version, other chain, other genesis, or other miner), is an error naming
-/// it: no drive is skipped. Each module opens parked (open never changes what
-/// a drive holds); the storage module service applies the startup verdict
-/// from the first assignment update. Nothing is written here.
+/// it: no drive is skipped. Each module opens parked (open never changes a
+/// drive's assignment, but a finalized partition resize truncates it); the
+/// storage module service applies the startup verdict from the first
+/// assignment update. Nothing is written here.
 pub fn read_startup_drives(
     config: &Config,
     paths: &[PathBuf],

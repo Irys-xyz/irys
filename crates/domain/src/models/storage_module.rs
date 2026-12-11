@@ -2440,10 +2440,11 @@ fn recover_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 impl StorageModule {
     /// Initializes a new StorageModule. The submodule index is RocksDB v1.
     ///
-    /// Open never changes what a drive holds. An assignment is accepted for
+    /// Open never changes a drive's assignment. An assignment is accepted for
     /// a drive whose file is missing (a fresh drive) or already records
     /// exactly that assignment; any other is refused. Startup opens every
     /// drive parked, and the storage module service applies the verdict.
+    /// A partition resize journal on the drive still truncates it during open.
     pub fn new(storage_module_info: &StorageModuleInfo, config: &Config) -> eyre::Result<Self> {
         Self::new_with_finalized_resize(storage_module_info, config, None)
     }
