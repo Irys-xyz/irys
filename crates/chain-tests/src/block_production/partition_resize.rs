@@ -544,3 +544,90 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
     restarted.stop().await;
     Ok(())
 }
+
+/// A peer joining a chain whose genesis is E: it rebuilds the same genesis
+/// activation, gets the resize journal on its drives at startup, validates the
+/// genesis node's resized blocks, and mines a block the genesis node accepts.
+#[test_log::test(tokio::test)]
+async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(4);
+    let signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&signer]);
+    let c = config.consensus.get_mut();
+    c.num_chunks_in_partition = 20;
+    c.num_chunks_in_recall_range = 10;
+    c.epoch.submit_ledger_epoch_length = 100;
+    c.hardforks.fission = Some(Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+    });
+    let genesis = IrysNodeTest::new_genesis(config)
+        .start_and_wait_for_packing("RESIZE_GENESIS_NET", 30)
+        .await;
+    let genesis_resize = genesis
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot()
+        .partition_resize
+        .expect("genesis is E");
+    assert_eq!(genesis_resize.activation_height, 0);
+
+    // Brings the peer through block sync, its pledge and an epoch block.
+    let peer = genesis.testing_peer_with_assignments(&signer).await?;
+    let epoch = peer
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    assert_eq!(epoch.partition_resize, Some(genesis_resize));
+    assert_eq!(epoch.partition_chunks(), 8);
+
+    let module_infos = irys_domain::drive_verdict::startup_storage_module_infos(
+        &epoch,
+        &peer.submodule_paths(),
+        peer.node_ctx.genesis_hash,
+    );
+    assert!(
+        module_infos.iter().any(|m| !m.submodules.is_empty()),
+        "no storage submodule to check truncation on"
+    );
+    let max_len = 8 * epoch.config.consensus.chunk_size;
+    for module in &module_infos {
+        for (_, path) in &module.submodules {
+            let path = peer.cfg.base_directory.join(path);
+            assert!(path.join("partition_resize.json").exists());
+            assert!(std::fs::metadata(path.join("chunks.dat"))?.len() <= max_len);
+        }
+    }
+
+    let peer_block = peer.mine_block().await?;
+    assert_eq!(peer_block.miner_address, signer.address());
+    assert!(u64::from(peer_block.poa.partition_chunk_offset) < 8);
+    genesis
+        .wait_for_block_at_height(peer_block.height, 30)
+        .await?;
+    assert_eq!(
+        genesis
+            .get_block_by_height(peer_block.height)
+            .await?
+            .block_hash,
+        peer_block.block_hash
+    );
+
+    let genesis_block = genesis.mine_block().await?;
+    peer.wait_for_block_at_height(genesis_block.height, 30)
+        .await?;
+    assert_eq!(
+        peer.get_block_by_height(genesis_block.height)
+            .await?
+            .block_hash,
+        genesis_block.block_hash
+    );
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}
