@@ -36,17 +36,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, instrument, trace, warn};
 
+/// Publish header lookup batches, recorded only after a test opts in. `None`
+/// means off, so test builds that never read it do not grow it.
 #[cfg(feature = "test-utils")]
-static PUBLISH_HEADER_LOOKUP_BATCHES: std::sync::Mutex<Vec<Vec<IrysTransactionId>>> =
-    std::sync::Mutex::new(Vec::new());
+static PUBLISH_HEADER_LOOKUP_BATCHES: std::sync::Mutex<Option<Vec<Vec<IrysTransactionId>>>> =
+    std::sync::Mutex::new(None);
 
+/// Returns the batches recorded since the last call and keeps recording on.
+/// The first call turns recording on and returns an empty list. The record is
+/// process-wide: use it only in a test with one node.
 #[cfg(feature = "test-utils")]
 pub fn take_publish_header_lookup_batches() -> Vec<Vec<IrysTransactionId>> {
-    std::mem::take(
-        &mut *PUBLISH_HEADER_LOOKUP_BATCHES
-            .lock()
-            .expect("publish header lookup observer lock poisoned"),
-    )
+    PUBLISH_HEADER_LOOKUP_BATCHES
+        .lock()
+        .expect("publish header lookup observer lock poisoned")
+        .replace(Vec::new())
+        .unwrap_or_default()
 }
 
 /// Errors from mempool transaction selection and bundling.
@@ -1063,10 +1068,13 @@ async fn get_publish_txs_and_proofs(
         // TODO: improve this
         let publish_txids_for_lookup = publish_txids.clone();
         #[cfg(feature = "test-utils")]
-        PUBLISH_HEADER_LOOKUP_BATCHES
+        if let Some(batches) = PUBLISH_HEADER_LOOKUP_BATCHES
             .lock()
             .expect("publish header lookup observer lock poisoned")
-            .push(publish_txids.clone());
+            .as_mut()
+        {
+            batches.push(publish_txids.clone());
+        }
         let TxLookupResult {
             found: mut tx_headers,
             missing,

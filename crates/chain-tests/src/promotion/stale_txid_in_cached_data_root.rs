@@ -417,6 +417,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
             Ok(())
         })?;
 
+        // Turn recording on and drop earlier batches.
         let _ = irys_actors::tx_selector::take_publish_header_lookup_batches();
         let selected = select_best_txs_in_task(&genesis_node)
             .await?
