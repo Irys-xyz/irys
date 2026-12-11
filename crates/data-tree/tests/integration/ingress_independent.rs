@@ -1,15 +1,19 @@
 //! Independently generated signer-bound ingress vectors.
+//!
+//! `tests/python/ingress_ref.py` writes every output field of
+//! `vectors/ingress-independent.json` from the spec text alone. It reads no
+//! crate source. Do not regenerate the file with the crate.
 
 use std::fs;
 use std::path::PathBuf;
 
 use irys_data_tree::{
     DataCommitment, DataTree, Geometry, HASH_SIZE, IngressRoot, IngressTreeBuilder,
-    ingress_range_witness, verify_ingress_chunk, verify_ingress_segment,
+    verify_ingress_chunk, verify_ingress_segment,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct Case {
     name: String,
     geometry: VectorGeometry,
@@ -25,13 +29,13 @@ struct Case {
     opening: Option<Opening>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct VectorGeometry {
     chunk_size: u64,
     segments_per_chunk: u32,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct Opening {
     chunk: u32,
     segment: u32,
@@ -134,66 +138,6 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
         }
     }
     assert_eq!(opening_count, 3);
-}
-
-#[test]
-#[ignore = "regenerates commitment-bound fields in the independent ingress vectors"]
-fn generate_independent_ingress_vectors() {
-    let path = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set at test runtime"),
-    )
-    .join("vectors")
-    .join("ingress-independent.json");
-    let text = fs::read_to_string(&path).expect("read independent ingress vectors");
-    let mut cases: Vec<Case> = serde_json::from_str(&text).expect("parse independent vectors");
-
-    for case in &mut cases {
-        let geometry = Geometry::new(case.geometry.chunk_size, case.geometry.segments_per_chunk)
-            .expect("vector geometry is valid");
-        let data = vector_bytes(case.data_size, case.seed);
-        let tree = DataTree::from_bytes(geometry, &data).expect("vector data tree is valid");
-        let commitment = tree.data_commitment();
-        case.data_commitment_hex = hex::encode(commitment.as_bytes());
-        let signer = decode_array::<20>(&case.signer_hex, &case.name, "signer");
-
-        let mut builder = IngressTreeBuilder::new(
-            geometry,
-            commitment,
-            case.data_size,
-            signer,
-            case.chunk_start,
-            case.chunk_end,
-        )
-        .expect("vector ingress range is valid");
-        for chunk in data
-            .chunks(usize::try_from(geometry.chunk_size()).unwrap())
-            .skip(usize::try_from(case.chunk_start).unwrap())
-            .take(usize::try_from(case.chunk_end - case.chunk_start).unwrap())
-        {
-            builder.push_chunk(chunk).expect("vector chunk is valid");
-        }
-        case.ingress_root_hex = hex::encode(builder.finish().expect("complete range").as_bytes());
-
-        if let Some(opening) = &mut case.opening {
-            let witness = ingress_range_witness(
-                &geometry,
-                &commitment,
-                case.data_size,
-                &signer,
-                case.chunk_start,
-                case.chunk_end,
-            )
-            .expect("vector ingress witness is valid");
-            let mut ingress_path =
-                hex::decode(&opening.ingress_path_hex).expect("ingress path hex");
-            let witness_start = ingress_path.len() - HASH_SIZE;
-            ingress_path[witness_start..].copy_from_slice(witness.as_bytes());
-            opening.ingress_path_hex = hex::encode(ingress_path);
-        }
-    }
-
-    let json = serde_json::to_string_pretty(&cases).expect("serialize independent vectors");
-    fs::write(path, format!("{json}\n")).expect("write independent ingress vectors");
 }
 
 #[expect(
