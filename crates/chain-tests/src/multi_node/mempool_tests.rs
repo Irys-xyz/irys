@@ -972,12 +972,9 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
         a_blk1_tx1.header.id
     );
 
-    let a_blk1_tx1_commitment = a_blk1_tx1
-        .header
-        .data_commitment(&a_node.node_ctx.config.data_tree_geometry());
     let a_blk1_tx1_proof1 = a_node.node_ctx.db.view_cache_eyre(|tx| {
         Ok(tx
-            .get::<IngressProofs>(a_blk1_tx1_commitment)?
+            .get::<IngressProofs>(a_blk1_tx1.header.id)?
             .expect("Able to get a_blk1_tx1’s ingress proof from DB"))
     })?;
 

@@ -1,10 +1,11 @@
-//! Canonical-only lookup: given a tx_id and a height bound, find the ledger
-//! chunk range the tx contributed to its Submit ledger.
+//! Submit-ledger inclusion lookups for consensus and node-local callers.
 //!
-//! Used by validation, chunk ingress, and cache pruning to determine the
-//! canonical confirming block for a tx without consulting `CachedDataRoots`.
+//! Consensus callers resolve a tx's start offset on the candidate's own branch.
+//! Node-local chunk ingress and cache pruning resolve the range on the node's
+//! canonical chain without consulting `CachedDataRoots`.
 //!
-//! Two-stage lookup (live tree first, migrated DB as backstop):
+//! [`find_canonical_ledger_range`] uses two stages (live tree first, migrated DB
+//! as backstop):
 //!   1. Pre-migration walk of `block_tree` ≤ `block_migration_depth` blocks
 //!      back from `max_height`, filtered to `ChainState::Onchain`.  Data
 //!      flows tree → DB on migration and never back, so the tree is the
@@ -12,19 +13,181 @@
 //!   2. Migrated-metadata fallback: [`IrysDataTxMetadata`].`included_height`
 //!      + `MigratedBlockHashes` — O(1) DB read once the confirming block
 //!      has migrated out of the tree window.
+//! [`submit_start_offsets_on_branch`] instead walks parent hashes, then uses
+//! finalized metadata strictly below the walk floor. It never reads the node's
+//! canonical chain.
 
+use crate::block_ancestry::{block_header_from_tree_then_db, walk_ancestors_tree_then_db};
 use irys_database::DatabaseProvider;
 use irys_database::{
     block_header_by_hash, canonical_submit_height, tables::MigratedBlockHashes, tx_header_by_txid,
 };
 use irys_domain::{BlockTreeReadGuard, ChainState};
 use irys_types::{
-    DataLedger, IrysBlockHeader, IrysTransactionId, LedgerChunkOffset, LedgerChunkRange,
+    BlockHash, Config, DataLedger, H256, IrysBlockHeader, IrysTransactionId, LedgerChunkOffset,
+    LedgerChunkRange,
 };
 use nodit::interval::ii;
 use reth_db::Database as _;
 use reth_db::transaction::DbTx as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
+
+/// Resolve each requested tx's first Submit-ledger chunk offset on the branch
+/// ending at `parent_hash`.
+///
+/// The candidate's own Submit txs take precedence for same-block promotion.
+/// Recent ancestors are resolved by hash on the candidate's branch. Only
+/// heights strictly below that walk window use finalized canonical metadata,
+/// where the by-height path is branch-invariant.
+pub(crate) fn submit_start_offsets_on_branch(
+    tx_ids: &[H256],
+    parent_hash: BlockHash,
+    own_submit_txs: &[(H256, u64)],
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    config: &Config,
+) -> eyre::Result<BTreeMap<H256, u64>> {
+    if tx_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let chunk_size = config.consensus.chunk_size;
+    eyre::ensure!(chunk_size > 0, "chunk_size must be positive");
+
+    let parent = {
+        let tree = block_tree.read();
+        block_header_from_tree_then_db(&tree, db, &parent_hash)?
+    }
+    .ok_or_else(|| {
+        eyre::eyre!(
+            "Submit offset parent {} is missing from both the block tree and the DB",
+            parent_hash
+        )
+    })?;
+    let candidate_height = parent.height.saturating_add(1);
+
+    let mut remaining: BTreeSet<H256> = tx_ids.iter().copied().collect();
+    let mut offsets = BTreeMap::new();
+
+    let mut own_offset = parent.data_ledgers[DataLedger::Submit].total_chunks;
+    for (tx_id, data_size) in own_submit_txs {
+        if remaining.remove(tx_id) {
+            offsets.insert(*tx_id, own_offset);
+        }
+        own_offset = own_offset.saturating_add(data_size.div_ceil(chunk_size));
+    }
+    if remaining.is_empty() {
+        return Ok(offsets);
+    }
+
+    let walk_depth = crate::block_validation::prior_inclusion_walk_depth(config);
+    let walk_min_height = candidate_height.saturating_sub(walk_depth);
+    let mut inclusion_blocks = Vec::new();
+    walk_ancestors_tree_then_db(block_tree, db, parent_hash, walk_min_height, |header| {
+        let mut included_tx_ids = Vec::new();
+        for tx_id in &header.data_ledgers[DataLedger::Submit].tx_ids.0 {
+            if remaining.remove(tx_id) {
+                included_tx_ids.push(*tx_id);
+            }
+        }
+        if !included_tx_ids.is_empty() {
+            inclusion_blocks.push((header.clone(), included_tx_ids));
+        }
+        Ok(if remaining.is_empty() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })
+    .map_err(|error| {
+        eyre::eyre!(
+            "Submit offset walk from parent {} below candidate height {} failed: {}",
+            parent_hash,
+            candidate_height,
+            error
+        )
+    })?;
+
+    let mut sealed_sizes: BTreeMap<BlockHash, Vec<(H256, u64)>> = {
+        let tree = block_tree.read();
+        inclusion_blocks
+            .iter()
+            .filter_map(|(block, _)| {
+                let submit_tx_ids = &block.data_ledgers[DataLedger::Submit].tx_ids.0;
+                tree.get_sealed_block(&block.block_hash)
+                    .map(|sealed| {
+                        sealed
+                            .transactions()
+                            .get_ledger_txs(DataLedger::Submit)
+                            .iter()
+                            .map(|header| (header.id, header.data_size))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|sizes| sizes.iter().map(|(id, _)| id).eq(submit_tx_ids.iter()))
+                    .map(|sizes| (block.block_hash, sizes))
+            })
+            .collect()
+    };
+
+    for (block, included_tx_ids) in inclusion_blocks {
+        let previous_block = if block.height == 0 {
+            None
+        } else {
+            let previous = {
+                let tree = block_tree.read();
+                block_header_from_tree_then_db(&tree, db, &block.previous_block_hash)?
+            }
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "block header storage inconsistent: block {} at height {} references prev {} which is missing from both the block tree and IrysBlockHeaders",
+                    block.block_hash,
+                    block.height,
+                    block.previous_block_hash
+                )
+            })?;
+            Some(previous)
+        };
+        let block_range = compute_submit_range(&block, previous_block.as_ref())?;
+        let sizes = match sealed_sizes.remove(&block.block_hash) {
+            Some(sizes) => sizes,
+            None => db.view(|tx| submit_tx_sizes_from_db(tx, &block))??,
+        };
+        for tx_id in included_tx_ids {
+            let range = tx_range_within(
+                block_range,
+                &tx_id,
+                chunk_size,
+                &block,
+                || Ok(sizes.clone()),
+            )?
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "malformed Submit layout: tx {} is listed by block {} at height {} but has no chunk span",
+                    tx_id,
+                    block.block_hash,
+                    block.height
+                )
+            })?;
+            offsets.insert(tx_id, u64::from(range.start()));
+        }
+    }
+
+    if !remaining.is_empty()
+        && let Some(finalized_max_height) = walk_min_height.checked_sub(1)
+    {
+        for tx_id in remaining {
+            if let Some(range) =
+                lookup_via_migrated_metadata(&tx_id, finalized_max_height, chunk_size, db)?
+            {
+                offsets.insert(tx_id, u64::from(range.start()));
+            }
+        }
+    }
+
+    Ok(offsets)
+}
 
 /// Returns the Submit-ledger chunk range that this tx contributed to its
 /// confirming canonical block, or `None` if the tx is not yet confirmed on
@@ -265,7 +428,7 @@ fn lookup_via_block_tree(
 
 /// The block's Submit txs as `(tx_id, data_size)`, in on-chain order, read
 /// from stored tx headers. A missing header is local storage corruption.
-fn submit_tx_sizes_from_db(
+pub(crate) fn submit_tx_sizes_from_db(
     tx: &impl reth_db::transaction::DbTx,
     block: &IrysBlockHeader,
 ) -> eyre::Result<Vec<(IrysTransactionId, u64)>> {
@@ -297,7 +460,7 @@ fn submit_tx_sizes_from_db(
 /// its Submit txs, or the tx spans no chunks. `Err` when `sizes` does not list
 /// the header's Submit txs, or the layout runs past the block's range: both are
 /// local storage corruption, since validation checks the block's chunk total.
-fn tx_range_within(
+pub(crate) fn tx_range_within(
     block_range: Option<LedgerChunkRange>,
     tx_id: &IrysTransactionId,
     chunk_size: u64,
@@ -357,7 +520,7 @@ fn tx_range_within(
 /// `get_ledger_range` semantics.  Returns `None` if the block added no
 /// Submit-ledger chunks.  Returns `Err` if `block.total < prev.total` (data
 /// corruption).
-fn compute_submit_range(
+pub(crate) fn compute_submit_range(
     block: &IrysBlockHeader,
     prev: Option<&IrysBlockHeader>,
 ) -> eyre::Result<Option<LedgerChunkRange>> {
@@ -409,9 +572,9 @@ mod tests {
     use irys_types::DataCommitment;
     use irys_types::DataTreeRoot;
     use irys_types::{
-        BlockTransactions, ConsensusConfig, DataTransactionHeader, DataTransactionHeaderV1,
+        BlockTransactions, Config, ConsensusConfig, DataTransactionHeader, DataTransactionHeaderV1,
         DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256, H256List,
-        IrysBlockHeader, SealedBlock, U256,
+        IrysBlockHeader, NodeConfig, SealedBlock, U256,
     };
     use reth_db::transaction::DbTxMut as _;
     use std::sync::{Arc, RwLock};
@@ -751,6 +914,45 @@ mod tests {
         // [5, 11] inclusive.
         assert_eq!(range.start(), LedgerChunkOffset::from(5_u64));
         assert_eq!(range.end(), LedgerChunkOffset::from(11_u64));
+
+        let header = submit_tx_header(tx_id, 7 * ConsensusConfig::testing().chunk_size);
+        db.update(|tx| -> eyre::Result<()> {
+            insert_tx_header(tx, &header)?;
+            Ok(())
+        })??;
+        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
+        let latest = guard.read().get_latest_canonical_entry().clone();
+        let snapshot = guard.read().canonical_epoch_snapshot();
+        let placements = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+            &[tx_id],
+            7 * config.consensus.chunk_size,
+            latest.block_hash(),
+            latest.height(),
+            &config,
+            &guard,
+            &db,
+            &snapshot,
+        )?;
+        assert_eq!(placements, vec![(5, 7)]);
+        let mut expired_snapshot = snapshot.as_ref().clone();
+        expired_snapshot.ledgers[DataLedger::Submit].allocate_slots(2, 0);
+        expired_snapshot.ledgers.expire_partitions(
+            1_000_000,
+            irys_types::hardfork_config::ForBlock::inactive(),
+            |_| 0,
+            config.consensus.num_chunks_in_partition,
+        );
+        let expired = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+            &[tx_id],
+            7 * config.consensus.chunk_size,
+            latest.block_hash(),
+            latest.height(),
+            &config,
+            &guard,
+            &db,
+            &expired_snapshot,
+        )?;
+        assert!(expired.is_empty());
         Ok(())
     }
 
@@ -1390,6 +1592,337 @@ mod tests {
         assert_eq!(range_of(&a, &guard, &db)?, Some((10, 14)));
         let err = range_of(&b, &guard, &db).expect_err("b ends past the block");
         assert!(err.to_string().contains("runs past"), "{err}");
+        Ok(())
+    }
+
+    fn config_with_short_inclusion_walk() -> Config {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.block_tree_depth = 2;
+        consensus.mempool.tx_anchor_expiry_depth = 2;
+        Config::new_with_random_peer_id(node_config)
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn offset_from_an_ancestor_submit_block() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let (first_tx, second_tx, genesis, submit_block, chunk_size) = two_tx_block();
+        let parent = make_signed_header(
+            2,
+            submit_block.block_hash,
+            2,
+            submit_block.data_ledgers[DataLedger::Submit].total_chunks,
+            vec![],
+        );
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        let mut submit_transactions = BlockTransactions::default();
+        submit_transactions.data_txs.insert(
+            DataLedger::Submit,
+            vec![
+                submit_tx_header(first_tx, 5 * chunk_size),
+                submit_tx_header(second_tx, 10 * chunk_size - 1),
+            ],
+        );
+        for (header, transactions) in [
+            (&submit_block, submit_transactions),
+            (&parent, BlockTransactions::default()),
+        ] {
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(header.clone()),
+                transactions,
+            ));
+            tree.add_common(
+                header.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )?;
+        }
+        tree.mark_tip(&parent.block_hash)?;
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+
+        let offsets = submit_start_offsets_on_branch(
+            &[second_tx],
+            parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )?;
+
+        assert_eq!(offsets.get(&second_tx), Some(&15));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn offset_from_the_candidate_itself_for_same_block_promotion() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let chunk_size = config.consensus.chunk_size;
+        let first_tx = H256::random();
+        let promoted_tx = H256::random();
+        let parent = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+        let guard = build_tree(parent.clone(), vec![]);
+
+        let offsets = submit_start_offsets_on_branch(
+            &[promoted_tx],
+            parent.block_hash,
+            &[
+                (first_tx, 5 * chunk_size),
+                (promoted_tx, 10 * chunk_size - 1),
+            ],
+            &guard,
+            &db,
+            &config,
+        )?;
+
+        assert_eq!(offsets.get(&promoted_tx), Some(&15));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn offset_reads_the_candidates_branch_not_the_canonical_one() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let chunk_size = config.consensus.chunk_size;
+        let target_tx = H256::random();
+        let canonical_other_tx = H256::random();
+        let candidate_other_tx = H256::random();
+        for (tx_id, data_size) in [
+            (target_tx, 10 * chunk_size),
+            (canonical_other_tx, 5 * chunk_size),
+            (candidate_other_tx, 5 * chunk_size),
+        ] {
+            write_sized_submit_tx(&db, &submit_tx_header(tx_id, data_size), 1)?;
+        }
+
+        let genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+        let canonical_submit = make_signed_header(
+            1,
+            genesis.block_hash,
+            2,
+            25,
+            vec![target_tx, canonical_other_tx],
+        );
+        let candidate_submit = make_signed_header(
+            1,
+            genesis.block_hash,
+            1,
+            25,
+            vec![candidate_other_tx, target_tx],
+        );
+        let canonical_parent = make_signed_header(2, canonical_submit.block_hash, 4, 25, vec![]);
+        let candidate_parent = make_signed_header(2, candidate_submit.block_hash, 2, 25, vec![]);
+
+        let mut tree = BlockTree::new(&genesis, ConsensusConfig::testing());
+        for header in [
+            &canonical_submit,
+            &candidate_submit,
+            &canonical_parent,
+            &candidate_parent,
+        ] {
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(header.clone()),
+                BlockTransactions::default(),
+            ));
+            tree.add_common(
+                header.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )?;
+        }
+        tree.mark_tip(&canonical_parent.block_hash)?;
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
+
+        let offsets = submit_start_offsets_on_branch(
+            &[target_tx],
+            candidate_parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )?;
+
+        assert_eq!(offsets.get(&target_tx), Some(&15));
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let placements = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
+            &[target_tx],
+            10 * chunk_size,
+            candidate_parent.block_hash,
+            candidate_parent.height,
+            &config,
+            &guard,
+            &db,
+            &snapshot,
+        )?;
+        assert_eq!(placements, vec![(15, 10)]);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn offset_below_the_walk_window_uses_the_finalized_path() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = config_with_short_inclusion_walk();
+        let (first_tx, target_tx, before_submit, submit_block, chunk_size) = two_tx_block();
+        put_block_header(&db, &before_submit)?;
+        put_block_header(&db, &submit_block)?;
+        mark_migrated(&db, submit_block.height, submit_block.block_hash)?;
+        write_sized_submit_tx(
+            &db,
+            &submit_tx_header(first_tx, 5 * chunk_size),
+            submit_block.height,
+        )?;
+        write_sized_submit_tx(
+            &db,
+            &submit_tx_header(target_tx, 10 * chunk_size - 1),
+            submit_block.height,
+        )?;
+
+        // The finalized inclusion is deliberately unreachable by hash. The
+        // walk must stop at its floor before following this missing parent,
+        // then resolve the older inclusion through finalized metadata.
+        let walk_floor = make_signed_header(3, H256::random(), 3, 25, vec![]);
+        let parent = make_signed_header(4, walk_floor.block_hash, 4, 25, vec![]);
+        let guard = build_tree(walk_floor, vec![parent.clone()]);
+
+        let offsets = submit_start_offsets_on_branch(
+            &[target_tx],
+            parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )?;
+
+        assert_eq!(offsets.get(&target_tx), Some(&15));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn walk_reaching_genesis_does_not_use_finalized_height_zero() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let target_tx = H256::random();
+        let chunk_size = config.consensus.chunk_size;
+
+        let branch_genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+        let canonical_genesis = make_signed_header(0, H256::zero(), 1, 5, vec![target_tx]);
+        put_block_header(&db, &canonical_genesis)?;
+        mark_migrated(&db, 0, canonical_genesis.block_hash)?;
+        write_sized_submit_tx(&db, &submit_tx_header(target_tx, chunk_size), 0)?;
+        let guard = build_tree(branch_genesis.clone(), vec![]);
+
+        let offsets = submit_start_offsets_on_branch(
+            &[target_tx],
+            branch_genesis.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )?;
+
+        assert!(!offsets.contains_key(&target_tx));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn listed_submit_tx_in_zero_delta_block_is_an_error() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let target_tx = H256::random();
+        let genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+        let malformed_submit = make_signed_header(1, genesis.block_hash, 1, 10, vec![target_tx]);
+        let parent = make_signed_header(2, malformed_submit.block_hash, 2, 10, vec![]);
+        write_sized_submit_tx(
+            &db,
+            &submit_tx_header(target_tx, config.consensus.chunk_size),
+            malformed_submit.height,
+        )?;
+        let guard = build_tree(genesis, vec![malformed_submit, parent.clone()]);
+
+        let error = submit_start_offsets_on_branch(
+            &[target_tx],
+            parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )
+        .expect_err("a listed Submit tx without a chunk span must be malformed");
+
+        assert!(error.to_string().contains("has no chunk span"), "{error}");
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn zero_size_listed_submit_tx_is_an_error() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let target_tx = H256::random();
+        let contributing_tx = H256::random();
+        let chunk_size = config.consensus.chunk_size;
+        let genesis = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+        let malformed_submit = make_signed_header(
+            1,
+            genesis.block_hash,
+            1,
+            15,
+            vec![target_tx, contributing_tx],
+        );
+        let parent = make_signed_header(2, malformed_submit.block_hash, 2, 15, vec![]);
+        write_sized_submit_tx(
+            &db,
+            &submit_tx_header(target_tx, 0),
+            malformed_submit.height,
+        )?;
+        write_sized_submit_tx(
+            &db,
+            &submit_tx_header(contributing_tx, 5 * chunk_size),
+            malformed_submit.height,
+        )?;
+        let guard = build_tree(genesis, vec![malformed_submit, parent.clone()]);
+
+        let error = submit_start_offsets_on_branch(
+            &[target_tx],
+            parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )
+        .expect_err("a zero-size listed Submit tx must be malformed");
+
+        assert!(error.to_string().contains("has no chunk span"), "{error}");
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn missing_inclusion_is_absent() -> eyre::Result<()> {
+        let (db, _tmp) = open_db()?;
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let missing_tx = H256::random();
+        let parent = make_signed_header(0, H256::zero(), 0, 10, vec![]);
+        let guard = build_tree(parent.clone(), vec![]);
+
+        let offsets = submit_start_offsets_on_branch(
+            &[missing_tx],
+            parent.block_hash,
+            &[],
+            &guard,
+            &db,
+            &config,
+        )?;
+
+        assert!(!offsets.contains_key(&missing_tx));
         Ok(())
     }
 }

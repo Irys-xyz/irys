@@ -76,7 +76,7 @@ async fn ingest_records_the_cache_commit_duration() {
         receivers.chunk_ingress,
         &config,
         &service_senders,
-        IngressProofGenerationState::new(),
+        IngressProofGenerationState::default(),
         tokio::runtime::Handle::current(),
         TaskExecutor::test(),
     );

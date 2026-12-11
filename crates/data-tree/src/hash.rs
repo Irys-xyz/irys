@@ -7,18 +7,27 @@ use std::sync::LazyLock;
 
 use sha2::{Digest as _, Sha256};
 
+use crate::error::SizeError;
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
-use crate::types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
+use crate::types::{
+    ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
+};
 
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
 const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
+
+// These retain the noted-tree branch's pre-merge assignments. They cannot be
+// enum discriminants while the merged ingress tree owns the same bytes.
+const NOTED_LEAF_TAG: u8 = 0x09;
+const NOTED_NODE_TAG: u8 = 0x0a;
 
 /// Data-tree domain tags (spec §3).
 ///
 /// Every data-tree preimage starts with one of these bytes. Tags `0x05` to
 /// `0x07` are reserved for proposed designs. Do not assign them. `0x08` is the
-/// chunk leaf. `0x09` and `0x0A` are the noted-tree tags. Tags `0x0B` through
-/// `0x0D` are reserved. `0x0E` is the data commitment (spec §3).
+/// data chunk leaf. `0x09` to `0x0b` are the signer-bound ingress tree;
+/// `0x09` and `0x0a` are also used by the noted tree pending renumbering.
+/// `0x0e` is the data commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TreeDomainTag {
@@ -35,12 +44,14 @@ pub enum TreeDomainTag {
     /// `0x08 ‖ be32(c) ‖ R_c` (37 B): the chunk-level leaf, the chunk index and
     /// the chunk root (spec §3).
     ChunkIndex = 0x08,
-    /// `0x09 ‖ value ‖ be64(end)` (41 B): a noted-tree leaf (spec §12).
-    NotedLeaf = 0x09,
-    /// `0x0A ‖ left ‖ right ‖ be64(pivot)` (73 B): a noted-tree node (spec §12).
-    NotedNode = 0x0A,
-    /// `0x0E ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
-    Commitment = 0x0E,
+    /// `0x09 ‖ signer[20] ‖ segment bytes`, at the segment's exact length.
+    IngressSegment = 0x09,
+    /// `0x0a ‖ be32(c) ‖ R_c^(S)` (37 B): signer-bound ingress chunk leaf.
+    IngressChunk = 0x0a,
+    /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
+    IngressRange = 0x0b,
+    /// `0x0e ‖ data_tree_root ‖ size_witness` (65 B): a data commitment (spec §3).
+    Commitment = 0x0e,
 }
 
 impl TreeDomainTag {
@@ -116,18 +127,110 @@ pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
 
 /// `H(0x09 ‖ value ‖ be64(end))`: a noted-tree leaf (spec §12).
 pub(crate) fn noted_leaf(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
-    NodeHash::from(digest(
-        TreeDomainTag::NotedLeaf.as_byte(),
-        &[value, &end.to_be_bytes()],
-    ))
+    NodeHash::from(digest(NOTED_LEAF_TAG, &[value, &end.to_be_bytes()]))
 }
 
 /// `H(0x0A ‖ left ‖ right ‖ be64(pivot))`: a noted-tree node (spec §12).
 pub(crate) fn noted_node(left: &NodeHash, right: &NodeHash, pivot: u64) -> NodeHash {
     NodeHash::from(digest(
-        TreeDomainTag::NotedNode.as_byte(),
+        NOTED_NODE_TAG,
         &[left.as_bytes(), right.as_bytes(), &pivot.to_be_bytes()],
     ))
+}
+
+/// `H(0x09 ‖ signer[20] ‖ bytes)`. Segment bytes keep their exact length (spec §12).
+pub fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::IngressSegment.as_byte(),
+        &[signer, bytes],
+    ))
+}
+
+/// Signer-bound empty perfect subtree of height `k` (spec §12).
+///
+/// `ingress_empty(signer, 0) = H(0x09 ‖ signer)` and higher levels use
+/// [`node`] with two equal children.
+pub fn ingress_empty(signer: &[u8; 20], empty_height: SubtreeHeight) -> NodeHash {
+    let mut hash = ingress_segment_leaf(signer, b"");
+    for _ in 0..empty_height.get() {
+        hash = node(&hash, &hash);
+    }
+    hash
+}
+
+/// `H(0x0a ‖ be32(c) ‖ R_c^(S))`: absolute-index ingress chunk leaf (spec §12).
+pub fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &NodeHash) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::IngressChunk.as_byte(),
+        &[&chunk_index.to_be_bytes(), signer_chunk_root.as_bytes()],
+    ))
+}
+
+/// Bind an ingress range to its commitment, size, geometry, signer, and position (spec §12).
+///
+/// The half-open range is validated before its count or byte size is computed.
+pub fn ingress_range_witness(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+) -> Result<IngressRangeWitness, SizeError> {
+    let tree_chunk_count = geometry.chunk_count(data_size)?;
+    if chunk_start >= chunk_end || chunk_end > tree_chunk_count {
+        return Err(SizeError::ChunkRangeOutOfRange {
+            chunk_start,
+            chunk_end,
+            chunk_count: tree_chunk_count,
+        });
+    }
+
+    let chunk_count =
+        chunk_end
+            .checked_sub(chunk_start)
+            .ok_or(SizeError::ChunkRangeOutOfRange {
+                chunk_start,
+                chunk_end,
+                chunk_count: tree_chunk_count,
+            })?;
+    let range_start = u64::from(chunk_start)
+        .checked_mul(geometry.chunk_size())
+        .ok_or(SizeError::ChunkRangeOutOfRange {
+            chunk_start,
+            chunk_end,
+            chunk_count: tree_chunk_count,
+        })?;
+    let range_bound = u64::from(chunk_end)
+        .checked_mul(geometry.chunk_size())
+        .ok_or(SizeError::ChunkRangeOutOfRange {
+            chunk_start,
+            chunk_end,
+            chunk_count: tree_chunk_count,
+        })?;
+    let range_size = data_size.min(range_bound).checked_sub(range_start).ok_or(
+        SizeError::ChunkRangeOutOfRange {
+            chunk_start,
+            chunk_end,
+            chunk_count: tree_chunk_count,
+        },
+    )?;
+    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
+        .expect("segments_per_chunk fits be16: Geometry caps it at MAX_SEGMENTS_PER_CHUNK");
+
+    Ok(IngressRangeWitness::from(digest(
+        TreeDomainTag::IngressRange.as_byte(),
+        &[
+            commitment.as_bytes(),
+            &data_size.to_be_bytes(),
+            &geometry.chunk_size().to_be_bytes(),
+            &segments_per_chunk.to_be_bytes(),
+            signer,
+            &chunk_start.to_be_bytes(),
+            &chunk_count.to_be_bytes(),
+            &range_size.to_be_bytes(),
+        ],
+    )))
 }
 
 /// Root of an empty perfect subtree of height `k` (spec §3, §8).

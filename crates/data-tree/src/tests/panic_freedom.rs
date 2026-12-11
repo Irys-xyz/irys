@@ -9,10 +9,16 @@ use proptest::prelude::*;
 use super::strategies;
 use crate::chunk_key;
 use crate::depth;
+use crate::error::VerifyError;
 use crate::geometry::Geometry;
+use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf};
 use crate::noted::validate_noted_path;
-use crate::types::NodeHash;
-use crate::verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};
+use crate::types::{HASH_SIZE, IngressRoot, NodeHash};
+use crate::verify::{
+    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
+    verify_segment_range, verify_size,
+};
+use crate::{DataTree, IngressTreeBuilder};
 
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
@@ -35,6 +41,98 @@ proptest! {
         input in strategies::untrusted_verifier_input()
     ) {
         check_untrusted(&input);
+    }
+
+    #[test]
+    fn valid_odd_range_opening_after_start_passes_before_ingress_path_mutation_is_rejected(
+        path_probe in any::<usize>(),
+        mutation in 1_u8..=u8::MAX,
+    ) {
+        let geometry = Geometry::new(1, 1).expect("one-byte chunks and segments are valid");
+        let data = [0x10_u8, 0x20, 0x30, 0x40, 0x50];
+        let signer = [0x31_u8; 20];
+        let tree = DataTree::from_bytes(geometry, &data).expect("five bytes build a data tree");
+        let commitment = tree.data_commitment();
+        let chunk_start = 1;
+        let chunk_end = 4;
+        let chunk_index = 2;
+        let bytes = &data[usize::try_from(chunk_index).unwrap()..][..1];
+        let data_path = tree
+            .segment_proof(chunk_index, 0, bytes)
+            .expect("the opened data segment has a proof");
+
+        let mut builder = IngressTreeBuilder::new(
+            geometry,
+            commitment,
+            data.len() as u64,
+            signer,
+            chunk_start,
+            chunk_end,
+        )
+        .expect("the odd three-chunk ingress range is valid");
+        for chunk in &data[1..4] {
+            builder
+                .push_chunk(std::slice::from_ref(chunk))
+                .expect("each chunk has the exact length");
+        }
+        let ingress_root = builder.finish().expect("the ingress tree is complete");
+        let ingress_leaf = |index: u32| {
+            ingress_chunk_leaf(
+                index,
+                &ingress_segment_leaf(&signer, &data[usize::try_from(index).unwrap()..][..1]),
+            )
+        };
+        let mut ingress_path = Vec::with_capacity(3 * HASH_SIZE);
+        ingress_path.extend_from_slice(ingress_leaf(1).as_bytes());
+        ingress_path.extend_from_slice(ingress_leaf(3).as_bytes());
+        ingress_path.extend_from_slice(
+            ingress_range_witness(
+                &geometry,
+                &commitment,
+                data.len() as u64,
+                &signer,
+                chunk_start,
+                chunk_end,
+            )
+                .expect("the valid range has a witness")
+                .as_bytes(),
+        );
+
+        verify_ingress_segment(
+            &geometry,
+            &commitment,
+            data.len() as u64,
+            &ingress_root,
+            &signer,
+            chunk_start,
+            chunk_end,
+            chunk_index,
+            0,
+            bytes,
+            &data_path,
+            &ingress_path,
+        )
+        .expect("the valid paired opening must verify");
+
+        let path_index = path_probe % ingress_path.len();
+        ingress_path[path_index] ^= mutation;
+        assert_eq!(
+            verify_ingress_segment(
+                &geometry,
+                &commitment,
+                data.len() as u64,
+                &ingress_root,
+                &signer,
+                chunk_start,
+                chunk_end,
+                chunk_index,
+                0,
+                bytes,
+                &data_path,
+                &ingress_path,
+            ),
+            Err(VerifyError::CommitmentMismatch)
+        );
     }
 }
 
@@ -114,6 +212,24 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         let _ = depth(input.chunk_index, chunk_count).expect("chunk_index < chunk_count");
     }
     let _ = chunk_key(&input.commitment, input.chunk_index);
+    let signer = [0x31; 20];
+    let ingress_root = IngressRoot::from([0x92; 32]);
+    let _ = ingress_range_witness(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        &signer,
+        input.chunk_index,
+        input.segment_index,
+    );
+    let _ = IngressTreeBuilder::new(
+        geometry,
+        input.commitment,
+        input.data_size,
+        signer,
+        input.chunk_index,
+        input.segment_index,
+    );
 
     let chunk = verify_chunk(
         &geometry,
@@ -139,6 +255,41 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     assert!(
         segment.is_err(),
         "verify_segment accepted a commitment that was not built from these bytes (spec §6, §9)"
+    );
+    let ingress_chunk = verify_ingress_chunk(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        &ingress_root,
+        &signer,
+        input.chunk_index,
+        input.segment_index,
+        input.chunk_index,
+        &input.bytes,
+        &input.proof,
+        &input.proof,
+    );
+    assert!(
+        ingress_chunk.is_err(),
+        "verify_ingress_chunk accepted an unrelated commitment and ingress root"
+    );
+    let ingress_segment = verify_ingress_segment(
+        &geometry,
+        &input.commitment,
+        input.data_size,
+        &ingress_root,
+        &signer,
+        input.chunk_index,
+        input.segment_index,
+        input.chunk_index,
+        input.segment_index,
+        &input.bytes,
+        &input.proof,
+        &input.proof,
+    );
+    assert!(
+        ingress_segment.is_err(),
+        "verify_ingress_segment accepted an unrelated commitment and ingress root"
     );
     let first_segment = u64::from(input.chunk_index)
         .checked_mul(u64::from(geometry.segments_per_chunk()))

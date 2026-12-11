@@ -10,12 +10,16 @@
 //! `empty(ℓ)` (spec §5, §9).
 
 use crate::chunk::chunk_root;
-use crate::error::VerifyError;
+use crate::error::{SizeError, VerifyError};
 use crate::geometry::{Geometry, SubtreeHeight};
-use crate::hash::{self, chunk_leaf, empty, leaf, node, size_witness};
+use crate::hash::{
+    self, chunk_leaf, empty, ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf, leaf,
+    node, size_witness,
+};
+use crate::ingress::{signer_chunk_root, signer_empty_table};
 use crate::range::{range_proof_hash_count, segment_range_byte_len, validate_segment_range};
 use crate::shape::{climb, depth};
-use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash};
+use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
 
 /// Check one chunk against an anchored commitment (spec §5, §6).
 ///
@@ -155,6 +159,175 @@ pub fn verify_segment(
     let climbed = climb(leaf_of_chunk, chunk_index, chunk_count, chunk_siblings)
         .ok_or(VerifyError::CommitmentMismatch)?;
     commitment_matches(geometry, commitment, climbed, data_size)
+}
+
+/// Check one whole chunk against both its data commitment and signer-bound ingress root (spec §12).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verifier takes every bound field"
+)]
+pub fn verify_ingress_chunk(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    ingress_root: &IngressRoot,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+    chunk_index: u32,
+    bytes: &[u8],
+    data_path: &[u8],
+    ingress_path: &[u8],
+) -> Result<(), VerifyError> {
+    let (chunk_count, range_chunk_count, relative_index) =
+        ingress_indexes(geometry, data_size, chunk_start, chunk_end, chunk_index)?;
+    let chunk_length = geometry.chunk_len(data_size, chunk_index)?;
+    if let Err(actual) = exact_byte_length(bytes, chunk_length) {
+        return Err(VerifyError::InvalidChunkLength {
+            expected: chunk_length,
+            actual,
+        });
+    }
+    let data_hash_count = depth(chunk_index, chunk_count)
+        .expect("the index was checked against the upload chunk count")
+        + 1;
+    require_proof_length(data_path, data_hash_count)?;
+    let ingress_hash_count = depth(relative_index, range_chunk_count)
+        .expect("the relative index was checked against the range chunk count")
+        + 1;
+    require_proof_length(ingress_path, ingress_hash_count)?;
+
+    verify_chunk(
+        geometry,
+        commitment,
+        data_size,
+        chunk_index,
+        bytes,
+        data_path,
+    )?;
+    let (range_siblings, witness) = require_ingress_witness(
+        geometry,
+        commitment,
+        data_size,
+        signer,
+        chunk_start,
+        chunk_end,
+        ingress_path,
+    )?;
+    let signer_chunk_root = signer_chunk_root(geometry, signer, bytes);
+    let leaf = ingress_chunk_leaf(chunk_index, &signer_chunk_root);
+    verify_ingress_climb(
+        ingress_root,
+        leaf,
+        relative_index,
+        range_chunk_count,
+        range_siblings,
+        witness,
+    )
+}
+
+/// Check one data segment against both its data commitment and signer-bound ingress root (spec §12).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verifier takes every bound field"
+)]
+pub fn verify_ingress_segment(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    ingress_root: &IngressRoot,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+    chunk_index: u32,
+    segment_index: u32,
+    bytes: &[u8],
+    data_path: &[u8],
+    ingress_path: &[u8],
+) -> Result<(), VerifyError> {
+    let (chunk_count, range_chunk_count, relative_index) =
+        ingress_indexes(geometry, data_size, chunk_start, chunk_end, chunk_index)?;
+    let chunk_length = geometry.chunk_len(data_size, chunk_index)?;
+    let data_segments = u32::try_from(chunk_length.div_ceil(geometry.segment_size()))
+        .expect("a chunk has at most segments_per_chunk data segments");
+    if segment_index >= data_segments {
+        return Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index,
+            segments_per_chunk: data_segments,
+        }));
+    }
+    let segment_length = geometry.segment_len(data_size, chunk_index, segment_index)?;
+    if let Err(actual) = exact_byte_length(bytes, segment_length) {
+        return Err(VerifyError::InvalidSegmentLength {
+            expected: segment_length,
+            actual,
+        });
+    }
+    let data_hash_count = geometry.height()
+        + depth(chunk_index, chunk_count)
+            .expect("the index was checked against the upload chunk count")
+        + 1;
+    require_proof_length(data_path, data_hash_count)?;
+    let ingress_hash_count = geometry.height()
+        + depth(relative_index, range_chunk_count)
+            .expect("the relative index was checked against the range chunk count")
+        + 1;
+    require_proof_length(ingress_path, ingress_hash_count)?;
+
+    verify_segment(
+        geometry,
+        commitment,
+        data_size,
+        chunk_index,
+        segment_index,
+        bytes,
+        data_path,
+    )?;
+
+    let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
+    let (in_chunk, range_path) = ingress_path
+        .split_at_checked(in_chunk_bytes)
+        .expect("the ingress path length includes all in-chunk siblings");
+    let (range_siblings, witness) = require_ingress_witness(
+        geometry,
+        commitment,
+        data_size,
+        signer,
+        chunk_start,
+        chunk_end,
+        range_path,
+    )?;
+    let signer_empties = signer_empty_table(geometry, signer);
+    let mut signer_chunk_root = ingress_segment_leaf(signer, bytes);
+    let mut node_index = segment_index;
+    for (level, sibling) in in_chunk.chunks_exact(HASH_SIZE).enumerate() {
+        let sibling = NodeHash::from(
+            <[u8; HASH_SIZE]>::try_from(sibling)
+                .expect("chunks_exact yields HASH_SIZE-byte slices"),
+        );
+        let level = u32::try_from(level).expect("height fits u32");
+        let sibling_start = (node_index ^ 1) << level;
+        if sibling_start >= data_segments
+            && sibling != signer_empties[usize::try_from(level).expect("subtree height fits usize")]
+        {
+            return Err(VerifyError::CommitmentMismatch);
+        }
+        signer_chunk_root = if node_index & 1 == 0 {
+            node(&signer_chunk_root, &sibling)
+        } else {
+            node(&sibling, &signer_chunk_root)
+        };
+        node_index >>= 1;
+    }
+    let leaf = ingress_chunk_leaf(chunk_index, &signer_chunk_root);
+    verify_ingress_climb(
+        ingress_root,
+        leaf,
+        relative_index,
+        range_chunk_count,
+        range_siblings,
+        witness,
+    )
 }
 
 /// Check a non-empty run of global segment indexes (spec §5, §6).
@@ -320,6 +493,98 @@ fn exact_byte_length(bytes: &[u8], expected: u64) -> Result<(), u64> {
         Ok(())
     } else {
         Err(actual)
+    }
+}
+
+fn ingress_indexes(
+    geometry: &Geometry,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    chunk_index: u32,
+) -> Result<(u32, u32, u32), VerifyError> {
+    let chunk_count = geometry.chunk_count(data_size)?;
+    if chunk_index >= chunk_count {
+        return Err(VerifyError::Size(SizeError::ChunkIndexOutOfRange {
+            chunk_index,
+            chunk_count,
+        }));
+    }
+    if chunk_start >= chunk_end || chunk_end > chunk_count {
+        return Err(VerifyError::Size(SizeError::ChunkRangeOutOfRange {
+            chunk_start,
+            chunk_end,
+            chunk_count,
+        }));
+    }
+    if chunk_index < chunk_start || chunk_index >= chunk_end {
+        return Err(VerifyError::CommitmentMismatch);
+    }
+    let range_chunk_count = chunk_end
+        .checked_sub(chunk_start)
+        .expect("the range is non-empty and ordered");
+    let relative_index = chunk_index
+        .checked_sub(chunk_start)
+        .expect("the chunk index is at or after the range start");
+    Ok((chunk_count, range_chunk_count, relative_index))
+}
+
+fn require_proof_length(proof: &[u8], hash_count: u32) -> Result<(), VerifyError> {
+    let expected = proof_byte_length(hash_count);
+    if proof.len() == expected {
+        Ok(())
+    } else {
+        Err(VerifyError::InvalidProofLength {
+            expected,
+            actual: proof.len(),
+        })
+    }
+}
+
+fn require_ingress_witness<'a>(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+    proof: &'a [u8],
+) -> Result<(&'a [u8], NodeHash), VerifyError> {
+    let sibling_length = proof
+        .len()
+        .checked_sub(HASH_SIZE)
+        .expect("the path length includes the range witness");
+    let (siblings, supplied_witness) = proof
+        .split_at_checked(sibling_length)
+        .expect("the path length includes the range witness");
+    let expected = ingress_range_witness(
+        geometry,
+        commitment,
+        data_size,
+        signer,
+        chunk_start,
+        chunk_end,
+    )?;
+    if supplied_witness != expected.as_bytes() {
+        return Err(VerifyError::CommitmentMismatch);
+    }
+    Ok((siblings, NodeHash::from(*expected.as_bytes())))
+}
+
+fn verify_ingress_climb(
+    expected_root: &IngressRoot,
+    leaf: NodeHash,
+    relative_index: u32,
+    range_chunk_count: u32,
+    range_siblings: &[u8],
+    witness: NodeHash,
+) -> Result<(), VerifyError> {
+    let range_root = climb(leaf, relative_index, range_chunk_count, range_siblings)
+        .ok_or(VerifyError::CommitmentMismatch)?;
+    if IngressRoot::from(*node(&range_root, &witness).as_bytes()) == *expected_root {
+        Ok(())
+    } else {
+        Err(VerifyError::CommitmentMismatch)
     }
 }
 

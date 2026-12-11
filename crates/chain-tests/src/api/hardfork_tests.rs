@@ -96,6 +96,9 @@ fn create_stake_inner(
 fn default_test_frontier() -> FrontierParams {
     FrontierParams {
         number_of_ingress_proofs_total: 2,
+        max_ingress_proofs_per_tx: 80,
+        max_ingress_proofs_per_block: 2_200,
+        max_ingress_proofs_per_signer_per_tx: 8,
         number_of_ingress_proofs_from_assignees: 0,
     }
 }

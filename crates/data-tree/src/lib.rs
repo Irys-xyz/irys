@@ -17,6 +17,7 @@ pub mod chunk;
 pub mod error;
 pub mod geometry;
 pub mod hash;
+mod ingress;
 pub mod noted;
 pub mod shape;
 pub mod types;
@@ -33,13 +34,21 @@ pub use geometry::{
     Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight,
 };
 pub use hash::{
-    TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty, leaf, node, size_witness,
+    TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty, ingress_chunk_leaf,
+    ingress_empty, ingress_range_witness, ingress_segment_leaf, leaf, node, size_witness,
 };
+pub use ingress::IngressTreeBuilder;
 pub use noted::{NotedPath, NotedTree, validate_noted_path};
 pub use range::segment_range_proof_from_chunk_proofs;
 pub use shape::depth;
-pub use types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
-pub use verify::{verify_chunk, verify_segment, verify_segment_range, verify_size};
+pub use types::{
+    ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, IngressRoot, NodeHash,
+    SizeWitness,
+};
+pub use verify::{
+    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
+    verify_segment_range, verify_size,
+};
 
 #[cfg(test)]
 mod tests;

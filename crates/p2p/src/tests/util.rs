@@ -416,7 +416,7 @@ impl GossipServiceTestFixture {
                     chunk_ingress_rx,
                     &config,
                     &service_senders,
-                    irys_actors::chunk_ingress_service::IngressProofGenerationState::new(),
+                    irys_actors::chunk_ingress_service::IngressProofGenerationState::default(),
                     tokio::runtime::Handle::current(),
                     task_executor.clone(),
                 );
@@ -1199,11 +1199,12 @@ fn spawn_test_chunk_ingress_consumer(
                     }
                 }
                 ChunkIngressMessage::IngestIngressProof(_proof, reply) => {
-                    send_test_reply(Some(reply), Ok(()));
+                    send_test_reply(Some(reply), Ok(true));
                 }
                 ChunkIngressMessage::ProcessPendingChunks(_)
-                | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(_)
-                | ChunkIngressMessage::ProcessPendingIngressProofs(_) => {}
+                | ChunkIngressMessage::TryGenerateProofsForTxs(_)
+                | ChunkIngressMessage::ProcessPendingIngressProofs(_)
+                | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
             }
         }
         drop(stalled);

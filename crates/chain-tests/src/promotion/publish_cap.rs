@@ -81,8 +81,10 @@ async fn publish_selection_stops_at_cap() -> eyre::Result<()> {
             node.post_chunk_32b(tx, chunk_index, chunks).await;
         }
     }
+    // Complete uploads produce their full proofs without a restore pass.
     node.wait_for_ingress_proofs_no_mining(tx_ids.clone(), seconds_to_wait)
         .await?;
+    node.wait_for_packing(seconds_to_wait).await;
 
     // All candidates are ready. The first block takes only the cap, highest fee first.
     let first_block = node.mine_block().await?;

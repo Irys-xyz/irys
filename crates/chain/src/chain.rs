@@ -2002,7 +2002,10 @@ impl IrysNode {
         }
         let storage_modules_guard = StorageModulesReadGuard::new(storage_modules.clone());
         let ingress_proof_generation_state =
-            irys_actors::chunk_ingress_service::IngressProofGenerationState::default();
+            irys_actors::chunk_ingress_service::IngressProofGenerationState::new(
+                service_senders.chunk_ingress.clone(),
+            );
+        let ingress_proof_sweep_generation_state = ingress_proof_generation_state.clone();
 
         // Provide storage modules guard to block migration service for partition recovery
         service_senders
@@ -2047,7 +2050,6 @@ impl IrysNode {
             service_senders.chunk_cache.clone(),
             storage_modules_guard.clone(),
             replica_custody,
-            ingress_proof_generation_state.clone(),
             runtime_handle.clone(),
         );
         debug!("Chunk cache initialized");
@@ -2195,6 +2197,16 @@ impl IrysNode {
         startup_applied.await.map_err(|_| {
             eyre::eyre!("storage module service stopped before applying the startup assignments")
         })?;
+        let ingress_proof_sweep_handle =
+            irys_actors::ingress_proof_sweep_service::IngressProofSweepService::spawn_service(
+                irys_db.clone(),
+                block_tree_guard.clone(),
+                config.clone(),
+                service_senders.gossip_broadcast.clone(),
+                storage_modules_guard.clone(),
+                ingress_proof_sweep_generation_state,
+                runtime_handle.clone(),
+            );
 
         // In case if you're wondering why this channel is not in the service senders:
         // It's because ChainSyncService depends on the BlockPool, and moving it to actors will
@@ -2432,6 +2444,7 @@ impl IrysNode {
             services.push(validation_handle);
 
             // 4. Storage operations
+            services.push(ingress_proof_sweep_handle);
             services.push(chunk_cache_handle);
             services.push(storage_module_handle);
             services.push(data_sync_handle);

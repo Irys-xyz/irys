@@ -1,17 +1,23 @@
 use crate::utils::{IrysNodeTest, TimeMode, solution_context};
 use eyre::Result;
+use irys_actors::block_discovery::{
+    BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl,
+};
 use irys_actors::block_tree_service::BlockTreeServiceMessage;
-use irys_actors::block_validation::{PreValidationError, prevalidate_block};
+use irys_actors::block_validation::{
+    PreValidationError, prevalidate_block, recover_validated_ingress_signers,
+};
 use irys_actors::test_helpers::build_test_service_senders;
 use irys_actors::{BlockProdStrategy as _, ProductionStrategy};
 use irys_chain::IrysNodeCtx;
-use irys_domain::{EmaSnapshot, EpochSnapshot};
+use irys_domain::{EmaSnapshot, EpochSnapshot, StakeEntry};
 use irys_types::DataTreeRoot;
 use irys_types::{
-    Base64, BoundedFee, CommitmentTransaction, Config, ConsensusOptions, DataLedger,
-    DataTransactionHeader, DataTransactionLedger, H256, H256List, IngressProofsList,
-    IrysBlockHeader, IrysTransactionCommon as _, NodeConfig, SealedBlock, SystemLedger, U256,
-    UnixTimestampMs, ingress::IngressProof,
+    Base64, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
+    ConsensusOptions, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
+    IngressProofsList, IngressRoot, IrysBlockHeader, IrysTransactionCommon as _, NodeConfig,
+    SealedBlock, SystemLedger, U256, UnixTimestampMs,
+    ingress::{IngressProof, generate_ingress_proof_from_root},
 };
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,8 +38,18 @@ impl PrevalidationTestContext {
         Self::new_with_time_mode(None).await
     }
 
+    async fn new_with_config(config: NodeConfig) -> Result<Self> {
+        Self::new_with_config_and_time_mode(config, None).await
+    }
+
     async fn new_with_time_mode(time_mode: Option<TimeMode>) -> Result<Self> {
-        let config = NodeConfig::testing();
+        Self::new_with_config_and_time_mode(NodeConfig::testing(), time_mode).await
+    }
+
+    async fn new_with_config_and_time_mode(
+        config: NodeConfig,
+        time_mode: Option<TimeMode>,
+    ) -> Result<Self> {
         let mut builder = IrysNodeTest::new_genesis(config.clone());
         if let Some(mode) = time_mode {
             builder = builder.with_time_mode(mode);
@@ -88,11 +104,129 @@ impl PrevalidationTestContext {
             &self.parent_ema_snapshot,
         )
         .await
+        .map(|_| ())
+    }
+
+    fn reseal_header(&self, mut header: IrysBlockHeader) -> Result<Arc<SealedBlock>> {
+        self.config.signer().sign_block_header(&mut header)?;
+        let mut body = self.block.to_block_body();
+        body.block_hash = header.block_hash;
+        Ok(Arc::new(SealedBlock::new(header, body)?))
     }
 
     async fn stop(self) {
         self.node.stop().await;
     }
+}
+
+#[test_log::test(tokio::test)]
+async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
+    let ctx = PrevalidationTestContext::new().await?;
+
+    let mut header = (**ctx.block.header()).clone();
+    header.data_ledgers[DataLedger::Submit].proofs = Some(IngressProofsList(vec![]));
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::NonPublishLedgerHasIngressProofFields {
+            ledger_id: DataLedger::Submit.into(),
+        })
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.vdf_limiter_info.vdf_difficulty = Some(0);
+    header.vdf_limiter_info.next_vdf_difficulty = Some(7);
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::VDFCheckpointsInvalid(
+            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+        ))
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.data_ledgers[DataLedger::Publish].expires = Some(0);
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::TermLedgerExpiryMismatch {
+            ledger_id: DataLedger::Publish.into(),
+            expected: None,
+            actual: Some(0),
+        })
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.poa.ledger_id = None;
+    header.poa.tx_path = Some(Base64(vec![1, 2, 3]));
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::PoALedgerIdMissing)
+    );
+
+    ctx.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
+    let ctx = PrevalidationTestContext::new().await?;
+    let honest_publish = &ctx.block.header().data_ledgers[DataLedger::Publish];
+    assert!(honest_publish.tx_ids.is_empty());
+    assert!(honest_publish.proofs.is_none());
+    let required_proof_count = honest_publish
+        .required_proof_count
+        .expect("the producer writes N on an empty Publish ledger");
+    ctx.prevalidate(&ctx.block).await?;
+
+    // An empty Publish ledger does not pin the count: released producers wrote
+    // the configured N there without the stake clamp.
+    for count in [None, Some(required_proof_count + 1)] {
+        let mut header = (**ctx.block.header()).clone();
+        header.data_ledgers[DataLedger::Publish].required_proof_count = count;
+        let block = ctx.reseal_header(header)?;
+        ctx.prevalidate(&block).await?;
+    }
+
+    let mut header = (**ctx.block.header()).clone();
+    header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![]));
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::PublishLedgerProofCountMismatch {
+            proof_count: 0,
+            tx_count: 0,
+        })
+    );
+
+    let consensus = ctx.config.consensus_config();
+    let mut tx = DataTransactionHeader::new(&consensus);
+    tx.data_tree_root = DataTreeRoot(H256::repeat_byte(0x51));
+    tx.data_size = 1;
+    tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
+    tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
+    tx.ledger_id = DataLedger::Publish.into();
+    let tx = tx.sign(&ctx.config.signer())?;
+    let mut header = (**ctx.block.header()).clone();
+    let publish = &mut header.data_ledgers[DataLedger::Publish];
+    publish.tx_ids = H256List(vec![tx.id]);
+    publish.tx_root = DataTransactionLedger::compute_tx_root(std::slice::from_ref(&tx));
+    publish.proofs = None;
+    publish.required_proof_count = Some(required_proof_count);
+    header.poa.chunk = None;
+    ctx.config.signer().sign_block_header(&mut header)?;
+    let mut body = ctx.block.to_block_body();
+    body.data_transactions = vec![tx];
+    body.block_hash = header.block_hash;
+    let block = Arc::new(SealedBlock::new(header, body)?);
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::IngressProofsMissing)
+    );
+
+    ctx.stop().await;
+    Ok(())
 }
 
 fn mock_data_txs(count: usize) -> Vec<DataTransactionHeader> {
@@ -123,6 +257,214 @@ fn mock_commitment_txs(count: usize) -> Vec<CommitmentTransaction> {
             tx.sign(&signer).expect("Failed to sign test transaction")
         })
         .collect()
+}
+
+fn capacity_config() -> NodeConfig {
+    NodeConfig::testing().with_consensus(|consensus| {
+        consensus.mempool.max_data_txs_per_block = 110;
+        consensus.mempool.max_publish_txs_per_block = 110;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 10;
+        consensus.hardforks.frontier.max_ingress_proofs_per_tx = 80;
+        consensus
+            .hardforks
+            .frontier
+            .max_ingress_proofs_per_signer_per_tx = 8;
+        consensus.hardforks.frontier.max_ingress_proofs_per_block = 2_200;
+    })
+}
+
+fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<SealedBlock>> {
+    const TX_COUNT: usize = 110;
+    const SIGNER_COUNT: usize = 10;
+    let config = &ctx.node.node_ctx.config;
+    let consensus = &config.consensus;
+    let mut proof_signers = vec![ctx.config.signer()];
+    proof_signers.extend((1..SIGNER_COUNT).map(|_| ctx.config.new_random_signer()));
+    proof_signers.sort_by_key(irys_types::irys::IrysSigner::address);
+    let snapshot = Arc::make_mut(&mut ctx.parent_epoch_snapshot);
+    for signer in &proof_signers {
+        snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+    }
+    let partition_chunks = snapshot.partition_chunks();
+    let chunks_per_tx = partition_chunks
+        .checked_mul(2)
+        .expect("two-slot chunk count");
+    let data_size = chunks_per_tx
+        .checked_mul(consensus.chunk_size)
+        .expect("two-slot data size");
+    let mut header = (**ctx.block.header()).clone();
+    let timestamp = header.timestamp_secs();
+    let mut txs = Vec::with_capacity(TX_COUNT);
+    let mut proofs = Vec::with_capacity(2_200);
+    for tx_index in 0..TX_COUNT {
+        let mut tx = DataTransactionHeader::new(consensus);
+        tx.anchor = ctx.parent_block.block_hash;
+        tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(tx_index as u64 + 1));
+        tx.data_size = data_size;
+        tx.ledger_id = DataLedger::Submit as u32;
+        let term_fee = config.required_term_fee_at(
+            DataLedger::Publish,
+            timestamp,
+            header.height,
+            data_size,
+            ctx.parent_ema_snapshot.ema_for_public_pricing(),
+        )?;
+        let perm_fee = config.required_publish_perm_fee_at(
+            timestamp,
+            data_size,
+            ctx.parent_ema_snapshot.ema_for_public_pricing(),
+            term_fee,
+            term_fee,
+        )?;
+        tx.term_fee = term_fee.into();
+        tx.perm_fee = Some(perm_fee.amount.into());
+        let tx = tx.sign(&ctx.config.signer())?;
+        for &(chunk_start, chunk_end) in &[(0, partition_chunks), (partition_chunks, chunks_per_tx)]
+        {
+            for (signer_index, signer) in proof_signers.iter().enumerate() {
+                proofs.push(generate_ingress_proof_from_root(
+                    signer,
+                    tx.id,
+                    tx.data_tree_root,
+                    tx.data_size,
+                    u32::try_from(chunk_start)?,
+                    u32::try_from(chunk_end)?,
+                    IngressRoot(H256::from_low_u64_be(
+                        u64::try_from(tx_index * 20 + signer_index)?
+                            + u64::from(chunk_start != 0)
+                            + 1,
+                    )),
+                    consensus.chain_id,
+                    ctx.parent_block.block_hash,
+                )?);
+            }
+        }
+        txs.push(tx);
+    }
+    assert_eq!(proofs.len(), 2_200);
+    let tx_ids = H256List(txs.iter().map(|tx| tx.id).collect());
+    let tx_root = DataTransactionLedger::compute_tx_root(&txs);
+    for ledger in &mut header.data_ledgers {
+        if ledger.ledger_id == u32::from(DataLedger::Submit) {
+            ledger.tx_ids = tx_ids.clone();
+            ledger.tx_root = tx_root;
+            ledger.total_chunks = ctx.parent_block.data_ledgers[DataLedger::Submit]
+                .total_chunks
+                .saturating_add(u64::try_from(TX_COUNT)? * chunks_per_tx);
+        } else if ledger.ledger_id == u32::from(DataLedger::Publish) {
+            ledger.tx_ids = tx_ids.clone();
+            ledger.tx_root = tx_root;
+            ledger.total_chunks = ctx.parent_block.data_ledgers[DataLedger::Publish]
+                .total_chunks
+                .saturating_add(u64::try_from(TX_COUNT)? * chunks_per_tx);
+            ledger.proofs = Some(IngressProofsList(proofs.clone()));
+            ledger.required_proof_count = Some(10);
+        }
+    }
+    ctx.config.signer().sign_block_header(&mut header)?;
+    let mut body = ctx.block.to_block_body();
+    body.data_transactions = txs;
+    body.block_hash = header.block_hash;
+    Ok(Arc::new(SealedBlock::new(header, body)?))
+}
+
+#[test_log::test(tokio::test)]
+async fn exact_ingress_proof_block_cap_passes_prevalidation_and_reports_sizes() -> Result<()> {
+    let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
+    let block = build_capacity_block(&mut ctx)?;
+    ctx.prevalidate(&block).await?;
+    let mut compact = Vec::new();
+    block.header().to_compact(&mut compact);
+    let json = serde_json::to_vec(block.header())?;
+    eprintln!(
+        "valid ingress cap header: compact={} bytes, json={} bytes",
+        compact.len(),
+        json.len()
+    );
+    ctx.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn ingress_proof_cap_plus_one_precedes_other_prevalidation_work() -> Result<()> {
+    let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
+    let block = build_capacity_block(&mut ctx)?;
+    let mut header = (**block.header()).clone();
+    let publish = &mut header.data_ledgers[DataLedger::Publish];
+    publish
+        .proofs
+        .as_mut()
+        .expect("capacity proofs")
+        .0
+        .push(IngressProof::default());
+    header.poa = Default::default();
+    header.vdf_limiter_info.seed = H256::repeat_byte(0xee);
+    ctx.config.signer().sign_block_header(&mut header)?;
+    let mut body = block.to_block_body();
+    body.block_hash = header.block_hash;
+    let over_cap = Arc::new(SealedBlock::new(header, body)?);
+    let over_cap_hash = over_cap.header().block_hash;
+    assert!(matches!(
+        ctx.prevalidate(&over_cap).await,
+        Err(PreValidationError::TooManyIngressProofs {
+            max: 2_200,
+            got: 2_201,
+        })
+    ));
+    assert!(
+        !irys_actors::block_validation::prevalidation_post_ingress_cap_work_seen(over_cap_hash),
+        "PoA/VDF work started for an over-cap block"
+    );
+    let discovery =
+        BlockDiscoveryFacadeImpl::new(ctx.node.node_ctx.service_senders.block_discovery.clone());
+    assert!(matches!(
+        discovery.handle_block(over_cap, false).await,
+        Err(BlockDiscoveryError::BlockValidationError(
+            PreValidationError::TooManyIngressProofs {
+                max: 2_200,
+                got: 2_201,
+            }
+        ))
+    ));
+    assert!(
+        !irys_actors::block_discovery::discovery_post_ingress_cap_work_seen(over_cap_hash),
+        "group decoding or anchor work started for an over-cap block"
+    );
+    ctx.stop().await;
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+#[ignore = "manual optimized signer-recovery capacity measurement"]
+async fn ingress_proof_cap_real_recovery_benchmark() -> Result<()> {
+    let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
+    let block = build_capacity_block(&mut ctx)?;
+    let pool = Arc::new(irys_vdf::build_verification_pool(
+        &ctx.node.node_ctx.config.vdf,
+    ));
+    let threads = pool.current_num_threads();
+    let started = std::time::Instant::now();
+    let artifact = recover_validated_ingress_signers(
+        &block,
+        Arc::clone(&ctx.parent_epoch_snapshot),
+        ctx.node.node_ctx.config.clone(),
+        pool,
+    )
+    .await?;
+    let elapsed = started.elapsed();
+    assert_eq!(artifact.proof_ids.len(), 2_200);
+    eprintln!("real ingress recovery: elapsed={elapsed:?}, threads={threads}");
+    ctx.stop().await;
+    Ok(())
 }
 
 // =============================================================================
@@ -292,7 +634,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         }
     }
 
-    // 6. Mismatched ingress proof count (PublishLedgerProofCountMismatch guard)
+    // 6. Peer-supplied required proof count differs from consensus N
+    //    (IngressProofCountMismatch guard). V2 proof lists have variable length
+    //    because one signer may cover a tx with several range proofs, so the
+    //    guard pins `required_proof_count` to N before group decoding or
+    //    signature recovery.
     {
         let consensus = ctx.config.consensus_config();
 
@@ -320,10 +666,10 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             IngressProof::default(),
             IngressProof::default(),
         ]));
-        // `required_proof_count` = N (1). If the guard ran after
-        // `validate_ingress_proof_signers`, signer recovery would run on the default
-        // proofs first and return a different error, so this pins the guard's position.
-        publish_ledger.required_proof_count = Some(1);
+        // Testing consensus requires N = 1. If this pin ran after group
+        // decoding, the default proofs would first fail with another error and
+        // hide the count mismatch.
+        publish_ledger.required_proof_count = Some(2);
 
         ctx.config.signer().sign_block_header(&mut header)?;
         let mut body = ctx.block.to_block_body();
@@ -332,16 +678,13 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let bad_block = Arc::new(SealedBlock::new(header, body)?);
 
         match ctx.prevalidate(&bad_block).await {
-            Err(PreValidationError::PublishLedgerProofCountMismatch {
-                proof_count,
-                tx_count,
-            }) => {
-                assert_eq!(proof_count, 2);
-                assert_eq!(tx_count, 1);
+            Err(PreValidationError::IngressProofCountMismatch { expected, actual }) => {
+                assert_eq!(expected, 1);
+                assert_eq!(actual, 2);
             }
             other => panic!(
-                "expected PublishLedgerProofCountMismatch (guard must reject before shadow-tx \
-                 generation slices the proofs), got {:?}",
+                "expected IngressProofCountMismatch (the required-count pin must run before \
+                 V2 group decoding), got {:?}",
                 other
             ),
         }
@@ -826,6 +1169,15 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
                     .expect("parent ema snapshot"),
             )
         };
+        let signer_pool = Arc::new(irys_vdf::build_verification_pool(&config_override.vdf));
+        let validated_ingress_signers =
+            irys_actors::block_validation::recover_validated_ingress_signers(
+                &bad_block,
+                Arc::clone(&parent_epoch_snapshot),
+                config_override.clone(),
+                signer_pool,
+            )
+            .await?;
 
         let result = irys_actors::block_validation::data_txs_are_valid(
             &config_override,
@@ -837,6 +1189,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             parent_epoch_snapshot,
             parent_ema_snapshot,
             &ctx.node.node_ctx.storage_modules_guard,
+            validated_ingress_signers,
         )
         .await;
 
@@ -883,6 +1236,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     // the walk window (depth 1 covering block 2), and height 2 sits inside it.
     ctx.node.mine_blocks(3).await?;
     let real_tip = ctx.node.get_block_by_height(3).await?;
+    let genesis_hash = ctx.node.get_block_by_height(0).await?.block_hash;
 
     let (service_senders, mut service_receivers) = build_test_service_senders();
     let block_tree_guard = ctx.node.node_ctx.block_tree_guard.clone();
@@ -912,12 +1266,25 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
         let config_override = &config_override;
         async move {
             let mut header = real_tip.clone();
+            let proof_anchor = header.previous_block_hash;
             let publish_ledger = header
                 .data_ledgers
                 .iter_mut()
                 .find(|l| l.ledger_id == DataLedger::Publish as u32)
                 .expect("Publish ledger should exist");
             publish_ledger.tx_ids = H256List(vec![tx.id]);
+            publish_ledger.proofs =
+                Some(IngressProofsList(vec![generate_ingress_proof_from_root(
+                    &ctx_ref.config.signer(),
+                    tx.id,
+                    tx.data_tree_root,
+                    tx.data_size,
+                    0,
+                    1,
+                    IngressRoot::default(),
+                    config_override.consensus.chain_id,
+                    proof_anchor,
+                )?]));
             let submit_ledger = header
                 .data_ledgers
                 .iter_mut()
@@ -963,6 +1330,15 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
                         .expect("parent ema snapshot"),
                 )
             };
+            let signer_pool = Arc::new(irys_vdf::build_verification_pool(&config_override.vdf));
+            let validated_ingress_signers =
+                irys_actors::block_validation::recover_validated_ingress_signers(
+                    &bad_block,
+                    Arc::clone(&parent_epoch_snapshot),
+                    config_override.clone(),
+                    signer_pool,
+                )
+                .await?;
 
             let res = irys_actors::block_validation::data_txs_are_valid(
                 config_override,
@@ -974,6 +1350,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
                 parent_epoch_snapshot,
                 parent_ema_snapshot,
                 &ctx_ref.node.node_ctx.storage_modules_guard,
+                validated_ingress_signers,
             )
             .await;
             Ok::<_, eyre::Report>(res)
@@ -984,7 +1361,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     {
         let mut tx = DataTransactionHeader::new(&ctx.config.consensus_config());
         tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0x517A_1EBA_DD15));
-        tx.data_size = 0;
+        tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
         tx.ledger_id = DataLedger::Publish as u32;
@@ -996,8 +1373,11 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
         let mut prior_block = IrysBlockHeader::new_mock_header();
         prior_block.height = prior_height;
         prior_block.block_hash = H256::random();
+        prior_block.previous_block_hash = genesis_hash;
         prior_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx.id]);
+        prior_block.data_ledgers[DataLedger::Submit].total_chunks = 1;
         prior_block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx.id]);
+        prior_block.data_ledgers[DataLedger::Publish].total_chunks = 1;
         let promoted_block_hash = prior_block.block_hash;
 
         ctx.node.node_ctx.db.update_eyre(|db_tx| {
@@ -1029,7 +1409,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     {
         let mut tx = DataTransactionHeader::new(&ctx.config.consensus_config());
         tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0xDEAD_BEEF_C0DE));
-        tx.data_size = 0;
+        tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
         tx.ledger_id = DataLedger::Publish as u32;
@@ -1042,7 +1422,9 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
         let mut prior_block = IrysBlockHeader::new_mock_header();
         prior_block.height = prior_submit_height;
         prior_block.block_hash = H256::random();
+        prior_block.previous_block_hash = genesis_hash;
         prior_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx.id]);
+        prior_block.data_ledgers[DataLedger::Submit].total_chunks = 1;
         let prior_block_hash = prior_block.block_hash;
 
         ctx.node.node_ctx.db.update_eyre(|db_tx| {
@@ -1097,7 +1479,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     {
         let mut tx = DataTransactionHeader::new(&ctx.config.consensus_config());
         tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0x011D_E1DE_5EED));
-        tx.data_size = 0;
+        tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
         tx.ledger_id = DataLedger::Publish as u32;
@@ -1109,8 +1491,11 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
         let mut prior_block = IrysBlockHeader::new_mock_header();
         prior_block.height = seeded_height;
         prior_block.block_hash = H256::random();
+        prior_block.previous_block_hash = genesis_hash;
         prior_block.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx.id]);
+        prior_block.data_ledgers[DataLedger::Submit].total_chunks = 1;
         prior_block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx.id]);
+        prior_block.data_ledgers[DataLedger::Publish].total_chunks = 1;
         let seeded_block_hash = prior_block.block_hash;
 
         ctx.node.node_ctx.db.update_eyre(|db_tx| {

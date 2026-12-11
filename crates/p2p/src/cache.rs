@@ -162,7 +162,10 @@ impl GossipCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::{Base64, DataTreeRoot, TxChunkOffset, UnpackedChunk, data_tree::Geometry};
+    use irys_types::{
+        Base64, ConsensusConfig, DataTreeRoot, TxChunkOffset, UnpackedChunk, data_tree::Geometry,
+        ingress::generate_ingress_proof_from_root, irys::IrysSigner,
+    };
 
     /// This fixture gives two indices the same dummy proof bytes.
     /// The seen cache keys chunks by index, so each gets its own entry.
@@ -188,5 +191,50 @@ mod tests {
         assert!(cache.peers_that_have_seen(&second).unwrap().is_empty());
         cache.record_seen(peer, second).unwrap();
         assert_eq!(cache.peers_that_have_seen(&second).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reanchored_proof_is_not_deduplicated_as_seen() {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let tx_id = H256::random();
+        let first = generate_ingress_proof_from_root(
+            &signer,
+            tx_id,
+            DataTreeRoot(H256::random()),
+            config.chunk_size,
+            0,
+            1,
+            irys_types::IngressRoot(H256::random()),
+            config.chain_id,
+            H256::random(),
+        )
+        .expect("sign first proof");
+        let reanchored = generate_ingress_proof_from_root(
+            &signer,
+            tx_id,
+            first.data_tree_root,
+            first.data_size,
+            first.chunk_start,
+            first.chunk_end,
+            first.ingress_root,
+            first.chain_id,
+            H256::random(),
+        )
+        .expect("sign reanchored proof");
+        assert_ne!(first.id(), reanchored.id());
+
+        let cache = GossipCache::new();
+        let peer = IrysPeerId::from(signer.address());
+        cache
+            .record_seen(peer, GossipCacheKey::ingress_proof(&first))
+            .expect("record first proof");
+
+        assert!(cache.seen_ingress_proof_from_any_peer(&first.id()).unwrap());
+        assert!(
+            !cache
+                .seen_ingress_proof_from_any_peer(&reanchored.id())
+                .unwrap()
+        );
     }
 }

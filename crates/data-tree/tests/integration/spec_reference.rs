@@ -24,8 +24,10 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 10] = [
+const VECTOR_FILE_NAMES: [&str; 12] = [
     "chunk_proofs.json",
+    "ingress-independent.json",
+    "ingress.json",
     "multi_segment.json",
     "negative.json",
     "noted_tree.json",
@@ -195,6 +197,19 @@ struct RootCase {
     data_tree_root: String,
     size_witness: String,
     data_commitment: String,
+}
+
+#[derive(Deserialize)]
+struct IngressCase {
+    geometry: GeometryJson,
+    pattern: String,
+    data_size: u64,
+    signer: String,
+    chunk_start: u32,
+    chunk_end: u32,
+    data_commitment: String,
+    range_witness: String,
+    ingress_root: String,
 }
 
 #[derive(Deserialize)]
@@ -675,6 +690,122 @@ fn reference_matches_testing_root_vectors() {
 #[test]
 fn reference_matches_mainnet_root_vectors() {
     check_root_file("roots_mainnet.json");
+}
+
+#[test]
+fn reference_matches_ingress_vectors() {
+    let file = read_vector_file::<IngressCase>("ingress.json");
+    let mut uploads = UploadSet::default();
+    for case in &file.cases {
+        let upload = uploads.get(case.geometry, &case.pattern, case.data_size);
+        let commitment = upload.commitment();
+        assert_eq!(hex_of(&commitment), case.data_commitment);
+        let signer_bytes = hex::decode(&case.signer).expect("signer hex");
+        let signer = <[u8; 20]>::try_from(signer_bytes.as_slice()).expect("signer is 20 bytes");
+        let witness = reference::ingress_range_witness(
+            &upload.geometry,
+            &commitment,
+            case.data_size,
+            &signer,
+            case.chunk_start,
+            case.chunk_end,
+        );
+        assert_eq!(hex_of(&witness), case.range_witness);
+        let data = pattern_bytes(
+            &case.pattern,
+            0,
+            usize::try_from(case.data_size).expect("data size fits usize"),
+        );
+        let root = reference::ingress_root(
+            &upload.geometry,
+            &commitment,
+            case.data_size,
+            &signer,
+            case.chunk_start,
+            case.chunk_end,
+            &data,
+        );
+        assert_eq!(hex_of(&root), case.ingress_root);
+    }
+}
+
+#[test]
+fn reference_rederives_every_printed_ingress_value() {
+    let signer = [0x31; 20];
+    assert_eq!(
+        hex_of(&reference::ingress_segment_leaf(&signer, b"segment")),
+        "fcf16a1cd50e0eb8d33bcfaa4d529ac8a3993b51cfa0ab28514bb85cfb9e3fca"
+    );
+    assert_eq!(
+        hex_of(&reference::ingress_empty(&signer, 0)),
+        "0b61b49d1022b3768ea85ae73f92d2995b189eb012228eca13e889fe565cdef3"
+    );
+
+    let cases = [
+        (
+            Geometry::new(32, 4).unwrap(),
+            "4b904bdf79780c1e567865174b000f4f44ab0df700ab89300784058635317bc3",
+            "79edcae98d1bd3ef9ebe4ca9a4c5f001a3537a6066e65c3d441ba947a6e3da19",
+            "633d830868991d9b86ef79df2e928c616ada8ad1abd913917eccb0e79b111a99",
+            "6c90b455c5d71bac420b0eb78c41203660f7aaaaf9b79fc3b3696ca0e9478695",
+        ),
+        (
+            Geometry::new(262_144, 64).unwrap(),
+            "b967f765443088decff43bcb6f19d3236444250ba75226770d969811721d1c3c",
+            "925c26cd6607ae2f94a8b22eb4cdc4a62ab0ebb128fbe2b8976a61f78810bdb1",
+            "dc676f02c212c9df1568c924bcb121c48ba04591f5bb929475da23654e2b067c",
+            "f9b0ff08aa24e0918f696be7f8cdf898d64b6e611d4c9642ef04d7b0573fb85e",
+        ),
+    ];
+    for (geometry, expected_empty, expected_chunk, expected_witness, expected_root) in cases {
+        let data_size = geometry.chunk_size + 1;
+        let data = pattern_bytes(MOD251, 0, usize::try_from(data_size).unwrap());
+        let chunk_roots = data
+            .chunks(usize::try_from(geometry.chunk_size).unwrap())
+            .map(|chunk| reference::chunk_root(&geometry, chunk))
+            .collect::<Vec<_>>();
+        let chunk_leaves = reference::chunk_leaves(&chunk_roots);
+        let data_root = reference::data_tree_root(&chunk_leaves);
+        let commitment = reference::data_commitment(&geometry, &data_root, data_size);
+        assert_eq!(
+            hex_of(&reference::ingress_empty(
+                &signer,
+                geometry.subtree_height()
+            )),
+            expected_empty
+        );
+        assert_eq!(
+            hex_of(&reference::ingress_chunk_root(
+                &geometry,
+                &signer,
+                &data[usize::try_from(geometry.chunk_size).unwrap()..],
+            )),
+            expected_chunk
+        );
+        assert_eq!(
+            hex_of(&reference::ingress_range_witness(
+                &geometry,
+                &commitment,
+                data_size,
+                &signer,
+                0,
+                2,
+            )),
+            expected_witness
+        );
+        assert_eq!(
+            hex_of(&reference::ingress_root(
+                &geometry,
+                &commitment,
+                data_size,
+                &signer,
+                0,
+                2,
+                &data,
+            )),
+            expected_root
+        );
+    }
 }
 
 #[test]

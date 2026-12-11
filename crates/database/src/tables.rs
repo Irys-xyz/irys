@@ -5,12 +5,13 @@ use crate::submodule::tables::{
 };
 use crate::{
     db_cache::{
-        CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressLeaf, CachedIngressLeafKey,
+        CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
+        CachedIngressChunkRootKey,
     },
     submodule::tables::{ChunkPathHashes, TxPathInterval},
 };
 use alloy_primitives::B512;
-use irys_types::ingress::{CachedIngressProof, IngressProofV1};
+use irys_types::ingress::{CachedIngressProof, IngressProofV2};
 use irys_types::{
     Base64, BlockHeight, DataLedger, IrysAddress, IrysPeerId, LedgerIndexItem, PeerListItemInner,
     RelativeChunkOffset, chunk::RelativeChunkOffsetFlags,
@@ -27,7 +28,7 @@ use irys_types::{
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
 use reth_db::{TableType, TableViewer};
-use reth_db_api::table::{Compress, Decompress};
+use reth_db_api::table::{Compress, Decode, Decompress, Encode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -190,7 +191,7 @@ impl_compression_for_compact!(
     CachedDataRoot,
     CachedChunkIndexEntry,
     CachedChunk,
-    CachedIngressLeaf,
+    CachedIngressChunkRoot,
     ChunkPathHashes,
     TxPathInterval,
     PartitionHashes,
@@ -240,12 +241,12 @@ impl CompactRowCheck for CompactCommitment {
     }
 }
 
-/// Byte offset of `IngressProof`'s variant byte: after the 20-byte `IrysAddress`
+/// Byte offset of `IngressProof`'s variant byte: after the 24-byte dupsort subkey
 /// (`CachedIngressProof` has no flag header).
-const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 20;
+const CACHED_INGRESS_PROOF_VARIANT_OFFSET: usize = 24;
 /// The derived `Compact` for `IngressProof` stores the variant's declaration index
-/// (not its `repr(u8)` discriminant) in its first byte. `V1` is declared first.
-const INGRESS_PROOF_V1_COMPACT_VARIANT: u8 = 0;
+/// (not its `repr(u8)` discriminant) in its first byte. `V2` is declared first.
+const INGRESS_PROOF_V2_COMPACT_VARIANT: u8 = 0;
 
 impl CompactRowCheck for CompactCachedIngressProof {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
@@ -256,12 +257,12 @@ impl CompactRowCheck for CompactCachedIngressProof {
                 buf.len()
             ));
         };
-        if variant != INGRESS_PROOF_V1_COMPACT_VARIANT {
+        if variant != INGRESS_PROOF_V2_COMPACT_VARIANT {
             return Err(format!("unsupported ingress proof variant {variant}"));
         }
         require_min_compact_row_len(
             buf,
-            proof_start + 1 + IngressProofV1::bitflag_encoded_bytes(),
+            proof_start + 1 + IngressProofV2::bitflag_encoded_bytes(),
         )
     }
 }
@@ -425,7 +426,7 @@ impl ValueWithSubKey for CachedChunkIndexEntry {
     }
 }
 
-impl ValueWithSubKey for CachedIngressLeaf {
+impl ValueWithSubKey for CachedIngressChunkRoot {
     type SubKey = u32;
 
     fn get_subkey(&self) -> Self::SubKey {
@@ -433,11 +434,46 @@ impl ValueWithSubKey for CachedIngressLeaf {
     }
 }
 
+/// Range-aware dupsort key for one signer's cached ingress proofs.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IngressProofSubKey {
+    pub address: IrysAddress,
+    pub chunk_start: u32,
+}
+
+impl Encode for IngressProofSubKey {
+    type Encoded = [u8; 24];
+
+    fn encode(self) -> Self::Encoded {
+        let mut encoded = [0_u8; 24];
+        encoded[..20].copy_from_slice(self.address.as_slice());
+        encoded[20..].copy_from_slice(&self.chunk_start.to_be_bytes());
+        encoded
+    }
+}
+
+impl Decode for IngressProofSubKey {
+    fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
+        let encoded: [u8; 24] = value.try_into().map_err(|_| DatabaseError::Decode)?;
+        Ok(Self {
+            address: IrysAddress::from_slice(&encoded[..20]),
+            chunk_start: u32::from_be_bytes(
+                encoded[20..]
+                    .try_into()
+                    .map_err(|_| DatabaseError::Decode)?,
+            ),
+        })
+    }
+}
+
 impl ValueWithSubKey for CompactCachedIngressProof {
-    type SubKey = IrysAddress;
+    type SubKey = IngressProofSubKey;
 
     fn get_subkey(&self) -> Self::SubKey {
-        self.0.address
+        IngressProofSubKey {
+            address: self.0.address,
+            chunk_start: self.0.proof.chunk_start,
+        }
     }
 }
 
@@ -552,20 +588,19 @@ mod cache_tables_inner {
         type Value = CachedChunk;
     }
 
-    /// Stores one compact, miner-specific ingress leaf per transaction-relative
-    /// chunk offset, recorded when the chunk is validated. Cached-body reclamation
-    /// is gated on storage-module durability, not on the presence of a leaf.
-    table CachedIngressLeaves {
-        type Key = CachedIngressLeafKey;
-        type Value = CachedIngressLeaf;
+    /// Stores one signer-bound chunk root per transaction-relative chunk offset.
+    /// Cached-body reclamation is gated on storage-module durability, not on this row.
+    table CachedIngressChunkRoots {
+        type Key = CachedIngressChunkRootKey;
+        type Value = CachedIngressChunkRoot;
         type SubKey = u32;
     }
 
-    /// Indexes ingress proofs by `data_commitment` and Address
+    /// Indexes ingress proofs by transaction ID, address, and range start.
     table IngressProofs {
-        type Key = DataCommitment;
+        type Key = H256;
         type Value = CompactCachedIngressProof;
-        type SubKey = IrysAddress;
+        type SubKey = IngressProofSubKey;
     }
 
     /// Schema-version metadata for the cache environment
@@ -585,7 +620,7 @@ pub use consensus_tables_inner::{
 
 pub use cache_tables_inner::{
     CacheMetadata, CacheTables, CachedChunks, CachedChunksIndex, CachedDataRoots,
-    CachedIngressLeaves, IngressProofs,
+    CachedIngressChunkRoots, IngressProofs,
 };
 
 // Marker-trait impls — wire each table to its environment.
@@ -631,7 +666,7 @@ impl_cache_tables!(
     CachedDataRoots,
     CachedChunksIndex,
     CachedChunks,
-    CachedIngressLeaves,
+    CachedIngressChunkRoots,
     IngressProofs,
     CacheMetadata,
 );
@@ -667,8 +702,8 @@ mod marker_trait_sanity {
     // Cache tables
     assert_impl_all!(CachedChunks: CacheTable);
     assert_not_impl_any!(CachedChunks: ConsensusTable);
-    assert_impl_all!(CachedIngressLeaves: CacheTable);
-    assert_not_impl_any!(CachedIngressLeaves: ConsensusTable);
+    assert_impl_all!(CachedIngressChunkRoots: CacheTable);
+    assert_not_impl_any!(CachedIngressChunkRoots: ConsensusTable);
     assert_impl_all!(IngressProofs: CacheTable);
     assert_not_impl_any!(IngressProofs: ConsensusTable);
     assert_impl_all!(CacheMetadata: CacheTable);
@@ -708,9 +743,9 @@ mod compact_row_check_tests {
     #[case::block_header(row_case(CompactIrysBlockHeader::default(), 7, Some(0)))]
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
-    #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 22, Some(20)))]
+    #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
     #[case::global_chunk_offset(row_case(GlobalChunkOffset::default(), 29, None))]
-    #[case::cached_ingress_leaf(row_case(CachedIngressLeaf { tx_offset: 7.into(), ingress_data_hash: H256::repeat_byte(1) }, 36, None))]
+    #[case::cached_ingress_chunk_root(row_case(CachedIngressChunkRoot { tx_offset: 7.into(), signer_chunk_root: H256::repeat_byte(1) }, 36, None))]
     #[case::cached_chunk_index_entry(row_case(CachedChunkIndexEntry::default(), 5, None))]
     #[case::cached_data_root(row_case(CachedDataRoot::default(), 2, None))]
     #[case::cached_chunk(row_case(CachedChunk::default(), 37, None))]
@@ -772,9 +807,9 @@ mod compact_row_check_tests {
         assert_round_trip(CompactCommitment::default());
         assert_round_trip(CompactCachedIngressProof::default());
         assert_round_trip(GlobalChunkOffset::default());
-        assert_round_trip(CachedIngressLeaf {
+        assert_round_trip(CachedIngressChunkRoot {
             tx_offset: 7.into(),
-            ingress_data_hash: H256::repeat_byte(1),
+            signer_chunk_root: H256::repeat_byte(1),
         });
         assert_round_trip(CachedChunkIndexEntry::default());
         assert_round_trip(CachedDataRoot::default());
@@ -940,15 +975,17 @@ mod compact_row_check_tests {
         let address = IrysAddress::from([
             1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         ]);
-        let encoded = CompactCachedIngressProof(CachedIngressProof {
-            address,
-            ..Default::default()
-        })
-        .compress();
-        assert_eq!(encoded[..CACHED_INGRESS_PROOF_VARIANT_OFFSET], address.0.0);
+        let mut proof = irys_types::IngressProof::default();
+        proof.chunk_start = 0x0102_0304;
+        let encoded = CompactCachedIngressProof(CachedIngressProof { address, proof }).compress();
+        assert_eq!(encoded[..20], address.0.0);
+        assert_eq!(
+            encoded[20..CACHED_INGRESS_PROOF_VARIANT_OFFSET],
+            0x0102_0304_u32.to_be_bytes()
+        );
         assert_eq!(
             encoded[CACHED_INGRESS_PROOF_VARIANT_OFFSET],
-            INGRESS_PROOF_V1_COMPACT_VARIANT
+            INGRESS_PROOF_V2_COMPACT_VARIANT
         );
     }
 }

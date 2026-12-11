@@ -1,0 +1,33 @@
+{
+  "description": "Signer-bound ingress roots (spec §10, §12). Testing and mainnet geometry each use mod251 bytes of length chunk_size + 1, signer 0x31 repeated 20 times, and range [0, 2). The second chunk is one byte and uses signer-bound empty tail subtrees.",
+  "cases": [
+    {
+      "geometry": {
+        "chunk_size": 32,
+        "segments_per_chunk": 4
+      },
+      "pattern": "mod251",
+      "data_size": 33,
+      "signer": "3131313131313131313131313131313131313131",
+      "chunk_start": 0,
+      "chunk_end": 2,
+      "data_commitment": "63ffd7676c4d52384f62da3a57ce7c4235f24302546233e15d53eec4df0fdc24",
+      "range_witness": "dab9b53ff89f1709b1cbe150f90858f159a0b374b40305fcbbb0625a1587506d",
+      "ingress_root": "e3b5f93c5bec5990d11f4e62191e52edc57e43b0a8c380a38916ad46ff9c5784"
+    },
+    {
+      "geometry": {
+        "chunk_size": 262144,
+        "segments_per_chunk": 64
+      },
+      "pattern": "mod251",
+      "data_size": 262145,
+      "signer": "3131313131313131313131313131313131313131",
+      "chunk_start": 0,
+      "chunk_end": 2,
+      "data_commitment": "93cd82e9bd9043ab6664975500931a313e9bb82a6691baff5977bc78a0685f81",
+      "range_witness": "02098006747d0d6917a3d8ab0221521fa18b6204867c76d7a4dcfd8f98acee4f",
+      "ingress_root": "12b82ebe4b0628343d1aef18ba31e1d2ae4c93b859e44359d4dc0be55fc3a812"
+    }
+  ]
+}

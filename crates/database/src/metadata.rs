@@ -36,6 +36,9 @@ pub enum MetadataKey {
     /// Absent until the first fork-choice update. Its height only increases,
     /// except when an operator rollback deletes it.
     FinalizedBlock = 7,
+    /// Raw 64-byte ingress-proof sweep cursor: the 32-byte last completed data
+    /// commitment followed by the 32-byte last completed transaction ID.
+    IngressProofSweepCursor = 8,
 }
 
 impl Encode for MetadataKey {
@@ -62,6 +65,7 @@ impl Decode for MetadataKey {
             5 => Ok(Self::ChunkCrcComplete),
             6 => Ok(Self::FeatureFlags),
             7 => Ok(Self::FinalizedBlock),
+            8 => Ok(Self::IngressProofSweepCursor),
             _ => Err(DatabaseError::Decode),
         }
     }
@@ -97,11 +101,19 @@ mod tests {
         assert_eq!(MetadataKey::decode(&key.encode()).unwrap(), key);
     }
 
+    #[test]
+    fn ingress_proof_sweep_cursor_key_roundtrips() {
+        let key = MetadataKey::IngressProofSweepCursor;
+        assert_eq!(key.encode(), 8_u32.to_le_bytes());
+        assert_eq!(MetadataKey::decode(&key.encode()).unwrap(), key);
+    }
+
     proptest! {
         #[test]
         fn metadata_key_decode_rejects_invalid_discriminants(val in any::<u32>()) {
             prop_assume!(
                 val != 1 && val != 2 && val != 3 && val != 4 && val != 5 && val != 6 && val != 7
+                    && val != 8
             );
             let bytes = val.to_le_bytes();
             prop_assert!(MetadataKey::decode(&bytes).is_err());

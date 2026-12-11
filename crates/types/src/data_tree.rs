@@ -15,7 +15,7 @@
 //! stored or signed value does not depend on which wrapper holds it. There is
 //! no `From<H256>` and no `Deref`: a raw hash must be wrapped on purpose.
 
-use crate::{H256, TxChunkOffset};
+use crate::{H256, IrysAddress, TxChunkOffset};
 use alloy_primitives::bytes::BufMut;
 use alloy_rlp::{Decodable, Encodable};
 use irys_data_tree::VerifyError;
@@ -144,6 +144,11 @@ h256_newtype!(
     ChunkKey,
     irys_data_tree::ChunkKey
 );
+h256_newtype!(
+    /// Signer-bound root of one ingress proof range.
+    IngressRoot,
+    irys_data_tree::IngressRoot
+);
 
 /// The commitment for `data_tree_root` and `data_size` under `geometry`.
 pub fn data_commitment(
@@ -157,6 +162,35 @@ pub fn data_commitment(
 /// The key of chunk `chunk_index` under `data_commitment`.
 pub fn chunk_key(data_commitment: DataCommitment, chunk_index: TxChunkOffset) -> ChunkKey {
     irys_data_tree::chunk_key(&data_commitment.into(), chunk_index.0).into()
+}
+
+/// Computes the signer-bound segment root for one exact chunk body.
+pub fn generate_signer_chunk_root(
+    geometry: &Geometry,
+    chunk: &[u8],
+    address: IrysAddress,
+) -> eyre::Result<H256> {
+    eyre::ensure!(!chunk.is_empty(), "ingress chunk must be non-empty");
+    eyre::ensure!(
+        u64::try_from(chunk.len())? <= geometry.chunk_size(),
+        "ingress chunk exceeds the geometry chunk size"
+    );
+    let segment_size = usize::try_from(geometry.segment_size())?;
+    let signer = address.0.0;
+    let mut level = chunk
+        .chunks(segment_size)
+        .map(|segment| irys_data_tree::ingress_segment_leaf(&signer, segment))
+        .collect::<Vec<_>>();
+    let segment_count = usize::try_from(geometry.segments_per_chunk())?;
+    let empty_segment = irys_data_tree::ingress_segment_leaf(&signer, b"");
+    level.resize(segment_count, empty_segment);
+    while level.len() > 1 {
+        level = level
+            .chunks_exact(2)
+            .map(|pair| irys_data_tree::node(&pair[0], &pair[1]))
+            .collect();
+    }
+    Ok(H256::from(*level[0].as_bytes()))
 }
 
 /// Checks that `bytes` is chunk `chunk_index` of the data under
@@ -240,6 +274,7 @@ mod tests {
         assert_encodes_like_h256!(DataTreeRoot(hash), hash);
         assert_encodes_like_h256!(DataCommitment(hash), hash);
         assert_encodes_like_h256!(ChunkKey(hash), hash);
+        assert_encodes_like_h256!(IngressRoot(hash), hash);
     }
 
     #[test]

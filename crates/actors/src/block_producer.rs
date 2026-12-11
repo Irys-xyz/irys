@@ -319,6 +319,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::LastDiffTimestampMismatch { .. }
         | PreValidationError::LastEpochHashMismatch { .. }
         | PreValidationError::MissingTransactions(_)
+        | PreValidationError::NonPublishLedgerHasIngressProofFields { .. }
         | PreValidationError::OraclePriceInvalid
         | PreValidationError::PoAChunkMissing
         | PreValidationError::PoALedgerIdMissing
@@ -346,8 +347,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::CommitmentVersionInvalid { .. }
         | PreValidationError::DataSizeExceedsMax { .. }
         | PreValidationError::DataTxChainIdMismatch { .. }
-        | PreValidationError::DuplicateIngressProofSigner { .. }
         | PreValidationError::IngressProofCountMismatch { .. }
+        | PreValidationError::IngressProofCoverageRule { .. }
         | PreValidationError::IngressProofMismatch { .. }
         | PreValidationError::IngressProofSignatureInvalid(_)
         | PreValidationError::IngressProofsMissing
@@ -369,6 +370,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TooManyCommitmentTxs { .. }
         | PreValidationError::TooManyDataTxs { .. }
         | PreValidationError::TooManyPublishTxs { .. }
+        | PreValidationError::TooManyIngressProofs { .. }
         | PreValidationError::TxFoundInMultipleBlocks { .. }
         | PreValidationError::TxInMultipleLedgers { .. }
         | PreValidationError::UnstakedIngressProofSigner { .. }
@@ -615,6 +617,14 @@ pub struct MempoolTxsBundle {
 
     /// Epoch snapshot for the parent block - used to resolve reward addresses
     pub epoch_snapshot: Arc<EpochSnapshot>,
+}
+
+fn submit_order_matches_proof_selection(
+    submit_tx_ids_used_for_offsets: &[H256],
+    sealed_submit_tx_ids: &[H256],
+    publish_uses_ingress_proofs: bool,
+) -> bool {
+    !publish_uses_ingress_proofs || submit_tx_ids_used_for_offsets == sealed_submit_tx_ids
 }
 
 impl BlockProducerService {
@@ -1944,7 +1954,15 @@ pub trait BlockProdStrategy {
             irys_types::hardfork_config::Activation::Inactive => IrysBlockHeader::V1(header),
         };
 
-        // Sign the complete header and set its block hash.
+        // Validators reject a header whose signed bytes fit more than one value;
+        // the producer must emit the one form they accept.
+        debug_assert!(
+            crate::block_validation::block_header_fields_are_canonical(&irys_block).is_ok(),
+            "produced block header is not canonical: {:?}",
+            crate::block_validation::block_header_fields_are_canonical(&irys_block)
+        );
+
+        // Sign the complete canonical header and set its block hash.
         let block_signer = self.inner().config.irys_signer();
         block_signer
             .sign_block_header(&mut irys_block)
@@ -2137,6 +2155,11 @@ pub trait BlockProdStrategy {
         let mut mempool_txs = self
             .fetch_best_mempool_txs(prev_block_header, block_timestamp)
             .await?;
+        let submit_tx_ids_used_for_offsets = mempool_txs
+            .submit_tx
+            .iter()
+            .map(|tx| tx.id)
+            .collect::<Vec<_>>();
         // Sort txs to be of deterministic order
         mempool_txs
             .submit_tx
@@ -2168,6 +2191,27 @@ pub trait BlockProdStrategy {
             mempool_txs.one_year_tx.clear();
             mempool_txs.thirty_day_tx.clear();
             mempool_txs.publish_tx = PublishLedgerWithTxs::default();
+        }
+
+        let sealed_submit_tx_ids = mempool_txs
+            .submit_tx
+            .iter()
+            .map(|tx| tx.id)
+            .collect::<Vec<_>>();
+        if !submit_order_matches_proof_selection(
+            &submit_tx_ids_used_for_offsets,
+            &sealed_submit_tx_ids,
+            !mempool_txs.publish_tx.txs.is_empty(),
+        ) {
+            error!(
+                ?submit_tx_ids_used_for_offsets,
+                ?sealed_submit_tx_ids,
+                "Submit order changed after ingress proof selection; dropping block attempt"
+            );
+            return Err(eyre!(
+                "sealed Submit order does not match the order used for ingress proof selection"
+            )
+            .into());
         }
 
         if !is_epoch {
@@ -3082,6 +3126,34 @@ mod test_budget_tests {
         );
         assert_eq!(remaining, 0, "budget fully spent exactly at the target");
         assert_eq!(highest, Some(7));
+    }
+}
+
+#[cfg(test)]
+mod submit_order_guard_tests {
+    use super::submit_order_matches_proof_selection;
+    use irys_types::H256;
+
+    #[test]
+    fn publish_selection_requires_the_exact_sealed_submit_order() {
+        let first = H256::repeat_byte(1);
+        let second = H256::repeat_byte(2);
+
+        assert!(submit_order_matches_proof_selection(
+            &[first, second],
+            &[first, second],
+            true,
+        ));
+        assert!(!submit_order_matches_proof_selection(
+            &[first, second],
+            &[second, first],
+            true,
+        ));
+        assert!(submit_order_matches_proof_selection(
+            &[first, second],
+            &[],
+            false,
+        ));
     }
 }
 

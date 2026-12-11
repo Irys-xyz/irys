@@ -104,6 +104,22 @@ fn data_runs_cover(map: &StorageIntervals, span: Interval<PartitionChunkOffset>)
     false
 }
 
+fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(u32, u32)> {
+    let mut intersections = Vec::new();
+    for (start, end) in ranges {
+        let span = ii(
+            PartitionChunkOffset::from(start),
+            PartitionChunkOffset::from(end),
+        );
+        for (run, chunk_type) in map.overlapping(span) {
+            if *chunk_type == ChunkType::Data {
+                intersections.push((run.start().0.max(start), run.end().0.min(end)));
+            }
+        }
+    }
+    merge_inclusive_ranges(intersections)
+}
+
 fn check_stored_tx_path(tx_path: &[u8], binding: &TxLeafBinding) -> eyre::Result<()> {
     binding.check_stored_path(tx_path)
 }
@@ -4093,18 +4109,135 @@ impl StorageModule {
         data_commitment: DataCommitment,
         data_size: u64,
     ) -> eyre::Result<bool> {
+        let Ok(chunk_count) = self.config.data_tree_geometry().chunk_count(data_size) else {
+            return Ok(false);
+        };
+        self.holds_persisted_range(data_commitment, data_size, 0, chunk_count)
+    }
+
+    /// True when one placement of `data_commitment` maps the complete requested
+    /// transaction-relative range into this partition and every mapped chunk
+    /// is persisted `Data`.
+    pub fn holds_persisted_range(
+        &self,
+        data_commitment: DataCommitment,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> eyre::Result<bool> {
+        let chunk_count = self.config.data_tree_geometry().chunk_count(data_size)?;
+        if chunk_start >= chunk_end || chunk_end > chunk_count {
+            return Ok(false);
+        }
+        let partition_chunks = self.partition_chunks();
         let infos = self.collect_data_root_infos(data_commitment)?;
         for info in &infos.0 {
-            if info.data_size == data_size && self.is_placement_persisted(data_commitment, info)? {
+            if info.data_size != data_size {
+                continue;
+            }
+            let range_start = i64::from(info.start_offset.0) + i64::from(chunk_start);
+            let range_end = i64::from(info.start_offset.0) + i64::from(chunk_end);
+            if range_start < 0
+                || range_end <= range_start
+                || u64::try_from(range_end).map_or(true, |end| end > partition_chunks)
+            {
+                continue;
+            }
+            let (Ok(range_start), Ok(range_end)) =
+                (u32::try_from(range_start), u32::try_from(range_end - 1))
+            else {
+                continue;
+            };
+            if self.is_owned_span_persisted(
+                data_commitment,
+                ii(
+                    PartitionChunkOffset::from(range_start),
+                    PartitionChunkOffset::from(range_end),
+                ),
+            )? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Returns crash-persisted owned `Data` runs inside `span`.
+    pub fn persisted_owned_ranges(
+        &self,
+        data_commitment: DataCommitment,
+        span: Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
+        let geometry = self.config.data_tree_geometry();
+        let mut owned = Vec::new();
+        for (range, submodule) in self.submodules.overlapping(span) {
+            let start = range.start().max(span.start());
+            let end = range.end().min(span.end());
+            submodule.db.view(|tx| {
+                for row in tx.tx_intervals_in_range(start, end)? {
+                    if tx.interval_data_commitment(&row, &geometry)? == data_commitment {
+                        owned.push((row.start.0.max(start.0), row.end.0.min(end.0)));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let live = self
+            .intervals
+            .read()
+            .map_err(|_| eyre!("intervals lock poisoned"))?;
+        let owned = intersect_data_runs(merge_inclusive_ranges(owned), &live);
+        drop(live);
+        let pending = self
+            .pending_writes
+            .read()
+            .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+        let mut unavailable = pending
+            .keys()
+            .chain(pending.written_ahead.keys())
+            .map(|offset| (offset.0, offset.0))
+            .collect::<Vec<_>>();
+        drop(pending);
+        let disk = self.lock_interval_disk();
+        let owned = intersect_data_runs(owned, &disk.written);
+        unavailable.extend(
+            disk.mid_write
+                .values()
+                .flat_map(mid_write_intervals::MidWriteLog::spans)
+                .map(|span| (span.start().0, span.end().0)),
+        );
+        drop(disk);
+        let owned = subtract_inclusive_ranges(owned, merge_inclusive_ranges(unavailable));
+
+        let mut persisted = Vec::new();
+        let mut pending = owned;
+        while let Some((start, end)) = pending.pop() {
+            let range = ii(
+                PartitionChunkOffset::from(start),
+                PartitionChunkOffset::from(end),
+            );
+            if self.is_owned_span_persisted(data_commitment, range)? {
+                persisted.push((start, end));
+            } else if start < end {
+                let middle = start + (end - start) / 2;
+                pending.push((start, middle));
+                pending.push((middle + 1, end));
+            }
+        }
+        Ok(merge_inclusive_ranges(persisted)
+            .into_iter()
+            .map(|(start, end)| {
+                ii(
+                    PartitionChunkOffset::from(start),
+                    PartitionChunkOffset::from(end),
+                )
+            })
+            .collect())
+    }
+
     /// True when `info` lies entirely inside this partition and every chunk
     /// of its `data_size` is persisted `Data`. A placement that starts before
     /// the partition or runs past its end is not a full copy here.
+    #[cfg(test)]
     fn is_placement_persisted(
         &self,
         data_commitment: DataCommitment,
@@ -4126,10 +4259,24 @@ impl StorageModule {
         let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
             return Ok(false);
         };
-        let span = ii(
-            PartitionChunkOffset::from(start),
-            PartitionChunkOffset::from(end),
-        );
+        self.is_owned_span_persisted(
+            data_commitment,
+            ii(
+                PartitionChunkOffset::from(start),
+                PartitionChunkOffset::from(end),
+            ),
+        )
+    }
+
+    /// True when live intervals of `data_commitment` cover every offset of
+    /// `span` without a hole, and every offset is persisted `Data`.
+    fn is_owned_span_persisted(
+        &self,
+        data_commitment: DataCommitment,
+        span: Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<bool> {
+        let start = span.start().0;
+        let end = span.end().0;
         let geometry = self.config.data_tree_geometry();
         // Labels alone cannot prove ownership, and holes still need index heal.
         let mut covered_until = u64::from(start);
@@ -11374,6 +11521,41 @@ fn merge_inclusive_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     merged
 }
 
+fn subtract_inclusive_ranges(
+    ranges: Vec<(u32, u32)>,
+    excluded: Vec<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let mut result = Vec::new();
+    let mut excluded_index = 0;
+    for (start, end) in ranges {
+        let mut cursor = start;
+        let mut exhausted = false;
+        while excluded_index < excluded.len() && excluded[excluded_index].1 < cursor {
+            excluded_index += 1;
+        }
+        let mut index = excluded_index;
+        while index < excluded.len() && excluded[index].0 <= end {
+            let (excluded_start, excluded_end) = excluded[index];
+            if cursor < excluded_start {
+                result.push((cursor, end.min(excluded_start - 1)));
+            }
+            let Some(next) = excluded_end.checked_add(1) else {
+                exhausted = true;
+                break;
+            };
+            cursor = cursor.max(next);
+            if cursor > end {
+                break;
+            }
+            index += 1;
+        }
+        if !exhausted && cursor <= end {
+            result.push((cursor, end));
+        }
+    }
+    result
+}
+
 //==============================================================================
 // Tests
 //------------------------------------------------------------------------------
@@ -13064,6 +13246,100 @@ mod tests {
             "no placement has that data_size"
         );
         assert!(!storage.holds_full_persisted_data_root(DataCommitment(H256::repeat_byte(8)), 64)?);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_a_proof_whose_range_a_live_submit_module_holds() -> eyre::Result<()> {
+        let open = |prefix: &str, slot_index: usize| -> eyre::Result<_> {
+            let temp_dir = TempDirBuilder::new().prefix(prefix).build();
+            let config = testing_config(temp_dir.path(), 32, 8);
+            let storage = StorageModule::new(
+                &one_span(7, "hdd0", Some(submit_assignment(slot_index))),
+                &config,
+            )?;
+            Ok((temp_dir, storage))
+        };
+        let (_lower_dir, lower) = open("persisted_range_lower", 0)?;
+        let (_upper_dir, upper) = open("persisted_range_upper", 1)?;
+        let data_root = H256::repeat_byte(0x42);
+        let data_commitment = DataCommitment(data_root);
+        let data_size = 128;
+        let register = |storage: &StorageModule,
+                        start_offset: RelativeChunkOffset,
+                        first_partition_offset: u32|
+         -> eyre::Result<()> {
+            let (_, submodule) = storage
+                .get_submodule_for_offset(PartitionChunkOffset::from(first_partition_offset))?;
+            let tx_path_hash = H256::random();
+            submodule.db.update_registration(|tx| {
+                tx.add_tx_leaf_binding(
+                    tx_path_hash,
+                    &TxLeafBinding {
+                        data_root,
+                        prefix_hash: tx_path_hash,
+                        data_commitment,
+                    },
+                )?;
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(first_partition_offset),
+                    PartitionChunkOffset::from(first_partition_offset + 1),
+                    Some(tx_path_hash),
+                )?;
+                tx.add_data_root_info(
+                    data_commitment,
+                    &DataRootInfo {
+                        start_offset,
+                        data_size,
+                        data_tree_root: DataTreeRoot(data_root),
+                    },
+                )
+            })?;
+            for offset in first_partition_offset..first_partition_offset + 2 {
+                assert!(storage.write_chunk(
+                    PartitionChunkOffset::from(offset),
+                    vec![9_u8; 32],
+                    ChunkType::Data,
+                ));
+            }
+            storage.force_sync_pending_chunks()
+        };
+
+        // One four-chunk transaction starts at partition offset 6. The lower
+        // module records +6 and the upper module records the same full size at -2.
+        register(&lower, RelativeChunkOffset(6), 6)?;
+        register(&upper, RelativeChunkOffset(-2), 0)?;
+
+        assert_eq!(
+            lower.collect_data_root_infos(data_commitment)?.0[0].start_offset,
+            RelativeChunkOffset(6)
+        );
+        assert_eq!(
+            upper.collect_data_root_infos(data_commitment)?.0[0].start_offset,
+            RelativeChunkOffset(-2)
+        );
+        assert!(lower.holds_persisted_range(data_commitment, data_size, 0, 2)?);
+        assert!(!lower.holds_persisted_range(data_commitment, data_size, 2, 4)?);
+        assert!(upper.holds_persisted_range(data_commitment, data_size, 2, 4)?);
+        assert!(!upper.holds_persisted_range(data_commitment, data_size, 0, 2)?);
+        assert_eq!(
+            lower.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(6, 7)]
+        );
+        assert_eq!(
+            upper.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(0, 1)]
+        );
+        assert!(lower.write_chunk(
+            PartitionChunkOffset::from(6),
+            vec![7_u8; 32],
+            ChunkType::Data,
+        ));
+        assert_eq!(
+            lower.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(7, 7)],
+            "pending rewrites are not crash-persisted proof backing"
+        );
         Ok(())
     }
 

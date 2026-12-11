@@ -502,6 +502,13 @@ impl Inner {
                     expiry_height,
                     "cached_data_root.write"
                 );
+                if let Err(error) = self
+                    .service_senders
+                    .chunk_ingress
+                    .send_traced(ChunkIngressMessage::ProcessPendingIngressProofsForTx(tx.id))
+                {
+                    warn!(tx.id = %tx.id, ?error, "Failed to wake pending ingress proofs");
+                }
             }
             Err(db_error) => {
                 error!(

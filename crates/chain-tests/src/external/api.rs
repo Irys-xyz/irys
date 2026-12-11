@@ -102,14 +102,17 @@ async fn external_api() -> eyre::Result<()> {
     );
     let tx_id = recv_tx.id;
 
-    // now we wait for an ingress proof to be generated for this tx (automatic once all chunks have been uploaded)
+    node.mine_block().await?;
+    node.wait_for_block_containing_tx(tx_id, irys_types::DataLedger::Submit, 20)
+        .await?;
+
+    // Proof generation starts after the Submit transaction is canonical.
     let ingress_proof = loop {
         // don't reuse the tx! it has read isolation (won't see anything committed after it's creation)
-        let data_commitment = recv_tx.data_commitment(&node.node_ctx.config.data_tree_geometry());
         let result = node
             .node_ctx
             .db
-            .view_cache(|tx| tx.get::<IngressProofs>(data_commitment))??;
+            .view_cache(|tx| tx.get::<IngressProofs>(recv_tx.id))??;
         match result {
             Some(ip) => break ip,
             None => sleep(Duration::from_millis(100)).await,
@@ -118,10 +121,14 @@ async fn external_api() -> eyre::Result<()> {
 
     info!(
         "got ingress proof for data root {}",
-        &ingress_proof.proof.data_commitment
+        ingress_proof
+            .proof
+            .data_commitment(&node.node_ctx.config.data_tree_geometry())?
     );
     assert_eq!(
-        ingress_proof.proof.data_commitment,
+        ingress_proof
+            .proof
+            .data_commitment(&node.node_ctx.config.data_tree_geometry())?,
         recv_tx.data_commitment(&node.node_ctx.config.data_tree_geometry())
     );
 

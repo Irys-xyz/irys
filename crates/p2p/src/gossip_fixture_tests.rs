@@ -875,7 +875,7 @@ fn all_wire_types_have_fixture_coverage() {
             "tested via DataTransactionHeader version-tagged enum",
         ),
         (
-            "IngressProofV1Inner",
+            "IngressProofV2Inner",
             "tested via IngressProof version-tagged enum",
         ),
     ];

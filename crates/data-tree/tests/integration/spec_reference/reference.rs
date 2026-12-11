@@ -30,6 +30,12 @@ const NOTED_LEAF_TAG: u8 = 0x09;
 const NOTED_NODE_TAG: u8 = 0x0A;
 /// Tag of a data commitment (spec §3).
 const COMMITMENT_TAG: u8 = 0x0E;
+/// Tag of a signer-bound ingress segment (spec §12).
+const INGRESS_SEGMENT_TAG: u8 = 0x09;
+/// Tag of an absolute-index ingress chunk leaf (spec §12).
+const INGRESS_CHUNK_TAG: u8 = 0x0a;
+/// Tag of the ingress range witness (spec §12).
+const INGRESS_RANGE_TAG: u8 = 0x0b;
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
@@ -330,6 +336,127 @@ fn noted_directions(leaf_index: usize, leaf_count: usize, out: &mut Vec<NotedDir
         noted_directions(leaf_index - split, leaf_count - split, out);
         out.push(NotedDirection::CurrentRight);
     }
+}
+
+/// `H(0x09 ‖ signer ‖ bytes)` (spec §12).
+pub(super) fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> Hash {
+    let mut preimage = vec![INGRESS_SEGMENT_TAG];
+    preimage.extend_from_slice(signer);
+    preimage.extend_from_slice(bytes);
+    sha256(&preimage)
+}
+
+/// Signer-bound empty subtree of height `k` (spec §12).
+pub(super) fn ingress_empty(signer: &[u8; 20], height: u32) -> Hash {
+    if height == 0 {
+        ingress_segment_leaf(signer, &[])
+    } else {
+        let child = ingress_empty(signer, height - 1);
+        node(&child, &child)
+    }
+}
+
+/// `H(0x0a ‖ be32(c) ‖ R_c^(S))` (spec §12).
+fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &Hash) -> Hash {
+    let mut preimage = vec![INGRESS_CHUNK_TAG];
+    preimage.extend_from_slice(&chunk_index.to_be_bytes());
+    preimage.extend_from_slice(signer_chunk_root);
+    sha256(&preimage)
+}
+
+/// Perfect signer-bound chunk root with signer-bound empty tail leaves (spec §12).
+pub(super) fn ingress_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: &[u8]) -> Hash {
+    let segment_size = usize::try_from(geometry.segment_size()).expect("segment size fits usize");
+    let mut level = (0..geometry.segments_per_chunk)
+        .map(|segment_index| {
+            let start = usize::try_from(segment_index).expect("segment index fits") * segment_size;
+            if start >= bytes.len() {
+                ingress_empty(signer, 0)
+            } else {
+                let end = (start + segment_size).min(bytes.len());
+                ingress_segment_leaf(signer, &bytes[start..end])
+            }
+        })
+        .collect::<Vec<_>>();
+    while level.len() > 1 {
+        level = level
+            .chunks_exact(2)
+            .map(|pair| node(&pair[0], &pair[1]))
+            .collect();
+    }
+    level[0]
+}
+
+/// Fixed-width signer, commitment, geometry, and range witness (spec §12).
+pub(crate) fn ingress_range_witness(
+    geometry: &Geometry,
+    commitment: &Hash,
+    data_size: u64,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+) -> Hash {
+    let tree_chunk_count = geometry.chunk_count(data_size);
+    assert!(chunk_start < chunk_end && chunk_end <= tree_chunk_count);
+    let chunk_count = chunk_end.checked_sub(chunk_start).expect("ordered range");
+    let range_start = u64::from(chunk_start)
+        .checked_mul(geometry.chunk_size)
+        .expect("range start fits u64");
+    let range_bound = u64::from(chunk_end)
+        .checked_mul(geometry.chunk_size)
+        .expect("range end fits u64");
+    let range_size = data_size
+        .min(range_bound)
+        .checked_sub(range_start)
+        .expect("non-empty range starts below data size");
+    let segments_per_chunk =
+        u16::try_from(geometry.segments_per_chunk).expect("segments_per_chunk fits be16");
+    let mut preimage = vec![INGRESS_RANGE_TAG];
+    preimage.extend_from_slice(commitment);
+    preimage.extend_from_slice(&data_size.to_be_bytes());
+    preimage.extend_from_slice(&geometry.chunk_size.to_be_bytes());
+    preimage.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    preimage.extend_from_slice(signer);
+    preimage.extend_from_slice(&chunk_start.to_be_bytes());
+    preimage.extend_from_slice(&chunk_count.to_be_bytes());
+    preimage.extend_from_slice(&range_size.to_be_bytes());
+    sha256(&preimage)
+}
+
+/// Signer-bound ingress root over one absolute chunk range (spec §12).
+pub(crate) fn ingress_root(
+    geometry: &Geometry,
+    commitment: &Hash,
+    data_size: u64,
+    signer: &[u8; 20],
+    chunk_start: u32,
+    chunk_end: u32,
+    data: &[u8],
+) -> Hash {
+    assert_eq!(
+        u64::try_from(data.len()).expect("data length fits u64"),
+        data_size
+    );
+    let chunk_size = usize::try_from(geometry.chunk_size).expect("chunk size fits usize");
+    let leaves = (chunk_start..chunk_end)
+        .map(|chunk_index| {
+            let start = usize::try_from(chunk_index).expect("chunk index fits") * chunk_size;
+            let length = usize::try_from(geometry.chunk_len(data_size, chunk_index))
+                .expect("chunk length fits usize");
+            let root = ingress_chunk_root(geometry, signer, &data[start..start + length]);
+            ingress_chunk_leaf(chunk_index, &root)
+        })
+        .collect::<Vec<_>>();
+    let range_root = data_tree_root(&leaves);
+    let witness = ingress_range_witness(
+        geometry,
+        commitment,
+        data_size,
+        signer,
+        chunk_start,
+        chunk_end,
+    );
+    node(&range_root, &witness)
 }
 
 /// `L_c = chunk_leaf(c, R_c)` for every chunk root, `c` its position from 0 (spec §4).

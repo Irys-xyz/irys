@@ -222,6 +222,10 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
             txs.iter().position(|tx| tx.header.id == txid_2).unwrap(),
         )
     };
+    // Phase 2 re-uploads tx[0]'s data, so it shares this commitment.
+    let shared_data_commitment = txs[0]
+        .header
+        .data_commitment(&node.node_ctx.config.data_tree_geometry());
 
     // ==============================
     // Verify chunk ordering in publish ledger storage module
@@ -245,12 +249,40 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
     let blk = node.mine_block().await.expect("expected mined block");
     debug!("P2 block {}", &blk.height);
 
-    // ensure the ingress proofs for both promoted Phase 1 roots still exist
-    let ingress_proofs = db
-        .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(ingress_proofs.len(), 2);
+    // The complete transactions keep their whole proofs, while V2 also caches
+    // the widest contiguous range for the transaction whose final chunk is missing.
+    let partial_tx_id = txs[1].header.id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ingress_proofs = loop {
+        let proofs = db
+            .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
+            .map_err(|error| eyre::eyre!("cache view failed: {error}"))?
+            .map_err(|error| eyre::eyre!("ingress proof walk failed: {error}"))?;
+        if proofs.iter().any(|(tx_id, cached)| {
+            *tx_id == partial_tx_id
+                && (cached.0.proof.chunk_start, cached.0.proof.chunk_end) == (0, 2)
+        }) {
+            break proofs;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eyre::bail!("periodic proof sweep did not create range (0, 2) for tx {partial_tx_id}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let proof_ranges = ingress_proofs
+        .iter()
+        .map(|(_, cached)| {
+            (
+                cached.0.proof.data_tree_root,
+                cached.0.proof.chunk_start,
+                cached.0.proof.chunk_end,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(proof_ranges.len(), 3);
+    assert!(proof_ranges.contains(&(txs[0].header.data_tree_root, 0, 3)));
+    assert!(proof_ranges.contains(&(txs[1].header.data_tree_root, 0, 2)));
+    assert!(proof_ranges.contains(&(txs[2].header.data_tree_root, 0, 3)));
 
     // same chunks as tx1
     let data_chunks = [vec![[10; 32], [20; 32], [30; 32]]];
@@ -330,15 +362,27 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
     let chunk_index = 2;
     post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
 
-    // ==============================
-    // Verify ingress proofs
-    // ------------------------------
-    // Wait for the transactions to be promoted
-    let unconfirmed_promotions = vec![txs[0].header.id];
-    let result = node
-        .wait_for_ingress_proofs(unconfirmed_promotions, 20)
-        .await;
-    assert!(result.is_ok());
+    assert_eq!(
+        txs[0]
+            .header
+            .data_commitment(&node.node_ctx.config.data_tree_geometry()),
+        shared_data_commitment,
+        "the later transaction must share the earlier transaction's commitment"
+    );
+    // Proof generation runs after the last chunk is stored, off the upload path.
+    node.wait_for_ingress_proofs_no_mining(vec![txs[0].header.id], 20)
+        .await?;
+    let reusable_proofs = db
+        .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|(tx_id, _)| *tx_id == txs[0].header.id)
+        .count();
+    assert!(
+        reusable_proofs > 0,
+        "the later transaction must have its own stored proof"
+    );
 
     // Mine a block to promote from submit to publish ledger
     node.mine_block().await?;
@@ -362,6 +406,20 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
             Duration::from_secs(5),
         )
         .await??;
+    let publish_proofs = &block_tx1.data_ledgers[DataLedger::Publish]
+        .proofs
+        .as_ref()
+        .expect("the shared commitment promotion carries a proof group")
+        .0;
+    assert_eq!(
+        publish_proofs.len(),
+        1,
+        "one required proof produces one group for the shared commitment"
+    );
+    assert_eq!(
+        publish_proofs[0].data_commitment(&node.node_ctx.config.data_tree_geometry())?,
+        shared_data_commitment
+    );
 
     let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
     let first_tx_index: usize = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();

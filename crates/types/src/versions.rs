@@ -85,11 +85,17 @@ pub enum DatabaseVersion {
     /// migration clears the data cache tables because their rows use old keys.
     /// It touches no other table.
     V5 = 5,
+
+    /// Transaction-bound ingress proofs and signer-bound chunk-root cache.
+    ///
+    /// Clears the incompatible cache-only ingress proof and compact-root rows.
+    /// Data roots and cached chunk bodies remain valid.
+    V6 = 6,
 }
 
 impl DatabaseVersion {
     /// The current schema version that this binary expects.
-    pub const CURRENT: Self = Self::V5;
+    pub const CURRENT: Self = Self::V6;
 
     /// Returns `Some(version)` if the raw value corresponds to a known variant,
     /// or `None` if the value was written by a newer binary.
@@ -101,6 +107,7 @@ impl DatabaseVersion {
             3 => Some(Self::V3),
             4 => Some(Self::V4),
             5 => Some(Self::V5),
+            6 => Some(Self::V6),
             _ => None,
         }
     }

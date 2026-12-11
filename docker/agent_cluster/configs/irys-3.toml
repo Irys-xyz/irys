@@ -82,6 +82,9 @@ max_valid_chunks = 10000
 max_valid_submit_txs = 3000
 max_valid_commitment_addresses = 300
 max_commitments_per_address = 20
+max_pending_ingress_proofs = 4096
+max_pending_ingress_proofs_per_signer = 8
+max_pending_ingress_proofs_per_submit_assigned_signer = 64
 
 [vdf]
 parallel_verification_thread_limit = 8

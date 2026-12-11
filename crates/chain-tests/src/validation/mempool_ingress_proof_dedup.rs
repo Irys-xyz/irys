@@ -18,6 +18,16 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     let chunk_size = 256_usize;
     genesis_config.consensus.get_mut().chunk_size = chunk_size as u64;
+    // Keep the synthetic height-0 Submit inclusion below the branch walk
+    // window. V2 selection resolves offsets by hash inside that window and
+    // consults migrated metadata only for finalized heights below it.
+    genesis_config.consensus.get_mut().block_migration_depth = 1;
+    genesis_config.consensus.get_mut().block_tree_depth = 3;
+    genesis_config
+        .consensus
+        .get_mut()
+        .mempool
+        .tx_anchor_expiry_depth = 3;
     genesis_config
         .consensus
         .get_mut()
@@ -65,8 +75,13 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         "Signer B should be staked after mining to next epoch"
     );
 
-    let anchor = genesis_node.get_block_by_height(0).await?.block_hash;
-    let anchor2 = genesis_node.get_block_by_height(1).await?.block_hash;
+    genesis_node.wait_until_block_index_height(3, 20).await?;
+    let anchor = genesis_node
+        .get_block_by_height_from_index(2, false)?
+        .block_hash;
+    let anchor2 = genesis_node
+        .get_block_by_height_from_index(3, false)?
+        .block_hash;
     assert_ne!(anchor, anchor2, "need two distinct anchors");
 
     let chain_id = genesis_node.node_ctx.config.consensus.chain_id;
@@ -103,21 +118,33 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
     let proof_1a1 = generate_ingress_proof(
         &signer_a,
-        data_commitment_1,
+        data_tx_1.id,
+        data_tx_1.data_tree_root,
+        data_tx_1.data_size,
+        0,
+        geometry.chunk_count(data_tx_1.data_size)?,
         mk_chunks(chunks_1.clone()),
         chain_id,
         anchor,
     )?;
     let proof_1a2 = generate_ingress_proof(
         &signer_a,
-        data_commitment_1,
+        data_tx_1.id,
+        data_tx_1.data_tree_root,
+        data_tx_1.data_size,
+        0,
+        geometry.chunk_count(data_tx_1.data_size)?,
         mk_chunks(chunks_1.clone()),
         chain_id,
         anchor2,
     )?;
     let proof_1b = generate_ingress_proof(
         &signer_b,
-        data_commitment_1,
+        data_tx_1.id,
+        data_tx_1.data_tree_root,
+        data_tx_1.data_size,
+        0,
+        geometry.chunk_count(data_tx_1.data_size)?,
         mk_chunks(chunks_1),
         chain_id,
         anchor,
@@ -150,18 +177,25 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         metadata: irys_types::DataTransactionMetadata::new(),
     })
     .sign(&signer_a)?;
-    let data_commitment_2 = data_tx_2.data_commitment(&geometry);
 
     let proof_2a = generate_ingress_proof(
         &signer_a,
-        data_commitment_2,
+        data_tx_2.id,
+        data_tx_2.data_tree_root,
+        data_tx_2.data_size,
+        0,
+        geometry.chunk_count(data_tx_2.data_size)?,
         mk_chunks(chunks_2.clone()),
         chain_id,
         anchor,
     )?;
     let proof_2b = generate_ingress_proof(
         &signer_b,
-        data_commitment_2,
+        data_tx_2.id,
+        data_tx_2.data_tree_root,
+        data_tx_2.data_size,
+        0,
+        geometry.chunk_count(data_tx_2.data_size)?,
         mk_chunks(chunks_2),
         chain_id,
         anchor,
@@ -179,7 +213,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     crate::utils::plant_canonical_block(
         &genesis_node.node_ctx.db,
         0,
-        vec![(DataLedger::Submit, vec![data_tx_1.id, data_tx_2.id])],
+        vec![(DataLedger::Submit, vec![data_tx_1.id, data_tx_2.id], 4)],
     )?;
 
     {
@@ -204,7 +238,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 (&proof_1b, signer_b.address()),
             ] {
                 tx.put::<IngressProofs>(
-                    proof.data_commitment,
+                    proof.tx_id,
                     CompactCachedIngressProof(CachedIngressProof {
                         address,
                         proof: proof.clone(),
@@ -216,18 +250,27 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 (&proof_2a, signer_a.address()),
                 (&proof_2b, signer_b.address()),
             ] {
-                irys_database::store_external_ingress_proof_checked(tx, proof, address)?;
+                irys_database::store_external_ingress_proof_checked(
+                    tx,
+                    proof,
+                    address,
+                    &geometry,
+                    Some(u64::MAX),
+                    0,
+                    0,
+                    |_| Ok(Some(0)),
+                )?;
             }
             Ok(())
         })?;
         genesis_node.node_ctx.db.view_cache_eyre(|tx| {
-            let stored_1 = irys_database::ingress_proofs_by_commitment(tx, data_commitment_1)?;
+            let stored_1 = irys_database::ingress_proofs_by_tx(tx, data_tx_1.id)?;
             assert_eq!(
                 stored_1.len(),
                 3,
                 "expected 3 ingress proofs for data_root_1"
             );
-            let stored_2 = irys_database::ingress_proofs_by_commitment(tx, data_commitment_2)?;
+            let stored_2 = irys_database::ingress_proofs_by_tx(tx, data_tx_2.id)?;
             assert_eq!(
                 stored_2.len(),
                 2,
@@ -263,18 +306,26 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         "signer B should have 1 proof per data root"
     );
 
-    // Block validation path: an evil block carrying two proofs from the same
-    // signer (proof_1a1 & proof_1a2 for data_tx_1) must be rejected in prevalidation
-    // with DuplicateIngressProofSigner.
+    // Block validation path: a signer's proofs for one commitment must never
+    // overlap, and each group is sorted by (chunk_start, signer). An evil block
+    // carrying proof_1a1 and proof_1a2 (both [0, 2) from signer A) has equal
+    // sort keys and is rejected before the overlap scan runs.
     {
         use crate::utils::solution_context;
         use irys_actors::{
             BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
-            block_discovery::{BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
+            block_discovery::{
+                BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl,
+            },
             block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
+            block_validation::PreValidationError,
+            ingress_proof_coverage::CoverageRuleError,
             shadow_tx_generator::PublishLedgerWithTxs,
         };
-        use irys_types::{IngressProofsList, IrysBlockHeader, ingress::CachedIngressProof};
+        use irys_types::{
+            IngressProofsList, IrysBlockHeader, SealedBlock, ingress::CachedIngressProof,
+        };
+        use std::sync::Arc;
 
         struct EvilDupProofStrategy {
             pub prod: ProductionStrategy,
@@ -290,7 +341,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
 
             async fn get_mempool_txs(
                 &self,
-                _prev_block_header: &IrysBlockHeader,
+                prev_block_header: &IrysBlockHeader,
                 _block_timestamp: irys_types::UnixTimestampMs,
             ) -> Result<
                 irys_actors::block_producer::MempoolTxsBundle,
@@ -302,6 +353,12 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                         .map(|p| p.proof.clone())
                         .collect(),
                 );
+                let epoch_snapshot = self
+                    .inner()
+                    .block_tree_guard
+                    .read()
+                    .get_epoch_snapshot(&prev_block_header.block_hash)
+                    .expect("forged producer parent must have an epoch snapshot");
                 Ok(irys_actors::block_producer::MempoolTxsBundle {
                     commitment_txs: vec![],
                     commitment_txs_to_bill: vec![],
@@ -310,7 +367,15 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                     thirty_day_txs: vec![],
                     publish_txs: PublishLedgerWithTxs {
                         txs: vec![self.data_tx.clone()],
+                        recovered_signers: vec![
+                            proofs
+                                .0
+                                .iter()
+                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .collect(),
+                        ],
                         proofs: Some(proofs),
+                        submit_start_offsets: vec![0],
                     },
                     aggregated_miner_fees: LedgerExpiryBalanceDelta {
                         reward_balance_increment: std::collections::BTreeMap::new(),
@@ -318,13 +383,13 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                     },
                     commitment_refund_events: vec![],
                     unstake_refund_events: vec![],
-                    epoch_snapshot: irys_domain::dummy_epoch_snapshot(),
+                    epoch_snapshot,
                 })
             }
         }
 
-        assert_eq!(proof_1a1.data_commitment, data_commitment_1);
-        assert_eq!(proof_1a2.data_commitment, data_commitment_1);
+        assert_eq!(proof_1a1.data_commitment(&geometry)?, data_commitment_1);
+        assert_eq!(proof_1a2.data_commitment(&geometry)?, data_commitment_1);
         assert_eq!(proof_1a1.recover_signer()?, signer_a.address());
         assert_eq!(proof_1a2.recover_signer()?, signer_a.address());
 
@@ -340,7 +405,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
         ];
 
         let block_prod_strategy = EvilDupProofStrategy {
-            data_tx: data_tx_1,
+            data_tx: data_tx_1.clone(),
             duplicate_proofs,
             prod: ProductionStrategy {
                 inner: genesis_node.node_ctx.block_producer_inner.clone(),
@@ -360,16 +425,68 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
                 .block_discovery
                 .clone(),
         );
-        let result = block_discovery.handle_block(block, false).await;
+        let result = block_discovery.handle_block(block.clone(), false).await;
         assert!(
-            result.is_err(),
-            "Expected block to be rejected but it succeeded"
+            matches!(
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::IngressProofCoverageRule {
+                        rule: CoverageRuleError::ProofsNotSorted { group_index: 0, .. },
+                        ..
+                    }
+                ))
+            ),
+            "expected canonical group ordering to reject equal keys, got: {result:?}",
         );
-        let err_msg = format!("{:?}", result.unwrap_err());
+
+        // Distinct starts make the group canonical, so the overlap scan must now
+        // reject [0, 2) and [1, 2) from the same signer.
+        let overlapping_proofs = IngressProofsList(vec![
+            generate_ingress_proof(
+                &signer_a,
+                data_tx_1.id,
+                data_tx_1.data_tree_root,
+                data_tx_1.data_size,
+                0,
+                2,
+                data_bytes_1.chunks(chunk_size).map(Ok),
+                chain_id,
+                anchor,
+            )?,
+            generate_ingress_proof(
+                &signer_a,
+                data_tx_1.id,
+                data_tx_1.data_tree_root,
+                data_tx_1.data_size,
+                1,
+                2,
+                data_bytes_1.chunks(chunk_size).skip(1).map(Ok),
+                chain_id,
+                anchor,
+            )?,
+        ]);
+        let mut overlapping_header = (**block.header()).clone();
+        overlapping_header.data_ledgers[DataLedger::Publish].proofs = Some(overlapping_proofs);
+        genesis_node
+            .node_ctx
+            .config
+            .irys_signer()
+            .sign_block_header(&mut overlapping_header)?;
+        let mut overlapping_body = block.to_block_body();
+        overlapping_body.block_hash = overlapping_header.block_hash;
+        let overlapping_block = Arc::new(SealedBlock::new(overlapping_header, overlapping_body)?);
+        let result = block_discovery.handle_block(overlapping_block, false).await;
         assert!(
-            err_msg.contains("DuplicateIngressProofSigner"),
-            "Expected DuplicateIngressProofSigner error, got: {}",
-            err_msg
+            matches!(
+                result,
+                Err(BlockDiscoveryError::BlockValidationError(
+                    PreValidationError::IngressProofCoverageRule {
+                        rule: CoverageRuleError::OverlappingProofsForSigner { .. },
+                        ..
+                    }
+                ))
+            ),
+            "expected the no-overlap-per-signer rule, got: {result:?}",
         );
     }
 
