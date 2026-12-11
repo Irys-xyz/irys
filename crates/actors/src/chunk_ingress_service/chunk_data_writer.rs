@@ -299,6 +299,7 @@ mod tests {
     };
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{Base64, H256, TxChunkOffset};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test_log::test(tokio::test)]
     async fn validated_leaf_is_persisted_without_a_storage_assignment() -> eyre::Result<()> {
@@ -411,6 +412,79 @@ mod tests {
                     .ingress_data_hash,
                 H256::repeat_byte(9)
             );
+            Ok(())
+        })
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn pruned_root_does_not_discard_other_writes_in_the_batch() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let db = DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+        let removed_root = H256::random();
+        let retained_root = H256::random();
+        let address = IrysAddress::random();
+        let tx_offset = TxChunkOffset::from(0_u32);
+        let removed_chunk = Arc::new(UnpackedChunk {
+            data_root: removed_root,
+            data_size: 8,
+            data_path: Base64::default(),
+            bytes: Base64(vec![7_u8; 8]),
+            tx_offset,
+        });
+        let retained_chunk = Arc::new(UnpackedChunk {
+            data_root: retained_root,
+            data_size: 8,
+            data_path: Base64::default(),
+            bytes: Base64(vec![8_u8; 8]),
+            tx_offset,
+        });
+        db.update_cache_eyre(|tx| {
+            for data_root in [removed_root, retained_root] {
+                tx.put::<CachedDataRoots>(
+                    data_root,
+                    CachedDataRoot {
+                        data_size: 8,
+                        data_size_confirmed: true,
+                        block_set: vec![H256::random()],
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_db = db.clone();
+        let hook_call_count = Arc::clone(&hook_calls);
+        let writer = ChunkDataWriter::spawn_with_before_write_for_test(
+            db.clone(),
+            address,
+            8,
+            &tokio::runtime::Handle::current(),
+            Arc::new(move || {
+                hook_call_count.fetch_add(1, Ordering::SeqCst);
+                hook_db
+                    .update_cache_eyre(|tx| {
+                        tx.delete::<CachedDataRoots>(removed_root, None)?;
+                        Ok(())
+                    })
+                    .expect("remove cached data root before writer transaction");
+            }),
+        );
+
+        let removed = writer.queue_write(removed_chunk).await?;
+        let retained = writer.queue_write(retained_chunk).await?;
+        assert_eq!(removed.committed().await?, CacheChunkOutcome::DataRootGone);
+        assert_eq!(retained.committed().await?, CacheChunkOutcome::Written);
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            1,
+            "writes share one batch"
+        );
+
+        db.view_cache_eyre(|tx| {
+            assert!(cached_chunk_by_chunk_offset(tx, retained_root, tx_offset)?.is_some());
+            assert!(cached_ingress_leaf(tx.inner(), retained_root, address, tx_offset)?.is_some());
             Ok(())
         })
     }

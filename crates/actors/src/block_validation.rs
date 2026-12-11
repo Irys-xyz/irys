@@ -8978,8 +8978,8 @@ mod tests {
         assert!(!error.is_node_fault());
     }
 
-    #[tokio::test]
-    async fn prevalidation_checks_block_signature_before_ingress_proof_signers() {
+    fn block_with_unstaked_ingress_proof_signer()
+    -> (IrysBlockHeader, IrysBlockHeader, EpochSnapshot, IrysAddress) {
         use irys_types::ingress::{IngressProof, IngressProofV1};
 
         let mut node_config = NodeConfig::testing();
@@ -9068,13 +9068,18 @@ mod tests {
             Some(irys_types::IngressProofsList(vec![proof]));
         block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
 
-        assert!(!block.is_signature_valid());
-        assert!(matches!(
-            validate_ingress_proof_signers(&block, &snapshot),
-            Err(PreValidationError::UnstakedIngressProofSigner { signer, .. })
-                if signer == proof_signer.address()
-        ));
+        (block, previous_block, snapshot, proof_signer.address())
+    }
 
+    async fn prevalidate_ingress_proof_block(
+        block: IrysBlockHeader,
+        previous_block: &IrysBlockHeader,
+        snapshot: EpochSnapshot,
+    ) -> Result<(), PreValidationError> {
+        let config = snapshot.config.clone();
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
         let sealed_block = SealedBlock::new_unchecked(
             Arc::new(block),
             BlockTransactions {
@@ -9085,11 +9090,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let parent_ema_snapshot = EmaSnapshot::genesis(previous_block);
         let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
-        let error = prevalidate_block(
+        prevalidate_block(
             &sealed_block,
-            &previous_block,
+            previous_block,
             Arc::new(snapshot),
             config,
             pool,
@@ -9097,9 +9102,46 @@ mod tests {
             &parent_ema_snapshot,
         )
         .await
-        .expect_err("an invalid block signature must be rejected before proof recovery");
+    }
+
+    #[tokio::test]
+    async fn prevalidation_checks_block_signature_before_ingress_proof_signers() {
+        let (block, previous_block, snapshot, proof_signer) =
+            block_with_unstaked_ingress_proof_signer();
+
+        assert!(!block.is_signature_valid());
+        assert!(matches!(
+            validate_ingress_proof_signers(&block, &snapshot),
+            Err(PreValidationError::UnstakedIngressProofSigner { signer, .. })
+                if signer == proof_signer
+        ));
+
+        let error = prevalidate_ingress_proof_block(block, &previous_block, snapshot)
+            .await
+            .expect_err("an invalid block signature must be rejected before proof recovery");
 
         assert_eq!(error, PreValidationError::BlockSignatureInvalid);
+        assert!(!error.is_node_fault());
+    }
+
+    #[tokio::test]
+    async fn prevalidation_rejects_unstaked_ingress_signer_with_valid_block_signature() {
+        let (mut block, previous_block, snapshot, proof_signer) =
+            block_with_unstaked_ingress_proof_signer();
+        let block_signer = IrysSigner::random_signer(&snapshot.config.consensus);
+        block.reward_address = block_signer.address();
+        block_signer.sign_block_header(&mut block).unwrap();
+
+        assert!(block.is_signature_valid());
+        let error = prevalidate_ingress_proof_block(block, &previous_block, snapshot)
+            .await
+            .expect_err("an unstaked ingress proof signer must be rejected");
+
+        assert!(matches!(
+            error,
+            PreValidationError::UnstakedIngressProofSigner { signer, .. }
+                if signer == proof_signer
+        ));
         assert!(!error.is_node_fault());
     }
 
