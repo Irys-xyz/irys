@@ -3166,8 +3166,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_signers_with_one_reward_address_hash_the_tx_once_from_fission() {
+    #[rstest::rstest]
+    #[case::fission_inactive(false)]
+    #[case::fission_active(true)]
+    fn two_signers_with_one_reward_address_hash_the_tx_once(#[case] fission_active: bool) {
         let mut config = ConsensusConfig::testing();
         config.hardforks.frontier.number_of_ingress_proofs_total = 2;
         let block_timestamp_secs = UnixTimestamp::from_secs(0);
@@ -3204,12 +3206,13 @@ mod tests {
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
-        let epoch_snapshot = crate::test_helpers::with_fission_activated(
-            test_epoch_snapshot_with_reward_addresses(&[
-                (first_signer.address(), reward_address),
-                (second_signer.address(), reward_address),
-            ]),
-        );
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_signer.address(), reward_address),
+            (second_signer.address(), reward_address),
+        ]);
+        if fission_active {
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+        }
 
         let rewards = ShadowTxGenerator::accumulate_ingress_rewards_for_init(
             &publish_ledger,
@@ -3759,21 +3762,21 @@ mod tests {
         assert_eq!(after_fission, before_fission);
     }
 
-    /// After Fission, dedup is scoped per transaction: two distinct publish txs
-    /// paying the same shared reward address (via two signers each) XOR both tx
-    /// ids into that address's rolling hash.
-    #[test]
-    fn fission_hashes_multiple_txs_for_shared_reward_address() {
+    #[rstest::rstest]
+    #[case::fission_inactive(false)]
+    #[case::fission_active(true)]
+    fn shared_reward_address_hashes_each_of_several_txs_once(#[case] fission_active: bool) {
         let config = ConsensusConfig::testing();
         let first_signer = IrysSigner::random_signer(&config);
         let second_signer = IrysSigner::random_signer(&config);
         let shared_reward_address = IrysAddress::random();
-        let epoch_snapshot = crate::test_helpers::with_fission_activated(
-            test_epoch_snapshot_with_reward_addresses(&[
-                (first_signer.address(), shared_reward_address),
-                (second_signer.address(), shared_reward_address),
-            ]),
-        );
+        let mut epoch_snapshot = test_epoch_snapshot_with_reward_addresses(&[
+            (first_signer.address(), shared_reward_address),
+            (second_signer.address(), shared_reward_address),
+        ]);
+        if fission_active {
+            epoch_snapshot = crate::test_helpers::with_fission_activated(epoch_snapshot);
+        }
 
         let (txs, _, increments) = ingress_proof_reward_increments_for_txs(
             config,
