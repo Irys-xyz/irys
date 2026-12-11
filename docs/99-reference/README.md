@@ -43,6 +43,9 @@ Conventions for adding tracing to functions in the Irys codebase.
 ### [Authoring Hardforks](./06-authoring-hardforks.md)
 Outlines the steps involved to add a hardfork to the Irys codebase.
 
+### [Build Cache](./08-build-cache.md)
+Rules that keep builds reusable across worktrees through the kache build cache, how its keys work, and how to find what made a new worktree recompile.
+
 ### [Defect Catalogue](./defect-catalogue/README.md)
 Defect classes that we found and fixed before, with a log of each instance. Reviewers check new work against it.
 

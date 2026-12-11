@@ -1,10 +1,12 @@
 use crate::metrics;
 use crate::state::AtomicVdfState;
-use crate::vdf_utils::{ReanchorReceiver, ReanchorRequest, ReanchorSignals};
+use crate::vdf_utils::{ReanchorReceiver, ReanchorSignals, tip_child_reset_seed};
 use crate::{MiningBroadcaster, VdfStep, apply_reset_seed, step_number_to_salt_number, vdf_sha};
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_types::block_provider::{BlockProvider, CanonicalVdfSnapshot};
 use irys_types::{H256, H256List, IrysBlockHeader, Traced, U256, block_production::Seed};
+use nodit::interval::ii;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
@@ -12,10 +14,6 @@ use tracing::{debug, error, info, warn};
 
 const PAUSED_VDF_LOOP_SLEEP: Duration = Duration::from_millis(200);
 const PAUSED_SYNC_FAST_FORWARD_SLEEP: Duration = Duration::from_millis(10);
-/// Minimum gap between repeated reset-boundary-gate warnings. While parked the loop wakes
-/// every `PAUSED_VDF_LOOP_SLEEP` (200ms), so the warning is rate-limited to avoid ~5/sec
-/// log spam during an expected multi-block park; the first occurrence still logs immediately.
-const BOUNDARY_GATE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum gap between repeated "VDF paused" lines. The parked loop wakes every
 /// 10-200ms, so an unthrottled line is 5-100 per second — and a non-mining node
 /// whose free-run the startup benchmark disabled stays parked for its whole
@@ -85,16 +83,9 @@ pub fn run_vdf<B: BlockProvider>(
 ) {
     let _span = tracing::info_span!("vdf_loop").entered();
     let mut next_reset_seed = initial_reset_seed;
-    // Step number of the deepest block confirmed past the migration threshold
-    // (`block_migration_depth`), as reported by the canonical snapshot. The reset-boundary
-    // gate compares the upcoming boundary against THIS step, not the canonical tip's, so
-    // the loop never applies a reset seed pinned by a still-forkable block — neither a
-    // 0-confirmation fork-loser seed (issue #1447) nor a seed re-pinned by a reorg.
-    // Because it tracks the confirmed chain (which only advances as blocks migrate), it
-    // is also reorg- and startup-safe with no per-seed bookkeeping.
-    // Extract both the confirmed canonical step and the shared mining-enable
-    // flag under a single read guard. The flag is the SSOT `Arc<AtomicBool>`
-    // owned by `VdfState`; cloning the `Arc` once here lets the loop gate on it
+    // Extract both the canonical step and the shared mining-enable flag under
+    // a single read guard. The flag is the SSOT `Arc<AtomicBool>` owned by
+    // `VdfState`; cloning the `Arc` once here lets the loop gate on it
     // lock-free thereafter.
     let (mut canonical_global_step_number, is_mining_enabled) = match vdf_state.read() {
         Ok(guard) => (guard.canonical_step(), guard.mining_flag()),
@@ -106,9 +97,6 @@ pub fn run_vdf<B: BlockProvider>(
             return;
         }
     };
-    // Until the first canonical snapshot read, treat the confirmed step as the canonical
-    // step (they coincide at startup); the snapshot overwrites it on the first iteration.
-    let mut confirmed_global_step_number = canonical_global_step_number;
 
     let mut hash: H256 = current_vdf_hash;
     let mut checkpoints: Vec<H256> = vec![H256::default(); config.num_checkpoints_in_vdf_step];
@@ -119,11 +107,23 @@ pub fn run_vdf<B: BlockProvider>(
         global_step_number
     );
     let vdf_reset_frequency = config.reset_frequency as u64;
-    // Timestamp of the last reset-boundary-gate warning, for rate-limiting (see
-    // `BOUNDARY_GATE_WARN_INTERVAL`). Reset when the loop pauses with mining disabled, so a
-    // gate appearing after mining resumes warns immediately.
-    let mut last_boundary_gate_warning: Option<Instant> = None;
     let mut last_paused_log: Option<Instant> = None;
+    // Reset seeds folded at boundaries within the retained seed window.
+    let mut free_run_folds: BTreeMap<u64, H256> = BTreeMap::new();
+    // Boundary fold stamped by a fast-forwarded child spanning `c_step + rf`,
+    // preserved across multi-batch fast-forward until `c_step` advances or heals.
+    let mut ff_next_seed_fold: Option<(u64, H256)> = None;
+    // Last `(c_step, output)` verified on this lineage so a stalled tip aging
+    // past the `2 * capacity` rolling window does not trigger an infinite heal loop.
+    let mut last_verified_canonical_anchor: Option<(u64, H256)> = None;
+    if is_reset_boundary(global_step_number, vdf_reset_frequency) {
+        // `init_vdf_thread` folds the tip's own `seed` when restarting on a boundary.
+        let startup_fold_seed = block_provider
+            .canonical_vdf_snapshot(global_step_number)
+            .filter(|s| s.vdf_info.global_step_number == global_step_number)
+            .map_or(initial_reset_seed, |s| s.vdf_info.seed);
+        free_run_folds.insert(global_step_number, startup_fold_seed);
+    }
 
     loop {
         if shutdown_token.is_cancelled() {
@@ -134,48 +134,60 @@ pub fn run_vdf<B: BlockProvider>(
             break;
         }
 
-        // Latest-value re-anchor: rewrite buffer values, leave counter forward.
-        if reanchor_receiver.has_changed().unwrap_or(false)
-            && let Some(request) = reanchor_receiver.borrow_and_update().clone()
-        {
-            // Re-mark suspect: a prior heal may have cleared the flag mid-queue.
+        // Latest-value re-anchor: mark recompute BEFORE `borrow_and_update()` so
+        // a concurrent watchdog/suspect publish cannot re-dirty the watch channel.
+        let pending_reanchor = if reanchor_receiver.has_changed().unwrap_or(false) {
+            reanchor_signals.set_recompute_in_progress(true);
+            let req = reanchor_receiver.borrow_and_update().clone();
+            if req.is_none() {
+                reanchor_signals.set_recompute_in_progress(false);
+            }
+            req
+        } else {
+            None
+        };
+        if let Some(req) = pending_reanchor {
             reanchor_signals.mark_buffer_suspect();
-            match apply_reanchor(
-                request,
+            let request_anchor = req.canonical_seeds.back().map(|s| (req.c_step, s.0));
+            let new_next_seed = req.next_seed;
+            let outcome = heal_tail(
+                TailHeal::from_reanchor_request(req, global_step_number),
                 config,
                 &vdf_state,
-                global_step_number,
                 &mut checkpoints,
                 &shutdown_token,
-            ) {
-                ReanchorOutcome::Healed {
-                    new_hash,
-                    new_next_seed,
-                } => {
-                    // Bump generation + clear suspect; stale-stamped FF steps drop.
-                    reanchor_signals.record_heal_applied();
+                &mut fast_forward_receiver,
+            );
+            match outcome {
+                HealResult::Healed(new_step, new_hash, new_folds) => {
+                    global_step_number = new_step;
                     hash = new_hash;
                     next_reset_seed = new_next_seed;
+                    free_run_folds = new_folds;
+                    ff_next_seed_fold = None;
+                    last_verified_canonical_anchor = request_anchor;
+                    chain_sync_state.record_vdf_step(global_step_number);
+                    metrics::record_vdf_global_step(global_step_number);
+                    reanchor_signals.record_heal_applied();
+                    reanchor_signals.set_recompute_in_progress(false);
                     info!(
                         vdf.global_step_number = global_step_number,
-                        "VDF buffer re-anchored to canonical after deep reorg"
+                        "VDF buffer re-anchored"
                     );
-                    // Notify miners: step numbers unchanged but seeds were healed.
                     broadcast_mining_service.broadcast_reanchored();
                 }
-                // Buffer untouched; the suspect flag stays set, so the
-                // block-tree gate re-sends a fresh request from the next
-                // canonical tip (no broadcast — miners keep their rotation).
-                // Free-run remains paused while suspect so live_step cannot
-                // race further past the second-boundary skip condition.
-                ReanchorOutcome::Skipped => {
+                HealResult::Skipped => {
+                    reanchor_signals.set_recompute_in_progress(false);
                     metrics::record_reanchor_skipped();
                     warn!(
                         vdf.global_step_number = global_step_number,
-                        "VDF re-anchor skipped; buffer remains suspect until a fresher tip heals"
+                        "VDF re-anchor skipped"
                     );
                 }
-                ReanchorOutcome::PoisonedLock => return,
+                HealResult::PoisonedLock => {
+                    reanchor_signals.set_recompute_in_progress(false);
+                    return;
+                }
             }
             continue;
         }
@@ -185,147 +197,289 @@ pub fn run_vdf<B: BlockProvider>(
             let (proposed_ff_step, _entered) = traced_ff_step.into_inner();
             // Drop steps validated against a pre-heal buffer.
             if proposed_ff_step.generation < reanchor_signals.generation() {
-                debug!(
-                    vdf.ff_step = proposed_ff_step.global_step_number,
-                    vdf.step_generation = proposed_ff_step.generation,
-                    "Dropping stale fast-forward step from before a re-anchor"
-                );
                 continue;
             }
-            // if the step number is ahead of local nodes vdf steps
             if global_step_number < proposed_ff_step.global_step_number {
-                debug!(
-                    "Fastforward Step {:?} with Seed {:?}",
-                    proposed_ff_step.global_step_number, proposed_ff_step.step
-                );
-
-                // FF path is not gated by is_reset_boundary_blocked (replays
-                // validated steps only). Per-step reset seed, not tip next_seed.
-                if let Some(CanonicalVdfSnapshot {
-                    vdf_info,
-                    confirmed_global_step_number: _,
-                    reset_seed_for_step,
-                }) = block_provider
-                    .canonical_vdf_snapshot(proposed_ff_step.global_step_number.saturating_sub(1))
-                {
-                    next_reset_seed = reset_seed_for_step;
-                    canonical_global_step_number = vdf_info.global_step_number;
+                let ff_snapshot = block_provider
+                    .canonical_vdf_snapshot(proposed_ff_step.global_step_number.saturating_sub(1));
+                if let Some(ref snapshot) = ff_snapshot {
+                    next_reset_seed = snapshot.reset_seed_for_step;
+                    canonical_global_step_number = snapshot.vdf_info.global_step_number;
                 }
-
                 let prev_step = global_step_number;
                 let Some(returned) = store_step(
                     proposed_ff_step.step,
+                    Some(proposed_ff_step.prev_step),
+                    proposed_ff_step.verified,
                     &vdf_state,
                     proposed_ff_step.global_step_number,
                     canonical_global_step_number,
                 ) else {
-                    error!(
-                        vdf.proposed_step = proposed_ff_step.global_step_number,
-                        "VDF thread exiting: store_step failed during fast-forward (lock poisoned)"
-                    );
+                    error!("VDF thread exiting: store_step lock poisoned during fast-forward");
                     return;
                 };
                 if returned == prev_step {
-                    // Gap rejected — leave hash and global_step_number
-                    // untouched so the VDF state stays consistent. Normal
-                    // stepping will close the gap.
                     warn!(
                         prev = prev_step,
                         proposed = proposed_ff_step.global_step_number,
-                        "Fast-forward step had a gap; VDF will catch up via normal stepping"
+                        "FF step rejected"
                     );
                     continue;
+                }
+                if is_reset_boundary(prev_step, vdf_reset_frequency)
+                    && let Some(applied_reset_seed) = proposed_ff_step.reset_seed
+                {
+                    free_run_folds.insert(prev_step, applied_reset_seed);
+                    ff_next_seed_fold = Some((prev_step, applied_reset_seed));
                 }
                 global_step_number = returned;
                 hash = proposed_ff_step.step;
                 chain_sync_state.record_vdf_step(global_step_number);
                 metrics::record_vdf_global_step(global_step_number);
-                hash = process_reset(
+                hash = fold_step_boundary(
                     global_step_number,
                     hash,
                     vdf_reset_frequency,
+                    ff_snapshot.as_ref(),
                     next_reset_seed,
-                );
-            } else {
-                debug!(
-                    "Fastforward Step {} is not ahead of {}",
-                    proposed_ff_step.global_step_number, global_step_number
+                    &mut free_run_folds,
                 );
             }
         }
 
+        let mining_enabled = is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed);
+        let mut suppress_mining_broadcast = false;
+        let canonical_snapshot = block_provider.canonical_vdf_snapshot(global_step_number);
         if let Some(CanonicalVdfSnapshot {
-            vdf_info,
-            confirmed_global_step_number: confirmed_step,
+            ref vdf_info,
             reset_seed_for_step,
-        }) = block_provider.canonical_vdf_snapshot(global_step_number)
+        }) = canonical_snapshot
         {
             next_reset_seed = reset_seed_for_step;
             canonical_global_step_number = vdf_info.global_step_number;
-            confirmed_global_step_number = confirmed_step;
-            debug!(
-                "Canonical global step number: {}, next reset seed: {:?}, prev output: {:?}, confirmed step: {}, global_step: {:?}",
-                canonical_global_step_number,
-                next_reset_seed,
-                vdf_info.prev_output,
-                confirmed_global_step_number,
-                global_step_number
-            );
+
+            // Unified self-healing (replaces the #1447 confirmation gate so slow
+            // chains never deadlock at a reset boundary).
+            // 1. Canonical tip divergence / unbridgeable-lag check.
+            let c_step = vdf_info.global_step_number;
+            if ff_next_seed_fold.is_some_and(|(b, _)| b != c_step) {
+                ff_next_seed_fold = None;
+            }
+            let stored_first = match vdf_state.read() {
+                Ok(guard) => {
+                    let first = guard.stored_window_bounds().map(|(s, _)| s);
+                    if !reanchor_signals.is_buffer_suspect()
+                        && c_step > 0
+                        && vdf_info.output != H256::zero()
+                    {
+                        let (tip_matches, anchor_hit) = canonical_tip_matches(
+                            &guard,
+                            vdf_info,
+                            global_step_number,
+                            mining_enabled,
+                            fast_forward_receiver.is_empty(),
+                            last_verified_canonical_anchor,
+                        );
+                        if anchor_hit {
+                            last_verified_canonical_anchor = Some((c_step, vdf_info.output));
+                        }
+                        if !tip_matches {
+                            last_verified_canonical_anchor = None;
+                            warn!(
+                                c_step,
+                                global_step_number,
+                                "VDF buffer disagrees with canonical tip; marking suspect"
+                            );
+                            reanchor_signals.mark_buffer_suspect();
+                        }
+                    }
+                    first
+                }
+                Err(_) => {
+                    error!("VDF state read lock poisoned during canonical tip check; exiting");
+                    return;
+                }
+            };
+
+            if let Some(min_step) = stored_first {
+                free_run_folds.retain(|&b, _| b >= min_step || b == c_step);
+            }
+
+            // 2. Free-run boundary fold check against `tip_child_reset_seed` for `global_step + 1`.
+            if !reanchor_signals.is_buffer_suspect()
+                && mining_enabled
+                && c_step > 0
+                && global_step_number >= c_step
+                && vdf_reset_frequency > 0
+            {
+                let prospective_step = global_step_number.saturating_add(1);
+                // Preserve a fast-forwarded canonical child's `next_seed` fold
+                // at `c_step` while its remaining batches validate, and suppress
+                // mining broadcasts until `c_step + rf` (even if `c_step` ages
+                // below `stored_first`) so miners cannot build an invalid short child.
+                if is_reset_boundary(c_step, vdf_reset_frequency)
+                    && vdf_info.seed != vdf_info.next_seed
+                    && prospective_step < c_step.saturating_add(vdf_reset_frequency)
+                    && ff_next_seed_fold == Some((c_step, vdf_info.next_seed))
+                    && free_run_folds.get(&c_step) == Some(&vdf_info.next_seed)
+                {
+                    suppress_mining_broadcast = true;
+                }
+                // Keep checking a stalled boundary tip even after it ages below
+                // `stored_first` (e.g. `2 * capacity <= reset_frequency`) so
+                // free-run pauses and re-anchors instead of hashing the switch
+                // step on the stale `seed` lineage.
+                let scan_floor = if is_reset_boundary(c_step, vdf_reset_frequency)
+                    && vdf_info.seed != vdf_info.next_seed
+                    && prospective_step >= c_step.saturating_add(vdf_reset_frequency)
+                    && free_run_folds.get(&c_step) != Some(&vdf_info.next_seed)
+                {
+                    c_step
+                } else {
+                    c_step.max(stored_first.unwrap_or(1))
+                };
+                let first_boundary = scan_floor
+                    .div_ceil(vdf_reset_frequency)
+                    .max(1)
+                    .saturating_mul(vdf_reset_frequency);
+                let first_stale = (first_boundary..=global_step_number)
+                    .step_by(config.reset_frequency)
+                    .find_map(|b| {
+                        if b == c_step && suppress_mining_broadcast {
+                            return None;
+                        }
+                        let expected = tip_child_reset_seed(
+                            c_step,
+                            vdf_info.seed,
+                            vdf_info.next_seed,
+                            b,
+                            prospective_step,
+                            vdf_reset_frequency,
+                        );
+                        (free_run_folds.get(&b) != Some(&expected)).then_some((b, expected))
+                    });
+
+                if let Some((stale_boundary, expected_seed)) = first_stale {
+                    if stale_boundary == global_step_number {
+                        // No stored steps past `stale_boundary`: re-fold carried `hash` only.
+                        let Ok(guard) = vdf_state.read() else {
+                            error!("VDF state read lock poisoned during boundary re-fold; exiting");
+                            return;
+                        };
+                        match guard.get_steps(ii(global_step_number, global_step_number)) {
+                            Ok(raw) => {
+                                hash = process_reset(
+                                    global_step_number,
+                                    raw.0[0],
+                                    vdf_reset_frequency,
+                                    expected_seed,
+                                );
+                                free_run_folds.insert(global_step_number, expected_seed);
+                            }
+                            Err(_) => {
+                                reanchor_signals.mark_buffer_suspect();
+                                continue;
+                            }
+                        }
+                    } else {
+                        warn!(
+                            stale_boundary,
+                            c_step,
+                            global_step_number,
+                            "Free-run VDF boundary fold stale; recomputing tail"
+                        );
+                        let prefix: Option<VecDeque<Seed>> = match vdf_state.read() {
+                            Ok(guard) => guard.stored_window_bounds().and_then(|(first, last)| {
+                                (last == global_step_number
+                                    && stale_boundary >= first
+                                    && stale_boundary <= last)
+                                    .then(|| {
+                                        let len = usize::try_from(stale_boundary - first + 1)
+                                            .unwrap_or(0);
+                                        guard.seeds.iter().take(len).cloned().collect()
+                                    })
+                            }),
+                            Err(_) => {
+                                error!(
+                                    "VDF state read lock poisoned during free-run repair; exiting"
+                                );
+                                return;
+                            }
+                        };
+                        let Some(prefix) = prefix else {
+                            reanchor_signals.mark_buffer_suspect();
+                            continue;
+                        };
+                        let prior_folds = free_run_folds
+                            .range(c_step..stale_boundary)
+                            .map(|(&b, &s)| (b, s))
+                            .collect();
+                        reanchor_signals.set_recompute_in_progress(true);
+                        let outcome = heal_tail(
+                            TailHeal {
+                                seeds: prefix,
+                                anchor_step: stale_boundary,
+                                target_step: global_step_number,
+                                fold_target_step: prospective_step,
+                                c_step,
+                                tip_seed: vdf_info.seed,
+                                tip_next_seed: vdf_info.next_seed,
+                                folds: prior_folds,
+                                mark_canonical_unverified: false,
+                            },
+                            config,
+                            &vdf_state,
+                            &mut checkpoints,
+                            &shutdown_token,
+                            &mut fast_forward_receiver,
+                        );
+                        match outcome {
+                            HealResult::Healed(new_step, new_hash, new_folds) => {
+                                global_step_number = new_step;
+                                hash = new_hash;
+                                next_reset_seed = vdf_info.next_seed;
+                                free_run_folds = new_folds;
+                                ff_next_seed_fold = None;
+                                reanchor_signals.record_heal_applied();
+                                reanchor_signals.set_recompute_in_progress(false);
+                                broadcast_mining_service.broadcast_reanchored();
+                            }
+                            HealResult::Skipped => {
+                                reanchor_signals.set_recompute_in_progress(false);
+                                reanchor_signals.mark_buffer_suspect();
+                            }
+                            HealResult::PoisonedLock => {
+                                reanchor_signals.set_recompute_in_progress(false);
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
         }
 
-        let is_too_far_ahead = is_reset_boundary_blocked(
-            global_step_number + 1,
-            vdf_reset_frequency,
-            confirmed_global_step_number,
-        );
-
         // Pause free-run while suspect; FF of validated steps still runs above.
+        // Free-run is NEVER gated on block confirmation (see
+        // `design/docs/vdf-reset-seed-fork-handling.md`).
         let buffer_suspect = reanchor_signals.is_buffer_suspect();
 
-        if !is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed)
-            || buffer_suspect
-            || is_too_far_ahead
-        {
+        if !mining_enabled || buffer_suspect {
             if buffer_suspect {
                 debug!(
                     vdf.global_step_number = global_step_number,
                     "VDF free-run paused: seed buffer suspect pending re-anchor heal"
                 );
-            } else if is_too_far_ahead {
-                // Rate-limit: an expected multi-block park would otherwise log every 200ms.
-                let now = Instant::now();
-                let throttled = last_boundary_gate_warning
-                    .is_some_and(|last| now.duration_since(last) < BOUNDARY_GATE_WARN_INTERVAL);
-                if throttled {
-                    debug!(
-                        "VDF still gated at reset boundary: next step {} (canonical {}, confirmed {})",
-                        global_step_number + 1,
-                        canonical_global_step_number,
-                        confirmed_global_step_number
-                    );
-                } else {
-                    warn!(
-                        "VDF gated at reset boundary: next step {} (canonical {}, confirmed {}); waiting",
-                        global_step_number + 1,
-                        canonical_global_step_number,
-                        confirmed_global_step_number
-                    );
-                    last_boundary_gate_warning = Some(now);
-                }
-            } else {
-                last_boundary_gate_warning = None;
             }
             // During sync we pause local VDF mining, but trusted-peer catch-up
             // still depends on this loop consuming fast-forward steps promptly.
             // A 200ms sleep here limits that path to ~5 wakeups/sec.
-            let pause_duration = if !is_too_far_ahead
-                && !is_mining_enabled.load(std::sync::atomic::Ordering::Relaxed)
-                && chain_sync_state.is_syncing()
-            {
-                PAUSED_SYNC_FAST_FORWARD_SLEEP
-            } else {
-                PAUSED_VDF_LOOP_SLEEP
-            };
+            let pause_duration =
+                if !buffer_suspect && !mining_enabled && chain_sync_state.is_syncing() {
+                    PAUSED_SYNC_FAST_FORWARD_SLEEP
+                } else {
+                    PAUSED_VDF_LOOP_SLEEP
+                };
             let pause_now = Instant::now();
             if last_paused_log
                 .is_none_or(|last| pause_now.duration_since(last) >= PAUSED_LOG_INTERVAL)
@@ -368,6 +522,8 @@ pub fn run_vdf<B: BlockProvider>(
 
         let Some(returned) = store_step(
             hash,
+            None,
+            true,
             &vdf_state,
             global_step_number + 1,
             canonical_global_step_number,
@@ -383,20 +539,98 @@ pub fn run_vdf<B: BlockProvider>(
         metrics::record_vdf_global_step(global_step_number);
         info!("Seed created {} step number {}", hash, global_step_number);
 
-        broadcast_mining_service.broadcast(
-            Seed(hash),
-            H256List(checkpoints.clone()), // clone: checkpoints reused across loop iterations
-            global_step_number,
-        );
+        if !suppress_mining_broadcast {
+            broadcast_mining_service.broadcast(
+                Seed(hash),
+                H256List(checkpoints.clone()), // clone: checkpoints reused across loop iterations
+                global_step_number,
+            );
+        }
 
-        hash = process_reset(
+        hash = fold_step_boundary(
             global_step_number,
             hash,
             vdf_reset_frequency,
+            canonical_snapshot.as_ref(),
             next_reset_seed,
+            &mut free_run_folds,
         );
     }
     debug!(vdf.global_step_number = ?global_step_number, "VDF thread stopped");
+}
+
+const fn is_reset_boundary(step: u64, reset_frequency: u64) -> bool {
+    reset_frequency > 0 && step > 0 && step.is_multiple_of(reset_frequency)
+}
+
+/// Checks whether the local buffer agrees with canonical `vdf_info` (and can
+/// reach it without a re-anchor). Returns `(matches, verified_anchor_hit)`.
+fn canonical_tip_matches(
+    guard: &crate::state::VdfState,
+    vdf_info: &irys_types::VDFLimiterInfo,
+    global_step: u64,
+    mining_enabled: bool,
+    ff_empty: bool,
+    last_verified_anchor: Option<(u64, H256)>,
+) -> (bool, bool) {
+    let c_step = vdf_info.global_step_number;
+    if c_step <= global_step {
+        return match guard.get_steps(ii(c_step, c_step)) {
+            Ok(stored) => {
+                let ok = stored.0[0] == vdf_info.output;
+                (ok, ok)
+            }
+            Err(_) => (
+                last_verified_anchor == Some((c_step, vdf_info.output)),
+                false,
+            ),
+        };
+    }
+    if vdf_info.steps.is_empty() {
+        return (true, false);
+    }
+    if !mining_enabled && ff_empty {
+        return (false, false);
+    }
+    let c_first = vdf_info.first_step_number();
+    let ok = if c_first <= global_step {
+        guard.matches_local_overlap(vdf_info.prev_output, c_first, &vdf_info.steps.0, false)
+    } else if c_first == global_step.saturating_add(1) {
+        global_step == 0
+            || matches!(guard.get_steps(ii(global_step, global_step)), Ok(s) if s.0[0] == vdf_info.prev_output)
+    } else {
+        !ff_empty
+    };
+    (ok, false)
+}
+
+/// Fold reset entropy at a positive boundary and record it in `free_run_folds`.
+#[must_use]
+fn fold_step_boundary(
+    step: u64,
+    hash: H256,
+    rf: u64,
+    snapshot: Option<&CanonicalVdfSnapshot>,
+    fallback_seed: H256,
+    free_run_folds: &mut BTreeMap<u64, H256>,
+) -> H256 {
+    if !is_reset_boundary(step, rf) {
+        return hash;
+    }
+    let seed = snapshot
+        .filter(|s| s.vdf_info.global_step_number > 0 && step >= s.vdf_info.global_step_number)
+        .map_or(fallback_seed, |s| {
+            tip_child_reset_seed(
+                s.vdf_info.global_step_number,
+                s.vdf_info.seed,
+                s.vdf_info.next_seed,
+                step,
+                step.saturating_add(1),
+                rf,
+            )
+        });
+    free_run_folds.insert(step, seed);
+    process_reset(step, hash, rf, seed)
 }
 
 #[must_use]
@@ -417,104 +651,92 @@ pub fn process_reset(
     }
 }
 
-/// Fold the reset-boundary entropy into a VDF ANCHOR hash before it seeds [`run_vdf`].
-///
-/// The step buffer stores RAW step outputs — `process_reset` applies the reset fold to the carried
-/// hash only AFTER a step is stored (the loop tail), and fast-forward stores values verbatim. So a
-/// hash read back from the buffer via `get_last_step_and_seed` at (re-)anchor time is unfolded. When
-/// the anchor `step` is itself a reset boundary, the first `vdf_sha` for `step + 1` must run on the
-/// hash WITH boundary `step`'s reset folded in, or that first step diverges from the canonical
-/// lineage. This is rare (only when the anchor lands exactly on a boundary) and non-safety
-/// (validation recomputes from each block's own seed), but it mis-steps local mining until it heals.
-///
-/// `seed` is boundary `step`'s reset seed: the anchoring block's OWN `vdf_limiter_info.seed`. When a
-/// block's step range contains a reset boundary, `IrysBlockHeader::set_seeds` pins that boundary's
-/// entropy in `seed` (while `next_seed` targets the NEXT boundary above the block — what the loop
-/// applies going forward). A no-op when `step` is not a boundary.
+/// Fold boundary `step`'s reset `seed` into a raw anchor hash from the buffer
+/// (the buffer stores unfolded outputs; no-op when `step` is not a boundary).
 #[must_use]
 pub fn reset_applied_anchor_hash(reset_frequency: u64, step: u64, hash: H256, seed: H256) -> H256 {
     process_reset(step, hash, reset_frequency, seed)
 }
 
-/// Outcome of an [`apply_reanchor`] attempt.
-enum ReanchorOutcome {
-    /// The buffer was rewritten to canonical. Carries the loop's new running
-    /// `hash` (the seed feeding `live_step + 1`) and `next_reset_seed`.
-    Healed { new_hash: H256, new_next_seed: H256 },
-    /// The request was not applied and the buffer is untouched (unusable window,
-    /// canonical tip ahead of the live step, or the tail would cross a second,
-    /// unpinned reset boundary). Validation's fork-local recompute keeps the
-    /// node on canonical meanwhile, and the block-tree gate re-sends a fresh
-    /// request from every new canonical tip while the buffer stays suspect.
+struct TailHeal {
+    seeds: VecDeque<Seed>,
+    anchor_step: u64,
+    target_step: u64,
+    fold_target_step: u64,
+    c_step: u64,
+    tip_seed: H256,
+    tip_next_seed: H256,
+    folds: BTreeMap<u64, H256>,
+    mark_canonical_unverified: bool,
+}
+
+impl TailHeal {
+    fn from_reanchor_request(req: crate::vdf_utils::ReanchorRequest, live_step: u64) -> Self {
+        let target_step = live_step.max(req.c_step);
+        Self {
+            seeds: req.canonical_seeds,
+            anchor_step: req.c_step,
+            target_step,
+            fold_target_step: target_step.saturating_add(1),
+            c_step: req.c_step,
+            tip_seed: req.seed,
+            tip_next_seed: req.next_seed,
+            folds: BTreeMap::new(),
+            mark_canonical_unverified: true,
+        }
+    }
+}
+
+enum HealResult {
+    Healed(u64, H256, BTreeMap<u64, H256>),
     Skipped,
-    /// The state write lock was poisoned; the caller must exit the VDF thread.
     PoisonedLock,
 }
 
-/// Apply a re-anchor: write canonical `[floor, c_step]`, recompute free-run
-/// tail to `live_step`. Skips if the tail would need a second unpinned boundary
-/// fold, or on shutdown mid-recompute.
+/// Unified tail rewrite for both canonical re-anchors and in-place free-run
+/// boundary repairs: folds `anchor_step` if on a reset boundary, replays
+/// `(anchor_step + 1)..=target_step` draining `fast_forward_receiver` between
+/// steps (so validation never stalls), and commits to `vdf_state`.
 #[must_use]
-fn apply_reanchor(
-    request: ReanchorRequest,
+fn heal_tail(
+    mut plan: TailHeal,
     config: &irys_types::VdfConfig,
     vdf_state: &AtomicVdfState,
-    live_step: u64,
     checkpoints: &mut [H256],
     shutdown_token: &CancellationToken,
-) -> ReanchorOutcome {
-    let ReanchorRequest {
-        mut canonical_seeds,
-        c_step,
-        seed,
-        next_seed,
-    } = request;
-    let reset_frequency = config.reset_frequency as u64;
-
-    let Some(tip_seed) = canonical_seeds.back().map(|s| s.0) else {
-        warn!(
-            c_step,
-            live_step, "VDF re-anchor request had no seeds; skipping"
-        );
-        return ReanchorOutcome::Skipped;
+    fast_forward_receiver: &mut Receiver<Traced<VdfStep>>,
+) -> HealResult {
+    let Some(anchor_seed) = plan.seeds.back().map(|s| s.0) else {
+        return HealResult::Skipped;
     };
-    if c_step > live_step {
-        warn!(
-            c_step,
-            live_step, "VDF re-anchor tip is ahead of the live step; skipping"
-        );
-        return ReanchorOutcome::Skipped;
-    }
-    // At most one boundary fold past the tip (second is unpinned).
-    #[expect(
-        clippy::manual_checked_ops,
-        reason = "explicit != 0 guard reads clearer than checked_div here"
-    )]
-    if reset_frequency != 0 {
-        let second_boundary_after_tip = (c_step / reset_frequency)
-            .saturating_add(2)
-            .saturating_mul(reset_frequency);
-        if live_step >= second_boundary_after_tip {
-            warn!(
-                c_step,
-                live_step,
-                second_boundary_after_tip,
-                "VDF re-anchor tail would cross a second, unpinned reset boundary; skipping until a fresher canonical tip arrives"
-            );
-            return ReanchorOutcome::Skipped;
+    let rf = config.reset_frequency as u64;
+    let fold_at = |step: u64, raw: H256, folds: &mut BTreeMap<u64, H256>| -> H256 {
+        if !is_reset_boundary(step, rf) {
+            return raw;
         }
-    }
+        let seed = tip_child_reset_seed(
+            plan.c_step,
+            plan.tip_seed,
+            plan.tip_next_seed,
+            step,
+            plan.fold_target_step,
+            rf,
+        );
+        folds.insert(step, seed);
+        process_reset(step, raw, rf, seed)
+    };
 
-    // Free-run tail: same salt → vdf_sha → boundary fold as the main loop.
-    let mut running = process_reset(c_step, tip_seed, reset_frequency, seed);
-    for step in (c_step + 1)..=live_step {
+    let mut running = fold_at(plan.anchor_step, anchor_seed, &mut plan.folds);
+    for step in (plan.anchor_step + 1)..=plan.target_step {
         if shutdown_token.is_cancelled() {
             warn!(
-                c_step,
-                live_step, step, "VDF re-anchor aborted by shutdown; buffer left untouched"
+                plan.c_step,
+                plan.anchor_step, plan.target_step, step, "VDF tail heal aborted by shutdown"
             );
-            return ReanchorOutcome::Skipped;
+            return HealResult::Skipped;
         }
+        // Drain stale pre-heal FF steps so bounded channel never stalls validation.
+        while fast_forward_receiver.try_recv().is_ok() {}
         let salt = U256::from(step_number_to_salt_number(config, step - 1));
         let mut step_seed = running;
         vdf_sha(
@@ -524,35 +746,23 @@ fn apply_reanchor(
             config.num_iterations_per_checkpoint(),
             checkpoints,
         );
-        canonical_seeds.push_back(Seed(step_seed));
-        running = process_reset(step, step_seed, reset_frequency, next_seed);
+        plan.seeds.push_back(Seed(step_seed));
+        running = fold_at(step, step_seed, &mut plan.folds);
     }
 
     match vdf_state.write() {
-        Ok(mut guard) => guard.reanchor_seeds(canonical_seeds),
+        Ok(mut guard) => guard.reanchor_seeds_to(
+            plan.seeds,
+            plan.target_step,
+            plan.c_step,
+            plan.mark_canonical_unverified,
+        ),
         Err(_) => {
-            error!("VDF state write lock poisoned during re-anchor; exiting VDF thread");
-            return ReanchorOutcome::PoisonedLock;
+            error!("VDF state write lock poisoned during tail heal; exiting");
+            return HealResult::PoisonedLock;
         }
     }
-
-    ReanchorOutcome::Healed {
-        new_hash: running,
-        new_next_seed: next_seed,
-    }
-}
-
-/// True if free-run must not yet cross the next reset boundary.
-/// Requires the confirmed (migrated) step to have reached `B - reset_frequency`.
-/// See `design/docs/vdf-reset-seed-confirmation-gate.md`.
-#[must_use]
-pub fn is_reset_boundary_blocked(
-    next_global_step: u64,
-    reset_frequency: u64,
-    confirmed_global_step_number: u64,
-) -> bool {
-    next_global_step.is_multiple_of(reset_frequency)
-        && next_global_step > confirmed_global_step_number.saturating_add(reset_frequency)
+    HealResult::Healed(plan.target_step, running, plan.folds)
 }
 
 /// Returns `None` if the VDF state write lock is poisoned, so the VDF loop can
@@ -562,6 +772,8 @@ pub fn is_reset_boundary_blocked(
 #[must_use]
 fn store_step(
     hash: H256,
+    expected_prev_seed: Option<H256>,
+    verified: bool,
     vdf_state: &AtomicVdfState,
     new_global_step_number: u64,
     canonical_global_step_number: u64,
@@ -575,9 +787,14 @@ fn store_step(
     };
 
     vdf_guard.set_canonical_step(canonical_global_step_number);
-    // VdfState owns the single step counter; store_step publishes it under
-    // this write guard.
-    let global_step_number = vdf_guard.store_step(Seed(hash), new_global_step_number);
+    // VdfState owns the single step counter; store_step_chained publishes it
+    // under this write guard only if contiguous and matching expected_prev_seed.
+    let global_step_number = vdf_guard.store_step_chained(
+        Seed(hash),
+        expected_prev_seed,
+        verified,
+        new_global_step_number,
+    );
     Some(global_step_number)
 }
 
@@ -622,8 +839,6 @@ mod tests {
         fn canonical_vdf_snapshot(&self, _step_number: u64) -> Option<CanonicalVdfSnapshot> {
             Some(CanonicalVdfSnapshot {
                 vdf_info: self.0.vdf_limiter_info.clone(),
-                // The mock holds a single block, so the tip is also the confirmed tip.
-                confirmed_global_step_number: self.0.vdf_limiter_info.global_step_number,
                 reset_seed_for_step: self.0.vdf_limiter_info.next_seed,
             })
         }
@@ -694,6 +909,7 @@ mod tests {
         let mut mock_header = IrysBlockHeader::new_mock_header();
         // Set global step number to 2 to simulate a scenario where canonical chain progresses
         mock_header.vdf_limiter_info.global_step_number = 2;
+        mock_header.vdf_limiter_info.next_seed = reset_seed;
 
         let chain_sync_state = ChainSyncState::new(false, false);
         let shutdown_token = CancellationToken::new();
@@ -719,7 +935,11 @@ mod tests {
         });
 
         // wait for some vdf steps
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        vdf_steps_guard
+            .wait_for_step(5, cancel, Duration::from_secs(5))
+            .await
+            .expect("VDF should reach step 5");
 
         let step_num = vdf_steps_guard.read().current_step();
 
@@ -784,10 +1004,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_vdf_does_not_get_too_far_ahead() {
+    async fn free_run_steps_validate_against_the_buffer() {
         let mut node_config = NodeConfig::testing();
         node_config.consensus.get_mut().vdf.reset_frequency = 2;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
+        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 25;
         let config = Config::new_with_random_peer_id(node_config);
 
         let seed = H256::random();
@@ -801,6 +1021,9 @@ mod tests {
         let vdf_state = mocked_vdf_service(&config);
         let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
         enable_mining(&vdf_state);
+
+        let mut mock_header = IrysBlockHeader::new_mock_header();
+        mock_header.vdf_limiter_info.next_seed = reset_seed;
 
         let chain_sync_state = ChainSyncState::new(false, false);
         let shutdown_token = CancellationToken::new();
@@ -818,38 +1041,36 @@ mod tests {
                     crate::vdf_utils::ReanchorSignals::new(),
                     broadcast_mining_service,
                     vdf_state.clone(),
-                    MockBlockProvider::new(),
+                    MockBlockProvider(mock_header),
                     chain_sync_state,
                     shutdown_token,
                 )
             }
         });
 
+        // Free-run crosses reset boundaries without waiting for blocks to confirm.
         let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
         vdf_steps_guard
-            .wait_for_step(3, Arc::clone(&cancel), Duration::from_secs(5))
+            .wait_for_step(9, Arc::clone(&cancel), Duration::from_secs(5))
             .await
-            .expect("VDF should reach step 3");
+            .expect("VDF should free-run across multiple reset boundaries");
 
-        // The gate must hold the loop at step 3: step 4 never arrives.
-        let gated = vdf_steps_guard
-            .wait_for_step(4, Arc::clone(&cancel), Duration::from_millis(500))
-            .await;
-        assert!(gated.is_err(), "VDF must not run past step 3");
+        // Send shutdown signal before reading a deterministic window.
+        shutdown_token.cancel();
+        vdf_thread_handler.join().unwrap();
 
         let step_num = vdf_steps_guard.read().current_step();
+        assert!(step_num >= 9, "expected at least step 9, got {step_num}");
 
-        assert_eq!(step_num, 3);
-
-        // get last 4 steps
+        // get last 3 steps (steps step_num-2..=step_num)
         let steps = vdf_steps_guard
             .read()
             .get_steps(ii(step_num - 2, step_num))
             .unwrap();
 
-        // calculate last step checkpoints
+        // calculate last step checkpoints (step_num starts from step_num-1 = steps[1])
         let salt = U256::from(step_number_to_salt_number(&config.vdf, step_num - 1_u64));
-        let mut seed = steps[2];
+        let mut seed = steps[1];
 
         let mut checkpoints: Vec<H256> =
             vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
@@ -887,12 +1108,6 @@ mod tests {
             .is_ok(),
             "Invalid VDF"
         );
-
-        // Send shutdown signal
-        shutdown_token.cancel();
-
-        // Wait for vdf thread to finish
-        vdf_thread_handler.join().unwrap();
     }
 
     #[tokio::test]
@@ -942,6 +1157,9 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: H256::random(),
                 global_step_number: 1,
+                prev_step: H256::zero(),
+                reset_seed: None,
+                verified: true,
                 generation: 0,
             }))
             .await
@@ -1081,6 +1299,9 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: stale_seed,
                 global_step_number: 1,
+                prev_step: H256::zero(),
+                reset_seed: None,
+                verified: true,
                 generation: 0,
             }))
             .await
@@ -1089,6 +1310,9 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: fresh_seed,
                 global_step_number: 1,
+                prev_step: H256::zero(),
+                reset_seed: None,
+                verified: true,
                 generation: 1,
             }))
             .await
@@ -1223,16 +1447,13 @@ mod tests {
             "an applied heal must clear the suspect flag"
         );
 
-        // (2) Queue a request the thread must SKIP: its tip is ahead of the
-        // live step (`c_step > live_step`), a deterministic skip that never
-        // sets the flag. Consumed only after (1) cleared suspect, so the flag
-        // can return solely via the consume-time re-mark under test.
-        let skip_c_step = live_step + 2;
+        // (2) Queue a request the thread must SKIP: an empty canonical window
+        // is a deterministic skip that leaves the buffer untouched. Consumed
+        // only after (1) cleared suspect, so the flag can return solely via
+        // the consume-time re-mark under test.
         let skip_request = crate::vdf_utils::ReanchorRequest {
-            canonical_seeds: (1..=skip_c_step)
-                .map(|i| Seed(H256::from_low_u64_be(i)))
-                .collect(),
-            c_step: skip_c_step,
+            canonical_seeds: std::collections::VecDeque::new(),
+            c_step: live_step,
             seed: H256::repeat_byte(0x33),
             next_seed: H256::repeat_byte(0x22),
         };
@@ -1283,6 +1504,9 @@ mod tests {
             .send(Traced::new(VdfStep {
                 step: bad_ff_seed,
                 global_step_number: gap_target_step,
+                prev_step: H256::zero(),
+                reset_seed: None,
+                verified: true,
                 generation: 0,
             }))
             .await
@@ -1320,7 +1544,11 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        vdf_steps_guard
+            .wait_for_step(1, cancel, Duration::from_secs(5))
+            .await
+            .expect("VDF should produce at least step 1");
         shutdown_token.cancel();
         vdf_thread.join().unwrap();
 
@@ -1351,798 +1579,1041 @@ mod tests {
         );
     }
 
-    mod boundary_gate {
-        use super::super::is_reset_boundary_blocked;
-        use proptest::prelude::*;
+    /// Regression: a fast-forward batch from a competing fork whose predecessor
+    /// does not match the current buffer tail must be refused, preventing
+    /// `[A1, B2]` splicing that would otherwise satisfy the `#1807` predecessor
+    /// fast-path check for a forged block claiming `prev_output = A1, steps = [B2]`.
+    #[tokio::test]
+    async fn rejected_cross_branch_ff_does_not_splice_onto_buffer_tail() {
+        let config = vdf_test_config(1_000, 1);
+        let (raw_genesis, genesis_reset_seed) = (H256::repeat_byte(0x10), H256::repeat_byte(0x20));
+        let folded_genesis = reset_applied_anchor_hash(1_000, 0, raw_genesis, genesis_reset_seed);
+        assert_ne!(folded_genesis, raw_genesis);
 
-        #[rstest::rstest]
-        // not a boundary -> never blocked
-        #[case::not_boundary(7, 4, 100, false)]
-        // boundary, confirmed chain hasn't reached the rotation point (B - rf) -> blocked
-        #[case::confirmed_behind(8, 4, 0, true)]
-        // boundary, confirmed chain only one step short -> blocked
-        #[case::confirmed_one_short(8, 4, 3, true)]
-        // boundary, confirmed chain exactly at the rotation point -> allowed
-        #[case::confirmed_reached(8, 4, 4, false)]
-        // boundary, confirmed chain well past the rotation point -> allowed
-        #[case::confirmed_deep(8, 4, 100, false)]
-        fn cases(
-            #[case] next_global_step: u64,
-            #[case] reset_frequency: u64,
-            #[case] confirmed_global_step_number: u64,
-            #[case] expected: bool,
-        ) {
-            assert_eq!(
-                is_reset_boundary_blocked(
-                    next_global_step,
-                    reset_frequency,
-                    confirmed_global_step_number,
-                ),
-                expected
-            );
+        let (a1, b1, b2, a2) = (
+            H256::repeat_byte(0xA1),
+            H256::repeat_byte(0xB1),
+            H256::repeat_byte(0xB2),
+            H256::repeat_byte(0xA2),
+        );
+        let (run, ff_tx) = VdfLoopHandle::spawn_default(
+            &config,
+            0,
+            folded_genesis,
+            genesis_reset_seed,
+            mocked_vdf_service(&config),
+            MockBlockProvider::new(),
+        );
+        for (step, num, prev) in [(a1, 1, raw_genesis), (b2, 2, b1), (a2, 2, a1)] {
+            ff_tx
+                .send(Traced::new(VdfStep {
+                    step,
+                    global_step_number: num,
+                    prev_step: prev,
+                    reset_seed: None,
+                    verified: true,
+                    generation: 0,
+                }))
+                .await
+                .unwrap();
         }
-
-        proptest! {
-            #[test]
-            fn matches_spec_and_never_panics(
-                next_global_step in 0_u64..1_000_000,
-                reset_frequency in 1_u64..5_000,
-                confirmed_global_step_number in 0_u64..1_000_000,
-            ) {
-                let got = is_reset_boundary_blocked(
-                    next_global_step, reset_frequency, confirmed_global_step_number,
-                );
-                let expected = next_global_step.is_multiple_of(reset_frequency)
-                    && next_global_step > confirmed_global_step_number.saturating_add(reset_frequency);
-                prop_assert_eq!(got, expected);
-            }
-        }
-
-        /// The issue #1447 fix isolated to a single decision. At the exact fork window of
-        /// #1447 — boundary 16, whose reset seed is pinned by the rotation block at step 8,
-        /// which sits freshly at the canonical tip (0 confirmations) while the confirmed
-        /// chain still trails at step 6 — the gate's outcome flips purely on which step it is
-        /// given. The OLD rule fed the canonical tip and let the loop CROSS, consuming the
-        /// still-forkable seed (the bug; see the wedge it causes in
-        /// `issue_1447_unconfirmed_reset_seed_poisons_buffer_and_wedges_block_validation`).
-        /// THIS branch feeds the confirmed step and BLOCKS the crossing until the rotation
-        /// block is confirmed (the fix). Same predicate, different argument — that swap is
-        /// the whole change.
-        #[test]
-        fn gating_on_confirmed_step_not_canonical_tip_is_the_1447_fix() {
-            const RESET_FREQUENCY: u64 = 8;
-            const BOUNDARY: u64 = 16; // rotation block at BOUNDARY - RESET_FREQUENCY = step 8
-            const CANONICAL_TIP_STEP: u64 = 8; // rotation block freshly at the tip, 0 confirmations
-            const CONFIRMED_STEP: u64 = 6; // confirmed chain still behind the rotation point
-
-            // OLD rule (gate on the canonical tip): NOT blocked -> the loop crosses and applies
-            // the unconfirmed fork-loser seed. This is the #1447 bug.
-            assert!(
-                !is_reset_boundary_blocked(BOUNDARY, RESET_FREQUENCY, CANONICAL_TIP_STEP),
-                "old rule (gate on canonical tip) crosses the boundary on an unconfirmed seed — the #1447 bug"
-            );
-
-            // THIS branch (gate on the confirmed step): blocked -> the loop parks until the
-            // rotation block is confirmed. This is the fix.
-            assert!(
-                is_reset_boundary_blocked(BOUNDARY, RESET_FREQUENCY, CONFIRMED_STEP),
-                "confirmed-step gate parks until the seed's rotation block is confirmed — the #1447 fix"
-            );
-        }
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        run.guard
+            .wait_for_step(2, cancel, Duration::from_secs(5))
+            .await
+            .expect("branch A step 2 should apply after refusing branch B splice");
+        let stored = run.guard.get_steps(ii(1, 2)).unwrap().0;
+        run.stop();
+        assert_eq!(stored, vec![a1, a2]);
     }
 
     #[derive(Clone)]
-    struct ControllableBlockProvider(std::sync::Arc<std::sync::Mutex<(VDFLimiterInfo, u64)>>);
+    struct ControllableBlockProvider(std::sync::Arc<std::sync::Mutex<VDFLimiterInfo>>);
     impl ControllableBlockProvider {
-        /// The canonical tip step is held at 0 so `store_step` treats every produced step
-        /// as a normal advance; the `u64` is the confirmed-chain step the gate reads.
-        fn new(confirmed_global_step_number: u64) -> Self {
+        fn new() -> Self {
             let mut info = IrysBlockHeader::new_mock_header().vdf_limiter_info.clone();
             info.global_step_number = 0;
             info.next_seed = H256::repeat_byte(0xAB);
-            Self(std::sync::Arc::new(std::sync::Mutex::new((
-                info,
-                confirmed_global_step_number,
-            ))))
+            Self(std::sync::Arc::new(std::sync::Mutex::new(info)))
         }
-        fn set_confirmed(&self, confirmed_global_step_number: u64) {
-            self.0.lock().unwrap().1 = confirmed_global_step_number;
-        }
-        /// Atomically update the whole snapshot the gate reads: the tip's `next_seed`, the
-        /// canonical tip step (`global_step_number`), and the confirmed-chain step. One lock,
-        /// so the loop never observes a half-applied transition (e.g. the gate opening before
-        /// the intended seed is visible).
-        fn set_snapshot(
-            &self,
-            next_seed: H256,
-            canonical_tip_step: u64,
-            confirmed_global_step_number: u64,
-        ) {
+        fn set_snapshot(&self, seed: H256, next_seed: H256, canonical_tip_step: u64, output: H256) {
             let mut g = self.0.lock().unwrap();
-            g.0.next_seed = next_seed;
-            g.0.global_step_number = canonical_tip_step;
-            g.1 = confirmed_global_step_number;
+            g.seed = seed;
+            g.next_seed = next_seed;
+            g.global_step_number = canonical_tip_step;
+            g.output = output;
+        }
+        fn set_full_info(&self, info: VDFLimiterInfo) {
+            *self.0.lock().unwrap() = info;
         }
     }
     impl BlockProvider for ControllableBlockProvider {
         fn canonical_vdf_snapshot(&self, _step_number: u64) -> Option<CanonicalVdfSnapshot> {
             let g = self.0.lock().unwrap();
             Some(CanonicalVdfSnapshot {
-                vdf_info: g.0.clone(),
-                confirmed_global_step_number: g.1,
-                // Single-block mock: tip next_seed is the only seed available.
-                reset_seed_for_step: g.0.next_seed,
+                vdf_info: g.clone(),
+                reset_seed_for_step: g.next_seed,
             })
         }
     }
 
-    /// Regression for issue #1447: the loop must not cross a reset boundary until the
-    /// CONFIRMED chain (block_migration_depth deep) has reached the rotation point, so it
-    /// never applies a seed pinned by a still-forkable block. With the confirmed step held
-    /// behind the rotation point the loop parks at the boundary; once it advances to the
-    /// rotation point the loop crosses.
-    ///
-    /// It also guards the inverse — no startup or post-reorg deadlock: a low confirmed step
-    /// still lets the loop cross EARLIER boundaries it is already entitled to (reaching
-    /// step 4 below), so a genesis or freshly started node is never wedged at its first
-    /// boundary.
-    ///
-    /// Deterministic via `wait_for_step` (no fixed sleeps as the assertion mechanism).
-    #[tokio::test]
-    async fn parks_at_boundary_until_reset_seed_is_confirmed() {
+    fn vdf_test_config(reset_frequency: usize, sha_1s_difficulty: u64) -> Config {
         let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.reset_frequency = 4;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-        let config = Config::new_with_random_peer_id(node_config);
-
-        let initial_seed = H256::repeat_byte(0xAA);
-
-        // Confirmed chain starts at step 0: boundary 4 is allowed (4 > 0 + 4 is false) but
-        // boundary 8 is gated (8 > 0 + 4), so the loop crosses 4 and parks at 8 (step 7).
-        let provider = ControllableBlockProvider::new(0);
-
-        let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
-        let vdf_state = mocked_vdf_service(&config);
-        let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
-        enable_mining(&vdf_state);
-        let chain_sync_state = ChainSyncState::new(false, false);
-        let shutdown_token = CancellationToken::new();
-
-        let handle = std::thread::spawn({
-            let config = config.clone();
-            let provider = provider.clone();
-            let shutdown_token = shutdown_token.clone();
-            let vdf_state = vdf_state.clone();
-            move || {
-                run_vdf(
-                    &config.vdf,
-                    0,
-                    initial_seed,
-                    initial_seed,
-                    ff_rx,
-                    crate::reanchor_channel().1,
-                    crate::vdf_utils::ReanchorSignals::new(),
-                    MockMining,
-                    vdf_state,
-                    provider,
-                    chain_sync_state,
-                    shutdown_token,
-                )
-            }
-        });
-
-        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
-
-        // Crossing boundary 4 (reaching step 4) proves a low confirmed step does NOT wedge
-        // earlier boundaries — the no-startup-deadlock invariant. The loop then parks at
-        // boundary 8 (confirmed chain has not reached the rotation point), settling at 7.
-        vdf_steps_guard
-            .wait_for_step(4, Arc::clone(&cancel), Duration::from_secs(5))
-            .await
-            .expect("a low confirmed step must still allow the first boundary (no deadlock)");
-        vdf_steps_guard
-            .wait_for_step(7, Arc::clone(&cancel), Duration::from_secs(5))
-            .await
-            .expect("should reach step 7, one short of boundary 8");
-
-        // Must stay parked at boundary 8 while the confirmed chain is behind the rotation
-        // point: step 8 never arrives, so wait_for_step bails with a stall error.
-        let parked = vdf_steps_guard
-            .wait_for_step(8, Arc::clone(&cancel), Duration::from_millis(500))
-            .await;
-        assert!(
-            parked.is_err(),
-            "must park at the boundary while the seed's rotation block is unconfirmed"
-        );
-        assert_eq!(vdf_steps_guard.read().current_step(), 7);
-
-        // Advance the confirmed chain to the rotation point (step 4): now 8 > 4 + 4 is false.
-        provider.set_confirmed(4);
-
-        // Now it crosses boundary 8 (reaches step 8; it then parks at boundary 12 because
-        // the confirmed chain stays at 4 — expected, not asserted).
-        vdf_steps_guard
-            .wait_for_step(8, Arc::clone(&cancel), Duration::from_secs(5))
-            .await
-            .expect("should cross the boundary once the rotation block is confirmed");
-
-        shutdown_token.cancel();
-        handle.join().unwrap();
+        let vdf = &mut node_config.consensus.get_mut().vdf;
+        vdf.reset_frequency = reset_frequency;
+        vdf.sha_1s_difficulty = sha_1s_difficulty;
+        vdf.num_checkpoints_in_vdf_step = sha_1s_difficulty as usize;
+        Config::new_with_random_peer_id(node_config)
     }
 
-    /// Spin up a real `run_vdf` loop and drive it (deterministically, via `wait_for_step`)
-    /// until it parks one step short of reset boundary 16, with the canonical tip already at
-    /// the boundary's rotation point (step 8) but the CONFIRMED chain still behind it (step
-    /// 6). That is the exact fork window of issue #1447: the seed's rotation block is at the
-    /// tip yet not confirmed. The caller then decides what the loop observes next.
-    ///
-    /// `reset_frequency` is 8, so boundary 16's rotation point is step 8. The gate reads the
-    /// confirmed step (6), not the canonical tip (8), so boundary 16 remains blocked.
-    async fn parked_one_short_of_boundary_16(
-        config: &Config,
-    ) -> (
-        ControllableBlockProvider,
-        VdfStateReadonly,
-        CancellationToken,
-        std::thread::JoinHandle<()>,
-    ) {
-        // Seed applied at the earlier boundary 8; identical across runs, so the buffers can
-        // only diverge at boundary 16.
-        let pre_boundary_seed = H256::repeat_byte(0xAB);
-        let provider = ControllableBlockProvider::new(6);
-        // Canonical tip at the rotation point (8); confirmed chain behind it (6), so the gate
-        // blocks boundary 16.
-        provider.set_snapshot(pre_boundary_seed, 8, 6);
+    /// Deterministically compute VDF steps `start..=end` from raw `anchor` at
+    /// `start - 1`, applying `fold_seed(prev_step)` before hashing `prev_step + 1`
+    /// whenever `prev_step` is a positive reset boundary.
+    fn compute_chain_steps(
+        vdf: &irys_types::VdfConfig,
+        start: u64,
+        end: u64,
+        anchor: H256,
+        fold_seed: impl Fn(u64) -> H256,
+    ) -> (Vec<H256>, H256List) {
+        let mut running = anchor;
+        let mut cps = vec![H256::default(); vdf.num_checkpoints_in_vdf_step];
+        let mut steps = Vec::with_capacity((end - start + 1) as usize);
+        for step in start..=end {
+            running = crate::compute_step_into(vdf, step, running, fold_seed(step - 1), &mut cps);
+            steps.push(running);
+        }
+        (steps, H256List(cps))
+    }
 
-        let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+    struct RecordingMining(Arc<std::sync::Mutex<Vec<(u64, H256, H256List)>>>);
+    impl MiningBroadcaster for RecordingMining {
+        fn broadcast(&self, seed: Seed, checkpoints: H256List, global_step: u64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((global_step, seed.0, checkpoints));
+        }
+        fn broadcast_reanchored(&self) {}
+    }
+
+    struct VdfLoopHandle {
+        guard: VdfStateReadonly,
+        signals: crate::vdf_utils::ReanchorSignals,
+        shutdown: CancellationToken,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl VdfLoopHandle {
+        fn spawn<P, M>(
+            config: &Config,
+            start_step: u64,
+            start_hash: H256,
+            start_reset_seed: H256,
+            ff_rx: Receiver<Traced<VdfStep>>,
+            reanchor_rx: crate::vdf_utils::ReanchorReceiver,
+            signals: crate::vdf_utils::ReanchorSignals,
+            broadcaster: M,
+            vdf_state: AtomicVdfState,
+            provider: P,
+        ) -> Self
+        where
+            P: BlockProvider + Send + 'static,
+            M: MiningBroadcaster + Send + 'static,
+        {
+            let guard = VdfStateReadonly::new(Arc::clone(&vdf_state));
+            let shutdown = CancellationToken::new();
+            let handle = std::thread::spawn({
+                let vdf = config.vdf.clone();
+                let signals = signals.clone();
+                let shutdown = shutdown.clone();
+                move || {
+                    run_vdf(
+                        &vdf,
+                        start_step,
+                        start_hash,
+                        start_reset_seed,
+                        ff_rx,
+                        reanchor_rx,
+                        signals,
+                        broadcaster,
+                        vdf_state,
+                        provider,
+                        ChainSyncState::new(false, false),
+                        shutdown,
+                    );
+                }
+            });
+            Self {
+                guard,
+                signals,
+                shutdown,
+                handle,
+            }
+        }
+
+        fn spawn_default<P: BlockProvider + Send + 'static>(
+            config: &Config,
+            start_step: u64,
+            start_hash: H256,
+            start_reset_seed: H256,
+            vdf_state: AtomicVdfState,
+            provider: P,
+        ) -> (Self, mpsc::Sender<Traced<VdfStep>>) {
+            let (ff_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+            let handle = Self::spawn(
+                config,
+                start_step,
+                start_hash,
+                start_reset_seed,
+                ff_rx,
+                crate::reanchor_channel().1,
+                crate::vdf_utils::ReanchorSignals::new(),
+                MockMining,
+                vdf_state,
+                provider,
+            );
+            (handle, ff_tx)
+        }
+
+        fn stop(self) {
+            self.shutdown.cancel();
+            self.handle.join().unwrap();
+        }
+    }
+
+    async fn wait_for_generation(signals: &crate::vdf_utils::ReanchorSignals, min_gen: u64) {
+        for _ in 0..200 {
+            if signals.generation() >= min_gen {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "re-anchor generation did not reach {min_gen} (still {})",
+            signals.generation()
+        );
+    }
+
+    fn seeded_vdf_state(config: &Config, steps: &[(u64, H256)], mining: bool) -> AtomicVdfState {
         let vdf_state = mocked_vdf_service(config);
-        let vdf_steps_guard = VdfStateReadonly::new(vdf_state.clone());
-        enable_mining(&vdf_state);
-        let chain_sync_state = ChainSyncState::new(false, false);
-        let shutdown_token = CancellationToken::new();
-
-        let handle = std::thread::spawn({
-            let config = config.clone();
-            let provider = provider.clone();
-            let shutdown_token = shutdown_token.clone();
-            let vdf_state = vdf_state.clone();
-            move || {
-                run_vdf(
-                    &config.vdf,
-                    0,
-                    pre_boundary_seed,
-                    pre_boundary_seed,
-                    ff_rx,
-                    crate::reanchor_channel().1,
-                    crate::vdf_utils::ReanchorSignals::new(),
-                    MockMining,
-                    vdf_state,
-                    provider,
-                    chain_sync_state,
-                    shutdown_token,
-                )
+        {
+            let mut g = vdf_state.write().unwrap();
+            for &(step, hash) in steps {
+                g.store_step(Seed(hash), step);
             }
-        });
-
-        // Crosses boundary 8 (rotation point 0, always allowed) applying `pre_boundary_seed`,
-        // then parks one short of boundary 16 because the confirmed chain (6) has not reached
-        // the rotation point (8).
-        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
-        vdf_steps_guard
-            .wait_for_step(15, Arc::clone(&cancel), Duration::from_secs(5))
-            .await
-            .expect("loop should reach step 15, parked one short of boundary 16");
-        assert_eq!(
-            vdf_steps_guard.read().current_step(),
-            15,
-            "loop must be parked exactly at step 15"
-        );
-
-        (provider, vdf_steps_guard, shutdown_token, handle)
+        }
+        if mining {
+            enable_mining(&vdf_state);
+        }
+        vdf_state
     }
 
-    /// Issue #1447 — deterministic end-to-end reproduction across the real causal chain.
-    ///
-    /// A VDF loop that crosses a reset boundary while the seed's rotation block is still
-    /// forkable consumes a fork-LOSER seed, poisoning its step buffer; it then REJECTS the
-    /// canonical fork-WINNER block during validation and wedges. The confirmation gate
-    /// prevents this: presented the same unconfirmed seed the loop parks, and crosses only
-    /// once the rotation block is confirmed — so its buffer matches canonical and validation
-    /// passes.
-    ///
-    /// This drives the real `run_vdf` loop and the real `vdf_steps_are_valid` (the function
-    /// the validation service calls), deterministically via `wait_for_step`. It exercises the
-    /// fix directly: the "loop stays parked while the seed is unconfirmed" assertion FAILS if
-    /// the gate is reverted to read the canonical tip instead of the confirmed step.
+    /// Stalled-tip liveness and bounded retention:
+    /// 1. Free-run crosses multiple reset boundaries even with tip stalled at 0.
+    /// 2. Free-run past `2 * capacity` with a stationary positive canonical tip
+    ///    caps `VdfState::seeds` at `<= 2 * capacity` without triggering an
+    ///    infinite out-of-window suspect loop once the verified tip ages out.
     #[tokio::test]
-    async fn issue_1447_unconfirmed_reset_seed_poisons_buffer_and_wedges_block_validation() {
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.reset_frequency = 8;
-        node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-        let config = Config::new_with_random_peer_id(node_config);
-
-        // The two competing rotation blocks at boundary 16 pin distinct reset seeds.
-        let loser_seed = H256::repeat_byte(0x10);
-        let winner_seed = H256::repeat_byte(0x20);
-
-        // --- Materialise the buffer a node holds after consuming the LOSER seed. ---
-        // The fixed loop will not cross on an unconfirmed seed (that is the fix), so to obtain
-        // the post-boundary steps such a node would compute we let it cross with the loser
-        // seed confirmed. The resulting steps 17..=20 are exactly what ANY node that crossed
-        // boundary 16 on the loser seed holds — including a pre-fix node that crossed at 0
-        // confirmations.
-        let (provider, poisoned_guard, shutdown, handle) =
-            parked_one_short_of_boundary_16(&config).await;
-        provider.set_snapshot(loser_seed, 8, 8);
+    async fn free_run_stalled_tip_liveness_and_retention_cap() {
+        let config = vdf_test_config(4, 4);
         let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
-        poisoned_guard
-            .wait_for_step(20, Arc::clone(&cancel), Duration::from_secs(5))
+
+        // Case 1: tip stalled at 0 crosses boundaries 4, 8, and 12.
+        let initial_seed = H256::repeat_byte(0xAA);
+        let (loop1, _ff1) = VdfLoopHandle::spawn_default(
+            &config,
+            0,
+            initial_seed,
+            initial_seed,
+            seeded_vdf_state(&config, &[], true),
+            ControllableBlockProvider::new(),
+        );
+        loop1
+            .guard
+            .wait_for_step(13, Arc::clone(&cancel), Duration::from_secs(5))
             .await
-            .expect("loop crosses boundary 16 once the loser rotation block is confirmed");
-        shutdown.cancel();
-        handle.join().unwrap();
+            .expect("free-run must cross multiple reset boundaries while tip is stalled");
+        loop1.stop();
 
-        // --- The fix: faced with the SAME unconfirmed loser seed, the loop refuses to cross.
-        let (provider, clean_guard, shutdown, handle) =
-            parked_one_short_of_boundary_16(&config).await;
-        // The loser rotation block is at the canonical tip (step 8 = boundary 16's rotation
-        // point) but NOT yet confirmed (confirmed chain at 6). The gate reads the confirmed
-        // step, so the loop must stay parked. THIS is the fix — a build that gated on the
-        // canonical tip would cross here and consume the loser seed.
-        provider.set_snapshot(loser_seed, 8, 6);
-        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
-        let still_parked = clean_guard
-            .wait_for_step(16, Arc::clone(&cancel), Duration::from_millis(500))
-            .await;
+        // Case 2: stationary positive tip ages past `2 * capacity` without suspect loop.
+        let capacity = 8_usize;
+        let step_1 = H256::repeat_byte(0x11);
+        let mut state = crate::state::VdfState::new(
+            capacity,
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        state.store_step(Seed(step_1), 1);
+        let vdf_state: AtomicVdfState = Arc::new(std::sync::RwLock::new(state));
+        let provider = ControllableBlockProvider::new();
+        provider.set_snapshot(H256::repeat_byte(0xAA), H256::repeat_byte(0xBB), 1, step_1);
+        let (loop2, _ff2) = VdfLoopHandle::spawn_default(
+            &config,
+            1,
+            step_1,
+            H256::repeat_byte(0xBB),
+            Arc::clone(&vdf_state),
+            provider,
+        );
+        loop2
+            .guard
+            .wait_for_step(25, cancel, Duration::from_secs(5))
+            .await
+            .expect("must keep stepping past 2 * capacity while canonical tip is stalled");
+        let suspect = loop2.signals.is_buffer_suspect();
+        loop2.stop();
+
+        let retained_len = vdf_state.read().unwrap().seeds.len();
         assert!(
-            still_parked.is_err(),
-            "confirmation gate must refuse the unconfirmed loser seed (regression guard for #1447)"
+            retained_len <= capacity * 2,
+            "retained seeds ({retained_len}) must stay bounded by 2 * capacity ({})",
+            capacity * 2
         );
-        assert_eq!(clean_guard.read().current_step(), 15);
-
-        // The fork resolves: the winner's rotation block becomes canonical AND is confirmed,
-        // so the loop crosses boundary 16 applying the winner seed.
-        provider.set_snapshot(winner_seed, 8, 8);
-        clean_guard
-            .wait_for_step(20, Arc::clone(&cancel), Duration::from_secs(5))
-            .await
-            .expect("loop crosses boundary 16 once the winner rotation block is confirmed");
-        shutdown.cancel();
-        handle.join().unwrap();
-
-        // --- Sanity: the two seeds really did fork the buffer after boundary 16. ---
-        let poisoned_steps = poisoned_guard
-            .get_steps(ii(17, 20))
-            .expect("poisoned buffer must hold steps 17..=20");
-        let clean_steps = clean_guard
-            .get_steps(ii(17, 20))
-            .expect("clean buffer must hold steps 17..=20");
-        assert_ne!(
-            poisoned_steps.0, clean_steps.0,
-            "loser vs winner reset seed must diverge the VDF buffer after the boundary"
+        assert!(
+            !suspect,
+            "aging out an already-verified stationary canonical anchor must not mark suspect"
         );
+    }
 
-        // --- The wedge: the canonical (winner) block is REJECTED by the poisoned buffer but
-        //     ACCEPTED by the clean one. `vdf_steps_are_valid` is exactly what the validation
-        //     service runs, so this is the real rejection a poisoned node would hit. ---
-        let canonical_block = VDFLimiterInfo {
-            global_step_number: 20,
-            steps: clean_steps,
+    /// Canonical-tip suspect detection across all four trigger modes:
+    /// 1. `buffer[c_step] != canonical_tip.output` (`c_step <= live_step`).
+    /// 2. `c_step > live_step` with diverged overlap (`canonical_tip_matches` matrix + live loop).
+    /// 3. `c_step > live_step` with agreeing predecessor (`c_first == live + 1`),
+    ///    empty FF channel, and mining disabled (prevents non-mining freeze).
+    /// 4. `c_step < stored_first` (unverified out-of-window canonical anchor).
+    #[tokio::test]
+    async fn canonical_tip_suspect_detection_scenarios() {
+        let config = vdf_test_config(8, 4);
+        let steps_1_to_5: Vec<(u64, H256)> =
+            (1..=5).map(|s| (s, H256::from_low_u64_be(s))).collect();
+        let assert_suspect = |step: u64,
+                              reset_seed: H256,
+                              vdf_state: AtomicVdfState,
+                              provider: ControllableBlockProvider,
+                              msg: &'static str| {
+            let config = config.clone();
+            async move {
+                let (run, _ff) = VdfLoopHandle::spawn_default(
+                    &config,
+                    step,
+                    H256::from_low_u64_be(step),
+                    reset_seed,
+                    vdf_state,
+                    provider,
+                );
+                let generation = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    run.signals.wait_for_suspect(None),
+                )
+                .await
+                .expect(msg);
+                assert_eq!(generation, 0);
+                assert!(run.signals.is_buffer_suspect());
+                run.stop();
+            }
+        };
+
+        // 1. Output mismatch at c_step == live_step == 5.
+        let p1 = ControllableBlockProvider::new();
+        p1.set_snapshot(
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            5,
+            H256::repeat_byte(0xFF),
+        );
+        assert_suspect(
+            5,
+            H256::repeat_byte(0x11),
+            seeded_vdf_state(&config, &steps_1_to_5, false),
+            p1,
+            "canonical tip mismatch must wake wait_for_suspect immediately",
+        )
+        .await;
+
+        // 2. Tip ahead on diverged overlap (unit matrix + live loop with mining enabled).
+        let vdf_state = seeded_vdf_state(&config, &steps_1_to_5, true);
+        let div_steps: Vec<H256> = (4..=8_u64)
+            .map(|s| H256::from_low_u64_be(100 + s))
+            .collect();
+        let div_info = VDFLimiterInfo {
+            global_step_number: 8,
+            output: *div_steps.last().unwrap(),
+            prev_output: H256::from_low_u64_be(3),
+            seed: H256::repeat_byte(0x11),
+            next_seed: H256::repeat_byte(0x22),
+            steps: H256List(div_steps),
             ..VDFLimiterInfo::default()
         };
-        let pool = crate::build_verification_pool(&config.vdf);
+        let ok_steps: Vec<H256> = (4..=8_u64).map(H256::from_low_u64_be).collect();
+        let ok_info = VDFLimiterInfo {
+            output: *ok_steps.last().unwrap(),
+            steps: H256List(ok_steps),
+            ..div_info.clone()
+        };
+        {
+            let g = vdf_state.read().unwrap();
+            assert!(!canonical_tip_matches(&g, &div_info, 5, true, true, None).0);
+            assert!(canonical_tip_matches(&g, &ok_info, 5, true, true, None).0);
+            assert!(!canonical_tip_matches(&g, &div_info, 5, false, false, None).0);
+            assert!(canonical_tip_matches(&g, &ok_info, 5, false, false, None).0);
+        }
+        let p2 = ControllableBlockProvider::new();
+        p2.set_full_info(div_info);
+        assert_suspect(
+            5,
+            H256::repeat_byte(0x11),
+            vdf_state,
+            p2,
+            "tip-ahead overlap mismatch must wake wait_for_suspect",
+        )
+        .await;
 
-        let rejected = vdf_steps_are_valid(
-            &pool,
-            &canonical_block,
-            &config.vdf,
-            &poisoned_guard,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
+        // 3. Non-mining node with empty FF channel behind agreeing tip (`c_first == live + 1`).
+        let p3 = ControllableBlockProvider::new();
+        let mut tip_info = IrysBlockHeader::new_mock_header().vdf_limiter_info.clone();
+        tip_info.global_step_number = 8;
+        tip_info.prev_output = H256::from_low_u64_be(5);
+        tip_info.steps = H256List((6..=8_u64).map(H256::from_low_u64_be).collect());
+        tip_info.output = H256::from_low_u64_be(8);
+        p3.set_full_info(tip_info);
+        assert_suspect(
+            5,
+            H256::repeat_byte(0xAA),
+            seeded_vdf_state(&config, &steps_1_to_5, false),
+            p3,
+            "non-mining node behind agreeing tip with empty FF must wake wait_for_suspect",
+        )
+        .await;
+
+        // 4. Out-of-window canonical anchor (`c_step = 5 < stored_first = 7`).
+        let mut state =
+            crate::state::VdfState::new(4, 10, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        state.seeds = (7..=10_u64)
+            .map(|s| Seed(H256::from_low_u64_be(s)))
+            .collect();
+        let p4 = ControllableBlockProvider::new();
+        p4.set_snapshot(
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            5,
+            H256::from_low_u64_be(5),
         );
-        assert!(
-            rejected.is_err(),
-            "poisoned buffer must REJECT the canonical winner block — this is the #1447 wedge"
+        assert_suspect(
+            10,
+            H256::repeat_byte(0x22),
+            Arc::new(std::sync::RwLock::new(state)),
+            p4,
+            "out-of-window canonical anchor must mark buffer suspect",
+        )
+        .await;
+    }
+
+    /// Free-run boundary fold tracking & in-place repair scenarios:
+    /// 1. Shallow reorg switches `next_seed` after boundary 8 -> heals 9..=10 in place,
+    ///    and `vdf_steps_are_valid` accepts canonical winner on both healed & poisoned
+    ///    buffers while rejecting a forged block claiming `loser_seed`.
+    /// 2. Boundary-ending tip startup (`c_step = 4, rf = 4, seed != next_seed`) uses
+    ///    `tip.seed` for steps 5..=7, then heals 5..=7 onto `tip.next_seed` before
+    ///    broadcasting step 8 (verifying both seed and checkpoints).
+    /// 3. Stale fold at `global_step == boundary` re-folds carried `hash` in O(1)
+    ///    with zero generation bump.
+    /// 4. Competing fork's FF step `B + 1` carrying a wrong `reset_seed` on equal
+    ///    raw boundary output triggers in-place repair onto `canonical_seed`.
+    /// 5. Backward reorg onto a reset boundary repairs `5..=8` onto `new_next_seed`.
+    #[tokio::test]
+    async fn free_run_boundary_fold_and_in_place_repair_scenarios() {
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+
+        // Scenario 1: shallow reorg after boundary 8 + #1807 validation on both buffers.
+        {
+            let config = vdf_test_config(8, 25);
+            let initial_seed = H256::repeat_byte(0xAA);
+            let loser_seed = H256::repeat_byte(0x10);
+            let winner_seed = H256::repeat_byte(0x20);
+            let start_hash = process_reset(0, initial_seed, 8, initial_seed);
+            let (loser_steps, _) =
+                compute_chain_steps(&config.vdf, 1, 10, start_hash, |_| loser_seed);
+            let (winner_steps, winner_last_cps) =
+                compute_chain_steps(&config.vdf, 1, 10, start_hash, |_| winner_seed);
+            assert_eq!(loser_steps[..8], winner_steps[..8]);
+            assert_ne!(loser_steps[8..], winner_steps[8..]);
+
+            let provider = ControllableBlockProvider::new();
+            provider.set_snapshot(initial_seed, loser_seed, 6, winner_steps[5]);
+            let (run, _ff) = VdfLoopHandle::spawn_default(
+                &config,
+                0,
+                start_hash,
+                initial_seed,
+                seeded_vdf_state(&config, &[], true),
+                provider.clone(),
+            );
+            run.guard
+                .wait_for_step(10, Arc::clone(&cancel), Duration::from_secs(5))
+                .await
+                .expect("loop crosses boundary 8 on loser_seed");
+            assert_eq!(
+                run.guard.get_steps(ii(9, 10)).unwrap().0,
+                loser_steps[8..10]
+            );
+
+            let poisoned_steps: Vec<(u64, H256)> = loser_steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| ((i + 1) as u64, *s))
+                .collect();
+            let poisoned_guard =
+                VdfStateReadonly::new(seeded_vdf_state(&config, &poisoned_steps, false));
+
+            provider.set_snapshot(initial_seed, winner_seed, 6, winner_steps[5]);
+            wait_for_generation(&run.signals, 1).await;
+            assert!(!run.signals.is_buffer_suspect());
+            assert_eq!(
+                run.guard.get_steps(ii(9, 10)).unwrap().0,
+                winner_steps[8..10]
+            );
+            let healed_guard = run.guard.clone();
+            run.stop();
+
+            let canonical_block = VDFLimiterInfo {
+                global_step_number: 10,
+                output: winner_steps[9],
+                prev_output: winner_steps[7],
+                seed: winner_seed,
+                steps: H256List(winner_steps[8..10].to_vec()),
+                last_step_checkpoints: winner_last_cps,
+                ..VDFLimiterInfo::default()
+            };
+            let pool = crate::build_verification_pool(&config.vdf);
+            vdf_steps_are_valid(
+                &pool,
+                &canonical_block,
+                &config.vdf,
+                &healed_guard,
+                Arc::clone(&cancel),
+            )
+            .expect("healed buffer must accept canonical winner block");
+            vdf_steps_are_valid(
+                &pool,
+                &canonical_block,
+                &config.vdf,
+                &poisoned_guard,
+                Arc::clone(&cancel),
+            )
+            .expect("poisoned buffer must also accept canonical winner block via recomputation");
+            let forged = VDFLimiterInfo {
+                seed: loser_seed,
+                ..canonical_block
+            };
+            assert!(
+                vdf_steps_are_valid(
+                    &pool,
+                    &forged,
+                    &config.vdf,
+                    &healed_guard,
+                    Arc::clone(&cancel)
+                )
+                .is_err(),
+                "block claiming loser reset seed with winner steps must be rejected"
+            );
+        }
+
+        // Shared rf=4 setup for scenarios 2–5.
+        let config = vdf_test_config(4, 25);
+        let raw_step_4 = H256::repeat_byte(0x44);
+        let tip_seed = H256::repeat_byte(0x11);
+        let tip_next_seed = H256::repeat_byte(0x22);
+        let prefix_1_to_4: Vec<(u64, H256)> = (1..=3)
+            .map(|s| (s, H256::from_low_u64_be(s)))
+            .chain(std::iter::once((4, raw_step_4)))
+            .collect();
+        let (under_seed, _) = compute_chain_steps(&config.vdf, 5, 8, raw_step_4, |_| tip_seed);
+        let (under_next, under_next_cps8) =
+            compute_chain_steps(&config.vdf, 5, 8, raw_step_4, |_| tip_next_seed);
+        assert_ne!(under_seed[3], under_next[3]);
+
+        // Scenario 2: boundary startup uses tip.seed for step 5, repairs before step 8 broadcast.
+        {
+            let provider = ControllableBlockProvider::new();
+            provider.set_snapshot(tip_seed, tip_next_seed, 4, raw_step_4);
+            let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (_tx, ff_rx) = mpsc::channel::<Traced<VdfStep>>(16);
+            let run = VdfLoopHandle::spawn(
+                &config,
+                4,
+                reset_applied_anchor_hash(4, 4, raw_step_4, tip_seed),
+                tip_next_seed,
+                ff_rx,
+                crate::reanchor_channel().1,
+                crate::vdf_utils::ReanchorSignals::new(),
+                RecordingMining(Arc::clone(&broadcasts)),
+                seeded_vdf_state(&config, &prefix_1_to_4, true),
+                provider,
+            );
+            run.guard
+                .wait_for_step(8, Arc::clone(&cancel), Duration::from_secs(5))
+                .await
+                .expect("loop must advance across step 8");
+            assert_eq!(run.guard.get_steps(ii(5, 8)).unwrap().0, under_next);
+            run.stop();
+
+            let recorded = broadcasts.lock().unwrap().clone();
+            assert_eq!(
+                recorded
+                    .iter()
+                    .find(|(s, _, _)| *s == 5)
+                    .map(|(_, h, _)| *h),
+                Some(under_seed[0]),
+                "step 5 must use tip.seed folded at startup without spurious re-fold"
+            );
+            let (_, step8_hash, step8_cps) = recorded
+                .iter()
+                .find(|(s, _, _)| *s == 8)
+                .expect("step 8 must be broadcast");
+            assert_eq!(*step8_hash, under_next[3]);
+            assert_eq!(*step8_cps, under_next_cps8);
+        }
+
+        // Scenario 3: stale fold at global_step == boundary re-folds in place (0 gen bump).
+        {
+            let provider = ControllableBlockProvider::new();
+            provider.set_snapshot(
+                H256::repeat_byte(0x01),
+                tip_next_seed,
+                2,
+                H256::from_low_u64_be(2),
+            );
+            let (run, _ff) = VdfLoopHandle::spawn_default(
+                &config,
+                4,
+                reset_applied_anchor_hash(4, 4, raw_step_4, tip_seed),
+                tip_seed,
+                seeded_vdf_state(&config, &prefix_1_to_4, true),
+                provider,
+            );
+            run.guard
+                .wait_for_step(5, Arc::clone(&cancel), Duration::from_secs(5))
+                .await
+                .expect("must compute step 5");
+            assert_eq!(run.guard.get_steps(ii(5, 5)).unwrap().0[0], under_next[0]);
+            assert_eq!(run.signals.generation(), 0);
+            run.stop();
+        }
+
+        // Scenario 4: competing FF reset_seed at shared raw boundary triggers in-place repair.
+        {
+            let provider = ControllableBlockProvider::new();
+            provider.set_snapshot(
+                H256::repeat_byte(0x01),
+                tip_next_seed,
+                2,
+                H256::from_low_u64_be(2),
+            );
+            let (run, ff_tx) = VdfLoopHandle::spawn_default(
+                &config,
+                4,
+                reset_applied_anchor_hash(4, 4, raw_step_4, tip_next_seed),
+                tip_next_seed,
+                seeded_vdf_state(&config, &prefix_1_to_4, true),
+                provider,
+            );
+            ff_tx
+                .send(Traced::new(VdfStep {
+                    step: under_seed[0],
+                    global_step_number: 5,
+                    prev_step: raw_step_4,
+                    reset_seed: Some(tip_seed),
+                    verified: true,
+                    generation: 0,
+                }))
+                .await
+                .unwrap();
+            wait_for_generation(&run.signals, 1).await;
+            assert_eq!(run.guard.get_steps(ii(5, 5)).unwrap().0[0], under_next[0]);
+            run.stop();
+        }
+
+        // Scenario 5: backward reorg onto boundary 4 repairs 5..=8 onto tip_next_seed.
+        {
+            let mut steps = prefix_1_to_4.clone();
+            steps.push((5, under_seed[0]));
+            steps.push((6, under_seed[1]));
+            let provider = ControllableBlockProvider::new();
+            provider.set_snapshot(tip_seed, tip_next_seed, 4, raw_step_4);
+            let (run, _ff) = VdfLoopHandle::spawn_default(
+                &config,
+                6,
+                under_seed[1],
+                tip_seed,
+                seeded_vdf_state(&config, &steps, true),
+                provider,
+            );
+            run.guard
+                .wait_for_step(8, cancel, Duration::from_secs(5))
+                .await
+                .expect("must advance through step 8");
+            assert_eq!(run.guard.get_steps(ii(5, 8)).unwrap().0, under_next);
+            run.stop();
+        }
+    }
+
+    /// When `2 * capacity <= reset_frequency`, a stalled boundary tip (`c_step = 10`,
+    /// `seed != next_seed`) ages out of the retained seed buffer before step `19`.
+    /// Free-run must pause and mark suspect at step 19 instead of hashing step 20 on
+    /// the stale `seed` lineage, and a canonical `ReanchorRequest` must heal it onto
+    /// `next_seed` so step 20 is broadcast on the right lineage.
+    #[tokio::test]
+    async fn stalled_boundary_tip_evicted_before_seed_switch_marks_suspect_and_heals() {
+        let config = vdf_test_config(10, 25);
+        let tip_seed = H256::repeat_byte(0x11);
+        let tip_next_seed = H256::repeat_byte(0x22);
+        let raw_step_10 = H256::repeat_byte(0xAA);
+        let (expected_under_next, _) =
+            compute_chain_steps(&config.vdf, 11, 20, raw_step_10, |_| tip_next_seed);
+
+        // `capacity = 4` -> `max_retained = 8 <= reset_frequency (10)`.
+        let vdf_state = Arc::new(std::sync::RwLock::new(crate::state::VdfState::new(
+            4,
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+        let canonical_window: Vec<H256> = (1..=9)
+            .map(H256::from_low_u64_be)
+            .chain(std::iter::once(raw_step_10))
+            .collect();
+        {
+            let mut g = vdf_state.write().unwrap();
+            for (i, h) in canonical_window.iter().enumerate() {
+                let step = (i + 1) as u64;
+                g.set_canonical_step(step);
+                g.store_step(Seed(*h), step);
+            }
+        }
+        enable_mining(&vdf_state);
+
+        let mut tip = IrysBlockHeader::new_mock_header();
+        tip.vdf_limiter_info.global_step_number = 10;
+        tip.vdf_limiter_info.output = raw_step_10;
+        tip.vdf_limiter_info.seed = tip_seed;
+        tip.vdf_limiter_info.next_seed = tip_next_seed;
+        tip.vdf_limiter_info.steps = H256List(vec![raw_step_10]);
+
+        let (_ff_tx, ff_rx, signals) = crate::vdf_utils::fast_forward_channel();
+        let (reanchor_tx, reanchor_rx) = crate::vdf_utils::reanchor_channel();
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run = VdfLoopHandle::spawn(
+            &config,
+            10,
+            reset_applied_anchor_hash(10, 10, raw_step_10, tip_seed),
+            tip_next_seed,
+            ff_rx,
+            reanchor_rx,
+            signals,
+            RecordingMining(Arc::clone(&broadcasts)),
+            vdf_state,
+            MockBlockProvider(tip),
         );
 
-        let accepted = vdf_steps_are_valid(
-            &pool,
-            &canonical_block,
-            &config.vdf,
-            &clean_guard,
-            Arc::new(AtomicU8::new(CancelEnum::Continue as u8)),
-        );
+        tokio::time::timeout(Duration::from_secs(5), run.signals.wait_for_suspect(None))
+            .await
+            .expect("evicted stalled boundary tip must mark buffer suspect before step 20");
+        assert_eq!(run.guard.current_step(), 19);
         assert!(
-            accepted.is_ok(),
-            "clean buffer (gate held until the seed was confirmed) must ACCEPT the canonical block: {accepted:?}"
+            broadcasts.lock().unwrap().iter().all(|(s, _, _)| *s < 20),
+            "step 20 must never be broadcast before re-anchoring onto tip.next_seed"
+        );
+
+        assert!(reanchor_tx.try_send(crate::vdf_utils::ReanchorRequest {
+            canonical_seeds: canonical_window.iter().copied().map(Seed).collect(),
+            c_step: 10,
+            seed: tip_seed,
+            next_seed: tip_next_seed,
+        }));
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        run.guard
+            .wait_for_step(20, cancel, Duration::from_secs(5))
+            .await
+            .expect("re-anchored loop must advance and broadcast step 20");
+        run.stop();
+
+        assert_eq!(
+            broadcasts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(s, _, _)| *s == 20)
+                .map(|(_, h, _)| *h),
+            Some(*expected_under_next.last().unwrap()),
+            "step 20 broadcast must match tip.next_seed lineage after re-anchor"
         );
     }
 
-    mod apply_reanchor_tests {
-        use super::super::{ReanchorOutcome, apply_reanchor, process_reset};
-        use crate::state::{AtomicVdfState, VdfState};
-        use crate::vdf_utils::ReanchorRequest;
-        use crate::{apply_reset_seed, step_number_to_salt_number, vdf_sha};
-        use irys_types::{Config, H256, NodeConfig, U256, VdfConfig, block_production::Seed};
-        use nodit::interval::ii;
-        use std::collections::VecDeque;
-        use std::sync::Arc;
-        use std::sync::RwLock;
-        use std::sync::atomic::AtomicBool;
-        use tokio_util::sync::CancellationToken;
+    /// Multi-batch fast-forward of a canonical child spanning `c_step + rf` from
+    /// a boundary-ending tip (`seed != next_seed`): Batch 0 stamps `tip.next_seed`
+    /// at `c_step`, `run_vdf` preserves that fold without rewriting Batch 0 or
+    /// broadcasting short-child step 7, and Batch 1 advances step 8 while paused.
+    #[tokio::test]
+    async fn multi_batch_ff_of_boundary_spanning_child_does_not_spuriously_rewrite() {
+        let config = vdf_test_config(4, 4);
+        let tip_seed = H256::repeat_byte(0x11);
+        let tip_next_seed = H256::repeat_byte(0x22);
+        let raw_step_4 = H256::repeat_byte(0x44);
+        let (child_steps, _) =
+            compute_chain_steps(&config.vdf, 5, 8, raw_step_4, |_| tip_next_seed);
 
-        /// Canonical seed values for steps `[1, live]`, derived exactly as
-        /// `run_vdf`: `salt(step-1)` -> `vdf_sha` -> keep the pre-reset value ->
-        /// `process_reset(step, .., next_seed)` seeds the next step. Index `i` is
-        /// step `i + 1`.
-        fn canonical_step_values(
-            config: &VdfConfig,
-            initial_seed: H256,
-            next_seed: H256,
-            live: u64,
-        ) -> Vec<H256> {
-            let reset_frequency = config.reset_frequency as u64;
-            let mut checkpoints = vec![H256::default(); config.num_checkpoints_in_vdf_step];
-            let mut running = initial_seed;
-            let mut values = Vec::with_capacity(live as usize);
-            for step in 1..=live {
-                let salt = U256::from(step_number_to_salt_number(config, step - 1));
-                let mut step_seed = running;
-                vdf_sha(
-                    salt,
-                    &mut step_seed,
-                    config.num_checkpoints_in_vdf_step,
-                    config.num_iterations_per_checkpoint(),
-                    &mut checkpoints,
-                );
-                values.push(step_seed);
-                running = process_reset(step, step_seed, reset_frequency, next_seed);
-            }
-            values
-        }
+        let steps_1_to_4: Vec<(u64, H256)> = (1..=3)
+            .map(|s| (s, H256::from_low_u64_be(s)))
+            .chain(std::iter::once((4, raw_step_4)))
+            .collect();
+        let vdf_state = seeded_vdf_state(&config, &steps_1_to_4, true);
 
-        /// `apply_reanchor` must overwrite the poisoned buffer with canonical
-        /// seeds over `[1, live]` — the request's `[1, c_step]` window plus the
-        /// locally recomputed free-running tail `(c_step, live]` — while leaving
-        /// the step counter forward at `live`. Cases span a tail that crosses a
-        /// reset boundary (the seed-fold path that would silently re-poison on the
-        /// wrong seed), a tail landing on a boundary, and no tail at all.
-        #[rstest::rstest]
-        #[case::tail_crosses_boundary(8, 12)]
-        #[case::tail_lands_on_boundary(8, 10)]
-        #[case::no_tail(8, 8)]
-        fn heals_buffer_and_keeps_counter(#[case] c_step: u64, #[case] live_step: u64) {
-            let mut node_config = NodeConfig::testing();
-            node_config.consensus.get_mut().vdf.reset_frequency = 5;
-            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-            let config = Config::new_with_random_peer_id(node_config);
-            let vdf = &config.vdf;
-
-            let initial_seed = H256::repeat_byte(0x11);
-            let next_seed = H256::repeat_byte(0x22);
-            let canonical = canonical_step_values(vdf, initial_seed, next_seed, live_step);
-
-            // Poisoned buffer: counter parked at live_step, values a distinct
-            // sentinel so a failure to overwrite would be caught.
-            let capacity = 1_000_usize;
-            let mut state = VdfState::new(capacity, live_step, Arc::new(AtomicBool::new(false)));
-            state.seeds = vec![Seed(H256::repeat_byte(0xEE)); live_step as usize].into();
-            let vdf_state: AtomicVdfState = Arc::new(RwLock::new(state));
-
-            // The request carries only the canonical window [1, c_step]; the VDF
-            // thread recomputes the tail itself.
-            let canonical_seeds: VecDeque<Seed> = canonical[..c_step as usize]
-                .iter()
-                .map(|h| Seed(*h))
-                .collect();
-            let request = ReanchorRequest {
-                canonical_seeds,
-                c_step,
-                // c_step = 8 is off-boundary (rf = 5), so the tip `seed` must be
-                // ignored: a distinct sentinel proves no fold consumes it.
-                seed: H256::repeat_byte(0x33),
-                next_seed,
-            };
-
-            let mut checkpoints = vec![H256::default(); vdf.num_checkpoints_in_vdf_step];
-            let ReanchorOutcome::Healed {
-                new_hash,
-                new_next_seed,
-            } = apply_reanchor(
-                request,
-                vdf,
-                &vdf_state,
-                live_step,
-                &mut checkpoints,
-                &CancellationToken::new(),
+        let provider = ControllableBlockProvider::new();
+        provider.set_snapshot(tip_seed, tip_next_seed, 4, raw_step_4);
+        let (ff_tx, ff_rx, signals) = crate::fast_forward_channel();
+        let gen0 = ff_tx.current_generation();
+        ff_tx
+            .send_batch(
+                5,
+                raw_step_4,
+                &child_steps[..2],
+                Some((tip_next_seed, 4)),
+                true,
+                Duration::from_secs(1),
+                gen0,
             )
-            else {
-                panic!("a boundary-free re-anchor must heal, not skip");
-            };
+            .await
+            .expect("batch 0 send");
 
-            let guard = vdf_state.read().unwrap();
-            assert_eq!(
-                guard.current_step(),
-                live_step,
-                "the step counter must stay forward at live_step"
-            );
-            let stored = guard
-                .get_steps(ii(1, live_step))
-                .expect("buffer must cover [1, live]");
-            assert_eq!(
-                stored.0, canonical,
-                "the healed buffer must equal canonical over [1, live]"
-            );
-
-            // The returned locals must seed step live+1 exactly as the loop would.
-            assert_eq!(
-                new_next_seed, next_seed,
-                "must adopt the canonical reset seed"
-            );
-            let expected_running = process_reset(
-                live_step,
-                canonical[(live_step - 1) as usize],
-                vdf.reset_frequency as u64,
-                next_seed,
-            );
-            assert_eq!(
-                new_hash, expected_running,
-                "the running hash must be the post-reset seed feeding step live+1"
-            );
+        struct PauseAfterStep6Provider {
+            inner: ControllableBlockProvider,
+            mining_flag: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl BlockProvider for PauseAfterStep6Provider {
+            fn canonical_vdf_snapshot(&self, step_number: u64) -> Option<CanonicalVdfSnapshot> {
+                if step_number >= 6 {
+                    self.mining_flag
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.inner.canonical_vdf_snapshot(step_number)
+            }
         }
 
-        /// When the canonical tip `c_step` sits exactly on a reset boundary, the
-        /// fold at `c_step` (feeding `c_step + 1`) must use the request's `seed`
-        /// — the tip's own `seed`, which the first post-tip block carries per
-        /// `calculate_seeds` — NOT the `next_seed`. Distinct sentinel values for
-        /// the two seeds pin the schedule: folding the wrong one would produce a
-        /// different tail and fail the buffer equality below.
-        #[test]
-        fn heals_when_tip_sits_on_reset_boundary_folding_tip_seed() {
-            let mut node_config = NodeConfig::testing();
-            node_config.consensus.get_mut().vdf.reset_frequency = 5;
-            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-            let config = Config::new_with_random_peer_id(node_config);
-            let vdf = &config.vdf;
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mining_flag = vdf_state.read().unwrap().mining_flag();
+        let run = VdfLoopHandle::spawn(
+            &config,
+            4,
+            reset_applied_anchor_hash(4, 4, raw_step_4, tip_seed),
+            tip_next_seed,
+            ff_rx,
+            crate::reanchor_channel().1,
+            signals,
+            RecordingMining(Arc::clone(&broadcasts)),
+            vdf_state,
+            PauseAfterStep6Provider {
+                inner: provider,
+                mining_flag,
+            },
+        );
 
-            // c_step = 10 is a multiple of reset_frequency 5; live = 12 keeps the
-            // tail short of the second post-tip boundary (20), so it must heal.
-            let c_step = 10_u64;
-            let live_step = 12_u64;
-            let seed = H256::repeat_byte(0x44);
-            let next_seed = H256::repeat_byte(0x22);
+        let cancel = Arc::new(AtomicU8::new(CancelEnum::Continue as u8));
+        run.guard
+            .wait_for_step(7, Arc::clone(&cancel), Duration::from_secs(5))
+            .await
+            .expect("batch 0 + suppressed step 7 must advance");
+        assert_eq!(run.guard.current_step(), 7);
+        assert_eq!(run.signals.generation(), 0);
+        assert_eq!(run.guard.get_steps(ii(5, 6)).unwrap().0, child_steps[..2]);
+        assert!(
+            !broadcasts.lock().unwrap().iter().any(|(s, _, _)| *s == 7),
+            "short-child step 7 on preserved tip.next_seed fold must not be broadcast"
+        );
 
-            let capacity = 1_000_usize;
-            let mut state = VdfState::new(capacity, live_step, Arc::new(AtomicBool::new(false)));
-            state.seeds = vec![Seed(H256::repeat_byte(0xEE)); live_step as usize].into();
-            let vdf_state: AtomicVdfState = Arc::new(RwLock::new(state));
+        ff_tx
+            .send_batch(
+                7,
+                child_steps[1],
+                &child_steps[2..],
+                Some((tip_next_seed, 4)),
+                true,
+                Duration::from_secs(1),
+                gen0,
+            )
+            .await
+            .expect("batch 1 must not abort with VdfReanchorGenerationChanged");
+        run.guard
+            .wait_for_step(8, cancel, Duration::from_secs(5))
+            .await
+            .expect("batch 1 must advance to step 8");
+        assert_eq!(run.guard.get_steps(ii(5, 8)).unwrap().0, child_steps);
+        assert_eq!(run.signals.generation(), 0);
+        run.stop();
+    }
 
-            let window: Vec<H256> = (1..=c_step).map(H256::from_low_u64_be).collect();
-            let tip_seed = *window.last().expect("non-empty window");
-            let request = ReanchorRequest {
-                canonical_seeds: window.iter().copied().map(Seed).collect(),
+    /// Direct `heal_tail(TailHeal::from_reanchor_request(...))` scenarios:
+    /// off-boundary tails (crossing, landing, no-tail), on-boundary tip folding
+    /// `tip.seed`, multi-boundary tails draining stale FF steps, long free-run
+    /// tails capped at `2 * capacity`, shutdown abort leaving buffer untouched,
+    /// and `c_step > live_step` advancing `global_step` monotonically.
+    #[test]
+    fn heal_tail_reanchor_scenarios() {
+        let config = vdf_test_config(5, 25);
+        let vdf = &config.vdf;
+        let rf = vdf.reset_frequency as u64;
+        let seed = H256::repeat_byte(0x44);
+        let next_seed = H256::repeat_byte(0x22);
+        let poison = Seed(H256::repeat_byte(0xEE));
+        let mut checkpoints = vec![H256::default(); vdf.num_checkpoints_in_vdf_step];
+
+        let mut run_heal = |c_step: u64,
+                            live_step: u64,
+                            capacity: usize,
+                            queue_stale_ff: bool,
+                            cancel: bool|
+         -> (HealResult, AtomicVdfState, Vec<H256>, H256, bool) {
+            let mut state = crate::state::VdfState::new(
+                capacity,
+                live_step,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            state.seeds = vec![poison.clone(); live_step as usize].into();
+            let vdf_state: AtomicVdfState = Arc::new(std::sync::RwLock::new(state));
+            let canonical_window: Vec<H256> = (1..=c_step).map(H256::from_low_u64_be).collect();
+            let req = crate::vdf_utils::ReanchorRequest {
+                canonical_seeds: canonical_window.iter().copied().map(Seed).collect(),
                 c_step,
                 seed,
                 next_seed,
             };
-
-            let mut checkpoints = vec![H256::default(); vdf.num_checkpoints_in_vdf_step];
-            let ReanchorOutcome::Healed {
-                new_hash,
-                new_next_seed,
-            } = apply_reanchor(
-                request,
-                vdf,
-                &vdf_state,
-                live_step,
-                &mut checkpoints,
-                &CancellationToken::new(),
-            )
-            else {
-                panic!("a boundary tip with a one-boundary tail must heal, not skip");
-            };
-
-            // Expected tail, folding the tip `seed` at the boundary c_step and
-            // nothing thereafter (11 and 12 are off-boundary).
-            let mut expected = window;
-            let mut running = apply_reset_seed(tip_seed, seed);
-            for step in (c_step + 1)..=live_step {
-                let salt = U256::from(step_number_to_salt_number(vdf, step - 1));
-                let mut step_seed = running;
-                vdf_sha(
-                    salt,
-                    &mut step_seed,
-                    vdf.num_checkpoints_in_vdf_step,
-                    vdf.num_iterations_per_checkpoint(),
-                    &mut checkpoints,
-                );
-                expected.push(step_seed);
-                running = process_reset(step, step_seed, vdf.reset_frequency as u64, next_seed);
+            let (ff_tx, mut ff_rx) = mpsc::channel(16);
+            if queue_stale_ff {
+                for (i, step) in [(1_u8, live_step), (2, live_step + 1)] {
+                    ff_tx
+                        .try_send(Traced::new(VdfStep {
+                            step: H256::repeat_byte(i),
+                            global_step_number: step,
+                            prev_step: H256::zero(),
+                            reset_seed: None,
+                            verified: true,
+                            generation: 0,
+                        }))
+                        .unwrap();
+                }
             }
-
-            let guard = vdf_state.read().unwrap();
-            assert_eq!(guard.current_step(), live_step, "counter stays forward");
-            let stored = guard
-                .get_steps(ii(1, live_step))
-                .expect("buffer must cover [1, live]");
-            assert_eq!(
-                stored.0, expected,
-                "the healed tail must fold the tip `seed` at the boundary c_step"
-            );
-            assert_eq!(new_hash, running, "running hash must seed step live+1");
-            assert_eq!(new_next_seed, next_seed);
-        }
-
-        /// A tail that reaches the SECOND reset boundary past the canonical tip
-        /// must skip: that boundary's rotation block lies strictly past the tip,
-        /// so no canonical block has pinned its fold seed yet. Covers both an
-        /// off-boundary and an on-boundary tip. The buffer stays untouched (the
-        /// gate re-sends with a fresher tip on the next canonical advance).
-        #[rstest::rstest]
-        #[case::off_boundary_tip(8, 15)]
-        #[case::on_boundary_tip(10, 20)]
-        fn skips_when_tail_would_cross_second_boundary(
-            #[case] c_step: u64,
-            #[case] live_step: u64,
-        ) {
-            let mut node_config = NodeConfig::testing();
-            node_config.consensus.get_mut().vdf.reset_frequency = 5;
-            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-            let config = Config::new_with_random_peer_id(node_config);
-            let vdf = &config.vdf;
-
-            let capacity = 1_000_usize;
-            let poison = Seed(H256::repeat_byte(0xEE));
-            let mut state = VdfState::new(capacity, live_step, Arc::new(AtomicBool::new(false)));
-            state.seeds = vec![poison.clone(); live_step as usize].into();
-            let vdf_state: AtomicVdfState = Arc::new(RwLock::new(state));
-
-            let request = ReanchorRequest {
-                canonical_seeds: (1..=c_step)
-                    .map(|i| Seed(H256::from_low_u64_be(i)))
-                    .collect(),
-                c_step,
-                seed: H256::repeat_byte(0x44),
-                next_seed: H256::repeat_byte(0x22),
-            };
-
-            let mut checkpoints = vec![H256::default(); vdf.num_checkpoints_in_vdf_step];
-            let outcome = apply_reanchor(
-                request,
+            let tok = CancellationToken::new();
+            if cancel {
+                tok.cancel();
+            }
+            let outcome = heal_tail(
+                TailHeal::from_reanchor_request(req, live_step),
                 vdf,
                 &vdf_state,
-                live_step,
                 &mut checkpoints,
-                &CancellationToken::new(),
+                &tok,
+                &mut ff_rx,
             );
-            assert!(
-                matches!(outcome, ReanchorOutcome::Skipped),
-                "a tail crossing a second, unpinned boundary must skip the re-anchor"
-            );
+            let ff_empty = ff_rx.try_recv().is_err();
 
-            let guard = vdf_state.read().unwrap();
-            assert!(
-                guard.seeds.iter().all(|s| *s == poison),
-                "the buffer must be untouched on a skip"
-            );
+            // Independently derive expected window + post-step running hash.
+            let target = live_step.max(c_step);
+            let fold_target = target.saturating_add(1);
+            let mut expected = canonical_window;
+            if target > c_step {
+                let (tail, _) =
+                    compute_chain_steps(vdf, c_step + 1, target, *expected.last().unwrap(), |b| {
+                        crate::tip_child_reset_seed(c_step, seed, next_seed, b, fold_target, rf)
+                    });
+                expected.extend(tail);
+            }
+            let expected_hash = if target.is_multiple_of(rf) {
+                let fold =
+                    crate::tip_child_reset_seed(c_step, seed, next_seed, target, fold_target, rf);
+                apply_reset_seed(*expected.last().unwrap(), fold)
+            } else {
+                *expected.last().unwrap()
+            };
+            (outcome, vdf_state, expected, expected_hash, ff_empty)
+        };
+
+        // 1. Off-boundary, on-boundary, multi-boundary, switch-edge, and c_step > live_step cases.
+        for (c_step, live_step, queue_ff) in [
+            (8, 12, false),  // tail crosses boundary
+            (8, 10, false),  // tail lands on boundary
+            (8, 8, false),   // no tail
+            (10, 12, false), // on-boundary tip folds tip.seed
+            (8, 17, true),   // multi-boundary off-boundary tip + FF drain
+            (10, 22, true),  // multi-boundary on-boundary tip + FF drain
+            (10, 14, true),  // on-boundary tip at switch edge + FF drain
+            (12, 8, false),  // c_step > live_step advances counter monotonically
+        ] {
+            let (outcome, vdf_state, expected, expected_hash, ff_empty) =
+                run_heal(c_step, live_step, 1_000, queue_ff, false);
+            let target = live_step.max(c_step);
+            let HealResult::Healed(new_step, new_hash, _) = outcome else {
+                panic!("case ({c_step}, {live_step}) must heal");
+            };
+            assert_eq!(new_step, target);
+            assert_eq!(new_hash, expected_hash);
+            assert!(ff_empty, "stale FF steps must be drained");
+            let g = vdf_state.read().unwrap();
+            assert_eq!(g.current_step(), target);
+            assert_eq!(g.get_steps(ii(1, target)).unwrap().0, expected);
         }
 
-        /// The sequential tail recompute (~1 s/step in production) honours the
-        /// shutdown token: a cancellation aborts to `Skipped` BEFORE the buffer
-        /// write, so shutdown stays prompt and the state is untouched — the
-        /// suspect flag remains set for the gate's retry if the node survives.
-        #[test]
-        fn shutdown_mid_recompute_skips_and_leaves_buffer_untouched() {
-            let mut node_config = NodeConfig::testing();
-            node_config.consensus.get_mut().vdf.reset_frequency = 5;
-            node_config.consensus.get_mut().vdf.sha_1s_difficulty = 1;
-            let config = Config::new_with_random_peer_id(node_config);
-            let vdf = &config.vdf;
-
-            let (c_step, live_step) = (8_u64, 9_u64); // one tail step to recompute
-            let capacity = 1_000_usize;
-            let poison = Seed(H256::repeat_byte(0xEE));
-            let mut state = VdfState::new(capacity, live_step, Arc::new(AtomicBool::new(false)));
-            state.seeds = vec![poison.clone(); live_step as usize].into();
-            let vdf_state: AtomicVdfState = Arc::new(RwLock::new(state));
-
-            let request = ReanchorRequest {
-                canonical_seeds: (1..=c_step)
-                    .map(|i| Seed(H256::from_low_u64_be(i)))
-                    .collect(),
-                c_step,
-                seed: H256::repeat_byte(0x44),
-                next_seed: H256::repeat_byte(0x22),
+        // 2. Long free-run tail beyond capacity stays capped at `2 * capacity`.
+        {
+            let (outcome, vdf_state, expected, expected_hash, _) = run_heal(4, 12, 4, false, false);
+            let HealResult::Healed(_, new_hash, _) = outcome else {
+                panic!("long free-run tail must heal");
             };
+            assert_eq!(new_hash, expected_hash);
+            let g = vdf_state.read().unwrap();
+            assert_eq!(g.seeds.len(), 8);
+            assert_eq!(g.get_steps(ii(5, 12)).unwrap().0, expected[4..]);
+        }
 
-            let cancelled = CancellationToken::new();
-            cancelled.cancel();
-            let mut checkpoints = vec![H256::default(); vdf.num_checkpoints_in_vdf_step];
-            let outcome = apply_reanchor(
-                request,
-                vdf,
-                &vdf_state,
-                live_step,
-                &mut checkpoints,
-                &cancelled,
-            );
-            assert!(
-                matches!(outcome, ReanchorOutcome::Skipped),
-                "a shutdown mid-recompute must skip the re-anchor"
-            );
-
-            let guard = vdf_state.read().unwrap();
-            assert_eq!(
-                guard.current_step(),
-                live_step,
-                "the step counter must be untouched on a shutdown abort"
-            );
-            assert!(
-                guard.seeds.iter().all(|s| *s == poison),
-                "the buffer must be untouched on a shutdown abort"
-            );
+        // 3. Shutdown mid-recompute skips and leaves buffer untouched.
+        {
+            let (outcome, vdf_state, _, _, _) = run_heal(8, 9, 1_000, false, true);
+            assert!(matches!(outcome, HealResult::Skipped));
+            let g = vdf_state.read().unwrap();
+            assert_eq!(g.current_step(), 9);
+            assert!(g.seeds.iter().all(|s| *s == poison));
         }
     }
 
-    /// Regression for finding #5: a VDF anchor hash read back from the (raw) step buffer must have
-    /// its OWN reset boundary folded in before it seeds the loop. The buffer stores raw step values
-    /// (the reset fold is applied to the carried hash only AFTER a step is stored), so an anchor
-    /// hash from `get_last_step_and_seed` is unfolded. When the anchor step is a reset boundary,
-    /// `reset_applied_anchor_hash` folds boundary K's seed (the anchoring block's own `seed`); the
-    /// first forward step (K+1) then matches the canonical lineage. Skipping the fold (the #5 bug)
-    /// mis-steps the first range.
+    /// Anchoring on a reset boundary must fold its seed before seeding the loop (finding #5).
     #[test]
     fn anchor_hash_folds_its_own_reset_boundary_before_seeding_the_loop() {
-        let mut node_config = NodeConfig::testing();
-        node_config.consensus.get_mut().vdf.reset_frequency = 4;
-        let config = Config::new_with_random_peer_id(node_config);
-        let reset_frequency = config.vdf.reset_frequency as u64;
-
-        let raw_anchor = H256::repeat_byte(0xA1); // buffer's raw step-8 value
-        let boundary_seed = H256::repeat_byte(0xB2); // boundary 8's seed (the anchoring block's `seed`)
-
-        // Anchor exactly on boundary 8: the raw hash must be folded with the boundary seed.
-        let folded = reset_applied_anchor_hash(reset_frequency, 8, raw_anchor, boundary_seed);
+        let config = vdf_test_config(4, 25);
+        let (raw_anchor, boundary_seed) = (H256::repeat_byte(0xA1), H256::repeat_byte(0xB2));
+        let folded = reset_applied_anchor_hash(4, 8, raw_anchor, boundary_seed);
+        assert_eq!(folded, apply_reset_seed(raw_anchor, boundary_seed));
+        assert_ne!(folded, raw_anchor);
         assert_eq!(
-            folded,
-            apply_reset_seed(raw_anchor, boundary_seed),
-            "anchoring on a reset boundary must fold the boundary seed into the hash"
-        );
-        assert_ne!(
-            folded, raw_anchor,
-            "the fold must change the hash on a boundary"
+            reset_applied_anchor_hash(4, 9, raw_anchor, boundary_seed),
+            raw_anchor
         );
 
-        // Anchor off a boundary (step 9): the hash is used as-is.
-        assert_eq!(
-            reset_applied_anchor_hash(reset_frequency, 9, raw_anchor, boundary_seed),
-            raw_anchor,
-            "anchoring off a boundary must leave the hash untouched"
-        );
-
-        // The fold is load-bearing: the next VDF step computed from the folded vs raw anchor differs,
-        // so skipping it diverges step K+1 from the canonical lineage.
         let salt = U256::from(step_number_to_salt_number(&config.vdf, 8));
-        let mut checkpoints = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
-        let mut next_from_folded = folded;
+        let mut cps = vec![H256::default(); config.vdf.num_checkpoints_in_vdf_step];
+        let (mut from_folded, mut from_raw) = (folded, raw_anchor);
         vdf_sha(
             salt,
-            &mut next_from_folded,
-            config.vdf.num_checkpoints_in_vdf_step,
+            &mut from_folded,
+            cps.len(),
             config.vdf.num_iterations_per_checkpoint(),
-            &mut checkpoints,
+            &mut cps,
         );
-        let mut next_from_raw = raw_anchor;
         vdf_sha(
             salt,
-            &mut next_from_raw,
-            config.vdf.num_checkpoints_in_vdf_step,
+            &mut from_raw,
+            cps.len(),
             config.vdf.num_iterations_per_checkpoint(),
-            &mut checkpoints,
+            &mut cps,
         );
-        assert_ne!(
-            next_from_folded, next_from_raw,
-            "folding boundary K's seed changes step K+1 — skipping it (finding #5) mis-steps the loop"
-        );
+        assert_ne!(from_folded, from_raw);
     }
 
     mod process_reset_props {

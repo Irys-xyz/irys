@@ -250,6 +250,32 @@ pub fn run_recorded(cmd: Cmd<'_>, invocation: &str) -> eyre::Result<()> {
     result
 }
 
+/// This workspace's root: the nearest ancestor directory (the start included) that holds a
+/// `Cargo.lock`.
+///
+/// The search starts at `CARGO_MANIFEST_DIR` when set (`cargo xtask` and `cargo test` set it),
+/// else at the current directory, so the xtask binary also works when run directly. Both are read
+/// at run time, not with `env!`, which would compile the checkout path into xtask so the build
+/// cache could not share it across worktrees.
+pub fn workspace_root() -> PathBuf {
+    let start = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .expect("current directory is readable when CARGO_MANIFEST_DIR is unset")
+        });
+    start
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no Cargo.lock in {} or any parent directory: run xtask inside the workspace",
+                start.display()
+            )
+        })
+        .to_path_buf()
+}
+
 /// This workspace's target dir, as cargo resolves it.
 pub fn target_dir() -> eyre::Result<PathBuf> {
     Ok(MetadataCommand::new()

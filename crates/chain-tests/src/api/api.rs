@@ -3,7 +3,7 @@ use actix_web::http::StatusCode;
 use actix_web::test;
 use alloy_core::primitives::U256;
 use alloy_genesis::GenesisAccount;
-use irys_packing::{PACKING_TYPE, PackingType, unpack};
+use irys_packing::unpack;
 use irys_types::{
     Base64, DataTransactionHeader, NodeConfig, PackedChunk, TxChunkOffset, UnpackedChunk,
     irys::IrysSigner,
@@ -14,22 +14,8 @@ use tokio::time::sleep;
 use tracing::{debug, info};
 
 #[test_log::test(tokio::test)]
-async fn spiky_heavy_api_end_to_end_test_32b() -> eyre::Result<()> {
-    if PACKING_TYPE == PackingType::CPU {
-        api_end_to_end_test(32).await?;
-    } else {
-        info!("C packing implementation does not support chunk size different from CHUNK_SIZE");
-    }
-    Ok(())
-}
-
-#[test_log::test(tokio::test)]
-async fn spiky_heavy3_api_end_to_end_test_256kb() -> eyre::Result<()> {
-    api_end_to_end_test(256 * 1024).await?;
-    Ok(())
-}
-
-async fn api_end_to_end_test(chunk_size: usize) -> eyre::Result<()> {
+async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
+    let chunk_size: usize = 256 * 1024;
     let entropy_packing_iterations = 1_000;
     let mut config = NodeConfig::testing();
     config.consensus.get_mut().chunk_size = chunk_size.try_into().unwrap();

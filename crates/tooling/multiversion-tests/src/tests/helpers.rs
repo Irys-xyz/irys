@@ -71,12 +71,7 @@ const NODE_IDENTITIES: &[(&str, &str)] = &[
 ];
 
 pub(super) fn repo_root() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .ancestors()
-        .nth(3)
-        .expect("multiversion-tests should be at crates/tooling/multiversion-tests")
-        .to_path_buf()
+    irys_testing_utils::workspace_root()
 }
 
 pub(super) fn genesis_spec(name: &str, binary: &ResolvedBinary, peers: Vec<String>) -> NodeSpec {

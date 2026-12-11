@@ -11,7 +11,7 @@
 use crate::{
     AdjustmentStats, ConsensusConfig, DifficultyAdjustmentConfig, IrysBlockHeader, U256,
     UnixTimestamp, UnixTimestampMs, calculate_difficulty,
-    hardfork_config::Fission,
+    hardfork_config::{Activation, Fission},
     next_cumulative_diff,
     partition_resize::{PartitionGeometry, PartitionResizeState},
 };
@@ -57,6 +57,11 @@ impl EpochConsensusContext {
     /// Partition-resize activation on this branch, once activated.
     pub fn resize(&self) -> Option<PartitionResizeState> {
         self.resize
+    }
+
+    /// Branch-local Fission activation state for children of this epoch snapshot.
+    pub fn fission(&self) -> Activation<Fission> {
+        self.resize.map(|state| state.params).into()
     }
 
     /// Whether the Fission fork is configured at all (activated on

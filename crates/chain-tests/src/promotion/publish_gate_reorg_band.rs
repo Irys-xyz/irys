@@ -104,8 +104,8 @@ async fn make_publish_candidate(
     Ok(txid)
 }
 
-/// Producer-side sibling of the validator pin
-/// `test_prevalidation_ignores_content_verified_row_inside_walk_window`.
+/// Producer-side sibling of the validator pin in
+/// `prevalidation_data_txs_canonical_db_fallback` (`block_validation.rs`).
 ///
 /// The producer's publish prior-Submit gate consults the content-verified
 /// canonical Submit index only for FINALIZED heights — capped at

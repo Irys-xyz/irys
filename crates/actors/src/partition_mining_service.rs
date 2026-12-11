@@ -353,7 +353,7 @@ impl PartitionMiningServiceInner {
 
     /// React to an in-place VDF re-anchor after a deep reorg. The seed buffer's
     /// VALUES were rewritten to canonical while the step numbers stayed the same
-    /// (see `VdfState::reanchor_seeds`), so the recall-range rotation cached in
+    /// (see `VdfState::reanchor_seeds_to`), so the recall-range rotation cached in
     /// `self.ranges` is now derived from poisoned seeds. Because the step numbers
     /// remain consecutive, `get_recall_range`'s gap-driven reconstruction never
     /// fires on its own — so reset the rotation to a fresh state here, forcing the
@@ -1321,10 +1321,12 @@ mod tests {
         // The VDF thread re-anchors the buffer in place (steps 1..=3 rewritten onto
         // canonical seeds) and then broadcasts `Reanchored`.
         let corrected: Vec<H256> = (1..=3_u8).map(|n| H256::repeat_byte(0xB0 + n)).collect();
-        vdf_state
-            .write()
-            .unwrap()
-            .reanchor_seeds(corrected.iter().copied().map(Seed).collect());
+        vdf_state.write().unwrap().reanchor_seeds_to(
+            corrected.iter().copied().map(Seed).collect(),
+            3,
+            3,
+            true,
+        );
 
         inner.handle_reanchored();
         assert_eq!(

@@ -13,11 +13,11 @@ use std::time::Duration;
 use tracing::debug;
 
 #[test_log::test(tokio::test)]
-async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> {
+async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
     let chunk_size = 32; // 32 byte chunks
     config.consensus.get_mut().chunk_size = chunk_size;
-    config.consensus.get_mut().num_chunks_in_partition = 10;
+    config.consensus.get_mut().num_chunks_in_partition = 20;
     config.consensus.get_mut().num_chunks_in_recall_range = 2;
     config.consensus.get_mut().num_partitions_per_slot = irys_types::ReplicaCount::new(1);
     config.storage.num_writes_before_sync = 1;
@@ -55,10 +55,11 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
 
     let app = node.start_public_api().await;
 
-    // Create a bunch of TX chunks
+    // Create a bunch of TX chunks (3 txs in Phase 1: tx[0] & tx[2] complete, tx[1] missing last chunk)
     let data_chunks = [
         vec![[10; 32], [20; 32], [30; 32]],
         vec![[40; 32], [50; 32], [50; 32]],
+        vec![[70; 32], [80; 32], [90; 32]],
     ];
 
     // Create a bunch of signed TX from the chunks
@@ -92,10 +93,8 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
         println!("tx[{}] {}", i, tx.header.id);
         txs.push(tx);
     }
-    // submit tx 1 & 2
-    // upload their chunks, make sure 1 is promoted (and 2 is not, due to a missing chunk)
 
-    // Post the 2 transactions & initialize some state to track their confirmation
+    // Post the 3 transactions & initialize state to track their confirmation
     let mut unconfirmed_tx: Vec<DataTransactionHeader> = Vec::new();
     for tx in txs.iter() {
         let header = &tx.header;
@@ -121,6 +120,19 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
     // ==============================
     // Post Tx chunks out of order
     // ------------------------------
+    let tx_index = 2;
+
+    // Last Tx, last chunk
+    let chunk_index = 2;
+    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
+
+    // Last Tx, middle chunk
+    let chunk_index = 1;
+    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
+
+    // Last Tx, first chunk
+    let chunk_index = 0;
+    post_chunk(&app, &txs[tx_index], chunk_index, &data_chunks[tx_index]).await;
 
     let tx_index = 1;
 
@@ -153,9 +165,8 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
     // ==============================
     // Verify ingress proofs
     // ------------------------------
-    // Wait for the transactions to be promoted
-    let unconfirmed_promotions = vec![txs[0].header.id];
-    // this mines blocks
+    // Wait for both complete transactions to be promoted
+    let unconfirmed_promotions = vec![txs[2].header.id, txs[0].header.id];
     let result = node
         .wait_for_ingress_proofs(unconfirmed_promotions, 20)
         .await;
@@ -169,6 +180,11 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
         Duration::from_secs(5),
     )
     .await??;
+    node.future_or_mine_on_timeout(
+        node.wait_for_chunk(&app, DataLedger::Publish, 5, 60),
+        Duration::from_secs(5),
+    )
+    .await??;
 
     let db = node.node_ctx.db.clone();
     let block_tx1 = node
@@ -177,55 +193,50 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
             Duration::from_secs(5),
         )
         .await??;
+    let block_tx2 = node
+        .future_or_mine_on_timeout(
+            node.wait_for_block_containing_tx(txs[2].header.id, DataLedger::Publish, 60),
+            Duration::from_secs(5),
+        )
+        .await??;
 
-    let first_tx_id_in_block = block_tx1.data_ledgers[DataLedger::Publish]
-        .tx_ids
-        .0
-        .iter()
-        .copied()
-        .find(|tid| txs.iter().any(|tx| tx.header.id == *tid))
-        .expect("Expected at least one of the test txs to be in the block");
-    let first_tx_index: usize = txs
-        .iter()
-        .position(|tx| tx.header.id == first_tx_id_in_block)
-        .expect("Matching tx not found in txs");
-    println!("1:{:?}", block_tx1);
+    let (first_tx_index, next_tx_index) = if block_tx1.block_hash == block_tx2.block_hash {
+        let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
+        let txid_2 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[1];
+        (
+            txs.iter().position(|tx| tx.header.id == txid_1).unwrap(),
+            txs.iter().position(|tx| tx.header.id == txid_2).unwrap(),
+        )
+    } else if block_tx1.height > block_tx2.height {
+        let txid_1 = block_tx2.data_ledgers[DataLedger::Publish].tx_ids.0[0];
+        let txid_2 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
+        (
+            txs.iter().position(|tx| tx.header.id == txid_1).unwrap(),
+            txs.iter().position(|tx| tx.header.id == txid_2).unwrap(),
+        )
+    } else {
+        let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
+        let txid_2 = block_tx2.data_ledgers[DataLedger::Publish].tx_ids.0[0];
+        (
+            txs.iter().position(|tx| tx.header.id == txid_1).unwrap(),
+            txs.iter().position(|tx| tx.header.id == txid_2).unwrap(),
+        )
+    };
 
     // ==============================
     // Verify chunk ordering in publish ledger storage module
     // ------------------------------
-    // Verify the chunks of the first promoted transaction
-    let tx_index = first_tx_index;
-
-    let chunk_offset = 0;
-    let expected_bytes = &data_chunks[tx_index][0];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 1;
-    let expected_bytes = &data_chunks[tx_index][1];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 2;
-    let expected_bytes = &data_chunks[tx_index][2];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
+    for (base_offset, tx_index) in [(0_u64, first_tx_index), (3_u64, next_tx_index)] {
+        for chunk_idx in 0..3 {
+            verify_published_chunk(
+                &app,
+                LedgerChunkOffset::from(base_offset + chunk_idx as u64),
+                &data_chunks[tx_index][chunk_idx],
+                &node.node_ctx.config,
+            )
+            .await;
+        }
+    }
 
     // Part 2
     debug!("PHASE 2");
@@ -234,12 +245,12 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
     let blk = node.mine_block().await.expect("expected mined block");
     debug!("P2 block {}", &blk.height);
 
-    // ensure the ingress proof still exists
+    // ensure the ingress proofs for both promoted Phase 1 roots still exist
     let ingress_proofs = db
         .view_cache(|read_tx| walk_all::<IngressProofs, _>(read_tx.inner()))
         .unwrap()
         .unwrap();
-    assert_eq!(ingress_proofs.len(), 1);
+    assert_eq!(ingress_proofs.len(), 2);
 
     // same chunks as tx1
     let data_chunks = [vec![[10; 32], [20; 32], [30; 32]]];
@@ -335,7 +346,12 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
     // Promotion and storage migration are asynchronous; CI can need extra blocks
     // before publish chunks and parent headers become visible.
     node.future_or_mine_on_timeout(
-        node.wait_for_chunk(&app, DataLedger::Publish, 3, 60),
+        node.wait_for_chunk(&app, DataLedger::Publish, 6, 60),
+        Duration::from_secs(5),
+    )
+    .await??;
+    node.future_or_mine_on_timeout(
+        node.wait_for_chunk(&app, DataLedger::Publish, 8, 60),
         Duration::from_secs(5),
     )
     .await??;
@@ -346,50 +362,24 @@ async fn spiky_slow_heavy_double_root_data_promotion_test() -> eyre::Result<()> 
             Duration::from_secs(5),
         )
         .await??;
-    // let block_tx2 = get_block_containing_tx(txs[2].header.id, Ledger::Publish, db).unwrap();
 
     let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-    //     let txid_2 = block_tx2.ledgers[Ledger::Publish].tx_ids.0[0];
     let first_tx_index: usize = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();
-    //     next_tx_index = txs.iter().position(|tx| tx.header.id == txid_2).unwrap();
     println!("1:{:?}", block_tx1);
-    //     println!("2:{}", block_tx2);
 
     // ==============================
     // Verify chunk ordering in publish ledger storage module
     // ------------------------------
-    // Verify the chunks of the first promoted transaction
     let tx_index = first_tx_index;
-
-    let chunk_offset = 0;
-    let expected_bytes = &data_chunks[tx_index][0];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 1;
-    let expected_bytes = &data_chunks[tx_index][1];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
-
-    let chunk_offset = 2;
-    let expected_bytes = &data_chunks[tx_index][2];
-    verify_published_chunk(
-        &app,
-        LedgerChunkOffset::from(chunk_offset),
-        expected_bytes,
-        &node.node_ctx.config,
-    )
-    .await;
+    for chunk_idx in 0..3 {
+        verify_published_chunk(
+            &app,
+            LedgerChunkOffset::from(6_u64 + chunk_idx as u64),
+            &data_chunks[tx_index][chunk_idx],
+            &node.node_ctx.config,
+        )
+        .await;
+    }
 
     // // Verify the chunks of the second promoted transaction
     // let tx_index = next_tx_index;

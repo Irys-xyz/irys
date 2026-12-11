@@ -12,98 +12,67 @@ use crate::utils::IrysNodeTest;
 use irys_types::{NodeConfig, NodeMode};
 use std::sync::Arc;
 
-/// An `Observer` node must boot into a working state and follow the chain
-/// without any mining apparatus: no storage modules, no partition mining
-/// controllers, and no submodules config file on disk.
+/// Consolidated observer-mode startup test on 1 shared genesis:
+/// 1. A fresh `Observer` boots with 0 storage modules, 0 partition mining controllers,
+///    and no `.irys_submodules.toml`, and follows the chain.
+/// 2. A `Miner` that stakes, pledges, and gets partition assignments converts to
+///    `Observer`, retains its storage modules and controllers, reuses `.irys_submodules.toml`
+///    byte-for-byte, and continues following the chain alongside the fresh observer.
 #[test_log::test(tokio::test)]
-async fn heavy_test_observer_boots_and_follows_without_mining() -> eyre::Result<()> {
+async fn heavy_test_observer_modes_fresh_and_converted_follow() -> eyre::Result<()> {
     let seconds_to_wait = 30;
-    let mut genesis_config = NodeConfig::testing();
-    let observer_account = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&observer_account]);
+    let num_blocks_in_epoch = 3;
+    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
+    // Small chunks keep the packing the converted-observer phase needs fast.
+    genesis_config.consensus.get_mut().chunk_size = 32;
 
-    let genesis = IrysNodeTest::new_genesis(genesis_config.clone())
+    let fresh_observer_signer = genesis_config.new_random_signer();
+    let converted_miner_signer = genesis_config.new_random_signer();
+    genesis_config.fund_genesis_accounts(vec![&fresh_observer_signer, &converted_miner_signer]);
+
+    let genesis = IrysNodeTest::new_genesis(genesis_config)
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
 
-    let mut observer_config = genesis.testing_peer_with_signer(&observer_account);
-    observer_config.node_mode = NodeMode::Observer;
-    // Already the default, but the mode's precondition is worth stating.
-    observer_config.stake_pledge_drives = false;
+    // ─── Fresh Observer ───
+    let mut fresh_observer_config = genesis.testing_peer_with_signer(&fresh_observer_signer);
+    fresh_observer_config.node_mode = NodeMode::Observer;
+    fresh_observer_config.stake_pledge_drives = false;
 
-    let observer = IrysNodeTest::new(observer_config)
-        .start_with_name("OBSERVER")
+    let fresh_observer = IrysNodeTest::new(fresh_observer_config)
+        .start_with_name("FRESH_OBSERVER")
         .await;
 
-    // No storage modules, no partition mining controllers.
-    let sm_count = observer.node_ctx.storage_modules_guard.read().len();
-    let ctrl_count = observer.node_ctx.partition_controllers.len();
-    assert_eq!(sm_count, 0, "observer should have no storage modules");
     assert_eq!(
-        ctrl_count, 0,
-        "observer should have no partition mining controllers"
+        fresh_observer.node_ctx.storage_modules_guard.read().len(),
+        0,
+        "fresh observer should have no storage modules"
     );
-
-    // Genesis mines; the observer must follow.
-    genesis.mine_blocks(3).await?;
-    observer.wait_until_height(3, seconds_to_wait).await?;
-
-    let observer_height = observer.get_canonical_chain_height().await;
-    assert!(observer_height >= 3);
-
-    let submodule_file = observer
+    assert_eq!(
+        fresh_observer.node_ctx.partition_controllers.len(),
+        0,
+        "fresh observer should have no partition mining controllers"
+    );
+    let fresh_submodule_file = fresh_observer
         .node_ctx
         .config
         .node_config
         .base_directory
         .join(".irys_submodules.toml");
     assert!(
-        !submodule_file.exists(),
-        "observer must not write a submodules config"
+        !fresh_submodule_file.exists(),
+        "fresh observer must not write a submodules config"
     );
 
-    observer.stop().await;
-    genesis.stop().await;
-    Ok(())
-}
-
-/// The opposite structural case to the fresh Observer above: `.irys_submodules.toml`
-/// already exists and an existing file is always honored, so the submodule mode gate
-/// never fires. The converted node keeps its storage modules and one controller per
-/// module, reuses the file byte-for-byte, and still follows the chain.
-///
-/// It does not assert that those controllers have mining off. That is the construction
-/// default, which the wider suite already leans on — `partition_recovery` builds
-/// solutions by hand precisely because controllers idle until something calls
-/// `start_mining`, and every test that calls it implies the same. Re-checking it here
-/// would need a mining-flag read-back on the production controller whose only caller
-/// would be this line.
-#[test_log::test(tokio::test)]
-async fn heavy_test_converted_observer_reuses_submodules_and_follows() -> eyre::Result<()> {
-    let seconds_to_wait = 30;
-    let num_blocks_in_epoch = 3;
-    let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
-    // Small chunks keep the packing this test needs fast.
-    genesis_config.consensus.get_mut().chunk_size = 32;
-    let node_signer = genesis_config.new_random_signer();
-    genesis_config.fund_genesis_accounts(vec![&node_signer]);
-
-    let genesis = IrysNodeTest::new_genesis(genesis_config)
-        .start_and_wait_for_packing("GENESIS", seconds_to_wait)
-        .await;
-
-    // Phase 1: run the node as a Miner that pledges its drives, so the
-    // conversion starts from a node with real on-chain partition assignments.
-    let mut miner_config = genesis.testing_peer_with_signer(&node_signer);
+    // ─── Phase 1: Miner stakes, pledges, and receives partition assignments ───
+    let mut miner_config = genesis.testing_peer_with_signer(&converted_miner_signer);
     miner_config.stake_pledge_drives = true;
 
-    // Mine first so the auto-generated stake/pledge txs anchor to a real block.
     let anchor_block = genesis.mine_block().await?;
     let miner = IrysNodeTest::new(miner_config)
         .start_with_name("MINER")
         .await;
 
-    // Push the tip so the miner reaches the chain head and auto-stake proceeds.
     genesis.gossip_block_to_peers(&Arc::new(anchor_block.clone()))?;
     miner
         .wait_for_block_at_height(anchor_block.height, seconds_to_wait)
@@ -114,12 +83,11 @@ async fn heavy_test_converted_observer_reuses_submodules_and_follows() -> eyre::
         .wait_for_mempool_best_txs_shape(0, 0, 4, seconds_to_wait as u32)
         .await?;
 
-    // Assignments are handed out at the epoch boundary.
     let (_, epoch_height) = genesis.mine_until_next_epoch().await?;
     miner
         .wait_for_block_at_height(epoch_height, seconds_to_wait)
         .await?;
-    let assignments = miner.get_partition_assignments(node_signer.address());
+    let assignments = miner.get_partition_assignments(converted_miner_signer.address());
     assert_eq!(
         assignments.len(),
         3,
@@ -128,26 +96,26 @@ async fn heavy_test_converted_observer_reuses_submodules_and_follows() -> eyre::
     );
     miner.wait_for_packing(seconds_to_wait).await;
 
-    let submodules_path = miner
+    let converted_submodules_path = miner
         .node_ctx
         .config
         .node_config
         .base_directory
         .join(".irys_submodules.toml");
-    let submodules_before = std::fs::read_to_string(&submodules_path)?;
+    let submodules_before = std::fs::read_to_string(&converted_submodules_path)?;
 
-    // Phase 2: the operator flips the mode and restarts the same directory.
+    // ─── Phase 2: Operator flips the miner to Observer and restarts the same directory ───
     let mut stopped = miner.stop().await;
     stopped.cfg.node_mode = NodeMode::Observer;
-    // `Observer` with `stake_pledge_drives = true` is rejected by
-    // `Config::validate`, so conversion must clear it.
     stopped.cfg.stake_pledge_drives = false;
-    let observer = stopped.start_with_name("OBSERVER").await;
+    let converted_observer = stopped.start_with_name("CONVERTED_OBSERVER").await;
 
-    // The mining apparatus survives the conversion — this is what distinguishes a
-    // converted Observer from the fresh one above.
-    let sm_count = observer.node_ctx.storage_modules_guard.read().len();
-    let controller_count = observer.node_ctx.partition_controllers.len();
+    let sm_count = converted_observer
+        .node_ctx
+        .storage_modules_guard
+        .read()
+        .len();
+    let controller_count = converted_observer.node_ctx.partition_controllers.len();
     assert!(
         sm_count > 0,
         "a converted observer must keep the storage modules its existing \
@@ -159,22 +127,28 @@ async fn heavy_test_converted_observer_reuses_submodules_and_follows() -> eyre::
          storage module"
     );
 
-    // The observer still follows the chain, including the mining broadcasts
-    // (seed, difficulty) that live blocks push at every controller.
+    // Genesis mines 3 more blocks; BOTH fresh and converted observers must follow.
     genesis.mine_blocks(3).await?;
     let genesis_height = genesis.get_canonical_chain_height().await;
-    observer
+    fresh_observer
+        .wait_until_height(genesis_height, seconds_to_wait)
+        .await?;
+    converted_observer
         .wait_until_height(genesis_height, seconds_to_wait)
         .await?;
 
-    // The pre-existing submodules config was honored, not rewritten.
+    assert!(
+        !fresh_submodule_file.exists(),
+        "fresh observer must still not write a submodules config"
+    );
     assert_eq!(
-        std::fs::read_to_string(&submodules_path)?,
+        std::fs::read_to_string(&converted_submodules_path)?,
         submodules_before,
         "a converted observer must leave the existing .irys_submodules.toml untouched"
     );
 
-    observer.stop().await;
+    fresh_observer.stop().await;
+    converted_observer.stop().await;
     genesis.stop().await;
     Ok(())
 }

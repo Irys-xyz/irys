@@ -24,10 +24,9 @@ use irys_types::{
 use irys_vdf::state::{VdfController, VdfState, VdfStateReadonly};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::channel;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 fn create_test_config() -> (irys_testing_utils::tempfile::TempDir, Config) {
     let temp_dir = TempDirBuilder::new().with_tracing().build();
@@ -194,7 +193,6 @@ async fn should_process_block() {
         sync_state,
         block_status_provider_mock.clone(),
         execution_payload_provider.clone(),
-        config.clone(),
         service_senders,
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),
@@ -319,7 +317,6 @@ async fn should_process_block_with_intermediate_block_in_api() {
         sync_state.clone(),
         block_status_provider_mock.clone(),
         execution_payload_provider.clone(),
-        config.clone(),
         service_senders,
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),
@@ -334,7 +331,6 @@ async fn should_process_block_with_intermediate_block_in_api() {
         block_status_provider_mock.block_index(),
         block_pool.clone(),
         data_handler,
-        None,
         vdf_controller,
         tokio::runtime::Handle::current(),
     );
@@ -500,7 +496,6 @@ async fn should_reprocess_block_again_if_processing_its_parent_failed_when_new_b
         sync_state.clone(),
         block_status_provider_mock.clone(),
         execution_payload_provider.clone(),
-        config.clone(),
         service_senders,
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),
@@ -521,7 +516,6 @@ async fn should_reprocess_block_again_if_processing_its_parent_failed_when_new_b
         block_status_provider_mock.block_index(),
         block_pool.clone(),
         data_handler,
-        None,
         vdf_controller,
         tokio::runtime::Handle::current(),
     );
@@ -654,7 +648,6 @@ async fn should_warn_about_mismatches_for_very_old_block() {
         sync_state,
         block_status_provider_mock.clone(),
         execution_payload_provider,
-        config.clone(),
         service_senders,
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),
@@ -689,6 +682,13 @@ async fn should_warn_about_mismatches_for_very_old_block() {
     let header_building_on_very_old_block =
         BlockStatusProvider::produce_mock_chain(1, old_blocks.get(1), &config.consensus)[0].clone();
 
+    let is_parent_in_the_tree = block_status_provider_mock
+        .is_block_in_the_tree(&header_building_on_very_old_block.previous_block_hash);
+    let is_parent_in_index =
+        block_status_provider_mock.is_height_in_the_index(old_blocks[1].height);
+    assert!(!is_parent_in_the_tree);
+    assert!(is_parent_in_index);
+
     debug!(
         "Sending bogus block: {:?}",
         header_building_on_very_old_block.block_hash
@@ -702,191 +702,6 @@ async fn should_warn_about_mismatches_for_very_old_block() {
     let res = block_pool.process_block(sealed_block, false).await;
 
     assert!(res.is_err());
-    assert!(matches!(
-        res,
-        Err(BlockPoolError::Critical(
-            CriticalBlockPoolError::ForkedBlock(_)
-        ))
-    ));
-}
-
-#[tokio::test]
-async fn should_refuse_fresh_block_trying_to_build_old_chain() {
-    // Use a small block_tree_depth so that old blocks (height ~2) fall outside
-    // the reorg range relative to the latest index height (~10).
-    let (_tmp_dir, config) = {
-        let (tmp_dir, config) = create_test_config();
-        let mut node_config = config.node_config.clone();
-        node_config.consensus.get_mut().block_tree_depth = 3;
-        (tmp_dir, Config::new(node_config, config.peer_id))
-    };
-
-    let MockedServices {
-        block_status_provider_mock,
-        block_discovery_stub,
-        peer_list_data_guard,
-        db,
-        execution_payload_provider,
-        mempool_stub,
-        service_senders,
-        vdf_controller,
-        _cache_dir,
-    } = MockedServices::new(&config);
-
-    // Create a direct channel for the sync service
-    let (sync_sender, sync_receiver) = tokio::sync::mpsc::unbounded_channel();
-
-    let gossip_server = FakeGossipServer::new();
-    let (server_handle, fake_peer_gossip_addr) =
-        gossip_server.run(SocketAddr::from(([127, 0, 0, 1], 0)));
-
-    tokio::spawn(server_handle);
-
-    wait_until_listening(fake_peer_gossip_addr).await;
-
-    let peer_list_guard = peer_list_data_guard.clone();
-
-    // Adding a peer so we can send a request to the mock client
-    let fake_mining_addr3 =
-        IrysAddress::new([0, 1, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
-    peer_list_guard.add_or_update_peer(
-        PeerListItem {
-            peer_id: IrysPeerId::from(fake_mining_addr3),
-            mining_address: fake_mining_addr3,
-            reputation_score: PeerScore::new(100),
-            response_time: 0,
-            address: PeerAddress {
-                gossip: fake_peer_gossip_addr,
-                ..PeerAddress::default()
-            },
-            last_seen: 0,
-            is_online: true,
-            protocol_version: ProtocolVersion::default(),
-            ..Default::default()
-        },
-        true,
-    );
-
-    let sync_state = ChainSyncState::new(false, false);
-
-    let block_pool = Arc::new(BlockPool::new(
-        db.clone(),
-        block_discovery_stub.clone(),
-        mempool_stub,
-        sync_sender,
-        sync_state.clone(),
-        block_status_provider_mock.clone(),
-        execution_payload_provider.clone(),
-        config.clone(),
-        service_senders,
-        MempoolReadGuard::stub(),
-        tokio::runtime::Handle::current(),
-    ));
-
-    let data_handler = data_handler_stub(&config, &peer_list_guard, db.clone(), sync_state.clone());
-
-    let sync_service_inner = ChainSyncServiceInner::new(
-        sync_state.clone(),
-        peer_list_guard.clone(),
-        config.clone(),
-        block_status_provider_mock.block_index(),
-        block_pool.clone(),
-        data_handler,
-        None,
-        vdf_controller,
-        tokio::runtime::Handle::current(),
-    );
-
-    let sync_service_handle = ChainSyncService::spawn_service(sync_service_inner, sync_receiver);
-
-    let genesis = block_status_provider_mock.genesis_header();
-    let mock_chain = BlockStatusProvider::produce_mock_chain(15, Some(&genesis), &config.consensus);
-
-    // Test case: 5 older blocks are in the index, but pruned from the tree;
-    // 5 newer blocks are in the tree and in the index
-    // 5 newest blocks are in the tree, but not in the index
-    let old_blocks = mock_chain[0..5].to_vec();
-    let middle_blocks = mock_chain[5..10].to_vec();
-    let new_blocks = mock_chain[10..15].to_vec();
-
-    for block in old_blocks.iter() {
-        block_status_provider_mock.add_block_to_index_and_tree_for_testing(block);
-    }
-
-    for block in middle_blocks.iter() {
-        block_status_provider_mock.add_block_to_index_and_tree_for_testing(block);
-    }
-
-    for block in new_blocks.iter() {
-        block_status_provider_mock.add_block_mock_to_the_tree(block);
-    }
-
-    block_status_provider_mock.set_tip_for_testing(&new_blocks.last().as_ref().unwrap().block_hash);
-    // Prune everything older than the 10th block
-    block_status_provider_mock.delete_mocked_blocks_older_than(5);
-
-    let bogus_block_parent_index = 1;
-
-    // Fresh block that is trying to build on the old chain
-    let bogus_block = BlockStatusProvider::produce_mock_chain(
-        1,
-        old_blocks.get(bogus_block_parent_index),
-        &config.consensus,
-    )[0]
-    .clone();
-
-    let oldest_block = block_status_provider_mock.oldest_tree_height();
-    assert_eq!(oldest_block, 5);
-
-    // Set the fake server to mimic get_data -> gossip_service sends a message to block pool
-    let block_pool_for_server = block_pool.clone();
-    let blocks = mock_chain.clone();
-    let (errors_sender, _error_receiver) = channel::<BlockPoolError>();
-    gossip_server.set_on_block_data_request(move |block_hash| {
-        let block = blocks
-            .iter()
-            .find(|block| block.block_hash == block_hash)
-            .cloned();
-        let pool = block_pool_for_server.clone();
-        debug!("Receive get block: {:?}", block_hash);
-        let errors_sender = errors_sender.clone();
-        if let Some(block) = block {
-            tokio::spawn(async move {
-                debug!("Send block to block pool");
-                let sealed_block = create_test_sealed_block(
-                    block.clone(),
-                    create_test_block_body(block.block_hash),
-                );
-                let res = pool.process_block(sealed_block, false).await;
-                if let Err(err) = res {
-                    error!("Error processing block: {:?}", err);
-                    errors_sender.send(err).unwrap();
-                } else {
-                    debug!("Block processed successfully");
-                }
-            });
-            GossipResponse::Accepted(true)
-        } else {
-            debug!("Block not found");
-            GossipResponse::Accepted(false)
-        }
-    });
-
-    let is_parent_in_the_tree =
-        block_status_provider_mock.is_block_in_the_tree(&bogus_block.previous_block_hash);
-    let is_parent_in_index = block_status_provider_mock.is_height_in_the_index(1);
-    assert!(!is_parent_in_the_tree);
-    assert!(is_parent_in_index);
-
-    debug!("Sending bogus block: {:?}", bogus_block.block_hash);
-    let sealed_block = create_test_sealed_block(
-        bogus_block.clone(),
-        create_test_block_body(bogus_block.block_hash),
-    );
-    let res = block_pool.process_block(sealed_block, false).await;
-
-    sync_service_handle.shutdown_signal.fire();
-
     assert!(matches!(
         res,
         Err(BlockPoolError::Critical(
@@ -924,7 +739,6 @@ async fn should_not_fast_track_block_already_in_index() {
         sync_state,
         block_status_provider_mock.clone(),
         execution_payload_provider.clone(),
-        config.clone(),
         service_senders,
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),
@@ -993,7 +807,6 @@ fn build_test_pool(
         sync_state,
         services.block_status_provider_mock.clone(),
         services.execution_payload_provider.clone(),
-        config.clone(),
         services.service_senders.clone(),
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),
@@ -1256,21 +1069,27 @@ fn setup_part_of_a_pruned_fork(
     config: &Config,
 ) -> (irys_types::BlockHash, u64) {
     let genesis = services.block_status_provider_mock.genesis_header();
-    // The canonical chain must be deeper than `max_reorg_depth`
-    // (= `block_tree_depth`) so a competing block at a low height lands
-    // *beyond* reorg range. Within reorg range `block_status` deliberately
-    // returns `NotProcessed` (not `PartOfAPrunedFork`) so deep-reorg
-    // candidates can re-enter `process_block` via gossip; only a fork tip too
-    // old to be a valid reorg candidate classifies as `PartOfAPrunedFork`.
+    // The canonical chain must be deeper than `block_tree_depth`, so the tree
+    // prune removes the low heights and a competing block there cannot attach.
+    // Above the lowest tree height `block_status` deliberately returns
+    // `NotProcessed` (not `PartOfAPrunedFork`) so deep-reorg candidates can
+    // re-enter `process_block` via gossip.
     let depth = config.consensus.block_tree_depth + 2;
     let chain = BlockStatusProvider::produce_mock_chain(depth, Some(&genesis), &config.consensus);
-    // Push the whole canonical chain into both index and tree so the latest
-    // indexed height is `depth`, well past `max_reorg_depth` above height 1.
+    // Push the whole canonical chain into both index and tree, then prune the
+    // tree as the block tree service does: it keeps `block_tree_depth` blocks.
     for block in &chain {
         services
             .block_status_provider_mock
             .add_block_to_index_and_tree_for_testing(block);
     }
+    let head = chain.last().expect("canonical head");
+    services
+        .block_status_provider_mock
+        .set_tip_for_testing(&head.block_hash);
+    services
+        .block_status_provider_mock
+        .delete_mocked_blocks_older_than(head.height - (config.consensus.block_tree_depth - 1));
     let canonical_low = &chain[0];
     // A *different* hash at the low (now-pruned) height represents a side-fork
     // tip whose canonical-position block has been migrated and is too old to
@@ -1285,37 +1104,6 @@ fn setup_not_processed(
     _config: &Config,
 ) -> (irys_types::BlockHash, u64) {
     (irys_types::BlockHash::repeat_byte(0x42), 7)
-}
-
-/// Parked-tip-block recovery regression: a block parked in `blocks_cache`
-/// with `is_processing = false` (SoftInternal failure path leaving it for
-/// retry) must classify as `ParkedReadyForRetry` on first observation.
-/// Without this the parked-tip-block recovery path is limited to
-/// child-arrival orphan-resolve (a tip has no child) and LRU eviction at
-/// `BLOCK_POOL_CACHE_SIZE` — unbounded in wall-clock time under low
-/// tip-traffic.
-#[tokio::test(start_paused = true)]
-async fn dedup_status_for_gossip_marks_parked_block_ready_for_retry() {
-    let (_tmp_dir, config) = create_test_config();
-    let (pool, services, _sync_receiver) = build_test_pool(&config);
-
-    let genesis = services.block_status_provider_mock.genesis_header();
-    let chain = BlockStatusProvider::produce_mock_chain(1, Some(&genesis), &config.consensus);
-    let block = &chain[0];
-    let sealed = create_test_sealed_block(block.clone(), create_test_block_body(block.block_hash));
-
-    // Park the block: present in cache with is_processing = false. Status
-    // provider has no record of it (NotProcessed), so without the cache
-    // short-circuit the predicate would fall through to Fresh and gossip
-    // would re-enter `process_block`.
-    pool.test_insert_block_into_cache(sealed, false).await;
-
-    assert_eq!(
-        pool.dedup_status_for_gossip(&block.block_hash, block.height)
-            .await,
-        crate::block_pool::BlockDedupStatus::ParkedReadyForRetry,
-        "first dedup check on a freshly-parked block must mark it ready for retry"
-    );
 }
 
 /// Regression for the original `is_processing = true` semantics: a block

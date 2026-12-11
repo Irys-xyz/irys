@@ -292,6 +292,64 @@ async fn chunk_fetch_serves_cached_body_with_local_size() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn impossible_chunk_fetches_return_none() -> eyre::Result<()> {
+    let mut server = GossipServiceTestFixture::new();
+    let requester = GossipServiceTestFixture::new();
+    server.add_peer(&requester);
+    let chunk = valid_chunk(chunk_size(&server), 45);
+    cache_body(&server, &chunk);
+    let (handle, _) = server.run_service();
+    wait_until_listening(server.gossip_addr()).await;
+    let from = requester.create_default_peer_entry();
+
+    let mut impossible = ChunkAnnouncement::from(&chunk);
+    impossible.data_size = 0;
+    assert!(matches!(
+        post_fetch(server.gossip_addr(), &from, impossible).await,
+        GossipResponse::Accepted(None)
+    ));
+
+    impossible.data_size = chunk.data_size;
+    impossible.tx_offset = TxChunkOffset::from(1);
+    assert!(matches!(
+        post_fetch(server.gossip_addr(), &from, impossible).await,
+        GossipResponse::Accepted(None)
+    ));
+    handle.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn impossible_chunk_announcements_are_rejected_before_admission() -> eyre::Result<()> {
+    let mut receiver = GossipServiceTestFixture::new();
+    let announcer = GossipServiceTestFixture::new();
+    receiver.add_peer(&announcer);
+    let chunk = valid_chunk(chunk_size(&receiver), 46);
+    let (handle, _) = receiver.run_service();
+    wait_until_listening(receiver.gossip_addr()).await;
+    let handler = receiver.data_handler().expect("handler");
+    let from = announcer.create_default_peer_entry();
+
+    let mut impossible = ChunkAnnouncement::from(&chunk);
+    impossible.data_size = 0;
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &from, impossible).await,
+        GossipResponse::Rejected(RejectionReason::InvalidData)
+    ));
+
+    impossible.data_size = chunk.data_size;
+    impossible.tx_offset = TxChunkOffset::from(1);
+    assert!(matches!(
+        post_announce(receiver.gossip_addr(), &from, impossible).await,
+        GossipResponse::Rejected(RejectionReason::InvalidData)
+    ));
+    assert_eq!(handler.chunk_announce.claim_count(), 0);
+    assert_eq!(handler.chunk_announce.fetch_task_count(), 0);
+    handle.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn chunk_fetch_omits_a_body_that_does_not_prove_the_cached_size() -> eyre::Result<()> {
     let mut server = GossipServiceTestFixture::new();
     let requester = GossipServiceTestFixture::new();
@@ -1066,28 +1124,50 @@ async fn a_backlog_announcer_takes_the_slot_of_a_failed_source() -> eyre::Result
 }
 
 #[tokio::test]
-async fn parked_fetch_is_fetched_again_in_a_later_round() -> eyre::Result<()> {
+async fn parked_fetch_completes_the_claim_without_another_source() -> eyre::Result<()> {
     let chunk = valid_chunk(32, 27);
-    let (receiver, handle) = receiver_for(std::slice::from_ref(&chunk), 0).await;
+    let mut receiver =
+        GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_fetch_delay_ms = 0);
+    receiver.chunk_announce_limits = Some(fast_limits());
     receiver.script_chunk_ingest(vec![ScriptedIngest::Reply(Ok(()))]); // Ok, no row: a park
-    // clone: the fake serves the body on both rounds
-    let (fake, requests) = serving_fake(vec![chunk.clone()]);
-    let source = add_fake_peer(&receiver, 0x68, spawn_fake(fake).await);
+    let (handle, _) = receiver.run_service();
+    wait_until_listening(receiver.gossip_addr()).await;
+    // clone: either source can serve the body, but accepted ingress ends the claim
+    let (first_fake, first_requests) = serving_fake(vec![chunk.clone()]);
+    let (second_fake, second_requests) = serving_fake(vec![chunk.clone()]);
+    let first = add_fake_peer(&receiver, 0x68, spawn_fake(first_fake).await);
+    let second = add_fake_peer(&receiver, 0x69, spawn_fake(second_fake).await);
+    let handler = receiver.data_handler().expect("handler");
+    let permits = handler.chunk_announce.fetch_permits.available_permits();
+    let blocked_fetches = Arc::clone(&handler.chunk_announce.fetch_permits)
+        .acquire_many_owned(u32::try_from(permits).expect("fits"))
+        .await
+        .expect("drain fetch permits");
 
-    post_announce(
-        receiver.gossip_addr(),
-        &source,
-        ChunkAnnouncement::from(&chunk),
-    )
-    .await;
-    poll_until(Duration::from_secs(10), "held after the re-fetch", || {
-        held(&receiver, &chunk.chunk_path_hash())
+    let claim = ChunkAnnouncement::from(&chunk);
+    post_announce(receiver.gossip_addr(), &first, claim).await;
+    post_announce(receiver.gossip_addr(), &second, claim).await;
+    assert_eq!(
+        handler.chunk_announce.sources(&claim),
+        vec![first.peer_id, second.peer_id],
+        "both sources join before the first fetch"
+    );
+    drop(blocked_fetches);
+    poll_until(Duration::from_secs(5), "accepted claim released", || {
+        handler.chunk_announce.claim_count() == 0
     })
     .await?;
+    assert!(!held(&receiver, &chunk.chunk_path_hash()));
+    assert_eq!(handler.chunk_announce.stats().bodies_fetch, 1);
     assert_eq!(
-        requests.load(Ordering::SeqCst),
-        2,
-        "one fetch per round until the row exists"
+        first_requests.load(Ordering::SeqCst),
+        1,
+        "the first source supplied the accepted body"
+    );
+    assert_eq!(
+        second_requests.load(Ordering::SeqCst),
+        0,
+        "accepted ingress finishes before another source or exhausted failure"
     );
     handle.stop().await?;
     Ok(())
@@ -1427,7 +1507,9 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     receiver.chunk_announce_limits = Some(crate::chunk_announce::ChunkAnnounceLimits {
         max_concurrent_fetches: 1,
         ingest_timeout: Duration::from_millis(100),
-        local_retry_delay: Duration::from_secs(5),
+        // Keep the cooldown strictly larger than the in-window polls below so
+        // the first claim's retry cannot race ahead of `!held(&receiver, &first)`.
+        local_retry_delay: Duration::from_secs(3),
         ..fast_limits()
     });
     cache_root(&receiver, &first);
@@ -1451,7 +1533,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     })
     .await?;
     poll_until(
-        Duration::from_secs(3),
+        Duration::from_millis(1500),
         "active slot released during cooldown",
         || handler.chunk_announce.fetch_permits.available_permits() == 1,
     )
@@ -1475,7 +1557,7 @@ async fn ingest_timeout_releases_capacity_while_retaining_recovery(
     )
     .await;
     poll_until(
-        Duration::from_secs(3),
+        Duration::from_millis(1500),
         "another claim progresses during cooldown",
         || held(&receiver, &second.chunk_path_hash()),
     )
@@ -2092,5 +2174,49 @@ async fn rate_limited_active_source_rotates_to_backlog_announcer() -> eyre::Resu
         "rate-limited source must remain in the claim backlog when rotated"
     );
     handle.stop().await?;
+    Ok(())
+}
+
+/// With `p2p_gossip.chunk_announce = false` (the push-everything rollback
+/// switch), a default chunk broadcast skips `/chunk_announce` and pushes the
+/// full body directly, while a metadata-only `ChunkAnnouncement` is dropped.
+#[tokio::test]
+async fn chunk_announce_disabled_pushes_full_body_without_announcing() -> eyre::Result<()> {
+    let mut relay = GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_announce = false);
+    let mut receiver =
+        GossipServiceTestFixture::new_with(|nc| nc.p2p_gossip.chunk_announce = false);
+    relay.add_peer(&receiver);
+    receiver.add_peer(&relay);
+    let chunk = valid_chunk(chunk_size(&relay), 16);
+    let announce_only_chunk = valid_chunk(chunk_size(&relay), 17);
+    cache_body(&relay, &chunk);
+    let (h1, bus) = relay.run_service();
+    let (h2, _) = receiver.run_service();
+    wait_until_listening(relay.gossip_addr()).await;
+    wait_until_listening(receiver.gossip_addr()).await;
+    let handler = receiver.data_handler().expect("handler");
+
+    // Metadata-only announcement must be ignored when chunk_announce is disabled.
+    bus.send_traced(GossipBroadcastMessageV2::from(
+        irys_types::v2::ChunkAnnouncement::from(&announce_only_chunk),
+    ))
+    .expect("send announcement");
+
+    // Default chunk broadcast must fall through to a full-body push without announcing.
+    bus.send_traced(GossipBroadcastMessageV2::from(chunk))
+        .expect("send chunk");
+    poll_until(
+        Duration::from_secs(10),
+        "receiver got pushed chunk body with chunk_announce = false",
+        || handler.chunk_announce.stats().bodies_push == 1,
+    )
+    .await?;
+    let stats = handler.chunk_announce.stats();
+    assert_eq!(stats.announcements_received, 0, "{stats:?}");
+    assert_eq!(stats.bodies_fetch, 0, "{stats:?}");
+    assert_eq!(stats.bodies_push, 1, "{stats:?}");
+
+    h1.stop().await?;
+    h2.stop().await?;
     Ok(())
 }

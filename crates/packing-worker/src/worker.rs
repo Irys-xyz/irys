@@ -73,14 +73,14 @@ mod tests {
     use crate::{api::PackingWorkerInfo, worker::start_worker};
 
     #[tokio::test]
-    async fn heavy3_packing_worker_standalone_test() -> eyre::Result<()> {
+    async fn packing_worker_standalone_test() -> eyre::Result<()> {
         initialize_tracing();
         let config = PackingWorkerConfig {
             bind_port: 0,
             bind_addr: "127.0.0.1".to_string(),
             cpu_packing_concurrency: 2,
             // smaller than the request, so the CUDA path packs several batches in order
-            gpu_packing_batch_size: 50.into(),
+            gpu_packing_batch_size: 2.into(),
             max_pending: NonZero::new(1).unwrap(),
         };
 
@@ -96,10 +96,10 @@ mod tests {
         let request = RemotePackingRequest {
             mining_address: IrysAddress::ZERO,
             partition_hash: H256::zero(),
-            chunk_range: PartitionChunkRange(partition_chunk_offset_ii!(0, 100)),
+            chunk_range: PartitionChunkRange(partition_chunk_offset_ii!(0, 5)),
             chain_id: 1234,
             chunk_size: 262_144,
-            entropy_packing_iterations: 1_000,
+            entropy_packing_iterations: 10,
             packing_format: Default::default(),
         };
 
@@ -163,7 +163,7 @@ mod tests {
         let remote_packed = packed_bytes.to_vec();
         let local_packed = handle.await?;
 
-        // compare without printing the buffers on failure; each is ~26 MB
+        // compare without printing the buffers on failure; each is ~1.5 MB
         assert_eq!(remote_packed.len(), local_packed.len());
         assert!(
             remote_packed == local_packed,

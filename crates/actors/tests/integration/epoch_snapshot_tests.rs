@@ -255,9 +255,6 @@ async fn add_slots_test() {
 
 #[tokio::test]
 async fn unique_addresses_per_slot_test() {
-    // SAFETY: test code; env var set before other threads spawn.
-    unsafe { std::env::set_var("RUST_LOG", "debug") };
-
     let tmp_dir = TempDirBuilder::new()
         .prefix("unique_addresses_per_slot_test")
         .with_tracing()
@@ -537,22 +534,6 @@ async fn new_ledger_activation_slots_test(
             "{:?} slot count at the epoch after activation (delta_active={})",
             ledger,
             delta_active
-        );
-    }
-}
-
-#[tokio::test]
-async fn capacity_projection_tests() {
-    let max_data_parts = 1000;
-    let config = ConsensusConfig::testing();
-    for i in (0..max_data_parts).step_by(10) {
-        let data_partition_count = i;
-        let capacity_count =
-            EpochSnapshot::get_num_capacity_partitions(data_partition_count, &config, 4);
-        let total = data_partition_count + capacity_count;
-        println!(
-            "data:{}, capacity:{}, total:{}",
-            data_partition_count, capacity_count, total
         );
     }
 }
@@ -1088,8 +1069,6 @@ async fn epoch_blocks_reinitialization_test() {
 
 #[tokio::test]
 async fn partitions_assignment_determinism_test() {
-    // SAFETY: test code; env var set before other threads spawn.
-    unsafe { std::env::set_var("RUST_LOG", "debug") };
     let tmp_dir = TempDirBuilder::new()
         .prefix("partitions_assignment_determinism_test")
         .with_tracing()

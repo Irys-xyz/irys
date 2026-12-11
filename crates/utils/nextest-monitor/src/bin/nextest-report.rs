@@ -398,8 +398,33 @@ fn extract_test_pattern(filter: &str) -> Option<ParsedFilter> {
         let is_exclude = prefix.ends_with('-');
 
         let after_test = &remaining[idx + 5..];
-        // Find the matching `)` — the pattern is wrapped in `/.../)` so find the first `)`
-        if let Some(close) = after_test.find(')') {
+        // Find the closing `)` of `test(...)`. Regex patterns are delimited by `/.../`
+        // and may contain grouping parentheses like `test(/(^|::)serial_/)`, so for
+        // slash-delimited patterns look for the closing `/)` rather than the first `)`.
+        let close = if let Some(after_open_slash) = after_test.strip_prefix('/') {
+            let mut escaped = false;
+            let mut found = None;
+            let bytes = after_open_slash.as_bytes();
+            for (pos, &b) in bytes.iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    continue;
+                }
+                if b == b'/' && bytes.get(pos + 1) == Some(&b')') {
+                    // +1 for the leading `/`, +1 to point at `)`
+                    found = Some(pos + 2);
+                    break;
+                }
+            }
+            found
+        } else {
+            after_test.find(')')
+        };
+        if let Some(close) = close {
             let inner = after_test[..close].trim_matches('/');
             let pattern = if let Some(stripped) = inner.strip_prefix('~') {
                 format!(".*{}.*", stripped)
@@ -3313,5 +3338,38 @@ fn truncate_str(s: &str, max_len: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", &s[..max_len.saturating_sub(3)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_test_pattern_handles_regex_groups_and_excludes() {
+        let parsed = extract_test_pattern("test(/(^|::)serial_/)").expect("should parse");
+        assert_eq!(parsed.include, "(^|::)serial_");
+        assert_eq!(parsed.exclude, None);
+        assert!(Regex::new(&parsed.include).is_ok());
+
+        let parsed_diff =
+            extract_test_pattern("test(/.*heavy_.*/) - test(/.*spiky_.*/)").expect("should parse");
+        assert_eq!(parsed_diff.include, ".*heavy_.*");
+        assert_eq!(parsed_diff.exclude.as_deref(), Some(".*spiky_.*"));
+    }
+
+    #[test]
+    fn repo_nextest_toml_parses_without_fallback() {
+        let manifest_dir = PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set by cargo at test runtime"),
+        );
+        let toml_path = manifest_dir.join("../../../.config/nextest.toml");
+        let cfg = ClassificationConfig::from_nextest_toml(&toml_path)
+            .expect("repo .config/nextest.toml must parse cleanly");
+        assert!(
+            cfg.rules.iter().any(|r| r.name == "serial"),
+            "serial rule must be parsed from .config/nextest.toml"
+        );
     }
 }

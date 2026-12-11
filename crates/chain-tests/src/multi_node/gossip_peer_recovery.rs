@@ -473,66 +473,20 @@ async fn start_trusted_miners()
     Ok((genesis, peer, migration_depth))
 }
 
+/// Combined trusted-miner pull-breaker recovery test:
+/// 1. Broadcast off, reception on: health answers `GossipDisabled` and must not
+///    open the block-pull breaker; peer mines and both chains adopt before migration.
+/// 2. Peer restarts on pinned ports, completes startup sync, pull breaker is
+///    opened via unreachable dials while pull client keeps real address; peer mines
+///    and both chains adopt before migration.
 #[test_log::test(tokio::test)]
-async fn slow_heavy_restarted_peer_block_converges_before_migration() -> eyre::Result<()> {
+async fn slow_heavy_gossip_disabled_and_restarted_peer_converges() -> eyre::Result<()> {
     let (genesis, peer, migration_depth) = start_trusted_miners().await?;
     let peer_id = peer.node_ctx.config.peer_id();
     let gossip_addr = peer.get_gossip_addr();
     let api_addr = peer.get_peer_addr();
 
-    let (peer, peer_ports) = stop_and_hold_ports(peer).await?;
-    // `stop` is the proof the process is down. The online flag moves only
-    // when the sync-check hydration probes this pull client. That pass stays
-    // quiet for the rest of the test, so it cannot record success and close
-    // the breaker opened after startup sync. The flag can stay true while
-    // the process is down. It is not the signal this test waits on.
-
-    let (peer_http, peer_gossip) = peer_ports.into_listeners();
-    let peer = peer
-        .with_listeners(peer_http, peer_gossip)
-        .start_with_name("PEER")
-        .await;
-    ensure!(
-        peer.node_ctx.config.peer_id() == peer_id,
-        "setup: peer id changed on restart"
-    );
-    ensure!(
-        peer.get_gossip_addr() == gossip_addr,
-        "setup: peer gossip address changed on restart (was {gossip_addr}, now {})",
-        peer.get_gossip_addr()
-    );
-    ensure!(
-        peer.get_peer_addr() == api_addr,
-        "setup: peer api address changed on restart (was {api_addr}, now {})",
-        peer.get_peer_addr()
-    );
-
-    wait_for_startup_sync(&peer, &genesis, adjusted(20)).await?;
-    // Unreachable dials for this peer id. The peer list keeps the real
-    // address, so the body pull of the block mined next still reaches the
-    // peer. The breaker has to be open at that pull.
-    open_pull_breaker(&genesis, peer_id).await?;
-    ensure!(
-        pull_breaker_is_open(&genesis, peer_id),
-        "setup: pull breaker is not open for peer {peer_id} immediately before the peer mines ({})",
-        breaker_summary(&genesis)
-    );
-    let ancestor_height = tip(&genesis)?.0;
-    mine_and_expect_convergence(&genesis, &peer, ancestor_height, migration_depth).await?;
-
-    peer.stop().await;
-    genesis.stop().await;
-    Ok(())
-}
-
-/// Broadcast off, reception on: health answers `GossipDisabled`, and the
-/// peer still serves pulls. Those replies must not open the block-pull
-/// breaker. The peer then mines, and both chains adopt the block before
-/// migration.
-#[test_log::test(tokio::test)]
-async fn slow_heavy_gossip_disabled_peer_stays_usable_and_block_converges() -> eyre::Result<()> {
-    let (genesis, peer, migration_depth) = start_trusted_miners().await?;
-    let peer_id = peer.node_ctx.config.peer_id();
+    // ─── Part 1: GossipDisabled health replies keep pull breaker closed ───
     ensure!(
         peer.node_ctx.sync_state.is_gossip_broadcast_enabled(),
         "setup: peer gossip broadcast is already disabled"
@@ -544,8 +498,6 @@ async fn slow_heavy_gossip_disabled_peer_stays_usable_and_block_converges() -> e
     let (online, _) = peer_status(&genesis, peer_id)?;
     ensure!(online, "setup: peer is offline before gossip is disabled");
 
-    // Same shape as startup sync: broadcast off, reception still on.
-    // Health then answers GossipDisabled.
     peer.node_ctx.sync_state.set_gossip_broadcast_enabled(false);
     ensure!(
         !peer.node_ctx.sync_state.is_gossip_broadcast_enabled(),
@@ -556,9 +508,6 @@ async fn slow_heavy_gossip_disabled_peer_stays_usable_and_block_converges() -> e
         "setup: disabling broadcast also disabled reception"
     );
 
-    // Enough replies to open the production breaker when GossipDisabled
-    // records a failure. A transport error is a setup failure: the peer
-    // has to answer.
     let peer_entry = genesis
         .node_ctx
         .peer_list
@@ -580,8 +529,6 @@ async fn slow_heavy_gossip_disabled_peer_stays_usable_and_block_converges() -> e
             "setup: health probe did not get a reply while gossip broadcast is disabled ({result:?})"
         );
     }
-    // Broadcast back on so the mined block is pushed. The replies above
-    // are what decide the breaker.
     peer.node_ctx.sync_state.set_gossip_broadcast_enabled(true);
 
     let genesis_tip = tip(&genesis)?;
@@ -596,6 +543,38 @@ async fn slow_heavy_gossip_disabled_peer_stays_usable_and_block_converges() -> e
         breaker_summary(&genesis)
     );
     mine_and_expect_convergence(&genesis, &peer, genesis_tip.0, migration_depth).await?;
+
+    // ─── Part 2: Restarted peer on pinned ports + open pull breaker still converges ───
+    let (peer, peer_ports) = stop_and_hold_ports(peer).await?;
+    let (peer_http, peer_gossip) = peer_ports.into_listeners();
+    let peer = peer
+        .with_listeners(peer_http, peer_gossip)
+        .start_with_name("PEER")
+        .await;
+    ensure!(
+        peer.node_ctx.config.peer_id() == peer_id,
+        "setup: peer id changed on restart"
+    );
+    ensure!(
+        peer.get_gossip_addr() == gossip_addr,
+        "setup: peer gossip address changed on restart (was {gossip_addr}, now {})",
+        peer.get_gossip_addr()
+    );
+    ensure!(
+        peer.get_peer_addr() == api_addr,
+        "setup: peer api address changed on restart (was {api_addr}, now {})",
+        peer.get_peer_addr()
+    );
+
+    wait_for_startup_sync(&peer, &genesis, adjusted(20)).await?;
+    open_pull_breaker(&genesis, peer_id).await?;
+    ensure!(
+        pull_breaker_is_open(&genesis, peer_id),
+        "setup: pull breaker is not open for peer {peer_id} immediately before the peer mines ({})",
+        breaker_summary(&genesis)
+    );
+    let ancestor_height = tip(&genesis)?.0;
+    mine_and_expect_convergence(&genesis, &peer, ancestor_height, migration_depth).await?;
 
     peer.stop().await;
     genesis.stop().await;

@@ -564,8 +564,11 @@ impl GossipCacheKey {
         Self::ExecutionPayload(sealed_block.hash())
     }
 
+    /// Keyed by [`IngressProof::id`], a hash of the signature. A reanchor
+    /// keeps the Merkle root but signs a new anchor, so the repaired proof
+    /// must not collide with the original in a peer's gossip cache.
     pub fn ingress_proof(ingress_proof: &IngressProof) -> Self {
-        Self::IngressProof(ingress_proof.proof)
+        Self::IngressProof(ingress_proof.id())
     }
 }
 
@@ -605,5 +608,39 @@ impl<T> From<GossipRequestV2<T>> for GossipRequestV1<T> {
             miner_address: v2.miner_address,
             data: v2.data,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ConsensusConfig, GossipCacheKey, H256, IngressProof, irys::IrysSigner};
+
+    /// A reanchor keeps the proof's Merkle root and re-signs it. Gossip must
+    /// treat the re-signed proof as new data, or a peer that saw the original
+    /// in the last five minutes drops the repair.
+    #[test]
+    fn ingress_proof_gossip_key_changes_when_the_proof_is_re_signed() -> eyre::Result<()> {
+        let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        let mut original = IngressProof::default();
+        original.data_root = H256::random();
+        original.proof = H256::random();
+        original.anchor = H256::random();
+        signer.sign_ingress_proof(&mut original)?;
+
+        let mut reanchored = original.clone();
+        reanchored.anchor = H256::random();
+        signer.sign_ingress_proof(&mut reanchored)?;
+
+        assert_eq!(reanchored.proof, original.proof);
+        assert_ne!(
+            GossipCacheKey::ingress_proof(&reanchored),
+            GossipCacheKey::ingress_proof(&original)
+        );
+        assert_eq!(
+            GossipCacheKey::ingress_proof(&original.clone()),
+            GossipCacheKey::ingress_proof(&original),
+            "an unchanged proof keeps its key, so gossip still deduplicates it"
+        );
+        Ok(())
     }
 }

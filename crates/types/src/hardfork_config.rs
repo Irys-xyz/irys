@@ -44,11 +44,7 @@ pub struct IrysHardforkConfig {
 
     /// Echo hardfork - requires the PoA partition to belong to the block miner.
     /// Active for blocks at or above `activation_height`. None means disabled.
-    /// A config file that does not set it gets Echo from genesis.
-    #[serde(
-        default = "Echo::from_genesis",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo: Option<Echo>,
     /// Fission hardfork (partition resize) - shrinks partitions and the HDD recall range,
     /// switches slot allocation to a target-based rule, and expands the
@@ -91,7 +87,7 @@ pub struct Echo {
 }
 
 impl Echo {
-    /// Echo active from genesis: the default for a config file that does not set it.
+    /// Echo active from genesis (height 0).
     pub fn from_genesis() -> Option<Self> {
         Some(Self {
             activation_height: 0,
@@ -1035,8 +1031,22 @@ mod tests {
         assert_eq!(config.frontier.number_of_ingress_proofs_total, 5);
         assert_eq!(config.frontier.number_of_ingress_proofs_from_assignees, 2);
         assert!(config.delta.is_none());
-        // A config file without [echo] gets Echo from genesis.
-        assert_eq!(config.echo, Echo::from_genesis());
+        // Omitting [echo] leaves Echo disabled (consistent with other optional hardforks).
+        assert!(config.echo.is_none());
+    }
+
+    #[test]
+    fn test_toml_echo_none_roundtrip_stays_none() {
+        let mut consensus = crate::ConsensusConfig::testing();
+        consensus.hardforks.echo = None;
+        let original_hash = consensus.keccak256_hash();
+
+        let toml_str = toml::to_string_pretty(&consensus).unwrap();
+        let parsed: crate::ConsensusConfig = toml::from_str(&toml_str).unwrap();
+
+        assert!(parsed.hardforks.echo.is_none());
+        assert_eq!(parsed, consensus);
+        assert_eq!(parsed.keccak256_hash(), original_hash);
     }
 
     #[test]

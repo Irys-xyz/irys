@@ -314,6 +314,23 @@ impl Config {
             self.consensus.block_migration_depth,
         );
 
+        // A new ingress proof anchors to the latest migrated block. Proof
+        // generation can run before the tip's own migration, so that block can
+        // sit `block_migration_depth + 1` below the tip. The tx confirmed at the
+        // tip migrates, and its header reaches the consensus database,
+        // `block_migration_depth` blocks later; the prune pass deletes an
+        // expired proof whose tx has no header. The window must span both, so
+        // it must exceed twice the migration depth. That also keeps the proof
+        // valid for the next block, because `block_migration_depth` is > 0.
+        ensure!(
+            u32::from(self.consensus.mempool.ingress_proof_anchor_expiry_depth)
+                > self.consensus.block_migration_depth.saturating_mul(2),
+            "ingress_proof_anchor_expiry_depth ({}) must be > 2 * block_migration_depth ({}): \
+             a new ingress proof must stay inside its anchor window until its tx migrates",
+            self.consensus.mempool.ingress_proof_anchor_expiry_depth,
+            self.consensus.block_migration_depth.saturating_mul(2),
+        );
+
         // Commitment anchors must survive at least until their anchor block
         // migrates; but they may outlive the reorg window (resolved from the
         // finalized index below the floor), so they are NOT capped at
@@ -501,12 +518,14 @@ impl Config {
             self.consensus.vdf.num_checkpoints_in_vdf_step,
         );
 
-        // The reset-boundary confirmation gate parks the VDF loop at a boundary
-        // until the rotation block is confirmed (block_migration_depth deep). For the gate to
-        // reopen before the next boundary — i.e. for honest mining not to wedge — a reset
-        // window must comfortably outspan the confirmation lag. With the VDF clocked at ~1
-        // step/sec a block spans ~block_time steps, so the lag is block_migration_depth blocks
-        // ≈ block_migration_depth * block_time steps; require 2x that for headroom.
+        // A reorg within block_migration_depth changes the reset seed of a boundary the VDF
+        // loop already crossed only when the loop is about a reset window or more past the
+        // fork point (see `irys_vdf::first_divergent_boundary`). With the VDF clocked at ~1
+        // step/sec a block spans ~block_time steps, so the confirmation lag is
+        // block_migration_depth blocks ≈ block_migration_depth * block_time steps. A reset
+        // window of 2x that makes such reorgs, and the recompute they cost, rare unless the
+        // chain runs much slower than block_time. This is a heuristic, not a bound, and the
+        // loop never waits on it: see `design/docs/vdf-reset-seed-fork-handling.md`.
         let reset_window_steps = self.consensus.vdf.reset_frequency as u64;
         let confirmation_lag_steps = (self.consensus.block_migration_depth as u64)
             .saturating_mul(self.consensus.difficulty_adjustment.block_time);
@@ -523,7 +542,7 @@ impl Config {
             })?;
         ensure!(
             reset_window_steps >= required_reset_window_steps,
-            "vdf.reset_frequency ({} steps) must be >= 2x the confirmation lag ({} steps = block_migration_depth {} x block_time {}s); a smaller reset window wedges honest mining at the reset boundary",
+            "vdf.reset_frequency ({} steps) must be >= 2x the confirmation lag ({} steps = block_migration_depth {} x block_time {}s); a smaller reset window lets reorgs within the migration depth change reset seeds the VDF already folded",
             reset_window_steps,
             required_reset_window_steps,
             self.consensus.block_migration_depth,
@@ -1355,6 +1374,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use toml;
 
+    /// `crates/config/templates`, found from the test's package directory at run time: an
+    /// `env!("CARGO_MANIFEST_DIR")` would tie this crate's test binary to one checkout.
+    pub(super) fn templates_dir() -> PathBuf {
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set by cargo test and nextest");
+        PathBuf::from(manifest_dir)
+            .parent()
+            .expect("crates/types has a parent directory")
+            .join("config")
+            .join("templates")
+    }
+
     /// Publish storage fees pay for the ingress proof total before Delta and for the
     /// slot replica count from Delta.
     #[test]
@@ -1949,12 +1980,7 @@ mod tests {
 
     #[test]
     fn test_parse_testnet_config_template() {
-        let template_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates")
-            .join("testnet_config.toml");
+        let template_path = templates_dir().join("testnet_config.toml");
 
         println!("path: {template_path:?}");
 
@@ -1974,12 +2000,7 @@ mod tests {
 
     #[test]
     fn test_parse_mainnet_config_template() {
-        let template_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates")
-            .join("mainnet_config.toml");
+        let template_path = templates_dir().join("mainnet_config.toml");
 
         println!("path: {template_path:?}");
 
@@ -2541,6 +2562,13 @@ mod validate_tests {
         },
         "tx_anchor_expiry_depth"
     )]
+    #[case::ingress_proof_anchor_expiry_at_twice_migration_depth(
+        |c: &mut ConsensusConfig| {
+            c.block_migration_depth = 6;
+            c.mempool.ingress_proof_anchor_expiry_depth = 12;
+        },
+        "must be > 2 * block_migration_depth"
+    )]
     fn validate_rejects_depth_invariant_violations(
         #[case] mutate: fn(&mut ConsensusConfig),
         #[case] expected_msg: &str,
@@ -2552,6 +2580,23 @@ mod validate_tests {
             err_str.contains(expected_msg),
             "expected error containing {expected_msg:?}, got: {err_str}"
         );
+    }
+
+    /// The smallest ingress proof anchor window the bound accepts, one block
+    /// past twice the migration depth. The 1/3 pair is the one chain tests use.
+    #[rstest]
+    #[case::presets_migration_depth(6, 13)]
+    #[case::chain_tests_migration_depth(1, 3)]
+    fn validate_accepts_ingress_proof_anchor_expiry_just_past_twice_migration_depth(
+        #[case] block_migration_depth: u32,
+        #[case] ingress_proof_anchor_expiry_depth: u16,
+    ) {
+        config_with_consensus(|c| {
+            c.block_migration_depth = block_migration_depth;
+            c.mempool.ingress_proof_anchor_expiry_depth = ingress_proof_anchor_expiry_depth;
+        })
+        .validate()
+        .expect("an anchor window of 2 * block_migration_depth + 1 is valid");
     }
 
     /// Runtime panic / freeze configs that used to pass validate() — message substring match.
@@ -2723,11 +2768,7 @@ mod validate_tests {
     /// defaults to production).
     #[test]
     fn validate_accepts_shipped_consensus_presets_and_templates() {
-        let templates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("config")
-            .join("templates");
+        let templates_dir = super::tests::templates_dir();
         let mut node_configs = Vec::new();
         for (label, consensus) in [
             ("mainnet preset", ConsensusConfig::mainnet()),
@@ -2775,8 +2816,8 @@ mod validate_tests {
     }
 
     #[test]
-    fn validate_rejects_reset_frequency_below_confirmation_gate() {
-        // One step below the gate's liveness floor (2x the confirmation lag), computed from
+    fn validate_rejects_reset_frequency_below_reorg_recompute_heuristic() {
+        // One step below the 2x confirmation-lag reorg-recompute heuristic, computed from
         // the config so the test stays correct if the testing defaults change.
         let cfg = config_with_consensus(|c| {
             let floor = 2 * c.block_migration_depth as u64 * c.difficulty_adjustment.block_time;

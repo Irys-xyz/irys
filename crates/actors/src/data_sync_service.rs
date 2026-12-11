@@ -148,7 +148,7 @@ pub enum DeliveryError {
     /// dropped and the offset is retried.
     UnconfirmedPacking(String),
     /// Direct route: the body names a different data root, tx offset, or data
-    /// size than the placement captured when it arrived. The peer is at fault
+    /// size than the placement captured when the request was dispatched. The peer is at fault
     /// only if that placement is still current; a rollback in between means
     /// the peer may have served the new chunk correctly.
     PlacementMismatch {
@@ -204,7 +204,7 @@ enum DeliveryRoute {
 
 /// Check a body for the direct route: it must be the chunk indexed at the
 /// requested offset, and its bytes must match its data path. With the
-/// placement fields equal, the data-path check runs against the local data
+/// placement fields equal, the data-path check runs against the requested data
 /// root, tx offset, and data size.
 fn check_against_placement(
     unpacked: UnpackedChunk,
@@ -319,7 +319,7 @@ async fn unpack_off_loop(
 }
 
 /// Unpack, then check the body. On the direct route it is checked against
-/// the local placement and returned for the storage-module write.
+/// the request's captured placement and returned for the storage-module write.
 ///
 /// On the ingress route it is checked against its own data path, then
 /// handed to ingress. Ingress can accept a body it did not hash, so the path
@@ -1230,11 +1230,17 @@ impl DataSyncServiceInner {
         peer_addr: IrysAddress,
         chunk: ChunkFormat,
     ) -> eyre::Result<bool> {
-        let requested_at = match self.chunk_orchestrators.get_mut(&storage_module_id) {
+        let tracked_request = match self.chunk_orchestrators.get_mut(&storage_module_id) {
             // Releases the peer slot. Validation and ingress can still reject
             // the body; that path counts the failure without a second release.
             Some(orchestrator) => match orchestrator.on_chunk_fetched(chunk_offset, peer_addr) {
-                Ok(record) => Some(record.start_time),
+                Ok(record) => Some((
+                    record.start_time,
+                    orchestrator
+                        .chunk_requests
+                        .get(&chunk_offset)
+                        .and_then(|request| request.expected_placement),
+                )),
                 Err(error) => {
                     debug!(
                         storage_module.id = storage_module_id,
@@ -1250,8 +1256,8 @@ impl DataSyncServiceInner {
 
         // A body no request waits for still goes to ingress, which writes it
         // wherever it belongs. Nothing here would write a direct-route body.
-        let route = if requested_at.is_some() {
-            self.delivery_route(storage_module_id, chunk_offset)
+        let route = if let Some((_, expected_placement)) = tracked_request {
+            self.delivery_route(storage_module_id, expected_placement)
         } else {
             DeliveryRoute::Ingress
         };
@@ -1271,7 +1277,7 @@ impl DataSyncServiceInner {
                 // Release the held-body place before the result is sent, so
                 // the refill that handles it can count this body as gone.
                 drop(held);
-                let Some(requested_at) = requested_at else {
+                let Some((requested_at, _)) = tracked_request else {
                     if let Err(error) = result {
                         debug!("untracked data-sync body was not accepted: {error}");
                     }
@@ -1290,16 +1296,16 @@ impl DataSyncServiceInner {
             .instrument(tracing::Span::current()),
         );
         // A tracked body released its peer slot in `on_chunk_fetched`.
-        Ok(requested_at.is_some())
+        Ok(tracked_request.is_some())
     }
 
-    /// Direct for Publish and the term ledgers when this offset has a local
-    /// placement. Submit, an unknown ledger, and a missing or unreadable
-    /// placement use ingress, which keeps the missing-index handling.
+    /// Direct for Publish and the term ledgers when the request captured a
+    /// placement. Submit, an unknown ledger, and a missing placement use
+    /// ingress, which keeps the missing-index handling.
     fn delivery_route(
         &self,
         storage_module_id: usize,
-        chunk_offset: PartitionChunkOffset,
+        expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
     ) -> DeliveryRoute {
         let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
             return DeliveryRoute::Ingress;
@@ -1308,7 +1314,7 @@ impl DataSyncServiceInner {
             Ok(DataLedger::Publish | DataLedger::OneYear | DataLedger::ThirtyDay) => {}
             Ok(DataLedger::Submit) | Err(_) => return DeliveryRoute::Ingress,
         }
-        match self.local_placement(storage_module_id, chunk_offset) {
+        match expected_placement {
             Some((data_root, tx_offset, data_size)) => DeliveryRoute::Direct {
                 data_root,
                 tx_offset,
@@ -1367,15 +1373,7 @@ impl DataSyncServiceInner {
         requested_at: Instant,
         result: Result<UnpackedChunk, DeliveryError>,
     ) -> eyre::Result<()> {
-        // A field mismatch is the peer's fault only if the placement it was
-        // checked against is still the one indexed here.
-        let placement_moved = match &result {
-            Err(DeliveryError::PlacementMismatch { expected, .. }) => {
-                self.local_placement(storage_module_id, chunk_offset) != Some(*expected)
-            }
-            _ => false,
-        };
-        let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) else {
+        let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
             debug!(
                 storage_module.id = storage_module_id,
                 chunk.offset = %chunk_offset,
@@ -1394,15 +1392,25 @@ impl DataSyncServiceInner {
             return Ok(());
         }
 
+        let expected_placement = orchestrator
+            .chunk_requests
+            .get(&chunk_offset)
+            .and_then(|request| request.expected_placement);
+        if expected_placement.is_some()
+            && self.local_placement(storage_module_id, chunk_offset) != expected_placement
+        {
+            self.chunk_orchestrators
+                .get_mut(&storage_module_id)
+                .expect("orchestrator checked above")
+                .requeue_after_local_write_failure(chunk_offset)?;
+            return Err(eyre::eyre!(
+                "the placement at offset {chunk_offset} changed while its body was in delivery; retrying without blaming the peer"
+            ));
+        }
+
         let unpacked_chunk = match result {
             Ok(unpacked) => unpacked,
             Err(error) => {
-                if placement_moved {
-                    orchestrator.requeue_after_local_write_failure(chunk_offset)?;
-                    return Err(eyre::eyre!(
-                        "the placement at offset {chunk_offset} changed while its body was in delivery; retrying without blaming the peer: {error}"
-                    ));
-                }
                 if error.is_peer_fault() {
                     self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
                 } else if matches!(error, DeliveryError::UnconfirmedPacking(_)) {
@@ -1410,7 +1418,10 @@ impl DataSyncServiceInner {
                     // a node failure. Every honest chunk can miss during
                     // catch-up, so this is not an error. The peer is not
                     // asked again for this offset until the retry backs off.
-                    orchestrator.on_ingressed_chunk_unconfirmed(chunk_offset, peer_addr)?;
+                    self.chunk_orchestrators
+                        .get_mut(&storage_module_id)
+                        .expect("orchestrator checked above")
+                        .on_ingressed_chunk_unconfirmed(chunk_offset, peer_addr)?;
                     debug!(
                         storage_module.id = storage_module_id,
                         chunk.offset = %chunk_offset,
@@ -1422,7 +1433,10 @@ impl DataSyncServiceInner {
                     // The peer delivered valid bytes as far as the network is
                     // concerned; local ingress/database pressure must not
                     // penalize that peer, but the offset remains unresolved.
-                    orchestrator.requeue_after_local_write_failure(chunk_offset)?;
+                    self.chunk_orchestrators
+                        .get_mut(&storage_module_id)
+                        .expect("orchestrator checked above")
+                        .requeue_after_local_write_failure(chunk_offset)?;
                 }
                 return Err(eyre::eyre!(
                     "data sync did not accept the peer body before durable write: {error}"
@@ -1430,24 +1444,41 @@ impl DataSyncServiceInner {
             }
         };
 
+        if let Some((data_root, tx_offset, data_size)) = expected_placement
+            && (unpacked_chunk.data_root != data_root
+                || unpacked_chunk.tx_offset != tx_offset
+                || unpacked_chunk.data_size != data_size)
+        {
+            self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
+            return Err(eyre::eyre!(
+                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                unpacked_chunk.data_root,
+                unpacked_chunk.tx_offset,
+                unpacked_chunk.data_size,
+            ));
+        }
+
         // The body matches its own data path. It still has to be the chunk
         // indexed at the offset we asked for. A self-consistent chunk for
         // another data_root would otherwise be written at that root's
         // placement, and the requested offset would be blocked or re-queued
         // with the peer still eligible. A missing local index is not a
         // mismatch: the enqueue path still classifies that write.
-        let mismatched_placement =
-            storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id)
-                .and_then(|sm| {
-                    irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-                        sm.data_root_and_tx_offset_at(chunk_offset)
-                    })
-                    .ok()
-                    .flatten()
-                    .filter(|(root, tx_offset)| {
-                        *root != unpacked_chunk.data_root || *tx_offset != unpacked_chunk.tx_offset
-                    })
-                });
+        let mismatched_placement = if expected_placement.is_some() {
+            None
+        } else {
+            match storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id) {
+                Some(sm) => irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
+                    sm.data_root_and_tx_offset_at(chunk_offset)
+                })
+                .ok()
+                .flatten()
+                .filter(|(root, tx_offset)| {
+                    *root != unpacked_chunk.data_root || *tx_offset != unpacked_chunk.tx_offset
+                }),
+                None => None,
+            }
+        };
         if let Some((local_root, local_tx_offset)) = mismatched_placement {
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
@@ -3347,6 +3378,7 @@ mod peer_chunk_validation_tests {
         offset: PartitionChunkOffset,
         peer: IrysAddress,
     ) {
+        let expected_placement = inner.local_placement(storage_module_id, offset);
         let orchestrator = inner
             .chunk_orchestrators
             .get_mut(&storage_module_id)
@@ -3361,6 +3393,7 @@ mod peer_chunk_validation_tests {
                 ready_since: Instant::now(),
                 local_cache_miss: false,
                 body_in_ingress: false,
+                expected_placement,
             },
         );
     }
@@ -3793,8 +3826,9 @@ mod peer_chunk_validation_tests {
             DataLedger::ThirtyDay,
         ] {
             let (h, _tmp) = route_harness(ledger, true);
+            let expected = h.inner.local_placement(h.sm.id, offset);
             assert_eq!(
-                h.inner.delivery_route(h.sm.id, offset),
+                h.inner.delivery_route(h.sm.id, expected),
                 super::DeliveryRoute::Direct {
                     data_root: h.chunk.data_root,
                     tx_offset: h.chunk.tx_offset,
@@ -3804,14 +3838,15 @@ mod peer_chunk_validation_tests {
             );
         }
         let (submit, _tmp_submit) = route_harness(DataLedger::Submit, true);
+        let expected = submit.inner.local_placement(submit.sm.id, offset);
         assert_eq!(
-            submit.inner.delivery_route(submit.sm.id, offset),
+            submit.inner.delivery_route(submit.sm.id, expected),
             super::DeliveryRoute::Ingress,
             "Submit keeps the compact-leaf fence"
         );
         let (unplaced, _tmp_unplaced) = route_harness(DataLedger::ThirtyDay, false);
         assert_eq!(
-            unplaced.inner.delivery_route(unplaced.sm.id, offset),
+            unplaced.inner.delivery_route(unplaced.sm.id, None),
             super::DeliveryRoute::Ingress,
             "no placement: ingress keeps the missing-index handling"
         );
@@ -3905,26 +3940,76 @@ mod peer_chunk_validation_tests {
         );
     }
 
-    /// The direct route checks the body against this offset's placement. A
-    /// body that disagrees on data size is the peer's fault.
-    /// A rollback can change the placement while a body is in delivery. A
-    /// body that no longer matches the captured placement is then retried
-    /// without blaming the peer, which may have served the new chunk.
+    /// A rollback can replace the placement after dispatch but before the
+    /// honest response arrives. The response is checked against the request's
+    /// placement, then requeued without excluding or scoring down the peer.
     #[tokio::test]
     async fn a_placement_change_during_delivery_does_not_blame_the_peer() {
         let offset = PartitionChunkOffset::from(0_u32);
         let peer = IrysAddress::from([9_u8; 20]);
         let (mut h, _tmp) = route_harness(DataLedger::ThirtyDay, true);
-        mark_requested(&mut h.inner, h.sm.id, offset, peer);
-        let other = UnpackedChunk {
-            data_size: h.chunk.data_size + 1,
-            ..h.chunk.clone()
+
+        let peer_item = irys_types::PeerListItem {
+            mining_address: peer,
+            address: irys_types::PeerAddress {
+                api: "127.0.0.1:19009".parse().expect("peer address"),
+                ..Default::default()
+            },
+            is_online: true,
+            ..Default::default()
         };
+        let mut manager = super::peer_bandwidth_manager::PeerBandwidthManager::new(
+            &peer,
+            &peer_item,
+            &h.inner.config,
+        );
+        manager.on_chunk_request_started();
         h.inner
-            .on_chunk_completed(h.sm.id, offset, peer, ChunkFormat::Unpacked(other))
-            .expect("completion");
+            .active_peer_bandwidth_managers
+            .write()
+            .unwrap()
+            .insert(peer, manager);
+
+        mark_requested(&mut h.inner, h.sm.id, offset, peer);
+        let requested_placement = h.inner.local_placement(h.sm.id, offset);
+        assert_eq!(
+            requested_placement,
+            Some((h.chunk.data_root, h.chunk.tx_offset, h.chunk.data_size))
+        );
+
+        let signer = IrysSigner::random_signer(&h.inner.config.consensus);
+        let replacement_tx = signer
+            .create_transaction(vec![8_u8; 32], H256::zero())
+            .expect("replacement tx");
+        let replacement_tx = signer
+            .sign_transaction(replacement_tx)
+            .expect("sign replacement");
+        let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            std::slice::from_ref(&replacement_tx.header),
+        );
         h.sm.rollback_unassigned_range(offset, offset, &[h.chunk.data_root])
-            .expect("rollback");
+            .expect("rollback old placement");
+        h.sm.index_transaction_data(
+            &replacement_tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            1,
+        )
+        .expect("index replacement placement");
+        assert_ne!(
+            h.inner.local_placement(h.sm.id, offset),
+            requested_placement,
+            "the response arrives after the placement moved"
+        );
+
+        h.inner
+            .on_chunk_completed(
+                h.sm.id,
+                offset,
+                peer,
+                ChunkFormat::Unpacked(h.chunk.clone()),
+            )
+            .expect("completion");
 
         let (msg, _span) = h.data_sync_rx.recv().await.expect("result").into_parts();
         let DataSyncServiceMessage::ChunkIngressed {
@@ -3954,6 +4039,10 @@ mod peer_chunk_validation_tests {
             "the peer is not blamed for a placement that moved"
         );
         assert!(matches!(request.request_state, ChunkRequestState::Pending));
+        let managers = h.inner.active_peer_bandwidth_managers.read().unwrap();
+        let manager = managers.get(&peer).expect("peer manager");
+        assert_eq!(manager.consecutive_failures(), 0, "no peer score cut");
+        assert_eq!(manager.total_failures(), 0, "no peer failure recorded");
     }
 
     #[tokio::test]
@@ -4740,6 +4829,7 @@ mod assignment_follow_tests {
                     ready_since: Instant::now(),
                     local_cache_miss: false,
                     body_in_ingress: false,
+                    expected_placement: None,
                 },
             );
 
@@ -4960,6 +5050,7 @@ mod assignment_follow_tests {
                     ready_since: Instant::now(),
                     local_cache_miss: false,
                     body_in_ingress: false,
+                    expected_placement: None,
                 },
             );
     }

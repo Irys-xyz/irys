@@ -7,10 +7,7 @@ pub mod trend;
 
 use std::path::PathBuf;
 
-/// The catalogue directory in this checkout: the workspace root is the parent of the xtask crate.
+/// The catalogue directory in this checkout.
 pub fn default_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate has a parent directory")
-        .join(catalogue::CATALOGUE_DIR)
+    crate::util::workspace_root().join(catalogue::CATALOGUE_DIR)
 }

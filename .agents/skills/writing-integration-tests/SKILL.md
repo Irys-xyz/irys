@@ -94,8 +94,8 @@ Study these as templates when writing new tests:
 | **Fork recovery & reorg** | `slow_heavy_fork_recovery_submit_tx_test` | `multi_node/fork_recovery.rs` |
 | **Epoch transitions + commitments** | `heavy_test_commitments_3epochs_test` | `api/tx_commitments.rs` |
 | **Validation rejection (evil strategy)** | `slow_heavy_block_insufficient_perm_fee_gets_rejected` | `validation/data_tx_pricing.rs` |
-| **Data upload + chunk migration** | `heavy_data_promotion_test` | `promotion/data_promotion_basic.rs` |
-| **Node restart** | `heavy_test_can_resume_from_genesis_startup_with_ctx` | `startup/startup.rs` |
+| **Data upload + chunk migration** | `heavy_double_root_data_promotion_test` | `promotion/data_promotion_double.rs` |
+| **Node restart** | `slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index` | `startup/startup.rs` |
 | **Mempool & tx ordering** | tests in | `multi_node/mempool_tests.rs` |
 
 All paths relative to `crates/chain/tests/`.

@@ -231,7 +231,9 @@ impl Amount<Irys> {
     ) -> Result<Self> {
         // The formula is: pledge_value = pledge_base_fee / ((count + 1) ^ decay_rate)
         // We use the identity: x^y = exp(y * ln(x))
-        let count_plus_one = current_pledge_count + 1;
+        let count_plus_one = current_pledge_count
+            .checked_add(1)
+            .ok_or_else(|| eyre!("pledge count overflow: {current_pledge_count}"))?;
 
         // Convert count+1 to fixed-point
         let count_fp18 = safe_mul(U256::from(count_plus_one), TOKEN_SCALE)?;
@@ -2829,5 +2831,15 @@ mod tests {
     fn decimal_to_u256_rejects_negative() {
         let result = Amount::<()>::decimal_to_u256(dec!(-1.0), TOKEN_SCALE_NATIVE);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn apply_pledge_decay_rejects_u64_max_without_panicking() {
+        let base_fee = Amount::token(dec!(100.0)).unwrap();
+        let decay_rate = Amount::percentage(dec!(0.50)).unwrap();
+        let err = base_fee
+            .apply_pledge_decay(u64::MAX, decay_rate)
+            .expect_err("u64::MAX pledge count must return Err instead of panicking");
+        assert!(err.to_string().contains("pledge count overflow"), "{err}");
     }
 }

@@ -21,7 +21,7 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 
 # serial tests
 [[profile.default.overrides]]
-filter = 'test(/.*serial_.*/)'
+filter = 'test(/(^|::)serial_/)'
 test-group = 'serial'
 
 # slow tests. Priority is capped at 100; keep this below that so individual

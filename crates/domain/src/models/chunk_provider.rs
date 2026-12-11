@@ -8,6 +8,7 @@ use irys_types::{
 };
 use nodit::interval::ii;
 use opentelemetry::{KeyValue, global, metrics::Counter};
+use std::collections::BTreeSet;
 use std::sync::{
     LazyLock,
     atomic::{AtomicU64, Ordering},
@@ -80,6 +81,7 @@ fn warn_omitted_cache_read(
 #[cfg(test)]
 thread_local! {
     static CACHE_READ_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_READ_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static CHUNK_READ_NOTES: std::cell::RefCell<Vec<(&'static str, &'static str, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Remaining `collect_data_root_infos` reads that fail before the database.
@@ -89,6 +91,11 @@ thread_local! {
 #[cfg(test)]
 fn set_cache_read_fault(tx_offset: Option<u32>) {
     CACHE_READ_FAULT.with(|cell| cell.set(tx_offset));
+}
+
+#[cfg(test)]
+fn set_placement_read_fault(partition_offset: Option<u32>) {
+    PLACEMENT_READ_FAULT.with(|cell| cell.set(partition_offset));
 }
 
 #[cfg(test)]
@@ -131,6 +138,17 @@ fn read_data_root_placements(
         return Err(eyre::eyre!("injected data root index error"));
     }
     sm.collect_data_root_infos(data_root)
+}
+
+fn read_placement(
+    module: &crate::StorageModule,
+    partition_offset: PartitionChunkOffset,
+) -> eyre::Result<Option<(DataRoot, TxChunkOffset)>> {
+    #[cfg(test)]
+    if PLACEMENT_READ_FAULT.with(std::cell::Cell::get) == Some(partition_offset.0) {
+        return Err(eyre::eyre!("injected placement index error"));
+    }
+    module.data_root_and_tx_offset_at(partition_offset)
 }
 
 fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<UnpackedChunk> {
@@ -225,7 +243,9 @@ impl ChunkProvider {
 
     /// Unpacked chunks for the inclusive ledger span `[from, to]`, ordered by
     /// ledger offset. A storage read error is omitted when another offset is
-    /// present or absent, and returned when every offset failed to read.
+    /// present or absent, and returned when every offset failed to read. Two
+    /// modules can cover one offset during slot turnover: an offset fails only
+    /// when no module served it.
     pub fn get_unpacked_chunks_by_ledger_span(
         &self,
         ledger: DataLedger,
@@ -246,7 +266,7 @@ impl ChunkProvider {
         let modules =
             get_overlapped_storage_modules(&self.storage_modules_guard, ledger, &requested);
         let mut out = Vec::new();
-        let mut read_failures = 0_u64;
+        let mut failed_offsets = BTreeSet::new();
         let mut last_read_error: Option<eyre::Report> = None;
         for module in modules {
             // Selected for `ledger`. The token is not captured yet. A ledger
@@ -380,7 +400,7 @@ impl ChunkProvider {
                         }
                         Err(error) => {
                             note_chunk_read(SERVE_SPAN, "storage_module", "error");
-                            read_failures += 1;
+                            failed_offsets.insert(ledger_offset);
                             last_read_error = Some(error);
                         }
                     }
@@ -410,16 +430,14 @@ impl ChunkProvider {
                         Ok(Some(cached)) => out.push((ledger_offset, cached)),
                         Ok(None) => {
                             if let Some(error) = read_error {
-                                read_failures += 1;
+                                failed_offsets.insert(ledger_offset);
                                 last_read_error = Some(error);
                             }
                         }
                         Err(cache_error) => {
                             warn_omitted_cache_read(ledger_offset, cursor, &cache_error);
-                            if let Some(error) = read_error {
-                                read_failures += 1;
-                                last_read_error = Some(error);
-                            }
+                            failed_offsets.insert(ledger_offset);
+                            last_read_error = Some(read_error.unwrap_or(cache_error));
                         }
                     }
                 }
@@ -430,7 +448,10 @@ impl ChunkProvider {
             }
         }
         out.sort_by_key(|(offset, _)| *offset);
-        if requested_len > 0 && read_failures == requested_len {
+        for (offset, _) in &out {
+            failed_offsets.remove(offset);
+        }
+        if requested_len > 0 && failed_offsets.len() as u64 == requested_len {
             return Err(last_read_error.unwrap_or_else(|| eyre::eyre!("chunk span read failed")));
         }
         Ok(out)
@@ -442,16 +463,16 @@ impl ChunkProvider {
         module: &crate::StorageModule,
         partition_offset: PartitionChunkOffset,
     ) -> eyre::Result<Option<UnpackedChunk>> {
-        let placement = match module.data_root_and_tx_offset_at(partition_offset) {
+        let placement = match read_placement(module, partition_offset) {
             Ok(placement) => placement,
             Err(error) => {
                 debug!(
                     error = %error,
                     partition.offset = partition_offset.0,
-                    "index lookup failed; omitting offset"
+                    "index lookup failed"
                 );
                 note_chunk_read(caller, "storage_module", "error");
-                return Ok(None);
+                return Err(error);
             }
         };
         let Some((data_root, tx_offset)) = placement else {
@@ -1481,6 +1502,18 @@ mod tests {
             1
         );
 
+        let span_error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(1),
+                LedgerChunkOffset::from(1),
+            )
+            .expect_err("a span whose only cache lookup fails returns the error");
+        assert!(
+            span_error.to_string().contains("injected cache read error"),
+            "{span_error}"
+        );
+
         let error = provider
             .get_chunk_by_data_root(
                 DataLedger::Publish,
@@ -1504,6 +1537,125 @@ mod tests {
             chunks[0].bytes.0
         );
 
+        Ok(())
+    }
+
+    /// A placement-index error is not absence. An all-error span fails, while
+    /// a span with a readable neighboring offset keeps that partial result.
+    #[test]
+    fn span_propagates_placement_index_errors() -> eyre::Result<()> {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_placement_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-placement-read-error", 4);
+        let chunk_size = config.consensus.chunk_size as usize;
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let bytes = patterned_bytes(0x6B, chunk_size * 2);
+        let tx = signed_tx(&config, bytes.clone());
+        index_placement(&sm, &tx, 0)?;
+        let chunks = unpacked_chunks_for(&tx, &bytes);
+
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_chunks(&db, &tx, &chunks);
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+
+        set_placement_read_fault(Some(0));
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect_err("a span whose only placement lookup fails returns the error");
+        assert!(
+            error.to_string().contains("injected placement index error"),
+            "{error}"
+        );
+
+        let partial = provider.get_unpacked_chunks_by_ledger_span(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            LedgerChunkOffset::from(1),
+        )?;
+        assert_eq!(partial.len(), 1, "{partial:?}");
+        assert_eq!(*partial[0].0, 1);
+        assert_eq!(partial[0].1.bytes.0, chunks[1].bytes.0);
+
+        Ok(())
+    }
+
+    /// During slot turnover two modules cover one ledger offset. Two failed
+    /// reads of that one offset are one failed offset, so the span errors.
+    #[test]
+    fn span_errors_when_both_overlapping_modules_fail_one_offset() -> eyre::Result<()> {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_placement_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-overlap-both-fail", 4);
+        let old = assigned(&config, 0, 0, "hdd0", 4);
+        let new = assigned(&config, 1, 0, "hdd1", 4);
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(old), Arc::new(new)], db);
+
+        set_placement_read_fault(Some(0));
+        let error = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect_err("an offset that no module could read returns the error");
+        assert!(
+            error.to_string().contains("injected placement index error"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// During slot turnover two modules cover one ledger offset. When one
+    /// module serves it, the other module's failed read does not fail the span.
+    #[test]
+    fn span_serves_an_offset_that_one_overlapping_module_reads() -> eyre::Result<()> {
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                set_placement_read_fault(None);
+            }
+        }
+        let _clear = ClearFault;
+
+        let (tmp, config) = opened_span("span-overlap-one-serves", 4);
+        let serving = assigned(&config, 0, 0, "hdd0", 4);
+        let failing = assigned(&config, 1, 0, "hdd1", 4);
+        let (tx, bytes) = one_chunk(&config, 5);
+        pack_entropy(&serving, &config, 0);
+        index_one(&serving, &tx, 0);
+        write_one(&serving, &tx, &bytes);
+        serving.sync_pending_chunks()?;
+
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(serving), Arc::new(failing)], db);
+
+        set_placement_read_fault(Some(0));
+        let span = provider
+            .get_unpacked_chunks_by_ledger_span(
+                DataLedger::Publish,
+                LedgerChunkOffset::from(0),
+                LedgerChunkOffset::from(0),
+            )
+            .expect("the serving module's chunk is returned");
+        assert_eq!(span.len(), 1, "{span:?}");
+        assert_eq!(span[0].1.bytes.0, bytes);
         Ok(())
     }
 

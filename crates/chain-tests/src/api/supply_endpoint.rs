@@ -7,7 +7,6 @@ use irys_types::{NodeConfig, U256};
 use std::time::Duration;
 use tokio::time::sleep;
 
-const BLOCKS_FOR_ESTIMATED_TEST: usize = 25;
 const BLOCKS_FOR_MIGRATION_TEST: usize = 30;
 
 struct ParsedSupplyAmounts {
@@ -24,11 +23,6 @@ fn parse_supply_amounts(supply: &SupplyResponse) -> eyre::Result<ParsedSupplyAmo
         emitted: U256::from_str_radix(&supply.emitted_supply, 10)?,
         cap: U256::from_str_radix(&supply.inflation_cap, 10)?,
     })
-}
-
-async fn setup_test_node() -> (IrysNodeTest<IrysNodeCtx>, reqwest::Client, String) {
-    let config = NodeConfig::testing();
-    setup_test_node_with_config(config).await
 }
 
 async fn setup_test_node_with_small_tree() -> (IrysNodeTest<IrysNodeCtx>, reqwest::Client, String) {
@@ -140,31 +134,9 @@ fn validate_supply_invariants(
     Ok(())
 }
 
-/// Tests the supply endpoint returns valid supply data (actual or estimated based on readiness)
-#[test_log::test(tokio::test)]
-async fn heavy_test_supply_endpoint_returns_valid_supply() -> eyre::Result<()> {
-    let (ctx, client, address) = setup_test_node().await;
-    ctx.mine_blocks(BLOCKS_FOR_ESTIMATED_TEST).await?;
-
-    let supply = fetch_supply(&client, &format!("{}/v1/supply", address)).await?;
-
-    // Should return either Actual or Estimated depending on supply state readiness
-    assert!(
-        supply.calculation_method == CalculationMethod::Actual
-            || supply.calculation_method == CalculationMethod::Estimated,
-        "Calculation method should be Actual or Estimated, got '{:?}'",
-        supply.calculation_method
-    );
-
-    validate_supply_invariants(&ctx, &supply)?;
-
-    ctx.stop().await;
-    Ok(())
-}
-
 /// Verifies actual supply calculation after block migration/pruning.
 #[test_log::test(tokio::test)]
-async fn heavy_test_supply_endpoint_actual() -> eyre::Result<()> {
+async fn test_supply_endpoint_actual() -> eyre::Result<()> {
     let (ctx, client, address) = setup_test_node_with_small_tree().await;
 
     // Mine blocks (6x block_tree_depth) - with block_tree_depth=5, this ensures

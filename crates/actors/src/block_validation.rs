@@ -161,10 +161,6 @@ pub enum PreValidationError {
     IngressProofsMissing,
     #[error("Invalid ingress proof signature: {0}")]
     IngressProofSignatureInvalid(String),
-    #[error(
-        "Invalid promotion, transaction {txid:?} data size {got:?} does not match confirmed data root size {expected:?}"
-    )]
-    InvalidPromotionDataSizeMismatch { txid: H256, expected: u64, got: u64 },
     #[error("Invalid last_diff_timestamp (expected {expected} got {got})")]
     LastDiffTimestampMismatch {
         expected: UnixTimestampMs,
@@ -198,6 +194,11 @@ pub enum PreValidationError {
     /// signature cannot tell `ledger_id = None` from `Some(0)`.
     #[error("PoA carries a tx_path or data_path but no ledger_id")]
     PoALedgerIdMissing,
+    /// A PoA carries `tx_path` and `data_path` both non-empty, or neither.
+    /// PoA validation checks the paths of a data PoA only, so a path on any
+    /// other PoA would be unchecked bytes in the signed header.
+    #[error("PoA must carry tx_path and data_path both non-empty, or neither")]
+    PoAPathsNotCanonical,
     #[error(
         "PoA chunk length {got} exceeds packing limit {limit} (configured chunk size {chunk_size})"
     )]
@@ -676,7 +677,6 @@ impl PreValidationError {
             | Self::InvalidLedgerId { .. }
             | Self::InvalidLedgerIdForTx { .. }
             | Self::InvalidPermFeeStructure { .. }
-            | Self::InvalidPromotionDataSizeMismatch { .. }
             | Self::InvalidPromotionPath { .. }
             | Self::InvalidTermFeeStructure { .. }
             | Self::InvalidTransactionSignature(_)
@@ -693,6 +693,7 @@ impl PreValidationError {
             | Self::PoAChunkHashMismatch { .. }
             | Self::PoAChunkMissing
             | Self::PoALedgerIdMissing
+            | Self::PoAPathsNotCanonical
             | Self::PoAChunkTooLong { .. }
             | Self::PoAChunkTooShort { .. }
             | Self::PoAChunkPaddingNotZero { .. }
@@ -770,7 +771,6 @@ impl PreValidationError {
             Self::EmaSnapshotError(_) => "ema_snapshot_error",
             Self::IngressProofsMissing => "ingress_proofs_missing",
             Self::IngressProofSignatureInvalid(_) => "ingress_proof_signature_invalid",
-            Self::InvalidPromotionDataSizeMismatch { .. } => "promotion_data_size_mismatch",
             Self::LastDiffTimestampMismatch { .. } => "last_diff_timestamp_mismatch",
             Self::LedgerIdInvalid { .. } => "ledger_id_invalid",
             Self::MerkleProofInvalid(_) => "merkle_proof_invalid",
@@ -780,6 +780,7 @@ impl PreValidationError {
             Self::PoAChunkHashMismatch { .. } => "poa_chunk_hash_mismatch",
             Self::PoAChunkMissing => "poa_chunk_missing",
             Self::PoALedgerIdMissing => "poa_ledger_id_missing",
+            Self::PoAPathsNotCanonical => "poa_paths_not_canonical",
             Self::PoAChunkTooLong { .. } => "poa_chunk_too_long",
             Self::PoAChunkTooShort { .. } => "poa_chunk_too_short",
             Self::PoAChunkPaddingNotZero { .. } => "poa_chunk_padding_not_zero",
@@ -1549,15 +1550,6 @@ mod recall_range_error_tests {
     use super::*;
 
     #[test]
-    fn recall_range_error_is_internal() {
-        let steps_err = RecallRangeError::StepsUnavailable(eyre::eyre!("steps missing"));
-        assert!(steps_err.is_internal(), "StepsUnavailable must be internal");
-
-        let mismatch_err = RecallRangeError::Mismatch(eyre::eyre!("range mismatch"));
-        assert!(!mismatch_err.is_internal(), "Mismatch must not be internal");
-    }
-
-    #[test]
     fn validation_error_recall_range_steps_unavailable_is_soft_internal() {
         let err = ValidationError::RecallRangeStepsUnavailable("no steps".into());
         assert_eq!(err.classify(), ErrorClass::SoftInternal);
@@ -1653,25 +1645,21 @@ impl ValidationError {
     }
 }
 
-/// Require the canonical encoding of the header fields.
+/// Require the canonical form of the header fields.
 ///
-/// The block signature covers the RLP encoding of the header, and an absent
-/// `Option` field can share its encoding with a zero value. A header therefore
-/// has one canonical form:
-/// - a PoA with `tx_path` or `data_path` has `ledger_id = Some(_)`
-///   (a data PoA has all three; the producer takes `ledger_id` from the partition
-///   assignment in the parent epoch snapshot, and drops a solution whose partition
-///   has no data ledger there);
+/// The block signature covers the RLP encoding of the header. An absent
+/// `Option` field can share its encoding with a zero value, and a field that
+/// validation does not read would be unchecked bytes. A header therefore has
+/// one canonical form:
+/// - the PoA fields are canonical (see [`poa_fields_are_canonical`]);
 /// - the Publish ledger has `expires = None` (see `validate_term_ledger_expiry`).
 ///
-/// Cheap and independent of chain state, so it runs before any signature work.
+/// Cheap and independent of chain state, so it runs first in `prevalidate_block`,
+/// before any signature work.
 pub fn block_header_fields_are_canonical(
     block: &IrysBlockHeader,
 ) -> Result<(), PreValidationError> {
-    let poa = &block.poa;
-    if (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none() {
-        return Err(PreValidationError::PoALedgerIdMissing);
-    }
+    poa_fields_are_canonical(&block.poa)?;
     for dl in &block.data_ledgers {
         if dl.ledger_id == DataLedger::Publish as u32 && dl.expires.is_some() {
             return Err(PreValidationError::TermLedgerExpiryMismatch {
@@ -1682,6 +1670,33 @@ pub fn block_header_fields_are_canonical(
         }
     }
     Ok(())
+}
+
+/// Require the canonical form of the PoA fields.
+///
+/// - A PoA with `tx_path` or `data_path` has `ledger_id = Some(_)`. The header
+///   signature cannot tell `ledger_id = None` from `Some(0)`: with
+///   `#[rlp(trailing)]`, both encode as an empty string when a path follows.
+///   The producer takes `ledger_id` from the partition assignment in the parent
+///   epoch snapshot, and drops a solution whose partition has no data ledger there.
+/// - `tx_path` and `data_path` are both present and non-empty (a data PoA), or
+///   both absent (a capacity PoA, with or without `ledger_id`). `poa_is_valid`
+///   checks the paths only when it reads a data PoA ([`PoaData::is_data_poa`]),
+///   and checks any other PoA against entropy alone. So a path on a capacity
+///   PoA would be unchecked bytes in the signed header.
+///
+/// The producer applies the same rule before it signs.
+pub fn poa_fields_are_canonical(poa: &PoaData) -> Result<(), PreValidationError> {
+    if (poa.tx_path.is_some() || poa.data_path.is_some()) && poa.ledger_id.is_none() {
+        return Err(PreValidationError::PoALedgerIdMissing);
+    }
+    match (&poa.tx_path, &poa.data_path) {
+        (None, None) => Ok(()),
+        (Some(tx_path), Some(data_path)) if !tx_path.0.is_empty() && !data_path.0.is_empty() => {
+            Ok(())
+        }
+        _ => Err(PreValidationError::PoAPathsNotCanonical),
+    }
 }
 
 /// Reject step counts that would underflow [`VDFLimiterInfo::first_step_number`].
@@ -2115,17 +2130,17 @@ pub async fn prevalidate_block(
         });
     }
 
+    // Authenticate the block before per-proof signature work.
+    if !block.is_signature_valid() {
+        return Err(PreValidationError::BlockSignatureInvalid);
+    }
+
     validate_ingress_proof_signers(block, &parent_epoch_snapshot)?;
     debug!(
         block.hash = ?block.block_hash,
         block.height = ?block.height,
         "ingress_proof_signers_valid",
     );
-
-    // After pre-validating a bunch of quick checks we validate the signature
-    if !block.is_signature_valid() {
-        return Err(PreValidationError::BlockSignatureInvalid);
-    }
 
     // ========================================
     // Data Ledger Validation
@@ -4218,42 +4233,82 @@ mod perm_fee_threshold_tests {
 }
 
 /// Inner error type for [`recall_recall_range_is_valid`], distinguishing a
-/// local VDF-state gap from a genuine consensus mismatch.
+/// missing block-ancestry lookup, a blocking-worker join failure, and a genuine
+/// consensus mismatch.
 #[derive(Debug, Error)]
 pub enum RecallRangeError {
-    /// Local VDF state doesn't yet contain the requested steps.
-    /// Local-state issue — re-validate after VDF catches up.
-    #[error("local VDF steps unavailable: {0}")]
+    /// Block ancestry or DB header lookup did not yield the required step window.
+    /// Local-state / ancestry-availability issue — soft internal retry.
+    #[error("recall-range ancestry window unavailable: {0}")]
     StepsUnavailable(eyre::Report),
+    /// Blocking worker panicked or was cancelled while reconstructing the window.
+    /// Preserves the panic (`NodeFault`) vs cancellation (`SoftInternal`) split.
+    #[error("recall-range blocking task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
     /// Recall range in the block does not match the computed range.
     /// Consensus mismatch — peer-attributable.
     #[error("recall range mismatch: {0}")]
     Mismatch(eyre::Report),
 }
 
-impl RecallRangeError {
-    /// Returns `true` when the error reflects a local node-side condition
-    /// (VDF state hasn't caught up) rather than a peer-attributable defect.
-    pub fn is_internal(&self) -> bool {
-        matches!(self, Self::StepsUnavailable(_))
+/// Hash-keyed bounded cache `(block_hash, want_start) -> (tip_step, steps)`
+/// so competing forks at the same height never alias (`#1808`).
+#[derive(Debug)]
+pub struct RecallWindowCache {
+    entries: std::sync::Mutex<lru::LruCache<(BlockHash, u64), (u64, Arc<H256List>)>>,
+}
+
+impl Default for RecallWindowCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Validate the block's VDF recall range.
-///
-/// `geometry` is the parent epoch snapshot's (`EpochSnapshot::geometry`), so the
-/// activation block E itself is still checked under the legacy layout.
-///
-/// Fast path: local seed buffer. On mismatch or `buffer_suspect`, rebuild the
-/// window from the block's ancestry (tree/DB) and re-check; missing ancestors
-/// → soft `StepsUnavailable`.
+impl RecallWindowCache {
+    pub fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4).expect("non-zero cache size"),
+            )),
+        }
+    }
+
+    fn get(&self, block_hash: &BlockHash, want_start: u64, tip_step: u64) -> Option<Arc<H256List>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(*block_hash, want_start))
+            .filter(|(t, _)| *t == tip_step)
+            .map(|(_, steps)| Arc::clone(steps))
+    }
+
+    fn insert(&self, block_hash: BlockHash, want_start: u64, tip_step: u64, steps: Arc<H256List>) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put((block_hash, want_start), (tip_step, steps));
+    }
+}
+
+/// Validate `block`'s PoA recall range from its own ancestry (never the local
+/// mutable VDF buffer). `geometry` is the parent epoch snapshot's geometry.
 pub async fn recall_recall_range_is_valid(
     block: &IrysBlockHeader,
     geometry: PartitionGeometry,
-    steps_guard: &VdfStateReadonly,
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
-    buffer_suspect: bool,
+) -> Result<(), RecallRangeError> {
+    recall_recall_range_is_valid_with_cache(block, geometry, block_tree_guard, db, None).await
+}
+
+/// Same as [`recall_recall_range_is_valid`] with an optional [`RecallWindowCache`],
+/// offloading the ancestry walk onto `spawn_blocking` so MDBX reads never block Tokio.
+pub(crate) async fn recall_recall_range_is_valid_with_cache(
+    block: &IrysBlockHeader,
+    geometry: PartitionGeometry,
+    block_tree_guard: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    cache: Option<Arc<RecallWindowCache>>,
 ) -> Result<(), RecallRangeError> {
     let global_step_number = block.vdf_limiter_info.global_step_number;
     if u64::from(block.poa.partition_chunk_offset) >= geometry.partition_chunks {
@@ -4267,10 +4322,7 @@ pub async fn recall_recall_range_is_valid(
         geometry.sampling_origin,
     )
     .map_err(RecallRangeError::Mismatch)?;
-    info!(
-        "Validating recall ranges steps from: {} to: {}",
-        reset_step_number, global_step_number
-    );
+    info!("Validating recall ranges steps from: {reset_step_number} to: {global_step_number}");
 
     let recall_offset =
         usize::try_from(u64::from(block.poa.partition_chunk_offset) / geometry.recall_chunks)
@@ -4281,402 +4333,453 @@ pub async fn recall_recall_range_is_valid(
         RecallRangeError::StepsUnavailable(eyre::eyre!("recall range count too large"))
     })?;
 
-    // Ancestry rebuild when the local buffer cannot be trusted.
-    let fork_local_check = |cause: String| -> Result<(), RecallRangeError> {
-        let resolve = |hash: &H256| resolve_header_tree_or_db(block_tree_guard, db, hash);
-        let Some(fork_steps) =
-            build_fork_local_step_window(block, reset_step_number, global_step_number, resolve)
-        else {
+    let (block_owned, tree_guard, db) = (block.clone(), block_tree_guard.clone(), db.clone());
+    tokio::task::spawn_blocking(move || {
+        let Some(fork_steps) = build_fork_local_step_window_arc(
+            &block_owned,
+            reset_step_number,
+            &tree_guard,
+            &db,
+            cache.as_deref(),
+        ) else {
             return Err(RecallRangeError::StepsUnavailable(eyre::eyre!(
-                "fork-local step window unavailable ({cause})"
+                "fork-local step window unavailable for steps {reset_step_number}..={global_step_number}"
             )));
         };
         irys_efficient_sampling::recall_range_is_valid(
             recall_offset,
             num_ranges,
             &fork_steps,
-            &block.poa.partition_hash,
+            &block_owned.poa.partition_hash,
         )
         .map_err(RecallRangeError::Mismatch)
-    };
-
-    if buffer_suspect {
-        info!(
-            block.hash = %block.block_hash,
-            "Recall-range validation: seed buffer suspect (re-anchor pending); using fork-local window"
-        );
-        return fork_local_check("buffer suspect: re-anchor pending".into());
-    }
-
-    // Fast path: check the recall range against the local seed buffer.
-    let steps = steps_guard
-        .read()
-        .get_steps(ii(reset_step_number, global_step_number))
-        .map_err(RecallRangeError::StepsUnavailable)?;
-
-    let Err(buffer_mismatch) = irys_efficient_sampling::recall_range_is_valid(
-        recall_offset,
-        num_ranges,
-        &steps,
-        &block.poa.partition_hash,
-    ) else {
-        return Ok(());
-    };
-
-    // Buffer mismatch — re-check from the block's own ancestry.
-    fork_local_check(format!("buffer mismatch: {buffer_mismatch}"))
+    })
+    .await
+    .map_err(RecallRangeError::TaskJoin)?
 }
 
-/// Header by hash: block tree first, then DB.
-pub(crate) fn resolve_header_tree_or_db(
+/// Rebuild VDF steps `[want_start, block.global_step_number]` from `block`'s
+/// ancestry (one `BlockTree` read lock, then at most one shared MDBX read tx).
+pub(crate) fn build_fork_local_step_window_arc(
+    block: &IrysBlockHeader,
+    want_start: u64,
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
-    hash: &H256,
-) -> Option<IrysBlockHeader> {
-    if let Some(header) = block_tree_guard.read().get_block(hash) {
-        return Some(header.clone());
+    cache: Option<&RecallWindowCache>,
+) -> Option<Arc<H256List>> {
+    let want_end = block.vdf_limiter_info.global_step_number;
+    if want_start > want_end {
+        return None;
     }
-    match db.view_eyre(|tx| block_header_by_hash(tx, hash, false)) {
-        Ok(header) => header,
+    if let Some(cached) = cache.and_then(|c| c.get(&block.block_hash, want_start, want_end)) {
+        return Some(cached);
+    }
+
+    let copy_seg = |h: &IrysBlockHeader, out: &mut [H256]| -> Option<()> {
+        let info = &h.vdf_limiter_info;
+        let h_first = info.first_step_number();
+        let (s, e) = (
+            want_start.max(h_first),
+            want_end.min(info.global_step_number),
+        );
+        if s <= e {
+            let src = info
+                .steps
+                .0
+                .get(usize::try_from(s - h_first).ok()?..=usize::try_from(e - h_first).ok()?)?;
+            out[usize::try_from(s - want_start).ok()?..=usize::try_from(e - want_start).ok()?]
+                .copy_from_slice(src);
+        }
+        Some(())
+    };
+    let mut result = vec![H256::zero(); usize::try_from(want_end - want_start + 1).ok()?];
+    copy_seg(block, &mut result)?;
+    let finish = |result: Vec<H256>| -> Arc<H256List> {
+        let shared = Arc::new(H256List(result));
+        if let Some(c) = cache {
+            c.insert(block.block_hash, want_start, want_end, Arc::clone(&shared));
+        }
+        shared
+    };
+
+    let block_first = block.vdf_limiter_info.first_step_number();
+    if block_first <= want_start {
+        return Some(finish(result));
+    }
+    if block.height == 0 {
+        return None;
+    }
+
+    let (mut next_hash, mut expected_last) = (block.previous_block_hash, block_first - 1);
+    let apply = |a: &IrysBlockHeader,
+                 nh: &mut BlockHash,
+                 exp: &mut u64,
+                 out: &mut [H256]|
+     -> Option<bool> {
+        if a.vdf_limiter_info.global_step_number != *exp {
+            tracing::warn!(block.hash = %a.block_hash, "fork-local VDF window: non-contiguous ancestry");
+            return None;
+        }
+        copy_seg(a, out)?;
+        let h_first = a.vdf_limiter_info.first_step_number();
+        if h_first <= want_start {
+            return Some(true);
+        }
+        if a.height == 0 {
+            return None;
+        }
+        *nh = a.previous_block_hash;
+        *exp = h_first - 1;
+        Some(false)
+    };
+    let try_cache = |h: &BlockHash, tip: u64, out: &mut [H256]| -> bool {
+        if let Some(c) = cache.and_then(|c| c.get(h, want_start, tip))
+            && c.0.len() <= out.len()
+        {
+            out[..c.0.len()].copy_from_slice(&c.0);
+            return true;
+        }
+        false
+    };
+
+    if try_cache(&next_hash, expected_last, &mut result) {
+        return Some(finish(result));
+    }
+    let need_db = {
+        let tree = block_tree_guard.read();
+        loop {
+            let Some(ancestor) = tree.get_block(&next_hash) else {
+                break true;
+            };
+            if apply(ancestor, &mut next_hash, &mut expected_last, &mut result)?
+                || try_cache(&next_hash, expected_last, &mut result)
+            {
+                break false;
+            }
+        }
+    };
+    if !need_db {
+        return Some(finish(result));
+    }
+    let db_ok = db.view_eyre(|tx| {
+        loop {
+            let Some(ancestor) = block_header_by_hash(tx, &next_hash, false)? else {
+                return Ok(false);
+            };
+            match apply(&ancestor, &mut next_hash, &mut expected_last, &mut result) {
+                Some(true) => return Ok(true),
+                Some(false) if try_cache(&next_hash, expected_last, &mut result) => {
+                    return Ok(true);
+                }
+                Some(false) => {}
+                None => return Ok(false),
+            }
+        }
+    });
+    match db_ok {
+        Ok(true) => Some(finish(result)),
+        Ok(false) => None,
         Err(e) => {
-            tracing::warn!(
-                block.hash = %hash,
-                error = ?e,
-                "VDF ancestry resolve: DB read failed; treating ancestor as unavailable"
-            );
+            tracing::warn!(block.hash = %next_hash, error = ?e, "VDF ancestry DB read failed");
             None
         }
     }
 }
 
-/// Rebuild VDF steps `[want_start, want_end]` from the block's ancestry via `resolve`.
-/// `want_end` must be the block tip step. Returns `None` if an ancestor is missing.
-pub(crate) fn build_fork_local_step_window(
-    block: &IrysBlockHeader,
-    want_start: u64,
-    want_end: u64,
-    resolve: impl Fn(&H256) -> Option<IrysBlockHeader>,
-) -> Option<H256List> {
-    if want_start > want_end {
-        return None;
-    }
-    let len = usize::try_from(want_end - want_start + 1).ok()?;
-    let mut result: Vec<H256> = vec![H256::zero(); len];
-
-    let mut header: IrysBlockHeader = block.clone();
-    loop {
-        let info = &header.vdf_limiter_info;
-        let h_first = info.first_step_number();
-        let h_last = info.global_step_number;
-
-        // The portion of [want_start, want_end] this header supplies.
-        let seg_start = want_start.max(h_first);
-        let seg_end = want_end.min(h_last);
-        if seg_start <= seg_end {
-            for step in seg_start..=seg_end {
-                let idx_in_header = usize::try_from(step - h_first).ok()?;
-                let idx_in_result = usize::try_from(step - want_start).ok()?;
-                result[idx_in_result] = *info.steps.0.get(idx_in_header)?;
-            }
-        }
-
-        if h_first <= want_start {
-            return Some(H256List(result));
-        }
-        if header.height == 0 {
-            // Reached genesis without covering the window.
-            return None;
-        }
-        let next_hash = header.previous_block_hash;
-        header = resolve(&next_hash)?;
-        // Step continuity across the parent link: the parent's last step must
-        // immediately precede this header's first (h_first >= 2 here — the
-        // `h_first <= want_start` return above already handled want_start >= 1).
-        // A gap would leave zeroed slots in `result` and silently mis-map the
-        // window — for the re-anchor path that window becomes the healed
-        // buffer, so fail soft instead.
-        if header.vdf_limiter_info.global_step_number != h_first - 1 {
-            tracing::warn!(
-                block.hash = %next_hash,
-                parent_last_step = header.vdf_limiter_info.global_step_number,
-                child_first_step = h_first,
-                "fork-local VDF window: non-contiguous ancestry; treating window as unavailable"
-            );
-            return None;
-        }
-    }
-}
-
 #[cfg(test)]
-mod fork_local_window_tests {
+mod fork_local_recall_window_tests {
     use super::*;
-    use std::collections::HashMap;
+    use irys_database::{DatabaseProviderTestExt as _, tables::IrysBlockHeaders};
+    use irys_domain::{
+        BlockState, BlockTree, ChainState, CommitmentSnapshot, EmaSnapshot, EpochSnapshot,
+    };
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
+    use irys_types::{BlockBody, SealedBlock};
+    use reth_db::transaction::DbTxMut as _;
 
-    /// Build a header whose VDF info covers `[first_step, first_step + values.len() - 1]`
-    /// with the given step values, chained to `prev`. Step value == step number
-    /// keeps assertions readable.
-    fn vdf_header(
-        height: u64,
-        hash_id: u64,
-        prev: H256,
-        first_step: u64,
-        values: &[u64],
-    ) -> IrysBlockHeader {
+    fn vdf_header(height: u64, prev: H256, first_step: u64, values: &[H256]) -> IrysBlockHeader {
         let mut h = IrysBlockHeader::new_mock_header();
         h.height = height;
-        h.block_hash = H256::from_low_u64_be(hash_id);
         h.previous_block_hash = prev;
         h.vdf_limiter_info.global_step_number = first_step + values.len() as u64 - 1;
-        h.vdf_limiter_info.steps =
-            H256List(values.iter().map(|v| H256::from_low_u64_be(*v)).collect());
+        h.vdf_limiter_info.steps = H256List(values.to_vec());
+        h.test_sign();
         h
     }
 
-    fn expected(range: std::ops::RangeInclusive<u64>) -> Vec<H256> {
-        range.map(H256::from_low_u64_be).collect()
+    fn steps_u64(vals: &[u64]) -> Vec<H256> {
+        vals.iter().map(|v| H256::from_low_u64_be(*v)).collect()
     }
 
-    /// Chain: b1 steps[1..=4] <- b2 steps[5..=8] <- b3 steps[9..=12].
-    /// Returns the block under validation (b3) and a resolver map of its forebears.
-    fn three_block_chain() -> (IrysBlockHeader, HashMap<H256, IrysBlockHeader>) {
-        let b1 = vdf_header(1, 101, H256::from_low_u64_be(100), 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, 102, b1.block_hash, 5, &[5, 6, 7, 8]);
-        let b3 = vdf_header(3, 103, b2.block_hash, 9, &[9, 10, 11, 12]);
-        let mut ancestors = HashMap::new();
-        ancestors.insert(b1.block_hash, b1);
-        ancestors.insert(b2.block_hash, b2);
-        (b3, ancestors)
+    fn genesis_header() -> IrysBlockHeader {
+        let mut g = IrysBlockHeader::new_mock_header();
+        g.height = 0;
+        g.test_sign();
+        g
     }
 
-    #[test]
-    fn window_within_single_block_needs_no_ancestor_walk() {
-        let (b3, ancestors) = three_block_chain();
-        // [9,12] lies entirely inside b3; the resolver is never consulted.
-        let out = build_fork_local_step_window(&b3, 9, 12, |h| ancestors.get(h).cloned())
-            .expect("window buildable");
-        assert_eq!(out.0, expected(9..=12));
-    }
-
-    #[test]
-    fn window_reconstructs_across_ancestors() {
-        let (b3, ancestors) = three_block_chain();
-        // [3,12] spans b1 (3,4), b2 (5..=8), b3 (9..=12) — the cross-boundary heal.
-        let out = build_fork_local_step_window(&b3, 3, 12, |h| ancestors.get(h).cloned())
-            .expect("window buildable across ancestry");
-        assert_eq!(out.0, expected(3..=12));
-    }
-
-    #[test]
-    fn missing_ancestor_yields_none() {
-        let (b3, _ancestors) = three_block_chain();
-        // A resolver that can't supply b2 cannot rebuild the deep window → soft requeue.
-        let out = build_fork_local_step_window(&b3, 3, 12, |_h| None);
-        assert!(
-            out.is_none(),
-            "an unavailable ancestor must yield None (soft StepsUnavailable), never a partial window"
-        );
-    }
-
-    /// A gapped ancestry — a parent whose last step does not immediately
-    /// precede its child's first — must yield `None` (soft requeue), never a
-    /// window with silently zeroed slots.
-    #[test]
-    fn gapped_ancestry_yields_none() {
-        // b1 covers [1..=4]; b2 claims [7..=8] (steps 5,6 missing); b3 covers
-        // [9..=12]. The b3→b2 link is contiguous, the b2→b1 link is not.
-        let b1 = vdf_header(1, 101, H256::from_low_u64_be(100), 1, &[1, 2, 3, 4]);
-        let b2 = vdf_header(2, 102, b1.block_hash, 7, &[7, 8]);
-        let b3 = vdf_header(3, 103, b2.block_hash, 9, &[9, 10, 11, 12]);
-        let mut ancestors = HashMap::new();
-        ancestors.insert(b1.block_hash, b1);
-        ancestors.insert(b2.block_hash, b2);
-
-        let out = build_fork_local_step_window(&b3, 3, 12, |h| ancestors.get(h).cloned());
-        assert!(
-            out.is_none(),
-            "non-contiguous ancestry must yield None, not a mis-mapped window"
-        );
-    }
-}
-
-#[cfg(test)]
-mod recall_range_buffer_authority_tests {
-    use super::*;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::BlockTree;
-    use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
-    use irys_types::block_production::Seed;
-    use irys_vdf::state::VdfState;
-    use std::collections::VecDeque;
-    use std::sync::atomic::AtomicBool;
-
-    /// Everything `recall_recall_range_is_valid` needs, with a block whose own
-    /// steps cover the full recall window (so the fork-local walk never has to
-    /// resolve an ancestor) and a seed buffer holding DIFFERENT values whose
-    /// derived recall offset provably differs from the fork-local one.
-    struct RecallFixture {
-        config: ConsensusConfig,
-        block: IrysBlockHeader,
-        steps_guard: VdfStateReadonly,
-        block_tree_guard: BlockTreeReadGuard,
-        db: DatabaseProvider,
-        fork_offset: usize,
-        buffer_offset: usize,
-        chunks_per_range: u64,
-        _tempdir: irys_testing_utils::tempfile::TempDir,
-    }
-
-    fn fixture() -> RecallFixture {
-        // Small recall grid: 10 chunks / 2 per range = 5 ranges, so the window
-        // for a step-3 block is [reset_step(3)=1, 3].
-        let mut config = ConsensusConfig::testing();
-        config.num_chunks_in_partition = 10;
-        config.num_chunks_in_recall_range = 2;
-        let chunks_per_range = config.num_chunks_in_recall_range;
-        let num_ranges = irys_efficient_sampling::num_recall_ranges_in_partition(&config) as usize;
-
-        let partition_hash = H256::repeat_byte(0x77);
-        let fork_values: Vec<H256> = (1..=3).map(H256::from_low_u64_be).collect();
-        let fork_offset = irys_efficient_sampling::get_recall_range(
-            num_ranges,
-            &H256List(fork_values.clone()),
-            &partition_hash,
-        )
-        .expect("fork window offset");
-
-        // Buffer values with a provably DIFFERENT derived offset (walk the
-        // fixture byte until the offsets diverge — deterministic).
-        let mut byte = 0xB0_u8;
-        let (buffer_values, buffer_offset) = loop {
-            let vals: Vec<H256> = (0..3_u8).map(|i| H256::repeat_byte(byte + i)).collect();
-            let off = irys_efficient_sampling::get_recall_range(
-                num_ranges,
-                &H256List(vals.clone()),
-                &partition_hash,
-            )
-            .expect("buffer window offset");
-            if off != fork_offset {
-                break (vals, off);
-            }
-            byte += 1;
-        };
-
-        // Block at step 3 carrying its own full window [1, 3].
-        let mut block = IrysBlockHeader::new_mock_header();
-        block.vdf_limiter_info.global_step_number = 3;
-        block.vdf_limiter_info.steps = H256List(fork_values);
-        block.poa.partition_hash = partition_hash;
-
-        // Poisoned-shaped buffer: same step numbers, different values.
-        let mut state = VdfState::new(64, 3, Arc::new(AtomicBool::new(false)));
-        state.seeds = buffer_values.into_iter().map(Seed).collect::<VecDeque<_>>();
-        let steps_guard = VdfStateReadonly::new(Arc::new(std::sync::RwLock::new(state)));
-
-        // Real (empty-beyond-genesis) tree + DB: the self-contained block never
-        // consults them; the ancestry-miss test relies on them resolving nothing.
-        let tmp = TempDirBuilder::new().build();
+    fn make_tree_and_db(
+        config: &ConsensusConfig,
+        tree_root: &IrysBlockHeader,
+        tree_children: &[(&IrysBlockHeader, ChainState)],
+        db_blocks: &[IrysBlockHeader],
+    ) -> (BlockTreeReadGuard, DatabaseProvider, impl Drop + use<>) {
+        let tmp = TempDirBuilder::new().prefix("fork-local-window-").build();
         let db = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
-            .expect("open temp MDBX env");
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        genesis.height = 0;
-        genesis.test_sign();
-        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(
-            BlockTree::new(&genesis, config.clone()),
-        )));
-
-        RecallFixture {
-            config,
-            block,
-            steps_guard,
-            block_tree_guard,
-            db,
-            fork_offset,
-            buffer_offset,
-            chunks_per_range,
-            _tempdir: tmp,
-        }
-    }
-
-    impl RecallFixture {
-        fn offset_in_chunks(&self, range_offset: usize) -> u32 {
-            u32::try_from(range_offset as u64 * self.chunks_per_range).expect("small fixture")
-        }
-
-        async fn run(&self, buffer_suspect: bool) -> Result<(), RecallRangeError> {
-            recall_recall_range_is_valid(
-                &self.block,
-                PartitionGeometry::legacy(&self.config),
-                &self.steps_guard,
-                &self.block_tree_guard,
-                &self.db,
-                buffer_suspect,
+            .expect("open test db");
+        let mut tree = BlockTree::new(tree_root, config.clone());
+        for &(hdr, state) in tree_children {
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    hdr.clone(),
+                    BlockBody {
+                        block_hash: hdr.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            tree.add_common(
+                hdr.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                EmaSnapshot::genesis(tree_root),
+                state,
             )
-            .await
+            .unwrap();
         }
+        if !db_blocks.is_empty() {
+            db.update_eyre(|tx| {
+                for hdr in db_blocks {
+                    tx.put::<IrysBlockHeaders>(hdr.block_hash, hdr.clone().into())?;
+                }
+                Ok(())
+            })
+            .expect("insert db headers");
+        }
+        (
+            BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(tree))),
+            db,
+            tmp,
+        )
     }
 
-    /// The node-split vector: a block whose recall offset matches the
-    /// POISONED buffer (but not the block's own ancestry) must be REJECTED
-    /// while a re-anchor is pending — the fork-local window is authoritative,
-    /// the buffer is not consulted.
-    #[tokio::test]
-    async fn suspect_buffer_cannot_accept_a_buffer_matched_offset() {
-        let mut f = fixture();
-        f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.buffer_offset);
+    #[test]
+    fn fork_local_step_window_scenarios() {
+        let cfg = ConsensusConfig::testing();
+        let genesis = genesis_header();
+        let b1 = vdf_header(1, genesis.block_hash, 1, &steps_u64(&[1, 2, 3, 4]));
+        let b2 = vdf_header(2, b1.block_hash, 5, &steps_u64(&[5, 6, 7, 8]));
+        let b3 = vdf_header(3, b2.block_hash, 9, &steps_u64(&[9, 10, 11, 12]));
+        let (empty_tree, empty_db, _tmp0) = make_tree_and_db(&cfg, &genesis, &[], &[]);
 
-        let err = f
-            .run(true)
-            .await
-            .expect_err("a buffer-matched offset must fail against the fork-local window");
-        assert!(
-            matches!(err, RecallRangeError::Mismatch(_)),
-            "fork-local disagreement is a consensus mismatch, got: {err:?}"
+        // 1. Window within single block needs no tree/DB walk.
+        assert_eq!(
+            build_fork_local_step_window_arc(&b3, 9, &empty_tree, &empty_db, None)
+                .unwrap()
+                .0,
+            steps_u64(&[9, 10, 11, 12])
         );
 
-        // Documented residual (accepted): outside the suspect window the
-        // buffer fast path would accept the same block. Pinned here so any
-        // change to that trade-off is a conscious one.
-        f.run(false)
-            .await
-            .expect("outside the suspect window the buffer fast path accepts");
-    }
+        // 2. Missing ancestor yields None (soft StepsUnavailable), never a partial window.
+        assert!(build_fork_local_step_window_arc(&b3, 3, &empty_tree, &empty_db, None).is_none());
 
-    /// The false-reject heal (pre-existing behaviour, re-pinned): a canonical
-    /// block whose offset matches its OWN ancestry but not the poisoned buffer
-    /// must pass via the fork-local recheck.
-    #[tokio::test]
-    async fn buffer_mismatch_falls_back_to_fork_window_and_accepts() {
-        let mut f = fixture();
-        f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.fork_offset);
-
-        f.run(false)
-            .await
-            .expect("a fork-window-valid block must pass despite the poisoned buffer");
-        // And with the buffer suspect the same block passes directly.
-        f.run(true)
-            .await
-            .expect("a fork-window-valid block must pass in the suspect window too");
-    }
-
-    /// Suspect window + a block that does NOT carry its full window and whose
-    /// ancestry is unavailable → soft `StepsUnavailable` (requeue), never a
-    /// hard reject.
-    #[tokio::test]
-    async fn suspect_with_unavailable_ancestry_is_soft() {
-        let mut f = fixture();
-        // Only the last step is embedded: first_step = 3, window starts at 1,
-        // and the parent hash resolves nowhere in the empty tree/DB.
-        f.block.vdf_limiter_info.steps = H256List(vec![f.block.vdf_limiter_info.steps.0[2]]);
-        f.block.poa.partition_chunk_offset = f.offset_in_chunks(f.fork_offset);
-
-        let err = f
-            .run(true)
-            .await
-            .expect_err("an unavailable window must not validate");
-        assert!(
-            matches!(err, RecallRangeError::StepsUnavailable(_)),
-            "unavailable ancestry is a soft local gap, got: {err:?}"
+        // 3. Reconstructs cleanly across BlockTree root (b2) and MDBX (b1).
+        let (tree_db, db_b1, _tmp1) = make_tree_and_db(&cfg, &b2, &[], std::slice::from_ref(&b1));
+        assert_eq!(
+            build_fork_local_step_window_arc(&b3, 3, &tree_db, &db_b1, None)
+                .unwrap()
+                .0,
+            (3..=12).map(H256::from_low_u64_be).collect::<Vec<_>>()
         );
+
+        // 4. Non-contiguous (gapped) ancestry yields None in both BlockTree and MDBX.
+        let b2_gap = vdf_header(2, b1.block_hash, 7, &steps_u64(&[7, 8]));
+        let b3_gap = vdf_header(3, b2_gap.block_hash, 9, &steps_u64(&[9, 10, 11, 12]));
+        let (tree_gap, db_empty, _tmp2) = make_tree_and_db(
+            &cfg,
+            &genesis,
+            &[(&b1, ChainState::Onchain), (&b2_gap, ChainState::Onchain)],
+            &[],
+        );
+        assert!(build_fork_local_step_window_arc(&b3_gap, 3, &tree_gap, &db_empty, None).is_none());
+        let (tree_b2_gap, db_b1_gap, _tmp3) =
+            make_tree_and_db(&cfg, &b2_gap, &[], std::slice::from_ref(&b1));
+        assert!(
+            build_fork_local_step_window_arc(&b3_gap, 3, &tree_b2_gap, &db_b1_gap, None).is_none()
+        );
+
+        // 5. Repeated request for the same block hits RecallWindowCache directly (same Arc).
+        let (tree_full, db_full, _tmp4) = make_tree_and_db(
+            &cfg,
+            &genesis,
+            &[(&b1, ChainState::Onchain), (&b2, ChainState::Onchain)],
+            &[],
+        );
+        let cache = RecallWindowCache::new();
+        let first = build_fork_local_step_window_arc(&b2, 3, &tree_full, &db_full, Some(&cache))
+            .expect("cold build must succeed");
+        assert_eq!(
+            first.0,
+            (3..=8).map(H256::from_low_u64_be).collect::<Vec<_>>()
+        );
+        let second = build_fork_local_step_window_arc(&b2, 3, &empty_tree, &empty_db, Some(&cache))
+            .expect("second lookup must hit RecallWindowCache directly");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn recall_range_ancestry_authority_scenarios() {
+        let mut cfg = ConsensusConfig::testing();
+        cfg.num_chunks_in_partition = 10;
+        cfg.num_chunks_in_recall_range = 2;
+        let cpr = cfg.num_chunks_in_recall_range;
+        let num_ranges = irys_efficient_sampling::num_recall_ranges_in_partition(&cfg) as usize;
+        let to_chunks = |off: usize| u32::try_from(off as u64 * cpr).unwrap();
+        let geom = PartitionGeometry::legacy(&cfg);
+
+        // 1. Self-contained block at step 3: rejects wrong-chain offset (Mismatch),
+        //    accepts own-ancestry offset, and returns soft StepsUnavailable when ancestry missing.
+        let part = H256::repeat_byte(0x77);
+        let fork_vals = steps_u64(&[1, 2, 3]);
+        let fork_off = irys_efficient_sampling::get_recall_range(
+            num_ranges,
+            &H256List(fork_vals.clone()),
+            &part,
+        )
+        .unwrap();
+        let mut blk = IrysBlockHeader::new_mock_header();
+        blk.vdf_limiter_info.global_step_number = 3;
+        blk.vdf_limiter_info.steps = H256List(fork_vals);
+        blk.poa.partition_hash = part;
+        let genesis = genesis_header();
+        let (empty_tree, empty_db, _tmp0) = make_tree_and_db(&cfg, &genesis, &[], &[]);
+
+        blk.poa.partition_chunk_offset = to_chunks((fork_off + 1) % num_ranges);
+        assert!(matches!(
+            recall_recall_range_is_valid(&blk, geom, &empty_tree, &empty_db).await,
+            Err(RecallRangeError::Mismatch(_))
+        ));
+
+        blk.poa.partition_chunk_offset = to_chunks(fork_off);
+        recall_recall_range_is_valid(&blk, geom, &empty_tree, &empty_db)
+            .await
+            .expect("fork-window-valid block must pass");
+
+        blk.vdf_limiter_info.steps = H256List(vec![blk.vdf_limiter_info.steps.0[2]]);
+        assert!(matches!(
+            recall_recall_range_is_valid(&blk, geom, &empty_tree, &empty_db).await,
+            Err(RecallRangeError::StepsUnavailable(_))
+        ));
+
+        // 2. Two resolvable same-height parent branches with cache priming & isolation:
+        //    side-fork child must validate against its own parent's window even when
+        //    `canon_parent` is cached at step 2; `canon_child` hits cache on empty tree/DB.
+        let part2 = H256::repeat_byte(0x42);
+        let (step_1, step_3, canon_step_2) = (
+            H256::repeat_byte(0x01),
+            H256::repeat_byte(0x33),
+            H256::repeat_byte(0xC2),
+        );
+        let mut g2 = genesis_header();
+        g2.vdf_limiter_info.global_step_number = 1;
+        g2.vdf_limiter_info.steps = H256List(vec![step_1]);
+        g2.test_sign();
+
+        let canon_off = irys_efficient_sampling::get_recall_range(
+            num_ranges,
+            &H256List(vec![step_1, canon_step_2, step_3]),
+            &part2,
+        )
+        .unwrap();
+        let (fork_step_2, fork_off) = (0x10_u8..=0xFF)
+            .find_map(|b| {
+                let cand = H256::repeat_byte(b);
+                let off = irys_efficient_sampling::get_recall_range(
+                    num_ranges,
+                    &H256List(vec![step_1, cand, step_3]),
+                    &part2,
+                )
+                .unwrap();
+                (off != canon_off).then_some((cand, off))
+            })
+            .expect("distinct fork offset");
+
+        let mut canon_parent = vdf_header(1, g2.block_hash, 2, &[canon_step_2]);
+        canon_parent.cumulative_diff = 2.into();
+        canon_parent.test_sign();
+        let mut fork_parent = vdf_header(1, g2.block_hash, 2, &[fork_step_2]);
+        fork_parent.cumulative_diff = 1.into();
+        fork_parent.test_sign();
+
+        let (tree, db, _tmp1) = make_tree_and_db(
+            &cfg,
+            &g2,
+            &[
+                (&canon_parent, ChainState::Onchain),
+                (&fork_parent, ChainState::NotOnchain(BlockState::ValidBlock)),
+            ],
+            &[],
+        );
+        let cache = Arc::new(RecallWindowCache::new());
+        assert_eq!(
+            build_fork_local_step_window_arc(&canon_parent, 1, &tree, &db, Some(&cache))
+                .unwrap()
+                .0,
+            vec![step_1, canon_step_2]
+        );
+
+        let make_child = |parent: H256, off: usize| {
+            let mut c = vdf_header(2, parent, 3, &[step_3]);
+            c.poa.partition_hash = part2;
+            c.poa.partition_chunk_offset = to_chunks(off);
+            c.test_sign();
+            c
+        };
+        let canon_child = make_child(canon_parent.block_hash, canon_off);
+        recall_recall_range_is_valid_with_cache(
+            &canon_child,
+            geom,
+            &tree,
+            &db,
+            Some(cache.clone()),
+        )
+        .await
+        .expect("canonical child must pass against cached canonical parent");
+
+        let mut fork_child = make_child(fork_parent.block_hash, canon_off);
+        assert!(matches!(
+            recall_recall_range_is_valid_with_cache(
+                &fork_child,
+                geom,
+                &tree,
+                &db,
+                Some(cache.clone()),
+            )
+            .await,
+            Err(RecallRangeError::Mismatch(_))
+        ));
+
+        // Positive cache hit against empty tree/DB proves cache serves canon_child directly.
+        let empty_g2 = BlockTreeReadGuard::new(Arc::new(std::sync::RwLock::new(BlockTree::new(
+            &g2,
+            cfg.clone(),
+        ))));
+        recall_recall_range_is_valid_with_cache(
+            &canon_child,
+            geom,
+            &empty_g2,
+            &db,
+            Some(cache.clone()),
+        )
+        .await
+        .expect("cached canon_parent must serve canon_child without hitting tree or DB");
+
+        fork_child.poa.partition_chunk_offset = to_chunks(fork_off);
+        recall_recall_range_is_valid_with_cache(&fork_child, geom, &tree, &db, Some(cache))
+            .await
+            .expect("side-fork child using its own parent's recall offset must pass");
     }
 }
 
@@ -5164,6 +5267,17 @@ pub fn poa_is_valid(
     if let (Some(data_path), Some(tx_path), Some(ledger_id)) =
         (poa.data_path.clone(), poa.tx_path.clone(), poa.ledger_id)
     {
+        // The solution hash covers every packed byte, so a short data chunk is
+        // invalid for every target. Reject it before the owning-header lookup,
+        // or a missing local header would turn a peer fault into a node fault.
+        let chunk_len = config.chunk_size as usize;
+        if poa_chunk.len() < chunk_len {
+            return Err(PreValidationError::PoAChunkTooShort {
+                expected: chunk_len,
+                got: poa_chunk.len(),
+            });
+        }
+
         // partition data -> ledger data
         let partition_assignment = epoch_snapshot
             .get_data_partition_assignment(poa.partition_hash)
@@ -5312,13 +5426,6 @@ pub fn poa_is_valid(
         // fixed: the chunk is exactly `chunk_size`, and the unpacked bytes after
         // a short last chunk's data are the zeros honest packing leaves.
         reject_poa_chunk_longer_than(&poa_chunk, config.chunk_size, entropy_chunk.len())?;
-        let chunk_len = config.chunk_size as usize;
-        if poa_chunk.len() < chunk_len {
-            return Err(PreValidationError::PoAChunkTooShort {
-                expected: chunk_len,
-                got: poa_chunk.len(),
-            });
-        }
         xor_vec_u8_arrays_in_place(&mut poa_chunk, &entropy_chunk);
 
         let span = usize::try_from(chunk_end - chunk_start).map_err(out_of_chunk)?;
@@ -9183,6 +9290,131 @@ mod tests {
         assert!(!error.is_node_fault());
     }
 
+    #[tokio::test]
+    async fn prevalidation_checks_block_signature_before_ingress_proof_signers() {
+        use irys_types::ingress::{IngressProof, IngressProofV1};
+
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.hardforks.aurora = None;
+        consensus.hardforks.borealis = None;
+        consensus.hardforks.cascade = None;
+        consensus.hardforks.delta = None;
+        consensus.hardforks.echo = None;
+        consensus.vdf.num_checkpoints_in_vdf_step = 1;
+        consensus.vdf.sha_1s_difficulty = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+
+        let tx_id = H256::repeat_byte(81);
+        let proof_signer = IrysSigner::random_signer(&config.consensus);
+        let mut proof = IngressProof::V1(IngressProofV1 {
+            signature: Default::default(),
+            data_root: H256::repeat_byte(82),
+            proof: H256::repeat_byte(83),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::repeat_byte(84),
+        });
+        proof_signer.sign_ingress_proof(&mut proof).unwrap();
+
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = previous_block.height + 1;
+        block.timestamp = UnixTimestampMs::from_millis(previous_block.timestamp.as_millis() + 1);
+        block.previous_cumulative_diff = previous_block.cumulative_diff;
+        let consensus_context = snapshot.consensus_context();
+        block.diff = consensus_context
+            .child_difficulty(block.height, block.timestamp, &previous_block)
+            .0;
+        block.last_diff_timestamp = consensus_context.child_last_diff_timestamp(
+            block.height,
+            block.timestamp,
+            &previous_block,
+        );
+        block.cumulative_diff = consensus_context.child_cumulative_diff(
+            block.height,
+            block.timestamp,
+            &previous_block,
+            block.diff,
+        );
+        block.previous_solution_hash = previous_block.solution_hash;
+        block.last_epoch_hash = previous_block.last_epoch_hash;
+
+        let (vdf_output, checkpoints) = irys_vdf::compute_step_checkpoints(
+            &config.vdf,
+            1,
+            previous_block.vdf_limiter_info.output,
+            H256::zero(),
+        );
+        block.vdf_limiter_info.output = vdf_output;
+        block.vdf_limiter_info.global_step_number = 1;
+        block.vdf_limiter_info.prev_output = previous_block.vdf_limiter_info.output;
+        block.vdf_limiter_info.last_step_checkpoints = H256List(checkpoints);
+        block.vdf_limiter_info.steps = H256List(vec![vdf_output]);
+        block.solution_hash = irys_types::compute_solution_hash(
+            block.poa.chunk.as_ref().unwrap().as_ref(),
+            block.poa.partition_chunk_offset,
+            &vdf_output,
+            Activation::Inactive,
+        );
+
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let full_reward = full_block_reward(
+            &reward_curve,
+            config.consensus.difficulty_adjustment.block_time,
+            previous_block.height(),
+        )
+        .unwrap();
+        block.reward_amount =
+            split_block_reward(full_reward, &config.consensus, block.timestamp_secs(), true)
+                .unwrap()
+                .miner
+                .amount;
+        block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx_id]);
+        block.data_ledgers[DataLedger::Publish].proofs =
+            Some(irys_types::IngressProofsList(vec![proof]));
+        block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+
+        assert!(!block.is_signature_valid());
+        assert!(matches!(
+            validate_ingress_proof_signers(&block, &snapshot),
+            Err(PreValidationError::UnstakedIngressProofSigner { signer, .. })
+                if signer == proof_signer.address()
+        ));
+
+        let sealed_block = SealedBlock::new_unchecked(
+            Arc::new(block),
+            BlockTransactions {
+                data_txs: HashMap::from([(
+                    DataLedger::Publish,
+                    vec![DataTransactionHeader::default()],
+                )]),
+                ..Default::default()
+            },
+        );
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("an invalid block signature must be rejected before proof recovery");
+
+        assert_eq!(error, PreValidationError::BlockSignatureInvalid);
+        assert!(!error.is_node_fault());
+    }
+
     /// A commitment tx carrying a foreign `chain_id` is rejected by prevalidation:
     /// `find_commitment_chain_id_mismatch` reports the offending tx (with its position) so the
     /// commitment-ledger validation fails the block with `CommitmentChainIdMismatch`.
@@ -9631,6 +9863,35 @@ mod tests {
             Err(PreValidationError::PoAChunkTooShort { expected, got }) => {
                 assert_eq!(expected, 32);
                 assert_eq!(got, 8);
+            }
+            other => panic!("expected PoAChunkTooShort, got {other:?}"),
+        }
+    }
+
+    /// A short data chunk is invalid for every target. It is rejected before
+    /// the owning header is read, so a missing header cannot make it a node
+    /// fault.
+    #[tokio::test]
+    async fn poa_rejects_a_short_chunk_before_the_header_fetch() {
+        use irys_database::tables::IrysBlockHeaders;
+        use reth_db::transaction::DbTxMut as _;
+
+        let (_tmp, _cache_tmp, context, built, mut tail) = tail_chunk_poa().await;
+        context
+            .block_index
+            .db()
+            .update_eyre(|tx| {
+                tx.delete::<IrysBlockHeaders>(H256::zero(), None)?;
+                Ok(())
+            })
+            .expect("delete the owning header");
+        let chunk = tail.poa.chunk.as_mut().expect("packed chunk");
+        chunk.0.truncate(8);
+
+        match validate_indexed_poa(&context, &built, &tail) {
+            Err(err @ PreValidationError::PoAChunkTooShort { expected, got }) => {
+                assert_eq!((expected, got), (32, 8));
+                assert!(!err.is_node_fault());
             }
             other => panic!("expected PoAChunkTooShort, got {other:?}"),
         }
@@ -13501,6 +13762,108 @@ mod canonical_header_field_tests {
             block_header_fields_are_canonical(&only_tx_path),
             Err(PreValidationError::PoALedgerIdMissing)
         );
+    }
+
+    /// `Base64` encodes as an RLP list, so an absent `Option<Base64>` PoA field
+    /// (`0x80`) and an empty one have different signing bytes, even when a
+    /// later field is set. With a byte-string encoding they would share the
+    /// block hash, and validation reads the two forms differently.
+    #[test]
+    fn absent_and_empty_base64_poa_fields_have_different_signing_bytes() {
+        let honest = data_poa_header();
+
+        let mut absent_tx_path = honest.clone();
+        absent_tx_path.poa.tx_path = None;
+        let mut empty_tx_path = honest.clone();
+        empty_tx_path.poa.tx_path = Some(Base64(vec![]));
+        assert_ne!(
+            signing_bytes(&absent_tx_path),
+            signing_bytes(&empty_tx_path)
+        );
+
+        let mut absent_chunk = honest.clone();
+        absent_chunk.poa.chunk = None;
+        let mut empty_chunk = honest;
+        empty_chunk.poa.chunk = Some(Base64(vec![]));
+        assert_ne!(signing_bytes(&absent_chunk), signing_bytes(&empty_chunk));
+    }
+
+    /// Data PoA from `data_poa_header` with the given paths.
+    fn header_with_paths(tx_path: Option<Vec<u8>>, data_path: Option<Vec<u8>>) -> IrysBlockHeader {
+        let mut header = data_poa_header();
+        header.poa.tx_path = tx_path.map(Base64);
+        header.poa.data_path = data_path.map(Base64);
+        header
+    }
+
+    /// A mixed pair is not a data PoA, so `poa_is_valid` checks it against
+    /// entropy and never reads the path bytes.
+    #[test]
+    fn capacity_poa_with_a_path_is_rejected() {
+        let header = header_with_paths(None, Some(vec![0xAB; 1024]));
+        assert!(!header.poa.is_data_poa());
+        assert_eq!(
+            block_header_fields_are_canonical(&header),
+            Err(PreValidationError::PoAPathsNotCanonical)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::only_tx_path(Some(vec![1, 2, 3]), None)]
+    #[case::only_data_path(None, Some(vec![4, 5, 6]))]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]))]
+    #[case::empty_data_path(Some(vec![1, 2, 3]), Some(vec![]))]
+    #[case::both_paths_empty(Some(vec![]), Some(vec![]))]
+    #[case::only_empty_tx_path(Some(vec![]), None)]
+    #[case::only_empty_data_path(None, Some(vec![]))]
+    fn poa_paths_must_be_both_non_empty_or_both_absent(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+    ) {
+        assert_eq!(
+            block_header_fields_are_canonical(&header_with_paths(tx_path, data_path)),
+            Err(PreValidationError::PoAPathsNotCanonical)
+        );
+    }
+
+    /// The rule runs first in `prevalidate_block`, before any signature or PoA work.
+    #[rstest::rstest]
+    #[case::only_data_path(None, Some(vec![4, 5, 6]))]
+    #[case::empty_tx_path(Some(vec![]), Some(vec![4, 5, 6]))]
+    #[tokio::test]
+    async fn prevalidate_block_rejects_non_canonical_poa_paths(
+        #[case] tx_path: Option<Vec<u8>>,
+        #[case] data_path: Option<Vec<u8>>,
+    ) {
+        let block = header_with_paths(tx_path, data_path);
+        let sealed_block =
+            SealedBlock::new_unchecked(Arc::new(block), BlockTransactions::default());
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let config = Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
+        let snapshot = EpochSnapshot {
+            config: config.clone(),
+            ..Default::default()
+        };
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+
+        let error = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await
+        .expect_err("a non-canonical PoA must be rejected");
+        assert_eq!(error, PreValidationError::PoAPathsNotCanonical);
+        assert_eq!(error.classify(), ErrorClass::Consensus);
+        assert_eq!(error.metric_reason(), "poa_paths_not_canonical");
     }
 
     #[test]

@@ -394,13 +394,13 @@ mod tests {
     use crate::test_utils::*;
     use crate::test_utils::{
         DEFAULT_PRIORITY_FEE, advance_blocks, block_reward, eth_payload_attributes_with_parent,
-        get_balance, pledge, sign_tx, stake, storage_fees, unpledge, unstake,
+        get_balance, pledge, sign_tx, stake, storage_fees, unpledge, unpledge_refund, unstake,
+        unstake_debit,
     };
     use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip4844};
     use alloy_eips::Encodable2718 as _;
-    use alloy_network::{EthereumWallet, TxSigner};
+    use alloy_network::EthereumWallet;
     use alloy_primitives::Bytes;
-    use alloy_primitives::Signature;
     use alloy_primitives::{Address, B256, U256};
     use alloy_rpc_types_engine::ForkchoiceState;
     use alloy_signer_local::PrivateKeySigner;
@@ -417,61 +417,7 @@ mod tests {
     use reth_transaction_pool::{PoolTransaction as _, TransactionPool as _};
     use std::sync::Mutex;
     use std::time::Duration;
-
-    /// Ensures that only the allowed shadow tx origin can submit shadow transactions.
-    ///
-    /// Steps:
-    /// - Setup: Use `setup_irys_reth` to launch node, `block_reward` to compose shadow tx, `sign_tx` to sign.
-    /// - Action: Inject shadow tx with invalid origin.
-    /// - Assertion: Tx is rejected with pool error.
-    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-    async fn heavy_external_users_cannot_submit_shadow_txs() -> eyre::Result<()> {
-        // setup
-        let ctx = TestContext::new().await?;
-        let (node, ctx) = ctx.get_single_node()?;
-
-        let shadow_tx = block_reward();
-        let mut shadow_tx_raw = shadow_tx.compose(1, DEFAULT_PRIORITY_FEE);
-        let signed_tx = ctx
-            .target_account
-            .sign_transaction(&mut shadow_tx_raw)
-            .await
-            .unwrap();
-        let tx = EthereumTxEnvelope::<TxEip4844>::Eip1559(shadow_tx_raw.into_signed(signed_tx))
-            .encoded_2718()
-            .into();
-
-        let tx_res = node.rpc.inject_tx(tx).await;
-        assert!(matches!(tx_res, Err(EthApiError::PoolError(_))));
-        Ok(())
-    }
-
-    /// Ensures the mempool rejects EIP-4844 (blob) transactions outright.
-    ///
-    /// We keep Cancun active but disable blobs. Any EIP-4844 envelope should be rejected
-    /// via the mempool validator before deeper validation occurs.
-    #[test_log::test(tokio::test)]
-    async fn heavy_eip4844_txs_are_rejected_by_mempool() -> eyre::Result<()> {
-        // setup
-        let ctx = TestContext::new().await?;
-        let (node, _ctx) = ctx.get_single_node()?;
-        let local_signer = PrivateKeySigner::random();
-        let envelope: Bytes = TransactionTestContext::tx_with_blobs_bytes(1, local_signer)
-            .await
-            .expect("constructing a valid EIP-4844 tx should succeed");
-
-        // inject the tx via RPC
-        let res = node.rpc.inject_tx(envelope).await;
-        dbg!(&res);
-
-        // mempool rejects EIP-4844
-        assert!(
-            matches!(res, Err(EthApiError::PoolError(_))),
-            "expected pool error for EIP-4844"
-        );
-
-        Ok(())
-    }
+    use tokio::time::Instant;
 
     /// Ensures that stale shadow transactions are dropped from the pool after a commit or reorg event.
     ///
@@ -603,381 +549,6 @@ mod tests {
         Ok(())
     }
 
-    // assert that "incrementing" shadow txs update account state
-    #[test_log::test(tokio::test)]
-    #[rstest::rstest]
-    #[case::unstake(unstake, signer_b())]
-    #[case::unstake_init_no_balance(unstake, signer_c())]
-    async fn heavy_incr_shadow_txs(
-        #[case] shadow_tx: impl Fn(Address) -> ShadowTransaction,
-        #[case] target_signer: Arc<dyn TxSigner<Signature> + Send + Sync>,
-    ) -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let initial_balance = get_balance(&node.inner, target_signer.address());
-        let initial_producer_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-
-        let tx_count = 5;
-        let shadow_tx = shadow_tx(target_signer.address());
-        let shadow_tx_topic = shadow_tx.topic().into();
-        let shadow_tx =
-            sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let shadow_txs = vec![shadow_tx.clone(); tx_count];
-
-        let _block_payload = mine_block_and_validate(&mut node, shadow_txs, &[]).await?;
-
-        let block_execution = node.inner.provider.get_state(0..=1).unwrap().unwrap();
-        assert_topic_present_in_logs(block_execution, shadow_tx_topic, tx_count as u64);
-
-        // Target should gain from unstake but pay priority fees
-        // Each transaction has 1 Gwei priority fee
-        let total_priority_fees = U256::from(tx_count) * U256::from(1_000_000_000_u64);
-        let unstake_amount = U256::from(tx_count); // 1 wei per unstake tx
-
-        // Calculate expected balance change
-        let final_balance = get_balance(&node.inner, target_signer.address());
-        let _final_producer_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-
-        // All accounts now have sufficient initial balance to pay fees
-        let expected_balance = initial_balance + unstake_amount - total_priority_fees;
-        assert_eq!(
-            final_balance, expected_balance,
-            "Target balance should be initial + unstake - fees"
-        );
-        // Producer is now the beneficiary, so they receive priority fees
-        let expected_producer_gain = total_priority_fees;
-        assert_balance_change(
-            &node,
-            ctx.block_producer_a.address(),
-            initial_producer_balance,
-            expected_producer_gain,
-            true,
-            "Producer balance should increase by priority fees (as beneficiary)",
-        );
-        assert_nonce(
-            &node,
-            ctx.block_producer_a.address(),
-            0,
-            "Producer nonce should not change",
-        );
-
-        Ok(())
-    }
-
-    // check if the "decrementing" shadow txs update account state
-    #[test_log::test(tokio::test)]
-    #[rstest::rstest]
-    #[case::stake(stake, signer_b())]
-    #[case::storage_fees(storage_fees, signer_b())]
-    async fn heavy_decr_shadow_txs(
-        #[case] shadow_tx: impl Fn(Address) -> ShadowTransaction,
-        #[case] target_signer: Arc<dyn TxSigner<Signature> + Send + Sync>,
-    ) -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let initial_balance = get_balance(&node.inner, target_signer.address());
-        let initial_producer_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-
-        let tx_count = 2;
-        let shadow_tx = shadow_tx(target_signer.address());
-        let shadow_tx_topic = shadow_tx.topic().into();
-        let shadow_tx =
-            sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let shadow_txs = vec![shadow_tx.clone(); tx_count];
-        let tx_hashes = shadow_txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
-        let block_payload = mine_block_and_validate(&mut node, shadow_txs, &[]).await?;
-
-        // Assertions
-        let block_execution = node.inner.provider.get_state(0..=1).unwrap().unwrap();
-
-        // Ensure all txs are included in the block
-        assert_txs_in_block(&block_payload, &tx_hashes, "Shadow transactions");
-
-        // Assert all txs have a corresponding log
-        assert_topic_present_in_logs(block_execution, shadow_tx_topic, tx_count as u64);
-
-        // Assert balance for target is decremented by both the shadow tx amount and priority fees
-        // Each transaction costs 1 wei (for stake/storage_fees) + 1 Gwei priority fee
-        let total_priority_fees = U256::from(tx_count) * U256::from(1_000_000_000_u64);
-        let shadow_tx_cost = U256::from(tx_count); // 1 wei per decrement tx
-        let total_cost = shadow_tx_cost + total_priority_fees;
-
-        assert_balance_change(
-            &node,
-            target_signer.address(),
-            initial_balance,
-            total_cost,
-            false, // is_decrement
-            "Target balance should be reduced by shadow tx amount plus priority fees",
-        );
-
-        // Producer is now the beneficiary, so they receive priority fees
-        let expected_producer_gain = total_priority_fees;
-        assert_balance_change(
-            &node,
-            ctx.block_producer_a.address(),
-            initial_producer_balance,
-            expected_producer_gain,
-            true,
-            "Producer balance should increase by priority fees (as beneficiary)",
-        );
-
-        assert_nonce(
-            &node,
-            ctx.block_producer_a.address(),
-            0,
-            "Producer nonce should not change",
-        );
-
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_shadow_tx_ordering() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let normal_tx_hashes = create_and_submit_multiple_normal_txs(
-            &mut node,
-            3,
-            0,
-            10_000_000_000_u128,
-            Address::random(),
-            &ctx.normal_signer,
-        )
-        .await?;
-
-        let shadow_tx = ShadowTransaction::from_type_id(UNSTAKE_ID, ctx.target_account.address());
-        let shadow_tx =
-            sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let shadow_txs = vec![shadow_tx.clone(); 2];
-        let shadow_tx_hashes = shadow_txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
-
-        let block_payload =
-            mine_block_and_validate(&mut node, shadow_txs, &normal_tx_hashes).await?;
-
-        assert_txs_in_block(&block_payload, &shadow_tx_hashes, "Shadow transactions");
-        assert_txs_in_block(&block_payload, &normal_tx_hashes, "Normal transactions");
-        assert_shadow_txs_before_normal_txs(&block_payload, &shadow_tx_hashes, &normal_tx_hashes);
-
-        Ok(())
-    }
-
-    /// The payload builder skips a shadow tx that fails as an invalid transaction. The Irys
-    /// block producer rejects a payload that does not start with all its shadow txs, so block
-    /// production fails.
-    async fn assert_nonexistent_account_fails_block_production(
-        node: &mut NodeHelperType<IrysEthereumNode>,
-        shadow_tx: EthPooledTransaction,
-        valid_shadow_tx: EthPooledTransaction,
-    ) -> eyre::Result<()> {
-        let shadow_tx_hash = *shadow_tx.hash();
-        // The valid shadow tx keeps the payload non-empty, which `mine_block` waits for.
-        let block_payload = mine_block(node, vec![shadow_tx, valid_shadow_tx]).await?;
-
-        assert_txs_not_in_block(
-            &block_payload,
-            &[shadow_tx_hash],
-            "Shadow tx paid from a non-existent account",
-        );
-
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    #[rstest::rstest]
-    #[case::stake(stake)]
-    #[case::unpledge(unpledge)]
-    #[case::pledge(pledge)]
-    async fn test_nonexistent_account(
-        #[case] make_shadow_tx: fn(Address) -> ShadowTransaction,
-    ) -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-        let nonexistent_address = Address::random();
-
-        let shadow_tx = make_shadow_tx(nonexistent_address);
-        let shadow_tx =
-            sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let valid_shadow_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
-
-        assert_nonexistent_account_fails_block_production(&mut node, shadow_tx, valid_shadow_tx)
-            .await
-    }
-
-    // test decrementing when account exists but not enough balance (expect the shadow tx to be skipped)
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_decrement_insufficient_balance() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let funded_balance = get_balance(&node.inner, ctx.normal_signer.address());
-
-        assert!(
-            funded_balance > U256::ZERO,
-            "Funded account should have nonzero balance"
-        );
-
-        // Create a shadow tx that tries to decrement more than the balance
-        let decrement_amount = funded_balance + U256::from(DEFAULT_PRIORITY_FEE) + U256::ONE;
-        let shadow_tx = ShadowTransaction::new_v1(
-            TransactionPacket::Stake(BalanceDecrement {
-                amount: decrement_amount,
-                target: ctx.normal_signer.address(),
-                irys_ref: alloy_primitives::FixedBytes::ZERO,
-            }),
-            alloy_primitives::FixedBytes::ZERO,
-        );
-        let shadow_tx =
-            sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-
-        // The shadow tx fails as an invalid transaction, so the payload builder skips it.
-        // The Irys block producer rejects a payload that does not start with all its shadow txs.
-        // The valid shadow tx keeps the payload non-empty, which `mine_block` waits for.
-        let valid_shadow_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
-        let shadow_tx_hash = *shadow_tx.hash();
-        let block_payload = mine_block(&mut node, vec![shadow_tx, valid_shadow_tx]).await?;
-
-        assert_txs_not_in_block(&block_payload, &[shadow_tx_hash], "Unpayable shadow tx");
-        assert_eq!(
-            get_balance(&node.inner, ctx.normal_signer.address()),
-            funded_balance,
-            "Balance must not change when the shadow tx is skipped"
-        );
-
-        Ok(())
-    }
-
-    /// A block with an unpayable shadow tx must get payload status `INVALID` from the engine
-    /// API, not an engine error.
-    #[test_log::test(tokio::test)]
-    async fn heavy_unpayable_shadow_tx_payload_is_invalid() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-        let funded_balance = get_balance(&node.inner, ctx.normal_signer.address());
-
-        // Build a valid block without submitting it.
-        let valid_shadow_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
-        node.payload.timestamp += 1;
-        let base_attributes = (node.payload.attributes_generator)(node.payload.timestamp);
-        let attributes = IrysPayloadBuilderAttributes {
-            inner: base_attributes.inner,
-            id: base_attributes.id,
-            shadow_txs: vec![valid_shadow_tx],
-        };
-        node.payload
-            .payload_builder
-            .send_new_payload(attributes.clone())
-            .await
-            .unwrap()?;
-        node.payload.expect_attr_event(attributes.clone()).await?;
-        node.payload
-            .wait_for_built_payload(attributes.payload_id())
-            .await;
-        let built_payload = node.payload.expect_built_payload().await?;
-
-        // The payload builder skips an unpayable shadow tx, so replace the block body by hand.
-        let unpayable_shadow_tx = ShadowTransaction::new_v1(
-            TransactionPacket::Stake(BalanceDecrement {
-                amount: funded_balance + U256::ONE,
-                target: ctx.normal_signer.address(),
-                irys_ref: alloy_primitives::FixedBytes::ZERO,
-            }),
-            alloy_primitives::FixedBytes::ZERO,
-        );
-        let unpayable_shadow_tx =
-            sign_shadow_tx(unpayable_shadow_tx, &ctx.block_producer_a, 0).await?;
-        let mut block = built_payload.block().clone().into_block();
-        block.body.transactions = vec![unpayable_shadow_tx.into_consensus().into_inner()];
-        block.header.transactions_root =
-            alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
-        let block = reth::primitives::SealedBlock::seal_slow(block);
-
-        let status = node
-            .inner
-            .add_ons_handle
-            .beacon_engine_handle
-            .new_payload(<IrysPayloadTypes as PayloadTypes>::block_to_payload(block))
-            .await?;
-
-        match status.status {
-            alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error } => assert!(
-                validation_error.contains("lack of funds"),
-                "unexpected validation error: {validation_error}"
-            ),
-            other => panic!("expected INVALID payload status, got: {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[rstest::fixture]
-    fn signer_b() -> Arc<dyn TxSigner<Signature> + Send + Sync> {
-        let wallets = Wallet::new(2).wallet_gen();
-        let signer_b = EthereumWallet::from(wallets[1].clone());
-
-        (signer_b.default_signer()) as _
-    }
-
-    #[rstest::fixture]
-    fn signer_c() -> Arc<dyn TxSigner<Signature> + Send + Sync> {
-        let wallets = Wallet::new(3).wallet_gen();
-        let signer_c = EthereumWallet::from(wallets[2].clone());
-        (signer_c.default_signer()) as _
-    }
-
-    #[rstest::fixture]
-    fn signer_random() -> Arc<dyn TxSigner<Signature> + Send + Sync> {
-        Arc::new(PrivateKeySigner::random())
-    }
-
-    /// Mines 5 blocks, each with a shadow (block reward) and a normal tx.
-    /// Asserts both txs are present in every block.
-    /// Verifies sequential block production and tx inclusion.
-    /// Expects latest block number to be 5 at the end.
-    #[test_log::test(tokio::test)]
-    async fn heavy_mine_5_blocks_with_shadow_and_normal_tx() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let recipient = ctx.target_account.address();
-
-        for block_number in 1..=5 {
-            // Block reward shadow tx
-            let shadow_tx = block_reward();
-            let shadow_tx = sign_shadow_tx(shadow_tx, &ctx.block_producer_a, 0).await?; // Block rewards must have 0 priority fee
-
-            // Normal tx
-            let normal_tx_hash = create_and_submit_normal_tx(
-                &mut node,
-                block_number - 1,
-                U256::from(1234_u64),
-                2_000_000_000_u128, // 2 Gwei
-                recipient,
-                &ctx.normal_signer,
-            )
-            .await?;
-
-            // Mine block
-            let _block_payload =
-                mine_block_and_validate(&mut node, vec![shadow_tx], &[normal_tx_hash]).await?;
-        }
-
-        // Assert that the current block is the latest block
-        let latest_block = node
-            .inner
-            .provider
-            .consistent_provider()
-            .unwrap()
-            .best_block_number()
-            .unwrap();
-        assert_eq!(latest_block, 5, "Latest block is not 5");
-
-        Ok(())
-    }
-
     #[test_log::test(tokio::test)]
     async fn heavy_rollback_state_revert_on_fork_switch() -> eyre::Result<()> {
         let ctx = TestContext::new().await?;
@@ -1070,202 +641,59 @@ mod tests {
         Ok(())
     }
 
-    /// Tests state rollback functionality on safe block reorgs.
-    ///
-    /// This test verifies that when a forkchoice update rolls back to an earlier safe block,
-    /// the state is correctly reverted and subsequent blocks can be built on the rolled-back state.
-    ///
-    /// Test scenario:
-    /// 1. Build 4 blocks with block rewards (balance +4)
-    /// 2. Verify state after 4 blocks: balance = initial + 4
-    /// 3. Roll back to block 1 via forkchoice update (safe/finalized = block 1)
-    /// 4. Build a new fork block (block 2) on top of the rolled-back state
-    /// 5. Verify final state: balance = initial + 2, nonce = 1 (reflecting the rollback and new block)
-    #[test_log::test(tokio::test)]
-    async fn heavy_rollback_state_on_safe_blocks() -> eyre::Result<()> {
-        // Setup custom parent tracker for forkchoice updates
-        let parent_tracker = Arc::new(Mutex::new(B256::ZERO));
-
-        // Create context with custom attributes that can track parent block
-        let payload_attributes = {
-            let parent_tracker = parent_tracker.clone();
-            move |timestamp: u64, beneficiary: Address| {
-                let parent = *parent_tracker.lock().unwrap();
-                let mut attrs = eth_payload_attributes_with_parent(timestamp, parent);
-                attrs.inner.suggested_fee_recipient = beneficiary;
-                attrs
+    async fn poll_until_canonical_block(
+        node: &NodeHelperType<IrysEthereumNode>,
+        expected_number: u64,
+        expected_hash: B256,
+    ) -> eyre::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let provider = node.inner.provider.consistent_provider()?;
+            let best_num = provider.best_block_number()?;
+            let hash_at_num = provider.block_hash(expected_number)?;
+            if best_num == expected_number && hash_at_num == Some(expected_hash) {
+                return Ok(());
             }
-        };
-
-        let ctx = TestContext::new_with_custom_attributes(payload_attributes).await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        // Initial setup and baseline measurements
-        let initial_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-        let mut parent_blockhash = ctx.genesis_blockhash;
-        let mut block_hashes = vec![parent_blockhash];
-
-        // Phase 1: Build 4 blocks with shadow transactions
-        tracing::info!("Phase 1: Building 4 blocks with block rewards");
-        for block_number in 1..=4 {
-            // Create block reward transaction
-            let block_reward_tx = block_reward();
-            let block_reward_tx = sign_shadow_tx(block_reward_tx, &ctx.block_producer_a, 0) // Block rewards must have 0 priority fee
-                .await?;
-
-            // Mine the block
-            let payload = mine_block_and_validate(&mut node, vec![block_reward_tx], &[]).await?;
-            parent_blockhash = payload.block().hash();
-            block_hashes.push(parent_blockhash);
-
-            tracing::info!("Built block {}: {}", block_number, parent_blockhash);
+            if Instant::now() >= deadline {
+                eyre::bail!(
+                    "timed out waiting for canonical block {expected_number} ({expected_hash}); current best={best_num}, hash_at_expected={hash_at_num:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-
-        // Phase 2: Verify state after 4 blocks
-        tracing::info!("Phase 2: Verifying state after building 4 blocks");
-        let best_block = node
-            .inner
-            .provider
-            .consistent_provider()
-            .unwrap()
-            .best_block_number()
-            .unwrap();
-        assert_eq!(best_block, 4, "Should be at block 4");
-        // Each block reward transaction gives 1 wei to producer A (beneficiary for node 0)
-        assert_balance_change(
-            &node,
-            ctx.block_producer_a.address(),
-            initial_balance,
-            U256::from(4), // 4 block rewards only
-            true,
-            "Balance should reflect 4 block rewards",
-        );
-        assert_nonce(
-            &node,
-            ctx.block_producer_a.address(),
-            0,
-            "Nonce should be 0",
-        );
-
-        // Phase 3: Roll back to block 1 (safe/finalized)
-        tracing::info!("Phase 3: Rolling back to block 1 via forkchoice update");
-        let rollback_target = block_hashes[1]; // Block 1
-        node.inner
-            .add_ons_handle
-            .beacon_engine_handle
-            .fork_choice_updated(
-                ForkchoiceState {
-                    head_block_hash: rollback_target,
-                    safe_block_hash: rollback_target,
-                    finalized_block_hash: rollback_target,
-                },
-                None,
-                EngineApiMessageVersion::default(),
-            )
-            .await?;
-
-        // Allow time for rollback to process
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        // Phase 4: Build new fork block on rolled-back state
-        tracing::info!("Phase 4: Building new fork block on rolled-back state");
-        let fork_block_number = 2; // Building block 2 on top of block 1
-        // Update parent tracker for payload attributes
-        *parent_tracker.lock().unwrap() = rollback_target;
-        let fork_reward_tx = block_reward();
-        let fork_reward_tx = sign_shadow_tx(fork_reward_tx, &ctx.block_producer_a, 0).await?; // Block rewards must have 0 priority fee
-        let fork_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
-        let fork_block_hash = fork_payload.block().hash();
-
-        tracing::info!(
-            "Built fork block {}: {}",
-            fork_block_number,
-            fork_block_hash
-        );
-
-        // Phase 5: Finalize the new fork
-        tracing::info!("Phase 5: Finalizing the new fork");
-        node.inner
-            .add_ons_handle
-            .beacon_engine_handle
-            .fork_choice_updated(
-                ForkchoiceState {
-                    head_block_hash: fork_block_hash,
-                    safe_block_hash: fork_block_hash,
-                    finalized_block_hash: fork_block_hash,
-                },
-                None,
-                EngineApiMessageVersion::default(),
-            )
-            .await?;
-
-        // Allow time for finalization to process
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        // Phase 6: Verify final state after rollback and fork
-        tracing::info!("Phase 6: Verifying final state after rollback and fork");
-        let final_best_block = node
-            .inner
-            .provider
-            .consistent_provider()
-            .unwrap()
-            .best_block_number()
-            .unwrap();
-        let final_best_hash = node
-            .inner
-            .provider
-            .consistent_provider()
-            .unwrap()
-            .block_hash(final_best_block)
-            .unwrap()
-            .unwrap();
-
-        // Assertions for final state
-        assert_eq!(
-            fork_block_hash, final_best_hash,
-            "Fork block should be the canonical head"
-        );
-        assert_eq!(
-            final_best_block, fork_block_number,
-            "Should be at fork block number"
-        );
-        // Each block reward transaction gives 1 wei to producer A (beneficiary for node 0)
-        assert_balance_change(
-            &node,
-            ctx.block_producer_a.address(),
-            initial_balance,
-            U256::from(2), // 2 block rewards only
-            true,
-            "Balance should reflect rollback to block 1 + new fork block reward",
-        );
-        assert_nonce(
-            &node,
-            ctx.block_producer_a.address(),
-            0,
-            "Nonce always be 0",
-        );
-
-        tracing::info!("Rollback test completed successfully");
-        Ok(())
     }
 
-    /// Tests state rollback functionality on safe block reorgs.
-    ///
-    /// This test verifies that when a forkchoice update rolls back to an earlier safe block,
-    /// the state is correctly reverted and subsequent blocks can be built on the rolled-back state.
-    ///
-    /// Test scenario:
-    /// 1. Build 4 blocks with block rewards (balance +4)
-    /// 2. Verify state after 4 blocks: balance = initial + 4
-    /// 3. Roll back to block 1 via forkchoice update (safe/finalized = block 1)
-    /// 4. Build a new fork block (block 2) on top of the rolled-back state
-    /// 5. Verify final state: balance = initial + 2, nonce = 1 (reflecting the rollback and new block)
-    #[test_log::test(tokio::test)]
-    async fn heavy_rollback_state_on_confirmed_blocks() -> eyre::Result<()> {
-        // Setup custom parent tracker for forkchoice updates
-        let parent_tracker = Arc::new(Mutex::new(B256::ZERO));
+    async fn poll_until_tx_in_pool(
+        node: &NodeHelperType<IrysEthereumNode>,
+        tx_hash: B256,
+    ) -> eyre::Result<Vec<B256>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pool_txs: Vec<_> = node
+                .inner
+                .pool
+                .all_transactions()
+                .all()
+                .map(|tx| *tx.hash())
+                .collect();
+            if pool_txs.contains(&tx_hash) {
+                return Ok(pool_txs);
+            }
+            if Instant::now() >= deadline {
+                eyre::bail!(
+                    "timed out waiting for tx {tx_hash} to re-enter pool; pool={pool_txs:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
-        // Create context with custom attributes that can track parent block
+    /// Tests single-node state rollback across both safe/finalized-at-genesis and
+    /// safe/finalized-at-target forkchoice updates, plus shadow tx pool exclusion during reorgs
+    /// and direct RPC injection.
+    #[test_log::test(tokio::test)]
+    async fn rollback_state_and_pool_exclusion() -> eyre::Result<()> {
+        let parent_tracker = Arc::new(Mutex::new(B256::ZERO));
         let payload_attributes = {
             let parent_tracker = parent_tracker.clone();
             move |timestamp: u64, beneficiary: Address| {
@@ -1276,46 +704,30 @@ mod tests {
             }
         };
 
-        let ctx = TestContext::new_with_custom_attributes(payload_attributes).await?;
+        let ctx = TestContext::new_single_node_with_custom_attributes(payload_attributes).await?;
         let (mut node, ctx) = ctx.get_single_node()?;
 
-        // Initial setup and baseline measurements
         let initial_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-        let mut parent_blockhash = ctx.genesis_blockhash;
-        let mut block_hashes = vec![parent_blockhash];
+        let mut block_hashes = vec![ctx.genesis_blockhash];
 
-        // Phase 1: Build 4 blocks with shadow transactions
-        tracing::info!("Phase 1: Building 4 blocks with block rewards");
-        for block_number in 1..=4 {
-            // Create block reward transaction
-            let block_reward_tx = block_reward();
-            let block_reward_tx = sign_shadow_tx(block_reward_tx, &ctx.block_producer_a, 0) // Block rewards must have 0 priority fee
-                .await?;
-
-            // Mine the block
+        // Part A: rollback with safe/finalized at genesis, then build replacement fork block 2.
+        for _block_number in 1..=4 {
+            let block_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
             let payload = mine_block_and_validate(&mut node, vec![block_reward_tx], &[]).await?;
-            parent_blockhash = payload.block().hash();
-            block_hashes.push(parent_blockhash);
-
-            tracing::info!("Built block {}: {}", block_number, parent_blockhash);
+            block_hashes.push(payload.block().hash());
         }
 
-        // Phase 2: Verify state after 4 blocks
-        tracing::info!("Phase 2: Verifying state after building 4 blocks");
         let best_block = node
             .inner
             .provider
-            .consistent_provider()
-            .unwrap()
-            .best_block_number()
-            .unwrap();
+            .consistent_provider()?
+            .best_block_number()?;
         assert_eq!(best_block, 4, "Should be at block 4");
-        // Each block reward transaction gives 1 wei to producer A (beneficiary for node 0)
         assert_balance_change(
             &node,
             ctx.block_producer_a.address(),
             initial_balance,
-            U256::from(4), // 4 block rewards only
+            U256::from(4),
             true,
             "Balance should reflect 4 block rewards",
         );
@@ -1326,15 +738,13 @@ mod tests {
             "Nonce should be 0",
         );
 
-        // Phase 3: Roll back to block 1 (safe/finalized)
-        tracing::info!("Phase 3: Rolling back to block 1 via forkchoice update");
-        let rollback_target = block_hashes[1]; // Block 1
+        let rollback_target_a = block_hashes[1];
         node.inner
             .add_ons_handle
             .beacon_engine_handle
             .fork_choice_updated(
                 ForkchoiceState {
-                    head_block_hash: rollback_target,
+                    head_block_hash: rollback_target_a,
                     safe_block_hash: block_hashes[0],
                     finalized_block_hash: block_hashes[0],
                 },
@@ -1343,210 +753,208 @@ mod tests {
             )
             .await?;
 
-        // Allow time for rollback message to propagate. Reth does not immediately rewind the
-        // canonical head when supplied an older forkchoice head; the actual tip moves once a new
-        // payload becomes canonical. We only assert on the final forkchoice state after building
-        // the replacement block below.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        *parent_tracker.lock().unwrap() = rollback_target_a;
+        let fork_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        let fork_2a_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
+        let fork_2a = fork_2a_payload.block().hash();
 
-        // Phase 4: Build new fork block on rolled-back state
-        tracing::info!("Phase 4: Building new fork block on rolled-back state");
-        let fork_block_number = 2; // Building block 2 on top of block 1
-        // Update parent tracker for payload attributes
-        *parent_tracker.lock().unwrap() = rollback_target;
-        let fork_reward_tx = block_reward();
-        let fork_reward_tx = sign_shadow_tx(fork_reward_tx, &ctx.block_producer_a, 0).await?; // Block rewards must have 0 priority fee
-        let fork_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
-        let fork_block_hash = fork_payload.block().hash();
-
-        tracing::info!(
-            "Built fork block {}: {}",
-            fork_block_number,
-            fork_block_hash
-        );
-
-        // Phase 5: Finalize the new fork
-        tracing::info!("Phase 5: Finalizing the new fork");
         node.inner
             .add_ons_handle
             .beacon_engine_handle
             .fork_choice_updated(
                 ForkchoiceState {
-                    head_block_hash: fork_block_hash,
-                    safe_block_hash: fork_block_hash,
-                    finalized_block_hash: fork_block_hash,
+                    head_block_hash: fork_2a,
+                    safe_block_hash: block_hashes[0],
+                    finalized_block_hash: block_hashes[0],
                 },
                 None,
                 EngineApiMessageVersion::default(),
             )
             .await?;
 
-        // Allow time for finalization to process
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        // Phase 6: Verify final state after rollback and fork
-        tracing::info!("Phase 6: Verifying final state after rollback and fork");
-        let final_best_block = node
-            .inner
-            .provider
-            .consistent_provider()
-            .unwrap()
-            .best_block_number()
-            .unwrap();
-        let final_best_hash = node
-            .inner
-            .provider
-            .consistent_provider()
-            .unwrap()
-            .block_hash(final_best_block)
-            .unwrap()
-            .unwrap();
-
-        // Assertions for final state
-        assert_eq!(
-            fork_block_hash, final_best_hash,
-            "Fork block should be the canonical head"
-        );
-        assert_eq!(
-            final_best_block, fork_block_number,
-            "Should be at fork block number"
-        );
-        // Each block reward transaction gives 1 wei to producer A (beneficiary for node 0)
+        poll_until_canonical_block(&node, 2, fork_2a).await?;
         assert_balance_change(
             &node,
             ctx.block_producer_a.address(),
             initial_balance,
-            U256::from(2), // 2 block rewards only
+            U256::from(2),
             true,
-            "Balance should reflect rollback to block 1 + new fork block reward",
+            "Part A balance should reflect rollback to block 1 + fork_2a reward",
         );
         assert_nonce(
             &node,
             ctx.block_producer_a.address(),
             0,
-            "Nonce always be 0",
+            "Nonce should remain 0",
+        );
+        assert!(
+            node.inner.pool.all_transactions().all().next().is_none(),
+            "Pool must remain empty after shadow-only Part A rollback"
         );
 
-        tracing::info!("Rollback test completed successfully");
-        Ok(())
-    }
-
-    /// Tests that shadow transactions never enter the transaction pool when rolling back state to a past block.
-    ///
-    /// Test scenario:
-    /// 1. Setup a node and create shadow transactions
-    /// 2. Mine blocks with shadow transactions to establish state
-    /// 3. Rollback the state to a past block
-    /// 4. Verify that shadow transactions are never in the transaction pool past
-    #[test_log::test(tokio::test)]
-    async fn heavy_shadow_txs_never_in_pool_during_rollback() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        // Phase 1: Build initial blocks with shadow transactions
-        let _initial_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-        let mut parent_blockhash = ctx.genesis_blockhash;
-        let mut block_hashes = vec![parent_blockhash];
-        let mut shadow_txs = vec![];
-
-        // Build 3 blocks with shadow transactions
-        for block_number in 1..=3 {
-            let block_reward_tx = block_reward();
-            let block_reward_tx = sign_shadow_tx(block_reward_tx, &ctx.block_producer_a, 0) // Block rewards must have 0 priority fee
-                .await?;
-            shadow_txs.push(block_reward_tx.clone());
-
-            let normal_tx = create_and_submit_normal_tx(
-                &mut node,
-                block_number - 1,
-                U256::from(1234_u64),
-                2_000_000_000_u128, // 2 Gwei
-                ctx.target_account.address(),
-                &ctx.normal_signer,
-            )
-            .await?;
-
-            let payload =
-                mine_block_and_validate(&mut node, vec![block_reward_tx], &[normal_tx]).await?;
-            parent_blockhash = payload.block().hash();
-            block_hashes.push(parent_blockhash);
+        // Part B: extend fork_2a to block 4, then rollback with safe/finalized at fork_2a and build fork_3b.
+        *parent_tracker.lock().unwrap() = B256::ZERO;
+        for _block_number in 3..=4 {
+            let block_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+            mine_block_and_validate(&mut node, vec![block_reward_tx], &[]).await?;
         }
-
-        // Verify we're at block 3
         let best_block = node
             .inner
             .provider
-            .consistent_provider()
-            .unwrap()
-            .best_block_number()
-            .unwrap();
-        assert_eq!(best_block, 3, "Should be at block 3");
-
-        // Phase 3: Rollback to block 1
-        let rollback_target = block_hashes[1]; // Block 1
-        tracing::info!("Rolling back to block 1: {}", rollback_target);
+            .consistent_provider()?
+            .best_block_number()?;
+        assert_eq!(best_block, 4, "Should be at block 4 on fork_2a");
+        assert_balance_change(
+            &node,
+            ctx.block_producer_a.address(),
+            initial_balance,
+            U256::from(4),
+            true,
+            "Balance should reflect 4 block rewards before Part B rollback",
+        );
 
         node.inner
             .add_ons_handle
             .beacon_engine_handle
             .fork_choice_updated(
                 ForkchoiceState {
-                    head_block_hash: rollback_target,
-                    safe_block_hash: rollback_target,
-                    finalized_block_hash: rollback_target,
+                    head_block_hash: fork_2a,
+                    safe_block_hash: fork_2a,
+                    finalized_block_hash: fork_2a,
                 },
                 None,
                 EngineApiMessageVersion::default(),
             )
             .await?;
 
-        // Allow time for rollback to process
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        *parent_tracker.lock().unwrap() = fork_2a;
+        let fork_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        let fork_3b_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
+        let fork_3b = fork_3b_payload.block().hash();
 
-        // Phase 4: Verify shadow transactions never entered the pool during rollback
-        // The key invariant is that shadow txs should NEVER be in the transaction pool regardless of rollback state
-        let pool_txs: Vec<_> = node
-            .inner
-            .pool
-            .all_transactions()
-            .all()
-            .map(|tx| *tx.hash())
-            .collect();
+        node.inner
+            .add_ons_handle
+            .beacon_engine_handle
+            .fork_choice_updated(
+                ForkchoiceState {
+                    head_block_hash: fork_3b,
+                    safe_block_hash: fork_3b,
+                    finalized_block_hash: fork_3b,
+                },
+                None,
+                EngineApiMessageVersion::default(),
+            )
+            .await?;
 
-        for tx in shadow_txs {
-            assert!(
-                !pool_txs.contains(tx.hash()),
-                "Shadow tx should never be in the transaction pool during rollback"
-            );
-            assert!(
-                pool_txs.is_empty(),
-                "Transaction pool should be empty during rollback, but contains: {pool_txs:?}"
-            );
-        }
-
-        // Phase 5: Try to submit the future shadow transactions directly to the pool
-        // They should be rejected and never enter the pool
-        let future_shadow_tx_1 = block_reward();
-        let mut tx_1_raw = future_shadow_tx_1.compose(1, DEFAULT_PRIORITY_FEE);
-        let signed_tx_1 = ctx
-            .block_producer_a
-            .sign_transaction(&mut tx_1_raw)
-            .await
-            .unwrap();
-        let tx_1_envelope =
-            EthereumTxEnvelope::<TxEip4844>::Eip1559(tx_1_raw.into_signed(signed_tx_1))
-                .encoded_2718()
-                .into();
-
-        // These should fail since shadow txs are not allowed in the pool
-        let tx_1_result = node.rpc.inject_tx(tx_1_envelope).await;
-
+        poll_until_canonical_block(&node, 3, fork_3b).await?;
+        assert_balance_change(
+            &node,
+            ctx.block_producer_a.address(),
+            initial_balance,
+            U256::from(3),
+            true,
+            "Part B balance should reflect rollback to fork_2a + fork_3b reward",
+        );
+        assert_nonce(
+            &node,
+            ctx.block_producer_a.address(),
+            0,
+            "Nonce should remain 0",
+        );
         assert!(
-            tx_1_result.is_err(),
+            node.inner.pool.all_transactions().all().next().is_none(),
+            "Pool must remain empty after shadow-only Part B rollback"
+        );
+
+        // Part C: mine block 4 with a shadow tx + normal tx, reorg with replacement block fork_4b,
+        // wait for normal tx re-insertion to confirm pool maintenance processed the reorg, and
+        // assert shadow txs never enter the pool (neither from reorg nor direct RPC injection).
+        *parent_tracker.lock().unwrap() = B256::ZERO;
+        let normal_tx_hash = create_and_submit_normal_tx(
+            &mut node,
+            0,
+            U256::from(1234_u64),
+            2_000_000_000_u128,
+            ctx.target_account.address(),
+            &ctx.normal_signer,
+        )
+        .await?;
+        let block_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        let shadow_tx_hash = *block_reward_tx.hash();
+        mine_block_and_validate(&mut node, vec![block_reward_tx], &[normal_tx_hash]).await?;
+
+        let best_block = node
+            .inner
+            .provider
+            .consistent_provider()?
+            .best_block_number()?;
+        assert_eq!(best_block, 4, "Should be at block 4 before Part C reorg");
+
+        node.inner
+            .add_ons_handle
+            .beacon_engine_handle
+            .fork_choice_updated(
+                ForkchoiceState {
+                    head_block_hash: fork_3b,
+                    safe_block_hash: fork_3b,
+                    finalized_block_hash: fork_3b,
+                },
+                None,
+                EngineApiMessageVersion::default(),
+            )
+            .await?;
+
+        *parent_tracker.lock().unwrap() = fork_3b;
+        let fork_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        let fork_shadow_tx_hash = *fork_reward_tx.hash();
+        let fork_4b_payload = prepare_block(&mut node, vec![fork_reward_tx]).await?;
+        let fork_4b = fork_4b_payload.block().hash();
+        assert_txs_not_in_block(
+            &fork_4b_payload,
+            &[normal_tx_hash],
+            "Replacement block fork_4b should not contain already-mined normal tx",
+        );
+
+        node.inner
+            .add_ons_handle
+            .beacon_engine_handle
+            .fork_choice_updated(
+                ForkchoiceState {
+                    head_block_hash: fork_4b,
+                    safe_block_hash: fork_4b,
+                    finalized_block_hash: fork_4b,
+                },
+                None,
+                EngineApiMessageVersion::default(),
+            )
+            .await?;
+
+        poll_until_canonical_block(&node, 4, fork_4b).await?;
+        let pool_txs = poll_until_tx_in_pool(&node, normal_tx_hash).await?;
+        assert!(
+            !pool_txs.contains(&shadow_tx_hash),
+            "Reverted shadow tx must never enter the pool during reorg"
+        );
+        assert!(
+            !pool_txs.contains(&fork_shadow_tx_hash),
+            "Replacement shadow tx must never enter the pool during reorg"
+        );
+
+        let future_shadow_tx = block_reward();
+        let mut tx_raw = future_shadow_tx.compose(1, DEFAULT_PRIORITY_FEE);
+        let signed_tx = ctx.block_producer_a.sign_transaction(&mut tx_raw).await?;
+        let signed_tx = tx_raw.into_signed(signed_tx);
+        let future_shadow_tx_hash = *signed_tx.hash();
+        let tx_envelope = EthereumTxEnvelope::<TxEip4844>::Eip1559(signed_tx)
+            .encoded_2718()
+            .into();
+
+        let tx_result = node.rpc.inject_tx(tx_envelope).await;
+        assert!(
+            tx_result.is_err(),
             "Shadow transaction should be rejected when submitted to pool"
         );
 
-        // Phase 6: Final check - pool should still be empty
         let final_pool_txs: Vec<_> = node
             .inner
             .pool
@@ -1554,523 +962,226 @@ mod tests {
             .all()
             .map(|tx| *tx.hash())
             .collect();
-
         assert!(
-            final_pool_txs.is_empty(),
-            "Transaction pool should remain empty after attempted shadow tx submission, but contains: {final_pool_txs:?}"
+            !final_pool_txs.contains(&shadow_tx_hash)
+                && !final_pool_txs.contains(&fork_shadow_tx_hash)
+                && !final_pool_txs.contains(&future_shadow_tx_hash),
+            "No shadow tx may be present in the pool: {final_pool_txs:?}"
         );
-
-        Ok(())
-    }
-
-    /// Tests that shadow transactions are executed in the exact order they were submitted.
-    /// This is verified by checking the transaction hashes in the receipts match the submission order.
-    ///
-    /// Test scenario:
-    /// 1. Create 5 different types of shadow transactions in a specific order
-    /// 2. Submit them to the shadow transaction store
-    /// 3. Mine a block containing these transactions
-    /// 4. Verify the receipts contain the transactions in the same order as submitted
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_shadow_tx_execution_order_via_receipts() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        // Create different addresses for different transaction types
-        let address_a = ctx.block_producer_a.address();
-        let address_b = ctx.target_account.address();
-        let address_c = ctx.normal_signer.address();
-
-        // Create 5 different shadow transactions in a specific order
-        let mut shadow_txs = Vec::new();
-        let mut expected_tx_hashes = Vec::new();
-
-        // 1. Block reward
-        let block_reward_tx = block_reward();
-        let block_reward_tx = sign_shadow_tx(block_reward_tx, &ctx.block_producer_a, 0).await?; // Block rewards must have 0 priority fee
-        expected_tx_hashes.push(*block_reward_tx.hash());
-        shadow_txs.push(block_reward_tx);
-
-        // 2. Unstake
-        let unstake_tx = unstake(address_b);
-        let unstake_tx =
-            sign_shadow_tx(unstake_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        expected_tx_hashes.push(*unstake_tx.hash());
-        shadow_txs.push(unstake_tx);
-
-        // 3. Storage fees
-        let storage_fees_tx = storage_fees(address_c);
-        let storage_fees_tx =
-            sign_shadow_tx(storage_fees_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        expected_tx_hashes.push(*storage_fees_tx.hash());
-        shadow_txs.push(storage_fees_tx);
-
-        // 4. Another block reward
-        let block_reward_2_tx = block_reward();
-        let block_reward_2_tx = sign_shadow_tx(
-            block_reward_2_tx,
-            &ctx.block_producer_a,
-            0, // Block rewards must have 0 priority fee
-        )
-        .await?;
-        expected_tx_hashes.push(*block_reward_2_tx.hash());
-        shadow_txs.push(block_reward_2_tx);
-
-        // 5. Stake transaction
-        let stake_tx = stake(address_a);
-        let stake_tx =
-            sign_shadow_tx(stake_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        expected_tx_hashes.push(*stake_tx.hash());
-        shadow_txs.push(stake_tx);
-
-        tracing::info!(
-            "Created {} shadow transactions in order: {:?}",
-            shadow_txs.len(),
-            expected_tx_hashes
-        );
-
-        // Mine a block with these shadow transactions
-        let block_payload = mine_block(&mut node, shadow_txs).await?;
-
-        // Get execution results to verify receipt ordering
-        let block_execution = node.inner.provider.get_state(0..=1).unwrap().unwrap();
-        let receipts = &block_execution.receipts;
-
-        // Verify we have receipts for block 1
-        assert!(
-            receipts.len() > 1,
-            "Should have receipts for at least block 1"
-        );
-        let block_1_receipts = &receipts[1];
-
-        tracing::info!("Block 1 has {} receipts", block_1_receipts.len());
         assert_eq!(
-            block_1_receipts.len(),
-            expected_tx_hashes.len(),
-            "Should have exactly {} receipts for the {} shadow transactions",
-            expected_tx_hashes.len(),
-            expected_tx_hashes.len()
+            final_pool_txs,
+            vec![normal_tx_hash],
+            "Only the reorged normal tx should be in the pool"
         );
-
-        // Get the transaction hashes from the block in order
-        let block_tx_hashes: Vec<_> = block_payload
-            .block()
-            .body()
-            .transactions
-            .iter()
-            .map(|tx| *tx.hash())
-            .collect();
-
-        tracing::info!("Block transaction order: {:?}", block_tx_hashes);
-
-        // Verify the transactions appear in the block in the same order as submitted
-        for (i, expected_hash) in expected_tx_hashes.iter().enumerate() {
-            assert_eq!(
-                block_tx_hashes[i], *expected_hash,
-                "Transaction at position {} should match submitted order. Expected: {:?}, Got: {:?}",
-                i, expected_hash, block_tx_hashes[i]
-            );
-        }
-
-        // Verify all receipts are successful (shadow transactions should succeed)
-        for (i, receipt) in block_1_receipts.iter().enumerate() {
-            assert!(
-                receipt.success,
-                "Receipt at position {} should be successful for shadow transaction {:?}",
-                i, expected_tx_hashes[i]
-            );
-        }
 
         Ok(())
     }
 
-    /// Test pledge transaction (balance decrement)
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_pledge_balance_decrement() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
+    async fn check_external_users_cannot_submit_shadow_txs(
+        node: &NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
+        let shadow_tx = block_reward();
+        let mut shadow_tx_raw = shadow_tx.compose(1, DEFAULT_PRIORITY_FEE);
+        let signed_tx = ctx
+            .target_account
+            .sign_transaction(&mut shadow_tx_raw)
+            .await
+            .unwrap();
+        let tx = EthereumTxEnvelope::<TxEip4844>::Eip1559(shadow_tx_raw.into_signed(signed_tx))
+            .encoded_2718()
+            .into();
 
-        let target_address = ctx.normal_signer.address();
-        let initial_balance = get_balance(&node.inner, target_address);
+        let tx_res = node.rpc.inject_tx(tx).await;
+        assert!(matches!(tx_res, Err(EthApiError::PoolError(_))));
+        Ok(())
+    }
+
+    async fn check_eip4844_txs_rejected_by_mempool(
+        node: &NodeHelperType<IrysEthereumNode>,
+    ) -> eyre::Result<()> {
+        let local_signer = PrivateKeySigner::random();
+        let envelope: Bytes = TransactionTestContext::tx_with_blobs_bytes(1, local_signer)
+            .await
+            .expect("constructing a valid EIP-4844 tx should succeed");
+
+        let res = node.rpc.inject_tx(envelope).await;
         assert!(
-            initial_balance > U256::ZERO,
-            "Target account should have initial balance"
+            matches!(res, Err(EthApiError::PoolError(_))),
+            "expected pool error for EIP-4844, got: {res:?}"
         );
+        Ok(())
+    }
 
-        // Create pledge transaction with a smaller amount to ensure it's less than initial balance
-        let pledge_amount = U256::from(1_000_000_000_000_000_u64); // 0.001 IRYS
-        let pledge_tx = ShadowTransaction::new_v1(
-            TransactionPacket::Pledge(BalanceDecrement {
-                amount: pledge_amount,
-                target: target_address,
+    async fn check_unpayable_shadow_tx_payload_is_invalid(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
+        let funded_balance = get_balance(&node.inner, ctx.normal_signer.address());
+
+        // Build a valid block without submitting it.
+        let valid_shadow_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        node.payload.timestamp += 1;
+        let base_attributes = (node.payload.attributes_generator)(node.payload.timestamp);
+        let attributes = IrysPayloadBuilderAttributes {
+            inner: base_attributes.inner,
+            id: base_attributes.id,
+            shadow_txs: vec![valid_shadow_tx],
+        };
+        node.payload
+            .payload_builder
+            .send_new_payload(attributes.clone())
+            .await
+            .unwrap()?;
+        node.payload.expect_attr_event(attributes.clone()).await?;
+        node.payload
+            .wait_for_built_payload(attributes.payload_id())
+            .await;
+        let built_payload = node.payload.expect_built_payload().await?;
+
+        // The payload builder skips an unpayable shadow tx, so replace the block body by hand.
+        let unpayable_shadow_tx = ShadowTransaction::new_v1(
+            TransactionPacket::Stake(BalanceDecrement {
+                amount: funded_balance + U256::ONE,
+                target: ctx.normal_signer.address(),
                 irys_ref: alloy_primitives::FixedBytes::ZERO,
             }),
             alloy_primitives::FixedBytes::ZERO,
         );
-        let pledge_tx = sign_shadow_tx(pledge_tx, &ctx.normal_signer, DEFAULT_PRIORITY_FEE).await?;
-        let pledge_tx_hash = *pledge_tx.hash();
+        let unpayable_shadow_tx =
+            sign_shadow_tx(unpayable_shadow_tx, &ctx.block_producer_a, 0).await?;
+        let mut block = built_payload.block().clone().into_block();
+        block.body.transactions = vec![unpayable_shadow_tx.into_consensus().into_inner()];
+        block.header.transactions_root =
+            alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
+        let block = reth::primitives::SealedBlock::seal_slow(block);
 
-        // Mine block with pledge transaction
-        let block_payload = mine_block(&mut node, vec![pledge_tx]).await?;
+        let status = node
+            .inner
+            .add_ons_handle
+            .beacon_engine_handle
+            .new_payload(<IrysPayloadTypes as PayloadTypes>::block_to_payload(block))
+            .await?;
 
-        // Verify transaction is included in block
-        assert_txs_in_block(&block_payload, &[pledge_tx_hash], "Pledge transaction");
-
-        // Verify balance decreased
-        assert_balance_change(
-            &node,
-            target_address,
-            initial_balance,
-            pledge_amount + U256::from(DEFAULT_PRIORITY_FEE),
-            false,
-            "Target balance should decrease after pledge",
-        );
-
-        Ok(())
-    }
-
-    async fn assert_fee_only_shadow_tx(
-        shadow_tx_fn: impl Fn(Address) -> ShadowTransaction,
-        label: &str,
-    ) -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let target_address = ctx.normal_signer.address();
-        let balance_before = get_balance(&node.inner, target_address);
-        assert!(
-            balance_before > U256::ZERO,
-            "Target account should have initial balance"
-        );
-
-        let tx = shadow_tx_fn(target_address);
-        let tx = sign_shadow_tx(tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let tx_hash = *tx.hash();
-
-        let block_payload = mine_block(&mut node, vec![tx]).await?;
-
-        assert_txs_in_block(&block_payload, &[tx_hash], label);
-        assert_balance_change(
-            &node,
-            target_address,
-            balance_before,
-            U256::from(DEFAULT_PRIORITY_FEE),
-            false,
-            &format!("Target balance should decrease by priority fee only on {label}"),
-        );
-
-        Ok(())
-    }
-
-    #[test_log::test(tokio::test)]
-    #[rstest::rstest]
-    #[case::unpledge(unpledge, "Unpledge")]
-    #[case::unstake_debit(unstake_debit, "UnstakeDebit")]
-    async fn test_fee_only_shadow_tx(
-        #[case] make_shadow_tx: fn(Address) -> ShadowTransaction,
-        #[case] label: &str,
-    ) -> eyre::Result<()> {
-        assert_fee_only_shadow_tx(make_shadow_tx, label).await
-    }
-
-    /// Test pledge and unpledge transaction ordering
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_pledge_unpledge_ordering() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        // Use a funded account
-        let target_address = ctx.normal_signer.address();
-        let initial_balance = get_balance(&node.inner, target_address);
-
-        // Create multiple pledge and unpledge transactions
-        let mut shadow_txs = Vec::new();
-        let mut expected_tx_hashes = Vec::new();
-
-        // 1. Pledge transaction
-        let pledge_tx = pledge(target_address);
-        let pledge_tx =
-            sign_shadow_tx(pledge_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        expected_tx_hashes.push(*pledge_tx.hash());
-        shadow_txs.push(pledge_tx);
-
-        // 2. Another pledge transaction
-        let pledge_tx2 = pledge(target_address);
-        let pledge_tx2 =
-            sign_shadow_tx(pledge_tx2, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        expected_tx_hashes.push(*pledge_tx2.hash());
-        shadow_txs.push(pledge_tx2);
-
-        // 3. Unpledge transaction
-        let unpledge_tx = unpledge(target_address);
-        let unpledge_tx =
-            sign_shadow_tx(unpledge_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        expected_tx_hashes.push(*unpledge_tx.hash());
-        shadow_txs.push(unpledge_tx);
-
-        // Mine block with all transactions
-        let block_payload = mine_block(&mut node, shadow_txs).await?;
-
-        // Verify all transactions are included in block in correct order
-        assert_txs_in_block(
-            &block_payload,
-            &expected_tx_hashes,
-            "Pledge/Unpledge transactions",
-        );
-
-        // Get the transaction hashes from the block in order
-        let block_tx_hashes: Vec<_> = block_payload
-            .block()
-            .body()
-            .transactions
-            .iter()
-            .map(|tx| *tx.hash())
-            .collect();
-
-        // Verify the transactions appear in the block in the same order as submitted
-        for (i, expected_hash) in expected_tx_hashes.iter().enumerate() {
-            assert_eq!(
-                block_tx_hashes[i], *expected_hash,
-                "Transaction at position {i} should match submitted order"
-            );
+        match status.status {
+            alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error } => assert!(
+                validation_error.contains("lack of funds"),
+                "unexpected validation error: {validation_error}"
+            ),
+            other => panic!("expected INVALID payload status, got: {other:?}"),
         }
 
-        // Calculate expected final balance accounting for priority fees
-        // Each transaction costs DEFAULT_PRIORITY_FEE
-        // Net operation: 2 pledge decrements (-2 wei) + 1 unpledge no-op (0 wei) = -2 wei
-        // Total priority fees: 3 * DEFAULT_PRIORITY_FEE
-        let total_priority_fees = U256::from(DEFAULT_PRIORITY_FEE) * U256::from(3);
-        let net_operation_change = U256::from(2_u64); // Net decrease of 2 wei from operations
-        let expected_final_balance = initial_balance - net_operation_change - total_priority_fees;
-
-        let final_balance = get_balance(&node.inner, target_address);
-        assert_eq!(
-            final_balance, expected_final_balance,
-            "Final balance should reflect net effect of pledge/unpledge operations plus priority fees"
-        );
-
         Ok(())
     }
 
-    /// Test pledge + unpledge_refund balances with zero-priority-fee refund
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_pledge_unpledge_refund_balances() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        // Use a funded account
-        let target_address = ctx.normal_signer.address();
-        let initial_balance = get_balance(&node.inner, target_address);
-
-        // Create transactions: pledge, pledge, unpledge_refund(1 wei)
-        let pledge_tx1 = pledge(target_address);
-        let pledge_tx1 =
-            sign_shadow_tx(pledge_tx1, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let pledge_tx2 = pledge(target_address);
-        let pledge_tx2 =
-            sign_shadow_tx(pledge_tx2, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
-        let refund_tx = unpledge_refund(target_address, U256::ONE);
-        let refund_tx = sign_shadow_tx(refund_tx, &ctx.block_producer_a, 0).await?; // zero-priority fee on refunds
-
-        let expected_tx_hashes = vec![*pledge_tx1.hash(), *pledge_tx2.hash(), *refund_tx.hash()];
-
-        // Mine block with all transactions
-        let block_payload = mine_block(&mut node, vec![pledge_tx1, pledge_tx2, refund_tx]).await?;
-
-        // Verify all transactions are included in block in correct order
-        assert_txs_in_block(
-            &block_payload,
-            &expected_tx_hashes,
-            "Pledge/UnpledgeRefund transactions",
+    async fn check_invalid_shadow_txs_skipped(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
+        let funded_balance = get_balance(&node.inner, ctx.normal_signer.address());
+        assert!(
+            funded_balance > U256::ZERO,
+            "Funded account should have nonzero balance"
         );
 
-        // Calculate expected final balance
-        // Operation effect: -1 (pledge) -1 (pledge) +1 (refund) = -1 wei
-        // Priority fees: 2 * DEFAULT_PRIORITY_FEE (refund has zero priority fee)
-        let total_priority_fees = U256::from(DEFAULT_PRIORITY_FEE) * U256::from(2);
-        let net_operation_change = U256::ONE; // net -1 wei
-        let expected_final_balance = initial_balance - net_operation_change - total_priority_fees;
+        let nonexistent_address = Address::random();
+        let invalid_stake = sign_shadow_tx(
+            stake(nonexistent_address),
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
+        let invalid_unpledge = sign_shadow_tx(
+            unpledge(nonexistent_address),
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
+        let invalid_pledge = sign_shadow_tx(
+            pledge(nonexistent_address),
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
 
-        let final_balance = get_balance(&node.inner, target_address);
-        assert_eq!(
-            final_balance, expected_final_balance,
-            "Final balance should reflect pledge/refund operations plus priority fees"
-        );
-
-        Ok(())
-    }
-
-    /// Test multiple shadow transactions accumulate priority fees correctly
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_multiple_shadow_tx_priority_fees() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        let beneficiary = ctx.block_producer_a.address(); // Producer A is the beneficiary for node 0
-        let target_address = ctx.target_account.address();
-
-        // Fund the target account first to ensure it can pay priority fees
-        let funding_amount = U256::from(100_000_000_000_u128); // 100 Gwei
-        let fund_tx = ShadowTransaction::new_v1(
-            TransactionPacket::BlockReward(BlockRewardIncrement {
-                amount: funding_amount,
+        let decrement_amount = funded_balance + U256::from(DEFAULT_PRIORITY_FEE) + U256::ONE;
+        let insufficient_stake = ShadowTransaction::new_v1(
+            TransactionPacket::Stake(BalanceDecrement {
+                amount: decrement_amount,
+                target: ctx.normal_signer.address(),
+                irys_ref: alloy_primitives::FixedBytes::ZERO,
             }),
             alloy_primitives::FixedBytes::ZERO,
         );
-        let fund_tx = sign_shadow_tx(fund_tx, &ctx.block_producer_a, 0).await?; // Block rewards must have 0 priority fee
-        mine_block(&mut node, vec![fund_tx]).await?;
+        let insufficient_stake = sign_shadow_tx(
+            insufficient_stake,
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
 
-        let initial_beneficiary_balance = get_balance(&node.inner, beneficiary);
-        let initial_target_balance = get_balance(&node.inner, target_address);
+        let valid_shadow_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        let valid_hash = *valid_shadow_tx.hash();
+        let skipped_hashes = [
+            *invalid_stake.hash(),
+            *invalid_unpledge.hash(),
+            *invalid_pledge.hash(),
+            *insufficient_stake.hash(),
+        ];
 
-        // Create multiple shadow transactions with different priority fees
-        let mut shadow_txs = Vec::new();
-        let mut total_expected_fee = U256::ZERO;
+        let block_payload = mine_block(
+            node,
+            vec![
+                invalid_stake,
+                invalid_unpledge,
+                invalid_pledge,
+                insufficient_stake,
+                valid_shadow_tx,
+            ],
+        )
+        .await?;
 
-        // Mix transaction types - some with targets (unstake) and some without (block_reward)
-        // Transaction 1: Unstake (has target, so priority fee is distributed)
-        let priority_fee_1 = 1_000_000_000_u128; // 1 Gwei
-        let shadow_tx_1 = unstake(target_address);
-        let shadow_tx_raw_1 = shadow_tx_1.compose(1, priority_fee_1);
-        total_expected_fee += U256::from(priority_fee_1);
-        let shadow_tx_pooled_1 = sign_tx(shadow_tx_raw_1, &ctx.block_producer_a).await;
-        shadow_txs.push(shadow_tx_pooled_1);
-
-        // Transaction 2: Block reward (must have 0 priority fee)
-        let priority_fee_2 = 0; // Block rewards must have 0 priority fee
-        let shadow_tx_2 = block_reward();
-        let shadow_tx_raw_2 = shadow_tx_2.compose(1, priority_fee_2);
-        // Block rewards with non-zero priority fees are now rejected
-        let shadow_tx_pooled_2 = sign_tx(shadow_tx_raw_2, &ctx.block_producer_a).await;
-        shadow_txs.push(shadow_tx_pooled_2);
-
-        // Transaction 3: Stake (has target, so priority fee is distributed)
-        let priority_fee_3 = 3_000_000_000_u128; // 3 Gwei
-        let shadow_tx_3 = stake(target_address);
-        let shadow_tx_raw_3 = shadow_tx_3.compose(1, priority_fee_3);
-        total_expected_fee += U256::from(priority_fee_3);
-        let shadow_tx_pooled_3 = sign_tx(shadow_tx_raw_3, &ctx.block_producer_a).await;
-        shadow_txs.push(shadow_tx_pooled_3);
-
-        // Mine block with all shadow transactions
-        let _block_payload = mine_block(&mut node, shadow_txs).await?;
-
-        // Verify beneficiary received only fees from transactions with targets
-        // Only unstake (1 Gwei) and stake (3 Gwei) have targets, so total = 4 Gwei
-        let expected_beneficiary_fee = U256::from(priority_fee_1) + U256::from(priority_fee_3);
-        assert_balance_change(
-            &node,
-            beneficiary,
-            initial_beneficiary_balance,
-            expected_beneficiary_fee + U256::from(1), // fees + block reward amount
-            true,
-            "Beneficiary should receive fees only from transactions with targets plus block reward",
+        assert_txs_not_in_block(
+            &block_payload,
+            &skipped_hashes,
+            "Invalid/unpayable shadow txs must be skipped",
         );
-
-        // Verify target balance changed by net of operations and fees
-        // Target receives: +1 wei (unstake) -1 wei (stake) -4 Gwei (fees) = -4 Gwei total
-        let net_target_change = U256::from(4_000_000_000_u64); // 4 Gwei deducted
-        assert_balance_change(
-            &node,
-            target_address,
-            initial_target_balance,
-            net_target_change,
-            false, // This is a decrease
-            "Target should pay priority fees for transactions where it's the target",
+        assert_txs_in_block(
+            &block_payload,
+            &[valid_hash],
+            "Valid block reward should be included",
+        );
+        assert_eq!(
+            get_balance(&node.inner, ctx.normal_signer.address()),
+            funded_balance,
+            "Balance must not change when unpayable shadow tx is skipped"
         );
 
         Ok(())
     }
 
-    /// Test shadow tx priority fees go to different miner than tx signer
-    /// (This is to enable mining pools in the future, where a beneficiary
-    /// of a block may be a different entity that actually mined the block)
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_shadow_tx_priority_fee_different_miner() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        // Get node 1 (second node) which has producer B as beneficiary
-        let ((mut _node_a, mut node), ctx) = ctx.get_two_nodes()?;
-
-        let miner_address = ctx.block_producer_b.address(); // Producer B is the beneficiary for node 1
-
-        // Get initial balances
-        let initial_miner_balance = get_balance(&node.inner, miner_address);
-        let initial_signer_balance = get_balance(&node.inner, ctx.block_producer_a.address());
-
-        // Create shadow transaction with priority fee
-        let priority_fee_per_gas = 20_000_000_000_u128; // 20 Gwei
-        // Use stake transaction which has a target
-        let target_address = ctx.block_producer_a.address(); // Producer A is the target
-        let shadow_tx = stake(target_address);
-        let shadow_tx_raw = shadow_tx.compose(1, priority_fee_per_gas);
-        let expected_priority_fee = U256::from(priority_fee_per_gas);
-
-        // Sign with block producer A (the target, not the miner)
-        let shadow_tx_pooled = sign_tx(shadow_tx_raw, &ctx.block_producer_a).await;
-
-        // Mine block
-        let _block_payload = mine_block(&mut node, vec![shadow_tx_pooled]).await?;
-
-        // Verify miner (producer B) received the priority fee
-        let expected_total = expected_priority_fee; // priority fee only
-        assert_balance_change(
-            &node,
-            miner_address,
-            initial_miner_balance,
-            expected_total,
-            true,
-            "Miner (block producer B) should receive priority fee",
-        );
-
-        // Verify signer (producer A) balance decreased by stake amount + priority fee
-        let stake_amount = U256::from(1); // stake decrements 1 wei
-        let total_decrease = stake_amount + expected_priority_fee;
-        assert_balance_change(
-            &node,
-            ctx.block_producer_a.address(),
-            initial_signer_balance,
-            total_decrease,
-            false, // This is a decrease
-            "Signer (block producer A) balance should decrease by stake amount plus priority fee",
-        );
-
-        Ok(())
-    }
-
-    /// Test that block reward transactions with non-zero priority fees are rejected
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_block_reward_rejects_priority_fee() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
-
-        // Create a block reward transaction with a non-zero priority fee
+    async fn check_block_reward_rejects_priority_fee(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
         let invalid_shadow_tx = block_reward();
-        let priority_fee_per_gas = 1_000_000_000_u128; // 1 Gwei (should be rejected)
-        let invalid_shadow_tx_raw = invalid_shadow_tx.compose(1, priority_fee_per_gas);
-
-        // Sign the invalid transaction
+        let invalid_shadow_tx_raw = invalid_shadow_tx.compose(1, 1_000_000_000_u128);
         let invalid_shadow_tx_pooled = sign_tx(invalid_shadow_tx_raw, &ctx.block_producer_a).await;
 
-        // Also create a valid transaction so the block can be produced
-        // Using unstake which increments balance (so we don't need to fund the account first)
         let valid_tx = unstake(ctx.target_account.address());
-        let valid_tx_raw = valid_tx.compose(1, 0); // 0 priority fee
-        let valid_tx_pooled = sign_tx(valid_tx_raw, &ctx.block_producer_a).await;
+        let valid_tx_pooled = sign_tx(valid_tx.compose(1, 0), &ctx.block_producer_a).await;
 
-        // Record initial balances
         let beneficiary = ctx.block_producer_a.address();
         let target_address = ctx.target_account.address();
         let initial_beneficiary_balance = get_balance(&node.inner, beneficiary);
         let initial_target_balance = get_balance(&node.inner, target_address);
 
-        // Try to mine block with both transactions (invalid block reward + valid stake)
         let block_payload = mine_block(
-            &mut node,
+            node,
             vec![invalid_shadow_tx_pooled.clone(), valid_tx_pooled.clone()],
         )
         .await?;
 
-        // Verify the invalid transaction was not included in the block
         let invalid_tx_hash = invalid_shadow_tx_pooled.hash();
         let valid_tx_hash = valid_tx_pooled.hash();
         let block_tx_hashes: HashSet<_> = block_payload
@@ -2089,144 +1200,374 @@ mod tests {
             "Valid unstake transaction should be included in block"
         );
 
-        // Verify balances after the block
         let final_beneficiary_balance = get_balance(&node.inner, beneficiary);
         let final_target_balance = get_balance(&node.inner, target_address);
-
-        // Beneficiary balance should not change (no block reward from rejected tx, no fee on unstake with 0 priority fee)
         assert_eq!(
             final_beneficiary_balance, initial_beneficiary_balance,
             "Beneficiary balance should not change"
         );
-
-        // Target balance should increase by 1 (unstake increments balance)
         assert_eq!(
             final_target_balance - initial_target_balance,
             U256::from(1),
             "Target balance should increase by unstake amount"
         );
 
-        // Now test that a block reward with 0 priority fee works correctly
         let valid_shadow_tx = block_reward();
-        let valid_shadow_tx_raw = valid_shadow_tx.compose(1, 0); // 0 priority fee, chain ID 1
-        let valid_shadow_tx_pooled = sign_tx(valid_shadow_tx_raw, &ctx.block_producer_a).await;
+        let valid_shadow_tx_pooled =
+            sign_tx(valid_shadow_tx.compose(1, 0), &ctx.block_producer_a).await;
+        mine_block(node, vec![valid_shadow_tx_pooled]).await?;
 
-        // Mine block with valid block reward transaction
-        let _block_payload = mine_block(&mut node, vec![valid_shadow_tx_pooled]).await?;
-
-        // Verify the block reward was applied
         let final_balance_after_valid = get_balance(&node.inner, beneficiary);
         assert_eq!(
             final_balance_after_valid - final_beneficiary_balance,
-            U256::ONE, // Block reward amount is 1 wei
+            U256::ONE,
             "Beneficiary should receive block reward from valid shadow tx with 0 priority fee"
         );
 
         Ok(())
     }
 
-    /// Test that all shadow transaction types (except block rewards) properly distribute priority fees
-    #[test_log::test(tokio::test)]
-    async fn heavy_test_all_shadow_tx_types_priority_fees() -> eyre::Result<()> {
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
+    async fn check_shadow_tx_ordering_and_receipts(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
+        // Part 1: shadow transactions must appear before normal transactions.
+        let start_nonce = get_nonce(&node.inner, ctx.normal_signer.address());
+        let normal_tx_hashes = create_and_submit_multiple_normal_txs(
+            node,
+            3,
+            start_nonce,
+            10_000_000_000_u128,
+            Address::random(),
+            &ctx.normal_signer,
+        )
+        .await?;
 
-        let beneficiary = ctx.block_producer_a.address();
-        let target_address = ctx.target_account.address();
+        let shadow_tx = ShadowTransaction::from_type_id(UNSTAKE_ID, ctx.target_account.address());
+        let shadow_tx =
+            sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
+        let shadow_txs = vec![shadow_tx.clone(); 2];
+        let shadow_tx_hashes = shadow_txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
 
-        // Fund the target account first
-        let funding_amount = U256::from(1_000_000_000_000_u128); // 1000 Gwei
-        let fund_tx = ShadowTransaction::new_v1(
-            TransactionPacket::BlockReward(BlockRewardIncrement {
-                amount: funding_amount,
-            }),
-            alloy_primitives::FixedBytes::ZERO,
-        );
-        let fund_tx = sign_shadow_tx(fund_tx, &ctx.block_producer_a, 0).await?; // Block rewards must have 0 priority fee
-        mine_block(&mut node, vec![fund_tx]).await?;
+        let block_payload = mine_block_and_validate(node, shadow_txs, &normal_tx_hashes).await?;
+        assert_txs_in_block(&block_payload, &shadow_tx_hashes, "Shadow transactions");
+        assert_txs_in_block(&block_payload, &normal_tx_hashes, "Normal transactions");
+        assert_shadow_txs_before_normal_txs(&block_payload, &shadow_tx_hashes, &normal_tx_hashes);
 
-        let initial_beneficiary_balance = get_balance(&node.inner, beneficiary);
-        let initial_target_balance = get_balance(&node.inner, target_address);
+        // Part 2: exact execution order and receipt success across 5 shadow txs.
+        let address_a = ctx.block_producer_a.address();
+        let address_b = ctx.target_account.address();
+        let address_c = ctx.normal_signer.address();
 
-        // Test each transaction type with priority fees
         let mut shadow_txs = Vec::new();
-        let mut total_expected_fee = U256::ZERO;
+        let mut expected_tx_hashes = Vec::new();
 
-        // 1. Stake (decrements balance, has target)
-        let priority_fee_stake = 1_000_000_000_u128; // 1 Gwei
-        let stake_tx = stake(target_address);
-        let stake_tx_raw = stake_tx.compose(1, priority_fee_stake);
-        total_expected_fee += U256::from(priority_fee_stake);
-        shadow_txs.push(sign_tx(stake_tx_raw, &ctx.block_producer_a).await);
+        let block_reward_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        expected_tx_hashes.push(*block_reward_tx.hash());
+        shadow_txs.push(block_reward_tx);
 
-        // 2. Unstake (increments balance, has target)
-        let priority_fee_unstake = 2_000_000_000_u128; // 2 Gwei
-        let unstake_tx = unstake(target_address);
-        let unstake_tx_raw = unstake_tx.compose(1, priority_fee_unstake);
-        total_expected_fee += U256::from(priority_fee_unstake);
-        shadow_txs.push(sign_tx(unstake_tx_raw, &ctx.block_producer_a).await);
+        let unstake_tx = sign_shadow_tx(
+            unstake(address_b),
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
+        expected_tx_hashes.push(*unstake_tx.hash());
+        shadow_txs.push(unstake_tx);
 
-        // 3. Pledge (decrements balance, has target)
-        let priority_fee_pledge = 3_000_000_000_u128; // 3 Gwei
-        let pledge_tx = pledge(target_address);
-        let pledge_tx_raw = pledge_tx.compose(1, priority_fee_pledge);
-        total_expected_fee += U256::from(priority_fee_pledge);
-        shadow_txs.push(sign_tx(pledge_tx_raw, &ctx.block_producer_a).await);
+        let storage_fees_tx = sign_shadow_tx(
+            storage_fees(address_c),
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
+        expected_tx_hashes.push(*storage_fees_tx.hash());
+        shadow_txs.push(storage_fees_tx);
 
-        // 4. Unpledge (increments balance, has target)
-        let priority_fee_unpledge = 4_000_000_000_u128; // 4 Gwei
-        let unpledge_tx = unpledge(target_address);
-        let unpledge_tx_raw = unpledge_tx.compose(1, priority_fee_unpledge);
-        total_expected_fee += U256::from(priority_fee_unpledge);
-        shadow_txs.push(sign_tx(unpledge_tx_raw, &ctx.block_producer_a).await);
+        let block_reward_2_tx = sign_shadow_tx(block_reward(), &ctx.block_producer_a, 0).await?;
+        expected_tx_hashes.push(*block_reward_2_tx.hash());
+        shadow_txs.push(block_reward_2_tx);
 
-        // 5. Storage fees (decrements balance, has target)
-        let priority_fee_storage = 5_000_000_000_u128; // 5 Gwei
-        let storage_tx = storage_fees(target_address);
-        let storage_tx_raw = storage_tx.compose(1, priority_fee_storage);
-        total_expected_fee += U256::from(priority_fee_storage);
-        shadow_txs.push(sign_tx(storage_tx_raw, &ctx.block_producer_a).await);
+        let stake_tx = sign_shadow_tx(
+            stake(address_a),
+            &ctx.block_producer_a,
+            DEFAULT_PRIORITY_FEE,
+        )
+        .await?;
+        expected_tx_hashes.push(*stake_tx.hash());
+        shadow_txs.push(stake_tx);
 
-        // Mine block with all shadow transactions
-        let _block_payload = mine_block(&mut node, shadow_txs).await?;
+        let block_payload = mine_block(node, shadow_txs).await?;
+        let block_num = block_payload.block().number;
+        let block_execution = node
+            .inner
+            .provider
+            .get_state(block_num..=block_num)?
+            .unwrap();
+        let block_receipts = &block_execution.receipts[0];
 
-        // Verify beneficiary received all priority fees
-        // Total fees: 1 + 2 + 3 + 4 + 5 = 15 Gwei
-        assert_balance_change(
-            &node,
-            beneficiary,
-            initial_beneficiary_balance,
-            total_expected_fee,
-            true,
-            "Beneficiary should receive all priority fees from transactions with targets",
+        assert_eq!(
+            block_receipts.len(),
+            expected_tx_hashes.len(),
+            "Should have exactly {} receipts for block {block_num}",
+            expected_tx_hashes.len()
         );
 
-        // Verify target balance changed correctly
-        // Net operations: -1 (stake) +1 (unstake) -1 (pledge) +0 (unpledge) -1 (storage) = -2 wei
-        // Plus paying all the priority fees: -15 Gwei
-        let net_operations = U256::from(2); // Net decrease of 2 wei from operations
-        let total_decrease = net_operations + total_expected_fee;
-        assert_balance_change(
-            &node,
-            target_address,
-            initial_target_balance,
-            total_decrease,
-            false, // This is a decrease
-            "Target should pay all priority fees and have net operation decrease",
+        let block_tx_hashes: Vec<_> = block_payload
+            .block()
+            .body()
+            .transactions
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect();
+        assert_eq!(
+            block_tx_hashes, expected_tx_hashes,
+            "Block shadow transaction order must match submission order"
         );
+
+        for (i, receipt) in block_receipts.iter().enumerate() {
+            assert!(
+                receipt.success,
+                "Receipt at position {i} should be successful for shadow transaction {:?}",
+                expected_tx_hashes[i]
+            );
+        }
 
         Ok(())
     }
 
-    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-    async fn heavy_can_trace_normal_tx() -> eyre::Result<()> {
-        // setup
-        let ctx = TestContext::new().await?;
-        let (mut node, ctx) = ctx.get_single_node()?;
+    async fn check_shadow_tx_balance_effects_and_priority_fees(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
+        // 1. Incrementing shadow txs (`unstake` x5) on two funded target accounts.
+        for target_addr in [ctx.block_producer_b.address(), ctx.normal_signer.address()] {
+            let initial_balance = get_balance(&node.inner, target_addr);
+            let initial_producer_balance = get_balance(&node.inner, ctx.block_producer_a.address());
 
+            let tx_count = 5;
+            let shadow_tx = unstake(target_addr);
+            let shadow_tx_topic = shadow_tx.topic().into();
+            let shadow_tx =
+                sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
+            let shadow_txs = vec![shadow_tx; tx_count];
+
+            let block_payload = mine_block_and_validate(node, shadow_txs, &[]).await?;
+            let block_num = block_payload.block().number;
+            let block_execution = node
+                .inner
+                .provider
+                .get_state(block_num..=block_num)?
+                .unwrap();
+            assert_topic_present_in_logs(block_execution, shadow_tx_topic, tx_count as u64);
+
+            let total_priority_fees = U256::from(tx_count) * U256::from(DEFAULT_PRIORITY_FEE);
+            let unstake_amount = U256::from(tx_count);
+            assert_eq!(
+                get_balance(&node.inner, target_addr),
+                initial_balance + unstake_amount - total_priority_fees,
+                "Target balance should be initial + unstake - fees"
+            );
+            assert_balance_change(
+                node,
+                ctx.block_producer_a.address(),
+                initial_producer_balance,
+                total_priority_fees,
+                true,
+                "Producer balance should increase by priority fees (as beneficiary)",
+            );
+            assert_nonce(
+                node,
+                ctx.block_producer_a.address(),
+                0,
+                "Producer nonce should not change",
+            );
+        }
+
+        // 2. Decrementing shadow txs (`stake` x2 and `storage_fees` x2).
+        for make_shadow_tx in [stake, storage_fees] {
+            let target_addr = ctx.block_producer_b.address();
+            let initial_balance = get_balance(&node.inner, target_addr);
+            let initial_producer_balance = get_balance(&node.inner, ctx.block_producer_a.address());
+
+            let tx_count = 2;
+            let shadow_tx = make_shadow_tx(target_addr);
+            let shadow_tx_topic = shadow_tx.topic().into();
+            let shadow_tx =
+                sign_shadow_tx(shadow_tx, &ctx.block_producer_a, DEFAULT_PRIORITY_FEE).await?;
+            let shadow_txs = vec![shadow_tx; tx_count];
+            let tx_hashes = shadow_txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();
+            let block_payload = mine_block_and_validate(node, shadow_txs, &[]).await?;
+
+            let block_num = block_payload.block().number;
+            let block_execution = node
+                .inner
+                .provider
+                .get_state(block_num..=block_num)?
+                .unwrap();
+            assert_txs_in_block(&block_payload, &tx_hashes, "Shadow transactions");
+            assert_topic_present_in_logs(block_execution, shadow_tx_topic, tx_count as u64);
+
+            let total_priority_fees = U256::from(tx_count) * U256::from(DEFAULT_PRIORITY_FEE);
+            let shadow_tx_cost = U256::from(tx_count);
+            assert_balance_change(
+                node,
+                target_addr,
+                initial_balance,
+                shadow_tx_cost + total_priority_fees,
+                false,
+                "Target balance should be reduced by shadow tx amount plus priority fees",
+            );
+            assert_balance_change(
+                node,
+                ctx.block_producer_a.address(),
+                initial_producer_balance,
+                total_priority_fees,
+                true,
+                "Producer balance should increase by priority fees (as beneficiary)",
+            );
+            assert_nonce(
+                node,
+                ctx.block_producer_a.address(),
+                0,
+                "Producer nonce should not change",
+            );
+        }
+
+        // 3. Priority fees go to miner/beneficiary (`block_producer_a`) when target/signer is different (`block_producer_b`).
+        {
+            let miner_address = ctx.block_producer_a.address();
+            let target_address = ctx.block_producer_b.address();
+            let initial_miner_balance = get_balance(&node.inner, miner_address);
+            let initial_signer_balance = get_balance(&node.inner, target_address);
+
+            let priority_fee_per_gas = 20_000_000_000_u128; // 20 Gwei
+            let shadow_tx_pooled = sign_shadow_tx(
+                stake(target_address),
+                &ctx.block_producer_b,
+                priority_fee_per_gas,
+            )
+            .await?;
+            mine_block(node, vec![shadow_tx_pooled]).await?;
+
+            let expected_priority_fee = U256::from(priority_fee_per_gas);
+            assert_balance_change(
+                node,
+                miner_address,
+                initial_miner_balance,
+                expected_priority_fee,
+                true,
+                "Miner (block producer A) should receive priority fee",
+            );
+            assert_balance_change(
+                node,
+                target_address,
+                initial_signer_balance,
+                U256::ONE + expected_priority_fee,
+                false,
+                "Target/signer (block producer B) balance should decrease by stake amount plus priority fee",
+            );
+        }
+
+        // 4. All target-bearing shadow tx types + fee-only (`unstake_debit`) + zero-fee `unpledge_refund` + exact tx order.
+        // Use distinct targets for credit vs. debit variants so no two balance deltas can cancel out.
+        {
+            let beneficiary = ctx.block_producer_a.address();
+            let debit_target = ctx.target_account.address();
+            let unstake_target = ctx.normal_signer.address();
+            let refund_target = Address::random();
+            let initial_beneficiary_balance = get_balance(&node.inner, beneficiary);
+            let initial_debit_balance = get_balance(&node.inner, debit_target);
+            let initial_unstake_balance = get_balance(&node.inner, unstake_target);
+            let refund_amount = U256::from(7_u64);
+
+            let mut shadow_txs = Vec::new();
+            let mut expected_tx_hashes = Vec::new();
+            let mut total_expected_fee = U256::ZERO;
+
+            let entries: [(ShadowTransaction, u128); 7] = [
+                (stake(debit_target), 1_000_000_000_u128),
+                (unstake(unstake_target), 2_000_000_000_u128),
+                (pledge(debit_target), 3_000_000_000_u128),
+                (unpledge(debit_target), 4_000_000_000_u128),
+                (storage_fees(debit_target), 5_000_000_000_u128),
+                (unstake_debit(debit_target), 6_000_000_000_u128),
+                (unpledge_refund(refund_target, refund_amount), 0_u128),
+            ];
+
+            for (tx, fee) in entries {
+                total_expected_fee += U256::from(fee);
+                let pooled = sign_tx(tx.compose(1, fee), &ctx.block_producer_a).await;
+                expected_tx_hashes.push(*pooled.hash());
+                shadow_txs.push(pooled);
+            }
+
+            let block_payload = mine_block(node, shadow_txs).await?;
+            let block_tx_hashes: Vec<_> = block_payload
+                .block()
+                .body()
+                .transactions
+                .iter()
+                .map(|tx| *tx.hash())
+                .collect();
+            assert_eq!(
+                block_tx_hashes, expected_tx_hashes,
+                "All shadow tx types must appear in submitted order"
+            );
+
+            // Total fees: 1 + 2 + 3 + 4 + 5 + 6 + 0 = 21 Gwei
+            assert_balance_change(
+                node,
+                beneficiary,
+                initial_beneficiary_balance,
+                total_expected_fee,
+                true,
+                "Beneficiary should receive all priority fees from transactions with targets",
+            );
+
+            // Debit target: -1 (stake) -1 (pledge) +0 (unpledge) -1 (storage) +0 (unstake_debit) = -3 wei, plus 19 Gwei fees.
+            let debit_fees = U256::from(19_000_000_000_u128);
+            assert_balance_change(
+                node,
+                debit_target,
+                initial_debit_balance,
+                U256::from(3_u64) + debit_fees,
+                false,
+                "Debit target should pay all debit principals (-3 wei) and its 19 Gwei priority fees",
+            );
+
+            // Unstake target: +1 wei (unstake refund) - 2 Gwei priority fee.
+            assert_balance_change(
+                node,
+                unstake_target,
+                initial_unstake_balance,
+                U256::from(2_000_000_000_u128) - U256::ONE,
+                false,
+                "Unstake target should receive +1 wei refund minus 2 Gwei priority fee",
+            );
+
+            // Refund target: +7 wei (unpledge_refund) with 0 priority fee.
+            assert_balance_change(
+                node,
+                refund_target,
+                U256::ZERO,
+                refund_amount,
+                true,
+                "Refund target should receive exact unpledge_refund amount with zero fee",
+            );
+        }
+
+        Ok(())
+    }
+
+    async fn check_can_trace_normal_tx(
+        node: &mut NodeHelperType<IrysEthereumNode>,
+        ctx: &TestContext,
+    ) -> eyre::Result<()> {
+        let nonce = get_nonce(&node.inner, ctx.normal_signer.address());
         let normal_tx_hash = create_and_submit_normal_tx(
-            &mut node,
-            0,
+            node,
+            nonce,
             U256::from(1000),
             1_000_000_000_u128,
             Address::random(),
@@ -2234,16 +1575,14 @@ mod tests {
         )
         .await?;
 
-        let payload_node_a = advance_block(&mut node, vec![]).await?;
-
+        let payload = advance_block(node, vec![]).await?;
         assert_txs_in_block(
-            &payload_node_a,
+            &payload,
             &[normal_tx_hash],
             "expected regular tx to be included",
         );
 
         let debug_api = node.rpc.inner.debug_api();
-
         let res = debug_api
             .debug_trace_transaction(
                 normal_tx_hash,
@@ -2254,6 +1593,22 @@ mod tests {
             .await;
 
         assert!(res.is_ok(), "unexpected error tracing tx {:?}", res);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn single_node_shadow_tx_and_mempool_suite() -> eyre::Result<()> {
+        let ctx = TestContext::new_single_node().await?;
+        let (mut node, ctx) = ctx.get_single_node()?;
+
+        check_external_users_cannot_submit_shadow_txs(&node, &ctx).await?;
+        check_eip4844_txs_rejected_by_mempool(&node).await?;
+        check_unpayable_shadow_tx_payload_is_invalid(&mut node, &ctx).await?;
+        check_invalid_shadow_txs_skipped(&mut node, &ctx).await?;
+        check_block_reward_rejects_priority_fee(&mut node, &ctx).await?;
+        check_shadow_tx_ordering_and_receipts(&mut node, &ctx).await?;
+        check_shadow_tx_balance_effects_and_priority_fees(&mut node, &ctx).await?;
+        check_can_trace_normal_tx(&mut node, &ctx).await?;
 
         Ok(())
     }
@@ -2261,7 +1616,7 @@ mod tests {
     /// Irys has no EIP-7685 requests. A block with calls to the request predeploys (code present,
     /// Prague active) has an empty requests hash and is valid.
     #[test_log::test(tokio::test)]
-    async fn heavy_request_predeploy_calls_give_empty_requests_hash() -> eyre::Result<()> {
+    async fn request_predeploy_calls_give_empty_requests_hash() -> eyre::Result<()> {
         use alloy_consensus::TxEip1559;
         use alloy_eips::eip7002::{
             WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE,
@@ -2414,7 +1769,33 @@ pub mod test_utils {
             Self::new_with_custom_attributes(eth_payload_attributes_with_beneficiary).await
         }
 
+        pub async fn new_single_node() -> eyre::Result<Self> {
+            Self::new_single_node_with_custom_attributes(eth_payload_attributes_with_beneficiary)
+                .await
+        }
+
         pub async fn new_with_custom_attributes(
+            payload_attributes: impl Fn(u64, Address) -> IrysPayloadBuilderAttributes
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+        ) -> eyre::Result<Self> {
+            Self::new_with_producers(2, payload_attributes).await
+        }
+
+        pub async fn new_single_node_with_custom_attributes(
+            payload_attributes: impl Fn(u64, Address) -> IrysPayloadBuilderAttributes
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+        ) -> eyre::Result<Self> {
+            Self::new_with_producers(1, payload_attributes).await
+        }
+
+        async fn new_with_producers(
+            producer_count: usize,
             payload_attributes: impl Fn(u64, Address) -> IrysPayloadBuilderAttributes
             + Send
             + Sync
@@ -2427,10 +1808,10 @@ pub mod test_utils {
             let normal_signer = EthereumWallet::from(wallets[2].clone()).default_signer();
             let target_account = EthereumWallet::from(wallets[3].clone()).default_signer();
 
-            let block_producer_addresses =
-                vec![block_producer_a.address(), block_producer_b.address()];
+            let all_producers = [block_producer_a.address(), block_producer_b.address()];
+            let block_producer_addresses = &all_producers[..producer_count];
             let (nodes, tasks, ..) = setup_irys_reth(
-                &block_producer_addresses,
+                block_producer_addresses,
                 custom_chain(),
                 false,
                 payload_attributes,

@@ -30,7 +30,7 @@ use irys_types::irys::IrysSigner;
 use irys_types::v1::GossipDataRequestV1;
 use irys_types::v2::{GossipBroadcastMessageV2, GossipDataRequestV2, GossipDataV2};
 use irys_types::{
-    BlockHash, BlockIndexItem, BlockIndexQuery, CommitmentTransaction, Config, DataTransaction,
+    BlockIndexItem, BlockIndexQuery, CommitmentTransaction, Config, DataTransaction,
     DataTransactionHeader, GossipRequest, H256, IrysBlockHeader, IrysPeerId, MempoolConfig,
     NodeConfig, NodeInfo, PeerAddress, PeerListItem, PeerNetworkSender, PeerScore, ProtocolVersion,
     RethPeerInfo, SealedBlock, SendTraced as _, TokioServiceHandle, Traced, TxKnownStatus,
@@ -413,6 +413,7 @@ impl GossipServiceTestFixture {
                     db.clone(),
                     modules,
                     &block_tree,
+                    BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone())),
                     chunk_ingress_rx,
                     &config,
                     &service_senders,
@@ -652,7 +653,6 @@ pub(crate) fn generate_test_tx() -> DataTransaction {
 }
 
 struct FakeGossipDataHandler {
-    on_block_data_request: Box<dyn Fn(BlockHash) -> GossipResponse<bool> + Send + Sync>,
     on_pull_data_request:
         Box<dyn Fn(GossipDataRequestV2) -> GossipResponse<Option<GossipDataV2>> + Send + Sync>,
     on_info_request: Box<dyn Fn() -> GossipResponse<NodeInfo> + Send + Sync>,
@@ -670,7 +670,6 @@ struct FakeGossipDataHandler {
 impl FakeGossipDataHandler {
     fn new() -> Self {
         Self {
-            on_block_data_request: Box::new(|_| GossipResponse::Accepted(false)),
             on_pull_data_request: Box::new(|_| GossipResponse::Accepted(None)),
             on_info_request: Box::new(|| GossipResponse::Accepted(NodeInfo::default())),
             on_block_index_request: Box::new(|_| GossipResponse::Accepted(Vec::new())),
@@ -678,10 +677,6 @@ impl FakeGossipDataHandler {
             chunk_pushes: None,
             protocol_versions: vec![1, 2],
         }
-    }
-
-    fn call_on_block_data_request(&self, block_hash: BlockHash) -> GossipResponse<bool> {
-        (self.on_block_data_request)(block_hash)
     }
 
     fn call_on_pull_data_request(
@@ -700,13 +695,6 @@ impl FakeGossipDataHandler {
         query: BlockIndexQuery,
     ) -> GossipResponse<Vec<BlockIndexItem>> {
         (self.on_block_index_request)(query)
-    }
-
-    fn set_on_block_data_request(
-        &mut self,
-        on_block_data_request: Box<dyn Fn(BlockHash) -> GossipResponse<bool> + Send + Sync>,
-    ) {
-        self.on_block_data_request = on_block_data_request;
     }
 
     fn set_on_pull_data_request(
@@ -766,16 +754,6 @@ impl FakeGossipServer {
             .write()
             .expect("to unlock handler")
             .protocol_versions = versions;
-    }
-
-    pub(crate) fn set_on_block_data_request(
-        &self,
-        on_block_data_request: impl Fn(BlockHash) -> GossipResponse<bool> + Send + Sync + 'static,
-    ) {
-        self.handler
-            .write()
-            .expect("to unlock handler")
-            .set_on_block_data_request(Box::new(on_block_data_request));
     }
 
     pub(crate) fn set_on_pull_data_request(
@@ -899,9 +877,9 @@ async fn handle_get_data_v2(
     warn!("Fake server got request: {:?}", data_request.data);
 
     match handler.read() {
-        Ok(handler) => match &data_request.data {
+        Ok(_handler) => match &data_request.data {
             GossipDataRequestV2::BlockHeader(block_hash) => {
-                let res = handler.call_on_block_data_request(*block_hash);
+                let res = GossipResponse::Accepted(false);
                 warn!(
                     "Block data request for hash {:?}, response: {:?}",
                     block_hash, res
@@ -1324,12 +1302,9 @@ pub(crate) fn data_handler_stub_with_sync(
         BlockStatusProvider::new(
             block_index_read_guard_stub.clone(),
             block_tree_read_guard_stub.clone(),
-            config.consensus.block_tree_depth,
-            u64::from(config.consensus.block_migration_depth),
         ),
         // Reth service as a second argument
         execution_payload_cache.clone(),
-        config.clone(),
         service_senders,
         MempoolReadGuard::stub(),
         tokio::runtime::Handle::current(),

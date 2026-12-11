@@ -9,7 +9,7 @@ use tracing::{debug, info};
 /// - User1's transaction remains unpromoted and receives full perm_fee refund at expiry
 /// - User2's transaction gets promoted (chunks uploaded) and does NOT receive perm_fee refund
 #[test_log::test(tokio::test)]
-async fn heavy_perm_fee_refund_for_unpromoted_tx() -> eyre::Result<()> {
+async fn perm_fee_refund_for_unpromoted_tx() -> eyre::Result<()> {
     // ==================== SETUP ====================
     // Configure node with short epochs for faster testing
     const CHUNK_SIZE: u64 = 32;

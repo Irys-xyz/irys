@@ -1,9 +1,7 @@
 use crate::{
     StorageModuleServiceMessage,
     block_migration_service::BlockMigrationService,
-    block_validation::{
-        PreValidationError, build_fork_local_step_window, resolve_header_tree_or_db,
-    },
+    block_validation::PreValidationError,
     chunk_ingress_service::ChunkIngressMessage,
     mempool_service::MempoolServiceMessage,
     metrics,
@@ -27,13 +25,12 @@ use irys_types::{
     SystemLedger, TokioServiceHandle, Traced, block_production::Seed,
 };
 use irys_vdf::{
-    ReanchorRequest, first_divergent_boundary, reorg_crossed_divergent_boundary,
+    ReanchorRequest, reorg_crossed_divergent_boundary,
     state::{VdfStateReadonly, calc_capacity},
 };
 use lru::LruCache;
 use reth::tasks::shutdown::Shutdown;
 use std::{
-    collections::VecDeque,
     num::NonZeroUsize,
     sync::{Arc, RwLock},
     time::SystemTime,
@@ -60,6 +57,13 @@ pub enum BlockTreeServiceMessage {
         validation_result: ValidationResult,
     },
     SetStorageModulesGuard(StorageModulesReadGuard),
+    /// Send Reth a fork-choice update for the current block tree, and answer when Reth
+    /// applied it. Other services ask for an update with this message and do not send
+    /// one themselves: this service then sends every update, in tree order, so a stale
+    /// update cannot reach Reth after a newer one. A dropped `response` means it failed.
+    ForkChoiceUpdate {
+        response: oneshot::Sender<()>,
+    },
 }
 
 /// `BlockDiscoveryActor` listens for discovered blocks & validates them.
@@ -156,9 +160,11 @@ pub struct BlockTreeServiceInner {
     /// Lock-free VDF view; the re-anchor gate uses the live step so free-run
     /// boundary crossings that tip headers have not yet reached are visible.
     vdf_state: VdfStateReadonly,
-    /// Last `(tip hash, live step)` the suspect-watchdog published; cleared when
-    /// suspect clears so identical inputs are not re-fired.
-    vdf_reanchor_watchdog_last_sent: Option<(BlockHash, u64)>,
+    /// Last `(generation, tip hash, live step)` published; keyed by generation
+    /// so a new suspect episode with identical `(tip, live_step)` still fires.
+    vdf_reanchor_watchdog_last_sent: Option<(u64, BlockHash, u64)>,
+    /// Generation already handled by a direct publish or `wait_for_suspect`.
+    handled_suspect_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,8 +238,7 @@ struct TipMove {
 /// discards in a single block window. See the field doc for full rationale.
 const SOFT_INTERNAL_DISCARD_LRU_CAPACITY: usize = 4096;
 
-/// Watchdog cadence for re-anchor retries on a quiet network (matches
-/// `BOUNDARY_GATE_WARN_INTERVAL`).
+/// Periodic backstop for suspect VDF re-anchor retries.
 const VDF_REANCHOR_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Emit the discard log line at the correct level for the given `DiscardKind`.
@@ -403,6 +408,7 @@ impl BlockTreeService {
                         lifecycle_timestamps,
                         vdf_state,
                         vdf_reanchor_watchdog_last_sent: None,
+                        handled_suspect_generation: None,
                     },
                 };
                 if let Err(e) = block_tree_service.start().await {
@@ -434,6 +440,7 @@ impl BlockTreeService {
         // `retry_vdf_reanchor_if_suspect`.
         let mut vdf_reanchor_watchdog = tokio::time::interval(VDF_REANCHOR_WATCHDOG_INTERVAL);
         vdf_reanchor_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let reanchor_signals = self.inner.service_senders.vdf_reanchor_signals.clone();
 
         loop {
             tokio::select! {
@@ -444,10 +451,14 @@ impl BlockTreeService {
                     info!("Shutdown signal received for block tree service");
                     break;
                 }
+                // Wake immediately when `run_vdf` marks the buffer suspect.
+                _ = reanchor_signals.wait_for_suspect(self.inner.handled_suspect_generation) => {
+                    self.inner.retry_vdf_reanchor_if_suspect(false);
+                }
                 // At most one tick per interval, so despite the biased order
                 // this cannot starve the message arm below.
                 _ = vdf_reanchor_watchdog.tick() => {
-                    self.inner.retry_vdf_reanchor_if_suspect();
+                    self.inner.retry_vdf_reanchor_if_suspect(true);
                 }
                 // Handle messages
                 traced = self.msg_rx.recv() => {
@@ -489,6 +500,11 @@ impl BlockTreeService {
                         );
                     }
                     debug!("Skipping BlockValidationFinished during shutdown drain");
+                }
+                // Skip: talks to Reth, which may already be stopped. Dropping the
+                // response tells the requester that no update was sent.
+                BlockTreeServiceMessage::ForkChoiceUpdate { .. } => {
+                    debug!("Skipping ForkChoiceUpdate during shutdown drain");
                 }
                 msg @ (BlockTreeServiceMessage::GetBlockTreeReadGuard { .. }
                 | BlockTreeServiceMessage::BlockPreValidated { .. }
@@ -548,10 +564,33 @@ impl BlockTreeServiceInner {
                 self.block_migration_service
                     .set_storage_modules_guard(guard);
             }
+            BlockTreeServiceMessage::ForkChoiceUpdate { response } => {
+                let markers = {
+                    let cache = self
+                        .cache
+                        .read()
+                        .map_err(|_| eyre::eyre!("block tree cache read lock poisoned"))?;
+                    ForkChoiceMarkers::from_block_tree(
+                        &cache,
+                        self.block_index_guard.read(),
+                        &self.db,
+                        self.config.consensus.block_migration_depth as usize,
+                        self.config.consensus.block_tree_depth as usize,
+                    )?
+                };
+                markers.store_finalized_block(&self.db)?;
+                self.emit_fcu(&markers).await?;
+                if response.send(()).is_err() {
+                    tracing::warn!("fork-choice update requester dropped the response channel");
+                }
+            }
         }
         Ok(())
     }
 
+    /// Sends `markers` to Reth and waits for the ack. RethService acks when Reth applied
+    /// the update and has `migration_block` on disk, so `migrate_block` after this call
+    /// never puts a block into the block index that an unclean stop can take from Reth.
     #[tracing::instrument(level = "trace", skip_all, fields(fcu.head = %markers.head.block_hash, fcu.migration = %markers.migration_block.block_hash))]
     async fn emit_fcu(&self, markers: &ForkChoiceMarkers) -> eyre::Result<()> {
         let tip_block = &markers.head;
@@ -1223,10 +1262,43 @@ impl BlockTreeServiceInner {
         // evicts its oldest new blocks before they are confirmed, and the
         // epoch snapshot and migration reads that follow fail by hash.
         let fork_height = split.lca.header().height;
+
+        // Read the block index tip once before preflight and rollback. A read
+        // error must not look like an empty index, which would skip the roll
+        // back and narrow the prune window below.
+        let indexed_height = self.block_index_guard.read().try_latest_height()?;
+        let needs_index_rollback = indexed_height.is_some_and(|h| is_reorg && fork_height < h);
+        // The index tip that will remain after any rollback below. `cache.prune`
+        // keeps every block strictly above it so `migrate_block` can walk down
+        // to the index tip; use the exact same retention window in preflight so
+        // a tip jump spanning `block_tree_depth` while migration lags is allowed
+        // whenever `cache.prune` will actually retain `fork_height`.
+        let migrated_height = if needs_index_rollback {
+            Some(fork_height)
+        } else {
+            indexed_height
+        };
+        // Subtract 1 to ensure we keep exactly `depth` blocks.
+        // The cache.prune() implementation does not count `tip` into the depth
+        // equation, so it's always tip + `depth` that's kept around.
+        //
+        // Never prune a block above the block index tip: `migrate_block` walks the tree
+        // from the new migration block down to the index tip. A tip that moves more than
+        // `block_tree_depth - migration_depth` blocks at once would otherwise evict blocks
+        // that are not migrated yet. The tree then holds more than `block_tree_depth`
+        // blocks until migration catches up.
+        let tree_depth = self.config.consensus.block_tree_depth.saturating_sub(1);
+        let prune_depth = match migrated_height {
+            Some(migrated_height) => {
+                tree_depth.max(new_tip.height.saturating_sub(migrated_height + 1))
+            }
+            None => tree_depth,
+        };
+
         if let Err(e) = validate_reorg_within_cache_window(
             fork_height,
             new_tip.height,
-            self.config.consensus.block_tree_depth,
+            prune_depth.saturating_add(1),
         ) {
             error!(
                 fork_height,
@@ -1235,9 +1307,56 @@ impl BlockTreeServiceInner {
                 new_tip_height = new_tip.height,
                 new_block_count = split.new_divergent.len(),
                 block_tree_depth = self.config.consensus.block_tree_depth,
-                "tip change fork point is older than the block-tree cache window; aborting before prune evicts divergent blocks (and their epoch/commitment snapshots) that downstream consumers re-read, to trigger controlled shutdown",
+                prune_depth,
+                "tip change fork point is older than the post-prune block-tree cache window; aborting before prune evicts divergent blocks (and their epoch/commitment snapshots) that downstream consumers re-read, to trigger controlled shutdown",
             );
             return Err(e);
+        }
+
+        // A reorg orphans migrated blocks when its fork point is below the block index
+        // tip. Compare heights, not the old fork length with `migration_depth`: the
+        // index tip is `migration_depth` below the old tip only in steady state, and is
+        // at the old tip after a restart.
+        //
+        // Roll the index back before `mark_tip`, so a refusal (a fork point below the
+        // finalized block) leaves the tree as it was, and the fork-choice markers and
+        // migration below read the rolled-back index.
+        if let Some(indexed_height) = indexed_height
+            && needs_index_rollback
+        {
+            let rollback_count = indexed_height - fork_height;
+            // Reorging up to `migration_depth` blocks of the old chain is a normal
+            // shallow reorg (which only rolls back migrated blocks when the index is
+            // near head, as after a restart). More is a reorg deeper than steady-state
+            // migration allows.
+            if (split.old_divergent.len() as u64)
+                <= u64::from(self.config.consensus.block_migration_depth)
+            {
+                warn!(
+                    fork_height,
+                    indexed_height,
+                    old_fork_depth = split.old_divergent.len(),
+                    new_fork_depth = split.new_divergent.len(),
+                    current_height = new_tip.height,
+                    "reorg rolling back {rollback_count} migrated blocks",
+                );
+            } else {
+                error!(
+                    fork_height,
+                    indexed_height,
+                    old_fork_depth = split.old_divergent.len(),
+                    new_fork_depth = split.new_divergent.len(),
+                    current_height = new_tip.height,
+                    "NETWORK PARTITION RECOVERY: this node was isolated from the network \
+                     and fell behind the canonical chain. Deep reorg rolling back {} \
+                     migrated blocks. Investigate peer connectivity — check firewall \
+                     rules, network routes, and gossip health between this node and \
+                     its peers.",
+                    rollback_count,
+                );
+            }
+            self.block_migration_service
+                .recover_from_network_partition(fork_height)?;
         }
 
         let changed = cache.mark_tip(&candidate)?;
@@ -1262,12 +1381,9 @@ impl BlockTreeServiceInner {
             self.config.consensus.block_tree_depth as usize,
         )?;
 
-        // Prune the cache after the LCA is captured.
-        //
-        // Subtract 1 to ensure we keep exactly `depth` blocks.
-        // The cache.prune() implementation does not count `tip` into the depth
-        // equation, so it's always tip + `depth` that's kept around
-        cache.prune(self.config.consensus.block_tree_depth.saturating_sub(1));
+        // Prune the cache after the LCA is captured, using the retention depth
+        // checked in preflight above.
+        cache.prune(prune_depth);
 
         let (epoch_blocks, orphaned_epoch_height, reorg_event, blocks_to_confirm) = if is_reorg {
             // Handle blockchain reorganization
@@ -1287,31 +1403,6 @@ impl BlockTreeServiceInner {
                 old_fork_blocks.len(),
                 new_fork_blocks.len()
             );
-
-            // Migration for the current tick hasn't run yet (it happens after
-            // this reorg path, in migrate_block()). The highest migrated block is
-            // at old_tip - migration_depth, from the previous tick's migration.
-            // old_fork_blocks excludes the fork point (common ancestor), so a
-            // migrated block is orphaned only when the fork is strictly deeper
-            // than migration_depth.
-            if old_fork_blocks.len() as u32 > self.config.consensus.block_migration_depth {
-                error!(
-                    fork_depth = old_fork_blocks.len(),
-                    new_fork_depth = new_fork_blocks.len(),
-                    fork_height,
-                    current_height = new_tip.height,
-                    "NETWORK PARTITION RECOVERY: this node was isolated from the network \
-                     and fell behind the canonical chain. Deep reorg rolling back {} \
-                     migrated blocks. Investigate peer connectivity — check firewall \
-                     rules, network routes, and gossip health between this node and \
-                     its peers.",
-                    old_fork_blocks.len() as u32 - self.config.consensus.block_migration_depth,
-                );
-                // Roll back blocks migrated on the minority fork before
-                // proceeding with the new canonical chain.
-                self.block_migration_service
-                    .recover_from_network_partition(fork_height)?;
-            }
 
             metrics::record_reorg();
             metrics::record_reorg_depth(u64::try_from(old_fork_blocks.len()).unwrap_or(0));
@@ -1443,7 +1534,7 @@ impl BlockTreeServiceInner {
         // Broadcast reorg event if applicable
         let reorg_occurred = reorg_event.is_some();
         if let Some(reorg_event) = reorg_event {
-            // Deep reorg may poison VDF seeds; re-anchor before reorg fans out.
+            // Cross-boundary reorg may poison VDF seeds; re-anchor before reorg fans out.
             self.maybe_reanchor_vdf_after_reorg(&new_tip, &reorg_event);
 
             if let Err(e) = self.service_senders.reorg_events.send(reorg_event) {
@@ -1467,15 +1558,22 @@ impl BlockTreeServiceInner {
         metrics::record_canonical_tip_height(new_tip.height);
         self.lifecycle_timestamps.note_canonical_advance();
 
-        // Suspect buffer with no reorg on this tip: re-send re-anchor.
+        // Suspect buffer with no reorg on this tip: re-send and dedupe.
         if !reorg_occurred
             && self
                 .service_senders
                 .vdf_reanchor_signals
                 .is_buffer_suspect()
         {
-            self.send_reanchor_request(&new_tip);
+            let generation = self.service_senders.vdf_reanchor_signals.generation();
+            let live_step = self.vdf_state.current_step();
+            self.publish_reanchor_for_tip(&new_tip, generation, live_step);
         }
+
+        // Store the finalized block before Reth hears of it. Migration below has not
+        // run yet, so a stop before it leaves the block index tip lower than this
+        // update assumes.
+        fcu_markers.store_finalized_block(&self.db)?;
 
         // Emit consensus events
         self.emit_fcu(&fcu_markers).await?;
@@ -1519,34 +1617,36 @@ impl BlockTreeServiceInner {
         Ok(())
     }
 
-    /// Queue a VDF seed-buffer re-anchor after a deep reorg that may have
-    /// crossed a divergent reset boundary. See
-    /// `design/docs/vdf-reset-seed-confirmation-gate.md`.
-    fn maybe_reanchor_vdf_after_reorg(&self, canonical_tip: &IrysBlockHeader, reorg: &ReorgEvent) {
-        // Shallow reorgs stay inside the confirmation gate's safe window.
-        let migration_depth = usize::try_from(self.config.consensus.block_migration_depth)
-            .expect("block_migration_depth must fit in usize");
-        if reorg.old_fork.len() <= migration_depth {
-            return;
-        }
-
-        let reset_frequency = u64::try_from(self.config.consensus.vdf.reset_frequency)
+    /// Queue a VDF seed-buffer re-anchor after any reorg that may have crossed a
+    /// divergent reset boundary (see `design/docs/vdf-reset-seed-fork-handling.md`).
+    fn maybe_reanchor_vdf_after_reorg(
+        &mut self,
+        canonical_tip: &IrysBlockHeader,
+        reorg: &ReorgEvent,
+    ) {
+        let rf = u64::try_from(self.config.consensus.vdf.reset_frequency)
             .expect("VDF reset_frequency must fit in u64");
-        if reset_frequency == 0 {
+        if rf == 0 {
             return;
         }
         let c_step = canonical_tip.vdf_limiter_info.global_step_number;
-        let lca_step = reorg.fork_parent.vdf_limiter_info.global_step_number;
-
-        // Max of tip, old-fork tip, and live VDF step — free-run can cross a
-        // boundary before either tip header has.
-        let old_fork_tip_step = reorg.old_fork.last().map_or(c_step, |block| {
-            block.header().vdf_limiter_info.global_step_number
-        });
+        let lca = &reorg.fork_parent.vdf_limiter_info;
+        let lca_step = lca.global_step_number;
+        let old_tip_step = reorg
+            .old_fork
+            .last()
+            .map_or(c_step, |b| b.header().vdf_limiter_info.global_step_number);
         let live_step = self.vdf_state.current_step();
-        let crossing_step = c_step.max(old_fork_tip_step).max(live_step);
+        let crossing_step = c_step.max(old_tip_step).max(live_step);
 
-        if !reorg_crossed_divergent_boundary(lca_step, crossing_step, reset_frequency) {
+        // Boundary LCA (`seed != next_seed`) diverges immediately at `lca_step + 1`
+        // once either side reaches `lca_step + rf`.
+        let boundary_lca_diverged = lca_step > 0
+            && lca_step.is_multiple_of(rf)
+            && lca.seed != lca.next_seed
+            && crossing_step >= lca_step.saturating_add(rf);
+        if !boundary_lca_diverged && !reorg_crossed_divergent_boundary(lca_step, crossing_step, rf)
+        {
             return;
         }
 
@@ -1554,47 +1654,59 @@ impl BlockTreeServiceInner {
             c_step,
             lca_step,
             live_step,
-            first_divergent_boundary = first_divergent_boundary(lca_step, reset_frequency),
-            "Deep reorg crossed a divergent VDF reset boundary; queuing a seed-buffer re-anchor"
+            boundary_lca_diverged,
+            "Reorg crossed divergent VDF reset boundary; queuing re-anchor"
         );
-        // Mark suspect before publish so validation never trusts the buffer
-        // after a heal could clear first (record_heal_applied clears suspect).
+        // Sample generation and mark suspect BEFORE publishing so a fast heal
+        // cannot bump generation before dedupe state is recorded.
+        let generation = self.service_senders.vdf_reanchor_signals.generation();
         self.service_senders
             .vdf_reanchor_signals
             .mark_buffer_suspect();
-        if !self.send_reanchor_request(canonical_tip) {
+        if !self.publish_reanchor_for_tip(canonical_tip, generation, live_step) {
             warn!(
                 c_step,
-                "VDF re-anchor not queued after marking buffer suspect; \
-                 tip-advance path will retry while suspect remains set"
+                "VDF re-anchor not queued after marking suspect; will retry"
             );
         }
     }
 
-    /// Publish a [`ReanchorRequest`] for `canonical_tip` (also used by suspect retries).
-    /// Returns `true` if the request was queued.
+    fn publish_reanchor_for_tip(
+        &mut self,
+        canonical_tip: &IrysBlockHeader,
+        generation: u64,
+        live_step: u64,
+    ) -> bool {
+        let sent = self.send_reanchor_request(canonical_tip);
+        if sent {
+            self.handled_suspect_generation = Some(generation);
+            self.vdf_reanchor_watchdog_last_sent =
+                Some((generation, canonical_tip.block_hash, live_step));
+        }
+        sent
+    }
+
+    /// Publish a [`ReanchorRequest`] for `canonical_tip`. Returns `true` if queued.
     fn send_reanchor_request(&self, canonical_tip: &IrysBlockHeader) -> bool {
         let c_step = canonical_tip.vdf_limiter_info.global_step_number;
-
-        // Full capacity window (not reorg depth): reanchor_seeds replaces the
-        // whole buffer; tree then DB for ancestry past the in-memory tail.
         let capacity = u64::try_from(calc_capacity(&self.config)).expect("capacity fits in u64");
         let want_start = c_step.saturating_sub(capacity.saturating_sub(1)).max(1);
         let block_tree_guard = BlockTreeReadGuard::new(Arc::clone(&self.cache));
-        let resolve = |hash: &H256| resolve_header_tree_or_db(&block_tree_guard, &self.db, hash);
-        let Some(window) = build_fork_local_step_window(canonical_tip, want_start, c_step, resolve)
-        else {
+        let Some(window) = crate::block_validation::build_fork_local_step_window_arc(
+            canonical_tip,
+            want_start,
+            &block_tree_guard,
+            &self.db,
+            None,
+        ) else {
             warn!(
                 c_step,
-                want_start,
-                "VDF re-anchor skipped: canonical seed window unavailable (ancestry below DB)"
+                want_start, "VDF re-anchor skipped: canonical seed window unavailable"
             );
             return false;
         };
-
-        let canonical_seeds: VecDeque<Seed> = window.0.into_iter().map(Seed).collect();
         let request = ReanchorRequest {
-            canonical_seeds,
+            canonical_seeds: window.0.iter().copied().map(Seed).collect(),
             c_step,
             seed: canonical_tip.vdf_limiter_info.seed,
             next_seed: canonical_tip.vdf_limiter_info.next_seed,
@@ -1603,61 +1715,60 @@ impl BlockTreeServiceInner {
             info!(c_step, "Queued a VDF seed-buffer re-anchor request");
             true
         } else {
-            // Latest-value channel: fails only when the VDF receiver is gone.
             warn!(
                 c_step,
-                "VDF re-anchor channel closed (VDF thread not running); heal not queued"
+                "VDF re-anchor channel closed (VDF thread not running)"
             );
             false
         }
     }
 
-    /// While the buffer is suspect, re-send a re-anchor if tip/live-step inputs
-    /// changed (quiet-network backstop; never clears suspect itself).
-    fn retry_vdf_reanchor_if_suspect(&mut self) {
-        if !self
-            .service_senders
-            .vdf_reanchor_signals
-            .is_buffer_suspect()
-        {
+    /// While suspect (and not actively recomputing), send a re-anchor if inputs changed.
+    fn retry_vdf_reanchor_if_suspect(&mut self, is_watchdog: bool) {
+        let signals = &self.service_senders.vdf_reanchor_signals;
+        if !signals.is_buffer_suspect() {
             self.vdf_reanchor_watchdog_last_sent = None;
+            self.handled_suspect_generation = None;
             return;
         }
-
-        // Drop the cache guard before send_reanchor_request takes its own reads.
+        if signals.is_recompute_in_progress() {
+            return;
+        }
+        let generation = signals.generation();
+        // Mark this generation handled up front for the immediate `wait_for_suspect`
+        // arm so no early-return path can leave `wait_for_suspect` busy-spinning.
+        if !is_watchdog {
+            self.handled_suspect_generation = Some(generation);
+        }
         let canonical_tip = match self.cache.read() {
             Ok(cache) => cache.get_block(&cache.tip).cloned(),
             Err(_) => {
-                error!(
-                    "block tree cache read lock poisoned in the VDF re-anchor watchdog; skipping tick"
-                );
+                error!("block tree cache read lock poisoned in VDF re-anchor watchdog");
                 return;
             }
         };
         let Some(canonical_tip) = canonical_tip else {
-            error!("canonical tip missing from cache in the VDF re-anchor watchdog; skipping tick");
+            error!("canonical tip missing from cache in VDF re-anchor watchdog");
             return;
         };
-
-        let inputs = (canonical_tip.block_hash, self.vdf_state.current_step());
+        let live_step = self.vdf_state.current_step();
+        let inputs = (generation, canonical_tip.block_hash, live_step);
         if self.vdf_reanchor_watchdog_last_sent == Some(inputs) {
-            debug!(
-                c_step = canonical_tip.vdf_limiter_info.global_step_number,
-                live_step = inputs.1,
-                "VDF buffer still suspect; watchdog inputs unchanged, awaiting fresher state"
-            );
             return;
         }
-
-        warn!(
-            c_step = canonical_tip.vdf_limiter_info.global_step_number,
-            live_step = inputs.1,
-            "VDF buffer suspect with no message-driven retry; watchdog re-firing the re-anchor request"
-        );
-        metrics::record_vdf_reanchor_watchdog_retry();
-        if self.send_reanchor_request(&canonical_tip) {
-            self.vdf_reanchor_watchdog_last_sent = Some(inputs);
+        if is_watchdog {
+            warn!(
+                c_step = canonical_tip.vdf_limiter_info.global_step_number,
+                generation, live_step, "Watchdog re-firing VDF re-anchor"
+            );
+            metrics::record_vdf_reanchor_watchdog_retry();
+        } else {
+            info!(
+                c_step = canonical_tip.vdf_limiter_info.global_step_number,
+                generation, live_step, "Sending immediate VDF re-anchor"
+            );
         }
+        self.publish_reanchor_for_tip(&canonical_tip, generation, live_step);
     }
 
     /// Shared discard path for soft `InternalFailure` and `Invalid` results.
@@ -1774,7 +1885,7 @@ impl BlockTreeServiceInner {
         //     the event as a validation-finalization signal independent
         //     of cache state, so suppressing it on a direct-submission
         //     path would break tests like
-        //     `heavy_block_validation_cancels_a_block_missing_from_the_tree`
+        //     `block_commitment_and_metadata_validation_rejections` (case 11)
         //     that exercise the validation pipeline without going through
         //     block_tree.
         //   - Soft-internal-recovery metric + LRU put: ONLY when
@@ -2471,6 +2582,7 @@ mod tests {
                 lifecycle_timestamps: Arc::new(BlockTreeLifecycleTimestamps::default()),
                 vdf_state,
                 vdf_reanchor_watchdog_last_sent: None,
+                handled_suspect_generation: None,
             };
 
             Self {
@@ -2544,22 +2656,38 @@ mod tests {
         /// Answer every fork-choice update the service sends, as the Reth service does,
         /// so a tip change runs to completion. Returns the recorded updates, in order.
         fn answer_fork_choice_updates(&mut self) -> Arc<Mutex<Vec<ForkChoiceUpdateMessage>>> {
+            self.answer_fork_choice_updates_until_stopped().0
+        }
+
+        /// Like [`Self::answer_fork_choice_updates`], but while the returned flag is set,
+        /// record each update as accepted and drop its ack, as a node that stops after
+        /// Reth applied the update. The service then returns before `migrate_block`.
+        fn answer_fork_choice_updates_until_stopped(
+            &mut self,
+        ) -> (
+            Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ) {
             let mut reth_service_rx = self
                 .reth_service_rx
                 .take()
                 .expect("Reth service receiver not yet taken");
-            let recorded = Arc::new(Mutex::new(Vec::new()));
-            let recorder = Arc::clone(&recorded);
+            let accepted_updates = Arc::new(Mutex::new(Vec::new()));
+            let stop_before_ack = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let recorder = Arc::clone(&accepted_updates);
+            let stop = Arc::clone(&stop_before_ack);
             tokio::spawn(async move {
                 while let Some(message) = reth_service_rx.recv().await {
                     let (message, _span) = message.into_parts();
                     if let RethServiceMessage::ForkChoice { update, response } = message {
                         recorder.lock().expect("fork-choice recorder").push(update);
-                        let _ = response.send(());
+                        if !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = response.send(());
+                        }
                     }
                 }
             });
-            recorded
+            (accepted_updates, stop_before_ack)
         }
 
         /// The last fork-choice update names the tip as head, and its confirmed and
@@ -2756,20 +2884,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deep_reorg_across_divergent_boundary_queues_reanchor() {
-        // reset_frequency 4; block_migration_depth defaults to 1 in testing.
-        let mut h = DiscardHarness::new_with_config(|c| {
+    fn reanchor_harness(
+        migration_depth: u32,
+        reset_frequency: usize,
+        live_step: Option<u64>,
+    ) -> DiscardHarness {
+        let cfg = move |c: &mut irys_types::NodeConfig| {
             let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 4;
-        });
+            cc.block_migration_depth = migration_depth;
+            cc.vdf.reset_frequency = reset_frequency;
+        };
+        match live_step {
+            Some(step) => DiscardHarness::new_with_config_and_live_step(cfg, step),
+            None => DiscardHarness::new_with_config(cfg),
+        }
+    }
 
+    #[test]
+    fn reorg_reanchor_gating_scenarios() {
+        // 1. Deep cross-boundary reorg (lca=5, rf=4 -> first_divergent_boundary=12, c_step=20):
+        //    queues ReanchorRequest with tip seed/next_seed/window and marks buffer suspect.
+        let mut h = reanchor_harness(1, 4, None);
         let next_seed = H256::repeat_byte(0x99);
         let (tip, steps) = canonical_tip(20, next_seed);
-        // first_divergent_boundary(lca=5, rf=4) = 12; c_step 20 >= 12 → crossed.
         let reorg = reorg_from(5, 2, tip.block_hash);
-
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
 
         let req = h
@@ -2778,150 +2916,105 @@ mod tests {
             .clone()
             .expect("a deep cross-boundary reorg must queue a ReanchorRequest");
         assert_eq!(req.c_step, 20);
-        assert_eq!(
-            req.seed, tip.vdf_limiter_info.seed,
-            "the request must carry the tip's `seed` (the boundary-tip fold value)"
-        );
+        assert_eq!(req.seed, tip.vdf_limiter_info.seed);
         assert_eq!(req.next_seed, next_seed);
-        let sent: Vec<H256> = req.canonical_seeds.iter().map(|s| s.0).collect();
         assert_eq!(
-            sent, steps,
-            "the gate must ship the canonical [floor, c_step] window from the tip's ancestry"
+            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
+            steps
         );
         assert!(
             h.inner
                 .service_senders
                 .vdf_reanchor_signals
-                .is_buffer_suspect(),
-            "queuing a re-anchor must mark the buffer suspect until the heal applies"
+                .is_buffer_suspect()
         );
-    }
 
-    #[test]
-    fn shallow_reorg_does_not_queue_reanchor() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 4;
-        });
-        let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
-        // old_fork depth 1 == block_migration_depth(1) → not a deep reorg.
+        // 2. Shallow cross-boundary reorg (old_fork_len == block_migration_depth = 1):
+        //    queues immediately, marks suspect, and records handled generation + watchdog state.
+        let mut h = reanchor_harness(1, 4, None);
+        let (tip, _) = canonical_tip(20, next_seed);
         let reorg = reorg_from(5, 1, tip.block_hash);
-
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-
+        assert!(h.vdf_reanchor_rx.borrow_and_update().is_some());
         assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_none(),
-            "a shallow reorg must not queue a re-anchor"
-        );
-        assert!(
-            !h.inner
+            h.inner
                 .service_senders
                 .vdf_reanchor_signals
-                .is_buffer_suspect(),
-            "a shallow reorg must not mark the buffer suspect"
+                .is_buffer_suspect()
         );
-    }
+        assert_eq!(h.inner.handled_suspect_generation, Some(0));
+        assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_some());
 
-    #[test]
-    fn deep_reorg_below_divergent_boundary_does_not_queue_reanchor() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 100;
-        });
-        // first_divergent_boundary(lca=5, rf=100) = 200; c_step 20 < 200 → not crossed.
-        let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
-        let reorg = reorg_from(5, 5, tip.block_hash);
-
+        // 3. Boundary-ending LCA (step 10, rf=10, seed != next_seed) with tip spanning 11..=20:
+        //    diverges at B + 1 and queues even though 20 < first_divergent_boundary(10, 10).
+        let mut h = reanchor_harness(4, 10, None);
+        let (tip, _) = canonical_tip(20, H256::repeat_byte(0xAA));
+        let mut reorg = reorg_from(10, 1, tip.block_hash);
+        let mut lca = (*reorg.fork_parent).clone();
+        lca.vdf_limiter_info.seed = H256::repeat_byte(0x11);
+        lca.vdf_limiter_info.next_seed = H256::repeat_byte(0x22);
+        reorg.fork_parent = Arc::new(lca);
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-
         assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_none(),
-            "a reorg below the first divergent boundary must not queue a re-anchor"
+            h.vdf_reanchor_rx.borrow_and_update().is_some(),
+            "boundary-ending LCA reorg spanning B + reset_frequency must queue a re-anchor"
         );
-    }
+        assert!(
+            h.inner
+                .service_senders
+                .vdf_reanchor_signals
+                .is_buffer_suspect()
+        );
 
-    /// Live VDF step alone can cross the divergent boundary before either tip.
-    #[test]
-    fn deep_reorg_crossed_only_by_live_vdf_queues_reanchor() {
-        let mut h = DiscardHarness::new_with_config_and_live_step(
-            |c| {
-                let cc = c.consensus.get_mut();
-                cc.block_migration_depth = 1;
-                cc.vdf.reset_frequency = 100;
-            },
-            // first_divergent_boundary(lca=5, rf=100) = 200: the live VDF at
-            // 250 has crossed it; the canonical tip below stays at 20.
-            250,
-        );
-        let (tip, steps) = canonical_tip(20, H256::repeat_byte(0x99));
+        // 4. Below divergent boundary (lca=5, rf=100 -> boundary=200, c_step=20): stays quiet.
+        let mut h = reanchor_harness(1, 100, None);
+        let (tip, _) = canonical_tip(20, next_seed);
         let reorg = reorg_from(5, 5, tip.block_hash);
-
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
+        assert!(h.vdf_reanchor_rx.borrow_and_update().is_none());
 
+        // 5. Crossed ONLY by live VDF step (live=250 >= 200, tip=20): queues anchored at c_step=20.
+        let mut h = reanchor_harness(1, 100, Some(250));
+        let (tip, steps) = canonical_tip(20, next_seed);
+        let reorg = reorg_from(5, 5, tip.block_hash);
+        h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
             .expect("a live-VDF-only boundary crossing must queue a ReanchorRequest");
+        assert_eq!(req.c_step, 20);
         assert_eq!(
-            req.c_step, 20,
-            "the request still anchors at the canonical tip; the VDF thread recomputes the tail"
+            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
+            steps
         );
-        let sent: Vec<H256> = req.canonical_seeds.iter().map(|s| s.0).collect();
-        assert_eq!(sent, steps);
         assert!(
             h.inner
                 .service_senders
                 .vdf_reanchor_signals
-                .is_buffer_suspect(),
-            "the live-only crossing must also mark the buffer suspect"
+                .is_buffer_suspect()
         );
-    }
 
-    /// Companion bound for the live term: a live step short of the boundary
-    /// adds nothing — with every crossing term below it the gate stays quiet.
-    #[test]
-    fn deep_reorg_with_live_vdf_below_boundary_does_not_queue_reanchor() {
-        let mut h = DiscardHarness::new_with_config_and_live_step(
-            |c| {
-                let cc = c.consensus.get_mut();
-                cc.block_migration_depth = 1;
-                cc.vdf.reset_frequency = 100;
-            },
-            // Below first_divergent_boundary(lca=5, rf=100) = 200.
-            150,
-        );
-        let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
+        // 6. Companion bound: live VDF step below boundary (live=150 < 200): stays quiet & not suspect.
+        let mut h = reanchor_harness(1, 100, Some(150));
+        let (tip, _) = canonical_tip(20, next_seed);
         let reorg = reorg_from(5, 5, tip.block_hash);
-
         h.inner.maybe_reanchor_vdf_after_reorg(&tip, &reorg);
-
-        assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_none(),
-            "no crossing term reached the boundary, so no re-anchor may queue"
-        );
+        assert!(h.vdf_reanchor_rx.borrow_and_update().is_none());
         assert!(
             !h.inner
                 .service_senders
                 .vdf_reanchor_signals
-                .is_buffer_suspect(),
-            "an idle gate must not mark the buffer suspect"
+                .is_buffer_suspect()
         );
     }
 
     #[test]
-    fn send_reanchor_request_publishes_without_reorg_gating() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 4;
-        });
-
+    fn send_reanchor_request_publishes_and_clamps_window() {
+        // 1. Publishes without reorg gating; freshest request wins on watch channel.
+        let mut h = reanchor_harness(1, 4, None);
         let (older_tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
         let (fresh_tip, fresh_steps) = canonical_tip(21, H256::repeat_byte(0x98));
-
         h.inner.send_reanchor_request(&older_tip);
         h.inner.send_reanchor_request(&fresh_tip);
 
@@ -2931,8 +3024,31 @@ mod tests {
             .clone()
             .expect("the retry path must publish a request with no ReorgEvent");
         assert_eq!(req.c_step, 21, "the freshest request wins");
+        assert_eq!(
+            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
+            fresh_steps
+        );
+
+        // 2. Clamps canonical window to calc_capacity = max(8/1, 8) = 8 ([13..=20]).
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let cc = c.consensus.get_mut();
+            cc.vdf.max_allowed_vdf_fork_steps = 8;
+            cc.num_chunks_in_partition = 8;
+            cc.num_chunks_in_recall_range = 1;
+        });
+        let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
+        h.inner.send_reanchor_request(&tip);
+
+        let req = h
+            .vdf_reanchor_rx
+            .borrow_and_update()
+            .clone()
+            .expect("send_reanchor_request must publish a request");
+        assert_eq!(req.c_step, 20);
         let sent: Vec<H256> = req.canonical_seeds.iter().map(|s| s.0).collect();
-        assert_eq!(sent, fresh_steps);
+        let expected: Vec<H256> = (13..=20).map(H256::from_low_u64_be).collect();
+        assert_eq!(sent, expected);
+        assert_eq!(sent.len(), 8);
     }
 
     /// Insert `tip` as the canonical cache tip for the suspect-watchdog tests.
@@ -2983,182 +3099,112 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_retry_does_nothing_while_buffer_not_suspect() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 4;
-        });
+    fn watchdog_retry_and_suspect_dedupe_scenarios() {
+        // 1. Not-suspect tick does nothing and leaves dedupe disarmed.
+        let mut h = reanchor_harness(1, 4, None);
+        h.inner.retry_vdf_reanchor_if_suspect(true);
+        assert!(h.vdf_reanchor_rx.borrow_and_update().is_none());
+        assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_none());
 
-        h.inner.retry_vdf_reanchor_if_suspect();
+        // 2. Failed publish (genesis tip has no steps) does not arm dedupe.
+        let mut failed_h = DiscardHarness::new();
+        failed_h
+            .inner
+            .service_senders
+            .vdf_reanchor_signals
+            .mark_buffer_suspect();
+        failed_h.inner.retry_vdf_reanchor_if_suspect(true);
+        failed_h.inner.retry_vdf_reanchor_if_suspect(true);
+        assert!(failed_h.vdf_reanchor_rx.borrow_and_update().is_none());
+        assert!(failed_h.inner.vdf_reanchor_watchdog_last_sent.is_none());
 
-        assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_none(),
-            "a not-suspect tick must not publish a re-anchor request"
-        );
-        assert!(
-            h.inner.vdf_reanchor_watchdog_last_sent.is_none(),
-            "a not-suspect tick must leave the dedupe state disarmed"
-        );
-    }
-
-    #[test]
-    fn watchdog_retry_fires_once_per_input_state_while_suspect() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 4;
-        });
-
+        // 3. Suspect tick publishes once per (gen, tip, live_step), suppresses duplicates,
+        //    re-fires on new tip, disarms on heal tick, and re-fires on next episode.
         let (tip1_hdr, tip1_steps) = canonical_tip(20, H256::repeat_byte(0x99));
-        make_cache_tip(&mut h, tip1_hdr, 6000);
+        let tip1 = make_cache_tip(&mut h, tip1_hdr, 6000);
+        let live_step = h.inner.vdf_state.current_step();
         h.inner
             .service_senders
             .vdf_reanchor_signals
             .mark_buffer_suspect();
 
-        // Tick 1: fresh inputs → read the cache tip and publish.
-        h.inner.retry_vdf_reanchor_if_suspect();
+        // Direct suspect reaction (non-watchdog): publishes and records gen 0.
+        h.inner.retry_vdf_reanchor_if_suspect(false);
+        assert_eq!(h.inner.handled_suspect_generation, Some(0));
+        assert_eq!(
+            h.inner.vdf_reanchor_watchdog_last_sent,
+            Some((0, tip1.block_hash, live_step))
+        );
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
-            .expect("the first suspect tick must publish a re-anchor request");
+            .expect("first suspect reaction must publish");
+        assert_eq!(req.c_step, 20);
         assert_eq!(
-            req.c_step, 20,
-            "the request must anchor at the cache tip's step"
-        );
-        let sent: Vec<H256> = req.canonical_seeds.iter().map(|s| s.0).collect();
-        assert_eq!(
-            sent, tip1_steps,
-            "the watchdog must ship the cache tip's own canonical window"
+            req.canonical_seeds.iter().map(|s| s.0).collect::<Vec<_>>(),
+            tip1_steps
         );
 
-        // Tick 2: identical inputs → suppressed (no new value on the channel).
-        h.inner.retry_vdf_reanchor_if_suspect();
+        // Identical inputs suppressed on both direct and watchdog paths.
+        h.inner.retry_vdf_reanchor_if_suspect(false);
+        assert!(!h.vdf_reanchor_rx.has_changed().unwrap());
+        h.inner.retry_vdf_reanchor_if_suspect(true);
+        assert!(!h.vdf_reanchor_rx.has_changed().unwrap());
+
+        // Heal bumps generation to 1, then a new suspect episode occurs at the EXACT SAME
+        // (tip1, live_step) before any watchdog tick clears state -> must NOT be deduplicated.
+        h.inner
+            .service_senders
+            .vdf_reanchor_signals
+            .test_record_heal_applied();
+        h.inner
+            .service_senders
+            .vdf_reanchor_signals
+            .mark_buffer_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(false);
+        assert_eq!(h.inner.handled_suspect_generation, Some(1));
         assert!(
-            !h.vdf_reanchor_rx.has_changed().unwrap(),
-            "an identical-inputs tick must not re-publish"
+            h.vdf_reanchor_rx.has_changed().unwrap(),
+            "new suspect episode under generation 1 must publish even with identical (tip, live_step)"
+        );
+        let _ = h.vdf_reanchor_rx.borrow_and_update();
+        assert_eq!(
+            h.inner.vdf_reanchor_watchdog_last_sent,
+            Some((1, tip1.block_hash, live_step))
         );
 
-        // A fresher canonical tip changes the dedupe key → the watchdog re-fires
-        // (only the tip hash moves; the live step stays 0).
+        // Fresher canonical tip changes dedupe key -> watchdog re-fires.
         let (tip2_hdr, _) = canonical_tip(21, H256::repeat_byte(0x98));
         make_cache_tip(&mut h, tip2_hdr, 7000);
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
             .expect("a changed tip must re-fire the watchdog");
-        assert_eq!(
-            req.c_step, 21,
-            "the re-fire must anchor at the new canonical tip's step"
-        );
-    }
+        assert_eq!(req.c_step, 21);
 
-    #[test]
-    fn watchdog_retry_does_not_arm_on_failed_publish() {
-        let mut h = DiscardHarness::new();
-
-        // Genesis tip has no steps → window build fails → publish returns false.
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .mark_buffer_suspect();
-
-        h.inner.retry_vdf_reanchor_if_suspect();
-        h.inner.retry_vdf_reanchor_if_suspect();
-
-        assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_none(),
-            "a failed publish must not place a request on the channel"
-        );
-        assert!(
-            h.inner.vdf_reanchor_watchdog_last_sent.is_none(),
-            "a failed publish must leave the watchdog armed for the next tick"
-        );
-    }
-
-    #[test]
-    fn watchdog_retry_rearms_after_a_heal_clears_suspect() {
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.block_migration_depth = 1;
-            cc.vdf.reset_frequency = 4;
-        });
-
-        let (tip_hdr, _) = canonical_tip(20, H256::repeat_byte(0x99));
-        make_cache_tip(&mut h, tip_hdr, 6000);
-
-        // Episode 1: suspect → the tick publishes.
-        h.inner
-            .service_senders
-            .vdf_reanchor_signals
-            .mark_buffer_suspect();
-        h.inner.retry_vdf_reanchor_if_suspect();
-        assert!(
-            h.vdf_reanchor_rx.borrow_and_update().is_some(),
-            "the first suspect episode must publish"
-        );
-
-        // A heal applies (the only legitimate clear) → the next tick disarms.
+        // Heal followed by not-suspect tick disarms dedupe; subsequent suspect re-fires.
         h.inner
             .service_senders
             .vdf_reanchor_signals
             .test_record_heal_applied();
-        h.inner.retry_vdf_reanchor_if_suspect();
-        assert!(
-            !h.vdf_reanchor_rx.has_changed().unwrap(),
-            "a not-suspect tick must not publish"
-        );
-        assert!(
-            h.inner.vdf_reanchor_watchdog_last_sent.is_none(),
-            "clearing suspect must disarm the watchdog dedupe"
-        );
+        h.inner.retry_vdf_reanchor_if_suspect(true);
+        assert!(!h.vdf_reanchor_rx.has_changed().unwrap());
+        assert!(h.inner.vdf_reanchor_watchdog_last_sent.is_none());
 
-        // Episode 2: suspect again with identical inputs must still re-fire.
         h.inner
             .service_senders
             .vdf_reanchor_signals
             .mark_buffer_suspect();
-        h.inner.retry_vdf_reanchor_if_suspect();
+        h.inner.retry_vdf_reanchor_if_suspect(true);
         let req = h
             .vdf_reanchor_rx
             .borrow_and_update()
             .clone()
             .expect("a fresh suspect episode must re-fire even with identical inputs");
-        assert_eq!(req.c_step, 20);
-    }
-
-    #[test]
-    fn send_reanchor_request_window_clamps_to_capacity() {
-        // calc_capacity = max(num_chunks_in_partition / num_chunks_in_recall_range,
-        // max_allowed_vdf_fork_steps) = max(8, 8) = 8.
-        let mut h = DiscardHarness::new_with_config(|c| {
-            let cc = c.consensus.get_mut();
-            cc.vdf.max_allowed_vdf_fork_steps = 8;
-            cc.num_chunks_in_partition = 8;
-            cc.num_chunks_in_recall_range = 1;
-        });
-
-        // c_step 20 > capacity 8, so the window must clamp, not run [1, 20].
-        let (tip, _) = canonical_tip(20, H256::repeat_byte(0x99));
-        h.inner.send_reanchor_request(&tip);
-
-        let req = h
-            .vdf_reanchor_rx
-            .borrow_and_update()
-            .clone()
-            .expect("send_reanchor_request must publish a request");
-        assert_eq!(req.c_step, 20);
-        let sent: Vec<H256> = req.canonical_seeds.iter().map(|s| s.0).collect();
-        let expected: Vec<H256> = (13..=20).map(H256::from_low_u64_be).collect();
-        assert_eq!(
-            sent, expected,
-            "window must clamp to [c_step-capacity+1, c_step] = [13,20], length == capacity 8, NOT reorg depth and NOT [1,20]"
-        );
-        assert_eq!(sent.len(), 8);
+        assert_eq!(req.c_step, 21);
     }
 
     /// SoftInternal discard path must record (block_hash, reason) into the
@@ -3451,7 +3497,7 @@ mod tests {
     /// `block_validation_tracker`) treat it as a validation-finalization
     /// signal independent of cache state. Suppressing it on the
     /// cache-miss path would break tests like
-    /// `heavy_block_validation_cancels_a_block_missing_from_the_tree` that
+    /// `block_commitment_and_metadata_validation_rejections` (case 11) that
     /// drive validation without going through block_tree.
     #[test]
     fn discard_on_cache_miss_skips_metrics_but_still_broadcasts() {
@@ -4261,21 +4307,36 @@ mod tests {
     }
 
     /// A tip extension whose fork point is below the post-prune cache window aborts
-    /// before prune, as a deep reorg does: prune would evict the oldest new block before
-    /// it is confirmed. With `block_tree_depth = 2`, a two-block extension is one block
-    /// too long.
+    /// before prune, as a deep reorg does: once `old_tip` is already in the block index
+    /// (as after a restart), `prune` drops blocks below `new_tip.height - (block_tree_depth - 1)`.
+    /// With `block_tree_depth = 2`, a two-block extension from an indexed `old_tip` is one
+    /// block too long.
     #[tokio::test]
     async fn tip_extension_past_cache_window_aborts_before_prune() {
         let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().block_tree_depth = 2;
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.block_tree_depth = 2;
         });
         h.answer_fork_choice_updates();
         h.index_genesis();
         let genesis = h.genesis();
 
-        // genesis -> old_tip (canonical tip) -> first_new_block -> new_tip
+        // genesis -> old_tip (canonical tip, already in the block index) -> first_new_block -> new_tip
         //         -> pending_fork_start (ties first_new_block, added first)
         let old_tip = make_cache_tip(&mut h, IrysBlockHeader::new_mock_header(), 5_100);
+        h.inner
+            .block_index_guard
+            .read()
+            .push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: old_tip.block_hash,
+                    num_ledgers: 0,
+                    ledgers: vec![],
+                },
+                old_tip.height,
+            )
+            .expect("index old_tip");
         let _pending_fork_start = h.add_child_block(&genesis, 5_200, true);
         let first_new_block = h.add_child_block(&old_tip, 5_200, true);
         h.inner
@@ -4508,7 +4569,9 @@ mod tests {
         #[case] reorg_completes: bool,
     ) {
         let mut h = DiscardHarness::new_with_config(|c| {
-            c.consensus.get_mut().block_tree_depth = 3;
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = 1;
+            consensus.block_tree_depth = 3;
         });
         h.answer_fork_choice_updates();
         h.index_genesis();
@@ -4655,6 +4718,609 @@ mod tests {
             h.indexed_block_hashes(),
             canonical[..=new_migration_height],
             "the block index holds only blocks of the new canonical chain"
+        );
+    }
+
+    /// The tip moves more than `block_tree_depth - migration_depth` blocks in one
+    /// fork-choice update, and the node stops before migration. `head -
+    /// block_tree_depth` is then above the block index tip. The stored finalized
+    /// block must still be a migrated block, so that the restart can start from it.
+    #[tokio::test]
+    async fn finalized_block_is_migrated_after_stop_on_large_tip_jump() {
+        const MIGRATION_DEPTH: u64 = 2;
+        const BLOCK_TREE_DEPTH: u64 = 4;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+        let (accepted_updates, stop_before_ack) = h.answer_fork_choice_updates_until_stopped();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // genesis -> 1 -> ... -> 8 (canonical tip). The block index holds 0..=6.
+        let old_chain = h
+            .add_validated_chain(
+                &genesis,
+                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
+            )
+            .await;
+        let old_tip = old_chain.last().expect("old tip").clone();
+        let indexed_height_before_stop = h.inner.block_index_guard.read().latest_height();
+        assert_eq!(indexed_height_before_stop, 6);
+
+        // Each new block above the tip ties a pending block that was added first, so
+        // the tip stays. The third new block is heavier than every block, and the tip
+        // moves three heights at once.
+        let pending_first = h.add_child_block(&old_chain[6], 5_900, false);
+        let tie_first = h.add_child_block(&old_tip, 5_900, true);
+        h.inner
+            .on_block_validation_finished(tie_first.block_hash, ValidationResult::Valid)
+            .await
+            .expect("validation result handled");
+        let _pending_second = h.add_child_block(&pending_first, 6_000, false);
+        let tie_second = h.add_child_block(&tie_first, 6_000, true);
+        h.inner
+            .on_block_validation_finished(tie_second.block_hash, ValidationResult::Valid)
+            .await
+            .expect("validation result handled");
+        assert_eq!(h.tip(), old_tip.block_hash, "each tie keeps the tip");
+
+        let new_tip = h.add_child_block(&tie_second, 6_100, true);
+        stop_before_ack.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = h
+            .inner
+            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect_err("the service returns when the fork-choice ack does not come");
+        assert!(
+            err.to_string().contains("FCU ack"),
+            "the service stops at the fork-choice ack; got: {err}"
+        );
+        assert_eq!(h.tip(), new_tip.block_hash, "the tip moved three heights");
+        assert_eq!(
+            h.inner.block_index_guard.read().latest_height(),
+            indexed_height_before_stop,
+            "migration did not run"
+        );
+
+        let accepted_finalized_hash = accepted_updates
+            .lock()
+            .expect("accepted updates")
+            .last()
+            .expect("Reth accepted the last fork-choice update")
+            .finalized_hash;
+        let block_index = h.inner.block_index_guard.read();
+        let restart_markers = ForkChoiceMarkers::from_index(
+            block_index,
+            &h.inner.db,
+            MIGRATION_DEPTH as usize,
+            BLOCK_TREE_DEPTH as usize,
+        )
+        .expect("the restart starts from the stored finalized block");
+        assert_eq!(
+            restart_markers.prune_block.block_hash, accepted_finalized_hash,
+            "the restart announces the finalized block that Reth accepted"
+        );
+    }
+
+    /// The tip moves more than `block_tree_depth - migration_depth` blocks (and fewer
+    /// than `block_tree_depth`) in one fork-choice update, and Reth acks it. The cache
+    /// prune after the tip move must keep every block that migration then reads, so
+    /// the move completes and the block index reaches `new tip - migration_depth`.
+    #[tokio::test]
+    async fn large_tip_jump_inside_cache_window_migrates_every_new_block() {
+        const MIGRATION_DEPTH: u64 = 2;
+        const BLOCK_TREE_DEPTH: u64 = 4;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+        h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // genesis -> 1 -> ... -> 8 (canonical tip). The block index holds 0..=6.
+        let old_chain = h
+            .add_validated_chain(
+                &genesis,
+                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
+            )
+            .await;
+        let old_tip = old_chain.last().expect("old tip").clone();
+        assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
+
+        // Same tie stalls as `finalized_block_is_migrated_after_stop_on_large_tip_jump`:
+        // each new block above the tip ties a pending block that was added first.
+        let pending_first = h.add_child_block(&old_chain[6], 5_900, false);
+        let tie_first = h.add_child_block(&old_tip, 5_900, true);
+        h.inner
+            .on_block_validation_finished(tie_first.block_hash, ValidationResult::Valid)
+            .await
+            .expect("validation result handled");
+        let _pending_second = h.add_child_block(&pending_first, 6_000, false);
+        let tie_second = h.add_child_block(&tie_first, 6_000, true);
+        h.inner
+            .on_block_validation_finished(tie_second.block_hash, ValidationResult::Valid)
+            .await
+            .expect("validation result handled");
+        assert_eq!(h.tip(), old_tip.block_hash, "each tie keeps the tip");
+
+        // The tip moves from height 8 to 11: 3 blocks, above
+        // BLOCK_TREE_DEPTH - MIGRATION_DEPTH = 2 and below BLOCK_TREE_DEPTH.
+        let new_tip = h.add_child_block(&tie_second, 6_100, true);
+        h.inner
+            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect("a tip move inside the cache window must complete, including migration");
+        assert_eq!(h.tip(), new_tip.block_hash);
+        assert_eq!(
+            h.inner.block_index_guard.read().latest_height(),
+            new_tip.height - MIGRATION_DEPTH,
+            "migration indexes every block up to new tip - migration_depth"
+        );
+    }
+
+    /// A partition recovery onto a heavier fork that is shorter than the old chain
+    /// moves the block index tip down. The finalized block sent to Reth before the
+    /// reorg must stay final: later fork-choice updates and a restart must not
+    /// announce a lower one, and the restored block tree must not hold a block
+    /// below it.
+    #[tokio::test]
+    async fn finalized_block_stays_final_after_recovery_onto_shorter_fork() {
+        use irys_domain::forkchoice_markers::{restore_cache_floor, stored_finalized_height};
+
+        const MIGRATION_DEPTH: u64 = 1;
+        const BLOCK_TREE_DEPTH: u64 = 5;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+        // The block index roll back reads the storage modules; this node has none.
+        h.inner
+            .block_migration_service
+            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
+        let fork_choice_updates = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // genesis -> 1 -> ... -> 10 (canonical tip). Finalized is 10 - 5 = 5.
+        let old_chain = h
+            .add_validated_chain(
+                &genesis,
+                &[
+                    5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
+                ],
+            )
+            .await;
+        let finalized_before_reorg = &old_chain[4];
+        let last_finalized_hash = |updates: &Arc<Mutex<Vec<ForkChoiceUpdateMessage>>>| {
+            updates
+                .lock()
+                .expect("fork-choice recorder")
+                .last()
+                .expect("a fork-choice update")
+                .finalized_hash
+        };
+        assert_eq!(
+            last_finalized_hash(&fork_choice_updates),
+            finalized_before_reorg.block_hash
+        );
+
+        // A heavier one-block fork from block 6 abandons the migrated blocks 7..=9.
+        // Recovery truncates the block index to 6, which is `migration_depth` below
+        // the new tip, so migration does not move it.
+        let new_tip = h.add_child_block(&old_chain[5], 6_100, true);
+        h.inner
+            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect("the reorg completes");
+        assert_eq!(h.tip(), new_tip.block_hash);
+        let indexed_height = h.inner.block_index_guard.read().latest_height();
+        assert_eq!(
+            indexed_height,
+            new_tip.height - MIGRATION_DEPTH,
+            "recovery moved the index down to the fork point"
+        );
+
+        // The next tip move must keep the finalized block.
+        let next_tip = h.add_validated_chain(&new_tip, &[6_200]).await;
+        assert_eq!(h.tip(), next_tip[0].block_hash);
+        assert_eq!(
+            last_finalized_hash(&fork_choice_updates),
+            finalized_before_reorg.block_hash,
+            "a fork-choice update after the recovery announces a lower finalized block"
+        );
+
+        // Restart from the block index.
+        let block_index = h.inner.block_index_guard.read();
+        let restart_markers = ForkChoiceMarkers::from_index(
+            block_index,
+            &h.inner.db,
+            MIGRATION_DEPTH as usize,
+            BLOCK_TREE_DEPTH as usize,
+        )
+        .expect("fork-choice markers from the block index");
+        assert_eq!(
+            restart_markers.prune_block.block_hash, finalized_before_reorg.block_hash,
+            "the restart announces a lower finalized block"
+        );
+        let restored_tree_floor = restore_cache_floor(
+            block_index.latest_height(),
+            BLOCK_TREE_DEPTH,
+            MIGRATION_DEPTH,
+            stored_finalized_height(&h.inner.db).expect("stored finalized height"),
+        );
+        assert!(
+            restored_tree_floor >= finalized_before_reorg.height,
+            "restored tree floor {restored_tree_floor} lets a fork replace finalized block {}",
+            finalized_before_reorg.height,
+        );
+    }
+
+    /// After a recovery onto a heavier fork that is shorter than the old chain, a
+    /// one-block reorg of the new tip must migrate the new chain. The recovery must
+    /// leave the block index `migration_depth` below the new tip, not at it.
+    #[tokio::test]
+    async fn shallow_reorg_after_recovery_onto_shorter_fork_migrates_the_new_chain() {
+        const MIGRATION_DEPTH: u64 = 1;
+        const BLOCK_TREE_DEPTH: u64 = 5;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+        // The block index roll back reads the storage modules; this node has none.
+        h.inner
+            .block_migration_service
+            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
+        let _fork_choice_updates = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // genesis -> 1 -> ... -> 10 (canonical tip). The block index holds 0..=9.
+        let old_chain = h
+            .add_validated_chain(
+                &genesis,
+                &[
+                    5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
+                ],
+            )
+            .await;
+
+        // A heavier one-block fork from block 6 abandons the migrated blocks 7..=9.
+        let fork_point = &old_chain[5];
+        let recovery_tip = h.add_child_block(fork_point, 6_100, true);
+        h.inner
+            .on_block_validation_finished(recovery_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect("the recovery completes");
+
+        // A heavier sibling of the recovery tip replaces it.
+        let sibling = h.add_child_block(fork_point, 6_150, true);
+        h.inner
+            .on_block_validation_finished(sibling.block_hash, ValidationResult::Valid)
+            .await
+            .expect("the one-block reorg completes");
+        assert_eq!(h.tip(), sibling.block_hash);
+
+        // The next block migrates the sibling.
+        let next_tip = h.add_validated_chain(&sibling, &[6_250]).await;
+        assert_eq!(h.tip(), next_tip[0].block_hash);
+        let indexed = h.indexed_block_hashes();
+        assert_eq!(
+            indexed.last(),
+            Some(&sibling.block_hash),
+            "the block index ends at the sibling"
+        );
+        assert_eq!(indexed[fork_point.height as usize], fork_point.block_hash);
+    }
+
+    /// The block index tip is at the tree tip, as after a restart (the head rolls back
+    /// to the index tip). A one-block reorg then orphans a migrated block, although the
+    /// old fork is not longer than `migration_depth`. The reorg must roll the block
+    /// index back to the fork point and migrate the new chain.
+    #[tokio::test]
+    async fn shallow_reorg_of_migrated_tip_rolls_back_the_block_index() {
+        const MIGRATION_DEPTH: u64 = 1;
+        const BLOCK_TREE_DEPTH: u64 = 5;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+        // The block index roll back reads the storage modules; this node has none.
+        h.inner
+            .block_migration_service
+            .set_storage_modules_guard(StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![]))));
+        let _fork_choice_updates = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // genesis -> 1 -> ... -> 10 (canonical tip), then migrate the tip too.
+        let old_chain = h
+            .add_validated_chain(
+                &genesis,
+                &[
+                    5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800, 5_900, 6_000,
+                ],
+            )
+            .await;
+        let old_tip = &old_chain[9];
+        h.inner
+            .migrate_block(&Arc::new(old_tip.clone()))
+            .expect("migrate the tip");
+        assert_eq!(
+            h.inner.block_index_guard.read().latest_height(),
+            old_tip.height
+        );
+
+        // A heavier sibling of the tip orphans the migrated tip.
+        let fork_point = &old_chain[8];
+        let sibling = h.add_child_block(fork_point, 6_100, true);
+        h.inner
+            .on_block_validation_finished(sibling.block_hash, ValidationResult::Valid)
+            .await
+            .expect("the one-block reorg completes");
+        assert_eq!(h.tip(), sibling.block_hash);
+        assert_eq!(
+            h.indexed_block_hashes().last(),
+            Some(&fork_point.block_hash),
+            "the reorg rolled the block index back to the fork point"
+        );
+
+        // The next block migrates the sibling.
+        let next_tip = h.add_validated_chain(&sibling, &[6_200]).await;
+        assert_eq!(h.tip(), next_tip[0].block_hash);
+        assert_eq!(
+            h.indexed_block_hashes().last(),
+            Some(&sibling.block_hash),
+            "the block index ends at the sibling"
+        );
+    }
+
+    /// Another service asks for a fork-choice update instead of sending one. The block
+    /// tree service sends the markers of its current tree, stores the finalized block
+    /// before the send, and answers after Reth applied the update.
+    #[tokio::test]
+    async fn fork_choice_update_request_sends_the_current_tree_markers() {
+        let mut h = DiscardHarness::new();
+        let fork_choice_updates = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+        h.add_validated_chain(&genesis, &[5_100, 5_200, 5_300, 5_400, 5_500])
+            .await;
+        let updates_before = fork_choice_updates.lock().expect("recorder").len();
+
+        let (response, applied) = oneshot::channel();
+        h.inner
+            .handle_message(
+                BlockTreeServiceMessage::ForkChoiceUpdate { response },
+                tracing::Span::current(),
+            )
+            .await
+            .expect("the fork-choice update request is handled");
+        applied
+            .await
+            .expect("the requester gets an answer after Reth applied the update");
+
+        let updates = fork_choice_updates.lock().expect("recorder").clone();
+        assert_eq!(updates.len(), updates_before + 1, "one update is sent");
+        let sent = updates.last().expect("the requested update");
+        let stored_finalized = h
+            .inner
+            .db
+            .view_eyre(irys_database::finalized_block)
+            .expect("read the finalized block record")
+            .expect("a finalized block record");
+        assert_eq!(
+            stored_finalized.block_hash, sent.finalized_hash,
+            "the finalized block is stored before the update is sent"
+        );
+        h.assert_last_fork_choice_follows_tip(&fork_choice_updates);
+    }
+
+    /// The node stops after Reth accepts a fork-choice update and before migration
+    /// moves the block index forward. The tip moved `tip_jump` blocks in that update.
+    /// After the restart, the finalized block that Reth accepted must stay final:
+    /// 1. no fork can replace it, because its parent is not in the restored block tree;
+    /// 2. the finalized height sent to Reth does not go down.
+    #[rstest]
+    #[case::tip_jump_one(1)]
+    #[case::tip_jump_two(2)]
+    #[tokio::test]
+    async fn finalized_block_stays_final_after_stop_between_fcu_and_migration(
+        #[case] tip_jump: u64,
+    ) {
+        use irys_domain::forkchoice_markers::{restore_cache_floor, stored_finalized_height};
+        use irys_domain::{CommitmentSnapshot, EmaSnapshot, EpochSnapshot};
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+
+        const MIGRATION_DEPTH: u64 = 1;
+        const BLOCK_TREE_DEPTH: u64 = 4;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+
+        let (accepted_updates, stop_before_ack) = h.answer_fork_choice_updates_until_stopped();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // genesis -> 1 -> ... -> 8 (canonical tip). The block index holds 0..=7.
+        let old_chain = h
+            .add_validated_chain(
+                &genesis,
+                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
+            )
+            .await;
+        let indexed_height_before_stop = h.inner.block_index_guard.read().latest_height();
+        assert_eq!(indexed_height_before_stop, 7);
+
+        // A fork from block 7, `tip_jump + 1` blocks long. Each fork block is lighter
+        // than the old tip except the last one, so the tip moves `tip_jump` heights
+        // in one fork-choice update.
+        let fork_point = &old_chain[6];
+        let fork = h
+            .add_validated_chain(fork_point, &vec![5_750; tip_jump as usize])
+            .await;
+        let new_tip = h.add_child_block(fork.last().expect("fork block"), 5_900, true);
+        stop_before_ack.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = h
+            .inner
+            .on_block_validation_finished(new_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect_err("the service returns when the fork-choice ack does not come");
+        assert!(
+            err.to_string().contains("FCU ack"),
+            "the service stops at the fork-choice ack; got: {err}"
+        );
+        assert_eq!(h.tip(), new_tip.block_hash, "the tip moved before the stop");
+        assert_eq!(
+            h.inner.block_index_guard.read().latest_height(),
+            indexed_height_before_stop,
+            "migration did not run, so the block index did not move"
+        );
+
+        let accepted_finalized_hash = accepted_updates
+            .lock()
+            .expect("accepted updates")
+            .last()
+            .expect("Reth accepted the last fork-choice update")
+            .finalized_hash;
+        let header_from_db = |hash: BlockHash| {
+            h.inner
+                .db
+                .view_eyre(|tx| irys_database::block_header_by_hash(tx, &hash, true))
+                .expect("DB read")
+                .expect("header in DB")
+        };
+        let accepted_finalized = header_from_db(accepted_finalized_hash);
+
+        // Restart: the fork-choice markers and the block tree come from the block index.
+        let restart_markers = ForkChoiceMarkers::from_index(
+            h.inner.block_index_guard.read(),
+            &h.inner.db,
+            MIGRATION_DEPTH as usize,
+            BLOCK_TREE_DEPTH as usize,
+        )
+        .expect("fork-choice markers from the block index");
+        // `BlockTree::restore_from_db` roots the restored tree at this height and adds
+        // each indexed block above it.
+        let restored_tree_floor = restore_cache_floor(
+            indexed_height_before_stop,
+            BLOCK_TREE_DEPTH,
+            MIGRATION_DEPTH,
+            stored_finalized_height(&h.inner.db).expect("stored finalized height"),
+        );
+        let indexed_header = |height: u64| {
+            let indexed_hash = h
+                .inner
+                .block_index_guard
+                .read()
+                .get_item(height)
+                .expect("block index item")
+                .block_hash;
+            header_from_db(indexed_hash)
+        };
+        let mut restored_tree = BlockTree::new(
+            &indexed_header(restored_tree_floor),
+            h.inner.config.consensus.clone(),
+        );
+        let add_to_restored_tree = |tree: &mut BlockTree, header: &IrysBlockHeader| {
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(header.clone()),
+                BlockTransactions::default(),
+            ));
+            tree.add_block(
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                EmaSnapshot::genesis(sealed.header()),
+            )
+        };
+        for height in restored_tree_floor + 1..=indexed_height_before_stop {
+            add_to_restored_tree(&mut restored_tree, &indexed_header(height))
+                .expect("add indexed block to restored tree");
+        }
+
+        // A heavier sibling of the finalized block that Reth accepted.
+        let mut finalized_sibling = IrysBlockHeader::new_mock_header();
+        finalized_sibling.height = accepted_finalized.height;
+        finalized_sibling.previous_block_hash = accepted_finalized.previous_block_hash;
+        finalized_sibling.cumulative_diff = irys_types::U256::from(10_000);
+        finalized_sibling.test_sign();
+
+        tracing::info!(
+            tip_jump,
+            accepted_finalized_height = accepted_finalized.height,
+            restart_finalized_height = restart_markers.prune_block.height,
+            restored_tree_floor,
+            "state after restart"
+        );
+        assert!(
+            add_to_restored_tree(&mut restored_tree, &finalized_sibling).is_err(),
+            "a fork must not replace finalized block {} that Reth accepted; restored tree \
+             floor {restored_tree_floor} holds its parent",
+            accepted_finalized.height,
+        );
+        assert!(
+            restart_markers.prune_block.height >= accepted_finalized.height,
+            "finalized height went down across the restart: Reth accepted {}, restart sends {}",
+            accepted_finalized.height,
+            restart_markers.prune_block.height,
+        );
+    }
+
+    /// A tip jump of `block_tree_depth` heights while migration lags must pass
+    /// preflight when the widened `prune_depth` retains `fork_height` and all
+    /// unmigrated blocks above the block index tip.
+    #[tokio::test]
+    async fn tip_jump_of_block_tree_depth_succeeds_when_migration_lags() {
+        const MIGRATION_DEPTH: u64 = 2;
+        const BLOCK_TREE_DEPTH: u64 = 4;
+        let mut h = DiscardHarness::new_with_config(|c| {
+            let consensus = c.consensus.get_mut();
+            consensus.block_migration_depth = MIGRATION_DEPTH as u32;
+            consensus.block_tree_depth = BLOCK_TREE_DEPTH;
+        });
+
+        let _updates = h.answer_fork_choice_updates();
+        h.index_genesis();
+        let genesis = h.genesis();
+
+        // Advance canonical tip to height 8; block index lags at height 6.
+        let chain = h
+            .add_validated_chain(
+                &genesis,
+                &[5_100, 5_200, 5_300, 5_400, 5_500, 5_600, 5_700, 5_800],
+            )
+            .await;
+        assert_eq!(h.inner.block_index_guard.read().latest_height(), 6);
+
+        // Extend canonical tip (height 8) by `BLOCK_TREE_DEPTH` (4) blocks in
+        // one tip move: heights 9, 10, 11 tie the old tip's difficulty, then
+        // height 12 breaks the tie. `prune_depth` widens to keep 7..=12, which
+        // retains fork_height (8) and every unmigrated block (7..=10).
+        let stalled = h
+            .add_validated_chain(chain.last().expect("height 8"), &[5_800, 5_800, 5_800])
+            .await;
+        assert_eq!(h.tip(), chain.last().expect("height 8").block_hash);
+
+        let jump_tip = h.add_child_block(stalled.last().expect("height 11"), 5_900, true);
+        h.inner
+            .on_block_validation_finished(jump_tip.block_hash, ValidationResult::Valid)
+            .await
+            .expect("widened prune_depth retains fork_height and unmigrated blocks");
+
+        assert_eq!(h.tip(), jump_tip.block_hash);
+        assert_eq!(
+            h.inner.block_index_guard.read().latest_height(),
+            10,
+            "all unmigrated blocks up to new_tip - migration_depth migrated cleanly"
         );
     }
 

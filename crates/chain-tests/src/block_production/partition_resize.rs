@@ -94,10 +94,8 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     irys_actors::block_validation::recall_recall_range_is_valid(
         &activation,
         parent.geometry(),
-        &node.node_ctx.vdf_steps_guard,
         &node.node_ctx.block_tree_guard,
         &node.node_ctx.db,
-        false,
     )
     .await?;
     let child = node.mine_block().await?;
@@ -650,7 +648,7 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
 /// producer leaves them out (validators reject a block carrying them), so E
 /// always has empty ledgers and its first child includes the backlog.
 #[test_log::test(tokio::test)]
-async fn heavy_partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()> {
+async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
     c.num_chunks_in_partition = 20;

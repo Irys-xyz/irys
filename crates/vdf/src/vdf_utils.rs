@@ -5,6 +5,7 @@ use irys_types::block_production::Seed;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
@@ -15,14 +16,17 @@ use tokio::time::{Duration, timeout};
 pub const VDF_FAST_FORWARD_CHANNEL_CAPACITY: usize = 4_096;
 
 /// Shared re-anchor generation + buffer-suspect flag (FF senders, `run_vdf`,
-/// block-tree gate, recall-range validation). Generation bumps on applied heal;
-/// suspect is set while a heal is pending/running. Also records whether
+/// block-tree gate, validation watchdog). Generation bumps on applied heal;
+/// suspect is set while a heal is pending/running; `recompute_in_progress` is
+/// set while `run_vdf` rewrites its tail in place. Also records whether
 /// `run_vdf` stopped because the node is shutting down.
 #[derive(Debug, Clone)]
 pub struct ReanchorSignals {
     generation: Arc<AtomicU64>,
     buffer_suspect: Arc<AtomicBool>,
+    recompute_in_progress: Arc<AtomicBool>,
     stopped_for_shutdown: Arc<AtomicBool>,
+    suspect_notify: Arc<Notify>,
 }
 
 impl ReanchorSignals {
@@ -30,7 +34,9 @@ impl ReanchorSignals {
         Self {
             generation: Arc::new(AtomicU64::new(0)),
             buffer_suspect: Arc::new(AtomicBool::new(false)),
+            recompute_in_progress: Arc::new(AtomicBool::new(false)),
             stopped_for_shutdown: Arc::new(AtomicBool::new(false)),
+            suspect_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -51,23 +57,57 @@ impl ReanchorSignals {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// After `reanchor_seeds`: bump generation and clear suspect (`run_vdf` only).
+    /// After `reanchor_seeds_to`: bump generation and clear suspect (`run_vdf` only).
     pub(crate) fn record_heal_applied(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.buffer_suspect.store(false, Ordering::Release);
+        self.suspect_notify.notify_waiters();
         crate::metrics::record_buffer_suspect(false);
         crate::metrics::record_reanchor_healed();
     }
 
-    /// Mark buffer untrusted (gate before queue; `run_vdf` on consume). Release.
+    /// Mark buffer untrusted (gate before queue; `run_vdf` on consume or mismatch). Release.
     pub fn mark_buffer_suspect(&self) {
         self.buffer_suspect.store(true, Ordering::Release);
+        self.suspect_notify.notify_waiters();
         crate::metrics::record_buffer_suspect(true);
     }
 
     /// True while a re-anchor is pending/running — do not trust the seed buffer.
     pub fn is_buffer_suspect(&self) -> bool {
         self.buffer_suspect.load(Ordering::Acquire)
+    }
+
+    /// Mark whether `run_vdf` is actively rewriting/recomputing its tail.
+    pub(crate) fn set_recompute_in_progress(&self, in_progress: bool) {
+        self.recompute_in_progress
+            .store(in_progress, Ordering::Release);
+        if !in_progress {
+            self.suspect_notify.notify_waiters();
+        }
+    }
+
+    /// True while `run_vdf` is recomputing its tail (treated as active progress, not a stall).
+    pub fn is_recompute_in_progress(&self) -> bool {
+        self.recompute_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Waits until suspect (and not already recomputing) under a generation != `handled_generation`.
+    pub async fn wait_for_suspect(&self, handled_generation: Option<u64>) -> u64 {
+        loop {
+            let notified = self.suspect_notify.notified();
+            tokio::pin!(notified);
+            // Register BEFORE checking atomics so `notify_waiters()` cannot be lost.
+            notified.as_mut().enable();
+            let generation = self.generation();
+            if self.is_buffer_suspect()
+                && !self.is_recompute_in_progress()
+                && handled_generation != Some(generation)
+            {
+                return generation;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -104,17 +144,24 @@ pub struct VdfFastForwardSender {
 }
 
 impl VdfFastForwardSender {
-    /// Capture before validation; pass into [`Self::send_validated_batch`].
+    /// Capture before validation; pass into [`Self::send_batch`].
     pub fn current_generation(&self) -> u64 {
         self.signals.generation()
     }
 
-    /// Replay a pre-validated step batch, stamped with `captured_generation`.
+    /// Replay a contiguous step batch into `run_vdf`, stamped with `captured_generation`,
+    /// `prev_step` (raw predecessor of `start_step_number`), optional boundary `(seed, rf)`,
+    /// and `verified` (`false` for trusted-sync imports so full validation recomputes them).
     /// Fails with [`VdfReanchorGenerationChanged`] if a heal applied since capture.
-    pub async fn send_validated_batch(
+    #[expect(clippy::too_many_arguments, reason = "fast-forward batch inputs")]
+    #[tracing::instrument(level = "trace", skip_all, err)]
+    pub async fn send_batch(
         &self,
         start_step_number: u64,
+        prev_step: H256,
         steps: &[H256],
+        boundary_reset: Option<(H256, u64)>,
+        verified: bool,
         send_timeout: Duration,
         captured_generation: u64,
     ) -> eyre::Result<()> {
@@ -126,15 +173,48 @@ impl VdfFastForwardSender {
             }
             .into());
         }
-        fast_forward_validated_steps(
-            start_step_number,
-            steps,
-            &self.sender,
-            &self.signals,
-            captured_generation,
-            send_timeout,
-        )
-        .await
+        for (i, hash) in steps.iter().enumerate() {
+            let expected_prev = if i == 0 { prev_step } else { steps[i - 1] };
+            let step_num = start_step_number + i as u64;
+            let reset_seed = boundary_reset.and_then(|(seed, rf)| {
+                (rf > 0 && step_num > 1 && (step_num - 1).is_multiple_of(rf)).then_some(seed)
+            });
+            match timeout(
+                send_timeout,
+                self.sender.send(Traced::new(VdfStep {
+                    step: *hash,
+                    global_step_number: step_num,
+                    prev_step: expected_prev,
+                    reset_seed,
+                    verified,
+                    generation: captured_generation,
+                })),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    // Graceful shutdown exits `run_vdf` before validation drains: requeue.
+                    // Otherwise `run_vdf` died (poisoned lock): panic so supervisor restarts
+                    // rather than mislabeling blocks (see vdf-validation-stall-detection.md).
+                    if self.signals.is_stopped_for_shutdown() {
+                        return Err(VdfFastForwardStopped { step: step_num }.into());
+                    }
+                    panic!(
+                        "VDF fast-forward channel closed (receiver dropped) while sending step {step_num}; \
+                         run_vdf has exited"
+                    );
+                }
+                Err(_) => {
+                    // Full bounded channel for `send_timeout` means `run_vdf` is dead or deadlocked;
+                    // panic to preserve never-mislabel (see vdf-validation-stall-detection.md).
+                    panic!(
+                        "VDF fast-forward channel remained full for {send_timeout:?} while sending step {step_num}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -156,7 +236,9 @@ pub fn fast_forward_channel() -> (
     )
 }
 
-/// Heal the seed buffer to canonical without moving the step counter.
+/// Heal the seed buffer to canonical while preserving step-counter monotonicity
+/// (retaining a live tail when `live_step > c_step`, or advancing to `c_step`
+/// when `c_step > live_step`).
 #[derive(Debug, Clone)]
 pub struct ReanchorRequest {
     /// Canonical seeds for `[c_step - len + 1, c_step]`, oldest first.
@@ -167,6 +249,24 @@ pub struct ReanchorRequest {
     pub seed: H256,
     /// `next_seed` for the first boundary strictly after `c_step`.
     pub next_seed: H256,
+}
+
+/// Reset seed a child of tip `(c_step, tip_seed, tip_next_seed)` folds at
+/// `boundary >= c_step` when reaching `live_step` (mirrors `VDFLimiterInfo::calculate_seeds`).
+#[must_use]
+pub fn tip_child_reset_seed(
+    c_step: u64,
+    tip_seed: H256,
+    tip_next_seed: H256,
+    boundary: u64,
+    live_step: u64,
+    reset_frequency: u64,
+) -> H256 {
+    if boundary > c_step || live_step >= c_step.saturating_add(reset_frequency) {
+        tip_next_seed
+    } else {
+        tip_seed
+    }
 }
 
 /// First reset boundary where forks splitting at `lca_step` can fold different seeds.
@@ -207,271 +307,213 @@ pub fn reanchor_channel() -> (VdfReanchorSender, ReanchorReceiver) {
     (VdfReanchorSender(tx), rx)
 }
 
-/// Replay a contiguous validated prefix of VDF steps into local state.
-#[tracing::instrument(level = "trace", skip_all, err)]
-pub(crate) async fn fast_forward_validated_steps(
-    start_step_number: u64,
-    steps: &[H256],
-    vdf_fast_forward_sender: &Sender<Traced<VdfStep>>,
-    signals: &ReanchorSignals,
-    generation: u64,
-    send_timeout: Duration,
-) -> eyre::Result<()> {
-    let end_step_number = start_step_number + steps.len().saturating_sub(1) as u64;
-    tracing::trace!(
-        "VDF FF: validated batch step range: {}-{}",
-        start_step_number,
-        end_step_number
-    );
-    for (i, hash) in steps.iter().enumerate() {
-        match timeout(
-            send_timeout,
-            vdf_fast_forward_sender.send(Traced::new(VdfStep {
-                step: *hash,
-                global_step_number: start_step_number + i as u64,
-                generation,
-            })),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                // `run_vdf` exits on the shutdown token before the lifecycle stops
-                // block intake, so validation can still be draining when the
-                // receiver goes. That exit is requested, not a fault: requeue the
-                // batch instead of panicking an orderly shutdown.
-                if signals.is_stopped_for_shutdown() {
-                    return Err(VdfFastForwardStopped {
-                        step: start_step_number + i as u64,
-                    }
-                    .into());
-                }
-                // Otherwise the channel closed because `run_vdf` died
-                // (e.g., graceful exit on a poisoned VDF state lock; see
-                // crates/vdf/src/vdf.rs `run_vdf`). This is the same local-
-                // infrastructure failure class as the send-timeout arm below —
-                // the consumer is dead either way. Panic for the same reason: a
-                // dead VDF thread cannot validate any block, so surfacing this
-                // as an Err that the caller turns into Invalid would silently
-                // fork us off the network on a programmer-error condition. The
-                // global panic hook raises SIGINT and the 45 s shutdown watchdog
-                // forces process abort, letting the supervisor restart clean.
-                // See design/docs/vdf-validation-stall-detection.md.
-                panic!(
-                    "VDF fast-forward channel closed (receiver dropped) while sending step {}; \
-                     run_vdf has exited",
-                    start_step_number + i as u64
-                );
-            }
-            Err(_) => {
-                // Send timeout means the bounded vdf_fast_forward channel stayed full
-                // for `send_timeout` (the configured progress_timeout, default 15s).
-                // `run_vdf` fully drains this channel between every ~1s SHA step
-                // (see crates/vdf/src/vdf.rs:99), so a healthy consumer cannot fall
-                // this far behind — a trip here means run_vdf is dead (poisoned-lock
-                // exit) or deadlocked.
-                //
-                // Governing rule: never mislabel a block as Valid or Invalid. With
-                // run_vdf dead we can't validate any block, so surfacing this as an
-                // Err that the caller turns into Invalid would silently fork us off
-                // the network on a programmer-error condition. Panic instead — the
-                // global panic hook (setup_panic_hook) raises SIGINT and the 45s
-                // shutdown watchdog forces process abort, letting the supervisor
-                // restart the node clean. See design/docs/vdf-validation-stall-detection.md.
-                panic!(
-                    "VDF fast-forward channel remained full for {:?} while sending step {}",
-                    send_timeout,
-                    start_step_number + i as u64
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use irys_types::H256;
-    use rstest::rstest;
     use std::time::Duration;
 
-    /// Off-by-one pins for [`first_divergent_boundary`].
-    #[rstest]
-    #[case::lca_on_boundary(0, 5, 10)]
-    #[case::lca_just_after_boundary(6, 5, 15)]
-    #[case::lca_one_short_of_boundary(9, 5, 15)]
-    #[case::lca_exactly_on_second_boundary(10, 5, 20)]
-    #[case::reset_frequency_one(7, 1, 9)]
-    fn first_divergent_boundary_is_first_unshared_rotation(
-        #[case] lca_step: u64,
-        #[case] reset_frequency: u64,
-        #[case] expected: u64,
-    ) {
-        let boundary = first_divergent_boundary(lca_step, reset_frequency);
-        assert_eq!(boundary, expected);
-
-        // Its rotation block (boundary - reset_frequency) is strictly after the
-        // fork point: the forks fold different seeds here.
-        assert!(
-            boundary - reset_frequency > lca_step,
-            "the boundary's rotation block must be strictly after the LCA"
-        );
-        // The PREVIOUS boundary's rotation block (boundary - 2*reset_frequency) is
-        // at or before the fork point, so this really is the FIRST divergent one.
-        assert!(
-            boundary - 2 * reset_frequency <= lca_step,
-            "the previous boundary's rotation block must not be after the LCA"
-        );
-    }
-
     #[tokio::test]
-    async fn factory_delivers_validated_steps() {
-        let (sender, mut rx, signals) = fast_forward_channel();
-        // Advance past generation 0 so the stamp assertion below cannot pass
-        // vacuously on a default value.
-        signals.record_heal_applied();
-        signals.record_heal_applied();
-        let captured = sender.current_generation();
-        assert_eq!(captured, 2);
+    async fn vdf_utils_boundary_signals_and_channel_scenarios() {
+        // 1. first_divergent_boundary off-by-one invariants across boundary/non-boundary LCAs.
+        for (lca, rf, expected) in [(0, 5, 10), (6, 5, 15), (9, 5, 15), (10, 5, 20), (7, 1, 9)] {
+            let b = first_divergent_boundary(lca, rf);
+            assert_eq!(b, expected);
+            assert!(b - rf > lca && b - 2 * rf <= lca);
+        }
 
-        let steps = [H256::from_low_u64_be(1), H256::from_low_u64_be(2)];
-        sender
-            .send_validated_batch(10, &steps, Duration::from_secs(1), captured)
-            .await
-            .expect("validated batch should send");
-
-        let (first, _span) = rx.recv().await.expect("first step").into_parts();
-        assert_eq!(first.global_step_number, 10);
-        assert_eq!(first.step, steps[0]);
+        // 2. tip_child_reset_seed mirrors VDFLimiterInfo::calculate_seeds.
+        let (tip_seed, tip_next) = (H256::repeat_byte(0x11), H256::repeat_byte(0x22));
         assert_eq!(
-            first.generation, captured,
-            "steps carry the captured generation"
+            tip_child_reset_seed(8, tip_seed, tip_next, 10, 12, 5),
+            tip_next
         );
-        let (second, _span) = rx.recv().await.expect("second step").into_parts();
-        assert_eq!(second.global_step_number, 11);
-        assert_eq!(second.step, steps[1]);
         assert_eq!(
-            second.generation, captured,
-            "steps carry the captured generation"
+            tip_child_reset_seed(10, tip_seed, tip_next, 10, 14, 5),
+            tip_seed
         );
-    }
+        assert_eq!(
+            tip_child_reset_seed(10, tip_seed, tip_next, 10, 15, 5),
+            tip_next
+        );
 
-    /// A heal applied between generation capture and send must abort the batch
-    /// with the typed sentinel (routing to the requeue lane) and deliver
-    /// nothing — steps validated against the pre-heal buffer never replay.
-    #[tokio::test]
-    async fn send_rejects_batch_when_generation_changed_since_capture() {
-        let (sender, mut rx, signals) = fast_forward_channel();
-        let captured = sender.current_generation();
+        // 3. ReanchorSignals suspect flag, recompute suppression, and per-generation wakeups.
+        let sig = ReanchorSignals::new();
+        assert!(!sig.is_buffer_suspect());
+        sig.mark_buffer_suspect();
+        assert!(sig.is_buffer_suspect());
+        sig.record_heal_applied();
+        assert!(!sig.is_buffer_suspect());
+        assert_eq!(sig.generation(), 1);
 
-        // A re-anchor lands mid-validation.
-        signals.record_heal_applied();
-
-        let err = sender
-            .send_validated_batch(1, &[H256::zero()], Duration::from_secs(1), captured)
+        let sig = ReanchorSignals::new();
+        sig.set_recompute_in_progress(true);
+        sig.mark_buffer_suspect();
+        let w0 = tokio::spawn({
+            let s = sig.clone();
+            async move { s.wait_for_suspect(None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!w0.is_finished());
+        sig.set_recompute_in_progress(false);
+        let gen0 = tokio::time::timeout(Duration::from_secs(1), w0)
             .await
-            .expect_err("stale captured generation must be rejected");
-        let changed = err
-            .downcast_ref::<VdfReanchorGenerationChanged>()
-            .expect("typed sentinel must survive eyre boxing");
-        assert_eq!(changed.captured, captured);
-        assert_eq!(changed.current, captured + 1);
-        assert!(
-            rx.try_recv().is_err(),
-            "no step may be delivered from a rejected batch"
-        );
-    }
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen0, 0);
 
-    /// The gate marks the buffer suspect; only an applied heal clears it.
-    #[test]
-    fn suspect_flag_set_by_mark_cleared_by_heal() {
-        let signals = ReanchorSignals::new();
-        assert!(!signals.is_buffer_suspect());
-        signals.mark_buffer_suspect();
-        assert!(signals.is_buffer_suspect());
-        signals.record_heal_applied();
-        assert!(!signals.is_buffer_suspect());
-        assert_eq!(signals.generation(), 1);
-    }
+        let w1 = tokio::spawn({
+            let s = sig.clone();
+            async move { s.wait_for_suspect(Some(gen0)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!w1.is_finished());
+        sig.record_heal_applied();
+        sig.mark_buffer_suspect();
+        let gen1 = tokio::time::timeout(Duration::from_secs(1), w1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen1, 1);
 
-    /// Latest-value re-anchor channel: a newer request replaces an unconsumed
-    /// older one, so a burst of deep reorgs can never evict the freshest window.
-    #[test]
-    fn reanchor_channel_keeps_only_the_newest_request() {
+        // 4. Latest-value re-anchor watch channel coalesces to newest & detects dropped rx.
         let (tx, mut rx) = reanchor_channel();
-        let request_at = |c_step: u64| ReanchorRequest {
+        let req = |c_step: u64| ReanchorRequest {
             canonical_seeds: VecDeque::from(vec![Seed(H256::from_low_u64_be(c_step))]),
             c_step,
             seed: H256::zero(),
             next_seed: H256::zero(),
         };
-        assert!(tx.try_send(request_at(10)));
-        assert!(tx.try_send(request_at(20)));
-
-        let latest = rx
-            .borrow_and_update()
-            .clone()
-            .expect("a request must be present");
-        assert_eq!(latest.c_step, 20, "the newest request wins");
-        assert!(
-            !rx.has_changed().expect("sender alive"),
-            "borrow_and_update consumed the pending marker"
-        );
-
+        assert!(tx.try_send(req(10)));
+        assert!(tx.try_send(req(20)));
+        assert_eq!(rx.borrow_and_update().clone().unwrap().c_step, 20);
+        assert!(!rx.has_changed().unwrap());
         drop(rx);
-        assert!(
-            !tx.try_send(request_at(30)),
-            "send must report failure once the receiver is gone"
-        );
-    }
+        assert!(!tx.try_send(req(30)));
 
-    // A receiver dropped by a shutdown stop is expected while validation drains:
-    // it must surface as the typed requeue error, not a panic.
-    #[tokio::test]
-    async fn send_reports_shutdown_stop_when_receiver_dropped() {
+        // 5. Fast-forward channel: stamps generation & post-boundary reset_seed.
+        let (sender, mut rx, signals) = fast_forward_channel();
+        signals.record_heal_applied();
+        signals.record_heal_applied();
+        let captured = sender.current_generation();
+        assert_eq!(captured, 2);
+        let batch_prev = H256::from_low_u64_be(9);
+        let steps = [H256::from_low_u64_be(1), H256::from_low_u64_be(2)];
+        let block_seed = H256::repeat_byte(0xAA);
+        sender
+            .send_batch(
+                10,
+                batch_prev,
+                &steps,
+                Some((block_seed, 10)),
+                true,
+                Duration::from_secs(1),
+                captured,
+            )
+            .await
+            .unwrap();
+        let first = rx.recv().await.unwrap().into_parts().0;
+        assert_eq!(
+            (
+                first.global_step_number,
+                first.step,
+                first.prev_step,
+                first.reset_seed,
+                first.verified,
+                first.generation
+            ),
+            (10, steps[0], batch_prev, None, true, captured)
+        );
+        let second = rx.recv().await.unwrap().into_parts().0;
+        assert_eq!(
+            (
+                second.global_step_number,
+                second.step,
+                second.prev_step,
+                second.reset_seed,
+                second.verified,
+                second.generation
+            ),
+            (11, steps[1], steps[0], Some(block_seed), true, captured)
+        );
+
+        // 6. Stale generation aborts with VdfReanchorGenerationChanged and delivers nothing.
+        signals.record_heal_applied();
+        let err = sender
+            .send_batch(
+                1,
+                H256::zero(),
+                &[H256::zero()],
+                None,
+                true,
+                Duration::from_secs(1),
+                captured,
+            )
+            .await
+            .unwrap_err();
+        let changed = err.downcast_ref::<VdfReanchorGenerationChanged>().unwrap();
+        assert_eq!(
+            (changed.captured, changed.current),
+            (captured, captured + 1)
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 7. Dropped receiver after shutdown surfaces typed VdfFastForwardStopped (no panic).
         let (sender, rx, signals) = fast_forward_channel();
         signals.record_shutdown_stop();
         drop(rx);
         let captured = sender.current_generation();
-        let error = sender
-            .send_validated_batch(7, &[H256::zero()], Duration::from_millis(50), captured)
+        let err = sender
+            .send_batch(
+                7,
+                H256::zero(),
+                &[H256::zero()],
+                None,
+                true,
+                Duration::from_millis(50),
+                captured,
+            )
             .await
-            .expect_err("a shutdown stop must fail the send");
-        let stopped = error
-            .downcast_ref::<VdfFastForwardStopped>()
-            .expect("shutdown stop must be the typed requeue error");
-        assert_eq!(stopped.step, 7);
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<VdfFastForwardStopped>().unwrap().step, 7);
     }
 
-    // Fail-stop: a dead receiver (run_vdf exited) must panic, never return an Err
-    // that could let validation mislabel a block. Verified through the factory +
-    // newtype.
+    // Fail-stop: dead receiver or full-channel timeout must panic, never mislabel a block.
     #[tokio::test]
     #[should_panic(expected = "channel closed")]
     async fn send_panics_when_receiver_dropped() {
-        let (sender, rx, _signals) = fast_forward_channel();
+        let (sender, rx, _) = fast_forward_channel();
         drop(rx);
-        let captured = sender.current_generation();
-        sender
-            .send_validated_batch(1, &[H256::zero()], Duration::from_millis(50), captured)
-            .await
-            .expect("must panic before returning");
+        let g = sender.current_generation();
+        let _ = sender
+            .send_batch(
+                1,
+                H256::zero(),
+                &[H256::zero()],
+                None,
+                true,
+                Duration::from_millis(50),
+                g,
+            )
+            .await;
     }
 
-    // Fail-stop on send-timeout. Filling past capacity also proves the channel is
-    // bounded at VDF_FAST_FORWARD_CHANNEL_CAPACITY (an unbounded channel would
-    // never time out). `_rx` is held (not dropped) so this is the timeout arm, not
-    // the closed arm.
     #[tokio::test]
     #[should_panic(expected = "remained full")]
     async fn send_panics_on_timeout_when_channel_full() {
-        let (sender, _rx, _signals) = fast_forward_channel();
+        let (sender, _rx, _) = fast_forward_channel();
         let steps = vec![H256::zero(); VDF_FAST_FORWARD_CHANNEL_CAPACITY + 1];
-        let captured = sender.current_generation();
-        sender
-            .send_validated_batch(1, &steps, Duration::from_millis(50), captured)
-            .await
-            .expect("must panic before returning");
+        let g = sender.current_generation();
+        let _ = sender
+            .send_batch(
+                1,
+                H256::zero(),
+                &steps,
+                None,
+                true,
+                Duration::from_millis(50),
+                g,
+            )
+            .await;
     }
 }
