@@ -8,7 +8,7 @@ use eyre::WrapErr as _;
 use irys_database::DatabaseProvider;
 use irys_domain::{ChunkType, RecallChunks, StorageModule};
 use irys_efficient_sampling::Ranges;
-use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_place};
+use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
 use irys_storage::ii;
 use irys_types::partition_resize::PartitionGeometry;
 use irys_types::{
@@ -70,6 +70,80 @@ pub struct PartitionMiningServiceInner {
     /// open the index.
     #[cfg(test)]
     data_path_lookups: std::sync::atomic::AtomicU64,
+    /// Stops once, after a winning hash and before `SolutionContext`.
+    /// A test can change the placement in that gap. `Arc` so the test
+    /// thread can release the wait while `mine` holds `&mut self`.
+    #[cfg(test)]
+    solution_pause: Arc<SolutionPauseGate>,
+}
+
+/// One-shot barrier on the winning-hash path. The mining thread waits.
+/// The test thread resets the module, then releases.
+#[cfg(test)]
+#[derive(Debug)]
+struct SolutionPauseGate {
+    state: std::sync::Mutex<SolutionPauseState>,
+    arrived: std::sync::Condvar,
+    release: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct SolutionPauseState {
+    armed: bool,
+    arrived: bool,
+    release: bool,
+}
+
+#[cfg(test)]
+impl SolutionPauseGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SolutionPauseState {
+                armed: false,
+                arrived: false,
+                release: false,
+            }),
+            arrived: std::sync::Condvar::new(),
+            release: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.armed = true;
+        state.arrived = false;
+        state.release = false;
+    }
+
+    fn wait_arrived(&self, timeout: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .arrived
+            .wait_timeout_while(state, timeout, |state| !state.arrived)
+            .unwrap();
+        state.arrived
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.release = true;
+        self.release.notify_all();
+    }
+
+    /// Returns at once when no test armed the barrier.
+    fn wait_if_armed(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.arrived = true;
+        self.arrived.notify_all();
+        while !state.release {
+            state = self.release.wait(state).unwrap();
+        }
+    }
 }
 
 /// What the derive job must compare against the rebuilt path.
@@ -204,6 +278,8 @@ impl PartitionMiningServiceInner {
             tx_path_pool: tx_path_pool.map(TxPathPool),
             #[cfg(test)]
             data_path_lookups: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            solution_pause: Arc::new(SolutionPauseGate::new()),
         }
     }
 
@@ -367,8 +443,11 @@ impl PartitionMiningServiceInner {
         if self.resize.is_some_and(|r| vdf_step < r.sampling_origin) {
             return Ok(None);
         }
-        let partition_hash = match self.storage_module.partition_hash() {
-            Some(p) => p,
+        // Captured before the recall read. The solution names this hash.
+        // A later read of the assignment can be a different placement.
+        let token = self.storage_module.placement_token();
+        let partition_hash = match token.assignment.map(|assignment| assignment.partition_hash) {
+            Some(hash) => hash,
             None => {
                 warn!("No partition assigned!");
                 return Ok(None);
@@ -445,9 +524,24 @@ impl PartitionMiningServiceInner {
                 (TxPathSource::Stored(None), None)
             };
 
+            // After the recall bytes are copied and a hash has won. A test
+            // resets the module here. The solution is not built yet.
+            #[cfg(test)]
+            self.solution_pause.wait_if_armed();
+            // One check per winning hash, not per chunk. The copied bytes
+            // belong to `token`. A change, including a round trip, makes
+            // this hash a placement the module no longer holds.
+            if !self.storage_module.placement_unchanged(&token) {
+                debug!(
+                    storage_module.id = self.storage_module.id,
+                    "dropped a mining solution; the placement changed"
+                );
+                return Ok(None);
+            }
+
             let ledger_offset = ledger_chunk_offset(
-                self.storage_module
-                    .partition_assignment()
+                token
+                    .assignment
                     .and_then(|assignment| assignment.slot_index),
                 self.geometry.partition_chunks,
                 *partition_chunk_offset,
@@ -733,15 +827,19 @@ impl PartitionMiningServiceInner {
         let end = leaf.offset();
         let rem = end % chunk_size;
         let span = if rem == 0 { chunk_size } else { rem };
-        let Some(partition_hash) = self.storage_module.partition_hash() else {
+        // Hash and packing are one assignment. Two reads can pair a new
+        // hash with the packing of the assignment that was just replaced.
+        let Some(assignment) = self.storage_module.partition_assignment() else {
             return false;
         };
+        let partition_hash = assignment.partition_hash;
+        let packing = assignment.packing;
         let mut entropy = Vec::with_capacity(chunk_size);
-        compute_entropy_chunk(
+        compute_entropy(
+            packing,
             self.config.node_config.miner_address(),
             u64::from(offset.0),
-            partition_hash.0,
-            self.config.consensus.entropy_packing_iterations,
+            partition_hash,
             chunk_size,
             &mut entropy,
             self.config.consensus.chain_id,
@@ -1166,6 +1264,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 10), "hdd0".into())],
         };
@@ -1384,6 +1483,62 @@ mod tests {
         );
     }
 
+    /// The recall bytes are already copied. A reset before the solution is
+    /// built must not submit that hash: validation would reject it, and the
+    /// hash names a placement the module no longer holds.
+    ///
+    /// The helper reports that the miner reached the pause and that `reset`
+    /// returned `Ok`. A `None` solution alone does not prove the reset ran.
+    #[test]
+    fn a_reset_between_the_recall_read_and_the_solution_drops_it() -> eyre::Result<()> {
+        let (_tmp, config, storage_module, partition_hash, vdf_state) = open_recall_miner(10);
+        let chunk = vec![0_u8; config.consensus.chunk_size as usize];
+        for offset in 1..10_u32 {
+            storage_module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                chunk.clone(),
+                ChunkType::Entropy,
+            );
+        }
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync entropy writes");
+
+        let mut inner = recall_inner(&config, Arc::clone(&storage_module), vdf_state);
+        inner.solution_pause.arm();
+        let pause = Arc::clone(&inner.solution_pause);
+        let (solution, arrived, reset_result) = std::thread::scope(|scope| {
+            let pause = Arc::clone(&pause);
+            let storage_module = Arc::clone(&storage_module);
+            let helper = scope.spawn(move || {
+                let arrived = pause.wait_arrived(std::time::Duration::from_secs(5));
+                // The recall read may still hold the locks `reset` takes.
+                // Call reset only after the miner is inside the pause.
+                let reset_result = arrived.then(|| storage_module.reset());
+                // A failed reset must not leave the miner blocked on the pause.
+                pause.release();
+                (arrived, reset_result)
+            });
+            let solution = inner.test_mine_partition_with_seed(
+                H256::repeat_byte(0x11),
+                1,
+                &H256List::default(),
+            );
+            let (arrived, reset_result) = helper.join().expect("reset helper thread");
+            (solution, arrived, reset_result)
+        });
+        eyre::ensure!(arrived, "the miner returned before the solution pause");
+        reset_result
+            .ok_or_else(|| eyre::eyre!("the reset did not run"))?
+            .wrap_err("reset during the solution pause")?;
+        eyre::ensure!(
+            solution.is_none(),
+            "a reset between the recall read and the solution returned partition {} in {solution:?}",
+            partition_hash
+        );
+        Ok(())
+    }
+
     const DATA_CHUNKS: u64 = 4;
 
     /// One recall range covering the whole partition, so step 1 needs no VDF
@@ -1454,6 +1609,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, chunks), "hdd0".into())],
         };
@@ -1708,19 +1864,20 @@ mod tests {
     #[test]
     fn handle_seeds_refreshes_fission_geometry_before_resolving_range() {
         let tmp_dir = TempDirBuilder::new().prefix("fission_seed_refresh").build();
-        let fission = irys_types::hardfork_config::Fission {
-            activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
-            partition_chunks: 8,
-            recall_chunks: 2,
-            target_ingress_bytes_per_second: 32,
-            minimum_partition_ids: 0,
-        };
         let mut node_config = NodeConfig::testing();
         node_config.base_directory = tmp_dir.path().to_path_buf();
         let c = node_config.consensus.get_mut();
         c.chunk_size = 32;
         c.num_chunks_in_partition = 20;
         c.num_chunks_in_recall_range = 4; // 5 legacy ranges vs 4 resized ranges
+        let fission = irys_types::hardfork_config::Fission {
+            activation_timestamp: irys_types::UnixTimestamp::from_secs(0),
+            partition_chunks: 8,
+            recall_chunks: 2,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
+        };
         c.hardforks.fission = Some(fission);
         let config = Config::new_with_random_peer_id(node_config);
         let partition_hash = H256::repeat_byte(0x33);
@@ -1731,6 +1888,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ie!(0, 20), "hdd0".into())],
         };
@@ -1941,6 +2099,150 @@ mod tests {
         assert!(
             inner.data_path_binds_chunk(offset, &past_span, &data_path),
             "a byte past the short span is not part of the leaf"
+        );
+    }
+
+    /// Recall binding uses the assignment's iterations. Bytes packed at the
+    /// consensus iteration count are a different entropy and do not bind.
+    #[test]
+    fn data_path_binds_chunk_uses_assignment_packing() {
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("assignment_packing_bind")
+            .build();
+        let chunks = 1_u64;
+        let chunk_size = 32_usize;
+        let node_config = NodeConfig {
+            consensus: ConsensusOptions::Custom(ConsensusConfig {
+                chunk_size: chunk_size as u64,
+                num_chunks_in_partition: chunks,
+                num_chunks_in_recall_range: chunks,
+                entropy_packing_iterations: 2,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let assignment_packing =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
+        assert_ne!(
+            assignment_packing,
+            irys_types::partition_packing::PartitionPacking::legacy(&config.consensus)
+        );
+        let partition_hash = H256::repeat_byte(0x11);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                packing: assignment_packing,
+            }),
+            submodules: vec![(partition_chunk_offset_ie!(0, chunks), "hdd0".into())],
+        };
+        let storage_module =
+            Arc::new(StorageModule::new(&info, &config).expect("test storage module"));
+        let mut entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            assignment_packing,
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            chunk_size,
+            &mut entropy,
+            config.consensus.chain_id,
+        );
+        assert!(storage_module.write_chunk(
+            PartitionChunkOffset::from(0),
+            entropy,
+            ChunkType::Entropy,
+        ));
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync entropy");
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .sign_transaction(
+                signer
+                    .create_transaction(vec![0x5A_u8; chunk_size], H256::zero())
+                    .expect("transaction"),
+            )
+            .expect("signed transaction");
+        let unpacked = tx.data_chunks().expect("data chunks");
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        storage_module
+            .index_transaction_data_in(
+                &tx.header,
+                &proofs[0].proof,
+                LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+                1,
+                Some(DataLedger::Submit),
+                Some(0),
+            )
+            .expect("index transaction");
+        storage_module
+            .write_data_chunk(&unpacked[0])
+            .expect("write data chunk");
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync data");
+
+        let vdf_state = Arc::new(RwLock::new(VdfState::new(
+            8,
+            0,
+            Arc::new(AtomicBool::new(false)),
+        )));
+        let (service_senders, _receivers) = ServiceSenders::new();
+        let inner = PartitionMiningServiceInner::new(
+            &config,
+            service_senders,
+            Arc::clone(&storage_module),
+            false,
+            VdfStateReadonly::new(vdf_state),
+            U256::zero(),
+            None,
+            None,
+        );
+        let offset = PartitionChunkOffset::from(0);
+        let read = storage_module
+            .read_chunks(partition_chunk_offset_ie!(0, 1))
+            .expect("read packed chunk");
+        let (chunk_bytes, _) = read.get(&offset).expect("offset 0");
+        let (_, data_path) = storage_module
+            .read_tx_data_path(LedgerChunkOffset::from(0))
+            .expect("path read");
+        let data_path = data_path.expect("data path");
+        assert!(
+            inner.data_path_binds_chunk(offset, chunk_bytes, &data_path),
+            "bytes packed at the assignment's iterations must bind"
+        );
+
+        let mut config_entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 2 },
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            chunk_size,
+            &mut config_entropy,
+            config.consensus.chain_id,
+        );
+        let packed_at_config =
+            irys_packing::packing_xor_vec_u8(config_entropy, &unpacked[0].bytes.0)
+                .expect("pack at the config iteration count");
+        assert!(storage_module.write_chunk(offset, packed_at_config.clone(), ChunkType::Data,));
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync config-packed bytes");
+        assert!(
+            !inner.data_path_binds_chunk(offset, &packed_at_config, &data_path),
+            "bytes packed at the consensus iteration count must not bind"
         );
     }
 
@@ -2426,6 +2728,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, CHUNKS),

@@ -329,6 +329,8 @@ async fn prevalidate(
 #[test_log::test(tokio::test)]
 async fn poa_ownership_and_epoch_lifecycle() -> eyre::Result<()> {
     let config = start_config(4);
+    let packing =
+        irys_types::partition_packing::PartitionPacking::legacy(&config.consensus_config());
     let unstaked = config.new_random_signer();
     let genesis_miner = config.miner_address();
     let signer = config.signer();
@@ -490,6 +492,7 @@ async fn poa_ownership_and_epoch_lifecycle() -> eyre::Result<()> {
                 miner_address: unstaked.address(),
                 ledger_id: None,
                 slot_index: None,
+                packing,
             },
         );
         let result = prevalidate(&node, &block, &parent, Arc::new(assigned), &parent_ema).await;

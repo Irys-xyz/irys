@@ -2604,7 +2604,7 @@ impl ChunkOrchestrator {
         peer_addr: IrysAddress,
         failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind,
     ) -> eyre::Result<()> {
-        self.fail_requested(chunk_offset, peer_addr, failure_kind, false)
+        self.fail_requested(chunk_offset, peer_addr, Some(failure_kind), false)
     }
 
     /// Ingress or local validation rejected a body that `peer_addr` already
@@ -2623,17 +2623,34 @@ impl ChunkOrchestrator {
         self.fail_requested(
             chunk_offset,
             peer_addr,
-            crate::chunk_fetcher::ChunkFetchFailureKind::InvalidResponse,
+            Some(crate::chunk_fetcher::ChunkFetchFailureKind::InvalidResponse),
             true,
         )
     }
 
+    /// A body that `peer_addr` delivered cannot be judged yet: while the node
+    /// syncs, its epoch state can lag the peer's. Retry the offset from
+    /// another peer, and back off when every peer is excluded. The peer's
+    /// health does not change.
+    #[tracing::instrument(level = "trace", skip_all, fields(
+        chunk.offset = %chunk_offset,
+        peer.address = %peer_addr
+    ))]
+    pub fn on_ingressed_chunk_unconfirmed(
+        &mut self,
+        chunk_offset: PartitionChunkOffset,
+        peer_addr: IrysAddress,
+    ) -> eyre::Result<()> {
+        self.fail_requested(chunk_offset, peer_addr, None, true)
+    }
+
     /// `slot_released` is true when the body arrived and its slot was freed.
+    /// With no `failure_kind`, the peer's health is not recorded.
     fn fail_requested(
         &mut self,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
-        failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind,
+        failure_kind: Option<crate::chunk_fetcher::ChunkFetchFailureKind>,
         slot_released: bool,
     ) -> eyre::Result<()> {
         let all_peers_exhausted = {
@@ -2681,7 +2698,8 @@ impl ChunkOrchestrator {
                     .all(|peer| request.excluded.contains(peer))
         };
 
-        if let Ok(mut peers) = self.active_sync_peers.write()
+        if let Some(failure_kind) = failure_kind
+            && let Ok(mut peers) = self.active_sync_peers.write()
             && let Some(peer_manager) = peers.get_mut(&peer_addr)
         {
             match failure_kind {

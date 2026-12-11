@@ -79,16 +79,30 @@ impl StorageModule {
             chunks > 0 && chunks <= self.config.consensus.num_chunks_in_partition,
             "invalid logical partition size"
         );
-        self.canonical_partition_chunks
-            .store(chunks, Ordering::Release);
         let retained = self.retained_chunks.load(Ordering::Acquire);
         let bound = chunks.min(retained);
+        // Unchanged widths are the hot path: two atomics, no assignment lock.
+        if self.canonical_partition_chunks.load(Ordering::Acquire) == chunks
+            && self.partition_chunks.load(Ordering::Acquire) == bound
+        {
+            return Ok(());
+        }
+        // The write lock covers the swap and the bump. A reader that holds
+        // the read lock sees either the old pair or the new pair, never a
+        // new width at the old generation.
+        let mut placement = self.placement.write().unwrap();
+        let canonical_prev = self
+            .canonical_partition_chunks
+            .swap(chunks, Ordering::AcqRel);
         let previous = self.partition_chunks.swap(bound, Ordering::AcqRel);
         if bound > previous {
             // A branch without the activation became canonical. The suffix
             // hidden by the smaller bound was never packed; the storage-module
             // service picks it up with `take_regrown_suffix`.
             self.regrown_from.fetch_min(previous, Ordering::AcqRel);
+        }
+        if canonical_prev != chunks || previous != bound {
+            placement.bump();
         }
         Ok(())
     }
@@ -221,6 +235,17 @@ impl StorageModule {
             chunks > 0 && chunks <= self.retained_chunks.load(Ordering::Acquire),
             "invalid physical partition shrink"
         );
+        // The logical width change takes the placement lock and bumps. This
+        // function takes `sync_in_progress` next, and that lock is taken after
+        // the placement lock, so truncation does not take the placement lock.
+        // Truncation never writes the logical widths. The logical change owns
+        // them, under the placement lock, with a bump.
+        let logical = self.partition_chunks.load(Ordering::Acquire);
+        let canonical = self.canonical_partition_chunks.load(Ordering::Acquire);
+        ensure!(
+            logical == chunks && canonical == chunks,
+            "physical truncation requires logical widths {logical} and {canonical} to already equal {chunks}"
+        );
         let bound = PartitionChunkOffset(u32::try_from(chunks)?);
         let _sync = self.lock_sync();
         let journal_path = self.resize_journal()?;
@@ -243,9 +268,6 @@ impl StorageModule {
             let mut pending = self.pending_writes.write().unwrap();
             self.index_write_generation.fetch_add(1, Ordering::SeqCst);
             self.retained_chunks.store(chunks, Ordering::Release);
-            self.partition_chunks.store(chunks, Ordering::Release);
-            self.canonical_partition_chunks
-                .store(chunks, Ordering::Release);
             pending.chunks.retain(|offset, _| *offset < bound);
             pending.occupancy.retain(|offset, _| *offset < bound);
             pending.priorities.retain(|offset, _| *offset < bound);
@@ -340,6 +362,7 @@ mod tests {
                 recall_chunks: 1,
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
+                entropy_packing_iterations: c.entropy_packing_iterations,
             });
             let config = Config::new_with_random_peer_id(node);
             let state = PartitionResizeState {
@@ -357,6 +380,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: Some(DataLedger::Submit.into()),
                     slot_index: Some(1),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![
                     (partition_chunk_offset_ii!(0, 2), "a".into()),
@@ -397,6 +423,8 @@ mod tests {
                     vec![99; 32],
                     ChunkType::Entropy
                 ));
+                // Finality applies the logical width before the physical cut.
+                module.set_partition_chunks(4)?;
                 module.finalize_partition_resize(&state)?;
                 assert!(!module.write_chunk(
                     PartitionChunkOffset(9),
@@ -486,6 +514,7 @@ mod tests {
             recall_chunks: 1,
             target_ingress_bytes_per_second: 1,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
         });
         let config = Config::new_with_random_peer_id(node);
         let state = PartitionResizeState {
@@ -524,6 +553,140 @@ mod tests {
         let mut other = state;
         other.activation_hash = H256::repeat_byte(8);
         assert!(StorageModule::new_with_finalized_resize(&info, &config, Some(other)).is_err());
+        Ok(())
+    }
+
+    /// Physical truncation stores the retained width and cuts files. It must
+    /// refuse while the logical widths still name the pre-shrink partition,
+    /// and it must keep today's prefix once those widths already name the target.
+    #[test]
+    fn truncation_refuses_until_logical_widths_match() -> Result<()> {
+        let dir = TempDirBuilder::new()
+            .prefix("partition_resize_widths")
+            .build();
+        let mut node = NodeConfig::testing();
+        node.base_directory = dir.path().to_path_buf();
+        let c = node.consensus.get_mut();
+        c.chunk_size = 32;
+        c.num_chunks_in_partition = 10;
+        c.hardforks.fission = Some(Fission {
+            activation_timestamp: UnixTimestamp::from_secs(0),
+            partition_chunks: 4,
+            recall_chunks: 1,
+            target_ingress_bytes_per_second: 1,
+            minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
+        });
+        let config = Config::new_with_random_peer_id(node);
+        let state = PartitionResizeState {
+            params: config.consensus.hardforks.fission.unwrap(),
+            activation_height: config.consensus.epoch.num_blocks_in_epoch,
+            activation_hash: H256::repeat_byte(7),
+            sampling_origin: 2,
+            preserved_id_floor: 3,
+            reference_partition_chunks: 10,
+        };
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(irys_types::partition::PartitionAssignment {
+                partition_hash: H256::repeat_byte(1),
+                miner_address: config.node_config.miner_address(),
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            }),
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 2), "a".into()),
+                (partition_chunk_offset_ii!(3, 6), "b".into()),
+                (partition_chunk_offset_ii!(7, 9), "c".into()),
+            ],
+        };
+        let module = StorageModule::new(&info, &config)?;
+        for offset in 0..10 {
+            eyre::ensure!(
+                module.write_chunk(
+                    PartitionChunkOffset(offset),
+                    vec![offset as u8; 32],
+                    ChunkType::Entropy
+                ),
+                "fixture failed to queue offset {offset}"
+            );
+        }
+        module.force_sync_pending_chunks()?;
+
+        let logical = module.partition_chunks();
+        let canonical = module.canonical_partition_chunks.load(Ordering::Acquire);
+        let retained = module.retained_chunks.load(Ordering::Acquire);
+        let mut files = [0_u64; 3];
+        for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+            files[index] = fs::metadata(dir.path().join(name).join("chunks.dat"))?.len();
+        }
+
+        let refused = module.finalize_partition_resize(&state);
+        eyre::ensure!(
+            refused.as_ref().is_err_and(|error| {
+                error
+                    .to_string()
+                    .contains("physical truncation requires logical widths")
+            }),
+            "truncation without a logical shrink must refuse, got {refused:?}"
+        );
+        eyre::ensure!(
+            module.partition_chunks() == logical
+                && module.canonical_partition_chunks.load(Ordering::Acquire) == canonical
+                && module.retained_chunks.load(Ordering::Acquire) == retained,
+            "a refused truncation changed the widths"
+        );
+        eyre::ensure!(
+            module.resize_complete.lock().unwrap().is_none(),
+            "a refused truncation recorded the resize as complete"
+        );
+        eyre::ensure!(
+            !module.resize_journal()?.exists(),
+            "a refused truncation wrote the resize journal"
+        );
+        for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let length = fs::metadata(dir.path().join(name).join("chunks.dat"))?.len();
+            eyre::ensure!(
+                length == files[index],
+                "a refused truncation changed {name} from {} bytes to {length}",
+                files[index]
+            );
+        }
+        eyre::ensure!(
+            module.read_chunks(partition_chunk_offset_ii!(9, 9))?.len() == 1,
+            "a refused truncation dropped the suffix"
+        );
+
+        module.set_partition_chunks(4)?;
+        eyre::ensure!(
+            module.finalize_partition_resize(&state)?,
+            "truncation after the logical shrink must complete"
+        );
+        eyre::ensure!(
+            module.partition_chunks() == 4
+                && module.canonical_partition_chunks.load(Ordering::Acquire) == 4
+                && module.retained_chunks.load(Ordering::Acquire) == 4,
+            "widths after the logical shrink and truncation are not the target"
+        );
+        eyre::ensure!(
+            module.get_intervals(ChunkType::Entropy) == vec![partition_chunk_offset_ii!(0, 3)],
+            "truncation did not keep only the prefix interval: {:?}",
+            module.get_intervals(ChunkType::Entropy)
+        );
+        for (name, length) in [("a", 96_u64), ("b", 32), ("c", 0)] {
+            eyre::ensure!(
+                fs::metadata(dir.path().join(name).join("chunks.dat"))?.len() == length,
+                "{name} is not {length} bytes after truncation"
+            );
+        }
+        let prefix = module.read_chunks(partition_chunk_offset_ii!(0, 0))?;
+        eyre::ensure!(
+            prefix
+                .get(&PartitionChunkOffset(0))
+                .is_some_and(|chunk| chunk.0 == vec![0_u8; 32]),
+            "truncation changed the retained prefix"
+        );
         Ok(())
     }
 }

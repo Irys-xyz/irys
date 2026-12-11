@@ -246,6 +246,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                 slot_index: Some(0),
                 miner_address: local_address,
                 partition_hash: H256::repeat_byte(7),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 partition_chunk_offset_ii!(0, u32::try_from(transactions - 1)?),

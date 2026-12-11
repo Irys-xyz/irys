@@ -8,8 +8,9 @@ use std::sync::{
 
 use async_trait::async_trait;
 use irys_domain::{EntropyRejection, EntropyWrite, StorageModule};
-use irys_packing::capacity_single::compute_entropy_chunk;
+use irys_packing::compute_entropy;
 use irys_types::IrysAddress;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
     Config, CpuPackingThreadPriority, PartitionChunkOffset, PartitionChunkRange,
     partition::PartitionHash,
@@ -119,7 +120,6 @@ fn set_current_thread_priority(priority: CpuPackingThreadPriority) {
 /// CPU-based packing strategy
 pub(crate) struct CpuPackingStrategy {
     chunk_size: usize,
-    entropy_iterations: u32,
     semaphore: Arc<Semaphore>,
     notify: Arc<Notify>,
     runtime_handle: tokio::runtime::Handle,
@@ -152,6 +152,7 @@ impl CpuPackingStrategy {
         chain_id: u64,
         concurrency: u16,
         #[cfg(test)] pack_pause: Arc<Mutex<Option<Arc<PackPause>>>>,
+        #[cfg(test)] write_gate: Arc<Mutex<Option<Arc<WriteGate>>>>,
     ) -> Self {
         let priority = config.node_config.packing.local.cpu_packing_thread_priority;
         // Rayon reads 0 threads as one per CPU. A node with no local packing
@@ -173,7 +174,6 @@ impl CpuPackingStrategy {
         );
         Self {
             chunk_size: config.consensus.chunk_size as usize,
-            entropy_iterations: config.consensus.entropy_packing_iterations,
             semaphore,
             notify,
             runtime_handle,
@@ -187,7 +187,7 @@ impl CpuPackingStrategy {
             #[cfg(test)]
             pack_pause,
             #[cfg(test)]
-            write_gate: Arc::new(Mutex::new(None)),
+            write_gate,
         }
     }
 
@@ -242,8 +242,10 @@ impl super::PackingStrategy for CpuPackingStrategy {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String> {
         let range_start = *chunk_range.0.start();
+        let iterations = packing.iterations();
 
         #[cfg(test)]
         {
@@ -264,13 +266,18 @@ impl super::PackingStrategy for CpuPackingStrategy {
         let write_gate = self.write_gate.lock().expect("write gate").clone();
 
         // Hint only. Empty means nothing in this range is uninitialized, or
-        // the hash is no longer assigned. The write is the guard for a label
-        // that changes after this read.
-        let gaps = storage_module.entropy_gaps(partition_hash, chunk_range.0);
+        // the identity is no longer assigned. The write is the guard for a
+        // label that changes after this read.
+        let packed_for = irys_types::partition::EntropyIdentity {
+            partition_hash,
+            miner_address: mining_address,
+            packing,
+        };
+        let gaps = storage_module.entropy_gaps(packed_for, chunk_range.0);
         if gaps.is_empty() {
             let still_assigned = storage_module
                 .partition_assignment()
-                .is_some_and(|assignment| assignment.partition_hash == partition_hash);
+                .is_some_and(|assignment| assignment.entropy_identity() == packed_for);
             if !still_assigned {
                 return Err(format!(
                     "entropy write refused at offset {range_start} for SM {storage_module_id}"
@@ -313,7 +320,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     .expect("Failure acquiring a CPU packing semaphore");
 
                 let chunk_size = self.chunk_size;
-                let entropy_iterations = self.entropy_iterations;
+                let entropy_iterations = iterations;
                 let storage_module_clone = storage_module.clone();
                 let chain_id = self.chain_id;
                 let notify = self.notify.clone();
@@ -328,11 +335,11 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     if u64::from(i) >= storage_module_clone.partition_chunks() { return Ok(()); }
                     let mut out = Vec::with_capacity(chunk_size);
                     hash_pool.install(|| {
-                        compute_entropy_chunk(
+                        compute_entropy(
+                            packing,
                             mining_address,
-                            i as u64,
-                            partition_hash.0,
-                            entropy_iterations,
+                            u64::from(i),
+                            partition_hash,
                             chunk_size,
                             &mut out,
                             chain_id,
@@ -359,7 +366,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
                     let wrote = storage_module_clone.write_entropy_chunk(
                         PartitionChunkOffset::from(i),
                         out,
-                        partition_hash,
+                        packed_for,
                     );
                     drop(permit);
                     notify.notify_waiters();
@@ -414,7 +421,7 @@ impl super::PackingStrategy for CpuPackingStrategy {
             &storage_module_id,
             &partition_hash,
             &mining_address,
-            self.entropy_iterations
+            iterations
         );
 
         Ok(())
@@ -475,6 +482,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, chunks as u32),
@@ -494,6 +502,7 @@ mod tests {
             tokio::runtime::Handle::current(),
             config.consensus.chain_id,
             CONCURRENCY,
+            Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(None)),
         )
     }
@@ -552,6 +561,7 @@ mod tests {
                 PartitionHash::repeat_byte(0x11),
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(
@@ -598,6 +608,7 @@ mod tests {
                     hash,
                     module.id,
                     100,
+                    module.packing().expect("assigned"),
                 )
                 .await;
             assert_eq!(result.is_ok(), own_hash, "{message}, got {result:?}");
@@ -630,6 +641,7 @@ mod tests {
                 hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(
@@ -679,6 +691,7 @@ mod tests {
                 hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(
@@ -693,6 +706,42 @@ mod tests {
             module.get_chunk_type(&PartitionChunkOffset(1)),
             Some(ChunkType::Entropy),
             "the uninitialized tail is still packed"
+        );
+    }
+
+    /// The assignment changed and this range has no gaps for the old identity.
+    /// `pack` returns an error and leaves the labels uninitialized.
+    #[test_log::test(tokio::test)]
+    async fn pack_returns_err_when_the_identity_changed_and_no_gaps_remain() {
+        let (_tmp, config, module, hash) = test_module_span("cpu_identity_gone", 2);
+        let previous = module.partition_assignment().expect("assigned");
+        let mut next = previous;
+        next.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: previous.packing.iterations() + 1,
+        };
+        module.assign_partition(next, 1).expect("reassign");
+        let result = strategy(config)
+            .pack(
+                &module,
+                PartitionChunkRange(partition_chunk_offset_ii!(0, 1)),
+                previous.miner_address,
+                hash,
+                module.id,
+                100,
+                previous.packing,
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "a pack for an identity the module no longer holds must fail, got {result:?}"
+        );
+        assert_eq!(
+            module.get_chunk_type(&PartitionChunkOffset::from(0)),
+            Some(ChunkType::Uninitialized)
+        );
+        assert_eq!(
+            module.get_chunk_type(&PartitionChunkOffset::from(1)),
+            Some(ChunkType::Uninitialized)
         );
     }
 
@@ -716,6 +765,7 @@ mod tests {
                     hash,
                     sm_id,
                     100,
+                    module_for_pack.packing().expect("assigned"),
                 )
                 .await
         });
@@ -766,6 +816,7 @@ mod tests {
                 hash,
                 module.id,
                 100,
+                module.packing().expect("assigned"),
             )
             .await;
         assert!(

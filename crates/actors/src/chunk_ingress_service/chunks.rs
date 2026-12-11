@@ -1971,6 +1971,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
             },
@@ -2063,6 +2066,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
             },
@@ -2188,6 +2194,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: inner.config.node_config.miner_address(),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &inner.config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
             },
@@ -4208,6 +4217,9 @@ mod tests {
                         slot_index: Some(0),
                         miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
                 },

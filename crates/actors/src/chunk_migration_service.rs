@@ -162,6 +162,20 @@ impl ChunkMigrationServiceInner {
                         ?error,
                         "chunk migration failed for block; continuing with later blocks"
                     );
+                    // The failed registration does not retry its own rows.
+                    // Those rows can belong to a placement a rollback already
+                    // removed. The heal replays the canonical block against
+                    // the assignments that are current when it runs.
+                    if let Err(send_err) = self
+                        .service_senders
+                        .storage_modules
+                        .send_traced(crate::StorageModuleServiceMessage::IndexHealRequested)
+                    {
+                        tracing::error!(
+                            ?send_err,
+                            "failed to schedule index heal after chunk migration failed"
+                        );
+                    }
                 }
             }
             ChunkMigrationServiceMessage::UpdateStorageModuleIndexes {
@@ -546,6 +560,84 @@ fn tx_offset_at(tx_start: TxChunkOffset, step: usize) -> Result<TxChunkOffset, M
     Ok(TxChunkOffset::from(raw))
 }
 
+/// Test gate between the Submit index lookup and the durable body read.
+/// A placement change in that gap is an unread replica, not a miss.
+#[cfg(test)]
+struct SubmitIndexBodyPause {
+    state: std::sync::Mutex<SubmitIndexBodyPauseState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+struct SubmitIndexBodyPauseState {
+    arrived: bool,
+    release: bool,
+}
+
+#[cfg(test)]
+impl SubmitIndexBodyPause {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SubmitIndexBodyPauseState {
+                arrived: false,
+                release: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().expect("submit index pause");
+        state.arrived = true;
+        self.cv.notify_all();
+        while !state.release {
+            state = self.cv.wait(state).expect("submit index pause");
+        }
+    }
+
+    fn wait_arrived(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().expect("submit index pause");
+        while !state.arrived {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, wait) = self
+                .cv
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .expect("submit index pause");
+            state = guard;
+            if wait.timed_out() && !state.arrived {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("submit index pause");
+        state.release = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SUBMIT_INDEX_BODY_PAUSE: std::cell::RefCell<Option<std::sync::Arc<SubmitIndexBodyPause>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Blocks only the test thread that installed [`SubmitIndexBodyPause`].
+#[cfg(test)]
+fn wait_after_submit_index_lookup() {
+    SUBMIT_INDEX_BODY_PAUSE.with(|slot| {
+        if let Some(gate) = slot.borrow().clone() {
+            gate.wait();
+        }
+    });
+}
+
 /// Each still-empty index is resolved on every Submit replica. A tx offset
 /// this replica does not hold is a miss for the next replica. Adding later
 /// indexes to the first placement reads past the partition and fails the
@@ -583,6 +675,9 @@ fn fill_submit_misses(
                 continue;
             }
             let tx_offset = tx_offset_at(tx_start, step)?;
+            // The body read must use this token. A later capture would accept
+            // a reset that landed after this lookup and return an empty body.
+            let token = module.placement_token();
             let placements = match irys_domain::trace_index_read(irys_domain::MIGRATION, || {
                 module.partition_offsets_for_data_root_chunk(data_root, tx_offset)
             }) {
@@ -608,9 +703,13 @@ fn fill_submit_misses(
                 still.push(step);
                 continue;
             }
+            // The lookup used the live placement. The body read must use that
+            // same placement. A reset in this gap is an unread replica.
+            #[cfg(test)]
+            wait_after_submit_index_lookup();
             let mut filled = false;
             for place in placements {
-                let read = match module.read_durable_bodies(place, place) {
+                let read = match module.read_durable_bodies_for_placement(place, place, &token) {
                     Ok(read) => read,
                     Err(error) => {
                         tracing::warn!(
@@ -619,7 +718,7 @@ fn fill_submit_misses(
                             storage_module.id = module.id,
                             partition.offset = %place,
                             ?error,
-                            "Submit module body read failed; skipping module"
+                            "Submit module body was not read; skipping module"
                         );
                         skip_module = true;
                         break;
@@ -1163,6 +1262,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(
                     partition_chunk_offset_ie!(0, partition_chunks as u32),
@@ -1382,6 +1484,13 @@ mod tests {
 
         fn service_inner(&self) -> ChunkMigrationServiceInner {
             let (service_senders, _receivers) = ServiceSenders::new();
+            self.service_inner_with(service_senders)
+        }
+
+        fn service_inner_with(
+            &self,
+            service_senders: ServiceSenders,
+        ) -> ChunkMigrationServiceInner {
             ChunkMigrationServiceInner::new(
                 self.block_index.clone(),
                 &self.guard,
@@ -1443,6 +1552,230 @@ mod tests {
 
         inner.handle_message(f.migrated_msg(f.block.clone())).await;
         assert_eq!(f.rows()?.len(), 1, "later block still migrates");
+        Ok(())
+    }
+
+    /// Stops the migration test thread when the test ends, including on
+    /// error. The worker holds a sender for the channel it reads, so that
+    /// channel never closes. This oneshot is the stop.
+    struct StopMigrationWorker {
+        stop: Option<oneshot::Sender<()>>,
+        finished: Option<std::sync::mpsc::Receiver<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        module: Arc<StorageModule>,
+    }
+
+    impl StopMigrationWorker {
+        fn signal_stop(&mut self) {
+            // Release first. The worker may be inside the registration pause,
+            // and it cannot observe the stop until that wait returns.
+            self.module.release_registration_pause();
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+        }
+
+        /// `bound` is the failure limit. A stopped thread has already
+        /// returned, so the join itself does not wait out the bound.
+        fn join_within(mut self, bound: Duration) -> eyre::Result<()> {
+            self.signal_stop();
+            let finished = self
+                .finished
+                .take()
+                .ok_or_else(|| eyre::eyre!("migration worker finish channel is gone"))?;
+            if finished.recv_timeout(bound).is_err() {
+                // Drop joins with no bound. Detach so a missed stop fails the test.
+                drop(self.worker.take());
+                eyre::bail!("migration worker did not stop within {bound:?}");
+            }
+            self.worker
+                .take()
+                .ok_or_else(|| eyre::eyre!("migration worker handle is gone"))?
+                .join()
+                .map_err(|_| eyre::eyre!("migration worker panicked"))?;
+            Ok(())
+        }
+    }
+
+    impl Drop for StopMigrationWorker {
+        fn drop(&mut self) {
+            self.signal_stop();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// A clean heal clears the retry flag. A registration that then loses
+    /// its placement must set the flag again. The next heal, with no
+    /// assignment update, writes the rows the cancelled registration did not.
+    #[tokio::test]
+    async fn cancelled_registration_schedules_index_heal() -> eyre::Result<()> {
+        use crate::storage_module_service::StorageModuleServiceInner;
+        use irys_domain::{
+            BlockIndexReadGuard, BlockTree, BlockTreeReadGuard, RegistrationPausePoint,
+            drive_verdict::ChainIdentity,
+        };
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::SendTraced as _;
+        use std::time::Duration;
+
+        let f = fixture(3, Some(u64::MAX))?;
+        let chunks = f.block.data_ledgers[DataLedger::Submit].total_chunks;
+        let mut empty = IrysBlockHeader::new_mock_header();
+        empty.height = 0;
+        empty.solution_hash = H256::random();
+        empty.test_sign();
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &empty,
+            f.config.consensus.clone(),
+        ))));
+        let (senders, mut receivers) = ServiceSenders::new();
+        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
+        let mut storage = StorageModuleServiceInner::new(
+            Arc::new(RwLock::new(vec![f.sm.clone()])),
+            BlockIndexReadGuard::new(f.block_index.clone()),
+            block_tree.clone(),
+            senders.clone(),
+            f.config.clone(),
+            ChainIdentity::new(&f.config, H256::zero()),
+            shutdown_rx,
+        );
+
+        // The handler blocks on the registration pause. It must not run on
+        // this test's runtime: that runtime is current-thread, and a blocked
+        // handler would never observe the release.
+        let mut migration_rx = receivers.chunk_migration;
+        let mut migration = f.service_inner_with(senders.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("migration test runtime");
+            let mut stop_rx = std::pin::pin!(stop_rx);
+            rt.block_on(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        traced = migration_rx.recv() => {
+                            let Some(traced) = traced else { break };
+                            let (msg, _span) = traced.into_parts();
+                            migration.handle_message(msg).await;
+                            let _ = done_tx.send(());
+                        }
+                    }
+                }
+            });
+            let _ = finished_tx.send(());
+        });
+        let worker = StopMigrationWorker {
+            stop: Some(stop_tx),
+            finished: Some(finished_rx),
+            worker: Some(worker_thread),
+            module: Arc::clone(&f.sm),
+        };
+
+        eyre::ensure!(
+            storage.index_heal_needs_retry(),
+            "a new service must heal until the first pass is clean"
+        );
+        storage.run_index_heal_for_test().await?;
+        eyre::ensure!(
+            !storage.index_heal_needs_retry(),
+            "clean heal left the retry flag set"
+        );
+        eyre::ensure!(
+            f.sm.partition_offsets_for_data_root_chunk(
+                f.tx.header.data_root,
+                TxChunkOffset::from(0)
+            )?
+            .is_none(),
+            "clean heal indexed a block that was not in the canonical window"
+        );
+
+        let mut counted = IrysBlockHeader::new_mock_header();
+        counted.height = 0;
+        counted.data_ledgers[DataLedger::Submit].total_chunks = chunks;
+        counted.solution_hash = H256::random();
+        counted.test_sign();
+        *block_tree.write() = BlockTree::new(&counted, f.config.consensus.clone());
+        f.persist_block()?;
+
+        let assignment = f.sm.partition_assignment();
+        f.sm.pause_next_registration_at(RegistrationPausePoint::AfterRowsComputed);
+        struct Release<'a>(&'a StorageModule);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release_registration_pause();
+            }
+        }
+        let _release = Release(&f.sm);
+
+        senders
+            .chunk_migration
+            .send_traced(f.migrated_msg(f.block.clone()))
+            .map_err(|err| eyre::eyre!("block migration send failed: {err}"))?;
+        let arrived = f.sm.wait_for_registration_pause(Duration::from_secs(5));
+        eyre::ensure!(
+            arrived,
+            "registration did not pause after computing its rows"
+        );
+        f.sm.set_partition_chunks(10)?;
+        eyre::ensure!(
+            f.sm.partition_assignment() == assignment,
+            "the width change replaced the assignment"
+        );
+        f.sm.release_registration_pause();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| eyre::eyre!("the cancelled migration did not finish"))?;
+        eyre::ensure!(
+            f.sm.partition_offsets_for_data_root_chunk(
+                f.tx.header.data_root,
+                TxChunkOffset::from(0)
+            )?
+            .is_none(),
+            "cancelled registration committed rows"
+        );
+
+        let traced = tokio::time::timeout(Duration::from_secs(2), receivers.storage_modules.recv())
+            .await
+            .map_err(|_| eyre::eyre!("cancelled registration did not schedule index heal"))?
+            .ok_or_else(|| eyre::eyre!("storage-module channel closed"))?;
+        let (msg, _span) = traced.into_parts();
+        eyre::ensure!(
+            matches!(msg, crate::StorageModuleServiceMessage::IndexHealRequested),
+            "scheduled message was not an index heal: {msg:?}"
+        );
+        storage.apply_storage_message_for_test(msg).await?;
+        eyre::ensure!(
+            storage.index_heal_needs_retry(),
+            "index heal flag stayed clear after the cancelled registration"
+        );
+
+        storage.run_index_heal_for_test().await?;
+        eyre::ensure!(
+            f.sm.partition_offsets_for_data_root_chunk(
+                f.tx.header.data_root,
+                TxChunkOffset::from(0)
+            )?
+            .is_some(),
+            "heal did not restore the rows"
+        );
+        eyre::ensure!(
+            !storage.index_heal_needs_retry(),
+            "heal left the retry flag set after restoring the rows"
+        );
+        eyre::ensure!(
+            f.sm.partition_assignment() == assignment,
+            "heal changed the assignment"
+        );
+        worker.join_within(Duration::from_secs(5))?;
+        drop(shutdown_tx);
         Ok(())
     }
 
@@ -2384,6 +2717,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ie!(0, SPAN), "hdd0".into())],
             },
@@ -2471,6 +2807,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ie!(0, SPAN), "hdd0".into())],
             },
@@ -2635,6 +2974,9 @@ mod tests {
                     slot_index: Some(slot),
                     miner_address: IrysAddress::from([0xBB; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ie!(0, 20), format!("hdd{id}").into())],
             },
@@ -2725,21 +3067,22 @@ mod tests {
         }
     }
 
-    /// Real entropy, so a later data write unpacks to the original bytes.
-    /// Zero padding does not: the reader recomputes entropy and the proof check fails.
+    /// Real entropy for this assignment, so a later data write unpacks to the
+    /// original bytes. The reader recomputes entropy from the assignment's
+    /// miner and packing. Zero padding does not, and the proof check fails.
     fn write_real_entropy(module: &StorageModule, config: &Config) -> eyre::Result<()> {
         let chunk_size = usize::try_from(config.consensus.chunk_size)?;
-        let partition_hash = module
-            .partition_hash()
+        let assignment = module
+            .partition_assignment()
             .ok_or_else(|| eyre::eyre!("module has no partition"))?;
         let chunks = u32::try_from(config.consensus.num_chunks_in_partition)?;
         for offset in 0..chunks {
             let mut entropy = Vec::with_capacity(chunk_size);
             irys_packing::capacity_single::compute_entropy_chunk(
-                config.node_config.miner_address(),
+                assignment.miner_address,
                 u64::from(offset),
-                partition_hash.0,
-                config.consensus.entropy_packing_iterations,
+                assignment.partition_hash.0,
+                assignment.packing.iterations(),
                 chunk_size,
                 &mut entropy,
                 config.consensus.chain_id,
@@ -2867,6 +3210,58 @@ mod tests {
         assert_eq!(
             bodies[1].as_ref().map(|chunk| chunk.tx_offset),
             Some(TxChunkOffset::from(1))
+        );
+        Ok(())
+    }
+
+    /// The index lookup finds the chunk. A reset before the body read must
+    /// not look like a replica that never held it.
+    #[test]
+    fn submit_fallback_reports_unread_when_placement_changes_after_index_lookup() -> eyre::Result<()>
+    {
+        let f = fixture(1, Some(u64::MAX))?;
+        write_real_entropy(&f.sm, &f.config)?;
+        f.index()?;
+        f.sm.write_data_chunk(&unpacked_at(&f, 0))
+            .map_err(|err| eyre::eyre!("write chunk 0: {err:?}"))?;
+        f.sm.force_sync_pending_chunks()?;
+
+        let gate = Arc::new(SubmitIndexBodyPause::new());
+        let gate_worker = Arc::clone(&gate);
+        let guard = f.guard.clone();
+        let data_root = f.tx.header.data_root;
+        let data_size = f.tx.header.data_size;
+        let chunk_size = usize::try_from(f.config.consensus.chunk_size)?;
+        let worker = std::thread::spawn(move || {
+            SUBMIT_INDEX_BODY_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate_worker));
+            let mut bodies = vec![None];
+            let unread = fill_submit_misses(
+                &guard,
+                data_root,
+                data_size,
+                TxChunkOffset::from(0),
+                &[0],
+                &mut bodies,
+                chunk_size,
+            );
+            (unread, bodies)
+        });
+
+        assert!(
+            gate.wait_arrived(Duration::from_secs(10)),
+            "index lookup did not reach the body read"
+        );
+        f.sm.reset()?;
+        gate.release();
+        let (unread, bodies) = worker.join().expect("fill thread");
+        assert!(
+            bodies[0].is_none(),
+            "a reset replica must not supply the chunk"
+        );
+        let unread = unread?;
+        assert!(
+            unread,
+            "a placement change after the index lookup is unread, not a miss"
         );
         Ok(())
     }

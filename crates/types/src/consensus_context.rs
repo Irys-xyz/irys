@@ -193,6 +193,7 @@ mod tests {
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: config.entropy_packing_iterations,
             ..Fission::proposed(UnixTimestamp::from_secs(10))
         });
         config

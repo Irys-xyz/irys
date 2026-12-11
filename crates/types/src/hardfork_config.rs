@@ -949,6 +949,7 @@ mod tests {
             recall_chunks = 80
             target_ingress_bytes_per_second = 20000000
             minimum_partition_ids = 0
+            entropy_packing_iterations = 66000000
         ";
         let config: IrysHardforkConfig = toml::from_str(toml_str).unwrap();
         assert!(config.delta.is_none());
@@ -956,6 +957,44 @@ mod tests {
         assert_eq!(
             fission,
             Fission::proposed(UnixTimestamp::from_secs(1_798_761_600))
+        );
+    }
+
+    /// `entropy_packing_iterations` is required: a `[fission]` table that omits
+    /// it does not parse, and one that sets it does.
+    #[test]
+    fn fission_toml_requires_packing_iterations() {
+        let without = "
+            [frontier]
+            number_of_ingress_proofs_total = 5
+            number_of_ingress_proofs_from_assignees = 0
+
+            [fission]
+            activation_timestamp = \"2027-01-01T00:00:00+00:00\"
+            partition_chunks = 14500000
+            recall_chunks = 80
+            target_ingress_bytes_per_second = 20000000
+            minimum_partition_ids = 0
+        ";
+        assert!(toml::from_str::<IrysHardforkConfig>(without).is_err());
+
+        let with = "
+            [frontier]
+            number_of_ingress_proofs_total = 5
+            number_of_ingress_proofs_from_assignees = 0
+
+            [fission]
+            activation_timestamp = \"2027-01-01T00:00:00+00:00\"
+            partition_chunks = 14500000
+            recall_chunks = 80
+            target_ingress_bytes_per_second = 20000000
+            minimum_partition_ids = 0
+            entropy_packing_iterations = 66000000
+        ";
+        let config: IrysHardforkConfig = toml::from_str(with).expect("fission with iterations");
+        assert_eq!(
+            config.fission.expect("fission").entropy_packing_iterations,
+            66_000_000
         );
     }
 

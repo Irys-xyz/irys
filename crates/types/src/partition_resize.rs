@@ -63,6 +63,8 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
+    /// Iterations for partitions assigned from activation on; earlier assignments keep theirs.
+    pub entropy_packing_iterations: u32,
 }
 
 impl Fission {
@@ -76,10 +78,18 @@ impl Fission {
             recall_chunks: 80,
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: 66_000_000,
         }
     }
 
     pub fn validate(&self, config: &ConsensusConfig) -> Result<()> {
+        // Echo and Fission start on different clocks, so this only checks that
+        // Echo is configured. The schedule must still reach Echo's height
+        // before Fission's timestamp.
+        ensure!(
+            config.hardforks.echo.is_some(),
+            "fission requires the echo hardfork to be configured"
+        );
         ensure!(
             self.partition_chunks > 0 && self.partition_chunks <= config.num_chunks_in_partition,
             "partition resize must retain a nonempty prefix of the old partition"
@@ -115,6 +125,18 @@ impl Fission {
         ensure!(
             self.target_ingress_bytes_per_second > 0,
             "partition resize ingress target must be nonzero"
+        );
+        ensure!(
+            self.entropy_packing_iterations >= config.entropy_packing_iterations,
+            "fission packing iterations ({}) must not be below the legacy count ({})",
+            self.entropy_packing_iterations,
+            config.entropy_packing_iterations
+        );
+        // Config validation does not reject a zero legacy count, so zero stays
+        // invalid even when it is not below that count.
+        ensure!(
+            self.entropy_packing_iterations > 0,
+            "partition resize packing iterations must be nonzero"
         );
         self.reserve_chunks(config)?;
         Ok(())
@@ -293,19 +315,109 @@ mod tests {
     }
 
     #[test]
+    fn fission_proposed_packs_at_66m() {
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        assert_eq!(fission.entropy_packing_iterations, 66_000_000);
+        assert!(fission.validate(&ConsensusConfig::mainnet()).is_ok());
+    }
+
+    #[test]
+    fn fission_rejects_zero_packing_iterations() {
+        let fission = Fission {
+            entropy_packing_iterations: 0,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        assert!(fission.validate(&ConsensusConfig::mainnet()).is_err());
+    }
+
+    /// A positive count still fails when it is under the pre-Fission count.
+    #[test]
+    fn fission_rejects_packing_iterations_below_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let legacy = config.entropy_packing_iterations;
+        let below = legacy - 1;
+        let fission = Fission {
+            entropy_packing_iterations: below,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        let err = fission
+            .validate(&config)
+            .expect_err("packing iterations below the legacy count must be rejected");
+        let message = format!(
+            "fission packing iterations ({below}) must not be below the legacy count ({legacy})"
+        );
+        assert!(err.to_string().contains(&message), "{err}");
+    }
+
+    #[test]
+    fn fission_accepts_packing_iterations_equal_to_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let fission = Fission {
+            entropy_packing_iterations: config.entropy_packing_iterations,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        fission
+            .validate(&config)
+            .expect("packing iterations equal to the legacy count must pass");
+    }
+
+    #[test]
+    fn fission_accepts_packing_iterations_above_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let fission = Fission {
+            entropy_packing_iterations: config
+                .entropy_packing_iterations
+                .checked_add(1)
+                .expect("legacy packing iterations plus 1 fits in u32"),
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        fission
+            .validate(&config)
+            .expect("packing iterations above the legacy count must pass");
+    }
+
+    #[test]
+    fn fission_requires_echo_to_be_configured() {
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        let mut config = ConsensusConfig::mainnet();
+        config.hardforks.fission = Some(fission);
+        let echo = config
+            .hardforks
+            .echo
+            .take()
+            .expect("mainnet configures echo");
+        let err = fission
+            .validate(&config)
+            .expect_err("fission without echo must be rejected");
+        assert!(
+            err.to_string()
+                .contains("fission requires the echo hardfork to be configured"),
+            "{err}"
+        );
+
+        config.hardforks.echo = Some(echo);
+        fission
+            .validate(&config)
+            .expect("the same config with echo set must pass");
+    }
+
+    #[test]
     fn partition_resize_rejects_invalid_geometry_and_overflow() {
         let config = ConsensusConfig::mainnet();
         for resize in [
             Fission {
                 recall_chunks: 0,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
                 partition_chunks: 1,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
                 target_ingress_bytes_per_second: 0,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
         ] {

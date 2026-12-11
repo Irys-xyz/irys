@@ -82,6 +82,9 @@ async fn genesis_test() {
                         ledger_id: Some(DataLedger::Publish.into()),
                         slot_index: Some(slot_idx),
                         miner_address,
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus
+                        ),
                     }
                 );
             }
@@ -107,6 +110,9 @@ async fn genesis_test() {
                         ledger_id: Some(DataLedger::Submit.into()),
                         slot_index: Some(slot_idx),
                         miner_address,
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus
+                        ),
                     }
                 );
             }
@@ -143,7 +149,10 @@ async fn genesis_test() {
                     partition_hash: *partition_hash,
                     ledger_id: None,
                     slot_index: None,
-                    miner_address
+                    miner_address,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus
+                    ),
                 }
             )
         }

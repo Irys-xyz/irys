@@ -28,6 +28,7 @@ pub(crate) fn fission_params_for_testing(
         recall_chunks: consensus.num_chunks_in_recall_range,
         target_ingress_bytes_per_second: 1,
         minimum_partition_ids: 0,
+        entropy_packing_iterations: consensus.entropy_packing_iterations,
     };
     params
         .validate(consensus)

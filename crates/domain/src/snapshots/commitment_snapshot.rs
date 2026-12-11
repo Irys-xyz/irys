@@ -667,6 +667,9 @@ mod tests {
                         miner_address: signer,
                         ledger_id: None,
                         slot_index: None,
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &irys_types::ConsensusConfig::testing(),
+                        ),
                     },
                 );
         }
@@ -741,6 +744,9 @@ mod tests {
                         miner_address: signer,
                         ledger_id: None,
                         slot_index: None,
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &irys_types::ConsensusConfig::testing(),
+                        ),
                     },
                 );
         }
@@ -1320,6 +1326,9 @@ mod tests {
                     miner_address: signer,
                     ledger_id: None,
                     slot_index: None,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &irys_types::ConsensusConfig::testing(),
+                    ),
                 },
             );
         epoch_snapshot
@@ -1332,6 +1341,9 @@ mod tests {
                     miner_address: other_signer,
                     ledger_id: None,
                     slot_index: None,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &irys_types::ConsensusConfig::testing(),
+                    ),
                 },
             );
 

@@ -100,6 +100,7 @@ mod tests {
             chain_id: 1234,
             chunk_size: 262_144,
             entropy_packing_iterations: 10,
+            packing_format: Default::default(),
         };
 
         let client = reqwest::Client::new();

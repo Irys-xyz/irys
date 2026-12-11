@@ -37,6 +37,7 @@ mod tests {
                 chain_id,
                 chunk_size,
                 entropy_packing_iterations,
+                packing_format: Default::default(),
             };
             let json = serde_json::to_string(&request).unwrap();
             let deserialized: RemotePackingRequest = serde_json::from_str(&json).unwrap();

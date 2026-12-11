@@ -138,11 +138,15 @@ impl EpochSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{EpochBlockData, PledgeEntry};
     use eyre::Result;
     use irys_types::{
-        Config, DataLedger, H256, NodeConfig, UnixTimestamp, UnixTimestampMs,
-        hardfork_config::Fission,
+        CommitmentStatus, CommitmentTransaction, Config, ConsensusConfig, DataLedger, H256,
+        IrysAddress, NodeConfig, U256, UnixTimestamp, UnixTimestampMs, hardfork_config::Fission,
+        partition::PartitionAssignment, partition_packing::PartitionPacking,
+        transaction::CommitmentTypeV2,
     };
+    use std::collections::BTreeMap;
 
     fn parent() -> EpochSnapshot {
         let mut node = NodeConfig::testing();
@@ -153,12 +157,18 @@ mod tests {
         c.difficulty_adjustment.difficulty_adjustment_interval = 4;
         c.difficulty_adjustment.block_time = 1;
         c.epoch.capacity_scalar = 0; // Isolate the one-time baseline from the reserve policy.
+        // Above the testing count so a branch that ignores activation cannot pass.
+        let fission_iterations = c
+            .entropy_packing_iterations
+            .checked_add(7)
+            .expect("legacy packing iterations plus 7 fits in u32");
         c.hardforks.fission = Some(Fission {
             activation_timestamp: UnixTimestamp::from_secs(10),
             partition_chunks: 40,
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: fission_iterations,
         });
         let mut snapshot = EpochSnapshot {
             config: Config::new_with_random_peer_id(node),
@@ -384,6 +394,330 @@ mod tests {
             let new_reserve = snapshot.resize_capacity_reserve(old_data * 5 / 2)? * 40;
             assert!(new_reserve >= budget && new_reserve - budget < 40);
         }
+        Ok(())
+    }
+
+    /// One active pledge with no partition yet. `id` is both the address byte and the pledge id.
+    fn add_pending_pledge(snapshot: &mut EpochSnapshot, id: u8) -> IrysAddress {
+        let signer = IrysAddress::from([id; 20]);
+        snapshot
+            .commitment_state
+            .pledge_commitments
+            .entry(signer)
+            .or_default()
+            .push(PledgeEntry {
+                id: H256::from([id; 32]),
+                commitment_status: CommitmentStatus::Active,
+                signer,
+                amount: U256::zero(),
+                partition_hash: None,
+            });
+        signer
+    }
+
+    fn parent_with_pledge() -> EpochSnapshot {
+        let mut snapshot = parent();
+        add_pending_pledge(&mut snapshot, 1);
+        snapshot
+    }
+
+    fn sole_capacity(snapshot: &EpochSnapshot) -> PartitionAssignment {
+        let mut values = snapshot
+            .partition_assignments
+            .capacity_partitions
+            .values()
+            .copied();
+        let assignment = values.next().expect("one capacity assignment");
+        assert!(
+            values.next().is_none(),
+            "expected a single capacity assignment"
+        );
+        assignment
+    }
+
+    fn unpledge_tx(
+        config: &ConsensusConfig,
+        signer: IrysAddress,
+        partition_hash: H256,
+    ) -> CommitmentTransaction {
+        let mut tx = CommitmentTransaction::new(config);
+        tx.set_signer(signer);
+        tx.set_commitment_type(CommitmentTypeV2::Unpledge {
+            pledge_count_before_executing: 1,
+            partition_hash,
+        });
+        tx
+    }
+
+    #[test]
+    fn stamp_follows_branch_activation() -> Result<()> {
+        let base = parent_with_pledge();
+        let legacy = PartitionPacking::legacy(&base.config.consensus);
+        let fission = fission_packing(&base.config.consensus);
+        // The fixture count must differ from legacy, or both branches look the same.
+        assert_ne!(legacy, fission);
+
+        let mut activated = base.clone();
+        activated.activate_partition_resize(&activation())?;
+        activated.assign_partition_hashes_to_pledges();
+        assert_eq!(sole_capacity(&activated).packing, fission);
+
+        let mut inactive = base;
+        inactive.assign_partition_hashes_to_pledges();
+        assert_eq!(sole_capacity(&inactive).packing, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn active_packing_is_legacy_before_activation() {
+        let snapshot = parent();
+        assert_eq!(
+            snapshot.active_partition_packing(),
+            PartitionPacking::legacy(&snapshot.config.consensus)
+        );
+    }
+
+    #[test]
+    fn slot_and_expiry_keep_packing() -> Result<()> {
+        let mut snapshot = parent_with_pledge();
+        snapshot.assign_partition_hashes_to_pledges();
+        let legacy = PartitionPacking::legacy(&snapshot.config.consensus);
+        let hash = sole_capacity(&snapshot).partition_hash;
+        assert_eq!(
+            snapshot.partition_assignments.capacity_partitions[&hash].packing,
+            legacy
+        );
+
+        snapshot.activate_partition_resize(&activation())?;
+        assert_eq!(
+            snapshot.partition_assignments.capacity_partitions[&hash].packing,
+            legacy
+        );
+
+        snapshot.ledgers[DataLedger::Publish].allocate_slots(1, snapshot.epoch_height);
+        snapshot
+            .ledgers
+            .push_partition_to_slot(DataLedger::Publish, 0, hash);
+        snapshot.assign_partition_to_slot(hash, DataLedger::Publish, 0);
+        assert_eq!(
+            snapshot.partition_assignments.data_partitions[&hash].packing,
+            legacy
+        );
+
+        snapshot.return_expired_partition_to_capacity(hash);
+        assert_eq!(
+            snapshot.partition_assignments.capacity_partitions[&hash].packing,
+            legacy
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reassigned_partition_takes_active_packing() -> Result<()> {
+        let mut snapshot = parent_with_pledge();
+        snapshot.assign_partition_hashes_to_pledges();
+        let hash = sole_capacity(&snapshot).partition_hash;
+        let signer = snapshot.partition_assignments.capacity_partitions[&hash].miner_address;
+        assert_eq!(
+            snapshot.partition_assignments.capacity_partitions[&hash].packing,
+            PartitionPacking::legacy(&snapshot.config.consensus)
+        );
+
+        snapshot.activate_partition_resize(&activation())?;
+        snapshot.apply_unpledges(&[unpledge_tx(&snapshot.config.consensus, signer, hash)])?;
+        add_pending_pledge(&mut snapshot, 2);
+        snapshot.assign_partition_hashes_to_pledges();
+
+        assert_eq!(
+            snapshot.partition_assignments.capacity_partitions[&hash].packing,
+            fission_packing(&snapshot.config.consensus)
+        );
+        Ok(())
+    }
+
+    fn fission_packing(config: &ConsensusConfig) -> PartitionPacking {
+        PartitionPacking::Sha256Matrix {
+            iterations: config
+                .hardforks
+                .fission
+                .expect("fixture configures fission")
+                .entropy_packing_iterations,
+        }
+    }
+
+    /// Hash, miner, and packing for every assignment. A hash in both maps is a bug.
+    fn assignment_records(
+        snapshot: &EpochSnapshot,
+    ) -> BTreeMap<H256, (IrysAddress, PartitionPacking)> {
+        let data = &snapshot.partition_assignments.data_partitions;
+        let capacity = &snapshot.partition_assignments.capacity_partitions;
+        assert!(
+            data.keys().all(|hash| !capacity.contains_key(hash)),
+            "a partition is in both assignment maps"
+        );
+        data.values()
+            .chain(capacity.values())
+            .map(|assignment| {
+                (
+                    assignment.partition_hash,
+                    (assignment.miner_address, assignment.packing),
+                )
+            })
+            .collect()
+    }
+
+    fn epoch_header(height: u64, timestamp_ms: u128, marker: u8) -> IrysBlockHeader {
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = height;
+        block.timestamp = UnixTimestampMs::from_millis(timestamp_ms);
+        block.block_hash = H256::repeat_byte(marker);
+        block.last_epoch_hash = H256::repeat_byte(marker.wrapping_add(1));
+        for ledger in &mut block.data_ledgers {
+            ledger.total_chunks = 0;
+        }
+        block
+    }
+
+    fn commitment(
+        config: &ConsensusConfig,
+        signer: IrysAddress,
+        id_byte: u8,
+        kind: CommitmentTypeV2,
+    ) -> CommitmentTransaction {
+        let mut tx = CommitmentTransaction::new(config);
+        tx.set_signer(signer);
+        tx.set_id(H256::repeat_byte(id_byte));
+        tx.set_commitment_type(kind);
+        tx
+    }
+
+    /// Pledge assigned by `perform_epoch_tasks` at activation takes the Fission count.
+    /// Assignments from earlier epochs keep the legacy count. `replay_epoch_data`
+    /// rebuilds the same hash, miner, and packing. Activation runs before assignment;
+    /// the reverse order stamps the new pledge with the legacy count.
+    #[test]
+    fn activation_epoch_assigns_fission_packing_and_replay_matches() -> Result<()> {
+        let mut node = NodeConfig::testing();
+        let c = node.consensus.get_mut();
+        c.num_chunks_in_partition = 100;
+        c.num_chunks_in_recall_range = 10;
+        c.epoch.num_blocks_in_epoch = 6;
+        c.difficulty_adjustment.difficulty_adjustment_interval = 4;
+        c.difficulty_adjustment.block_time = 1;
+        // A zero scalar adds no capacity. The override is the pre-E partition.
+        c.epoch.capacity_scalar = 0;
+        c.epoch.num_capacity_partitions = Some(1);
+        // Above the testing count so a legacy stamp cannot satisfy the Fission assertions.
+        let fission_iterations = c
+            .entropy_packing_iterations
+            .checked_add(7)
+            .expect("legacy packing iterations plus 7 fits in u32");
+        c.hardforks.fission = Some(Fission {
+            activation_timestamp: UnixTimestamp::from_secs(10),
+            partition_chunks: 40,
+            recall_chunks: 2,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+            entropy_packing_iterations: fission_iterations,
+        });
+        let config = Config::new_with_random_peer_id(node);
+        let legacy = PartitionPacking::legacy(&config.consensus);
+        let fission = PartitionPacking::Sha256Matrix {
+            iterations: fission_iterations,
+        };
+        assert_ne!(legacy, fission);
+
+        let miner_before = IrysAddress::from([1; 20]);
+        let miner_at_e = IrysAddress::from([2; 20]);
+        let genesis_commitments = vec![
+            commitment(&config.consensus, miner_before, 1, CommitmentTypeV2::Stake),
+            commitment(
+                &config.consensus,
+                miner_before,
+                2,
+                CommitmentTypeV2::Pledge {
+                    pledge_count_before_executing: 0,
+                },
+            ),
+        ];
+        let mut genesis = epoch_header(0, 0, 1);
+        genesis.append_commitments(&genesis_commitments)?;
+        // Height 6 is the epoch before E. Its timestamp is before activation.
+        let before = epoch_header(6, 1_000, 2);
+        let mut activation_block = epoch_header(12, 10_000, 7);
+        activation_block.vdf_limiter_info.global_step_number = 31;
+        let activation_commitments = vec![
+            commitment(&config.consensus, miner_at_e, 3, CommitmentTypeV2::Stake),
+            commitment(
+                &config.consensus,
+                miner_at_e,
+                4,
+                CommitmentTypeV2::Pledge {
+                    pledge_count_before_executing: 0,
+                },
+            ),
+        ];
+        activation_block.append_commitments(&activation_commitments)?;
+
+        let mut live = EpochSnapshot::new(genesis.clone(), genesis_commitments.clone(), &config);
+        live.perform_epoch_tasks(&Some(genesis.clone()), &before, Vec::new())?;
+        let pre_e = assignment_records(&live);
+        assert!(
+            !pre_e.is_empty(),
+            "the pre-activation pledge has no assignment"
+        );
+        assert!(
+            pre_e.values().all(|(_, packing)| *packing == legacy),
+            "pre-activation assignments are not legacy: {pre_e:?}"
+        );
+
+        live.perform_epoch_tasks(
+            &Some(before.clone()),
+            &activation_block,
+            activation_commitments.clone(),
+        )?;
+        assert_eq!(
+            live.partition_resize
+                .expect("E activates partition resize")
+                .params
+                .entropy_packing_iterations,
+            fission_iterations
+        );
+        let at_e = assignment_records(&live);
+        for (hash, (miner, packing)) in &pre_e {
+            let (current_miner, current_packing) = at_e
+                .get(hash)
+                .unwrap_or_else(|| panic!("pre-activation assignment {hash} is missing after E"));
+            assert_eq!(*current_miner, *miner, "{hash}");
+            assert_eq!(*current_packing, legacy, "{hash}");
+            assert_eq!(*packing, legacy, "{hash}");
+        }
+        let created: Vec<_> = at_e
+            .iter()
+            .filter(|(hash, _)| !pre_e.contains_key(hash))
+            .collect();
+        assert!(
+            !created.is_empty(),
+            "E created no assignment for the new pledge"
+        );
+        for (hash, (miner, packing)) in created {
+            assert_eq!(*miner, miner_at_e, "{hash}");
+            assert_eq!(*packing, fission, "{hash}");
+        }
+
+        // Same entry point as block-tree restore: genesis `new`, then `replay_epoch_data`.
+        let mut replayed = EpochSnapshot::new(genesis, genesis_commitments, &config);
+        replayed.replay_epoch_data(vec![
+            EpochBlockData {
+                epoch_block: before,
+                commitments: Vec::new(),
+            },
+            EpochBlockData {
+                epoch_block: activation_block,
+                commitments: activation_commitments,
+            },
+        ])?;
+        assert_eq!(assignment_records(&replayed), at_e);
         Ok(())
     }
 

@@ -56,12 +56,12 @@ const PENDING_ROOM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// Spans inside `range` that an entropy retry may still pack.
 ///
-/// Empty when the assignment is gone or the hash changed. A range that is
+/// Empty when the assignment is gone or the entropy identity changed. A range that is
 /// still entirely uninitialized comes back as that one span. This is a hint.
 /// [`irys_domain::StorageModule::write_entropy_chunk`] decides the write.
 pub(crate) fn entropy_target_ranges(
     storage_module: &irys_domain::StorageModule,
-    packed_for: irys_types::partition::PartitionHash,
+    packed_for: irys_types::partition::EntropyIdentity,
     range: PartitionChunkRange,
 ) -> Vec<PartitionChunkRange> {
     storage_module
@@ -189,6 +189,16 @@ pub struct PackingService {
     /// is read and before the first write.
     #[cfg(all(test, not(feature = "nvidia")))]
     pack_pause: Arc<Mutex<Option<Arc<strategies::cpu::PackPause>>>>,
+
+    /// Shared with the CPU strategy. Tests pause a computed chunk at the
+    /// entropy write.
+    #[cfg(all(test, not(feature = "nvidia")))]
+    write_gate: Arc<Mutex<Option<Arc<strategies::cpu::WriteGate>>>>,
+
+    /// Jobs this process has finished after taking them, including a drop.
+    /// Idle can be true before the worker dequeues a request.
+    #[cfg(test)]
+    jobs_finished: Arc<AtomicUsize>,
 }
 
 impl PackingService {
@@ -201,6 +211,8 @@ impl PackingService {
         let runtime_handle = tokio::runtime::Handle::current();
         #[cfg(all(test, not(feature = "nvidia")))]
         let pack_pause = Arc::new(Mutex::new(None));
+        #[cfg(all(test, not(feature = "nvidia")))]
+        let write_gate = Arc::new(Mutex::new(None));
 
         // Initialize local packing strategy based on PACKING_TYPE
         let local_strategy: Arc<dyn PackingStrategy> = match PACKING_TYPE {
@@ -216,6 +228,10 @@ impl PackingService {
                     #[cfg(all(test, not(feature = "nvidia")))]
                     pack_pause.clone(),
                     // No test drives the pause under nvidia.
+                    #[cfg(all(test, feature = "nvidia"))]
+                    Arc::new(Mutex::new(None)),
+                    #[cfg(all(test, not(feature = "nvidia")))]
+                    write_gate.clone(),
                     #[cfg(all(test, feature = "nvidia"))]
                     Arc::new(Mutex::new(None)),
                 ))
@@ -234,6 +250,8 @@ impl PackingService {
                         runtime_handle,
                         packing_config.chain_id,
                         packing_config.concurrency,
+                        #[cfg(test)]
+                        Arc::new(Mutex::new(None)),
                         #[cfg(test)]
                         Arc::new(Mutex::new(None)),
                     ))
@@ -272,12 +290,26 @@ impl PackingService {
             remote_strategy,
             #[cfg(all(test, not(feature = "nvidia")))]
             pack_pause,
+            #[cfg(all(test, not(feature = "nvidia")))]
+            write_gate,
+            #[cfg(test)]
+            jobs_finished: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    fn jobs_finished(&self) -> usize {
+        self.jobs_finished.load(Ordering::Relaxed)
     }
 
     #[cfg(all(test, not(feature = "nvidia")))]
     fn set_pack_pause_for_test(&self, pause: Option<Arc<strategies::cpu::PackPause>>) {
         *self.pack_pause.lock().expect("pack pause") = pause;
+    }
+
+    #[cfg(all(test, not(feature = "nvidia")))]
+    fn set_write_gate_for_test(&self, gate: Option<Arc<strategies::cpu::WriteGate>>) {
+        *self.write_gate.lock().expect("write gate") = gate;
     }
 
     /// Try to poll a job from any non-empty queue, or wait for new work
@@ -325,6 +357,12 @@ impl PackingService {
                 None => continue,
             };
 
+            // Drop order is reverse. This guard is declared before the
+            // active-worker guard, so the finished count moves after that
+            // worker leaves the active set. An empty poll does not count.
+            #[cfg(test)]
+            let _finished = JobFinishedGuard(Arc::clone(&self.jobs_finished));
+
             let _guard = ActiveWorkerGuard::new(self.active_workers.clone(), self.notify.clone());
             metrics::record_packing_workers(
                 self.active_workers.load(Ordering::Relaxed) as u64,
@@ -333,22 +371,40 @@ impl PackingService {
 
             let storage_module = next_range.storage_module().clone();
             let job_chunk_range = *next_range.chunk_range();
-
-            let assignment = match storage_module.partition_assignment() {
+            // One snapshot. Entropy is the hash, miner, and packing captured
+            // with the request. A later assignment is a different identity, so
+            // this request must not write its bytes. The update that installed
+            // the new assignment queues its own pack.
+            let captured = next_range.assignment();
+            let captured_identity = captured.entropy_identity();
+            let current = match storage_module.partition_assignment() {
                 Some(v) => v,
                 None => {
                     warn!(target:"irys::packing", "Partition assignment for storage module {} is `None`, cannot pack requested range {:?}", &storage_module.id, &job_chunk_range);
                     continue;
                 }
             };
+            if current.entropy_identity() != captured_identity {
+                debug!(
+                    target: "irys::packing",
+                    storage_module_id = storage_module.id,
+                    chunk_range = ?job_chunk_range,
+                    captured_assignment = ?captured,
+                    current_assignment = ?current,
+                    "dropping packing request because the module assignment changed"
+                );
+                continue;
+            }
 
-            let mining_address = assignment.miner_address;
-            let partition_hash = assignment.partition_hash;
+            let mining_address = captured.miner_address;
+            let partition_hash = captured.partition_hash;
+            let packing = captured.packing;
             let storage_module_id = storage_module.id;
 
             // Re-check labels before this attempt. A retry of the original
             // range must not pack Data, or Entropy that already landed.
-            let targets = entropy_target_ranges(&storage_module, partition_hash, job_chunk_range);
+            let targets =
+                entropy_target_ranges(&storage_module, captured_identity, job_chunk_range);
             if targets.is_empty() {
                 continue;
             }
@@ -368,6 +424,7 @@ impl PackingService {
                             partition_hash,
                             storage_module_id,
                             short_writes_before_sync,
+                            packing,
                         )
                         .await
                         .is_ok()
@@ -385,20 +442,24 @@ impl PackingService {
                         partition_hash,
                         storage_module_id,
                         short_writes_before_sync,
+                        packing,
                     )
                     .await
                 {
                     warn!(target: "irys::packing", "Local packing failed for SM {}: {}", storage_module_id, e);
                     // Put back only spans that are still an entropy target,
-                    // and only while this job's hash is still assigned. A hash
-                    // change has its own pack. Data must not be queued again.
+                    // and only while this job's entropy identity is still
+                    // assigned. A hash, miner, or packing change has its own
+                    // pack. Data must not be queued again.
                     // One interval: a partition-sized span is not one checksum
                     // offset per chunk. The storage-module tick sends it.
-                    let same_hash = storage_module
+                    let same_identity = storage_module
                         .partition_assignment()
-                        .is_some_and(|current| current.partition_hash == partition_hash);
-                    if same_hash {
-                        for span in entropy_target_ranges(&storage_module, partition_hash, target) {
+                        .is_some_and(|current| current.entropy_identity() == captured_identity);
+                    if same_identity {
+                        for span in
+                            entropy_target_ranges(&storage_module, captured_identity, target)
+                        {
                             storage_module.requeue_packing_range(span.0);
                         }
                     }
@@ -580,6 +641,17 @@ impl PackingService {
     }
 }
 
+/// Counts one taken packing job when the worker finishes, including a drop.
+#[cfg(test)]
+struct JobFinishedGuard(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for JobFinishedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +670,19 @@ mod tests {
         partition::{PartitionAssignment, PartitionHash},
     };
     use tokio::sync::Semaphore;
+
+    /// `wait_for_idle` can return while the request is still on the ingress
+    /// channel. This waits until the worker has taken that request.
+    async fn wait_until_job_finished(service: &PackingService, finished_before: usize) {
+        let started = std::time::Instant::now();
+        while service.jobs_finished() == finished_before {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "packing request was not processed"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 
     #[test]
     fn short_writes_before_sync_saturates_past_u32() {
@@ -636,6 +721,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
         };
@@ -700,6 +786,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -769,6 +856,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -859,6 +947,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -896,6 +985,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             4,
         )?;
@@ -926,6 +1016,217 @@ mod tests {
         assert!(
             packs.is_empty(),
             "a hash change must not queue another pack of the old span, still queued: {packs:?}"
+        );
+        Ok(())
+    }
+
+    /// The pack is paused, then told to fail before it hashes. After the
+    /// packing changes, that failed job must not come back. The failure
+    /// returns before any chunk is hashed, so this test does not check a write.
+    #[cfg(not(feature = "nvidia"))]
+    #[test_log::test(tokio::test)]
+    async fn packing_change_before_hash_does_not_requeue_the_failed_job() -> eyre::Result<()> {
+        use std::sync::Arc;
+
+        use super::strategies::cpu::PackPause;
+        use irys_types::partition_packing::PartitionPacking;
+        use tokio::sync::Notify;
+
+        let tmp_dir = TempDirBuilder::new().prefix("repack_pack_requeue").build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp_dir.path().to_path_buf();
+        let consensus = node_config.consensus_config();
+        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
+            entropy_packing_iterations: 1,
+            num_chunks_in_partition: 4,
+            chunk_size: 32,
+            ..consensus
+        });
+        let config = Config::new_with_random_peer_id(node_config);
+        let partition_hash = PartitionHash::zero();
+        let recorded = PartitionPacking::legacy(&config.consensus);
+        let submodule_dir = tmp_dir.path().join("hdd0");
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: recorded,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+
+        let packing = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        let pause = Arc::new(PackPause {
+            started: Notify::new(),
+            release: Notify::new(),
+            fail_with: std::sync::Mutex::new(None),
+        });
+        let started = pause.started.notified();
+        tokio::pin!(started);
+        assert!(
+            !started.as_mut().enable(),
+            "the pause must not already be notified"
+        );
+        packing.set_pack_pause_for_test(Some(Arc::clone(&pause)));
+        handle.send(request)?;
+
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .expect("pack starts while the module still has the old packing");
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: recorded.iterations() + 1,
+        };
+        storage_module.reset_with_assignment(
+            Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: next_packing,
+            }),
+            4,
+        )?;
+        assert_eq!(
+            storage_module
+                .partition_assignment()
+                .expect("still assigned")
+                .packing,
+            next_packing
+        );
+        *pause.fail_with.lock().expect("fail flag") =
+            Some("stopped after the packing changed".to_string());
+        pause.release.notify_one();
+        handle
+            .waiter()
+            .wait_for_idle(Some(Duration::from_secs(10)))
+            .await?;
+
+        let ranges = storage_module.take_crc_repair_ranges();
+        assert!(
+            ranges.is_empty(),
+            "a packing change must not requeue the old pack, still queued: {ranges:?}"
+        );
+        let packs = storage_module.take_packing_ranges();
+        assert!(
+            packs.is_empty(),
+            "a packing change must not queue another pack of the old span, still queued: {packs:?}"
+        );
+        Ok(())
+    }
+
+    /// A computed chunk waits at the write. A packing change then rejects
+    /// that write. The old identity is not packed again. A successful write
+    /// after the reset would leave entropy at offset 0.
+    #[cfg(not(feature = "nvidia"))]
+    #[test_log::test(tokio::test)]
+    async fn packing_change_before_the_write_rejects_the_old_bytes() -> eyre::Result<()> {
+        use std::sync::Arc;
+
+        use super::strategies::cpu::WriteGate;
+        use irys_domain::ChunkType;
+        use irys_types::partition_packing::PartitionPacking;
+
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("repack_write_rejected")
+            .build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp_dir.path().to_path_buf();
+        let consensus = node_config.consensus_config();
+        node_config.consensus = irys_types::ConsensusOptions::Custom(ConsensusConfig {
+            entropy_packing_iterations: 1,
+            num_chunks_in_partition: 4,
+            chunk_size: 32,
+            ..consensus
+        });
+        let config = Config::new_with_random_peer_id(node_config);
+        let partition_hash = PartitionHash::zero();
+        let recorded = PartitionPacking::legacy(&config.consensus);
+        let submodule_dir = tmp_dir.path().join("hdd0");
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: recorded,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+
+        let packing = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        let gate = Arc::new(WriteGate::new());
+        packing.set_write_gate_for_test(Some(Arc::clone(&gate)));
+        struct Release<'a>(&'a WriteGate);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        // A failed reset returns before the explicit release. Drop unblocks the packer.
+        let _release = Release(&gate);
+        handle.send(request)?;
+
+        let gate_for_wait = Arc::clone(&gate);
+        let reached = tokio::task::spawn_blocking(move || {
+            gate_for_wait.wait_arrived(Duration::from_secs(10))
+        })
+        .await
+        .expect("gate wait");
+        assert!(reached, "the computed chunk reaches the write");
+
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: recorded.iterations() + 1,
+        };
+        storage_module.reset_with_assignment(
+            Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: next_packing,
+            }),
+            4,
+        )?;
+        gate.release();
+        handle
+            .waiter()
+            .wait_for_idle(Some(Duration::from_secs(10)))
+            .await?;
+
+        assert_eq!(
+            storage_module.get_chunk_type(&PartitionChunkOffset(0)),
+            Some(ChunkType::Uninitialized),
+            "the write for the old packing must be rejected"
+        );
+        let ranges = storage_module.take_crc_repair_ranges();
+        assert!(
+            ranges.is_empty(),
+            "a rejected write must not requeue the old pack, still queued: {ranges:?}"
+        );
+        let packs = storage_module.take_packing_ranges();
+        assert!(
+            packs.is_empty(),
+            "a rejected write must not queue another pack of the old span, still queued: {packs:?}"
         );
         Ok(())
     }
@@ -964,6 +1265,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -1104,6 +1406,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, 4096),
@@ -1213,6 +1516,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
         };
@@ -1344,6 +1648,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 irys_types::partition_chunk_offset_ie!(0, num_chunks),
@@ -1432,6 +1737,227 @@ mod tests {
             assert_eq!(chunk.0.first(), out.first());
         }
 
+        Ok(())
+    }
+
+    /// The assignment's iteration count wins over the consensus constant.
+    #[test_log::test(tokio::test)]
+    async fn cpu_strategy_packs_with_assignment_packing() -> eyre::Result<()> {
+        let partition_hash = PartitionHash::zero();
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("cpu_assignment_packing")
+            .with_tracing()
+            .build();
+        let node_config = NodeConfig {
+            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
+                entropy_packing_iterations: 2,
+                num_chunks_in_partition: 4,
+                chunk_size: 32,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1,
+                max_pending_write_bytes: None,
+                entropy_sweep_interval_millis: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            packing: irys_types::PackingConfig {
+                local: irys_types::LocalPackingConfig {
+                    cpu_packing_concurrency: 1,
+                    // 0 keeps the CUDA build on the CPU. A non-zero batch uses the GPU.
+                    gpu_packing_batch_size: 0.into(),
+                    cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
+                },
+                remote: Default::default(),
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let assignment_packing =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
+        assert_ne!(
+            assignment_packing,
+            irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            "the assignment must not use the consensus iteration count"
+        );
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: assignment_packing,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), "hdd0".into())],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+
+        let packing = PackingService::new(Arc::new(config.clone()));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        let finished_before = packing.jobs_finished();
+        handle.send(request)?;
+        wait_until_job_finished(&packing, finished_before).await;
+        storage_module.force_sync_pending_chunks()?;
+
+        let stored = storage_module.read_chunks(ie(
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(1),
+        ))?;
+        let (chunk, _) = stored
+            .get(&PartitionChunkOffset::from(0))
+            .expect("chunk 0 was packed");
+        let mut expected = Vec::with_capacity(config.consensus.chunk_size as usize);
+        irys_packing::compute_entropy(
+            assignment_packing,
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            config.consensus.chunk_size as usize,
+            &mut expected,
+            config.consensus.chain_id,
+        );
+        assert_eq!(chunk, &expected);
+        Ok(())
+    }
+
+    /// One field of the assignment the request was built for.
+    #[derive(Clone, Copy)]
+    enum StaleAssignmentField {
+        Hash,
+        Miner,
+        Packing,
+    }
+
+    /// A request keeps the assignment it was built for. Once the module's
+    /// hash, miner, or packing changes, that request must not write entropy.
+    /// The assignment update queues a new request for the new assignment.
+    #[rstest::rstest]
+    #[case::hash(StaleAssignmentField::Hash)]
+    #[case::miner(StaleAssignmentField::Miner)]
+    #[case::packing(StaleAssignmentField::Packing)]
+    #[test_log::test(tokio::test)]
+    async fn reassigned_request_writes_no_entropy(
+        #[case] field: StaleAssignmentField,
+    ) -> eyre::Result<()> {
+        let partition_hash = PartitionHash::zero();
+        let tmp_dir = TempDirBuilder::new()
+            .prefix("reassigned_request")
+            .with_tracing()
+            .build();
+        let node_config = NodeConfig {
+            consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
+                entropy_packing_iterations: 2,
+                num_chunks_in_partition: 4,
+                chunk_size: 32,
+                ..ConsensusConfig::testing()
+            }),
+            storage: StorageSyncConfig {
+                num_writes_before_sync: 1,
+                max_pending_write_bytes: None,
+                entropy_sweep_interval_millis: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            },
+            packing: irys_types::PackingConfig {
+                local: irys_types::LocalPackingConfig {
+                    cpu_packing_concurrency: 1,
+                    gpu_packing_batch_size: 1.into(),
+                    cpu_packing_thread_priority: irys_types::CpuPackingThreadPriority::Idle,
+                },
+                remote: Default::default(),
+            },
+            base_directory: tmp_dir.path().to_path_buf(),
+            ..NodeConfig::testing()
+        };
+        let config = Config::new_with_random_peer_id(node_config);
+        let assignment_a =
+            irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 3 };
+        // Absolute. `assign_partition` writes `packing_params.toml` on this path.
+        let submodule_dir = tmp_dir.path().join("hdd0");
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash,
+                miner_address: config.node_config.miner_address(),
+                ledger_id: None,
+                slot_index: None,
+                packing: assignment_a,
+            }),
+            submodules: vec![(irys_types::partition_chunk_offset_ie!(0, 4), submodule_dir)],
+        };
+        let storage_module = Arc::new(StorageModule::new(&info, &config)?);
+        let request = PackingRequest::new(
+            storage_module.clone(),
+            PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 0)),
+        )?;
+        assert_eq!(request.packing(), assignment_a);
+
+        let miner_a = config.node_config.miner_address();
+        let next = PartitionAssignment {
+            partition_hash: match field {
+                StaleAssignmentField::Hash => PartitionHash::repeat_byte(1),
+                StaleAssignmentField::Miner | StaleAssignmentField::Packing => partition_hash,
+            },
+            miner_address: match field {
+                StaleAssignmentField::Miner => irys_types::IrysAddress::repeat_byte(0x11),
+                StaleAssignmentField::Hash | StaleAssignmentField::Packing => miner_a,
+            },
+            ledger_id: None,
+            slot_index: None,
+            packing: match field {
+                StaleAssignmentField::Packing => {
+                    irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 }
+                }
+                StaleAssignmentField::Hash | StaleAssignmentField::Miner => assignment_a,
+            },
+        };
+        match field {
+            StaleAssignmentField::Hash => {
+                assert_ne!(next.partition_hash, partition_hash);
+                assert_eq!(next.miner_address, miner_a);
+                assert_eq!(next.packing, assignment_a);
+            }
+            StaleAssignmentField::Miner => {
+                assert_eq!(next.partition_hash, partition_hash);
+                assert_ne!(next.miner_address, miner_a);
+                assert_eq!(next.packing, assignment_a);
+            }
+            StaleAssignmentField::Packing => {
+                assert_eq!(next.partition_hash, partition_hash);
+                assert_eq!(next.miner_address, miner_a);
+                assert_ne!(next.packing, assignment_a);
+            }
+        }
+        storage_module.assign_partition(next, 2)?;
+        assert_eq!(request.packing(), assignment_a);
+
+        let packing = PackingService::new(Arc::new(config));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let _controllers = packing.spawn_packing_controllers(runtime_handle.clone());
+        let handle = packing.spawn_tokio_service(runtime_handle);
+        let finished_before = packing.jobs_finished();
+        handle.send(request)?;
+        wait_until_job_finished(&packing, finished_before).await;
+        storage_module.force_sync_pending_chunks()?;
+
+        assert_eq!(
+            storage_module.get_chunk_type(&PartitionChunkOffset::from(0)),
+            Some(ChunkType::Uninitialized),
+            "a request built for assignment A must not write entropy after reassignment to B"
+        );
+        assert!(
+            storage_module.get_intervals(ChunkType::Entropy).is_empty(),
+            "the range must stay free of entropy"
+        );
         Ok(())
     }
 
@@ -1720,12 +2246,12 @@ mod tests {
         let tmp_dir = TempDirBuilder::new().prefix("entropy_range_scan").build();
         let config = create_test_config_with_chunks(&tmp_dir, 1, CHUNKS);
         let module = create_test_storage_module(&config, &tmp_dir, 0)?;
-        let hash = module
+        let identity = module
             .partition_assignment()
             .expect("assigned")
-            .partition_hash;
+            .entropy_identity();
         let full = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(0, 63));
-        let all = entropy_target_ranges(&module, hash, full);
+        let all = entropy_target_ranges(&module, identity, full);
         assert_eq!(all.len(), 1, "a fresh module is one uninitialized span");
         assert_eq!(all[0].0.start().0, 0);
         assert_eq!(all[0].0.end().0, 63);
@@ -1749,7 +2275,7 @@ mod tests {
 
         let one = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(1, 1));
         let before = module.interval_visit_count();
-        let targets = entropy_target_ranges(&module, hash, one);
+        let targets = entropy_target_ranges(&module, identity, one);
         let visits = module.interval_visit_count() - before;
         assert_eq!(targets.len(), 1, "offset 1 stays uninitialized");
         assert_eq!(targets[0].0.start().0, 1);
@@ -1760,13 +2286,13 @@ mod tests {
             module.write_chunk(PartitionChunkOffset(1), vec![0xD4_u8; 32], ChunkType::Data,),
             "pending data"
         );
-        let pending = entropy_target_ranges(&module, hash, one);
+        let pending = entropy_target_ranges(&module, identity, one);
         assert!(
             pending.is_empty(),
             "pending data inside the range is still a pack target"
         );
         let neighbor = PartitionChunkRange(irys_types::partition_chunk_offset_ii!(3, 3));
-        let neighbor_targets = entropy_target_ranges(&module, hash, neighbor);
+        let neighbor_targets = entropy_target_ranges(&module, identity, neighbor);
         assert_eq!(neighbor_targets.len(), 1);
         assert_eq!(neighbor_targets[0].0.start().0, 3);
         Ok(())
@@ -1826,6 +2352,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 ie(
@@ -1895,6 +2422,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(
                 ie(PartitionChunkOffset(0), PartitionChunkOffset(4)),

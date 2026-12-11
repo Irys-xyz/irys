@@ -1,17 +1,16 @@
 //! Scaled partition-resize transition on actual node services. No data transaction spans slots.
 use crate::utils::IrysNodeTest;
-use irys_types::{NodeConfig, UnixTimestamp, hardfork_config::Fission};
+use actix_web::body::MessageBody;
+use actix_web::dev::{Service, ServiceResponse};
+use actix_web::http::StatusCode;
+use actix_web::test::{TestRequest, call_service, read_body_json};
+use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
+use irys_types::partition_packing::PartitionPacking;
+use irys_types::{H256, NodeConfig, PartitionChunkOffset, UnixTimestamp, hardfork_config::Fission};
 use std::time::Duration;
 
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
-    let resize = Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-    };
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
     c.num_chunks_in_partition = 20;
@@ -20,6 +19,14 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     c.block_migration_depth = 2;
     c.block_tree_depth = 6;
     c.epoch.submit_ledger_epoch_length = 100;
+    let resize = Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+        entropy_packing_iterations: c.entropy_packing_iterations,
+    };
     c.hardforks.fission = Some(resize);
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE", 30)
@@ -242,6 +249,225 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Assignments created before Fission activation keep the legacy iteration count.
+/// One partition assigned before activation still holds entropy at that count,
+/// not at the Fission count. A pledge after activation packs and mines at the
+/// Fission count, and the genesis node accepts that block.
+#[test_log::test(tokio::test)]
+async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(4);
+    let peer_signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&peer_signer]);
+    let c = config.consensus.get_mut();
+    let legacy_iterations = c.entropy_packing_iterations;
+    let chunk_size = c.chunk_size as usize;
+    let chain_id = c.chain_id;
+    let fission_iterations = legacy_iterations
+        .checked_mul(2)
+        .expect("twice the testing iterations fits in u32");
+    c.num_chunks_in_partition = 20;
+    c.num_chunks_in_recall_range = 10;
+    c.difficulty_adjustment.difficulty_adjustment_interval = 6;
+    c.block_migration_depth = 2;
+    c.block_tree_depth = 6;
+    c.epoch.submit_ledger_epoch_length = 100;
+    c.hardforks.fission = Some(Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+        entropy_packing_iterations: fission_iterations,
+    });
+
+    let genesis = IrysNodeTest::new_genesis(config)
+        .start_and_wait_for_packing("RESIZE_PACK", 30)
+        .await;
+    let before = genesis.get_canonical_epoch_snapshot();
+    let legacy = PartitionPacking::legacy(&before.config.consensus);
+    let fission = PartitionPacking::Sha256Matrix {
+        iterations: fission_iterations,
+    };
+    assert_eq!(
+        legacy,
+        PartitionPacking::Sha256Matrix {
+            iterations: legacy_iterations,
+        }
+    );
+    // The two counts must differ, or a legacy pack would satisfy the Fission assertions.
+    assert_ne!(legacy, fission);
+    assert!(before.partition_resize.is_none());
+    let pre_e = assigned_packings(&before);
+    assert!(
+        !pre_e.is_empty(),
+        "genesis has no partition assignments to keep"
+    );
+    assert!(
+        pre_e.iter().all(|(_, packing)| *packing == legacy),
+        "pre-activation assignments are not legacy: {pre_e:?}"
+    );
+
+    // Height 4 is E. The tip must move past it before any new pledge.
+    genesis.mine_blocks(5).await?;
+    let tip_height = genesis.get_canonical_chain_height().await;
+    assert!(tip_height > 4, "tip {tip_height} is not past activation");
+    let activation = genesis.get_block_by_height(4).await?;
+    let activated = genesis.get_canonical_epoch_snapshot();
+    let state = activated
+        .partition_resize
+        .expect("partition resize activates at height 4");
+    assert_eq!(state.activation_height, 4);
+    assert_eq!(state.activation_hash, activation.block_hash);
+    assert_eq!(
+        state.params.entropy_packing_iterations, fission_iterations,
+        "activation must carry the Fission iteration count"
+    );
+    assert_assignments_keep(&activated, &pre_e, legacy);
+    // Offset 0 is fixed. A mined PoA offset depends on the recall draw.
+    // The stored bytes show which count packed this pre-activation partition.
+    assert_pre_activation_capacity_entropy(
+        &genesis, &activated, &pre_e, legacy, fission, chunk_size, chain_id,
+    );
+    let partition_chunks = activated.partition_chunks();
+
+    let peer_address = peer_signer.address();
+    let peer = IrysNodeTest::new(genesis.testing_peer_with_signer(&peer_signer))
+        .start_with_name("RESIZE_PEER")
+        .await;
+    IrysNodeTest::announce_between(&genesis, &peer).await?;
+    peer.wait_until_height(tip_height, 30).await?;
+
+    let epoch_height = genesis.stake_and_pledge_peers(&[&peer], 30).await?;
+    assert!(
+        epoch_height > 4,
+        "assigning epoch {epoch_height} is not after activation"
+    );
+    let peer_assignments = genesis.get_partition_assignments(peer_address);
+    assert_eq!(
+        peer_assignments.len(),
+        1,
+        "one pledge assigns one partition, got {peer_assignments:?}"
+    );
+    let peer_assignment = peer_assignments[0];
+    assert_eq!(peer_assignment.packing, fission);
+    assert!(
+        !pre_e
+            .iter()
+            .any(|(hash, _)| *hash == peer_assignment.partition_hash),
+        "post-activation pledge reused pre-activation partition {}",
+        peer_assignment.partition_hash
+    );
+    assert_eq!(
+        peer.get_partition_assignments(peer_address),
+        peer_assignments,
+        "peer view of its assignment differs from genesis"
+    );
+    assert_assignments_keep(&genesis.get_canonical_epoch_snapshot(), &pre_e, legacy);
+
+    let peer_hash = peer_assignment.partition_hash;
+    if tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if peer_partition_is_packed(&peer, peer_hash, fission, partition_chunks) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        eyre::bail!(
+            "peer did not pack {peer_hash} at {fission:?}; storage modules {:?}",
+            peer_storage_assignments(&peer)
+        );
+    }
+    peer.wait_for_packing(30).await;
+    assert!(
+        peer_partition_is_packed(&peer, peer_hash, fission, partition_chunks),
+        "packing went idle before the Fission partition was fully packed"
+    );
+
+    let mined = peer.mine_block().await?;
+    assert_eq!(mined.miner_address, peer_address);
+    assert_eq!(mined.poa.partition_hash, peer_hash);
+    assert!(u64::from(mined.poa.partition_chunk_offset) < partition_chunks);
+    // `PartitionAssignment.packing` stores the iteration count. A capacity
+    // PoA chunk is the entropy, so the bytes show which count produced them.
+    assert!(
+        !mined.poa.is_data_poa(),
+        "peer block is a data PoA, so poa.chunk is not entropy"
+    );
+    let poa_chunk = mined
+        .poa
+        .chunk
+        .as_ref()
+        .expect("capacity PoA includes the chunk")
+        .0
+        .clone();
+    let offset = u64::from(mined.poa.partition_chunk_offset);
+    let mut fission_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        PartitionPacking::Sha256Matrix {
+            iterations: fission_iterations,
+        },
+        peer_address,
+        offset,
+        mined.poa.partition_hash,
+        chunk_size,
+        &mut fission_entropy,
+        chain_id,
+    );
+    assert_eq!(
+        poa_chunk, fission_entropy,
+        "PoA chunk is not entropy at the Fission iteration count"
+    );
+    let mut legacy_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        PartitionPacking::Sha256Matrix {
+            iterations: legacy_iterations,
+        },
+        peer_address,
+        offset,
+        mined.poa.partition_hash,
+        chunk_size,
+        &mut legacy_entropy,
+        chain_id,
+    );
+    assert_ne!(
+        poa_chunk, legacy_entropy,
+        "PoA chunk matches entropy at the legacy iteration count"
+    );
+
+    let canonical_hash = genesis.wait_until_height(mined.height, 30).await?;
+    assert_eq!(
+        canonical_hash, mined.block_hash,
+        "genesis canonical chain did not adopt the peer block"
+    );
+    let tip = genesis.get_max_difficulty_block();
+    assert_eq!(tip.block_hash, mined.block_hash);
+    assert_eq!(tip.height, mined.height);
+
+    let app = peer.start_public_api().await;
+    let body = get_json(&app, &format!("/v1/ledger/{peer_address}/assignments")).await;
+    let rows = body["assignments"].as_array().expect("assignments array");
+    let hash_json = serde_json::to_value(peer_hash).expect("partition hash json");
+    let row = rows
+        .iter()
+        .find(|row| row["partition_hash"] == hash_json)
+        .unwrap_or_else(|| panic!("ledger response missing partition {peer_hash}: {body}"));
+    assert_eq!(
+        row["packing"],
+        serde_json::json!({
+            "format": "sha256Matrix",
+            "iterations": fission_iterations,
+        })
+    );
+
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}
+
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Result<()> {
     use crate::utils::wait_for_block_event;
@@ -256,12 +482,18 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
     c.block_migration_depth = 10;
     c.block_tree_depth = 20;
     c.epoch.submit_ledger_epoch_length = 100;
+    // A few above legacy. The same count would hide a restamp of pre-E assignments.
+    let fission_iterations = c
+        .entropy_packing_iterations
+        .checked_add(4)
+        .expect("legacy iterations plus 4 fits in u32");
     c.hardforks.fission = Some(Fission {
         activation_timestamp: UnixTimestamp::from_secs(0),
         partition_chunks: 8,
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
+        entropy_packing_iterations: fission_iterations,
     });
     let resize = c.hardforks.fission.take().unwrap();
     let genesis = IrysNodeTest::new_genesis(config)
@@ -304,6 +536,13 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
             .canonical_epoch_snapshot()
             .partition_resize
             .is_none()
+    );
+    let pre_e = assigned_packings(
+        &genesis
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .canonical_epoch_snapshot(),
     );
     genesis.gossip_disable();
     peer.gossip_disable();
@@ -382,6 +621,22 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
             .partition_resize,
         Some(replacement)
     );
+    let settled = genesis
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    let legacy = PartitionPacking::legacy(&settled.config.consensus);
+    let fission = PartitionPacking::Sha256Matrix {
+        iterations: fission_iterations,
+    };
+    assert_ne!(legacy, fission);
+    assert!(
+        !pre_e.is_empty(),
+        "pre-activation snapshot has no assignments"
+    );
+    assert_assignments_keep(&settled, &pre_e, legacy);
+    assert_eq!(settled.active_partition_packing(), fission);
     let child = genesis.mine_block().await?;
     assert!(u64::from(child.poa.partition_chunk_offset) < 8);
     peer.stop().await;
@@ -405,6 +660,7 @@ async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
+        entropy_packing_iterations: c.entropy_packing_iterations,
     });
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_PENDING", 30)
@@ -444,4 +700,186 @@ async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()
     );
     node.stop().await;
     Ok(())
+}
+
+fn assigned_packings(snapshot: &EpochSnapshot) -> Vec<(H256, PartitionPacking)> {
+    snapshot
+        .partition_assignments
+        .data_partitions
+        .values()
+        .chain(snapshot.partition_assignments.capacity_partitions.values())
+        .map(|assignment| (assignment.partition_hash, assignment.packing))
+        .collect()
+}
+
+/// Entropy at offset 0 of one partition assigned before activation.
+///
+/// Slot fill in this config takes every genesis partition into a data ledger,
+/// so a partition with no ledger may not remain. A capacity partition is
+/// preferred. Otherwise the lowest pre-activation hash is used. No data has
+/// been posted, so offset 0 is still entropy. The hash order keeps the choice
+/// stable.
+fn assert_pre_activation_capacity_entropy(
+    node: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+    snapshot: &EpochSnapshot,
+    pre_activation: &[(H256, PartitionPacking)],
+    legacy: PartitionPacking,
+    fission: PartitionPacking,
+    chunk_size: usize,
+    chain_id: u64,
+) {
+    let modules = node.node_ctx.storage_modules_guard.read();
+    let mut held: Vec<_> = modules
+        .iter()
+        .filter_map(|module| {
+            let assignment = module.partition_assignment()?;
+            if assignment.packing != legacy {
+                return None;
+            }
+            if !pre_activation
+                .iter()
+                .any(|(hash, packing)| *hash == assignment.partition_hash && *packing == legacy)
+            {
+                return None;
+            }
+            Some((assignment, module))
+        })
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "genesis stores no pre-activation partition"
+    );
+    // Capacity (no ledger) first, then the lowest hash.
+    held.sort_by_key(|(assignment, _)| (assignment.ledger_id.is_some(), assignment.partition_hash));
+    let (assignment, module) = &held[0];
+    let hash = assignment.partition_hash;
+    let stored = snapshot
+        .partition_assignments
+        .capacity_partitions
+        .get(&hash)
+        .or_else(|| snapshot.partition_assignments.data_partitions.get(&hash))
+        .unwrap_or_else(|| panic!("pre-activation partition {hash} left the snapshot"));
+    assert_eq!(
+        stored.packing, legacy,
+        "pre-activation partition {hash} no longer has the legacy stamp"
+    );
+
+    let offset = PartitionChunkOffset::from(0_u32);
+    let read = module
+        .read_chunks(irys_types::partition_chunk_offset_ie!(0, 1))
+        .unwrap_or_else(|err| panic!("read pre-activation capacity chunk {hash}: {err}"));
+    let (bytes, chunk_type) = read
+        .get(&offset)
+        .unwrap_or_else(|| panic!("pre-activation partition {hash} has no chunk at offset 0"));
+    assert_eq!(
+        *chunk_type,
+        ChunkType::Entropy,
+        "pre-activation capacity chunk is not entropy"
+    );
+
+    let mut legacy_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        legacy,
+        assignment.miner_address,
+        0,
+        hash,
+        chunk_size,
+        &mut legacy_entropy,
+        chain_id,
+    );
+    assert_eq!(
+        bytes, &legacy_entropy,
+        "pre-activation partition {hash} is not entropy at the legacy count"
+    );
+    let mut fission_entropy = Vec::new();
+    irys_packing::compute_entropy(
+        fission,
+        assignment.miner_address,
+        0,
+        hash,
+        chunk_size,
+        &mut fission_entropy,
+        chain_id,
+    );
+    assert_ne!(
+        bytes, &fission_entropy,
+        "pre-activation partition {hash} matches entropy at the Fission count"
+    );
+}
+
+fn assert_assignments_keep(
+    snapshot: &EpochSnapshot,
+    pre_activation: &[(H256, PartitionPacking)],
+    legacy: PartitionPacking,
+) {
+    for (hash, packing) in pre_activation {
+        assert_eq!(*packing, legacy);
+        let current = snapshot
+            .partition_assignments
+            .data_partitions
+            .get(hash)
+            .or_else(|| snapshot.partition_assignments.capacity_partitions.get(hash))
+            .unwrap_or_else(|| panic!("pre-activation partition {hash} is no longer assigned"));
+        assert_eq!(
+            current.packing, legacy,
+            "pre-activation partition {hash} changed packing"
+        );
+    }
+}
+
+fn peer_partition_is_packed(
+    peer: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+    partition_hash: H256,
+    packing: PartitionPacking,
+    chunks: u64,
+) -> bool {
+    let modules = peer.node_ctx.storage_modules_guard.read();
+    modules.iter().any(|module| {
+        module.partition_assignment().is_some_and(|assignment| {
+            assignment.partition_hash == partition_hash && assignment.packing == packing
+        }) && entropy_covers_partition(module, chunks)
+    })
+}
+
+fn peer_storage_assignments(
+    peer: &IrysNodeTest<irys_chain::IrysNodeCtx>,
+) -> Vec<Option<irys_types::partition::PartitionAssignment>> {
+    peer.node_ctx
+        .storage_modules_guard
+        .read()
+        .iter()
+        .map(|module| module.partition_assignment())
+        .collect()
+}
+
+/// Every chunk of the post-activation partition is entropy.
+/// A prefix-only pack can miss the offset the miner later recalls.
+fn entropy_covers_partition(module: &StorageModule, chunks: u64) -> bool {
+    if chunks == 0 {
+        return false;
+    }
+    let mut covered = vec![false; chunks as usize];
+    for interval in module.get_intervals(ChunkType::Entropy) {
+        let start: u32 = interval.start().into();
+        let end: u32 = interval.end().into();
+        for offset in start..=end {
+            let offset = offset as usize;
+            if offset < covered.len() {
+                covered[offset] = true;
+            }
+        }
+    }
+    covered.iter().all(|packed| *packed)
+}
+
+async fn get_json<T, B>(app: &T, uri: &str) -> serde_json::Value
+where
+    T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
+    B: MessageBody,
+{
+    let req = TestRequest::get().uri(uri).to_request();
+    let resp = call_service(app, req).await;
+    let status = resp.status();
+    assert_eq!(status, StatusCode::OK, "GET {uri} should succeed");
+    read_body_json(resp).await
 }
