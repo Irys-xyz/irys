@@ -4811,23 +4811,29 @@ fn ledger_tx_ids_in(header: &IrysBlockHeader, ledger: DataLedger) -> Option<Vec<
 
 /// Walk the owning block's ledger txs in `tx_ids` order.
 ///
-/// Recent blocks live in `block_tree` (not yet migrated). Older blocks are read
-/// from the consensus DB, one header at a time, so a `Break` ends the walk
-/// without reading the next header. A missing ledger or tx header on the DB path is a local index inconsistency
-/// (`BlockBoundsLookupError`), not a consensus reject. When the block is in the
-/// tree, a missing ledger is an empty walk — the same as the historical scan.
+/// `visit` receives each header and the ledger leaf count. The count is known
+/// before the walk: `get_ledger_txs(ledger).len()` when the block is in the
+/// tree, and `tx_ids.len()` when the block is read from the consensus DB.
+/// Recent blocks live in `block_tree` (not yet migrated). Older blocks are
+/// read from the consensus DB, one header at a time, so a `Break` ends the
+/// walk without reading the next header. A missing ledger or tx header on the
+/// DB path is a local index inconsistency (`BlockBoundsLookupError`), not a
+/// consensus reject. When the block is in the tree, a missing ledger is an
+/// empty walk — the same as the historical scan.
 fn visit_owning_ledger_txs<T>(
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     owning_block_hash: BlockHash,
     ledger: DataLedger,
-    mut visit: impl FnMut(&DataTransactionHeader) -> ControlFlow<T>,
+    mut visit: impl FnMut(&DataTransactionHeader, usize) -> ControlFlow<T>,
 ) -> Result<Option<T>, PreValidationError> {
     {
         let tree = block_tree_guard.read();
         if let Some(sealed) = tree.get_sealed_block(&owning_block_hash) {
-            for header in sealed.transactions().get_ledger_txs(ledger) {
-                if let ControlFlow::Break(found) = visit(header) {
+            let headers = sealed.transactions().get_ledger_txs(ledger);
+            let leaf_count = headers.len();
+            for header in headers {
+                if let ControlFlow::Break(found) = visit(header, leaf_count) {
                     return Ok(Some(found));
                 }
             }
@@ -4850,10 +4856,11 @@ fn visit_owning_ledger_txs<T>(
                 ledger as u32
             )
         })?;
+        let leaf_count = tx_ids.len();
         for txid in &tx_ids {
             let header = irys_database::tx_header_by_txid(tx, txid)?
                 .ok_or_else(|| eyre::eyre!("missing data tx header {txid:?} for PoA owning-tx"))?;
-            if let ControlFlow::Break(found) = visit(&header) {
+            if let ControlFlow::Break(found) = visit(&header, leaf_count) {
                 return Ok(Some(found));
             }
         }
@@ -4893,29 +4900,31 @@ fn select_poa_tx_by_chunk_layout(
     // Each tx adds at most `u64::MAX` bytes, so the u128 cursors cannot overflow.
     let mut chunk_start = 0_u128;
     let mut raw_start = 0_u128;
-    let mut leaf_count = 0_usize;
-    let mut found = None;
-    visit_owning_ledger_txs(block_tree_guard, db, owning_block_hash, ledger, |header| {
-        let leaf_index = leaf_count;
-        leaf_count = leaf_count.saturating_add(1);
-        let data_size = u128::from(header.data_size);
-        let chunk_end = chunk_start + data_size.div_ceil(chunk_size);
-        if found.is_none() && (chunk_start..chunk_end).contains(&block_chunk_offset) {
-            found = Some(ChunkLayoutPoaTx {
-                tx: header.clone(),
-                leaf_index,
-                leaf_count: 0,
-                raw_start,
-                tx_chunk_offset: (block_chunk_offset - chunk_start) * chunk_size,
-            });
-        }
-        chunk_start = chunk_end;
-        raw_start += data_size;
-        ControlFlow::<()>::Continue(())
-    })?;
-    let mut found = found.ok_or(PreValidationError::PoAChunkOffsetOutOfTxBounds)?;
-    found.leaf_count = leaf_count;
-    Ok(found)
+    let mut leaf_index = 0_usize;
+    let found = visit_owning_ledger_txs(
+        block_tree_guard,
+        db,
+        owning_block_hash,
+        ledger,
+        |header, leaf_count| {
+            let data_size = u128::from(header.data_size);
+            let chunk_end = chunk_start + data_size.div_ceil(chunk_size);
+            if (chunk_start..chunk_end).contains(&block_chunk_offset) {
+                return ControlFlow::Break(ChunkLayoutPoaTx {
+                    tx: header.clone(),
+                    leaf_index,
+                    leaf_count,
+                    raw_start,
+                    tx_chunk_offset: (block_chunk_offset - chunk_start) * chunk_size,
+                });
+            }
+            chunk_start = chunk_end;
+            raw_start += data_size;
+            leaf_index = leaf_index.saturating_add(1);
+            ControlFlow::Continue(())
+        },
+    )?;
+    found.ok_or(PreValidationError::PoAChunkOffsetOutOfTxBounds)
 }
 
 /// Check the tx_root part of a data PoA against trusted block data.
@@ -11709,6 +11718,74 @@ mod tests {
             validate_poa_tx_path(root, proof, 1, 2, raw_start, ledger_id, &headers[1]),
             Err(PreValidationError::MerkleProofInvalid(_))
         ));
+    }
+
+    /// The DB walk stops at the owning tx. A later missing header does not fail
+    /// the lookup of an earlier tx. The missing header still fails when that
+    /// later tx is the one the offset selects.
+    #[tokio::test]
+    async fn owning_tx_lookup_stops_before_a_later_missing_header() {
+        let (_tmp, _cache_tmp, context) = init().await;
+        let built = build_submit_chunk_poas(&context, &[vec![1_u8; 32], vec![2_u8; 32]]);
+        assert_eq!(built.headers.len(), 2);
+        assert_eq!(built.total_chunks, 2);
+
+        let block_hash = H256::from([0xA5; 32]);
+        let irys_block = IrysBlockHeader::V1(IrysBlockHeaderV1 {
+            height: 1,
+            block_hash,
+            reward_address: context.miner_address,
+            miner_address: context.miner_address,
+            signature: Signature::test_signature().into(),
+            timestamp: UnixTimestampMs::from_millis(1000),
+            data_ledgers: vec![DataTransactionLedger {
+                ledger_id: DataLedger::Submit.into(),
+                tx_root: built.tx_root,
+                tx_ids: H256List(built.headers.iter().map(|header| header.id).collect()),
+                total_chunks: built.total_chunks,
+                expires: Some(1622543200),
+                proofs: None,
+                required_proof_count: None,
+            }],
+            ..IrysBlockHeaderV1::default()
+        });
+        context
+            .block_index
+            .db()
+            .update_eyre(|tx| {
+                irys_database::insert_block_header(tx, &irys_block)?;
+                irys_database::insert_tx_header(tx, &built.headers[0])?;
+                Ok(())
+            })
+            .expect("persist the block and the first tx header");
+
+        let block_tree_guard = dummy_block_tree_guard(&context.consensus_config);
+        let found = select_poa_tx_by_chunk_layout(
+            &block_tree_guard,
+            context.block_index.db(),
+            block_hash,
+            DataLedger::Submit,
+            0,
+            context.consensus_config.chunk_size,
+        )
+        .expect("the first tx header is present");
+        assert_eq!(found.tx.id, built.headers[0].id);
+        assert_eq!(found.leaf_index, 0);
+        assert_eq!(found.leaf_count, 2);
+
+        let missing = select_poa_tx_by_chunk_layout(
+            &block_tree_guard,
+            context.block_index.db(),
+            block_hash,
+            DataLedger::Submit,
+            1,
+            context.consensus_config.chunk_size,
+        );
+        match missing {
+            Err(PreValidationError::BlockBoundsLookupError(_)) => {}
+            Err(other) => panic!("the selected later header is absent, got {other:?}"),
+            Ok(_) => panic!("the selected later header is absent, got a tx"),
+        }
     }
 
     /// A proof buffer with no room for a leaf is invalid for every target. It
