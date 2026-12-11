@@ -960,6 +960,38 @@ mod tests {
         );
     }
 
+    /// The optional fixed activation values parse; the difficulty is a
+    /// decimal string.
+    #[test]
+    fn test_fission_toml_parses_fixed_activation_values() {
+        let toml_str = "
+            [frontier]
+            number_of_ingress_proofs_total = 5
+            number_of_ingress_proofs_from_assignees = 0
+
+            [fission]
+            activation_timestamp = \"2027-01-01T00:00:00+00:00\"
+            partition_chunks = 14500000
+            recall_chunks = 80
+            target_ingress_bytes_per_second = 20000000
+            minimum_partition_ids = 0
+            activation_difficulty = \"1000000\"
+            partition_ids_at_activation = 40
+            reserve_slots = 1
+        ";
+        let config: IrysHardforkConfig = toml::from_str(toml_str).unwrap();
+        let fission = config.fission.expect("fission must parse");
+        assert_eq!(
+            fission,
+            Fission {
+                activation_difficulty: Some(crate::U256::from(1_000_000_u64)),
+                partition_ids_at_activation: Some(40),
+                reserve_slots: Some(1),
+                ..Fission::proposed(UnixTimestamp::from_secs(1_798_761_600))
+            }
+        );
+    }
+
     #[test]
     fn test_toml_serialization() {
         let config = IrysHardforkConfig {

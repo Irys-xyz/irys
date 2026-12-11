@@ -133,6 +133,18 @@ impl Fission {
             "partition resize ingress target must be nonzero"
         );
         self.reserve_chunks(config)?;
+        // `next_cumulative_diff` divides by `U256::MAX - diff`; the
+        // difficulty adjustment clamps below this value, a fixed value does not.
+        ensure!(
+            self.activation_difficulty != Some(U256::MAX),
+            "activation_difficulty must be below U256::MAX"
+        );
+        // Same bound as the derived reserve: its chunks must fit u64.
+        ensure!(
+            self.reserve_slots
+                .is_none_or(|slots| slots.checked_mul(self.partition_chunks).is_some()),
+            "reserve_slots times partition_chunks must fit u64"
+        );
         Ok(())
     }
 
@@ -367,6 +379,14 @@ mod tests {
             },
             Fission {
                 target_ingress_bytes_per_second: 0,
+                ..Fission::proposed(UnixTimestamp::from_secs(0))
+            },
+            Fission {
+                activation_difficulty: Some(U256::MAX),
+                ..Fission::proposed(UnixTimestamp::from_secs(0))
+            },
+            Fission {
+                reserve_slots: Some(u64::MAX),
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
         ] {

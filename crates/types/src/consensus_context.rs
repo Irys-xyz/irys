@@ -87,9 +87,10 @@ impl EpochConsensusContext {
     /// Difficulty for the block at `height`. E publishes the transition
     /// difficulty for its children (a block's solution is checked against its
     /// parent's `diff`): the normal old-regime adjustment if one is due, then
-    /// the winning-hash scaling for the smaller recall range. After E,
-    /// adjustments run on a window re-anchored at E. A genesis E is not built
-    /// here: the genesis builder sizes its difficulty for the resized recall
+    /// the winning-hash scaling for the smaller recall range, or the fixed
+    /// `activation_difficulty` when set. After E, adjustments run on a window
+    /// re-anchored at E. A genesis E is not built here: the genesis builder
+    /// uses the fixed value or sizes its difficulty for the resized recall
     /// range directly.
     pub fn child_difficulty(
         &self,

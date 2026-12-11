@@ -650,10 +650,16 @@ async fn fission_genesis_uses_fixed_activation_values() {
 
 /// One miner with 20 partitions and a genesis E whose ingress reserve is 800
 /// chunks: the derived reserve gives each ledger 100 slots, and Publish, which
-/// is filled first, takes every partition. With `reserve_slots = 0` each data
-/// ledger keeps one slot, and the partitions reach Submit and the term ledgers.
+/// is filled first, takes every partition. With `reserve_slots` at 0 or 1 each
+/// data ledger keeps its empty epoch-0 slot only, and the partitions reach
+/// Submit and the term ledgers.
+#[rstest::rstest]
+#[case::zero(0)]
+#[case::one(1)]
 #[tokio::test]
-async fn fission_genesis_zero_reserve_slots_gives_every_ledger_a_partition() {
+async fn fission_genesis_fixed_reserve_slots_give_every_ledger_a_partition(
+    #[case] reserve_slots: u64,
+) {
     use irys_types::{DataLedger, hardfork_config::Fission};
 
     let miners = vec![GenesisMinerEntry {
@@ -666,7 +672,7 @@ async fn fission_genesis_zero_reserve_slots_gives_every_ledger_a_partition() {
     *fission = Fission {
         partition_chunks: 8,
         target_ingress_bytes_per_second: 256,
-        reserve_slots: Some(0),
+        reserve_slots: Some(reserve_slots),
         ..*fission
     };
     let fission = *fission;
