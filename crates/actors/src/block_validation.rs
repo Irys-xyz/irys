@@ -1769,7 +1769,8 @@ fn publish_ingress_proof_count_is_valid(
     }
     // Before Fission, an empty Publish ledger is not pinned because released
     // producers wrote the configured N there without the stake clamp. From
-    // Fission onward, it is pinned to the stake-clamped consensus value.
+    // Fission onward, it must carry exactly `Some(N)` with the stake-clamped N:
+    // `None` is not a second valid form, even when N is 0.
     if publish_tx_count == 0 {
         if let Some(proofs) = &publish_ledger.proofs {
             return Err(PreValidationError::PublishLedgerProofCountMismatch {
@@ -1777,9 +1778,15 @@ fn publish_ingress_proof_count_is_valid(
                 tx_count: publish_tx_count,
             });
         }
-        if !fission_active {
-            return Ok(());
+        if fission_active
+            && publish_ledger.required_proof_count != Some(number_of_ingress_proofs_total)
+        {
+            return Err(PreValidationError::IngressProofCountMismatch {
+                expected: usize::from(number_of_ingress_proofs_total),
+                actual: publish_ledger.required_proof_count.map_or(0, usize::from),
+            });
         }
+        return Ok(());
     }
     let proof_count = publish_ledger
         .proofs
@@ -10794,6 +10801,18 @@ mod tests {
             publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 3, true),
             Err(PreValidationError::IngressProofCountMismatch {
                 expected: 3,
+                actual: 0,
+            })
+        );
+
+        // With N = 0, `Some(0)` is the one valid form; `None` must not pass.
+        ledger.required_proof_count = Some(0);
+        assert!(publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 0, true).is_ok());
+        ledger.required_proof_count = None;
+        assert_eq!(
+            publish_ingress_proof_count_is_valid_for_test(&ledger, 0, 0, true),
+            Err(PreValidationError::IngressProofCountMismatch {
+                expected: 0,
                 actual: 0,
             })
         );
