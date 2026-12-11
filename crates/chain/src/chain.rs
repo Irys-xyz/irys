@@ -880,6 +880,14 @@ impl IrysNode {
             );
         }
 
+        // Before genesis is persisted, Reth starts, or any drive opens: a
+        // misconfigured genesis activation would cut every drive.
+        crate::genesis_builder::ensure_genesis_matches_fission_activation(
+            &self.config,
+            &genesis_block,
+            &genesis_commitments,
+        )?;
+
         // Persist the genesis block to the block_index and db if it's not there already
         if block_index.num_blocks() == 0 {
             self.persist_genesis_block_and_commitments(
@@ -1781,12 +1789,6 @@ impl IrysNode {
         // start the epoch service
         let replay_data =
             EpochReplayData::query_replay_data(&irys_db, &block_index_guard, config).await?;
-        // Before any drive opens: a misconfigured genesis activation would cut them.
-        crate::genesis_builder::ensure_genesis_matches_fission_activation(
-            config,
-            &replay_data.genesis_block_header,
-            &replay_data.genesis_commitments,
-        )?;
 
         let storage_submodules_config = StorageSubmodulesConfig::load(
             config.node_config.base_directory.clone(),
