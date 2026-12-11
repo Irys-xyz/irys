@@ -303,20 +303,24 @@ pub fn ensure_genesis_matches_fission_activation(
     genesis: &IrysBlockHeader,
     commitments: &[CommitmentTransaction],
 ) -> eyre::Result<()> {
-    if fission_activated_at_genesis(&config.consensus, genesis).is_none() {
+    let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
         return Ok(());
-    }
+    };
     let total_pledges = commitments
         .iter()
         .filter(|c| matches!(c.commitment_type(), CommitmentTypeV2::Pledge { .. }))
         .count() as u64;
     let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
-    let expected = genesis_difficulty(config, genesis, packed_partitions)?;
+    // A Fission rate that rounds to zero is a mismatch, not a config error:
+    // a legacy genesis can have a nonzero rate here, and raising the packed
+    // count to clear the error can make the two rates equal.
+    let matches =
+        calculate_initial_difficulty(&config.consensus, fission.recall_chunks, packed_partitions)
+            .is_ok_and(|expected| expected == genesis.diff);
     eyre::ensure!(
-        genesis.diff == expected,
-        "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the Fission genesis difficulty {}: this genesis was built without Fission. Set an activation_timestamp after the genesis timestamp",
-        genesis.diff,
-        expected
+        matches,
+        "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the Fission genesis difficulty for this config: this genesis was built without Fission. Set an activation_timestamp after the genesis timestamp",
+        genesis.diff
     );
     Ok(())
 }

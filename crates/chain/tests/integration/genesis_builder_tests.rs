@@ -462,8 +462,8 @@ async fn fission_genesis_difficulty_is_sized_once(
 }
 
 /// Activating Fission at genesis keeps the epoch-0 inventory and its pledge
-/// assignments, so drives packed for a legacy genesis stay valid; the pool
-/// only grows past them, to at least the byte-preserving floor.
+/// assignments; the pool only grows past them, to at least the
+/// byte-preserving floor.
 #[tokio::test]
 async fn fission_genesis_keeps_epoch_zero_assignments() {
     let miners = test_miners();
@@ -565,6 +565,29 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
         &fission_config,
         &legacy.block,
         &legacy.commitments,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("built without Fission"), "{err}");
+
+    // Legacy rate 2 x 0.3 rounds to 1 hash; Fission rate 1 x 0.3 rounds to 0.
+    // The guard must refuse with the activation message, not tell the operator
+    // to raise the packed count (that path can reach equal rates).
+    let with_packed = |config: &Config| {
+        let mut node_config = config.node_config.clone();
+        node_config
+            .consensus
+            .get_mut()
+            .genesis
+            .initial_packed_partitions = Some(0.3);
+        Config::new_with_random_peer_id(node_config)
+    };
+    let legacy_low_rate = build_signed_genesis_block(&with_packed(&legacy_config), &miners)
+        .await
+        .unwrap();
+    let err = ensure_genesis_matches_fission_activation(
+        &with_packed(&fission_config),
+        &legacy_low_rate.block,
+        &legacy_low_rate.commitments,
     )
     .unwrap_err();
     assert!(err.to_string().contains("built without Fission"), "{err}");
