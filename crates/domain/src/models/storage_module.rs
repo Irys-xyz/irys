@@ -13263,8 +13263,8 @@ mod tests {
         let (_lower_dir, lower) = open("persisted_range_lower", 0)?;
         let (_upper_dir, upper) = open("persisted_range_upper", 1)?;
         let data_root = H256::repeat_byte(0x42);
-        let data_commitment = DataCommitment(data_root);
         let data_size = 128;
+        let data_commitment = presence_commitment(&lower, data_root, data_size);
         let register = |storage: &StorageModule,
                         start_offset: RelativeChunkOffset,
                         first_partition_offset: u32|
@@ -13275,11 +13275,8 @@ mod tests {
             submodule.db.update_registration(|tx| {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
-                    &TxLeafBinding {
-                        data_root,
-                        prefix_hash: tx_path_hash,
-                        data_commitment,
-                    },
+                    &test_binding(data_root, tx_path_hash, data_size),
+                    &storage.config.data_tree_geometry(),
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
                     PartitionChunkOffset::from(first_partition_offset),

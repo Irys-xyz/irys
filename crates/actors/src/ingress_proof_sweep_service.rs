@@ -2273,8 +2273,10 @@ mod tests {
             });
             let data_commitment =
                 tx_header.data_commitment(&self.service.config.data_tree_geometry());
-            let (_, tx_paths) =
-                DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
+            let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(
+                DataLedger::Submit.get_id(),
+                std::slice::from_ref(&tx_header),
+            )?;
             let local_address = self.service.config.irys_signer().address();
             let partition_chunks = self.service.config.consensus.num_chunks_in_partition;
             let mut modules = Vec::new();
