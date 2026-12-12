@@ -49,8 +49,12 @@ pub struct StorageCapacityResponse {
     chunk_bytes: u64,
     #[serde(with = "irys_types::serialization::optional_string_u64")]
     target_ingress_bytes_per_second: Option<u64>,
+    /// The derived reserve; `null` when `reserve_slots` is set.
     #[serde(with = "irys_types::serialization::optional_string_u64")]
     reserve_chunks_per_epoch: Option<u64>,
+    /// Fixed empty slots per ledger; `null` when the reserve is derived.
+    #[serde(with = "irys_types::serialization::optional_string_u64")]
+    reserve_slots: Option<u64>,
     total_partition_ids: usize,
     ledgers: Vec<LedgerCapacity>,
     local: LocalCapacity,
@@ -143,8 +147,10 @@ fn capacity_report(
             .map(|r| r.params.target_ingress_bytes_per_second),
         reserve_chunks_per_epoch: epoch
             .partition_resize
+            .filter(|r| r.params.reserve_slots.is_none())
             .map(|r| r.params.reserve_chunks(&epoch.config.consensus))
             .transpose()?,
+        reserve_slots: epoch.partition_resize.and_then(|r| r.params.reserve_slots),
         total_partition_ids: epoch.all_active_partitions.len(),
         ledgers,
         local,
@@ -242,6 +248,56 @@ mod tests {
                 .packed_chunks,
             0
         );
+        Ok(())
+    }
+
+    /// The report gives the reserve rule in force: the derived chunk reserve,
+    /// or the fixed `reserve_slots`, never both.
+    #[test]
+    fn capacity_report_gives_the_reserve_rule_in_force() -> eyre::Result<()> {
+        use irys_types::{
+            UnixTimestamp, hardfork_config::Fission, partition_resize::PartitionResizeState,
+        };
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let derived = Fission {
+            activation_timestamp: UnixTimestamp::from_secs(0),
+            partition_chunks: 4,
+            recall_chunks: 1,
+            target_ingress_bytes_per_second: 32,
+            minimum_partition_ids: 0,
+            activation_difficulty: None,
+            partition_ids_at_activation: None,
+            reserve_slots: None,
+        };
+        let report = |params: Fission| {
+            let epoch = EpochSnapshot {
+                config: config.clone(),
+                partition_resize: Some(PartitionResizeState {
+                    params,
+                    activation_height: 0,
+                    activation_hash: H256::zero(),
+                    sampling_origin: 0,
+                    preserved_id_floor: 0,
+                    reference_partition_chunks: params.partition_chunks,
+                }),
+                ..Default::default()
+            };
+            capacity_report(&epoch, &IrysBlockHeader::default(), &[])
+        };
+
+        let derived_report = report(derived)?;
+        assert_eq!(
+            derived_report.reserve_chunks_per_epoch,
+            Some(derived.reserve_chunks(&config.consensus)?)
+        );
+        assert_eq!(derived_report.reserve_slots, None);
+
+        let fixed_report = report(Fission {
+            reserve_slots: Some(2),
+            ..derived
+        })?;
+        assert_eq!(fixed_report.reserve_chunks_per_epoch, None);
+        assert_eq!(fixed_report.reserve_slots, Some(2));
         Ok(())
     }
 }

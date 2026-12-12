@@ -57,7 +57,7 @@ After disk space is released, append fresh directory paths (absolute, or relativ
 
 ## Capacity reporting
 
-`GET /v1/storage/capacity` reports the active `geometry` (partition chunks, recall chunks, sampling origin), chunk bytes, target ingress, epoch reserve, and total partition-ID supply. Network allocation is captured with the canonical tip and epoch snapshot.
+`GET /v1/storage/capacity` reports the active `geometry` (partition chunks, recall chunks, sampling origin), chunk bytes, target ingress, epoch reserve, and total partition-ID supply. With `reserve_slots` set, `reserveSlots` gives that value and `reserveChunksPerEpoch` is `null`; otherwise `reserveChunksPerEpoch` gives the derived reserve and `reserveSlots` is `null`. Network allocation is captured with the canonical tip and epoch snapshot.
 
 Each ledger reports reservations, cumulative allocated slots and headroom, required/assigned replicas for nonexpired slots, and fully assigned slots. The nested `local` counts and top-level `local` total describe only this node: packed chunks include observed entropy and data, while packed writable chunks count entropy on ledger-assigned modules accepting data writes. Packed capacity-pool entropy is not reported as writable ledger capacity. Local counters are observational, include pending writes, and may advance during a request; they are not a network-wide durability or throughput guarantee. Assignments that disagree with the captured epoch are excluded. Targets and epoch reserves are `null` before activation.
 
