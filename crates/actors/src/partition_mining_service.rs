@@ -1714,6 +1714,7 @@ mod tests {
             recall_chunks: 2,
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
+            activation_difficulty: None,
         };
         let mut node_config = NodeConfig::testing();
         node_config.base_directory = tmp_dir.path().to_path_buf();
