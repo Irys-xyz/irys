@@ -1307,8 +1307,9 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             && compact.proof.chunk_end >= proof.chunk_end
         {
             let height = anchor_heights.get(&compact.proof.anchor).copied().flatten();
+            // The store accepts an equal range only when this anchor is past the margin.
             if height.is_some_and(|height| {
-                height >= minimum && tip_height <= height.saturating_add(margin)
+                height >= minimum && anchor_height <= height.saturating_add(margin)
             }) {
                 return Ok(None);
             }
