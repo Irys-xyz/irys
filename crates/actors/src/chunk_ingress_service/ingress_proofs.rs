@@ -3,17 +3,12 @@ use irys_database::DatabaseProvider;
 use irys_database::StoreOutcome;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
-use irys_database::tables::{CompactCachedIngressProof, IngressProofs};
-use irys_database::{
-    cached_data_root_by_commitment, complete_ingress_chunk_roots_in_range,
-    delete_ingress_proof_if_unchanged,
-};
+use irys_database::{cached_data_root_by_commitment, complete_ingress_chunk_roots_in_range};
 use irys_domain::{BlockIndexReadGuard, BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     BlockHash, Config, DataCommitment, DataLedger, H256, IngressProof, SendTraced as _, Traced,
-    ingress::CachedIngressProof,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -1054,50 +1049,63 @@ pub(crate) fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64
     )
 }
 
-/// After a local proof is stored, drop it when the live tip has moved the
-/// signing floor above `anchor_height`. Restores `previous_proof` when this
-/// write replaced it.
-pub(crate) fn reject_stored_proof_below_signing_floor(
-    block_tree_guard: &BlockTreeReadGuard,
-    db: &DatabaseProvider,
-    config: &Config,
-    address: irys_types::IrysAddress,
-    proof: &IngressProof,
-    anchor_height: u64,
-    previous_proof: Option<&IngressProof>,
-) -> Result<(), IngressProofGenerationError> {
-    if let Err(error) =
-        reject_if_anchor_too_old_for_live_tip(block_tree_guard, config, anchor_height, proof.anchor)
-    {
-        let rollback = db.update_cache_eyre(|tx| {
-            let removed = delete_ingress_proof_if_unchanged(
-                tx,
-                proof.tx_id,
-                CompactCachedIngressProof(CachedIngressProof {
-                    address,
-                    proof: proof.clone(),
-                }),
-            )?;
-            if removed && let Some(previous) = previous_proof {
-                tx.put::<IngressProofs>(
-                    previous.tx_id,
-                    CompactCachedIngressProof(CachedIngressProof {
-                        address,
-                        proof: previous.clone(),
-                    }),
-                )?;
-            }
-            Ok(())
-        });
-        if let Err(rollback_error) = rollback {
-            warn!(
-                ?rollback_error,
-                "failed to roll back an ingress proof that missed the signing floor"
-            );
-        }
-        return Err(error);
+#[cfg(test)]
+thread_local! {
+    static POST_STORE_SIGNING_FLOOR_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a one-shot hook. The next post-store signing-floor read runs it, then clears it.
+#[cfg(test)]
+pub(crate) fn set_post_store_signing_floor_hook(hook: impl FnOnce() + 'static) {
+    POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+/// Clears a hook that the post-store read did not run.
+#[cfg(test)]
+pub(crate) fn clear_post_store_signing_floor_hook() {
+    POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+/// Drops a leftover post-store hook at the end of a test.
+#[cfg(test)]
+#[must_use = "the guard clears the post-store signing-floor hook"]
+pub(crate) struct PostStoreSigningFloorHookGuard;
+
+#[cfg(test)]
+impl Drop for PostStoreSigningFloorHookGuard {
+    fn drop(&mut self) {
+        clear_post_store_signing_floor_hook();
     }
-    Ok(())
+}
+
+/// Runs once after a local proof store commits, before the signing-floor read.
+#[cfg(test)]
+fn invoke_post_store_signing_floor_hook() {
+    let hook = POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// The store committed this proof. A later tip can put the anchor below the
+/// signing floor. Keep the proof.
+/// The proof stays valid for a short time. The sweep re-anchors it after
+/// migration passes the re-anchor margin. The sweep signs a fresh proof when
+/// this proof expires. The sweep gossips the replacement.
+pub(crate) fn reject_if_stored_anchor_misses_live_signing_floor(
+    block_tree_guard: &BlockTreeReadGuard,
+    config: &Config,
+    anchor_height: u64,
+    anchor: H256,
+) -> Result<(), IngressProofGenerationError> {
+    #[cfg(test)]
+    invoke_post_store_signing_floor_hook();
+    reject_if_anchor_too_old_for_live_tip(block_tree_guard, config, anchor_height, anchor)
 }
 
 /// Generates and stores an ingress proof once every leaf in the requested
@@ -1358,14 +1366,11 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             })
     })?;
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-        reject_stored_proof_below_signing_floor(
+        reject_if_stored_anchor_misses_live_signing_floor(
             block_tree_guard,
-            db,
             config,
-            signer.address(),
-            &refreshed,
             anchor_height,
-            Some(proof),
+            refreshed.anchor,
         )?;
         gossip_ingress_proof(gossip_sender, &refreshed, block_tree_guard, db, config);
     }

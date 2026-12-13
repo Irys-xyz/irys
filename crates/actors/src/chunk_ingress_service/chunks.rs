@@ -2709,14 +2709,11 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         store_outcome,
         irys_database::StoreOutcome::Stored | irys_database::StoreOutcome::Replaced
     ) {
-        super::ingress_proofs::reject_stored_proof_below_signing_floor(
+        super::ingress_proofs::reject_if_stored_anchor_misses_live_signing_floor(
             block_tree,
-            &db,
             config,
-            signer.address(),
-            &proof,
             new_anchor_height,
-            None,
+            proof.anchor,
         )
         .map_err(eyre::Report::new)?;
     }
@@ -8845,6 +8842,97 @@ mod tests {
         assert_eq!(outcome, irys_database::StoreOutcome::Stored);
         assert_eq!(proof.anchor, hashes[5]);
         assert_ne!(proof.anchor, hashes[6]);
+        Ok(())
+    }
+
+    /// Adds `steps` empty canonical children. The post-store hook uses this
+    /// after the proof store commits.
+    fn advance_canonical_tip(block_tree: &irys_domain::BlockTreeReadGuard, steps: u64) {
+        use irys_domain::{ChainState, CommitmentSnapshot, dummy_ema_snapshot};
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+        use irys_types::{DataLedger, SealedBlock, U256};
+
+        for _ in 0..steps {
+            let mut tree = block_tree.write();
+            let parent = tree.get_latest_canonical_entry().header().clone();
+            let snapshot = tree.canonical_epoch_snapshot();
+            let mut child = new_mock_signed_header();
+            child.height = parent.height + 1;
+            child.previous_block_hash = parent.block_hash;
+            child.cumulative_diff = parent.cumulative_diff + U256::from(1);
+            child.data_ledgers[DataLedger::Submit].total_chunks =
+                parent.data_ledgers[DataLedger::Submit].total_chunks;
+            child.test_sign();
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(child.clone()),
+                irys_types::BlockTransactions::default(),
+            ));
+            tree.add_common(
+                child.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                snapshot,
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )
+            .expect("add canonical child after the store");
+            tree.mark_tip(&child.block_hash)
+                .expect("mark canonical child after the store");
+        }
+    }
+
+    /// The tip moves after the store commits. The stored proof stays. Gossip stays empty.
+    #[test]
+    fn upload_generation_keeps_the_proof_when_the_tip_passes_the_signing_floor_after_the_store()
+    -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-post-store-floor")
+            .build();
+        let (inner, mut receivers, data_commitment, hashes) =
+            upload_chain_fixture(&tmp, true, 3, 3)?;
+        let block_tree = inner.block_tree_read_guard.clone();
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
+        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
+            move || {
+                // Tip 3 accepts anchor height 3. Four more blocks put the floor at 4.
+                advance_canonical_tip(&block_tree, 4);
+                ran.store(true, std::sync::atomic::Ordering::Release);
+            },
+        );
+
+        let lagged = sign_upload_range(&inner, data_commitment);
+
+        assert!(
+            hook_ran.load(std::sync::atomic::Ordering::Acquire),
+            "the post-store signing-floor read did not run"
+        );
+        assert!(matches!(
+            lagged,
+            Err(IngressProofGenerationError::MigratedAnchorTooOld {
+                anchor_height: 3,
+                min_anchor_height: 4,
+            })
+        ));
+        let tx_id = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        let address = inner.config.irys_signer().address();
+        let anchors = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(
+                irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)?
+                    .into_iter()
+                    .map(|compact| compact.proof.anchor)
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        assert_eq!(anchors, vec![hashes[3]]);
+        assert!(receivers.gossip_broadcast.try_recv().is_err());
         Ok(())
     }
 

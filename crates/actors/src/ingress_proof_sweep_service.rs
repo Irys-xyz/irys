@@ -1,7 +1,7 @@
 use crate::chunk_ingress_service::ingress_proofs::{
     IngressProofGenerationError, IngressProofGenerationLease, IngressProofGenerationState,
     gossip_ingress_proof, latest_migrated_anchor, reanchor_and_store_held_ingress_proof,
-    reject_if_anchor_too_old_for_live_tip, reject_stored_proof_below_signing_floor,
+    reject_if_anchor_too_old_for_live_tip, reject_if_stored_anchor_misses_live_signing_floor,
 };
 use crate::ingress_proof_coverage::{
     assigned_slot_ranges_to_prove, live_submit_module_intervals, live_submit_modules,
@@ -1606,14 +1606,11 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
         Err(error) => return Err(error),
     };
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-        if let Err(error) = reject_stored_proof_below_signing_floor(
+        if let Err(error) = reject_if_stored_anchor_misses_live_signing_floor(
             &request.block_tree,
-            &request.db,
             &request.config,
-            signer.address(),
-            &proof,
             anchor_height,
-            None,
+            proof.anchor,
         ) {
             if matches!(
                 error,
@@ -2584,6 +2581,38 @@ mod tests {
             self.service.modules =
                 StorageModulesReadGuard::new(Arc::new(RwLock::new(modules.clone())));
             Ok((data_commitment, cached, modules, chunks))
+        }
+    }
+
+    /// Adds `steps` empty canonical children. The post-store hook uses this
+    /// after the proof store commits.
+    fn advance_canonical_tip(block_tree: &BlockTreeReadGuard, steps: u64) {
+        for _ in 0..steps {
+            let mut tree = block_tree.write();
+            let parent = tree.get_latest_canonical_entry().header().clone();
+            let snapshot = tree.canonical_epoch_snapshot();
+            let mut child = new_mock_signed_header();
+            child.height = parent.height + 1;
+            child.previous_block_hash = parent.block_hash;
+            child.cumulative_diff = parent.cumulative_diff + U256::from(1);
+            child.data_ledgers[DataLedger::Submit].total_chunks =
+                parent.data_ledgers[DataLedger::Submit].total_chunks;
+            child.test_sign();
+            let sealed = Arc::new(SealedBlock::new_unchecked(
+                Arc::new(child.clone()),
+                BlockTransactions::default(),
+            ));
+            tree.add_common(
+                child.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                snapshot,
+                dummy_ema_snapshot(),
+                ChainState::Onchain,
+            )
+            .expect("add canonical child after the store");
+            tree.mark_tip(&child.block_hash)
+                .expect("mark canonical child after the store");
         }
     }
 
@@ -4130,6 +4159,48 @@ mod tests {
         Ok(())
     }
 
+    /// The tip moves after the store commits. The stored proof stays. Gossip stays empty.
+    #[test]
+    fn build_range_keeps_the_proof_when_the_tip_passes_the_signing_floor_after_the_store()
+    -> eyre::Result<()> {
+        let mut fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { SweepFixture::new() })?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let (gossip_tx, mut gossip_rx) = tokio::sync::mpsc::unbounded_channel();
+        fixture.service.gossip = gossip_tx;
+        let block_tree = fixture.service.block_tree.clone();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
+        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
+            move || {
+                // Tip 0 accepts anchor height 0. Three more blocks put the floor at 1.
+                advance_canonical_tip(&block_tree, 3);
+                ran.store(true, Ordering::Release);
+            },
+        );
+
+        let result = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+
+        assert!(
+            hook_ran.load(Ordering::Acquire),
+            "the post-store signing-floor read did not run"
+        );
+        assert!(matches!(
+            result.disposition,
+            BuildDisposition::SkippedAnchorLag
+        ));
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![fixture.anchor]
+        );
+        assert!(gossip_rx.try_recv().is_err());
+        Ok(())
+    }
+
     #[test]
     fn fresh_sweep_anchor_stays_canonical_after_one_block_reorg() -> eyre::Result<()> {
         let fixture = tokio::runtime::Builder::new_current_thread()
@@ -4214,6 +4285,62 @@ mod tests {
             fixture.stored_local_anchors(cached.txid_set[0])?,
             vec![parent]
         );
+        Ok(())
+    }
+
+    /// The tip moves after the replacement commits. The new proof stays. Gossip stays empty.
+    #[test]
+    fn reanchor_keeps_the_proof_when_the_tip_passes_the_signing_floor_after_the_store()
+    -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut fixture = runtime.block_on(async { SweepFixture::new() })?;
+        let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let (indexed_hash, _, _) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
+        let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
+        let (gossip_tx, mut gossip_rx) = tokio::sync::mpsc::unbounded_channel();
+        fixture.service.gossip = gossip_tx;
+        let block_tree = fixture.service.block_tree.clone();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
+        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
+            move || {
+                // Tip 6 accepts anchor height 5. Two more blocks put the floor at 6.
+                advance_canonical_tip(&block_tree, 2);
+                ran.store(true, Ordering::Release);
+            },
+        );
+
+        let lagged = reanchor_and_store_held_ingress_proof(
+            &fixture.service.block_tree,
+            &fixture.service.block_index,
+            &fixture.service.db,
+            &fixture.service.config,
+            &fixture.service.modules,
+            &proof,
+            &fixture.service.gossip,
+            &fixture.service.generation_state,
+        );
+
+        assert!(
+            hook_ran.load(Ordering::Acquire),
+            "the post-store signing-floor read did not run"
+        );
+        assert!(matches!(
+            lagged,
+            Err(IngressProofGenerationError::MigratedAnchorTooOld {
+                anchor_height: 5,
+                min_anchor_height: 6,
+            })
+        ));
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![indexed_hash]
+        );
+        assert!(gossip_rx.try_recv().is_err());
         Ok(())
     }
 
