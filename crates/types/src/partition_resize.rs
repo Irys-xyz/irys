@@ -63,7 +63,7 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
-    /// The three fixed activation values below apply only when genesis is
+    /// The two fixed activation values below apply only when genesis is
     /// activation block E: startup refuses them when E is a later block, so a
     /// later activation always uses the derived values.
     ///
@@ -72,10 +72,6 @@ pub struct Fission {
     /// Unset: the initial difficulty sized for the resized recall range.
     #[serde(default)]
     pub activation_difficulty: Option<U256>,
-    /// Fixed partition-ID floor set at a genesis E. Unset: the byte-preserving
-    /// floor, the partition inventory at E times `old size / new size`.
-    #[serde(default)]
-    pub partition_ids_at_activation: Option<u64>,
     /// Fixed number of empty slots each data ledger keeps past its reserved
     /// chunks, at each epoch block from a genesis E. Unset: one epoch of
     /// `target_ingress_bytes_per_second`.
@@ -95,7 +91,6 @@ impl Fission {
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
             activation_difficulty: None,
-            partition_ids_at_activation: None,
             reserve_slots: None,
         }
     }
@@ -255,10 +250,8 @@ impl PartitionResizeState {
                 .global_step_number
                 .checked_add(1)
                 .ok_or(PartitionResizeError::Overflow("sampling origin"))?,
-            preserved_id_floor: match params.partition_ids_at_activation {
-                Some(fixed) => fixed,
-                None => params.preserved_id_floor(inventory, config.num_chunks_in_partition)?,
-            },
+            preserved_id_floor: params
+                .preserved_id_floor(inventory, config.num_chunks_in_partition)?,
             reference_partition_chunks: config.num_chunks_in_partition,
         })
     }
@@ -336,26 +329,18 @@ mod tests {
         }
     }
 
-    /// The fixed floor and reserve replace the values activation otherwise
-    /// derives. The fixed difficulty is used by the genesis builder only.
+    /// The fixed reserve replaces the derived one. The fixed difficulty is
+    /// used by the genesis builder only.
     #[test]
     fn fixed_activation_values_replace_scaling() -> Result<()> {
         let config = ConsensusConfig::mainnet();
-        let block = IrysBlockHeader::new_mock_header();
         let scaled = Fission::proposed(UnixTimestamp::from_secs(0));
         let fixed = Fission {
             activation_difficulty: Some(U256::from(12_345)),
-            partition_ids_at_activation: Some(42),
             reserve_slots: Some(2),
             ..scaled
         };
         fixed.validate(&config)?;
-
-        let floor = |params| -> Result<u64> {
-            Ok(PartitionResizeState::activate(params, &config, &block, 1000)?.preserved_id_floor)
-        };
-        assert_eq!(floor(scaled)?, 5210);
-        assert_eq!(floor(fixed)?, 42);
 
         // Fixed reserve: slots for the reserved chunks, plus two empty slots.
         assert_eq!(fixed.additional_slots(0, 0, &config)?, 2);

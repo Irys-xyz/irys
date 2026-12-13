@@ -29,7 +29,6 @@ pub(crate) fn fission_params_for_testing(
         target_ingress_bytes_per_second: 1,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     };
     params

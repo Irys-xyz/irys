@@ -976,7 +976,6 @@ mod tests {
             target_ingress_bytes_per_second = 20000000
             minimum_partition_ids = 0
             activation_difficulty = \"1000000\"
-            partition_ids_at_activation = 40
             reserve_slots = 1
         ";
         let config: IrysHardforkConfig = toml::from_str(toml_str).unwrap();
@@ -985,7 +984,6 @@ mod tests {
             fission,
             Fission {
                 activation_difficulty: Some(crate::U256::from(1_000_000_u64)),
-                partition_ids_at_activation: Some(40),
                 reserve_slots: Some(1),
                 ..Fission::proposed(UnixTimestamp::from_secs(1_798_761_600))
             }

@@ -160,7 +160,6 @@ mod tests {
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
             activation_difficulty: None,
-            partition_ids_at_activation: None,
             reserve_slots: None,
         });
         let mut snapshot = EpochSnapshot {

@@ -27,7 +27,6 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     };
     c.num_chunks_in_partition = 20;
@@ -282,7 +281,6 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     });
     let resize = c.hardforks.fission.take().unwrap();
@@ -428,7 +426,6 @@ async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     });
     let node = IrysNodeTest::new_genesis(config)
@@ -491,7 +488,6 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     });
     let node = IrysNodeTest::new_genesis(config)
@@ -579,7 +575,6 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Res
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     });
     let genesis = IrysNodeTest::new_genesis(config)

@@ -370,7 +370,6 @@ fn test_config_with_fission(activation_secs: u64) -> Config {
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        partition_ids_at_activation: None,
         reserve_slots: None,
     });
     Config::new_with_random_peer_id(config)
@@ -598,7 +597,7 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
 }
 
 /// A genesis E with fixed activation values uses them, not the scaled ones:
-/// the genesis difficulty, the partition-ID floor and the ledger slots are
+/// the genesis difficulty and the ledger slots are
 /// exactly what the config sets. With no reserve slots, every data ledger
 /// keeps its epoch-0 slot and partition.
 #[tokio::test]
@@ -617,7 +616,6 @@ async fn fission_genesis_uses_fixed_activation_values() {
         .unwrap();
     *fission = Fission {
         activation_difficulty: Some(U256::from(1_000_000_u64)),
-        partition_ids_at_activation: Some(40),
         reserve_slots: Some(0),
         ..*fission
     };
@@ -637,12 +635,9 @@ async fn fission_genesis_uses_fixed_activation_values() {
 
     // E after genesis: each fixed value is refused, and the genesis builder
     // does not use the fixed difficulty.
-    let set_fixed_keys: [(&str, fn(&mut Fission)); 3] = [
+    let set_fixed_keys: [(&str, fn(&mut Fission)); 2] = [
         ("activation_difficulty", |f| {
             f.activation_difficulty = Some(U256::from(1_000_000_u64))
-        }),
-        ("partition_ids_at_activation", |f| {
-            f.partition_ids_at_activation = Some(40)
         }),
         ("reserve_slots", |f| f.reserve_slots = Some(0)),
     ];
@@ -704,9 +699,7 @@ async fn fission_genesis_uses_fixed_activation_values() {
     assert!(err.to_string().contains("cannot tell"), "{err}");
 
     let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
-    let state = snapshot.partition_resize.expect("genesis is E");
-    assert_eq!(state.preserved_id_floor, 40);
-    assert!(snapshot.all_active_partitions.len() >= 40);
+    assert!(snapshot.partition_resize.is_some(), "genesis is E");
     for ledger in snapshot.ledgers.active_ledgers() {
         let slots = snapshot.ledgers.get_slots(ledger);
         assert_eq!(slots.len(), 1, "{ledger:?} keeps only its epoch-0 slot");

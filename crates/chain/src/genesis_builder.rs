@@ -317,10 +317,6 @@ pub fn ensure_genesis_matches_fission_activation(
                     "activation_difficulty",
                     fission.activation_difficulty.is_some(),
                 ),
-                (
-                    "partition_ids_at_activation",
-                    fission.partition_ids_at_activation.is_some(),
-                ),
                 ("reserve_slots", fission.reserve_slots.is_some()),
             ]
             .into_iter()

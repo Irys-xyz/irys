@@ -15,15 +15,14 @@ minimum_partition_ids = 0
 
 The table path above is relative to the consensus configuration. `minimum_partition_ids = 0` means no additional configured floor; the protocol still preserves the entire pre-activation ID pool's nominal byte capacity automatically. Omitting `fission` leaves the fork disabled; Delta's slot seeding is unaffected either way. Do not choose a new timestamp independently of the network.
 
-Three optional keys replace a value that activation otherwise derives by scaling. Leave them out to keep the derived value. They apply only when genesis is E: a node refuses to start when any of them is set and E is a later block, so an activation after genesis always uses the derived values.
+Two optional keys replace a value that activation otherwise derives by scaling. Leave them out to keep the derived value. They apply only when genesis is E: a node refuses to start when any of them is set and E is a later block, so an activation after genesis always uses the derived values.
 
 | Key | Fixed value | Derived value when unset |
 |---|---|---|
 | `activation_difficulty` | Genesis difficulty (decimal string). | The initial difficulty computed for the new recall range. |
-| `partition_ids_at_activation` | Partition-ID floor recorded at genesis. | The byte-preserving floor: the ID inventory at E times `old partition size / new partition size`. |
 | `reserve_slots` | Empty slots each data ledger keeps past the slots its reserved chunks occupy, checked at each epoch block from genesis. | One epoch of `target_ingress_bytes_per_second` past the reserved chunks, in slots. With `reserve_slots` set, the ingress target is not used and may be 0. |
 
-`minimum_partition_ids` stays a floor in both cases. Fork choice keeps crediting each block after E with `old recall / new recall`; that ratio has no fixed value.
+`minimum_partition_ids` stays a floor, and the byte-preserving floor is always derived. Fork choice keeps crediting each block after E with `old recall / new recall`; that ratio has no fixed value.
 
 ## Activation
 
