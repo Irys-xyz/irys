@@ -880,6 +880,14 @@ impl IrysNode {
             );
         }
 
+        // Before genesis is persisted, Reth starts, or any drive opens: a
+        // misconfigured genesis activation would cut every drive.
+        crate::genesis_builder::ensure_genesis_matches_fission_activation(
+            &self.config,
+            &genesis_block,
+            &genesis_commitments,
+        )?;
+
         // Persist the genesis block to the block_index and db if it's not there already
         if block_index.num_blocks() == 0 {
             self.persist_genesis_block_and_commitments(

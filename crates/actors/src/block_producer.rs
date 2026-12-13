@@ -3696,6 +3696,8 @@ mod retry_tests {
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
         genesis.vdf_limiter_info.global_step_number = 0;
+        // Before the 10 s activation, so Fission stays pending past genesis.
+        genesis.timestamp = irys_types::UnixTimestampMs::from_millis(0);
         genesis.test_sign();
 
         let (ancestry_1, ancestry_2, poison_1, step_3, step_4, part) = (
