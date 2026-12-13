@@ -621,7 +621,7 @@ pub(crate) enum SyncPausePoint {
     /// `read_durable_bodies` has copied the packed bytes. It has not
     /// unpacked them.
     AfterDurableBodiesRead,
-    /// `read_durable_bodies` has accepted the copied placement. The index
+    /// `read_durable_bodies` has accepted the copied assignment. The index
     /// read and the unpack have not run. A reset here clears the metadata.
     /// `Ok(None)` would tell migration the replica does not hold the chunk.
     AfterDurableBodiesCheck,
@@ -629,12 +629,12 @@ pub(crate) enum SyncPausePoint {
     /// has not started. A slot move in this gap must not label the new
     /// slot's bytes with the old ledger offsets.
     AfterLedgerTranslation,
-    /// The span accepted this offset's placement. The cache lookup has
+    /// The span accepted this offset's assignment. The cache lookup has
     /// not run. The lookup reads the live index, so a slot move here must
     /// not label the new slot's cached body with the old ledger offset.
     AfterSpanPreCacheCheck,
     /// A serve route has selected this module for the requested ledger.
-    /// The placement token has not been captured. A ledger change here
+    /// The assignment snapshot has not been captured. A ledger change here
     /// must not serve the new ledger's bytes at the requested offset.
     AfterServeModuleSelected,
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
@@ -648,9 +648,9 @@ pub(crate) enum SyncPausePoint {
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistrationPausePoint {
-    /// Before the placement token is read. The caller already selected this
+    /// Before the assignment snapshot is read. The caller already selected this
     /// module for a ledger. A reassignment here is what the capture sees.
-    BeforePlacementCapture,
+    BeforeAssignmentSnapshot,
     AfterRowsComputed,
     /// The assignment read lock is held. The index transaction has not started.
     DuringCommit,
@@ -921,21 +921,21 @@ pub struct ChunkPlacementStatus {
     pub unpersisted: BTreeSet<TxChunkOffset>,
 }
 
-/// Assignment, the packing file this module records, and the placement generation.
+/// Assignment, the packing file this module records, and the assignment generation.
 ///
 /// The generation counts changes to what the offsets hold. It is not
 /// `index_write_generation`: that counter cancels a data write, including a
 /// pause that leaves the bytes in place.
 #[derive(Debug)]
-struct ModulePlacement {
+struct ModuleAssignmentState {
     assignment: Option<PartitionAssignment>,
-    placement_generation: u64,
+    assignment_generation: u64,
     recorded: PackingParams,
 }
 
-impl ModulePlacement {
+impl ModuleAssignmentState {
     /// The only write of [`Self::assignment`]. Bumps when the value changes.
-    /// An equal value is still the placement a reader captured.
+    /// An equal value is still the assignment a reader captured.
     fn set_assignment(&mut self, next: Option<PartitionAssignment>) {
         if self.assignment != next {
             self.assignment = next;
@@ -944,30 +944,30 @@ impl ModulePlacement {
     }
 
     fn bump(&mut self) {
-        self.placement_generation = self.placement_generation.wrapping_add(1);
+        self.assignment_generation = self.assignment_generation.wrapping_add(1);
     }
 }
 
-/// Assignment, placement generation, and partition widths at one moment.
+/// Assignment, assignment generation, and partition widths at one moment.
 ///
 /// A caller keeps this across a read and passes it to
-/// [`StorageModule::placement_unchanged`]. The generation moves when the
+/// [`StorageModule::assignment_unchanged`]. The generation moves when the
 /// offsets no longer hold what this assignment described. The widths are
 /// private: a resize changes which ledger offsets those partition offsets
 /// are, and a reader must use the widths it captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlacementToken {
+pub struct AssignmentSnapshot {
     pub assignment: Option<PartitionAssignment>,
-    pub placement_generation: u64,
+    pub assignment_generation: u64,
     partition_chunks: u64,
     canonical_partition_chunks: u64,
 }
 
-impl PlacementToken {
+impl AssignmentSnapshot {
     /// Ledger range of the captured slot and widths.
     ///
     /// Does not read the live assignment. A resize or a slot move after
-    /// this token was taken stays out of the translation.
+    /// this snapshot was taken stays out of the translation.
     pub(crate) fn ledger_range(&self) -> eyre::Result<LedgerChunkRange> {
         let Some(assignment) = self.assignment else {
             return Err(eyre::eyre!("Partition not assigned!"));
@@ -1033,14 +1033,14 @@ impl PlacementToken {
 pub struct StorageModule {
     /// an integer uniquely identifying the module
     pub id: usize,
-    /// Assignment, recorded packing params, and [`ModulePlacement::placement_generation`].
+    /// Assignment, recorded packing params, and [`ModuleAssignmentState::assignment_generation`].
     /// One lock, so a reader cannot observe a new assignment at an old generation.
-    placement: RwLock<ModulePlacement>,
+    assignment_state: RwLock<ModuleAssignmentState>,
     /// Genesis hash stamped into v2 params. Set once after open.
     genesis_hash: RwLock<Option<H256>>,
     /// Shared across one index commit. Exclusive from the start of partition
     /// recovery until the block-index truncate returns. Lock order: this
-    /// gate, then the placement lock.
+    /// gate, then the assignment lock.
     index_recovery: RwLock<()>,
     /// In-memory chunk buffer awaiting disk write. Occupancy (index ops in
     /// flight) lives under this same lock.
@@ -3071,10 +3071,10 @@ impl StorageModule {
 
         let module = Self {
             id: storage_module_info.id,
-            placement: RwLock::new(ModulePlacement {
+            assignment_state: RwLock::new(ModuleAssignmentState {
                 assignment: storage_module_info.partition_assignment,
                 // Open is the first value. No reader exists yet, so this is not a bump.
-                placement_generation: 0,
+                assignment_generation: 0,
                 recorded: initial_recorded,
             }),
             genesis_hash: RwLock::new(None),
@@ -3353,27 +3353,22 @@ impl StorageModule {
         partition_assignment: PartitionAssignment,
         update_height: u64,
     ) -> eyre::Result<()> {
-        let mut placement = self.placement.write().unwrap();
-        self.store_assignment(
-            &mut placement,
-            Some(partition_assignment),
-            update_height,
-            true,
-        )
+        let mut state = self.assignment_state.write().unwrap();
+        self.store_assignment(&mut state, Some(partition_assignment), update_height, true)
     }
 
     /// In-memory copy of this module's `packing_params.toml`.
     pub fn recorded_params(&self) -> PackingParams {
-        self.placement.read().unwrap().recorded
+        self.assignment_state.read().unwrap().recorded
     }
 
     /// Drop the in-memory assignment and leave the file, labels and index as
     /// they are: the module is idle (not mined, not synced into) until a
     /// verdict gives it a partition again. Returns the assignment it held.
     pub fn park_assignment(&self) -> Option<PartitionAssignment> {
-        let mut placement = self.placement.write().unwrap();
-        let previous = placement.assignment;
-        placement.set_assignment(None);
+        let mut state = self.assignment_state.write().unwrap();
+        let previous = state.assignment;
+        state.set_assignment(None);
         previous
     }
 
@@ -3384,14 +3379,14 @@ impl StorageModule {
     /// the assignment was installed.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn adopt_recorded(&self, assignment: PartitionAssignment) -> bool {
-        let mut placement = self.placement.write().unwrap();
-        if placement.assignment.is_some() {
+        let mut state = self.assignment_state.write().unwrap();
+        if state.assignment.is_some() {
             return false;
         }
-        if !placement.recorded.records(&assignment) {
+        if !state.recorded.records(&assignment) {
             return false;
         }
-        placement.set_assignment(Some(assignment));
+        state.set_assignment(Some(assignment));
         true
     }
 
@@ -3407,8 +3402,8 @@ impl StorageModule {
     /// `slot = None`, and updates `last_updated_height`. In-memory assignment is set to `None`.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn clear_assignment(&self, update_height: u64) -> eyre::Result<()> {
-        let mut placement = self.placement.write().unwrap();
-        self.store_assignment(&mut placement, None, update_height, true)
+        let mut state = self.assignment_state.write().unwrap();
+        self.store_assignment(&mut state, None, update_height, true)
     }
 
     /// Store `next` and write each submodule's `packing_params.toml`.
@@ -3433,7 +3428,7 @@ impl StorageModule {
     /// epoch the node has not verified never vouches for that legacy content.
     fn store_assignment(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         update_height: u64,
         may_stamp: bool,
@@ -3442,7 +3437,7 @@ impl StorageModule {
         self.inject_sync_failure(SyncFailurePoint::AssignmentStore)?;
         // Pads are a function of the entropy identity. A ledger or slot
         // change keeps them. A new hash, miner or packing must drop them.
-        let old_identity = placement
+        let old_identity = state
             .assignment
             .map(|assignment| assignment.entropy_identity());
         let new_identity = next.map(|assignment| assignment.entropy_identity());
@@ -3488,9 +3483,9 @@ impl StorageModule {
             self.write_params_file(path, params)?;
         }
         if let Some((_, params)) = updated.first() {
-            placement.recorded = *params;
+            state.recorded = *params;
         }
-        placement.set_assignment(next);
+        state.set_assignment(next);
         if old_identity != new_identity {
             self.entropy_cache.lock().unwrap().clear();
         }
@@ -3545,7 +3540,7 @@ impl StorageModule {
 
     /// Returns the StorageModules partition_hash if assigned
     pub fn partition_hash(&self) -> Option<PartitionHash> {
-        self.placement
+        self.assignment_state
             .read()
             .unwrap()
             .assignment
@@ -3559,40 +3554,44 @@ impl StorageModule {
     }
 
     pub fn partition_assignment(&self) -> Option<PartitionAssignment> {
-        self.placement.read().unwrap().assignment
+        self.assignment_state.read().unwrap().assignment
     }
 
     /// Assignment, generation, and partition widths, taken under one lock.
     ///
-    /// The widths are loaded while the placement lock is held, so they match
+    /// The widths are loaded while the assignment lock is held, so they match
     /// the generation. A logical width change takes that write lock and bumps.
     /// Physical truncation does not take the lock. It runs only after the
     /// widths already equal its target, and it refuses otherwise.
-    pub fn placement_token(&self) -> PlacementToken {
-        let placement = self.placement.read().unwrap();
-        PlacementToken {
-            assignment: placement.assignment,
-            placement_generation: placement.placement_generation,
+    pub fn assignment_snapshot(&self) -> AssignmentSnapshot {
+        let state = self.assignment_state.read().unwrap();
+        AssignmentSnapshot {
+            assignment: state.assignment,
+            assignment_generation: state.assignment_generation,
             partition_chunks: self.partition_chunks.load(Ordering::Acquire),
             canonical_partition_chunks: self.canonical_partition_chunks.load(Ordering::Acquire),
         }
     }
 
-    /// `true` when `token` is still this module's assignment, generation, and widths.
-    pub fn placement_unchanged(&self, token: &PlacementToken) -> bool {
-        let placement = self.placement.read().unwrap();
-        self.placement_matches(&placement, token)
+    /// `true` when `snapshot` is still this module's assignment, generation, and widths.
+    pub fn assignment_unchanged(&self, snapshot: &AssignmentSnapshot) -> bool {
+        let state = self.assignment_state.read().unwrap();
+        self.assignment_matches(&state, snapshot)
     }
 
-    /// [`Self::placement_unchanged`] for a caller that already holds the read lock.
+    /// [`Self::assignment_unchanged`] for a caller that already holds the read lock.
     /// The lock must be held: the width loads have to observe the same
-    /// generation as `placement`.
-    fn placement_matches(&self, placement: &ModulePlacement, token: &PlacementToken) -> bool {
-        placement.placement_generation == token.placement_generation
-            && placement.assignment == token.assignment
-            && self.partition_chunks.load(Ordering::Acquire) == token.partition_chunks
+    /// generation as `state`.
+    fn assignment_matches(
+        &self,
+        state: &ModuleAssignmentState,
+        snapshot: &AssignmentSnapshot,
+    ) -> bool {
+        state.assignment_generation == snapshot.assignment_generation
+            && state.assignment == snapshot.assignment
+            && self.partition_chunks.load(Ordering::Acquire) == snapshot.partition_chunks
             && self.canonical_partition_chunks.load(Ordering::Acquire)
-                == token.canonical_partition_chunks
+                == snapshot.canonical_partition_chunks
     }
 
     /// In-memory assignment for a test whose submodule path is not a directory
@@ -3600,7 +3599,7 @@ impl StorageModule {
     /// [`Self::store_assignment`].
     #[cfg(test)]
     pub(crate) fn set_memory_assignment(&self, next: Option<PartitionAssignment>) {
-        self.placement.write().unwrap().set_assignment(next);
+        self.assignment_state.write().unwrap().set_assignment(next);
     }
 
     /// Shared gate for one index commit. A poisoned lock is recovered.
@@ -4620,23 +4619,23 @@ impl StorageModule {
         // Assignment before sync. `reset_in_sync` already holds the assignment
         // lock and then takes sync; taking sync first here would deadlock
         // that caller, and a reader must see the bump with the wipe.
-        let mut placement = self.placement.write().unwrap();
+        let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
         let _sync_guard = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        self.wipe_for_reset_in_sync(&mut placement, drop_marker)
+        self.wipe_for_reset_in_sync(&mut state, drop_marker)
     }
 
-    /// Wipe while the caller holds the placement write lock and `sync_in_progress`.
+    /// Wipe while the caller holds the assignment write lock and `sync_in_progress`.
     fn wipe_for_reset_in_sync(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         drop_marker: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        // The bytes are no longer this placement's data, even when the
+        // The bytes are no longer this assignment's data, even when the
         // assignment value stays. Readers that already copied them must stop.
-        placement.bump();
+        state.bump();
         #[cfg(any(test, feature = "test-utils"))]
         if self.reset_fail_next.swap(false, Ordering::SeqCst) {
             self.reset_incomplete.store(true, Ordering::SeqCst);
@@ -4761,13 +4760,13 @@ impl StorageModule {
     /// Reset the index and install `next` before a registration can see the
     /// cleared module under the old assignment.
     ///
-    /// Lock order, outer to inner: placement write, then
+    /// Lock order, outer to inner: assignment write, then
     /// `sync_in_progress` (held across the wipe, the store and the marker
     /// clear), then `pending_writes`
-    /// and the interval map. A registration holds the placement read lock
+    /// and the interval map. A registration holds the assignment read lock
     /// only across its equality check and commit, and it does not take
     /// `sync_in_progress`. No holder of `sync_in_progress` takes
-    /// the placement lock. Readers drop the placement read lock before
+    /// the assignment lock. Readers drop the assignment read lock before
     /// `pending_writes`, `intervals`, or `sync_in_progress`.
     /// `write_entropy_chunk` holds the assignment read lock, then the
     /// interval read lock, across its pending insert, so reset cannot
@@ -4782,18 +4781,18 @@ impl StorageModule {
         next: Option<PartitionAssignment>,
         update_height: u64,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        let mut placement = self.placement.write().unwrap();
+        let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
         let _sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        self.reset_in_sync(&mut placement, next, update_height, true)
+        self.reset_in_sync(&mut state, next, update_height, true)
     }
 
     /// Replace the RocksDB packing record with the one the file now records.
     ///
     /// Call this while the reset marker is set. A different record is refused
-    /// once the marker is clear. The caller holds the placement write lock and
+    /// once the marker is clear. The caller holds the assignment write lock and
     /// passes the params that lock already holds.
     fn rebind_recorded_packing(&self, params: &PackingParams) -> eyre::Result<()> {
         let record = packing_record_from_params(params, self.config.consensus.chain_id)?;
@@ -4806,20 +4805,20 @@ impl StorageModule {
     }
 
     /// Wipe, store `next`, then drop the reset marker. The caller holds the
-    /// placement write lock and `sync_in_progress`.
+    /// assignment write lock and `sync_in_progress`.
     fn reset_in_sync(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         update_height: u64,
         may_stamp: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        let interval = self.wipe_for_reset_in_sync(placement, false)?;
-        self.store_assignment(placement, next, update_height, may_stamp)?;
+        let interval = self.wipe_for_reset_in_sync(state, false)?;
+        self.store_assignment(state, next, update_height, may_stamp)?;
         // The reset marker is still set, so this replaces a packing record
         // that belonged to the old assignment. A crash before this returns
         // leaves the marker set, and the next open replaces it the same way.
-        self.rebind_recorded_packing(&placement.recorded)?;
+        self.rebind_recorded_packing(&state.recorded)?;
         self.clear_reset_marker_in_sync()?;
         Ok(interval)
     }
@@ -4854,25 +4853,25 @@ impl StorageModule {
         height: u64,
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
-        let mut placement = self.placement.write().unwrap();
+        let mut state = self.assignment_state.write().unwrap();
         let _abort = AbortOnTransitionPanic(self);
-        match self.hold_locked(&mut placement, action, height, stamp_v2) {
+        match self.hold_locked(&mut state, action, height, stamp_v2) {
             Ok(held) => Ok(held),
             Err(fault) => self.drive_fault_under_lock(fault),
         }
     }
 
-    /// [`Self::hold`] under its placement write lock.
+    /// [`Self::hold`] under its assignment write lock.
     fn hold_locked(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         action: DriveAction,
         height: u64,
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
-        let parked = placement.assignment.is_none();
-        let recorded = placement.recorded;
-        let current_matches_record = placement
+        let parked = state.assignment.is_none();
+        let recorded = state.recorded;
+        let current_matches_record = state
             .assignment
             .as_ref()
             .is_none_or(|current| recorded.records(current));
@@ -4914,7 +4913,7 @@ impl StorageModule {
                 eyre!(
                     "action {action:?} does not match assignment {:?} and recorded \
                      partition/slot/packing ({:?}, {:?}, {:?}, {:?}); configured miner {}",
-                    placement.assignment,
+                    state.assignment,
                     recorded.partition_hash,
                     recorded.ledger,
                     recorded.slot,
@@ -4928,15 +4927,15 @@ impl StorageModule {
             DriveAction::Idle => unreachable!("rejected above"),
             DriveAction::Keep(next) => {
                 if stamp_v2 {
-                    self.store_assignment(placement, Some(next), height, true)
+                    self.store_assignment(state, Some(next), height, true)
                         .map_err(|cause| self.drive_fault("rewrite packing params as v2", cause))?;
                 } else {
-                    placement.set_assignment(Some(next));
+                    state.set_assignment(Some(next));
                 }
                 Ok(if parked { Held::Adopted } else { Held::Kept })
             }
             DriveAction::GainLedger(next) => {
-                self.store_assignment(placement, Some(next), height, stamp_v2)
+                self.store_assignment(state, Some(next), height, stamp_v2)
                     .map_err(|cause| {
                         self.drive_fault("store the capacity-to-ledger assignment", cause)
                     })?;
@@ -4947,13 +4946,13 @@ impl StorageModule {
                 })
             }
             DriveAction::LeaveSlot(next) => self
-                .leave_slot_locked(placement, next, height, stamp_v2)
+                .leave_slot_locked(state, next, height, stamp_v2)
                 .map(Held::LeftSlot),
             DriveAction::Reset {
                 assignment: next, ..
             } => self
                 .reset_drive_transition(
-                    placement,
+                    state,
                     Some(next),
                     height,
                     stamp_v2,
@@ -4961,13 +4960,7 @@ impl StorageModule {
                 )
                 .map(Held::Reset),
             DriveAction::Release => self
-                .reset_drive_transition(
-                    placement,
-                    None,
-                    height,
-                    stamp_v2,
-                    "wipe a released partition",
-                )
+                .reset_drive_transition(state, None, height, stamp_v2, "wipe a released partition")
                 .map(Held::Released),
         }
     }
@@ -4975,7 +4968,7 @@ impl StorageModule {
     /// Reset and store an action selected by the verdict.
     fn reset_drive_transition(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         height: u64,
         stamp_v2: bool,
@@ -4985,7 +4978,7 @@ impl StorageModule {
         self.note_sync_lock_probe();
         let _sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        match self.reset_in_sync(placement, next, height, stamp_v2) {
+        match self.reset_in_sync(state, next, height, stamp_v2) {
             Ok(interval) => Ok(interval),
             Err(cause) => self.drive_fault_under_lock(self.drive_fault(operation, cause)),
         }
@@ -5020,7 +5013,7 @@ impl StorageModule {
     /// rename already named the new slot, the verdict adopts it.
     fn leave_slot_locked(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         next: PartitionAssignment,
         update_height: u64,
         may_stamp: bool,
@@ -5037,7 +5030,7 @@ impl StorageModule {
         self.note_sync_lock_probe();
         let sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        let queued = match self.uninitialize_keeping_entropy_in_sync(placement, &sync) {
+        let queued = match self.uninitialize_keeping_entropy_in_sync(state, &sync) {
             Ok(queued) => queued,
             Err(cause) => self.drive_fault_under_lock(
                 self.drive_fault("leave the ledger slot (keep-entropy reset)", cause),
@@ -5052,7 +5045,7 @@ impl StorageModule {
         if let Some(hook) = AFTER_KEEP_ENTROPY_RELABEL.with(std::cell::Cell::take) {
             hook(self);
         }
-        if let Err(cause) = self.store_assignment(placement, Some(next), update_height, may_stamp) {
+        if let Err(cause) = self.store_assignment(state, Some(next), update_height, may_stamp) {
             self.drive_fault_under_lock(
                 self.drive_fault("leave the ledger slot (keep-entropy reset)", cause),
             )?;
@@ -5102,7 +5095,7 @@ impl StorageModule {
     /// Keep entropy while the caller holds `sync_in_progress`.
     fn uninitialize_keeping_entropy_in_sync(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         sync: &std::sync::MutexGuard<'_, ()>,
     ) -> eyre::Result<QueuedRepairs> {
         // Nothing is changed yet, so a failure here leaves no flag behind.
@@ -5111,7 +5104,7 @@ impl StorageModule {
             eyre::bail!("injected storage module reset failure");
         }
         // A registration computed for the old slot does not commit.
-        placement.bump();
+        state.bump();
         let queued: QueuedRepairs = (
             recover_mutex(&self.crc_suspects).clone(),
             recover_mutex(&self.crc_repairs).clone(),
@@ -8681,8 +8674,8 @@ impl StorageModule {
         packed_for: irys_types::partition::EntropyIdentity,
         range: Interval<PartitionChunkOffset>,
     ) -> Vec<Interval<PartitionChunkOffset>> {
-        let placement = self.placement.read().unwrap();
-        if placement
+        let state = self.assignment_state.read().unwrap();
+        if state
             .assignment
             .as_ref()
             .map(PartitionAssignment::entropy_identity)
@@ -8833,10 +8826,10 @@ impl StorageModule {
         bytes: Vec<u8>,
         packed_for: irys_types::partition::EntropyIdentity,
     ) -> EntropyWrite {
-        let placement = self.placement.read().unwrap();
+        let state = self.assignment_state.read().unwrap();
         // Hash, miner and packing are one assignment. A mismatch is not
         // this partition's entropy, so nothing is queued.
-        let matches_assignment = placement
+        let matches_assignment = state
             .assignment
             .as_ref()
             .is_some_and(|assignment| assignment.entropy_identity() == packed_for);
@@ -8869,7 +8862,7 @@ impl StorageModule {
         self.queue_pending_body(&mut pending, chunk_offset, bytes, ChunkType::Entropy);
         drop(pending);
         drop(intervals);
-        drop(placement);
+        drop(state);
         self.fail_sweep_offset(chunk_offset);
         self.disk.notify();
         EntropyWrite::Queued
@@ -8964,9 +8957,11 @@ impl StorageModule {
     /// A registration inside its commit already holds the read lock. The first
     /// `try_write` records that block, then this waits so the clear cannot
     /// start until that commit returns.
-    fn lock_assignment_for_rollback(&self) -> std::sync::RwLockWriteGuard<'_, ModulePlacement> {
+    fn lock_assignment_for_rollback(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, ModuleAssignmentState> {
         #[cfg(test)]
-        match self.placement.try_write() {
+        match self.assignment_state.try_write() {
             Ok(guard) => {
                 self.rollback_assignment_blocked
                     .store(false, Ordering::SeqCst);
@@ -8981,7 +8976,7 @@ impl StorageModule {
                     .store(false, Ordering::SeqCst);
             }
         }
-        self.placement.write().unwrap()
+        self.assignment_state.write().unwrap()
     }
 
     /// Clear an orphaned partition range and publish `Uninitialized`.
@@ -8998,9 +8993,9 @@ impl StorageModule {
     /// live-map flip. A completion that cloned the map before the bump does
     /// not replace the file and does not clear `dirty`.
     ///
-    /// Lock order, outer to inner: placement write, then
+    /// Lock order, outer to inner: assignment write, then
     /// `sync_in_progress`, then `intervals` (released before
-    /// `interval_publish`). The placement write lock covers the generation
+    /// `interval_publish`). The assignment write lock covers the generation
     /// bump, the file replace, and the index clear. The assignment value
     /// stays. A registration that already holds the read lock finishes its
     /// commit, and this clear then removes those rows. A registration that
@@ -9014,8 +9009,8 @@ impl StorageModule {
         end: PartitionChunkOffset,
         data_roots: &[H256],
     ) -> eyre::Result<()> {
-        let mut placement = self.lock_assignment_for_rollback();
-        self.rollback_range_locked(&mut placement, start, end, data_roots)
+        let mut state = self.lock_assignment_for_rollback();
+        self.rollback_range_locked(&mut state, start, end, data_roots)
     }
 
     /// Network-partition rollback of the orphaned `range` of `ledger` on this
@@ -9036,9 +9031,9 @@ impl StorageModule {
         range: &LedgerChunkRange,
         data_roots: &[H256],
     ) -> eyre::Result<Option<PartitionChunkRange>> {
-        let mut placement = self.lock_assignment_for_rollback();
-        let slot = placement.assignment.or_else(|| {
-            let recorded = placement.recorded;
+        let mut state = self.lock_assignment_for_rollback();
+        let slot = state.assignment.or_else(|| {
+            let recorded = state.recorded;
             Some(PartitionAssignment {
                 partition_hash: recorded.partition_hash?,
                 miner_address: recorded.packing_address,
@@ -9067,19 +9062,19 @@ impl StorageModule {
         );
         let end =
             PartitionChunkOffset(u32::try_from(end).wrap_err("partition end does not fit in u32")?);
-        self.rollback_range_locked(&mut placement, start, end, data_roots)?;
+        self.rollback_range_locked(&mut state, start, end, data_roots)?;
         Ok(Some(PartitionChunkRange(ii(start, end))))
     }
 
-    /// [`Self::rollback_unassigned_range`] under the placement write lock.
+    /// [`Self::rollback_unassigned_range`] under the assignment write lock.
     fn rollback_range_locked(
         &self,
-        placement: &mut ModulePlacement,
+        state: &mut ModuleAssignmentState,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
         data_roots: &[H256],
     ) -> eyre::Result<()> {
-        placement.bump();
+        state.bump();
         #[cfg(test)]
         self.note_sync_lock_probe();
         let sync = self.lock_sync();
@@ -9446,8 +9441,8 @@ impl StorageModule {
     /// covers this placement. Publish uses the promotion block, not the Submit
     /// inclusion. `None` leaves those fields unset. Schema v2 ignores them.
     ///
-    /// The rows are computed for the assignment and placement generation
-    /// captured at the start. The commit holds the placement read lock and
+    /// The rows are computed for the assignment and assignment generation
+    /// captured at the start. The commit holds the assignment read lock and
     /// writes only when both are still current. A mismatch, including
     /// `None`, drops the rows and returns an error. A named ledger that is
     /// not the captured ledger is the same drop: the caller selected this
@@ -9464,20 +9459,20 @@ impl StorageModule {
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
         // The caller selected this module, then released the module list.
-        // A reassignment can land before this capture. The token then
+        // A reassignment can land before this capture. The snapshot then
         // describes the new ledger.
         #[cfg(any(test, feature = "test-utils"))]
-        self.wait_if_registration_paused(RegistrationPausePoint::BeforePlacementCapture);
-        let token = self.placement_token();
-        let Some(captured) = token.assignment else {
+        self.wait_if_registration_paused(RegistrationPausePoint::BeforeAssignmentSnapshot);
+        let snapshot = self.assignment_snapshot();
+        let Some(captured) = snapshot.assignment else {
             return Err(eyre::eyre!("Partition not assigned!"));
         };
-        // The token is the assignment now, not the ledger the caller
+        // The snapshot is the assignment now, not the ledger the caller
         // selected. Rows for the old ledger must not commit here.
         if let Some(ledger) = ledger
             && captured.ledger_id != Some(ledger as u32)
         {
-            let current = self.placement.read().unwrap().assignment;
+            let current = self.assignment_state.read().unwrap().assignment;
             self.note_registration_dropped(captured, current);
             return Err(eyre::eyre!(
                 "registration ledger does not match the storage module ledger"
@@ -9486,7 +9481,7 @@ impl StorageModule {
         // Use the captured slot and widths. A later read could see a
         // different slot and back, and the equality check would then commit
         // the wrong rows.
-        let storage_range = token.ledger_range()?;
+        let storage_range = snapshot.ledger_range()?;
         let tx_path_hash = H256::from(irys_types::hash_sha256(tx_path));
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
@@ -9497,13 +9492,13 @@ impl StorageModule {
         #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_registration_paused(RegistrationPausePoint::AfterRowsComputed);
 
-        let placement = self.placement.read().unwrap();
-        if !self.placement_matches(&placement, &token) {
-            let current = placement.assignment;
-            drop(placement);
+        let state = self.assignment_state.read().unwrap();
+        if !self.assignment_matches(&state, &snapshot) {
+            let current = state.assignment;
+            drop(state);
             self.note_registration_dropped(captured, current);
             // The caller must not treat a dropped commit as a finished index.
-            return Err(eyre::eyre!("placement changed before the index commit"));
+            return Err(eyre::eyre!("assignment changed before the index commit"));
         }
 
         // The read lock is still held. A rollback that needs the write lock
@@ -10037,23 +10032,23 @@ impl StorageModule {
         end: PartitionChunkOffset,
     ) -> Result<Vec<Option<UnpackedChunk>>> {
         // Captured before the disk read. A caller that already looked up
-        // offsets under a token must pass that token: a reset between the
+        // offsets under a snapshot must pass that snapshot: a reset between the
         // lookup and a fresh capture returns `Ok([None])`, and the caller
         // treats that as "this replica does not hold it".
-        let token = self.placement_token();
-        self.read_durable_bodies_for_placement(start, end, &token)
+        let snapshot = self.assignment_snapshot();
+        self.read_durable_bodies_for_assignment(start, end, &snapshot)
     }
 
-    /// [`Self::read_durable_bodies`] for a caller that already captured `token`.
+    /// [`Self::read_durable_bodies`] for a caller that already captured `snapshot`.
     ///
-    /// The disk read and the unpack check that same token. A change before
+    /// The disk read and the unpack check that same snapshot. A change before
     /// the unpack and a change during the body read are both errors. The
     /// second error names the body read.
-    pub fn read_durable_bodies_for_placement(
+    pub fn read_durable_bodies_for_assignment(
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        token: &PlacementToken,
+        snapshot: &AssignmentSnapshot,
     ) -> Result<Vec<Option<UnpackedChunk>>> {
         ensure!(end >= start, "durable body range ends before it starts");
         let count = u64::from(end.0 - start.0) + 1;
@@ -10065,9 +10060,9 @@ impl StorageModule {
         let loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesRead);
-        if !self.placement_unchanged(token) {
+        if !self.assignment_unchanged(snapshot) {
             return Err(eyre::eyre!(
-                "placement changed before the durable body unpack"
+                "assignment changed before the durable body unpack"
             ));
         }
         // The check above has returned. The index read is next. A reset in
@@ -10098,16 +10093,16 @@ impl StorageModule {
                 &loaded,
                 chunk_size,
                 metas.get(&offset),
-                token.assignment,
+                snapshot.assignment,
             )?);
         }
         // The index read and the unpack used live state. A missing row is
         // `None`, which the caller reads as "this replica does not hold it".
-        // A placement change in that gap is an error, as the check above is.
+        // An assignment change in that gap is an error, as the check above is.
         // This one names the body read: the unpack already ran.
-        if !self.placement_unchanged(token) {
+        if !self.assignment_unchanged(snapshot) {
             return Err(eyre::eyre!(
-                "placement changed during the durable body read"
+                "assignment changed during the durable body read"
             ));
         }
         Ok(bodies)
@@ -10254,28 +10249,28 @@ impl StorageModule {
         &self,
         ledger_offset: LedgerChunkOffset,
     ) -> Result<Option<PackedChunk>> {
-        let token = self.placement_token();
-        self.generate_full_chunk_ledger_offset_for_placement(ledger_offset, &token)
+        let snapshot = self.assignment_snapshot();
+        self.generate_full_chunk_ledger_offset_for_assignment(ledger_offset, &snapshot)
     }
 
     /// [`Self::generate_full_chunk_ledger_offset`] for a caller that already
-    /// captured `token`. The translation and the body read use that token.
-    pub(crate) fn generate_full_chunk_ledger_offset_for_placement(
+    /// captured `snapshot`. The translation and the body read use that snapshot.
+    pub(crate) fn generate_full_chunk_ledger_offset_for_assignment(
         &self,
         ledger_offset: LedgerChunkOffset,
-        token: &PlacementToken,
+        snapshot: &AssignmentSnapshot,
     ) -> Result<Option<PackedChunk>> {
         // Translate with the captured slot. A move before the body read must
         // not return the new slot's bytes for this ledger offset.
-        let partition_offset = token.partition_offset(ledger_offset)?;
+        let partition_offset = snapshot.partition_offset(ledger_offset)?;
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterLedgerTranslation);
-        if !self.placement_unchanged(token) {
+        if !self.assignment_unchanged(snapshot) {
             return Ok(None);
         }
 
         Ok(self
-            .generate_full_chunks_for_placement(partition_offset, partition_offset, token)?
+            .generate_full_chunks_for_assignment(partition_offset, partition_offset, snapshot)?
             .remove(&partition_offset))
     }
 
@@ -10305,27 +10300,27 @@ impl StorageModule {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> Result<BTreeMap<PartitionChunkOffset, PackedChunk>> {
-        let token = self.placement_token();
-        self.generate_full_chunks_for_placement(start, end, &token)
+        let snapshot = self.assignment_snapshot();
+        self.generate_full_chunks_for_assignment(start, end, &snapshot)
     }
 
     /// [`Self::generate_full_chunks`] for a caller that already translated
-    /// ledger offsets with `token`. The body read checks that same token.
-    pub(crate) fn generate_full_chunks_for_placement(
+    /// ledger offsets with `snapshot`. The body read checks that same snapshot.
+    pub(crate) fn generate_full_chunks_for_assignment(
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        token: &PlacementToken,
+        snapshot: &AssignmentSnapshot,
     ) -> Result<BTreeMap<PartitionChunkOffset, PackedChunk>> {
         let metas = self.chunk_index_metas(start, end)?;
         if metas.is_empty() {
             return Ok(BTreeMap::new());
         }
 
-        // The token is from before the body read. Ledger and slot are not
+        // The snapshot is from before the body read. Ledger and slot are not
         // part of the entropy, but they choose which offsets these bytes
-        // belong to. A placement change must not label them.
-        let assignment = token
+        // belong to. An assignment change must not label them.
+        let assignment = snapshot
             .assignment
             .ok_or_eyre("storage module has no partition")?;
 
@@ -10339,8 +10334,8 @@ impl StorageModule {
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterServeBodyRead);
         // Includes a cleared assignment and a round trip back to this one.
-        // The copied bytes belong to the token, not to whatever is current.
-        if !self.placement_unchanged(token) {
+        // The copied bytes belong to the snapshot, not to whatever is current.
+        if !self.assignment_unchanged(snapshot) {
             return Ok(BTreeMap::new());
         }
         #[cfg(test)]
@@ -10485,8 +10480,8 @@ impl StorageModule {
             );
         }
         // A checksum reload inserts bytes after the check above. One more
-        // read of the token covers that gap.
-        if !self.placement_unchanged(token) {
+        // read of the snapshot covers that gap.
+        if !self.assignment_unchanged(snapshot) {
             return Ok(BTreeMap::new());
         }
         Ok(out)
@@ -15105,7 +15100,7 @@ mod tests {
                     && dropped
                         .index_error
                         .as_deref()
-                        .is_some_and(placement_change_error))
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!(
                         "unassign: {dropped:?} assignment={:?}",
@@ -15123,7 +15118,7 @@ mod tests {
                     && kept
                         .index_error
                         .as_deref()
-                        .is_some_and(placement_change_error))
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!("same-slot: {kept:?}"));
                 }
@@ -15137,7 +15132,7 @@ mod tests {
                     && moved
                         .index_error
                         .as_deref()
-                        .is_some_and(placement_change_error))
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!(
                         "other-slot: {moved:?} assignment={:?}",
@@ -15156,7 +15151,7 @@ mod tests {
                     && expired
                         .index_error
                         .as_deref()
-                        .is_some_and(placement_change_error))
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!(
                         "expiry-capacity: {expired:?} assignment={:?}",
@@ -15188,7 +15183,7 @@ mod tests {
     }
 
     /// Selection drops the module-list lock before this call. The module can
-    /// move to another ledger before the token is captured. Rows for the old
+    /// move to another ledger before the snapshot is captured. Rows for the old
     /// ledger must not commit on the new one.
     #[test]
     fn registration_refuses_a_ledger_it_was_not_selected_for() -> eyre::Result<()> {
@@ -15196,7 +15191,7 @@ mod tests {
         let _tmp = tmp;
         let mut moved = original;
         moved.ledger_id = Some(DataLedger::Submit.into());
-        storage.pause_next_registration_at(RegistrationPausePoint::BeforePlacementCapture);
+        storage.pause_next_registration_at(RegistrationPausePoint::BeforeAssignmentSnapshot);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let indexed = std::thread::scope(|scope| -> eyre::Result<_> {
             struct Release<'a>(&'a StorageModule);
@@ -15211,7 +15206,7 @@ mod tests {
             });
             eyre::ensure!(
                 storage.wait_for_registration_pause(std::time::Duration::from_secs(5)),
-                "registration did not pause before the placement capture"
+                "registration did not pause before the assignment capture"
             );
             storage.set_memory_assignment(Some(moved));
             storage.release_registration_pause();
@@ -15275,7 +15270,7 @@ mod tests {
         })?;
         let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
         eyre::ensure!(
-            placement_change_error(&message),
+            assignment_change_error(&message),
             "round trip committed: {message:?}"
         );
         eyre::ensure!(
@@ -15341,7 +15336,7 @@ mod tests {
                         .map_err(|_| eyre::eyre!("registration did not finish after release"))?;
                     let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
                     eyre::ensure!(
-                        placement_change_error(&message),
+                        assignment_change_error(&message),
                         "in-flight registration after rollback returned {message:?}"
                     );
                     Ok(())
@@ -15375,7 +15370,7 @@ mod tests {
                         && kept
                             .index_error
                             .as_deref()
-                            .is_some_and(placement_change_error)
+                            .is_some_and(assignment_change_error)
                         && storage.partition_assignment() == Some(original)
                         && kept.registration_drops == 2,
                     "same-slot reset committed rows for wiped bytes: {kept:?}"
@@ -17897,8 +17892,8 @@ mod tests {
         }
     }
 
-    fn placement_change_error(error: &str) -> bool {
-        error.contains("placement changed before the index commit")
+    fn assignment_change_error(error: &str) -> bool {
+        error.contains("assignment changed before the index commit")
     }
 
     fn registration_rows(storage: &StorageModule) -> eyre::Result<RegistrationRows> {
@@ -19559,11 +19554,12 @@ mod tests {
     /// Each change of what the offsets hold moves the generation. An equal
     /// value does not. Open does not.
     #[test]
-    fn placement_generation_tracks_each_change() -> eyre::Result<()> {
-        let (tmp, _config, storage) = open_assigned_module("placement_generation", 0)?;
+    fn assignment_generation_tracks_each_change() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("assignment_generation", 0)?;
         let _tmp = tmp;
         let mut errors = Vec::new();
-        let generation = |storage: &StorageModule| storage.placement_token().placement_generation;
+        let generation =
+            |storage: &StorageModule| storage.assignment_snapshot().assignment_generation;
         let start = generation(&storage);
         if start != 0 {
             errors.push(format!("open started at {start}"));
@@ -19590,10 +19586,10 @@ mod tests {
 
         let before_exit = generation(&storage);
         let exited = (|| -> eyre::Result<u64> {
-            let mut placement = storage.placement.write().unwrap();
+            let mut state = storage.assignment_state.write().unwrap();
             let sync = storage.lock_sync();
-            storage.uninitialize_keeping_entropy_in_sync(&mut placement, &sync)?;
-            Ok(placement.placement_generation)
+            storage.uninitialize_keeping_entropy_in_sync(&mut state, &sync)?;
+            Ok(state.assignment_generation)
         })();
         match exited {
             Ok(after) if after > before_exit => {}
@@ -19714,9 +19710,9 @@ mod tests {
     /// value in place. Entropy identity matches again. The generation does
     /// not, so the copied bytes are not served.
     #[test]
-    fn a_placement_round_trip_during_a_serve_drops_the_chunk() -> eyre::Result<()> {
+    fn a_assignment_round_trip_during_a_serve_drops_the_chunk() -> eyre::Result<()> {
         let (_tmp, _config, storage, _plaintext) =
-            module_with_one_data_chunk("serve_placement_round_trip")?;
+            module_with_one_data_chunk("serve_assignment_round_trip")?;
         let before = storage.partition_assignment().expect("assigned");
         storage.pause_next_sync_at(SyncPausePoint::AfterServeBodyRead);
         let storage_ref = &storage;
@@ -19745,7 +19741,7 @@ mod tests {
         })?;
         eyre::ensure!(
             served.is_empty(),
-            "a placement round trip served bytes for the old slot: {served:?}"
+            "an assignment round trip served bytes for the old slot: {served:?}"
         );
         Ok(())
     }
@@ -19866,7 +19862,7 @@ mod tests {
             storage.set_memory_assignment(Some(assignment));
         })?;
         eyre::ensure!(
-            durable_placement_error(&error),
+            durable_assignment_error(&error),
             "packing change unpacked or hid the bytes: {error}"
         );
         Ok(())
@@ -19882,7 +19878,7 @@ mod tests {
             storage.reset().expect("reset");
         })?;
         eyre::ensure!(
-            durable_placement_error(&error),
+            durable_assignment_error(&error),
             "reset unpacked wiped bytes: {error}"
         );
         Ok(())
@@ -19899,7 +19895,7 @@ mod tests {
                 storage.reset().expect("reset");
             })?;
         eyre::ensure!(
-            error.contains("placement changed during the durable body read"),
+            error.contains("assignment changed during the durable body read"),
             "reset after the durable check was not an error: {error}"
         );
         Ok(())
@@ -19909,9 +19905,9 @@ mod tests {
     /// matches again. The generation does not, so the copied bytes are not
     /// unpacked.
     #[test]
-    fn a_placement_round_trip_during_a_durable_read_is_an_error() -> eyre::Result<()> {
+    fn a_assignment_round_trip_during_a_durable_read_is_an_error() -> eyre::Result<()> {
         let (_tmp, _config, storage, _plaintext) =
-            module_with_one_data_chunk("durable_placement_round_trip")?;
+            module_with_one_data_chunk("durable_assignment_round_trip")?;
         let before = storage.partition_assignment().expect("assigned");
         let error = durable_read_during_pause(&storage, || {
             let mut moved = before;
@@ -19921,8 +19917,8 @@ mod tests {
             assert_eq!(storage.partition_assignment(), Some(before));
         })?;
         eyre::ensure!(
-            durable_placement_error(&error),
-            "round trip unpacked bytes for a placement that left: {error}"
+            durable_assignment_error(&error),
+            "round trip unpacked bytes for an assignment that left: {error}"
         );
         Ok(())
     }
@@ -19970,8 +19966,8 @@ mod tests {
         })
     }
 
-    fn durable_placement_error(error: &str) -> bool {
-        error.contains("placement changed before the durable body unpack")
+    fn durable_assignment_error(error: &str) -> bool {
+        error.contains("assignment changed before the durable body unpack")
     }
 
     #[tokio::test]

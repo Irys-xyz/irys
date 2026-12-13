@@ -163,7 +163,7 @@ impl ChunkMigrationServiceInner {
                         "chunk migration failed for block; continuing with later blocks"
                     );
                     // The failed registration does not retry its own rows.
-                    // Those rows can belong to a placement a rollback already
+                    // Those rows can belong to an assignment a rollback already
                     // removed. The heal replays the canonical block against
                     // the assignments that are current when it runs.
                     if let Err(send_err) = self
@@ -561,7 +561,7 @@ fn tx_offset_at(tx_start: TxChunkOffset, step: usize) -> Result<TxChunkOffset, M
 }
 
 /// Test gate between the Submit index lookup and the durable body read.
-/// A placement change in that gap is an unread replica, not a miss.
+/// An assignment change in that gap is an unread replica, not a miss.
 #[cfg(test)]
 struct SubmitIndexBodyPause {
     state: std::sync::Mutex<SubmitIndexBodyPauseState>,
@@ -675,9 +675,9 @@ fn fill_submit_misses(
                 continue;
             }
             let tx_offset = tx_offset_at(tx_start, step)?;
-            // The body read must use this token. A later capture would accept
+            // The body read must use this snapshot. A later capture would accept
             // a reset that landed after this lookup and return an empty body.
-            let token = module.placement_token();
+            let snapshot = module.assignment_snapshot();
             let placements = match irys_domain::trace_index_read(irys_domain::MIGRATION, || {
                 module.partition_offsets_for_data_root_chunk(data_root, tx_offset)
             }) {
@@ -703,13 +703,14 @@ fn fill_submit_misses(
                 still.push(step);
                 continue;
             }
-            // The lookup used the live placement. The body read must use that
-            // same placement. A reset in this gap is an unread replica.
+            // The lookup used the live assignment. The body read must use that
+            // same assignment. A reset in this gap is an unread replica.
             #[cfg(test)]
             wait_after_submit_index_lookup();
             let mut filled = false;
             for place in placements {
-                let read = match module.read_durable_bodies_for_placement(place, place, &token) {
+                let read = match module.read_durable_bodies_for_assignment(place, place, &snapshot)
+                {
                     Ok(read) => read,
                     Err(error) => {
                         tracing::warn!(
@@ -1607,7 +1608,7 @@ mod tests {
     }
 
     /// A clean heal clears the retry flag. A registration that then loses
-    /// its placement must set the flag again. The next heal, with no
+    /// its assignment must set the flag again. The next heal, with no
     /// assignment update, writes the rows the cancelled registration did not.
     #[tokio::test]
     async fn cancelled_registration_schedules_index_heal() -> eyre::Result<()> {
@@ -3217,8 +3218,8 @@ mod tests {
     /// The index lookup finds the chunk. A reset before the body read must
     /// not look like a replica that never held it.
     #[test]
-    fn submit_fallback_reports_unread_when_placement_changes_after_index_lookup() -> eyre::Result<()>
-    {
+    fn submit_fallback_reports_unread_when_assignment_changes_after_index_lookup()
+    -> eyre::Result<()> {
         let f = fixture(1, Some(u64::MAX))?;
         write_real_entropy(&f.sm, &f.config)?;
         f.index()?;
@@ -3261,7 +3262,7 @@ mod tests {
         let unread = unread?;
         assert!(
             unread,
-            "a placement change after the index lookup is unread, not a miss"
+            "an assignment change after the index lookup is unread, not a miss"
         );
         Ok(())
     }

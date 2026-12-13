@@ -89,7 +89,7 @@ impl StorageModule {
         // The write lock covers the swap and the bump. A reader that holds
         // the read lock sees either the old pair or the new pair, never a
         // new width at the old generation.
-        let mut placement = self.placement.write().unwrap();
+        let mut state = self.assignment_state.write().unwrap();
         let canonical_prev = self
             .canonical_partition_chunks
             .swap(chunks, Ordering::AcqRel);
@@ -101,7 +101,7 @@ impl StorageModule {
             self.regrown_from.fetch_min(previous, Ordering::AcqRel);
         }
         if canonical_prev != chunks || previous != bound {
-            placement.bump();
+            state.bump();
         }
         Ok(())
     }
@@ -234,11 +234,11 @@ impl StorageModule {
             chunks > 0 && chunks <= self.retained_chunks.load(Ordering::Acquire),
             "invalid physical partition shrink"
         );
-        // The logical width change takes the placement lock and bumps. This
+        // The logical width change takes the assignment lock and bumps. This
         // function takes `sync_in_progress` next, and that lock is taken after
-        // the placement lock, so truncation does not take the placement lock.
+        // the assignment lock, so truncation does not take the assignment lock.
         // Truncation never writes the logical widths. The logical change owns
-        // them, under the placement lock, with a bump.
+        // them, under the assignment lock, with a bump.
         let logical = self.partition_chunks.load(Ordering::Acquire);
         let canonical = self.canonical_partition_chunks.load(Ordering::Acquire);
         ensure!(

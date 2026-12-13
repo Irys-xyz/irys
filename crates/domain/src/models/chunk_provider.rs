@@ -31,9 +31,12 @@ static CHUNK_READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
-/// `token` was captured for a module selected to serve `ledger`.
-fn token_on_requested_ledger(token: &crate::PlacementToken, ledger: DataLedger) -> bool {
-    token.assignment.and_then(|assignment| assignment.ledger_id) == Some(ledger as u32)
+/// `snapshot` was captured for a module selected to serve `ledger`.
+fn snapshot_on_requested_ledger(snapshot: &crate::AssignmentSnapshot, ledger: DataLedger) -> bool {
+    snapshot
+        .assignment
+        .and_then(|assignment| assignment.ledger_id)
+        == Some(ledger as u32)
 }
 
 fn note_chunk_read(caller: &'static str, source: &'static str, outcome: &'static str) {
@@ -207,16 +210,16 @@ impl ChunkProvider {
             note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
             return Ok(None);
         };
-        // Selected for `ledger`. The token is not captured yet. A ledger
+        // Selected for `ledger`. The snapshot is not captured yet. A ledger
         // change here must not serve the new ledger at this offset.
         #[cfg(test)]
         module.wait_if_sync_paused(super::storage_module::SyncPausePoint::AfterServeModuleSelected);
-        let token = module.placement_token();
-        if !token_on_requested_ledger(&token, ledger) {
+        let snapshot = module.assignment_snapshot();
+        if !snapshot_on_requested_ledger(&snapshot, ledger) {
             note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
             return Ok(None);
         }
-        match module.generate_full_chunk_ledger_offset_for_placement(ledger_offset, &token) {
+        match module.generate_full_chunk_ledger_offset_for_assignment(ledger_offset, &snapshot) {
             Ok(Some(packed)) => {
                 note_chunk_read(SERVE_LEDGER, "storage_module", "hit");
                 Ok(Some(packed))
@@ -269,7 +272,7 @@ impl ChunkProvider {
         let mut failed_offsets = BTreeSet::new();
         let mut last_read_error: Option<eyre::Report> = None;
         for module in modules {
-            // Selected for `ledger`. The token is not captured yet. A ledger
+            // Selected for `ledger`. The snapshot is not captured yet. A ledger
             // change here must not serve the new ledger at this offset.
             #[cfg(test)]
             module.wait_if_sync_paused(
@@ -277,13 +280,13 @@ impl ChunkProvider {
             );
             // Captured before the translation. A slot move after this must
             // not label the new slot's bytes with this ledger range.
-            let token = module.placement_token();
-            // The module was selected for `ledger`. The token may name
+            let snapshot = module.assignment_snapshot();
+            // The module was selected for `ledger`. The snapshot may name
             // another ledger. Skip it. This is not a failed read.
-            if !token_on_requested_ledger(&token, ledger) {
+            if !snapshot_on_requested_ledger(&snapshot, ledger) {
                 continue;
             }
-            let module_range = match token.ledger_range() {
+            let module_range = match snapshot.ledger_range() {
                 Ok(range) => range,
                 Err(error) => {
                     debug!(
@@ -298,7 +301,7 @@ impl ChunkProvider {
             else {
                 continue;
             };
-            let partition_range = match token.partition_range(overlap) {
+            let partition_range = match snapshot.partition_range(overlap) {
                 Ok(range) => range,
                 Err(error) => {
                     debug!(
@@ -316,20 +319,21 @@ impl ChunkProvider {
             #[cfg(test)]
             module
                 .wait_if_sync_paused(super::storage_module::SyncPausePoint::AfterLedgerTranslation);
-            if !module.placement_unchanged(&token) {
+            if !module.assignment_unchanged(&snapshot) {
                 continue;
             }
             // A one-offset overlap errors when the index names a chunk the disk
             // does not hold. Read that module offset by offset and keep the rest.
-            let mut batch = match module.generate_full_chunks_for_placement(start, end, &token) {
+            let mut batch = match module.generate_full_chunks_for_assignment(start, end, &snapshot)
+            {
                 Ok(packed) => {
-                    if !module.placement_unchanged(&token) {
+                    if !module.assignment_unchanged(&snapshot) {
                         continue;
                     }
                     Some(packed)
                 }
                 Err(error) => {
-                    if !module.placement_unchanged(&token) {
+                    if !module.assignment_unchanged(&snapshot) {
                         continue;
                     }
                     debug!(
@@ -344,7 +348,7 @@ impl ChunkProvider {
             loop {
                 // A change after the batch must not label or fill from cache
                 // under the old ledger offsets.
-                if !module.placement_unchanged(&token) {
+                if !module.assignment_unchanged(&snapshot) {
                     break;
                 }
                 let partition_offset = PartitionChunkOffset(cursor);
@@ -357,10 +361,10 @@ impl ChunkProvider {
                     map.remove(&partition_offset)
                 } else {
                     match module
-                        .generate_full_chunks_for_placement(
+                        .generate_full_chunks_for_assignment(
                             partition_offset,
                             partition_offset,
-                            &token,
+                            &snapshot,
                         )
                         .map(|mut packed| packed.remove(&partition_offset))
                     {
@@ -386,10 +390,10 @@ impl ChunkProvider {
                         }
                     }
                 };
-                // The offset read can return an empty map when the placement
+                // The offset read can return an empty map when the assignment
                 // changed. That looks like a hole, and a cache hit would
                 // label these ledger offsets with another slot's bytes.
-                if !module.placement_unchanged(&token) {
+                if !module.assignment_unchanged(&snapshot) {
                     break;
                 }
                 if let Some(packed) = packed {
@@ -423,7 +427,7 @@ impl ChunkProvider {
                     let cached = self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset);
                     // The lookup resolved the data root through the live
                     // index. A change since the check above is the new slot.
-                    if !module.placement_unchanged(&token) {
+                    if !module.assignment_unchanged(&snapshot) {
                         break;
                     }
                     match cached {
@@ -1776,7 +1780,7 @@ mod tests {
         Ok(())
     }
 
-    /// The cache lookup reads the live index after the placement check.
+    /// The cache lookup reads the live index after the assignment check.
     /// A slot move in that gap must not return the new slot's cached body
     /// under the old ledger offset.
     #[test]
@@ -1851,10 +1855,10 @@ mod tests {
     }
 
     /// The module is selected for Submit, then its ledger becomes Publish
-    /// before the token is captured. The same slot still covers the offset.
+    /// before the snapshot is captured. The same slot still covers the offset.
     /// Neither serve route may return that body for the Submit offset.
     #[test]
-    fn a_ledger_change_before_the_span_token_returns_nothing() -> eyre::Result<()> {
+    fn a_ledger_change_before_the_span_snapshot_returns_nothing() -> eyre::Result<()> {
         let served = served_after_ledger_change(true)?;
         eyre::ensure!(
             !served,
@@ -1865,7 +1869,7 @@ mod tests {
 
     /// The single-offset route, same ledger change as the span test.
     #[test]
-    fn a_ledger_change_before_the_offset_token_returns_nothing() -> eyre::Result<()> {
+    fn a_ledger_change_before_the_offset_snapshot_returns_nothing() -> eyre::Result<()> {
         let served = served_after_ledger_change(false)?;
         eyre::ensure!(
             !served,
@@ -1941,7 +1945,7 @@ mod tests {
             let _release = Release(&reading);
             eyre::ensure!(
                 reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
-                "serve did not pause before the token capture"
+                "serve did not pause before the snapshot capture"
             );
             let mut moved = before;
             moved.ledger_id = Some(DataLedger::Publish as u32);

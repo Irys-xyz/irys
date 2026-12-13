@@ -74,7 +74,7 @@ pub enum StorageModuleServiceMessage {
     /// A block migration failed while writing index rows. Set the heal retry
     /// flag. The periodic heal replays the block against the current
     /// assignments. The failed registration does not retry its own rows:
-    /// those rows can belong to a placement a rollback already removed.
+    /// those rows can belong to an assignment a rollback already removed.
     IndexHealRequested,
 }
 

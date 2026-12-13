@@ -71,7 +71,7 @@ pub struct PartitionMiningServiceInner {
     #[cfg(test)]
     data_path_lookups: std::sync::atomic::AtomicU64,
     /// Stops once, after a winning hash and before `SolutionContext`.
-    /// A test can change the placement in that gap. `Arc` so the test
+    /// A test can change the assignment in that gap. `Arc` so the test
     /// thread can release the wait while `mine` holds `&mut self`.
     #[cfg(test)]
     solution_pause: Arc<SolutionPauseGate>,
@@ -444,9 +444,12 @@ impl PartitionMiningServiceInner {
             return Ok(None);
         }
         // Captured before the recall read. The solution names this hash.
-        // A later read of the assignment can be a different placement.
-        let token = self.storage_module.placement_token();
-        let partition_hash = match token.assignment.map(|assignment| assignment.partition_hash) {
+        // A later read can return a different assignment.
+        let snapshot = self.storage_module.assignment_snapshot();
+        let partition_hash = match snapshot
+            .assignment
+            .map(|assignment| assignment.partition_hash)
+        {
             Some(hash) => hash,
             None => {
                 warn!("No partition assigned!");
@@ -529,18 +532,18 @@ impl PartitionMiningServiceInner {
             #[cfg(test)]
             self.solution_pause.wait_if_armed();
             // One check per winning hash, not per chunk. The copied bytes
-            // belong to `token`. A change, including a round trip, makes
-            // this hash a placement the module no longer holds.
-            if !self.storage_module.placement_unchanged(&token) {
+            // belong to `snapshot`. A change, including a round trip, makes
+            // this hash an assignment the module no longer holds.
+            if !self.storage_module.assignment_unchanged(&snapshot) {
                 debug!(
                     storage_module.id = self.storage_module.id,
-                    "dropped a mining solution; the placement changed"
+                    "dropped a mining solution; the assignment changed"
                 );
                 return Ok(None);
             }
 
             let ledger_offset = ledger_chunk_offset(
-                token
+                snapshot
                     .assignment
                     .and_then(|assignment| assignment.slot_index),
                 self.geometry.partition_chunks,
@@ -1485,7 +1488,7 @@ mod tests {
 
     /// The recall bytes are already copied. A reset before the solution is
     /// built must not submit that hash: validation would reject it, and the
-    /// hash names a placement the module no longer holds.
+    /// hash names an assignment the module no longer holds.
     ///
     /// The helper reports that the miner reached the pause and that `reset`
     /// returned `Ok`. A `None` solution alone does not prove the reset ran.

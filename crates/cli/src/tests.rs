@@ -700,7 +700,7 @@ fn snapshot_output_reports_a_slot_and_packing_move_as_a_role_change() {
         state(target_assignment),
     );
 
-    // Placement moved, so the row is a role change even though packing differs.
+    // Assignment moved, so the row is a role change even though packing differs.
     assert_eq!(comparison.role_change_count(), 1);
     assert_eq!(comparison.packing_change_count(), 0);
     let rendered = comparison.to_string();
