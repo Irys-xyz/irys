@@ -340,7 +340,7 @@ pub fn ensure_genesis_matches_fission_activation(
         );
         eyre::ensure!(
             genesis.diff == fixed,
-            "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the configured activation_difficulty {}: this genesis was built without it. Set an activation_timestamp after the genesis timestamp",
+            "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the configured activation_difficulty {}: this genesis was built without it. Set an activation_timestamp after the genesis timestamp and remove activation_difficulty",
             genesis.diff,
             fixed
         );
