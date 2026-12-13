@@ -728,6 +728,31 @@ fn assigned_packings(snapshot: &EpochSnapshot) -> Vec<(H256, PartitionPacking)> 
         .collect()
 }
 
+/// Asserts two epoch snapshots hold the same partition pool, assignments and
+/// ledger slots.
+fn assert_same_partition_state(left: &EpochSnapshot, right: &EpochSnapshot) {
+    assert_eq!(left.all_active_partitions, right.all_active_partitions);
+    assert_eq!(
+        left.partition_assignments.data_partitions,
+        right.partition_assignments.data_partitions
+    );
+    assert_eq!(
+        left.partition_assignments.capacity_partitions,
+        right.partition_assignments.capacity_partitions
+    );
+    for ledger in left.ledgers.active_ledgers() {
+        let slot_partitions = |snapshot: &EpochSnapshot| -> Vec<Vec<H256>> {
+            snapshot
+                .ledgers
+                .get_slots(ledger)
+                .iter()
+                .map(|slot| slot.partitions.clone())
+                .collect()
+        };
+        assert_eq!(slot_partitions(left), slot_partitions(right), "{ledger:?}");
+    }
+}
+
 /// Entropy at offset 0 of one partition assigned before activation.
 ///
 /// Slot fill in this config takes every genesis partition into a data ledger,
@@ -904,7 +929,7 @@ where
 /// is final at once (drives get the resize journal at startup), every genesis
 /// assignment takes the Fission packing count, its children
 /// mine the resized geometry with the genesis difficulty unscaled, data ledgers
-/// accept data from block 1, and a restart keeps the activation.
+/// accept data from block 1, and a restart keeps the activation, pool and assignments.
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
@@ -987,15 +1012,13 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
     );
 
     let restarted = node.stop().await.start().await;
-    assert_eq!(
-        restarted
-            .node_ctx
-            .block_tree_guard
-            .read()
-            .canonical_epoch_snapshot()
-            .partition_resize,
-        Some(state)
-    );
+    let restarted_epoch = restarted
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    assert_eq!(restarted_epoch.partition_resize, Some(state));
+    assert_same_partition_state(&epoch, &restarted_epoch);
     let after_restart = restarted.mine_block().await?;
     assert!(u64::from(after_restart.poa.partition_chunk_offset) < 8);
     restarted.stop().await;
@@ -1004,7 +1027,8 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
 
 /// A peer joining a chain whose genesis is E: it rebuilds the same genesis
 /// activation, gets the resize journal on its drives at startup, validates the
-/// genesis node's resized blocks, and mines a block the genesis node accepts.
+/// genesis node's resized blocks, mines a block the genesis node accepts, and
+/// ends with the same pool and assignments as the genesis node.
 #[test_log::test(tokio::test)]
 async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
@@ -1089,6 +1113,22 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Res
             .block_hash,
         genesis_block.block_hash
     );
+    // Same tip, so the same epoch block: the peer replayed it to the same state.
+    let genesis_epoch = genesis
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    let peer_epoch = peer
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot();
+    assert_eq!(
+        peer_epoch.epoch_block.block_hash,
+        genesis_epoch.epoch_block.block_hash
+    );
+    assert_same_partition_state(&genesis_epoch, &peer_epoch);
     peer.stop().await;
     genesis.stop().await;
     Ok(())

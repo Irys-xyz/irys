@@ -3,7 +3,7 @@ use irys_chain::genesis_builder::{
     build_genesis_block_from_commitments, build_signed_genesis_block,
 };
 use irys_domain::EpochSnapshot;
-use irys_types::{CommitmentTransaction, Config, IrysAddress, NodeConfig};
+use irys_types::{CommitmentTransaction, Config, ConsensusConfig, IrysAddress, NodeConfig};
 use k256::ecdsa::SigningKey;
 
 const KEY_A: &str = "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0";
@@ -514,25 +514,15 @@ async fn fission_genesis_starts_as_if_always_active() {
     // The pool is the resized target for the data partitions the genesis slots
     // request, filled or not: this fixture has fewer pledges than slot replicas.
     let assigned = resized.partition_assignments.data_partitions.len() as u64;
-    let unfilled: u64 = resized
-        .ledgers
-        .active_ledgers()
-        .into_iter()
-        .flat_map(|ledger| resized.ledgers[ledger].get_slot_needs())
-        .map(|(_, needed)| needed as u64)
-        .sum();
-    let requested = assigned + unfilled;
     assert!(assigned > 0, "backfill filled no genesis slot");
-    let target = (requested + resized.resize_capacity_reserve(requested).unwrap())
-        .max(state.params.minimum_partition_ids)
-        .max(
-            fission_config
-                .consensus
-                .epoch
-                .num_capacity_partitions
-                .unwrap_or(0),
-        );
-    assert_eq!(resized.all_active_partitions.len() as u64, target);
+    assert!(
+        assigned < genesis_slot_partitions(&resized),
+        "the fixture must leave genesis slots unfilled"
+    );
+    assert_eq!(
+        resized.all_active_partitions.len() as u64,
+        expected_genesis_pool(&resized)
+    );
     let shared = legacy
         .all_active_partitions
         .len()
@@ -572,6 +562,181 @@ async fn fission_genesis_starts_as_if_always_active() {
         pledges.iter().all(|pledge| pledge.partition_hash.is_some()),
         "a genesis pledge has no partition"
     );
+}
+
+/// Data partitions the genesis slots request: the assigned ones plus the
+/// replicas backfill left unfilled.
+fn genesis_slot_partitions(snapshot: &EpochSnapshot) -> u64 {
+    let assigned = snapshot.partition_assignments.data_partitions.len() as u64;
+    let unfilled: u64 = snapshot
+        .ledgers
+        .active_ledgers()
+        .into_iter()
+        .flat_map(|ledger| snapshot.ledgers[ledger].get_slot_needs())
+        .map(|(_, needed)| needed as u64)
+        .sum();
+    assigned + unfilled
+}
+
+/// The resized capacity rule for the requested slot partitions, before the
+/// configured minimums.
+fn genesis_policy_pool(snapshot: &EpochSnapshot) -> u64 {
+    let requested = genesis_slot_partitions(snapshot);
+    requested + snapshot.resize_capacity_reserve(requested).unwrap()
+}
+
+/// Partition IDs a genesis activation block must create.
+fn expected_genesis_pool(snapshot: &EpochSnapshot) -> u64 {
+    let state = snapshot.partition_resize.expect("genesis is E");
+    genesis_policy_pool(snapshot)
+        .max(state.params.minimum_partition_ids)
+        .max(
+            snapshot
+                .config
+                .consensus
+                .epoch
+                .num_capacity_partitions
+                .unwrap_or(0),
+        )
+}
+
+fn with_consensus(config: &Config, change: impl FnOnce(&mut ConsensusConfig)) -> Config {
+    let mut node_config = config.node_config.clone();
+    change(node_config.consensus.get_mut());
+    Config::new_with_random_peer_id(node_config)
+}
+
+async fn fission_genesis_snapshot(config: &Config, miners: &[GenesisMinerEntry]) -> EpochSnapshot {
+    let output = build_signed_genesis_block(config, miners).await.unwrap();
+    EpochSnapshot::new(output.block, output.commitments, config)
+}
+
+/// Each configured minimum sets the genesis pool when it is above the resized
+/// capacity rule. The extra IDs are capacity partitions at the Fission packing.
+#[rstest::rstest]
+#[case::minimum_partition_ids(true)]
+#[case::num_capacity_partitions(false)]
+#[tokio::test]
+async fn fission_genesis_pool_meets_configured_minimum(#[case] fission_minimum: bool) {
+    let miners = test_miners();
+    let base_config = test_config_with_fission(0);
+    let policy = genesis_policy_pool(&fission_genesis_snapshot(&base_config, &miners).await);
+    let minimum = policy + 7;
+    let config = with_consensus(&base_config, |consensus| {
+        if fission_minimum {
+            consensus
+                .hardforks
+                .fission
+                .as_mut()
+                .unwrap()
+                .minimum_partition_ids = minimum;
+        } else {
+            consensus.epoch.num_capacity_partitions = Some(minimum);
+        }
+    });
+    let snapshot = fission_genesis_snapshot(&config, &miners).await;
+    assert_eq!(genesis_policy_pool(&snapshot), policy);
+    assert_eq!(snapshot.all_active_partitions.len() as u64, minimum);
+
+    let state = snapshot.partition_resize.expect("genesis is E");
+    let fission = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+        iterations: state.params.entropy_packing_iterations,
+    };
+    assert!(
+        snapshot
+            .partition_assignments
+            .data_partitions
+            .values()
+            .chain(snapshot.partition_assignments.capacity_partitions.values())
+            .all(|assignment| assignment.packing == fission)
+    );
+}
+
+/// With fewer distinct miners than replicas per slot, backfill fills each
+/// genesis slot with at most one partition per miner. The pool is still sized
+/// for every requested replica, and every pledge still gets a partition.
+#[tokio::test]
+async fn fission_genesis_with_too_few_distinct_miners() {
+    let mut miners = test_miners();
+    for miner in &mut miners {
+        miner.pledge_count = 20;
+    }
+    let config = with_consensus(&test_config_with_fission(0), |consensus| {
+        consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(3);
+    });
+    let snapshot = fission_genesis_snapshot(&config, &miners).await;
+
+    assert_eq!(
+        snapshot.all_active_partitions.len() as u64,
+        expected_genesis_pool(&snapshot)
+    );
+    let mut slots_checked = 0;
+    for ledger in snapshot.ledgers.active_ledgers() {
+        for slot in snapshot.ledgers.get_slots(ledger) {
+            let mut slot_miners = std::collections::HashSet::new();
+            for hash in &slot.partitions {
+                let assignment = snapshot.partition_assignments.data_partitions[hash];
+                assert!(
+                    slot_miners.insert(assignment.miner_address),
+                    "two replicas of one slot belong to one miner"
+                );
+            }
+            assert!(slot.partitions.len() <= miners.len());
+            slots_checked += 1;
+        }
+    }
+    assert!(slots_checked > 0);
+    assert!(
+        genesis_slot_partitions(&snapshot)
+            > snapshot.partition_assignments.data_partitions.len() as u64,
+        "two miners cannot fill three replicas per slot"
+    );
+    assert!(
+        snapshot
+            .commitment_state
+            .pledge_commitments
+            .values()
+            .flatten()
+            .all(|pledge| pledge.partition_hash.is_some()),
+        "a genesis pledge has no partition"
+    );
+}
+
+/// Every node that builds the genesis epoch snapshot (the genesis node, a
+/// restart, a syncing peer) gets the same pool and assignments.
+#[tokio::test]
+async fn fission_genesis_snapshot_is_deterministic() {
+    let config = test_config_with_fission(0);
+    let output = build_signed_genesis_block(&config, &test_miners())
+        .await
+        .unwrap();
+    let first = EpochSnapshot::new(output.block.clone(), output.commitments.clone(), &config);
+    let second = EpochSnapshot::new(output.block, output.commitments, &config);
+    assert_eq!(first.partition_resize, second.partition_resize);
+    assert_eq!(first.all_active_partitions, second.all_active_partitions);
+    assert_eq!(
+        first.partition_assignments.data_partitions,
+        second.partition_assignments.data_partitions
+    );
+    assert_eq!(
+        first.partition_assignments.capacity_partitions,
+        second.partition_assignments.capacity_partitions
+    );
+    for ledger in first.ledgers.active_ledgers() {
+        let first_slots: Vec<_> = first
+            .ledgers
+            .get_slots(ledger)
+            .iter()
+            .map(|slot| slot.partitions.clone())
+            .collect();
+        let second_slots: Vec<_> = second
+            .ledgers
+            .get_slots(ledger)
+            .iter()
+            .map(|slot| slot.partitions.clone())
+            .collect();
+        assert_eq!(first_slots, second_slots);
+    }
 }
 
 /// A config that makes genesis Fission's activation block is refused for a
