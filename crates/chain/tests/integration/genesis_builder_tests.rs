@@ -569,7 +569,11 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
         &legacy.commitments,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("built without Fission"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not match a Fission genesis built from this config"),
+        "{err}"
+    );
 
     // Legacy rate 2 x 0.3 rounds to 1 hash; Fission rate 1 x 0.3 rounds to 0.
     // The guard must refuse with the activation message, not tell the operator
@@ -592,7 +596,11 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
         &legacy_low_rate.commitments,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("built without Fission"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not match a Fission genesis built from this config"),
+        "{err}"
+    );
 }
 
 /// A genesis E uses the fixed activation difficulty without scaling it.
@@ -626,41 +634,46 @@ async fn fission_genesis_uses_fixed_activation_difficulty() {
     let err =
         ensure_genesis_matches_fission_activation(&config, &legacy.block, &legacy.commitments)
             .unwrap_err();
-    assert!(err.to_string().contains("activation_difficulty"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not match [hardforks.fission] activation_difficulty 1000000"),
+        "{err}"
+    );
 
-    // E after genesis: each fixed value is refused, and the genesis builder
-    // does not use the fixed difficulty.
-    let set_fixed_keys: [(&str, fn(&mut Fission)); 1] = [("activation_difficulty", |f| {
-        f.activation_difficulty = Some(U256::from(1_000_000_u64))
-    })];
-    for (key, set_fixed_key) in set_fixed_keys {
-        let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
-        set_fixed_key(
-            later_config
-                .consensus
-                .get_mut()
-                .hardforks
-                .fission
-                .as_mut()
-                .unwrap(),
-        );
-        let later_config = Config::new_with_random_peer_id(later_config);
-        let later = build_signed_genesis_block(&later_config, &miners)
-            .await
-            .unwrap();
-        assert_eq!(later.block.diff, legacy.block.diff);
-        let err = ensure_genesis_matches_fission_activation(
-            &later_config,
-            &later.block,
-            &later.commitments,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains(key)
-                && err.to_string().contains("not the Fission activation block"),
-            "{err}"
-        );
-    }
+    // A fixed difficulty is invalid when E is after genesis. Both public
+    // builders run this check before they return.
+    let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
+    later_config
+        .consensus
+        .get_mut()
+        .hardforks
+        .fission
+        .as_mut()
+        .unwrap()
+        .activation_difficulty = Some(U256::from(1_000_000_u64));
+    let later_config = Config::new_with_random_peer_id(later_config);
+    let err = build_signed_genesis_block(&later_config, &miners)
+        .await
+        .err()
+        .expect("a later E must reject the fixed difficulty");
+    assert!(
+        err.to_string().contains("activation_difficulty")
+            && err.to_string().contains("not the Fission activation block"),
+        "{err}"
+    );
+    let err = build_genesis_block_from_commitments(
+        &later_config,
+        legacy.commitments.clone(),
+        &miners[0].signing_key,
+    )
+    .err()
+    .expect("a later E must reject the fixed difficulty");
+    assert!(
+        err.to_string().contains("activation_difficulty")
+            && err.to_string().contains("not the Fission activation block"),
+        "{err}"
+    );
+
     // With no fixed value, a later activation passes as before.
     let later_config = test_config_with_fission(1_800_000_000);
     let later = build_signed_genesis_block(&later_config, &miners)
@@ -682,13 +695,35 @@ async fn fission_genesis_uses_fixed_activation_difficulty() {
         fission.activation_difficulty = Some(legacy.block.diff);
     }
     let same_as_legacy = Config::new_with_random_peer_id(same_as_legacy);
-    let err = ensure_genesis_matches_fission_activation(
-        &same_as_legacy,
-        &legacy.block,
-        &legacy.commitments,
-    )
-    .unwrap_err();
+    let err = build_signed_genesis_block(&same_as_legacy, &miners)
+        .await
+        .err()
+        .expect("the builder must reject an ambiguous fixed difficulty");
     assert!(err.to_string().contains("cannot tell"), "{err}");
+
+    // The fixed path must fail closed when the legacy fingerprint cannot be
+    // computed.
+    let mut low_rate = config.node_config.clone();
+    low_rate
+        .consensus
+        .get_mut()
+        .genesis
+        .initial_packed_partitions = Some(0.1);
+    let low_rate = Config::new_with_random_peer_id(low_rate);
+    let err = build_signed_genesis_block(&low_rate, &miners)
+        .await
+        .err()
+        .expect("the builder must require a legacy difficulty fingerprint");
+    assert!(
+        err.to_string()
+            .contains("cannot compute the legacy genesis difficulty"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("Increase consensus.genesis.initial_packed_partitions"),
+        "{err}"
+    );
 
     let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
     assert!(snapshot.partition_resize.is_some(), "genesis is E");

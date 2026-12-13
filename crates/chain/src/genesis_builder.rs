@@ -297,14 +297,12 @@ fn genesis_difficulty(
         .wrap_err("failed to calculate initial difficulty")
 }
 
-/// Refuses to start when the config makes genesis Fission's activation block
-/// but genesis was built without Fission (its difficulty is the legacy one).
-/// Such a config is an activation timestamp set at or before the genesis of an
-/// existing chain; starting would cut every drive to the resized partition.
-/// With a fixed `activation_difficulty`, genesis must have that difficulty,
-/// and it must differ from the legacy one. The fixed activation values are
-/// refused when genesis is not the activation block, so they cannot change an
-/// activation after genesis.
+/// Checks that the config and genesis agree on Fission activation.
+///
+/// A genesis activation must use the Fission difficulty. A fixed difficulty
+/// must also differ from the legacy difficulty. The fixed key is invalid when
+/// activation is after genesis. These checks prevent an incorrect resize when
+/// a node starts and prevent a builder from creating an invalid genesis.
 pub fn ensure_genesis_matches_fission_activation(
     config: &Config,
     genesis: &IrysBlockHeader,
@@ -331,17 +329,21 @@ pub fn ensure_genesis_matches_fission_activation(
             &config.consensus,
             config.consensus.num_chunks_in_recall_range,
             packed_partitions,
-        );
+        )
+        .wrap_err(
+            "cannot compute the legacy genesis difficulty for this config, so startup cannot tell a Fission genesis from a legacy one. Increase consensus.genesis.initial_packed_partitions",
+        )?;
         eyre::ensure!(
-            !legacy.is_ok_and(|legacy| legacy == fixed),
+            legacy != fixed,
             "[hardforks.fission] activation_difficulty {} equals the genesis difficulty without Fission for this config, so startup cannot tell a Fission genesis from a legacy one. Choose another activation_difficulty",
             fixed
         );
         eyre::ensure!(
             genesis.diff == fixed,
-            "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the configured activation_difficulty {}: this genesis was built without it. Set an activation_timestamp after the genesis timestamp and remove activation_difficulty",
+            "genesis difficulty {} does not match [hardforks.fission] activation_difficulty {}. If this genesis was built with Fission, set activation_difficulty to {}; otherwise set activation_timestamp after the genesis timestamp and remove activation_difficulty",
             genesis.diff,
-            fixed
+            fixed,
+            genesis.diff
         );
         return Ok(());
     }
@@ -353,16 +355,17 @@ pub fn ensure_genesis_matches_fission_activation(
             .is_ok_and(|expected| expected == genesis.diff);
     eyre::ensure!(
         matches,
-        "[hardforks.fission] activation_timestamp makes genesis the Fission activation block, but genesis difficulty {} is not the Fission genesis difficulty for this config: this genesis was built without Fission. Set an activation_timestamp after the genesis timestamp",
+        "genesis difficulty {} does not match a Fission genesis built from this config. If this genesis was built without Fission, set [hardforks.fission] activation_timestamp after the genesis timestamp",
         genesis.diff
     );
     Ok(())
 }
 
-/// Finalize a genesis block: set difficulty, run VDF, sign, and log.
+/// Finalize a genesis block: set difficulty, validate it, run VDF, sign, and log.
 fn finalize_genesis_block(
     genesis_block: &mut IrysBlockHeader,
     config: &Config,
+    commitments: &[CommitmentTransaction],
     initial_treasury: U256,
     total_pledges: u64,
     signing_key: &SigningKey,
@@ -372,6 +375,7 @@ fn finalize_genesis_block(
     let difficulty = genesis_difficulty(config, genesis_block, packed_partitions)?;
     genesis_block.diff = difficulty;
     genesis_block.treasury = initial_treasury;
+    ensure_genesis_matches_fission_activation(config, genesis_block, commitments)?;
 
     run_vdf_for_genesis_block(genesis_block, &config.vdf);
 
@@ -416,12 +420,14 @@ fn finalize_genesis_block(
 ///
 /// # Errors
 ///
-/// Returns an error if `miners` is empty, the reth chain spec cannot be built,
-/// difficulty calculation fails, or block signing fails.
+/// Returns an error if the config is invalid, `miners` is empty, the reth chain
+/// spec cannot be built, the genesis does not match Fission, difficulty
+/// calculation fails, or block signing fails.
 pub async fn build_signed_genesis_block(
     config: &Config,
     miners: &[GenesisMinerEntry],
 ) -> eyre::Result<GenesisOutput> {
+    config.validate()?;
     eyre::ensure!(
         !miners.is_empty(),
         "at least one miner entry is required to build a genesis block"
@@ -455,6 +461,7 @@ pub async fn build_signed_genesis_block(
     finalize_genesis_block(
         &mut genesis_block,
         config,
+        &commitments,
         initial_treasury,
         total_pledges,
         &miners[0].signing_key, // First miner is the designated block producer / signer.
@@ -573,13 +580,15 @@ pub fn validate_genesis_commitments(
 ///
 /// # Errors
 ///
-/// Returns an error if any commitment signature is invalid, difficulty
-/// calculation fails, VDF execution fails, or block signing fails.
+/// Returns an error if the config or a commitment is invalid, the genesis does
+/// not match Fission, difficulty calculation fails, VDF execution fails, or
+/// block signing fails.
 pub fn build_genesis_block_from_commitments(
     config: &Config,
     mut commitments: Vec<CommitmentTransaction>,
     block_signing_key: &SigningKey,
 ) -> eyre::Result<GenesisOutput> {
+    config.validate()?;
     validate_genesis_commitments(&commitments, &config.consensus)?;
 
     let GenesisPrelude {
@@ -606,6 +615,7 @@ pub fn build_genesis_block_from_commitments(
     finalize_genesis_block(
         &mut genesis_block,
         config,
+        &commitments,
         initial_treasury,
         total_pledges,
         block_signing_key,
