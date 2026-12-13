@@ -370,7 +370,11 @@ fn test_config_with_fission(activation_secs: u64) -> Config {
         recall_chunks: 1,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
-        entropy_packing_iterations: consensus.entropy_packing_iterations,
+        // Above the legacy count, so a legacy-packed genesis assignment shows.
+        entropy_packing_iterations: consensus
+            .entropy_packing_iterations
+            .checked_add(1)
+            .expect("legacy packing iterations plus 1 fits in u32"),
     });
     Config::new_with_random_peer_id(config)
 }
@@ -463,11 +467,14 @@ async fn fission_genesis_difficulty_is_sized_once(
     }
 }
 
-/// Activating Fission at genesis keeps the epoch-0 inventory and its pledge
-/// assignments; the pool only grows past them, to at least the
-/// byte-preserving floor.
+/// Activating Fission at genesis starts the chain as if Fission was always
+/// active: no legacy pool is preserved, the pool is sized by the resized rules
+/// for the slots genesis requests, and every genesis assignment takes the
+/// Fission packing.
 #[tokio::test]
-async fn fission_genesis_keeps_epoch_zero_assignments() {
+async fn fission_genesis_starts_as_if_always_active() {
+    use irys_types::partition_packing::PartitionPacking;
+
     let miners = test_miners();
     let legacy_config = test_config();
     let fission_config = test_config_with_fission(0);
@@ -502,7 +509,30 @@ async fn fission_genesis_keeps_epoch_zero_assignments() {
     );
     let state = resized.partition_resize.expect("genesis is E");
     assert!(legacy.partition_resize.is_none());
+    assert_eq!(state.preserved_id_floor, 0, "no legacy pool to preserve");
 
+    // The pool is the resized target for the data partitions the genesis slots
+    // request, filled or not: this fixture has fewer pledges than slot replicas.
+    let assigned = resized.partition_assignments.data_partitions.len() as u64;
+    let unfilled: u64 = resized
+        .ledgers
+        .active_ledgers()
+        .into_iter()
+        .flat_map(|ledger| resized.ledgers[ledger].get_slot_needs())
+        .map(|(_, needed)| needed as u64)
+        .sum();
+    let requested = assigned + unfilled;
+    assert!(assigned > 0, "backfill filled no genesis slot");
+    let target = (requested + resized.resize_capacity_reserve(requested).unwrap())
+        .max(state.params.minimum_partition_ids)
+        .max(
+            fission_config
+                .consensus
+                .epoch
+                .num_capacity_partitions
+                .unwrap_or(0),
+        );
+    assert_eq!(resized.all_active_partitions.len() as u64, target);
     let shared = legacy
         .all_active_partitions
         .len()
@@ -511,26 +541,37 @@ async fn fission_genesis_keeps_epoch_zero_assignments() {
         legacy.all_active_partitions[..shared],
         resized.all_active_partitions[..shared]
     );
-    assert!(resized.all_active_partitions.len() as u64 >= state.preserved_id_floor);
-    assert!(
-        resized.all_active_partitions.len() > legacy.all_active_partitions.len(),
-        "the epoch-0 pool must expand"
-    );
 
-    let pledges = |snapshot: &EpochSnapshot| {
-        let mut pledges: Vec<_> = snapshot
-            .commitment_state
-            .pledge_commitments
-            .values()
-            .flatten()
-            .map(|p| (p.id, p.signer, p.partition_hash))
-            .collect();
-        pledges.sort_unstable();
-        pledges
+    let fission = PartitionPacking::Sha256Matrix {
+        iterations: state.params.entropy_packing_iterations,
     };
-    let legacy_pledges = pledges(&legacy);
-    assert!(legacy_pledges.iter().all(|(_, _, hash)| hash.is_some()));
-    assert_eq!(legacy_pledges, pledges(&resized));
+    assert_ne!(fission, PartitionPacking::legacy(&fission_config.consensus));
+    let assignments: Vec<_> = resized
+        .partition_assignments
+        .data_partitions
+        .values()
+        .chain(resized.partition_assignments.capacity_partitions.values())
+        .collect();
+    assert!(!assignments.is_empty());
+    for assignment in assignments {
+        assert_eq!(
+            assignment.packing, fission,
+            "genesis partition {} is not packed at the Fission count",
+            assignment.partition_hash
+        );
+    }
+
+    let pledges: Vec<_> = resized
+        .commitment_state
+        .pledge_commitments
+        .values()
+        .flatten()
+        .collect();
+    assert!(!pledges.is_empty());
+    assert!(
+        pledges.iter().all(|pledge| pledge.partition_hash.is_some()),
+        "a genesis pledge has no partition"
+    );
 }
 
 /// A config that makes genesis Fission's activation block is refused for a

@@ -44,9 +44,10 @@ unpack it.
 
 - The epoch snapshot is not persisted. Every node rebuilds it by replay from genesis. The
   configuration must be a pure function of the replayed chain.
-- Fission activation is branch-local: the activation epoch block E is the first positive-height
-  epoch block whose timestamp meets the activation timestamp, and `EpochSnapshot::partition_resize`
-  records it. `activate_partition_resize` runs before partition assignment in epoch processing.
+- Fission activation is branch-local: the activation epoch block E is the first epoch block whose
+  timestamp meets the activation timestamp, and genesis when genesis meets it.
+  `EpochSnapshot::partition_resize` records it. `activate_partition_resize` runs before partition
+  assignment in epoch processing, including the genesis assignments.
 - Fission is unscheduled on mainnet and testnet, so a new Fission field changes no live fork.
 - `PackedChunk.packing_iterations` (JSON `packingIterations`) is already sent by every live node
   (mainnet 5.0.1, testnet 5.0.x).

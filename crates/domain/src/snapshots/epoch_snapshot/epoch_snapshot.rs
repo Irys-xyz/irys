@@ -321,12 +321,13 @@ impl EpochSnapshot {
 
         self.compute_commitment_state(&new_epoch_commitments);
 
-        self.try_genesis_init(new_epoch_block);
-
-        // After genesis init: when genesis is activation block E, the epoch-0
-        // inventory is the pre-resize inventory, so its pledge assignments stay
-        // and the preserved-ID floor expands the pool from it, as at a later E.
+        // Before genesis init: when genesis is activation block E, the chain
+        // starts as if Fission was always active. There is no legacy pool to
+        // preserve, and genesis init sizes the pool and stamps packing under
+        // the Fission rules.
         self.activate_partition_resize(new_epoch_block)?;
+
+        self.try_genesis_init(new_epoch_block)?;
 
         // Epoch-aligned, like the Cascade gate above, but only for slot seeding:
         // the epoch block's own timestamp gates `allocate_additional_ledger_slots`.
@@ -474,11 +475,20 @@ impl EpochSnapshot {
     /// - No active partitions exist yet (indicating first run)
     /// - The block is a genesis block
     ///
+    /// When genesis is Fission's activation block, the Fission rules size the
+    /// slots and the pool instead (`resize_genesis_init`).
+    ///
     /// # Arguments
     /// * `new_epoch_block` - The genesis block to initialize from
-    fn try_genesis_init(&mut self, new_epoch_block: &IrysBlockHeader) {
+    fn try_genesis_init(
+        &mut self,
+        new_epoch_block: &IrysBlockHeader,
+    ) -> Result<(), EpochSnapshotError> {
         if self.all_active_partitions.is_empty() && new_epoch_block.is_genesis() {
             debug!("Performing genesis init");
+            if self.partition_resize.is_some() {
+                return self.resize_genesis_init(new_epoch_block);
+            }
             // Allocate 1 slot to each active ledger and calculate the number of partitions
             let mut num_data_partitions = 0;
             let active_ledgers = self.ledgers.active_ledgers();
@@ -524,6 +534,7 @@ impl EpochSnapshot {
                 new_epoch_block.height
             );
         }
+        Ok(())
     }
 
     /// Loops through all ledgers and looks for slots that are older

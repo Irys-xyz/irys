@@ -901,7 +901,8 @@ where
 }
 
 /// A new chain on the resized rules from block 0: genesis is E, its activation
-/// is final at once (drives get the resize journal at startup), its children
+/// is final at once (drives get the resize journal at startup), every genesis
+/// assignment takes the Fission packing count, its children
 /// mine the resized geometry with the genesis difficulty unscaled, data ledgers
 /// accept data from block 1, and a restart keeps the activation.
 #[test_log::test(tokio::test)]
@@ -919,7 +920,11 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
-        entropy_packing_iterations: c.entropy_packing_iterations,
+        // Above the legacy count, so genesis assignments must pack and mine at Fission's.
+        entropy_packing_iterations: c
+            .entropy_packing_iterations
+            .checked_mul(2)
+            .expect("twice the testing iterations fits in u32"),
     });
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_GENESIS", 30)
@@ -934,6 +939,16 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
     assert_eq!(state.activation_height, 0);
     assert_eq!(state.activation_hash, genesis.block_hash);
     assert_eq!(epoch.partition_chunks(), 8);
+    let fission = PartitionPacking::Sha256Matrix {
+        iterations: state.params.entropy_packing_iterations,
+    };
+    assert_ne!(fission, PartitionPacking::legacy(&epoch.config.consensus));
+    let packings = assigned_packings(&epoch);
+    assert!(!packings.is_empty());
+    assert!(
+        packings.iter().all(|(_, packing)| *packing == fission),
+        "genesis assignments are not at the Fission count: {packings:?}"
+    );
 
     // Final at once: every drive has the journal and the resized length
     // before any block is mined.
@@ -1005,7 +1020,11 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Res
         recall_chunks: 2,
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
-        entropy_packing_iterations: c.entropy_packing_iterations,
+        // Above the legacy count, so genesis assignments must pack and mine at Fission's.
+        entropy_packing_iterations: c
+            .entropy_packing_iterations
+            .checked_mul(2)
+            .expect("twice the testing iterations fits in u32"),
     });
     let genesis = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_GENESIS_NET", 30)

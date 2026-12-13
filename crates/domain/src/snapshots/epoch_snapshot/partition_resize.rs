@@ -120,17 +120,53 @@ impl EpochSnapshot {
             .preserved_id_floor(budget, state.reference_partition_chunks)
     }
 
-    pub(super) fn allocate_resize_capacity(&mut self) -> Result<(), EpochSnapshotError> {
+    /// Partition IDs the resized rules require for `data_partitions` data partitions.
+    fn resize_pool_target(&self, data_partitions: u64) -> Result<u64, EpochSnapshotError> {
         let state = self.partition_resize.expect("active resize");
-        let data = self.partition_assignments.data_partitions.len() as u64;
-        let policy_total = data
-            .checked_add(self.resize_capacity_reserve(data)?)
+        let policy_total = data_partitions
+            .checked_add(self.resize_capacity_reserve(data_partitions)?)
             .ok_or(PartitionResizeError::Overflow("capacity total"))?;
-        let required = policy_total
+        Ok(policy_total
             .max(state.preserved_id_floor)
-            .max(state.params.minimum_partition_ids);
+            .max(state.params.minimum_partition_ids))
+    }
+
+    pub(super) fn allocate_resize_capacity(&mut self) -> Result<(), EpochSnapshotError> {
+        let data = self.partition_assignments.data_partitions.len() as u64;
+        let required = self.resize_pool_target(data)?;
         let additional = required.saturating_sub(self.all_active_partitions.len() as u64);
         self.add_capacity_partitions(additional);
+        Ok(())
+    }
+
+    /// Genesis init when genesis is activation block E: the chain starts as if
+    /// Fission was always active. Slots follow the target-ingress rule. The pool
+    /// follows the resized capacity rule for the data partitions those slots
+    /// need; backfill fills them as far as pledges allow. `epoch.num_capacity_partitions`
+    /// stays a genesis minimum, as in the legacy genesis init. Pledges take the
+    /// Fission packing.
+    pub(super) fn resize_genesis_init(
+        &mut self,
+        genesis: &IrysBlockHeader,
+    ) -> Result<(), EpochSnapshotError> {
+        self.allocate_resize_slots(genesis)?;
+        let mut slot_partitions: u64 = 0;
+        for ledger in self.ledgers.active_ledgers() {
+            for (_, needed) in self.ledgers[ledger].get_slot_needs() {
+                slot_partitions = slot_partitions
+                    .checked_add(needed as u64)
+                    .ok_or(PartitionResizeError::Overflow("genesis slot partitions"))?;
+            }
+        }
+        let required = self.resize_pool_target(slot_partitions)?.max(
+            self.config
+                .consensus
+                .epoch
+                .num_capacity_partitions
+                .unwrap_or(0),
+        );
+        self.add_capacity_partitions(required);
+        self.assign_partition_hashes_to_pledges();
         Ok(())
     }
 }

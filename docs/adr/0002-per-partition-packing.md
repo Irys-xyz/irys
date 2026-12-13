@@ -8,7 +8,7 @@ Fission raises the entropy packing difficulty for partitions assigned from activ
 
 The format is recorded now, with one value. A later fork can add a packing algorithm without a second change to the assignment, the packed-chunk wire format, or `irys_packing::compute_entropy`.
 
-The epoch snapshot is not a block field. Every node builds it by replay from genesis (`EpochSnapshot::replay_epoch_data`). The stamp must be a pure function of that replay. Fission activation is branch-local: it is the first positive-height epoch block whose timestamp meets the activation timestamp. `EpochSnapshot::activate_partition_resize` records it and runs before partition assignment.
+The epoch snapshot is not a block field. Every node builds it by replay from genesis (`EpochSnapshot::replay_epoch_data`). The stamp must be a pure function of that replay. Fission activation is branch-local: it is the first epoch block whose timestamp meets the activation timestamp, and genesis when genesis meets it. `EpochSnapshot::activate_partition_resize` records it and runs before partition assignment, including the genesis assignments, so a chain whose genesis activates Fission has no legacy-packed partition.
 
 The spec is `docs/superpowers/specs/2026-11-30-partition-packing-config-design.md`.
 
