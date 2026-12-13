@@ -9804,6 +9804,102 @@ mod tests {
         ));
     }
 
+    /// A 10-chunk tx crosses two Submit slots.
+    /// Offset 5 maps chunks `[0, 5)` to slot 0 and `[5, 10)` to slot 1.
+    /// Offset 8 maps chunks `[0, 2)` to slot 0 and `[2, 10)` to slot 1.
+    /// Proof `[0, 5)` contains slot 0 at both offsets.
+    /// Proof `[5, 10)` contains slot 1 only at offset 5.
+    #[rstest::rstest]
+    #[case::at_submit_offset_5(5, true)]
+    #[case::at_submit_offset_8(8, false)]
+    fn publish_coverage_credits_a_partial_range_at_the_current_submit_placement(
+        #[case] submit_start_offset: u64,
+        #[case] promotable: bool,
+    ) {
+        let mut node_config = NodeConfig::testing();
+        let consensus = node_config.consensus.get_mut();
+        consensus.chunk_size = 4;
+        consensus.num_chunks_in_partition = 10;
+        consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+        consensus
+            .hardforks
+            .frontier
+            .number_of_ingress_proofs_from_assignees = 1;
+        let config = Config::new_with_random_peer_id(node_config);
+        let slot_zero = IrysSigner::random_signer(&config.consensus);
+        let slot_one = IrysSigner::random_signer(&config.consensus);
+        let snapshot = snapshot_with_submit_assignees(
+            &config,
+            &[&slot_zero, &slot_one],
+            &[(0, slot_zero.address()), (1, slot_one.address())],
+        );
+        let tx_id = H256::repeat_byte(47);
+        let root = DataTreeRoot(H256::repeat_byte(48));
+        let data_size = 40;
+        let tx = publish_tx_header(tx_id, root, data_size);
+        let proofs = vec![
+            signed_range_proof(&slot_zero, tx_id, root, data_size, 0, 5),
+            signed_range_proof(&slot_one, tx_id, root, data_size, 5, 10),
+        ];
+        let signers = vec![slot_zero.address(), slot_one.address()];
+        let group = IngressProofGroup {
+            tx_id,
+            tx_index: 0,
+            data_tree_root: root,
+            data_size,
+            proofs: &proofs,
+        };
+
+        let credited = credit_ingress_proof_tx(
+            &config.consensus,
+            UnixTimestamp::from_secs(0),
+            &snapshot,
+            1,
+            &tx,
+            submit_start_offset,
+            &group,
+            &signers,
+        );
+        match credited {
+            Ok(credited) => {
+                assert!(promotable);
+                assert_eq!(credited, vec![20, 20]);
+                let slot_zero_only = IngressProofGroup {
+                    proofs: &proofs[..1],
+                    ..group
+                };
+                assert!(matches!(
+                    credit_ingress_proof_tx(
+                        &config.consensus,
+                        UnixTimestamp::from_secs(0),
+                        &snapshot,
+                        1,
+                        &tx,
+                        submit_start_offset,
+                        &slot_zero_only,
+                        &signers[..1],
+                    ),
+                    Err(CoverageRuleError::AssigneeRuleNotMet {
+                        slot_index: 1,
+                        found: 0,
+                        required: 1,
+                    })
+                ));
+            }
+            Err(error) => {
+                assert!(!promotable);
+                assert!(matches!(
+                    error,
+                    CoverageRuleError::AssigneeRuleNotMet {
+                        slot_index: 1,
+                        found: 0,
+                        required: 1,
+                    }
+                ));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn validator_uses_the_candidates_branch_offset() -> eyre::Result<()> {
         let mut node_config = NodeConfig::testing();
