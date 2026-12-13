@@ -244,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn test_adjustments() {
+    fn long_test_adjustments() {
         let mut consensus_config = ConsensusConfig::testing();
         consensus_config.difficulty_adjustment = DifficultyAdjustmentConfig {
             block_time: 5,

@@ -8500,7 +8500,7 @@ mod tests {
 
     /// The sealed directory has no recycled WAL files.
     #[test]
-    fn convert_large_paths_leave_no_wal() -> eyre::Result<()> {
+    fn long_convert_large_paths_leave_no_wal() -> eyre::Result<()> {
         const N: u64 = 2_500;
         const DATA_LEN: usize = 32 * 1024;
         let root = temp("convert-wal");

@@ -68,6 +68,78 @@ mod platform {
             cpu_threads
         }
     }
+
+    /// Busy and total ticks summed over all host cores, from the aggregate `cpu`
+    /// line of /proc/stat: `cpu user nice system idle iowait irq softirq steal ...`.
+    /// Idle and iowait count as not busy. The guest columns are skipped: the kernel
+    /// already counts guest time in `user` and `nice`.
+    fn parse_host_cpu_ticks(line: &str) -> Option<(u64, u64)> {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "cpu" {
+            return None;
+        }
+        let values = fields
+            .take(8)
+            .map(|f| f.parse::<u64>().ok())
+            .collect::<Option<Vec<u64>>>()?;
+        let not_busy = values.get(3)? + values.get(4)?;
+        let total: u64 = values.iter().sum();
+        Some((total.saturating_sub(not_busy), total))
+    }
+
+    fn get_host_cpu_ticks() -> Option<(u64, u64)> {
+        let content = fs::read_to_string("/proc/stat").ok()?;
+        parse_host_cpu_ticks(content.lines().next()?)
+    }
+
+    /// Samples how busy the whole host is, across all cores.
+    pub struct HostCpuMonitor {
+        last_ticks: Option<(u64, u64)>,
+    }
+
+    impl Default for HostCpuMonitor {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl HostCpuMonitor {
+        pub fn new() -> Self {
+            Self {
+                last_ticks: get_host_cpu_ticks(),
+            }
+        }
+
+        /// Busy fraction of all host cores since the last sample (0.0 to 1.0).
+        /// `None` when /proc/stat cannot be read or no tick elapsed.
+        pub fn sample(&mut self) -> Option<f64> {
+            let current = get_host_cpu_ticks();
+            let (last_busy, last_total) = std::mem::replace(&mut self.last_ticks, current)?;
+            let (busy, total) = current?;
+            let total_delta = total.saturating_sub(last_total);
+            // Aggregate idle can move backward (e.g. CPU hotplug): keep the fraction in range.
+            (total_delta > 0)
+                .then(|| (busy.saturating_sub(last_busy) as f64 / total_delta as f64).min(1.0))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_host_cpu_ticks_counts_idle_and_iowait_as_not_busy() {
+            // user nice system idle iowait irq softirq steal guest guest_nice
+            let line = "cpu  100 10 50 800 20 5 5 10 7 3";
+            assert_eq!(parse_host_cpu_ticks(line), Some((180, 1000)));
+        }
+
+        #[test]
+        fn parse_host_cpu_ticks_rejects_per_core_and_short_lines() {
+            assert_eq!(parse_host_cpu_ticks("cpu0 1 2 3 4 5 6 7 8"), None);
+            assert_eq!(parse_host_cpu_ticks("cpu 1 2 3"), None);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -97,6 +169,25 @@ mod platform {
             0.0
         }
     }
+
+    /// Host-wide CPU sampling is Linux only; other platforms report no host data.
+    pub struct HostCpuMonitor;
+
+    impl Default for HostCpuMonitor {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl HostCpuMonitor {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn sample(&mut self) -> Option<f64> {
+            None
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -114,6 +205,25 @@ mod platform {
             0.0
         }
     }
+
+    /// Host-wide CPU sampling is Linux only; other platforms report no host data.
+    pub struct HostCpuMonitor;
+
+    impl Default for HostCpuMonitor {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl HostCpuMonitor {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn sample(&mut self) -> Option<f64> {
+            None
+        }
+    }
 }
 
-pub use platform::CpuMonitor;
+pub use platform::{CpuMonitor, HostCpuMonitor};

@@ -32,11 +32,11 @@ const PROOF_EVERY_CHUNK_MAX_CHUNK_COUNT: u32 = REFERENCE_CHECK_LAST_CHUNK_COUNT 
 ///
 /// The oracle is plain `build_layer` and recursive `T`. It keeps no cache.
 /// Proof checks run in
-/// [`builder_proofs_match_spec_path_for_even_chunk_indexes`] and
-/// [`builder_proofs_match_spec_path_for_odd_chunk_indexes`], so nextest can run
+/// [`long_builder_proofs_match_spec_path_for_even_chunk_indexes`] and
+/// [`long_builder_proofs_match_spec_path_for_odd_chunk_indexes`], so nextest can run
 /// this test and the proof tests at the same time.
 #[test]
-fn builder_layers_and_root_match_spec_for_every_chunk_count() {
+fn long_builder_layers_and_root_match_spec_for_every_chunk_count() {
     let chunk_size = Geometry::TESTING.chunk_size();
     for chunk_count in 1..=SHAPE_LOCK_MAX_CHUNK_COUNT {
         let (leaves, tree) = tree_for_chunk_count(chunk_count);
@@ -63,11 +63,11 @@ fn builder_layers_and_root_match_spec_for_every_chunk_count() {
 /// Even chunk indexes against recursive `path` (spec §4, §5, §10).
 ///
 /// See [`assert_proofs_for_chunk_index_half`]. The odd indexes are
-/// [`builder_proofs_match_spec_path_for_odd_chunk_indexes`]. One test that
+/// [`long_builder_proofs_match_spec_path_for_odd_chunk_indexes`]. One test that
 /// checked every index sat on nextest's 30 s slow period: each proof calls
 /// `path`, and `path` recomputes every sibling subtree.
 #[test]
-fn builder_proofs_match_spec_path_for_even_chunk_indexes() {
+fn long_builder_proofs_match_spec_path_for_even_chunk_indexes() {
     assert_proofs_for_chunk_index_half(ChunkIndexHalf::Even);
 }
 
@@ -76,7 +76,7 @@ fn builder_proofs_match_spec_path_for_even_chunk_indexes() {
 /// See [`assert_proofs_for_chunk_index_half`]. Index 0 of a one-chunk tree is
 /// even, so this test checks no index there. The even test checks that index.
 #[test]
-fn builder_proofs_match_spec_path_for_odd_chunk_indexes() {
+fn long_builder_proofs_match_spec_path_for_odd_chunk_indexes() {
     assert_proofs_for_chunk_index_half(ChunkIndexHalf::Odd);
 }
 

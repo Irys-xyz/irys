@@ -70,6 +70,7 @@ struct Override {
     filter: Option<String>,
     slow_timeout: Option<SlowTimeout>,
     threads_required: Option<u32>,
+    test_group: Option<String>,
     #[serde(default)]
     priority: i32,
 }
@@ -100,9 +101,12 @@ impl ClassificationConfig {
     pub fn from_nextest_toml(path: &PathBuf) -> Result<Self, String> {
         let content = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        Self::from_toml_str(&content).map_err(|e| format!("{}: {}", path.display(), e))
+    }
 
-        let config: NextestConfig = toml::from_str(&content)
-            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
+    fn from_toml_str(content: &str) -> Result<Self, String> {
+        let config: NextestConfig =
+            toml::from_str(content).map_err(|e| format!("Failed to parse: {}", e))?;
 
         let default_profile = config
             .profile
@@ -119,6 +123,14 @@ impl ClassificationConfig {
         let mut rules = Vec::new();
         if let Some(overrides) = default_profile.overrides {
             for ov in overrides.iter() {
+                // A class is a resource or group setting that a test name prefix selects.
+                // An override that sets only scheduling order (priority) is not a class.
+                if ov.threads_required.is_none()
+                    && ov.slow_timeout.is_none()
+                    && ov.test_group.is_none()
+                {
+                    continue;
+                }
                 if let Some(ref filter) = ov.filter {
                     // Extract regex pattern(s) from filter like 'test(/.*slow_.*/)'
                     // or compound filters like 'test(/.*heavy_.*/) - test(/.*spiky_.*/)'
@@ -305,25 +317,33 @@ impl ClassificationConfig {
             .copied()
             .unwrap_or_else(|| *timeout_options.last().unwrap_or(&self.default_timeout_ms));
 
-        let mut suggested_rules = Vec::new();
+        self.suggested_with_threads(suggested_threads, suggested_timeout)
+    }
+
+    /// The suggestion for the given threads and timeout, with the classes that give them.
+    pub fn suggested_with_threads(
+        &self,
+        threads_required: u32,
+        timeout_ms: u64,
+    ) -> SuggestedClassification {
+        // Name only the classes that raise a value above the default. A class whose value
+        // equals the default (e.g. `spiky`, 1 thread) is a group, and the suggestion does
+        // not select a group.
+        let mut rule_names = Vec::new();
         for rule in &self.rules {
-            let matches_threads = rule
-                .threads_required
-                .map(|t| t == suggested_threads)
-                .unwrap_or(false);
-            let matches_timeout = rule
-                .timeout_ms
-                .map(|t| t == suggested_timeout)
-                .unwrap_or(false);
-            if (matches_threads || matches_timeout) && !suggested_rules.contains(&rule.name) {
-                suggested_rules.push(rule.name.clone());
+            let matches_threads = threads_required > self.default_threads
+                && rule.threads_required == Some(threads_required);
+            let matches_timeout =
+                timeout_ms > self.default_timeout_ms && rule.timeout_ms == Some(timeout_ms);
+            if (matches_threads || matches_timeout) && !rule_names.contains(&rule.name) {
+                rule_names.push(rule.name.clone());
             }
         }
 
         SuggestedClassification {
-            threads_required: suggested_threads,
-            timeout_ms: suggested_timeout,
-            rule_names: suggested_rules,
+            threads_required,
+            timeout_ms,
+            rule_names,
         }
     }
 }
@@ -513,6 +533,10 @@ pub struct TestAggregation {
     pub avg_time_above_4t_ms: Option<u64>,
     pub max_peak_cpu: f64,
     pub max_duration_ms: u64,
+    pub avg_host_avg_cpu: Option<f64>,
+    pub avg_host_saturated_ms: Option<u64>,
+    /// Saturated share of the runtime, over the runs with host data only.
+    pub host_saturated_fraction: Option<f64>,
     // Memory aggregation fields
     pub avg_peak_rss_bytes: Option<u64>,
     pub avg_avg_rss_bytes: Option<u64>,
@@ -591,6 +615,14 @@ fn aggregate_by_test(stats: &AggregatedStats) -> Vec<TestAggregation> {
                 .map(|r| r.peak_cpu.unwrap_or(0.0))
                 .fold(0.0_f64, f64::max);
             let max_duration_ms = runs.iter().map(|r| r.duration_ms).max().unwrap_or(0);
+            let avg_host_avg_cpu = avg_opt_f64(runs.iter().copied(), |r| r.host_avg_cpu);
+            let avg_host_saturated_ms = avg_opt_u64(runs.iter().copied(), |r| r.host_saturated_ms);
+            let (host_saturated_ms, host_duration_ms) = runs
+                .iter()
+                .filter_map(|r| r.host_saturated_ms.map(|ms| (ms, r.duration_ms)))
+                .fold((0, 0), |(sat, dur), (ms, d)| (sat + ms, dur + d));
+            let host_saturated_fraction = avg_host_saturated_ms
+                .map(|_| host_saturated_ms as f64 / host_duration_ms.max(1) as f64);
 
             // Memory fields
             let avg_peak_rss_bytes = avg_opt_u64(runs.iter().copied(), |r| r.peak_rss_bytes);
@@ -614,6 +646,9 @@ fn aggregate_by_test(stats: &AggregatedStats) -> Vec<TestAggregation> {
                 avg_time_above_4t_ms,
                 max_peak_cpu,
                 max_duration_ms,
+                avg_host_avg_cpu,
+                avg_host_saturated_ms,
+                host_saturated_fraction,
                 avg_peak_rss_bytes,
                 avg_avg_rss_bytes,
                 avg_p90_rss_bytes,
@@ -660,7 +695,7 @@ fn analyze_reclassifications(
 
     for test in aggregated {
         let current = config.classify(&test.test_name);
-        let suggested = config.suggest_classification(
+        let mut suggested = config.suggest_classification(
             test.avg_avg_cpu,
             test.avg_duration_ms,
             test.avg_time_above_1t_ms,
@@ -673,6 +708,14 @@ fn analyze_reclassifications(
 
         let mut issues = Vec::new();
         let mut safe_to_apply = true;
+
+        // Whether the host was saturated for a significant share of the test's runtime.
+        // A test that uses more CPU than its allocation takes CPU from other tests only
+        // on a saturated host; on a host with idle cores it uses those cores. `None`
+        // when the host was not sampled: the rules below then judge the test alone.
+        let host_saturated = test
+            .host_saturated_fraction
+            .map(|fraction| fraction >= DEFAULT_EXCEEDANCE_PCT);
 
         // Determine time above current allocation
         let (time_above_allocation_ms, allocation_threshold) = match current.effective_threads {
@@ -704,7 +747,9 @@ fn analyze_reclassifications(
             // Check CPU classification using sustained exceedance
             let exceedance_threshold = DEFAULT_EXCEEDANCE_PCT * 100.0;
             if pct_above_allocation > exceedance_threshold {
-                issues.push(format!(
+                // On an idle host the extra CPU came from idle cores: no upgrade.
+                if host_saturated != Some(false) {
+                    issues.push(format!(
                     "CPU regularly exceeds {}T for {:.0}% of runtime (>{:.0}% threshold): avg={:.2}x, peak={:.2}x, above {}T for {:.1}s",
                     current.effective_threads,
                     pct_above_allocation,
@@ -714,6 +759,7 @@ fn analyze_reclassifications(
                     allocation_threshold as u32,
                     time_above_ms as f64 / 1000.0,
                 ));
+                }
             } else if suggested.threads_required < current.effective_threads
                 && current.effective_threads > config.default_threads
             {
@@ -748,6 +794,17 @@ fn analyze_reclassifications(
                         test.avg_avg_cpu.unwrap_or(0.0),
                         allocation_threshold as u32,
                         pct_above_allocation,
+                        current.effective_threads,
+                        wasted_thread_secs,
+                    ));
+                } else if peak_cpu >= allocation_threshold && host_saturated == Some(false) {
+                    // The spikes reach the allocation, but the host had idle
+                    // cores during the test, so the spikes did not need the
+                    // reserved slots. `apply` steps down one tier per run.
+                    issues.push(format!(
+                        "CPU over-allocated on average ({:.2}x); peak {:.2}x reaches {}T allocation, but the host was not saturated during the test — spikes ran on idle cores (saves {:.0}s thread-time)",
+                        test.avg_avg_cpu.unwrap_or(0.0),
+                        peak_cpu,
                         current.effective_threads,
                         wasted_thread_secs,
                     ));
@@ -812,6 +869,13 @@ fn analyze_reclassifications(
                     ));
                 }
             }
+        }
+
+        // On an idle host, keep the tier: else another issue (e.g. the timeout) makes
+        // `apply` upgrade the threads, also when only the average CPU raised them.
+        if host_saturated == Some(false) && suggested.threads_required > current.effective_threads {
+            suggested =
+                config.suggested_with_threads(current.effective_threads, suggested.timeout_ms);
         }
 
         // Check timeout classification
@@ -1347,6 +1411,8 @@ fn cmd_analyze(
                         "time_above_2t_ms": r.stats.avg_time_above_2t_ms,
                         "time_above_3t_ms": r.stats.avg_time_above_3t_ms,
                         "time_above_4t_ms": r.stats.avg_time_above_4t_ms,
+                        "host_avg_cpu": r.stats.avg_host_avg_cpu,
+                        "host_saturated_ms": r.stats.avg_host_saturated_ms,
                         "run_count": r.stats.run_count,
                     });
                     stats_json["avg_peak_rss_bytes"] = r
@@ -1469,6 +1535,18 @@ fn cmd_analyze(
                             "│  Memory:  peak: {} | avg: {}",
                             format_rss(peak_rss),
                             avg_rss_str
+                        );
+                    }
+                    if let (Some(host_avg), Some(saturated_ms), Some(saturated_fraction)) = (
+                        r.stats.avg_host_avg_cpu,
+                        r.stats.avg_host_saturated_ms,
+                        r.stats.host_saturated_fraction,
+                    ) {
+                        println!(
+                            "│  Host:    avg busy: {:.0}% | saturated: {:.1}s ({:.0}% of runtime)",
+                            host_avg * 100.0,
+                            saturated_ms as f64 / 1000.0,
+                            saturated_fraction * 100.0,
                         );
                     }
 
@@ -3371,5 +3449,233 @@ mod tests {
             cfg.rules.iter().any(|r| r.name == "serial"),
             "serial rule must be parsed from .config/nextest.toml"
         );
+    }
+
+    fn repo_config() -> ClassificationConfig {
+        let manifest_dir = PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set by cargo at test runtime"),
+        );
+        ClassificationConfig::from_nextest_toml(&manifest_dir.join("../../../.config/nextest.toml"))
+            .expect("repo .config/nextest.toml must parse cleanly")
+    }
+
+    #[test]
+    fn repo_slow_rule_matches_only_the_leading_prefix() {
+        let cfg = repo_config();
+        let is_slow = |name: &str| {
+            cfg.classify(name)
+                .rule_names()
+                .contains(&"slow".to_string())
+        };
+        for name in [
+            "a::slow_foo",
+            "a::slow_heavy_foo",
+            "a::heavy4_slow_foo",
+            "a::spiky_slow_heavy4_foo",
+            "a::slow_foo::case_1_bar",
+            "a::slow_foo::case::bar",
+        ] {
+            assert!(is_slow(name), "{name} must be slow");
+        }
+        for name in [
+            "a::heavy_resolves_inclusion_via_slow_path",
+            "a::resolve_inclusion_slow_path",
+            "a::a_slow_delivery_settles",
+            "a::parse_diag_slow_attr",
+            "a::slow_path_mod::heavy_foo",
+        ] {
+            assert!(!is_slow(name), "{name} must not be slow");
+        }
+    }
+
+    #[test]
+    fn suggestion_at_default_values_names_no_class() {
+        let cfg = repo_config();
+        let fits_one_thread = cfg.suggest_classification(
+            Some(0.1),
+            1_000,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            DEFAULT_EXCEEDANCE_PCT,
+            DEFAULT_TIMEOUT_HEADROOM,
+        );
+        assert_eq!(fits_one_thread.threads_required, cfg.default_threads);
+        assert!(
+            fits_one_thread.rule_names.is_empty(),
+            "a default-sized test needs no class, got {:?}",
+            fits_one_thread.rule_names
+        );
+
+        let long_one_thread = cfg.suggest_classification(
+            Some(0.1),
+            80_000,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            DEFAULT_EXCEEDANCE_PCT,
+            DEFAULT_TIMEOUT_HEADROOM,
+        );
+        assert_eq!(long_one_thread.rule_names, vec!["slow".to_string()]);
+    }
+
+    fn heavy_config() -> ClassificationConfig {
+        ClassificationConfig::from_toml_str(
+            "
+            [[profile.default.overrides]]
+            filter = 'test(/.*heavy_.*/)'
+            threads-required = 2
+            ",
+        )
+        .expect("config parses")
+    }
+
+    /// One 10s run of `name` with the given CPU and host telemetry.
+    fn one_run(
+        name: &str,
+        cpu: serde_json::Value,
+        host_saturated_ms: Option<u64>,
+    ) -> AggregatedStats {
+        let mut entry = serde_json::json!({
+            "binary": "bin",
+            "test_name": name,
+            "passed": true,
+            "started_at": "2026-12-03T00:00:00Z",
+            "duration_ms": 10_000,
+            "exit_code": 0,
+        });
+        let fields = entry.as_object_mut().expect("object");
+        fields.extend(cpu.as_object().expect("object").clone());
+        if let Some(ms) = host_saturated_ms {
+            fields.insert("host_saturated_ms".into(), ms.into());
+            fields.insert("host_avg_cpu".into(), 0.5.into());
+        }
+        AggregatedStats {
+            tests: vec![serde_json::from_value(entry).expect("valid stats")],
+        }
+    }
+
+    fn above_one_thread() -> serde_json::Value {
+        serde_json::json!({
+            "peak_cpu": 3.0, "avg_cpu": 1.5, "p50_cpu": 1.5, "p90_cpu": 2.5,
+            "time_above_1t_ms": 8_000, "time_above_2t_ms": 1_000,
+            "time_above_3t_ms": 0, "time_above_4t_ms": 0,
+        })
+    }
+
+    fn idle_with_spikes() -> serde_json::Value {
+        serde_json::json!({
+            "peak_cpu": 3.0, "avg_cpu": 0.3, "p50_cpu": 0.1, "p90_cpu": 0.8,
+            "time_above_1t_ms": 1_000, "time_above_2t_ms": 200,
+            "time_above_3t_ms": 0, "time_above_4t_ms": 0,
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::host_idle(Some(0), false)]
+    #[case::host_saturated(Some(5_000), true)]
+    #[case::host_not_sampled(None, true)]
+    fn upgrade_needs_a_saturated_host(
+        #[case] host_saturated_ms: Option<u64>,
+        #[case] expect_upgrade: bool,
+    ) {
+        let stats = one_run("a::foo", above_one_thread(), host_saturated_ms);
+        let result = analyze_reclassifications(&stats, &heavy_config());
+        assert_eq!(
+            result[0].needs_change(),
+            expect_upgrade,
+            "{:?}",
+            result[0].issues
+        );
+        let expect_threads = if expect_upgrade { 2 } else { 1 };
+        assert_eq!(result[0].suggested.threads_required, expect_threads);
+    }
+
+    #[test]
+    fn idle_host_keeps_the_tier_when_only_the_average_cpu_is_above_it() {
+        let cfg = ClassificationConfig::from_toml_str(
+            "
+            [[profile.default.overrides]]
+            filter = 'test(/.*heavy_.*/)'
+            threads-required = 2
+
+            [[profile.default.overrides]]
+            filter = 'test(/(^|::)slow_/)'
+            slow-timeout = { period = \"90s\", terminate-after = 2 }
+            ",
+        )
+        .expect("config parses");
+        // Above 1T for only 10% of the run, but 1.5T on average.
+        let cpu = serde_json::json!({
+            "peak_cpu": 15.0, "avg_cpu": 1.5, "p50_cpu": 1.0, "p90_cpu": 2.0,
+            "time_above_1t_ms": 1_000, "time_above_2t_ms": 1_000,
+            "time_above_3t_ms": 1_000, "time_above_4t_ms": 1_000,
+        });
+        let result = analyze_reclassifications(&one_run("a::slow_foo", cpu, Some(0)), &cfg);
+        assert!(result[0].is_auto_applicable(), "{:?}", result[0].issues);
+        assert_eq!(result[0].suggested.threads_required, 1);
+    }
+
+    #[test]
+    fn host_saturation_uses_only_runs_with_host_data() {
+        // A 10s run saturated for 5s, and a 90s run with no host data: 50%, not 5/50.
+        let mut stats = one_run("a::foo", above_one_thread(), Some(5_000));
+        let mut unmeasured = one_run("a::foo", above_one_thread(), None).tests;
+        unmeasured[0].duration_ms = 90_000;
+        unmeasured[0].time_above_1t_ms = Some(72_000);
+        unmeasured[0].time_above_2t_ms = Some(9_000);
+        stats.tests.extend(unmeasured);
+        let result = analyze_reclassifications(&stats, &heavy_config());
+        assert!(
+            result[0]
+                .issues
+                .iter()
+                .any(|i| i.starts_with("CPU regularly exceeds")),
+            "{:?}",
+            result[0].issues
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::host_idle(Some(0), true)]
+    #[case::host_saturated(Some(5_000), false)]
+    #[case::host_not_sampled(None, false)]
+    fn spike_justified_downgrade_applies_only_on_an_idle_host(
+        #[case] host_saturated_ms: Option<u64>,
+        #[case] expect_auto_apply: bool,
+    ) {
+        let stats = one_run("a::heavy_foo", idle_with_spikes(), host_saturated_ms);
+        let result = analyze_reclassifications(&stats, &heavy_config());
+        assert!(
+            result[0].needs_change(),
+            "a 2T test at 0.3x CPU is over-allocated"
+        );
+        assert_eq!(
+            result[0].is_auto_applicable(),
+            expect_auto_apply,
+            "{:?}",
+            result[0].issues
+        );
+    }
+
+    #[test]
+    fn priority_only_override_is_not_a_class() {
+        let cfg = ClassificationConfig::from_toml_str(
+            "
+            [[profile.default.overrides]]
+            filter = 'test(=a::long_unit_test)'
+            priority = 40
+
+            [[profile.default.overrides]]
+            filter = 'test(/(^|::)serial_/)'
+            test-group = 'serial'
+            ",
+        )
+        .expect("config parses");
+        let names: Vec<&str> = cfg.rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["serial"]);
     }
 }

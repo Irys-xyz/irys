@@ -141,7 +141,7 @@ const FILE_NAMES: [&str; 7] = [
 ];
 
 #[test]
-fn shared_vectors_match_the_crate_and_spec() {
+fn long_shared_vectors_match_the_crate_and_spec() {
     assert_file_set();
     let primitives: VectorFile<PrimitiveCase> = read_json("primitives.json");
     let roots_testing: VectorFile<RootCase> = read_json("roots_testing.json");

@@ -8007,7 +8007,7 @@ mod tests {
     /// `clear` is one range tombstone per non-empty index family. It does not
     /// read values. 100k rows plus one large value must finish well under a scan.
     #[test]
-    fn clear_of_a_large_index_leaves_only_metadata() -> eyre::Result<()> {
+    fn long_clear_of_a_large_index_leaves_only_metadata() -> eyre::Result<()> {
         const ROWS: u32 = 100_000;
         let dir = temp_dir("submodule_rocks_clear_large");
         let path = dir.path().join("index");
