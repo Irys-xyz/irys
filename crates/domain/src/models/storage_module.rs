@@ -982,7 +982,8 @@ impl PlacementToken {
             self.canonical_partition_chunks
         );
         let chunks = self.partition_chunks;
-        let start = (slot_index as u64)
+        let start = u64::try_from(slot_index)
+            .wrap_err("ledger slot index does not fit in u64")?
             .checked_mul(chunks)
             .ok_or_else(|| eyre!("ledger slot base overflow"))?;
         let end = start
@@ -1014,16 +1015,15 @@ impl PlacementToken {
     }
 
     /// One ledger offset as a partition offset, using the captured range.
-    /// Negative means the offset is below this slot.
+    /// Fails when the offset is below this slot.
     pub(crate) fn partition_offset(
         &self,
         ledger_offset: LedgerChunkOffset,
     ) -> eyre::Result<PartitionChunkOffset> {
         let storage_module_range = self.ledger_range()?;
-        let start = *ledger_offset as i64 - *storage_module_range.start() as i64;
-        if start < 0 {
-            return Err(eyre::eyre!("chunk offset not in storage module"));
-        }
+        let start = (*ledger_offset)
+            .checked_sub(*storage_module_range.start())
+            .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
         Ok(PartitionChunkOffset(u32::try_from(start)?))
     }
 }
