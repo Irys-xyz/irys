@@ -960,10 +960,9 @@ mod tests {
         );
     }
 
-    /// The optional fixed activation values parse; the difficulty is a
-    /// decimal string.
+    /// The optional fixed activation value parses as a decimal string.
     #[test]
-    fn test_fission_toml_parses_fixed_activation_values() {
+    fn test_fission_toml_parses_fixed_activation_difficulty() {
         let toml_str = "
             [frontier]
             number_of_ingress_proofs_total = 5
@@ -976,7 +975,6 @@ mod tests {
             target_ingress_bytes_per_second = 20000000
             minimum_partition_ids = 0
             activation_difficulty = \"1000000\"
-            reserve_slots = 1
         ";
         let config: IrysHardforkConfig = toml::from_str(toml_str).unwrap();
         let fission = config.fission.expect("fission must parse");
@@ -984,7 +982,6 @@ mod tests {
             fission,
             Fission {
                 activation_difficulty: Some(crate::U256::from(1_000_000_u64)),
-                reserve_slots: Some(1),
                 ..Fission::proposed(UnixTimestamp::from_secs(1_798_761_600))
             }
         );

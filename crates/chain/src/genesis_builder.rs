@@ -312,20 +312,9 @@ pub fn ensure_genesis_matches_fission_activation(
 ) -> eyre::Result<()> {
     let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
         if let Some(fission) = config.consensus.hardforks.fission {
-            let fixed_keys: Vec<&str> = [
-                (
-                    "activation_difficulty",
-                    fission.activation_difficulty.is_some(),
-                ),
-                ("reserve_slots", fission.reserve_slots.is_some()),
-            ]
-            .into_iter()
-            .filter_map(|(key, set)| set.then_some(key))
-            .collect();
             eyre::ensure!(
-                fixed_keys.is_empty(),
-                "[hardforks.fission] {} set, but genesis is not the Fission activation block: the fixed activation values apply only to a genesis activation. Remove them",
-                fixed_keys.join(", ")
+                fission.activation_difficulty.is_none(),
+                "[hardforks.fission] activation_difficulty set, but genesis is not the Fission activation block: it applies only to a genesis activation. Remove it"
             );
         }
         return Ok(());

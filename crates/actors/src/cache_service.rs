@@ -5746,7 +5746,6 @@ mod tests {
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
                 activation_difficulty: None,
-                reserve_slots: None,
             }
         });
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();

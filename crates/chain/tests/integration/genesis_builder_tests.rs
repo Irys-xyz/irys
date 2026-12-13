@@ -370,7 +370,6 @@ fn test_config_with_fission(activation_secs: u64) -> Config {
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         activation_difficulty: None,
-        reserve_slots: None,
     });
     Config::new_with_random_peer_id(config)
 }
@@ -596,12 +595,9 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
     assert!(err.to_string().contains("built without Fission"), "{err}");
 }
 
-/// A genesis E with fixed activation values uses them, not the scaled ones:
-/// the genesis difficulty and the ledger slots are
-/// exactly what the config sets. With no reserve slots, every data ledger
-/// keeps its epoch-0 slot and partition.
+/// A genesis E uses the fixed activation difficulty without scaling it.
 #[tokio::test]
-async fn fission_genesis_uses_fixed_activation_values() {
+async fn fission_genesis_uses_fixed_activation_difficulty() {
     use irys_chain::genesis_builder::ensure_genesis_matches_fission_activation;
     use irys_types::{U256, hardfork_config::Fission};
 
@@ -616,7 +612,6 @@ async fn fission_genesis_uses_fixed_activation_values() {
         .unwrap();
     *fission = Fission {
         activation_difficulty: Some(U256::from(1_000_000_u64)),
-        reserve_slots: Some(0),
         ..*fission
     };
     let config = Config::new_with_random_peer_id(node_config);
@@ -635,12 +630,9 @@ async fn fission_genesis_uses_fixed_activation_values() {
 
     // E after genesis: each fixed value is refused, and the genesis builder
     // does not use the fixed difficulty.
-    let set_fixed_keys: [(&str, fn(&mut Fission)); 2] = [
-        ("activation_difficulty", |f| {
-            f.activation_difficulty = Some(U256::from(1_000_000_u64))
-        }),
-        ("reserve_slots", |f| f.reserve_slots = Some(0)),
-    ];
+    let set_fixed_keys: [(&str, fn(&mut Fission)); 1] = [("activation_difficulty", |f| {
+        f.activation_difficulty = Some(U256::from(1_000_000_u64))
+    })];
     for (key, set_fixed_key) in set_fixed_keys {
         let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
         set_fixed_key(
@@ -700,28 +692,14 @@ async fn fission_genesis_uses_fixed_activation_values() {
 
     let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
     assert!(snapshot.partition_resize.is_some(), "genesis is E");
-    for ledger in snapshot.ledgers.active_ledgers() {
-        let slots = snapshot.ledgers.get_slots(ledger);
-        assert_eq!(slots.len(), 1, "{ledger:?} keeps only its epoch-0 slot");
-        assert!(
-            !slots[0].partitions.is_empty(),
-            "{ledger:?} slot 0 keeps its partition"
-        );
-    }
 }
 
-/// One miner with 20 partitions and a genesis E whose ingress reserve is 800
-/// chunks: the derived reserve gives each ledger 100 slots, and Publish, which
-/// is filled first, takes every partition. With `reserve_slots` at 0 or 1 each
-/// data ledger keeps its empty epoch-0 slot only, and the partitions reach
-/// Submit and the term ledgers.
-#[rstest::rstest]
-#[case::zero(0)]
-#[case::one(1)]
+/// At a genesis activation, each ledger gets `ceil(one epoch of target ingress
+/// / partition_chunks)` slots. Slots are filled in ledger order. When one
+/// epoch of ingress fits one partition, every ledger gets one slot with a
+/// partition.
 #[tokio::test]
-async fn fission_genesis_fixed_reserve_slots_give_every_ledger_a_partition(
-    #[case] reserve_slots: u64,
-) {
+async fn fission_genesis_derived_reserve_gives_every_ledger_a_partition() {
     use irys_types::{DataLedger, hardfork_config::Fission};
 
     let miners = vec![GenesisMinerEntry {
@@ -730,15 +708,20 @@ async fn fission_genesis_fixed_reserve_slots_give_every_ledger_a_partition(
     }];
     let mut node_config = test_config_with_fission(0).node_config.clone();
     let consensus = node_config.consensus.get_mut();
+    let partition_chunks = 8;
+    let target_ingress_bytes_per_second = partition_chunks * consensus.chunk_size
+        / consensus.epoch.num_blocks_in_epoch
+        / consensus.difficulty_adjustment.block_time;
+    assert!(target_ingress_bytes_per_second > 0);
     let fission = consensus.hardforks.fission.as_mut().unwrap();
     *fission = Fission {
-        partition_chunks: 8,
-        target_ingress_bytes_per_second: 256,
-        reserve_slots: Some(reserve_slots),
+        partition_chunks,
+        target_ingress_bytes_per_second,
         ..*fission
     };
     let fission = *fission;
-    assert_eq!(fission.reserve_chunks(consensus).unwrap(), 800);
+    let reserve_chunks = fission.reserve_chunks(consensus).unwrap();
+    assert!((1..=partition_chunks).contains(&reserve_chunks));
     let config = Config::new_with_random_peer_id(node_config);
     let output = build_signed_genesis_block(&config, &miners).await.unwrap();
     let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);

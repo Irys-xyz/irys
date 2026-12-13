@@ -63,20 +63,13 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
-    /// The two fixed activation values below apply only when genesis is
-    /// activation block E: startup refuses them when E is a later block, so a
-    /// later activation always uses the derived values.
-    ///
-    /// Fixed genesis difficulty. At a later E it would also change E's
-    /// fork-choice weight against a sibling that does not activate.
-    /// Unset: the initial difficulty sized for the resized recall range.
+    /// Fixed genesis difficulty. It applies only when genesis is activation
+    /// block E: startup refuses it when E is a later block, where it would
+    /// also change E's fork-choice weight against a sibling that does not
+    /// activate. Unset: the initial difficulty sized for the resized recall
+    /// range.
     #[serde(default)]
     pub activation_difficulty: Option<U256>,
-    /// Fixed number of empty slots each data ledger keeps past its reserved
-    /// chunks, at each epoch block from a genesis E. Unset: one epoch of
-    /// `target_ingress_bytes_per_second`.
-    #[serde(default)]
-    pub reserve_slots: Option<u64>,
 }
 
 impl Fission {
@@ -91,7 +84,6 @@ impl Fission {
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
             activation_difficulty: None,
-            reserve_slots: None,
         }
     }
 
@@ -128,26 +120,16 @@ impl Fission {
                 && config.difficulty_adjustment.difficulty_adjustment_interval > 0,
             "partition resize requires nonzero epoch and difficulty intervals"
         );
-        // The ingress target only sizes the derived reserve; a fixed
-        // `reserve_slots` replaces it.
-        if self.reserve_slots.is_none() {
-            ensure!(
-                self.target_ingress_bytes_per_second > 0,
-                "partition resize ingress target must be nonzero"
-            );
-            self.reserve_chunks(config)?;
-        }
+        ensure!(
+            self.target_ingress_bytes_per_second > 0,
+            "partition resize ingress target must be nonzero"
+        );
+        self.reserve_chunks(config)?;
         // `next_cumulative_diff` divides by `U256::MAX - diff`; the
         // difficulty adjustment clamps below this value, a fixed value does not.
         ensure!(
             self.activation_difficulty != Some(U256::MAX),
             "activation_difficulty must be below U256::MAX"
-        );
-        // Same bound as the derived reserve: its chunks must fit u64.
-        ensure!(
-            self.reserve_slots
-                .is_none_or(|slots| slots.checked_mul(self.partition_chunks).is_some()),
-            "reserve_slots times partition_chunks must fit u64"
         );
         Ok(())
     }
@@ -180,14 +162,8 @@ impl Fission {
         allocated_slots: u64,
         config: &ConsensusConfig,
     ) -> Result<u64, PartitionResizeError> {
-        let partition_chunks = u128::from(self.partition_chunks);
-        let required = match self.reserve_slots {
-            Some(slots) => {
-                u128::from(reserved_chunks).div_ceil(partition_chunks) + u128::from(slots)
-            }
-            None => (u128::from(reserved_chunks) + u128::from(self.reserve_chunks(config)?))
-                .div_ceil(partition_chunks),
-        };
+        let required = (u128::from(reserved_chunks) + u128::from(self.reserve_chunks(config)?))
+            .div_ceil(u128::from(self.partition_chunks));
         u64::try_from(required)
             .map(|required| required.saturating_sub(allocated_slots))
             .map_err(|_| PartitionResizeError::Overflow("slot requirement"))
@@ -329,27 +305,22 @@ mod tests {
         }
     }
 
-    /// The fixed reserve replaces the derived one. The fixed difficulty is
-    /// used by the genesis builder only.
+    /// The fixed difficulty is used by the genesis builder only. Activation
+    /// scaling does not use it.
     #[test]
-    fn fixed_activation_values_replace_scaling() -> Result<()> {
+    fn scaling_ignores_fixed_activation_difficulty() -> Result<()> {
         let config = ConsensusConfig::mainnet();
         let scaled = Fission::proposed(UnixTimestamp::from_secs(0));
         let fixed = Fission {
             activation_difficulty: Some(U256::from(12_345)),
-            reserve_slots: Some(2),
             ..scaled
         };
         fixed.validate(&config)?;
 
-        // Fixed reserve: slots for the reserved chunks, plus two empty slots.
-        assert_eq!(fixed.additional_slots(0, 0, &config)?, 2);
-        assert_eq!(fixed.additional_slots(1, 0, &config)?, 3);
         assert_eq!(
-            fixed.additional_slots(fixed.partition_chunks + 1, 4, &config)?,
-            0
+            fixed.scaled_activation_difficulty(U256::from(1_000_000), 400),
+            scaled.scaled_activation_difficulty(U256::from(1_000_000), 400)
         );
-        assert_eq!(scaled.additional_slots(0, 0, &config)?, 1);
         Ok(())
     }
 
@@ -373,21 +344,9 @@ mod tests {
                 activation_difficulty: Some(U256::MAX),
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
-            Fission {
-                reserve_slots: Some(u64::MAX),
-                ..Fission::proposed(UnixTimestamp::from_secs(0))
-            },
         ] {
             assert!(resize.validate(&config).is_err());
         }
-        // A fixed reserve does not use the ingress target.
-        Fission {
-            target_ingress_bytes_per_second: 0,
-            reserve_slots: Some(1),
-            ..Fission::proposed(UnixTimestamp::from_secs(0))
-        }
-        .validate(&config)
-        .expect("fixed reserve needs no ingress target");
         let mut huge = config;
         huge.epoch.num_blocks_in_epoch = u64::MAX;
         huge.difficulty_adjustment.block_time = u64::MAX;
