@@ -809,7 +809,11 @@ impl IngressProofSweepService {
                     }
                     Ok(Ok(None)) => stats.skipped += 1,
                     Ok(Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })) => {
+                        // The same index lag applies to every later tx in this tick.
                         stats.skipped += 1;
+                        return ProcessResult {
+                            unattempted_runs: true,
+                        };
                     }
                     Ok(Err(IngressProofGenerationError::NodeNotStaked)) => {
                         stats.skipped += 1;
@@ -916,8 +920,15 @@ impl IngressProofSweepService {
                 .await
             {
                 Ok(Ok(result)) => match result.disposition {
-                    BuildDisposition::SkippedFresh | BuildDisposition::SkippedAnchorLag => {
+                    BuildDisposition::SkippedFresh => {
                         stats.skipped += 1;
+                    }
+                    BuildDisposition::SkippedAnchorLag => {
+                        // The same index lag applies to every later tx in this tick.
+                        stats.skipped += 1;
+                        return ProcessResult {
+                            unattempted_runs: true,
+                        };
                     }
                     BuildDisposition::Stored(outcome) => {
                         *signatures_left -= 1;
@@ -4126,6 +4137,69 @@ mod tests {
         let proofs = fixture.stored_local_anchors(cached.txid_set[0])?;
         assert_eq!(proofs, vec![indexed_hash]);
         assert_ne!(indexed_hash, tip_hash);
+        Ok(())
+    }
+
+    /// Index lag stops the tick on the first tx. The next tick signs that tx
+    /// after the index catches up.
+    #[tokio::test]
+    async fn sweep_tick_stops_on_the_first_anchor_lag() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment_a, cached_a) = fixture.seed_cached_run(2, 0, 2)?;
+        let (commitment_b, cached_b) = fixture.seed_cached_run(3, 0, 3)?;
+        let (first_commitment, first_cached, first_chunks, second_cached, second_chunks) =
+            if commitment_a <= commitment_b {
+                (commitment_a, cached_a, 2_u32, cached_b, 3_u32)
+            } else {
+                (commitment_b, cached_b, 3_u32, cached_a, 2_u32)
+            };
+        let first_tx = first_cached.txid_set[0];
+        let second_tx = second_cached.txid_set[0];
+        // The index stays at genesis, below the signing floor of this tip.
+        let mut lagged_anchor = fixture.anchor;
+        for _ in 0..4 {
+            lagged_anchor = fixture.push_child(None, 0);
+        }
+        fixture.push_child(Some(first_tx), first_chunks);
+        fixture.push_child(Some(second_tx), second_chunks);
+
+        let builds = Arc::new(AtomicU64::new(0));
+        let batch_end = Arc::new(AtomicU64::new(u64::MAX));
+        let builds_observer = Arc::clone(&builds);
+        let end_observer = Arc::clone(&batch_end);
+        fixture.service.build_batch_observer = Some(Arc::new(move |_start, end| {
+            builds_observer.fetch_add(1, Ordering::SeqCst);
+            end_observer.store(u64::from(end), Ordering::SeqCst);
+        }));
+
+        fixture.service.tick().await;
+
+        assert_eq!(
+            fixture.service.cursor,
+            Some((first_commitment, first_tx)),
+            "the tick leaves the cursor on the lagged tx"
+        );
+        assert_eq!(
+            read_cursor(&fixture.service.db)?,
+            Some((first_commitment, first_tx))
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "the later tx is not visited"
+        );
+        assert_eq!(
+            batch_end.load(Ordering::SeqCst),
+            u64::from(first_chunks),
+            "the only build is the first tx"
+        );
+        assert!(fixture.stored_local_anchors(first_tx)?.is_empty());
+        assert!(fixture.stored_local_anchors(second_tx)?.is_empty());
+
+        fixture.index_block(lagged_anchor, 4);
+        fixture.service.tick().await;
+
+        assert_eq!(fixture.stored_local_anchors(first_tx)?, vec![lagged_anchor]);
         Ok(())
     }
 
