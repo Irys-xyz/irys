@@ -21,7 +21,7 @@ Three optional keys replace a value that activation otherwise derives by scaling
 |---|---|---|
 | `activation_difficulty` | Genesis difficulty (decimal string). | The initial difficulty computed for the new recall range. |
 | `partition_ids_at_activation` | Partition-ID floor recorded at genesis. | The byte-preserving floor: the ID inventory at E times `old partition size / new partition size`. |
-| `reserve_slots` | Empty slots each data ledger keeps past the slots its reserved chunks occupy, checked at each epoch block from genesis. | One epoch of `target_ingress_bytes_per_second` past the reserved chunks, in slots. |
+| `reserve_slots` | Empty slots each data ledger keeps past the slots its reserved chunks occupy, checked at each epoch block from genesis. | One epoch of `target_ingress_bytes_per_second` past the reserved chunks, in slots. With `reserve_slots` set, the ingress target is not used and may be 0. |
 
 `minimum_partition_ids` stays a floor in both cases. Fork choice keeps crediting each block after E with `old recall / new recall`; that ratio has no fixed value.
 

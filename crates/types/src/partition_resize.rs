@@ -133,11 +133,15 @@ impl Fission {
                 && config.difficulty_adjustment.difficulty_adjustment_interval > 0,
             "partition resize requires nonzero epoch and difficulty intervals"
         );
-        ensure!(
-            self.target_ingress_bytes_per_second > 0,
-            "partition resize ingress target must be nonzero"
-        );
-        self.reserve_chunks(config)?;
+        // The ingress target only sizes the derived reserve; a fixed
+        // `reserve_slots` replaces it.
+        if self.reserve_slots.is_none() {
+            ensure!(
+                self.target_ingress_bytes_per_second > 0,
+                "partition resize ingress target must be nonzero"
+            );
+            self.reserve_chunks(config)?;
+        }
         // `next_cumulative_diff` divides by `U256::MAX - diff`; the
         // difficulty adjustment clamps below this value, a fixed value does not.
         ensure!(
@@ -391,6 +395,14 @@ mod tests {
         ] {
             assert!(resize.validate(&config).is_err());
         }
+        // A fixed reserve does not use the ingress target.
+        Fission {
+            target_ingress_bytes_per_second: 0,
+            reserve_slots: Some(1),
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        }
+        .validate(&config)
+        .expect("fixed reserve needs no ingress target");
         let mut huge = config;
         huge.epoch.num_blocks_in_epoch = u64::MAX;
         huge.difficulty_adjustment.block_time = u64::MAX;
