@@ -814,7 +814,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     );
     assert_eq!(
         a_blk1.data_ledgers[DataLedger::Publish].tx_ids,
-        vec![] // promotion requires a subsequent block
+        vec![] // no ingress proof for the tx yet
     );
 
     // Wait for ingress proofs after submit confirmation, then mine for promotion
@@ -855,7 +855,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     );
     assert_eq!(
         b_blk1.data_ledgers[DataLedger::Publish].tx_ids,
-        vec![] // promotion requires a subsequent block
+        vec![] // no ingress proof for the tx yet
     );
 
     // Wait for ingress proofs after submit confirmation, then mine for promotion
@@ -994,9 +994,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
         results.into_iter().next().unwrap().unwrap()
     };
 
-    // ensure a_blk1_tx1 was orphaned back into the mempool, *without* an ingress proof
-    // note: as [`get_publish_txs_and_proofs`] resolves ingress proofs, calling get_best_mempool_txs will return the header with an ingress proof.
-    // so we have a separate path & assert to ensure the ingress proof is being removed when the tx is orphaned
+    // ensure a_blk1_tx1 was orphaned back into the mempool
     assert_eq!(
         a_blk1_tx1_mempool.id, a_blk1_tx1.header.id,
         "Transaction ID should match after reorg"
@@ -1021,7 +1019,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     );
     assert_eq!(
         b_blk3.data_ledgers[DataLedger::Publish].tx_ids,
-        vec![] // promotion requires a subsequent block
+        vec![] // no ingress proof for the tx yet
     );
 
     // Wait for ingress proofs after submit confirmation, then mine for promotion

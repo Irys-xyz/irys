@@ -325,12 +325,11 @@ impl Config {
 
         // A new ingress proof anchors to the latest migrated block. Proof
         // generation can run before the tip's own migration, so that block can
-        // sit `block_migration_depth + 1` below the tip. The tx confirmed at the
-        // tip migrates, and its header reaches the consensus database,
-        // `block_migration_depth` blocks later; the prune pass deletes an
-        // expired proof whose tx has no header. The window must span both, so
-        // it must exceed twice the migration depth. That also keeps the proof
-        // valid for the next block, because `block_migration_depth` is > 0.
+        // sit `block_migration_depth + 1` below the tip. A node signs only an
+        // anchor that stays valid for `block_migration_depth` more blocks. The
+        // window must span both, so it must exceed twice the migration depth.
+        // That also keeps the proof valid for the next block, because
+        // `block_migration_depth` is > 0.
         ensure!(
             u32::from(self.consensus.mempool.ingress_proof_anchor_expiry_depth)
                 > self.consensus.block_migration_depth.saturating_mul(2),

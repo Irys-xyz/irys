@@ -1193,6 +1193,7 @@ impl ChunkIngressServiceInner {
                         .into());
                     }
                     Ok(None) => {
+                        self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
                         return self.park_until_header(data_commitment, chunk, role).await;
                     }
                     Err(error)
@@ -1212,6 +1213,7 @@ impl ChunkIngressServiceInner {
                             chunk.data_commitment = %data_commitment,
                             "Failed to read storage placements; parking the chunk"
                         );
+                        self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
                         return self.park_until_header(data_commitment, chunk, role).await;
                     }
                 }
