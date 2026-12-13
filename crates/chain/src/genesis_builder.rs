@@ -302,22 +302,36 @@ fn genesis_difficulty(
 /// Such a config is an activation timestamp set at or before the genesis of an
 /// existing chain; starting would cut every drive to the resized partition.
 /// With a fixed `activation_difficulty`, genesis must have that difficulty,
-/// and it must differ from the legacy one. The fixed value is refused when
-/// genesis is not the activation block: only a genesis activation uses it.
+/// and it must differ from the legacy one. The fixed activation values are
+/// refused when genesis is not the activation block, so they cannot change an
+/// activation after genesis.
 pub fn ensure_genesis_matches_fission_activation(
     config: &Config,
     genesis: &IrysBlockHeader,
     commitments: &[CommitmentTransaction],
 ) -> eyre::Result<()> {
     let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
-        eyre::ensure!(
-            config
-                .consensus
-                .hardforks
-                .fission
-                .is_none_or(|fission| fission.activation_difficulty.is_none()),
-            "[hardforks.fission] activation_difficulty is set, but genesis is not the Fission activation block: the fixed difficulty applies only to a genesis activation. Remove activation_difficulty"
-        );
+        if let Some(fission) = config.consensus.hardforks.fission {
+            let fixed_keys: Vec<&str> = [
+                (
+                    "activation_difficulty",
+                    fission.activation_difficulty.is_some(),
+                ),
+                (
+                    "partition_ids_at_activation",
+                    fission.partition_ids_at_activation.is_some(),
+                ),
+                ("reserve_slots", fission.reserve_slots.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(key, set)| set.then_some(key))
+            .collect();
+            eyre::ensure!(
+                fixed_keys.is_empty(),
+                "[hardforks.fission] {} set, but genesis is not the Fission activation block: the fixed activation values apply only to a genesis activation. Remove them",
+                fixed_keys.join(", ")
+            );
+        }
         return Ok(());
     };
     let total_pledges = commitments

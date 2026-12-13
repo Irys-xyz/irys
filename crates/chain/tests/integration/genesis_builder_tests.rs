@@ -635,24 +635,52 @@ async fn fission_genesis_uses_fixed_activation_values() {
             .unwrap_err();
     assert!(err.to_string().contains("activation_difficulty"), "{err}");
 
-    // E after genesis: the fixed difficulty is refused, and the genesis
-    // builder does not use it.
-    let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
-    if let Some(fission) = later_config.consensus.get_mut().hardforks.fission.as_mut() {
-        fission.activation_difficulty = Some(U256::from(1_000_000_u64));
+    // E after genesis: each fixed value is refused, and the genesis builder
+    // does not use the fixed difficulty.
+    let set_fixed_keys: [(&str, fn(&mut Fission)); 3] = [
+        ("activation_difficulty", |f| {
+            f.activation_difficulty = Some(U256::from(1_000_000_u64))
+        }),
+        ("partition_ids_at_activation", |f| {
+            f.partition_ids_at_activation = Some(40)
+        }),
+        ("reserve_slots", |f| f.reserve_slots = Some(0)),
+    ];
+    for (key, set_fixed_key) in set_fixed_keys {
+        let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
+        set_fixed_key(
+            later_config
+                .consensus
+                .get_mut()
+                .hardforks
+                .fission
+                .as_mut()
+                .unwrap(),
+        );
+        let later_config = Config::new_with_random_peer_id(later_config);
+        let later = build_signed_genesis_block(&later_config, &miners)
+            .await
+            .unwrap();
+        assert_eq!(later.block.diff, legacy.block.diff);
+        let err = ensure_genesis_matches_fission_activation(
+            &later_config,
+            &later.block,
+            &later.commitments,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(key)
+                && err.to_string().contains("not the Fission activation block"),
+            "{err}"
+        );
     }
-    let later_config = Config::new_with_random_peer_id(later_config);
+    // With no fixed value, a later activation passes as before.
+    let later_config = test_config_with_fission(1_800_000_000);
     let later = build_signed_genesis_block(&later_config, &miners)
         .await
         .unwrap();
-    assert_eq!(later.block.diff, legacy.block.diff);
-    let err =
-        ensure_genesis_matches_fission_activation(&later_config, &later.block, &later.commitments)
-            .unwrap_err();
-    assert!(
-        err.to_string().contains("not the Fission activation block"),
-        "{err}"
-    );
+    ensure_genesis_matches_fission_activation(&later_config, &later.block, &later.commitments)
+        .unwrap();
 
     // A fixed value equal to the legacy genesis difficulty would let a legacy
     // genesis pass as a Fission one.

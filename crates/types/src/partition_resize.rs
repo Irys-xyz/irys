@@ -63,18 +63,22 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
-    /// Fixed genesis difficulty when genesis is activation block E. Startup
-    /// refuses it when E is a later block: a fixed difficulty there would
-    /// change E's fork-choice weight against a sibling that does not activate.
+    /// The three fixed activation values below apply only when genesis is
+    /// activation block E: startup refuses them when E is a later block, so a
+    /// later activation always uses the derived values.
+    ///
+    /// Fixed genesis difficulty. At a later E it would also change E's
+    /// fork-choice weight against a sibling that does not activate.
     /// Unset: the initial difficulty sized for the resized recall range.
     #[serde(default)]
     pub activation_difficulty: Option<U256>,
-    /// Fixed partition-ID floor set at E. Unset: the byte-preserving floor,
-    /// the partition inventory at E times `old size / new size`.
+    /// Fixed partition-ID floor set at a genesis E. Unset: the byte-preserving
+    /// floor, the partition inventory at E times `old size / new size`.
     #[serde(default)]
     pub partition_ids_at_activation: Option<u64>,
     /// Fixed number of empty slots each data ledger keeps past its reserved
-    /// chunks. Unset: one epoch of `target_ingress_bytes_per_second`.
+    /// chunks, at each epoch block from a genesis E. Unset: one epoch of
+    /// `target_ingress_bytes_per_second`.
     #[serde(default)]
     pub reserve_slots: Option<u64>,
 }
