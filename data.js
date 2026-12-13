@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797011795632,
+  "lastUpdate": 1797189777031,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -26719,6 +26719,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000091,
             "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4f58bd754b8994c3c44e8d7cf09234abaf357116",
+          "message": "feat(consensus): optional fixed Fission genesis difficulty (#1909)\n\n* feat(consensus): optional fixed values for Fission's activation scaling\n\nFission derives three values by scaling when it activates: the difficulty\nat E (winning hashes times old/new recall, or for a genesis E the initial\ndifficulty for the new recall range), the partition-ID floor (the inventory\nat E times old/new partition size), and each ledger's slot reserve (one\nepoch of target ingress). Add optional activation_difficulty,\npartition_ids_at_activation and reserve_slots. When set, each replaces its\nderived value; when unset, behaviour is unchanged.\n\nThis makes an activation at genesis controllable: the genesis difficulty,\npool floor and slot count follow the config, and reserve_slots = 0 keeps\nevery ledger on its epoch-0 slot. With a fixed difficulty the genesis guard\ncompares against that value. Scaling that predates Fission, and the\nper-block cumulative-difficulty credit, are unchanged.\n\n* test(consensus): zero reserve slots give every ledger a partition at a genesis activation\n\n* fix(consensus): bound the fixed Fission values and document the reserve at a genesis activation\n\n* fix(consensus): use the fixed Fission difficulty only at a genesis activation\n\nA fixed difficulty at a later activation block changes its fork-choice\nweight against a sibling that does not activate. Startup refuses the key\nunless genesis is the activation block, and refuses a value equal to the\nlegacy genesis difficulty, which would let a legacy genesis pass the\ncheck. The scaling method is renamed to scaled_activation_difficulty and\nno longer reads the fixed value.\n\n* fix(api): report the fixed reserve_slots in the storage capacity route\n\n* fix(chain): tell the operator to remove activation_difficulty when moving activation after genesis\n\n* fix(consensus): limit every fixed Fission activation value to a genesis activation\n\nStartup refuses activation_difficulty, partition_ids_at_activation and\nreserve_slots when genesis is not the activation block, so an activation\nafter genesis always uses the derived values.\n\n* fix(consensus): require the Fission ingress target only for the derived reserve\n\n* fix(consensus): drop the fixed Fission partition-ID floor\n\nThe floor is one input to max(policy total, floor, minimum_partition_ids),\nso a fixed value can only raise the pool. minimum_partition_ids already\ndoes that. At a genesis activation the policy total is always larger than\nthe derived floor.\n\n* fix(consensus): drop the fixed Fission reserve_slots\n\nThe derived reserve always keeps at least one chunk past the reserved\nchunks, so a ledger that fills its last slot and a ledger that activates\nlater both get a slot. A fixed reserve of 0 lost both. At a genesis\nactivation, an ingress target whose epoch ingress fits one partition gives\nevery ledger one slot with a partition, which is what the fixed value was\nfor. The ingress target is again required, and the capacity API drops\nreserveSlots.\n\n* fix(chain): check the Fission activation in the genesis builders\n\nBoth public genesis builders validate the config and run the startup check\nbefore they return, so build-genesis cannot write a genesis that every node\nthen refuses. The fixed-difficulty check now refuses when it cannot compute\nthe legacy difficulty, instead of passing. The mismatch messages no longer\nassume the genesis was built without Fission.\n\n* docs(fission): split the genesis activation section and give the ingress target rule\n\nExplains how slots are backfilled at a genesis activation, how to choose\nan ingress target that gives every ledger one slot, and that the genesis\ninputs must not change after genesis because the startup checks recompute\nthe genesis difficulty from the config.\n\n* fix(cli): run the Fission activation check in import-genesis\n\nA node refuses a genesis that does not match the Fission activation in\nits config, so import-genesis refuses it too, before it writes the DB.\n\n* test(consensus): run the genesis activation node tests with a fixed difficulty\n\nThe restart and peer-sync tests also run with a fixed activation_difficulty:\nthe startup check passes on a genesis loaded from the DB and on one fetched\nfrom a peer, and the genesis and first child blocks use the fixed value.",
+          "timestamp": "2026-12-13T19:04:29Z",
+          "tree_id": "f08b5405314597bb02d96798ddefb12d0190469f",
+          "url": "https://github.com/Irys-xyz/irys/commit/4f58bd754b8994c3c44e8d7cf09234abaf357116"
+        },
+        "date": 1797189775607,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007858,
+            "range": "± 0.000092",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.078488,
+            "range": "± 0.003568",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.940333,
+            "range": "± 0.006778",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.19837,
+            "range": "± 0.052402",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065658,
+            "range": "± 0.001474",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 662.438913,
+            "range": "± 28.78417",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 853.543674,
+            "range": "± 26.81619",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.092176,
+            "range": "± 0.000833",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 924.843173,
+            "range": "± 2.605877",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1204.313258,
+            "range": "± 5.911499",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026913,
+            "range": "± 0.000749",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.396582,
+            "range": "± 1.245746",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 180.707208,
+            "range": "± 1.235762",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
