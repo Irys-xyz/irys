@@ -1775,6 +1775,7 @@ impl IngressProofReadinessContext {
                 let runtime_handle = tokio::runtime::Handle::current();
                 let generate = move || match prepare_upload_proof_material(
                     &block_tree_read_guard,
+                    &block_index_guard,
                     &db,
                     &config,
                     &storage_modules,
@@ -2162,6 +2163,40 @@ pub(crate) fn store_ingress_proof_with_retry<T>(
     incoming_anchor: H256,
     incoming_anchor_height: Option<u64>,
     anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+    store: impl FnMut(
+        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
+        &BTreeMap<H256, Option<u64>>,
+    ) -> eyre::Result<T>,
+) -> eyre::Result<T> {
+    store_ingress_proof_with_pre_write(
+        db,
+        tx_id,
+        address,
+        incoming_anchor,
+        incoming_anchor_height,
+        anchor_height,
+        || Ok(()),
+        store,
+    )
+}
+
+/// Same retry as [`store_ingress_proof_with_retry`]. `before_write` runs after
+/// the anchor snapshot and before each cache write opens.
+///
+/// A signing caller samples the canonical tip there. The write then checks the
+/// signing floor against that height and does not take the block-tree lock.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pre-write step samples state that the open cache write must not lock"
+)]
+pub(crate) fn store_ingress_proof_with_pre_write<T>(
+    db: &DatabaseProvider,
+    tx_id: H256,
+    address: irys_types::IrysAddress,
+    incoming_anchor: H256,
+    incoming_anchor_height: Option<u64>,
+    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
+    mut before_write: impl FnMut() -> eyre::Result<()>,
     mut store: impl FnMut(
         &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
         &BTreeMap<H256, Option<u64>>,
@@ -2176,6 +2211,7 @@ pub(crate) fn store_ingress_proof_with_retry<T>(
             incoming_anchor_height,
             &anchor_height,
         )?;
+        before_write()?;
         let outcome = db.update_cache_eyre(|tx| {
             // MDBX serializes writers, so a missing anchor was committed after the snapshot.
             let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
@@ -2363,6 +2399,7 @@ fn upload_proof_leaves(
 #[expect(clippy::too_many_arguments)]
 fn prepare_upload_proof_material(
     block_tree: &irys_domain::BlockTreeReadGuard,
+    block_index: &irys_domain::BlockIndexReadGuard,
     db: &DatabaseProvider,
     config: &irys_types::Config,
     storage_modules: &StorageModulesReadGuard,
@@ -2405,6 +2442,8 @@ fn prepare_upload_proof_material(
         chunk_end,
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+    // Index lag makes the anchor unusable. Do not read leaves for that attempt.
+    super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config)?;
     let leaves = upload_proof_leaves(copied_root, || {
         let roots = crate::ingress_proof_coverage::held_ingress_chunk_roots(
             db,
@@ -2517,7 +2556,8 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
             )
             .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
             after_revalidation();
-            // The anchor is selected after this snapshot, index first.
+            // This tip tightens the store floor. The anchor was selected before
+            // the fold, index first.
             Ok((tip_height, module_intervals))
         },
         |tx, module_intervals| {
@@ -2615,6 +2655,21 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         chunk_start < chunk_end && chunk_end <= geometry.chunk_count(cached_data_root.data_size)?,
         "invalid ingress proof range [{chunk_start}, {chunk_end})"
     );
+    // Select the anchor before the leaf fold. Index lag returns here.
+    // The store checks the floor again. The tip can move during the fold.
+    let (new_anchor_height, anchor) = match anchor_hint {
+        Some(hint) => {
+            let height = anchor_height(hint)?
+                .ok_or_else(|| eyre::eyre!("unable to resolve ingress proof anchor {hint}"))?;
+            let live_tip =
+                super::ingress_proofs::live_tip_height(block_tree).map_err(eyre::Report::new)?;
+            super::ingress_proofs::select_migrated_anchor(live_tip, height, hint, config)
+                .map_err(eyre::Report::new)?;
+            (height, hint)
+        }
+        None => super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config)
+            .map_err(eyre::Report::new)?,
+    };
     let ingress_root = if let Some(root) = copied_root {
         root
     } else {
@@ -2640,22 +2695,6 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
     };
     after_fold();
     let (tip_height, signing_snapshot) = signing_snapshot()?;
-    let (new_anchor_height, anchor) = match anchor_hint {
-        Some(hint) => {
-            let height = anchor_height(hint)?
-                .ok_or_else(|| eyre::eyre!("unable to resolve ingress proof anchor {hint}"))?;
-            let live_tip = block_tree.latest_canonical_block_height().ok_or_else(|| {
-                eyre::eyre!(
-                    "block tree has no canonical tip; cannot check the ingress proof anchor"
-                )
-            })?;
-            super::ingress_proofs::select_migrated_anchor(live_tip, height, hint, config)
-                .map_err(eyre::Report::new)?;
-            (height, hint)
-        }
-        None => super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config)
-            .map_err(eyre::Report::new)?,
-    };
     // A tip rise after the snapshot tightens the store floor.
     let minimum_tip = block_tree
         .latest_canonical_block_height()
@@ -2677,20 +2716,31 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         "generated ingress proof {} for data commitment {}",
         &proof.ingress_root, &data_commitment
     );
-    let store_outcome = store_ingress_proof_with_retry(
+    let store_tip_height = std::cell::Cell::new(None);
+    let store_outcome = store_ingress_proof_with_pre_write(
         &db,
         tx_id,
         signer.address(),
         anchor,
         Some(new_anchor_height),
         &anchor_height,
+        || {
+            // Sample the tip before the cache write. The check below is arithmetic.
+            store_tip_height.set(Some(
+                super::ingress_proofs::live_tip_height(block_tree).map_err(eyre::Report::new)?,
+            ));
+            Ok(())
+        },
         |rw_tx, anchor_heights| {
             store_check(rw_tx, &signing_snapshot)?;
-            super::ingress_proofs::reject_if_anchor_too_old_for_live_tip(
-                block_tree,
-                config,
+            let sampled_tip = store_tip_height
+                .get()
+                .expect("signing tip is sampled before the cache write");
+            super::ingress_proofs::select_migrated_anchor(
+                sampled_tip,
                 new_anchor_height,
                 anchor,
+                config,
             )
             .map_err(eyre::Report::new)?;
             irys_database::store_ingress_proof_checked(
@@ -8036,6 +8086,7 @@ mod tests {
         })?;
         let (copied_root, leaves) = prepare_upload_proof_material(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8109,6 +8160,7 @@ mod tests {
         let tx_id = cached.txid_set[0];
         let (copied_root, leaves) = prepare_upload_proof_material(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8198,6 +8250,7 @@ mod tests {
         let tx_id = cached.txid_set[0];
         let (copied_root, leaves) = prepare_upload_proof_material(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8272,6 +8325,7 @@ mod tests {
         let tx_id = cached.txid_set[0];
         let (copied_root, leaves) = prepare_upload_proof_material(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,
@@ -8733,6 +8787,7 @@ mod tests {
         let tx_id = cached.txid_set[0];
         let (copied_root, leaves) = prepare_upload_proof_material(
             &inner.block_tree_read_guard,
+            &inner.block_index_guard,
             &inner.irys_db,
             &inner.config,
             &inner.storage_modules_guard,

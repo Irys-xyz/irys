@@ -1,7 +1,8 @@
 use crate::chunk_ingress_service::ingress_proofs::{
     IngressProofGenerationError, IngressProofGenerationLease, IngressProofGenerationState,
-    gossip_ingress_proof, latest_migrated_anchor, reanchor_and_store_held_ingress_proof,
-    reject_if_anchor_too_old_for_live_tip, reject_if_stored_anchor_misses_live_signing_floor,
+    gossip_ingress_proof, latest_migrated_anchor, live_tip_height,
+    reanchor_and_store_held_ingress_proof, reject_if_stored_anchor_misses_live_signing_floor,
+    select_migrated_anchor,
 };
 use crate::ingress_proof_coverage::{
     assigned_slot_ranges_to_prove, live_submit_module_intervals, live_submit_modules,
@@ -131,6 +132,9 @@ pub struct IngressProofSweepService {
     last_tick: Instant,
     #[cfg(test)]
     build_batch_observer: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    /// Counts `build_range` entries. Tests use it to see which txs the tick reached.
+    #[cfg(test)]
+    build_range_calls: Arc<AtomicU64>,
 }
 
 impl IngressProofSweepService {
@@ -181,6 +185,8 @@ impl IngressProofSweepService {
                 last_tick: Instant::now(),
                 #[cfg(test)]
                 build_batch_observer: None,
+                #[cfg(test)]
+                build_range_calls: Arc::new(AtomicU64::new(0)),
             };
             let mut interval = tokio::time::interval(INGRESS_PROOF_SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -875,6 +881,8 @@ impl IngressProofSweepService {
                 lease: Some(lease),
                 #[cfg(test)]
                 batch_observer: self.build_batch_observer.clone(),
+                #[cfg(test)]
+                build_range_calls: Arc::clone(&self.build_range_calls),
             };
             let build = match self
                 .runtime
@@ -1462,6 +1470,8 @@ struct BuildRequest {
     lease: Option<IngressProofGenerationLease>,
     #[cfg(test)]
     batch_observer: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    #[cfg(test)]
+    build_range_calls: Arc<AtomicU64>,
 }
 
 fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
@@ -1469,12 +1479,27 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
         .lease
         .take()
         .expect("build owns its generation lease");
+    #[cfg(test)]
+    request.build_range_calls.fetch_add(1, Ordering::Relaxed);
     if fresh_covering_proof(&request)? {
         return Ok(BuildResult {
             disposition: BuildDisposition::SkippedFresh,
             body_chunks: 0,
         });
     }
+    // Select the anchor before the leaf fold. Index lag returns here.
+    // The store checks the floor again. The tip can move during the fold.
+    let (anchor_height, anchor) =
+        match latest_migrated_anchor(&request.block_tree, &request.block_index, &request.config) {
+            Ok(anchor) => anchor,
+            Err(IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
+                return Ok(BuildResult {
+                    disposition: BuildDisposition::SkippedAnchorLag,
+                    body_chunks: 0,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
     let geometry = request.config.data_tree_geometry();
     let mut body_chunks = 0_u64;
     let root = if let Some(root) = reusable_ingress_root(&request)? {
@@ -1537,17 +1562,6 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             body_chunks,
         });
     }
-    let (anchor_height, anchor) =
-        match latest_migrated_anchor(&request.block_tree, &request.block_index, &request.config) {
-            Ok(anchor) => anchor,
-            Err(IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
-                return Ok(BuildResult {
-                    disposition: BuildDisposition::SkippedAnchorLag,
-                    body_chunks,
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
     let signer = request.config.irys_signer();
     let proof = generate_ingress_proof_from_root(
         &signer,
@@ -1573,7 +1587,8 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
         .unwrap_or(readiness.tip_height)
         .max(readiness.tip_height);
     let minimum = tip_height.saturating_sub(expiry);
-    let outcome = match crate::chunk_ingress_service::chunks::store_ingress_proof_with_retry(
+    let store_tip_height = std::cell::Cell::new(None);
+    let outcome = match crate::chunk_ingress_service::chunks::store_ingress_proof_with_pre_write(
         &request.db,
         request.tx_id,
         signer.address(),
@@ -1587,14 +1602,17 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
                 true,
             )
         },
+        || {
+            // Sample the tip before the cache write. The check below is arithmetic.
+            store_tip_height.set(Some(live_tip_height(&request.block_tree)?));
+            Ok(())
+        },
         |tx, anchor_heights| {
-            reject_if_anchor_too_old_for_live_tip(
-                &request.block_tree,
-                &request.config,
-                anchor_height,
-                proof.anchor,
-            )
-            .map_err(eyre::Report::new)?;
+            let sampled_tip = store_tip_height
+                .get()
+                .expect("signing tip is sampled before the cache write");
+            select_migrated_anchor(sampled_tip, anchor_height, proof.anchor, &request.config)
+                .map_err(eyre::Report::new)?;
             irys_database::store_ingress_proof_checked(
                 tx,
                 &proof,
@@ -2138,6 +2156,7 @@ mod tests {
                 active_build: None,
                 last_tick: Instant::now(),
                 build_batch_observer: None,
+                build_range_calls: Arc::new(AtomicU64::new(0)),
             };
             Ok(Self {
                 service,
@@ -2314,6 +2333,7 @@ mod tests {
                     chunk_end,
                 ),
                 batch_observer: None,
+                build_range_calls: Arc::clone(&self.service.build_range_calls),
             }
         }
 
@@ -4184,14 +4204,19 @@ mod tests {
             Some((first_commitment, first_tx))
         );
         assert_eq!(
-            builds.load(Ordering::SeqCst),
+            fixture.service.build_range_calls.load(Ordering::SeqCst),
             1,
             "the later tx is not visited"
         );
         assert_eq!(
+            builds.load(Ordering::SeqCst),
+            0,
+            "index lag reads no leaves"
+        );
+        assert_eq!(
             batch_end.load(Ordering::SeqCst),
-            u64::from(first_chunks),
-            "the only build is the first tx"
+            u64::MAX,
+            "index lag reads no leaves"
         );
         assert!(fixture.stored_local_anchors(first_tx)?.is_empty());
         assert!(fixture.stored_local_anchors(second_tx)?.is_empty());
@@ -4200,6 +4225,37 @@ mod tests {
         fixture.service.tick().await;
 
         assert_eq!(fixture.stored_local_anchors(first_tx)?, vec![lagged_anchor]);
+        Ok(())
+    }
+
+    /// Index lag returns before the leaf fold. A later tick must not repeat that fold.
+    #[test]
+    fn build_range_anchor_lag_reads_no_leaves() -> eyre::Result<()> {
+        let fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { SweepFixture::new() })?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        for _ in 0..4 {
+            fixture.push_child(None, 0);
+        }
+        fixture.push_child(Some(cached.txid_set[0]), 2);
+        let batches = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&batches);
+        let mut request = fixture.build_request(commitment, &cached, 0, 2);
+        request.batch_observer = Some(Arc::new(move |_, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let lagged = build_range(request)?;
+
+        assert!(matches!(
+            lagged.disposition,
+            BuildDisposition::SkippedAnchorLag
+        ));
+        assert_eq!(lagged.body_chunks, 0);
+        assert_eq!(batches.load(Ordering::Relaxed), 0);
+        assert!(fixture.stored_local_anchors(cached.txid_set[0])?.is_empty());
         Ok(())
     }
 

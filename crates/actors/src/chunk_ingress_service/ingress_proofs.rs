@@ -1020,6 +1020,10 @@ pub(crate) fn select_migrated_anchor(
 
 /// The tip can move after [`latest_migrated_anchor`] samples it. Refuse a
 /// proof whose anchor is below the live tip's signing floor.
+///
+/// This takes the block-tree read lock. Call it outside a cache write.
+/// Inside a write, check [`select_migrated_anchor`] against a tip height
+/// read before that write opens.
 pub(crate) fn reject_if_anchor_too_old_for_live_tip(
     block_tree_guard: &BlockTreeReadGuard,
     config: &Config,
@@ -1156,15 +1160,15 @@ pub fn generate_and_store_ingress_proof(
         generation_lease,
         || {},
         || {
-            // Placements are not resolved on this path. The anchor is selected
-            // after this snapshot, index first.
+            // Placements are not resolved on this path. This tip tightens the
+            // store floor. The anchor was selected before the fold, index first.
             Ok((live_tip_height(block_tree_guard)?, ()))
         },
         |_, ()| Ok(()),
     )
 }
 
-fn live_tip_height(
+pub(crate) fn live_tip_height(
     block_tree_guard: &BlockTreeReadGuard,
 ) -> Result<u64, IngressProofGenerationError> {
     block_tree_guard
@@ -1329,7 +1333,8 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
     signer
         .sign_ingress_proof(&mut refreshed)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    let outcome = super::chunks::store_ingress_proof_with_retry(
+    let store_tip_height = std::cell::Cell::new(None);
+    let outcome = super::chunks::store_ingress_proof_with_pre_write(
         db,
         refreshed.tx_id,
         signer.address(),
@@ -1338,14 +1343,17 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
         |stored_anchor| {
             crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
         },
+        || {
+            // Sample the tip before the cache write. The check below is arithmetic.
+            store_tip_height.set(Some(live_tip_height(block_tree_guard)?));
+            Ok(())
+        },
         |tx, anchor_heights| {
-            reject_if_anchor_too_old_for_live_tip(
-                block_tree_guard,
-                config,
-                anchor_height,
-                refreshed.anchor,
-            )
-            .map_err(eyre::Report::new)?;
+            let tip_height = store_tip_height
+                .get()
+                .expect("signing tip is sampled before the cache write");
+            select_migrated_anchor(tip_height, anchor_height, refreshed.anchor, config)
+                .map_err(eyre::Report::new)?;
             irys_database::store_ingress_proof_checked(
                 tx,
                 &refreshed,
