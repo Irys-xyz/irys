@@ -996,8 +996,9 @@ where
             return Ok(());
         }
 
-        // Version 2 signs the PoA chunk through `chunk_hash`, so its chunk check is
-        // part of header authenticity. Structural checks
+        // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
+        // `solution_hash`. This cheap check binds the supplied chunk to `chunk_hash`.
+        // Structural checks
         // (`block_header_fields_are_canonical`) and full validation still apply.
         if !block_header.is_signature_and_poa_chunk_valid() {
             warn!(

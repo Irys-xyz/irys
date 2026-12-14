@@ -292,11 +292,11 @@ impl IrysBlockHeader {
     /// Write the signing preimage for this header version.
     ///
     /// Version 1 must keep its original encoding because deployed blocks sign
-    /// the PoA chunk bytes. Version 2 does not put the chunk bytes in the
-    /// preimage; it signs them through `chunk_hash`. So a version 2 header
-    /// stays verifiable after its PoA chunk is pruned, and a receipt does not
-    /// need the chunk. Keep the version 2 rule here because a later version 2
-    /// rule will replace this preimage with a signing commitment.
+    /// the PoA chunk bytes. Version 2 does not put the raw chunk bytes in the
+    /// preimage; `chunk_hash` and `solution_hash` commit to them. So a version
+    /// 2 header stays verifiable after its PoA chunk is pruned, and a receipt
+    /// does not need the chunk. Keep the version 2 rule here because a later
+    /// version 2 rule will replace this preimage with a signing commitment.
     fn encode_signing_preimage(&self, out: &mut dyn bytes::BufMut) {
         let mut inner = Vec::new();
         match self {
@@ -338,10 +338,10 @@ impl IrysBlockHeader {
 
     /// Validate the signature and the PoA chunk carried by a full header.
     ///
-    /// Version 1 signs the chunk bytes directly. Version 2 signs only
-    /// `chunk_hash`, so peer ingress must bind the supplied chunk to that hash.
-    /// Receipt verification can use [`Self::is_signature_valid`] when a version
-    /// 2 header has no chunk.
+    /// Version 1 signs the chunk bytes directly. Version 2 omits the raw chunk
+    /// bytes; `chunk_hash` and `solution_hash` commit to them. This cheap check
+    /// binds the supplied chunk to `chunk_hash`. Receipt verification can use
+    /// [`Self::is_signature_valid`] when a version 2 header has no chunk.
     pub fn is_signature_and_poa_chunk_valid(&self) -> bool {
         if !self.is_signature_valid() {
             return false;
@@ -527,9 +527,9 @@ pub struct IrysBlockHeaderV1 {
     /// `SHA-256` hash of the PoA chunk bytes before encoding.
     ///
     /// A version 1 block signs this hash and the PoA chunk bytes. A version 2
-    /// block signs this hash but does not sign the PoA chunk bytes. Block
-    /// validation must check the chunk against this hash before it uses the
-    /// chunk.
+    /// block omits the raw chunk bytes from its signing preimage, but this hash
+    /// and `solution_hash` commit to them. Block validation must check the chunk
+    /// against this hash before it uses the chunk.
     pub chunk_hash: H256,
 
     // Previous block identifier.
@@ -751,7 +751,8 @@ pub struct PoaData {
     pub partition_chunk_offset: u32,
     pub partition_hash: PartitionHash,
     /// The PoA chunk bytes. A version 1 block signs these bytes. A version 2
-    /// block signs only `IrysBlockHeaderV1::chunk_hash` for these bytes.
+    /// block omits the raw bytes; `IrysBlockHeaderV1::chunk_hash` and
+    /// `IrysBlockHeaderV1::solution_hash` commit to them.
     pub chunk: Option<Base64>,
     pub ledger_id: Option<u32>,
     pub tx_path: Option<Base64>,

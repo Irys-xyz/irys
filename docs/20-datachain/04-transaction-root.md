@@ -142,8 +142,9 @@ Neither path needs a transaction header or checks a transaction signature.
 The block signature covers the RLP signing preimage of the header. The header
 version selects this preimage. A version 1 preimage contains `PoaData.chunk`
 and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
-contains `chunk_hash`, which is `SHA-256(poa.chunk)`. Block validation must
-check that the chunk has this hash before it uses the chunk.
+contains `chunk_hash`, which is `SHA-256(poa.chunk)`, and `solution_hash`, which
+also commits to the full chunk. Block validation must check that the chunk has
+the signed `chunk_hash` before it uses the chunk.
 
 Fission activates this change on each branch. The activation block E uses
 version 1. Each child of E and each later block uses version 2. Validation gets
