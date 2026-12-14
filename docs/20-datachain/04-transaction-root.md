@@ -11,13 +11,13 @@ old and the new format, so existing blocks still validate.
 
 ## Leaf value
 
-The node uses `TX_ROOT_LEAF_TAG = "irys/l1/ledger/tx-entry/v1"`. The L1 name table is in
+The node uses `TX_ROOT_LEAF_TAG = "irys/l1/tx-root/v1/tx-entry"`. The node name table is in
 `crates/data-tree/docs/spec.md` section 3.
 
 For transaction `tx` in ledger `ledger_id`, the leaf value is:
 
 ```text
-tagged_hash("irys/l1/ledger/tx-entry/v1",
+tagged_hash("irys/l1/tx-root/v1/tx-entry",
   be32(ledger_id)
   || tx.id[32]
   || data_tree_root[32]
@@ -35,8 +35,7 @@ the Publish leaf for one transaction are different.
 The leaf identifies the transaction, the inclusion ledger, the data tree, the
 raw data size, and the prefix format. A receipt verifier can use block-header
 data only. The verifier does not need a transaction-header lookup. The
-verifier does not need a transaction-signature check. The gateway bundle root
-uses its own L2 leaf name and byte-size notes.
+verifier does not need a transaction-signature check.
 
 ## Prefix commitment decision
 
@@ -64,6 +63,10 @@ The node makes a noted tree as specified in
 order. Each leaf size is `ceil(data_size / chunk_size)`. The note is the
 cumulative chunk count within the block ledger entry. Zero leaves give a root
 of 32 zero bytes. The count wrapper is not applied.
+
+The tree uses `irys/l1/tx-root/v1/leaf`, `irys/l1/tx-root/v1/node`, and
+`irys/l1/tx-root/v1/count`. The Bundle V2 codec's root in the gateway uses its
+own names, so its proofs do not verify as node `tx_root` proofs.
 
 The noted tree does not accept a zero-size leaf. Structural transaction
 validation rejects `data_size == 0` before the mempool or a block producer can

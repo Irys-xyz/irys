@@ -20,7 +20,27 @@ mod tags;
 mod vectors;
 
 use crate::types::NodeHash;
-use crate::{SubtreeHeight, empty};
+use crate::{NotedTreeDomain, SubtreeHeight, TaggedHashDomain, empty};
+
+#[derive(Debug)]
+pub(super) enum TestNotedDomain {}
+
+impl NotedTreeDomain for TestNotedDomain {
+    fn leaf_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/noted-tree/leaf");
+        &DOMAIN
+    }
+
+    fn node_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/noted-tree/node");
+        &DOMAIN
+    }
+
+    fn count_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/noted-tree/count");
+        &DOMAIN
+    }
+}
 
 fn pattern(byte_length: usize) -> Vec<u8> {
     (0..byte_length)

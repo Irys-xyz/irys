@@ -1940,8 +1940,10 @@ mod tests {
     fn leaf_proof(data_root: H256, value: H256, data_size: u64) -> (H256, Vec<u8>, TxLeafBinding) {
         let binding = test_binding(data_root, value, data_size);
         let tree =
-            irys_types::data_tree::NotedTree::from_leaves(&[(binding.tx_root_leaf().0, data_size)])
-                .expect("positive test size");
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_leaves(
+                &[(binding.tx_root_leaf().0, data_size)],
+            )
+            .expect("positive test size");
         let proof = tree.proof(0).expect("one leaf");
         (H256(irys_types::hash_sha256(&proof)), proof, binding)
     }

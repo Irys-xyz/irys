@@ -14,18 +14,29 @@ pub(crate) const HASH_SIZE: usize = 32;
 /// One SHA-256 digest.
 pub(crate) type Hash = [u8; HASH_SIZE];
 
-const LEAF_TAG: &str = "irys/l1/data-tree/segment-leaf/v1";
-const NODE_TAG: &str = "irys/l1/data-tree/node/v1";
-const SIZE_TAG: &str = "irys/l1/data-tree/size-witness/v1";
-const CHUNK_KEY_TAG: &str = "irys/l1/data-tree/chunk-key/v1";
-const CHUNK_LEAF_TAG: &str = "irys/l1/data-tree/chunk-leaf/v1";
-const NOTED_LEAF_TAG: &str = "irys/l1/noted-tree/leaf/v1";
-const NOTED_NODE_TAG: &str = "irys/l1/noted-tree/node/v1";
-const NOTED_COUNT_TAG: &str = "irys/l1/noted-tree/count-root/v1";
-const COMMITMENT_TAG: &str = "irys/l1/data-tree/commitment/v1";
-const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-tree/segment-leaf/v1";
-const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-tree/chunk-leaf/v1";
-const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-tree/range-witness/v1";
+const LEAF_TAG: &str = "irys/l1/data-root/v1/segment-leaf";
+const NODE_TAG: &str = "irys/l1/data-root/v1/node";
+const SIZE_TAG: &str = "irys/l1/data-commitment/v1/size-witness";
+const CHUNK_KEY_TAG: &str = "irys/l1/chunk-key/v1";
+const CHUNK_LEAF_TAG: &str = "irys/l1/data-root/v1/chunk-leaf";
+const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v1";
+const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
+const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
+const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-root/v1/range-witness";
+
+/// Three caller-selected names for the generic offset-annotated tree (spec §13).
+pub(crate) struct NotedDomain {
+    leaf: &'static str,
+    node: &'static str,
+    count: &'static str,
+}
+
+/// Node `tx_root` domain used by the shared noted-tree vectors.
+pub(crate) const TX_ROOT_DOMAIN: NotedDomain = NotedDomain {
+    leaf: "irys/l1/tx-root/v1/leaf",
+    node: "irys/l1/tx-root/v1/node",
+    count: "irys/l1/tx-root/v1/count",
+};
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
@@ -180,24 +191,24 @@ pub(crate) fn chunk_leaf(chunk_index: u32, chunk_root: &Hash) -> Hash {
 }
 
 /// Noted-leaf tagged hash (spec §13).
-pub(crate) fn noted_leaf(value: &Hash, end: u64) -> Hash {
+pub(crate) fn noted_leaf(domain: &NotedDomain, value: &Hash, end: u64) -> Hash {
     let mut message = Vec::with_capacity(40);
     message.extend_from_slice(value);
     message.extend_from_slice(&end.to_be_bytes());
-    tagged_hash(NOTED_LEAF_TAG, &message)
+    tagged_hash(domain.leaf, &message)
 }
 
 /// Noted-node tagged hash (spec §13).
-pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
+pub(crate) fn noted_node(domain: &NotedDomain, left: &Hash, right: &Hash, pivot: u64) -> Hash {
     let mut message = Vec::with_capacity(72);
     message.extend_from_slice(left);
     message.extend_from_slice(right);
     message.extend_from_slice(&pivot.to_be_bytes());
-    tagged_hash(NOTED_NODE_TAG, &message)
+    tagged_hash(domain.node, &message)
 }
 
 /// Noted-tree root (spec §13). A count of 0 is 32 zero bytes, with no wrapper.
-fn noted_count_root(inner_root: &Hash, leaf_count: usize) -> Hash {
+fn noted_count_root(domain: &NotedDomain, inner_root: &Hash, leaf_count: usize) -> Hash {
     if leaf_count == 0 {
         return [0; HASH_SIZE];
     }
@@ -205,24 +216,28 @@ fn noted_count_root(inner_root: &Hash, leaf_count: usize) -> Hash {
     let mut message = Vec::with_capacity(36);
     message.extend_from_slice(inner_root);
     message.extend_from_slice(&leaf_count.to_be_bytes());
-    tagged_hash(NOTED_COUNT_TAG, &message)
+    tagged_hash(domain.count, &message)
 }
 
 /// Build the noted-tree root from `(value, size)` leaves (spec §13).
-pub(crate) fn noted_root(leaves: &[(Hash, u64)]) -> Hash {
+pub(crate) fn noted_root(domain: &NotedDomain, leaves: &[(Hash, u64)]) -> Hash {
     if leaves.is_empty() {
-        return noted_count_root(&[0; HASH_SIZE], 0);
+        return noted_count_root(domain, &[0; HASH_SIZE], 0);
     }
     let noted = noted_leaves(leaves);
-    noted_count_root(&noted_subtree(&noted), noted.len())
+    noted_count_root(domain, &noted_subtree(domain, &noted), noted.len())
 }
 
 /// Build one leaf-to-root noted proof (spec §13).
-pub(crate) fn noted_proof(leaves: &[(Hash, u64)], leaf_index: usize) -> Vec<u8> {
+pub(crate) fn noted_proof(
+    domain: &NotedDomain,
+    leaves: &[(Hash, u64)],
+    leaf_index: usize,
+) -> Vec<u8> {
     let noted = noted_leaves(leaves);
     assert!(leaf_index < noted.len());
     let mut proof = Vec::new();
-    append_noted_proof(&noted, leaf_index, &mut proof);
+    append_noted_proof(domain, &noted, leaf_index, &mut proof);
     proof
 }
 
@@ -230,13 +245,18 @@ pub(crate) fn noted_proof(leaves: &[(Hash, u64)], leaf_index: usize) -> Vec<u8> 
 ///
 /// The walk is the RFC 9162 inclusion walk. A verifier that skips the note
 /// rules accepts this root. Only the rule check rejects the proof.
-pub(crate) fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Hash {
+pub(crate) fn forged_noted_root(
+    domain: &NotedDomain,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+) -> Hash {
     assert!(leaf_count > 0);
     assert!(leaf_index < leaf_count);
     assert!(proof.len().is_multiple_of(40) && proof.len() >= 40);
     let value = Hash::try_from(&proof[..HASH_SIZE]).expect("leaf value is one hash");
     let end = u64::from_be_bytes(proof[HASH_SIZE..40].try_into().expect("leaf end is u64"));
-    let mut running = noted_leaf(&value, end);
+    let mut running = noted_leaf(domain, &value, end);
     let mut directions = Vec::new();
     noted_directions(leaf_index, leaf_count, &mut directions);
     let steps = proof[40..].chunks_exact(40);
@@ -245,15 +265,16 @@ pub(crate) fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u
         let sibling = Hash::try_from(&step[..HASH_SIZE]).expect("sibling is one hash");
         let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("pivot is u64"));
         running = match direction {
-            NotedDirection::CurrentRight => noted_node(&sibling, &running, pivot),
-            NotedDirection::CurrentLeft => noted_node(&running, &sibling, pivot),
+            NotedDirection::CurrentRight => noted_node(domain, &sibling, &running, pivot),
+            NotedDirection::CurrentLeft => noted_node(domain, &running, &sibling, pivot),
         };
     }
-    noted_count_root(&running, leaf_count)
+    noted_count_root(domain, &running, leaf_count)
 }
 
 /// Check a noted proof with the rules in spec §13.
 pub(crate) fn validate_noted(
+    domain: &NotedDomain,
     root: &Hash,
     leaf_index: usize,
     leaf_count: usize,
@@ -263,7 +284,7 @@ pub(crate) fn validate_noted(
         return Err("LeafCountOutOfRange");
     }
     if leaf_count == 0 {
-        if *root != noted_count_root(&[0; HASH_SIZE], 0) {
+        if *root != noted_count_root(domain, &[0; HASH_SIZE], 0) {
             return Err("RootMismatch");
         }
         return Err("LeafIndexOutOfRange");
@@ -282,7 +303,7 @@ pub(crate) fn validate_noted(
     if end == 0 {
         return Err("InvalidLeafNote");
     }
-    let mut running = noted_leaf(&value, end);
+    let mut running = noted_leaf(domain, &value, end);
     let mut start = None;
     let mut last_right = None;
     let mut last_left = None;
@@ -296,7 +317,7 @@ pub(crate) fn validate_noted(
                 }
                 start.get_or_insert(pivot);
                 last_right = Some(pivot);
-                running = noted_node(&sibling, &running, pivot);
+                running = noted_node(domain, &sibling, &running, pivot);
             }
             NotedDirection::CurrentLeft => {
                 if last_left.map_or(pivot != end, |previous| pivot <= previous) || pivot == u64::MAX
@@ -304,7 +325,7 @@ pub(crate) fn validate_noted(
                     return Err("InvalidLeftPivot");
                 }
                 last_left = Some(pivot);
-                running = noted_node(&running, &sibling, pivot);
+                running = noted_node(domain, &running, &sibling, pivot);
             }
         }
     }
@@ -312,7 +333,7 @@ pub(crate) fn validate_noted(
     if start >= end {
         return Err("InvalidLeafNote");
     }
-    if noted_count_root(&running, leaf_count) != *root {
+    if noted_count_root(domain, &running, leaf_count) != *root {
         return Err("RootMismatch");
     }
     Ok((value, start, end))
@@ -337,19 +358,25 @@ fn noted_leaves(leaves: &[(Hash, u64)]) -> Vec<NotedLeaf> {
         .collect()
 }
 
-fn noted_subtree(leaves: &[NotedLeaf]) -> Hash {
+fn noted_subtree(domain: &NotedDomain, leaves: &[NotedLeaf]) -> Hash {
     if leaves.len() == 1 {
-        return noted_leaf(&leaves[0].value, leaves[0].end);
+        return noted_leaf(domain, &leaves[0].value, leaves[0].end);
     }
     let split = largest_power_of_two_below(leaves.len());
     noted_node(
-        &noted_subtree(&leaves[..split]),
-        &noted_subtree(&leaves[split..]),
+        domain,
+        &noted_subtree(domain, &leaves[..split]),
+        &noted_subtree(domain, &leaves[split..]),
         leaves[split - 1].end,
     )
 }
 
-fn append_noted_proof(leaves: &[NotedLeaf], leaf_index: usize, proof: &mut Vec<u8>) {
+fn append_noted_proof(
+    domain: &NotedDomain,
+    leaves: &[NotedLeaf],
+    leaf_index: usize,
+    proof: &mut Vec<u8>,
+) {
     if leaves.len() == 1 {
         proof.extend_from_slice(&leaves[0].value);
         proof.extend_from_slice(&leaves[0].end.to_be_bytes());
@@ -357,11 +384,11 @@ fn append_noted_proof(leaves: &[NotedLeaf], leaf_index: usize, proof: &mut Vec<u
     }
     let split = largest_power_of_two_below(leaves.len());
     if leaf_index < split {
-        append_noted_proof(&leaves[..split], leaf_index, proof);
-        proof.extend_from_slice(&noted_subtree(&leaves[split..]));
+        append_noted_proof(domain, &leaves[..split], leaf_index, proof);
+        proof.extend_from_slice(&noted_subtree(domain, &leaves[split..]));
     } else {
-        append_noted_proof(&leaves[split..], leaf_index - split, proof);
-        proof.extend_from_slice(&noted_subtree(&leaves[..split]));
+        append_noted_proof(domain, &leaves[split..], leaf_index - split, proof);
+        proof.extend_from_slice(&noted_subtree(domain, &leaves[..split]));
     }
     proof.extend_from_slice(&leaves[split - 1].end.to_be_bytes());
 }

@@ -25,7 +25,7 @@ use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
 use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
 use derive_more::Display;
-use irys_data_tree::{NodeHash, NotedError, NotedTree, validate_noted_path};
+use irys_data_tree::{NodeHash, NotedError, NotedTree, TxRootDomain, validate_noted_path};
 use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
@@ -846,7 +846,12 @@ pub fn verify_tx_root_proof(
     chunk_size: u64,
     block_chunk_offset: u64,
 ) -> Result<std::ops::Range<u64>, TxRootError> {
-    let opened = validate_noted_path(&NodeHash::from(tx_root.0), leaf_index, leaf_count, tx_path)?;
+    let opened = validate_noted_path::<TxRootDomain>(
+        &NodeHash::from(tx_root.0),
+        leaf_index,
+        leaf_count,
+        tx_path,
+    )?;
     let expected_leaf = DataTransactionLedger::tx_root_leaf_fields(
         ledger_id,
         tx_id,
@@ -986,7 +991,7 @@ impl DataTransactionLedger {
         chunk_size: u64,
     ) -> Result<(H256, Vec<TxRootProof>), TxRootError> {
         let leaves = Self::noted_leaves(ledger_id, data_txs, chunk_size)?;
-        let tree = NotedTree::from_leaves(&leaves)?;
+        let tree = NotedTree::<TxRootDomain>::from_leaves(&leaves)?;
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {
@@ -1009,7 +1014,7 @@ impl DataTransactionLedger {
         chunk_size: u64,
     ) -> Result<H256, TxRootError> {
         let leaves = Self::noted_leaves(ledger_id, data_txs, chunk_size)?;
-        let tree = NotedTree::from_leaves(&leaves)?;
+        let tree = NotedTree::<TxRootDomain>::from_leaves(&leaves)?;
         Ok(H256(*tree.root().as_bytes()))
     }
 }
@@ -2196,7 +2201,7 @@ mod tests {
             DataTransactionLedger::merklize_tx_root(0, &txs, TX_ROOT_TEST_CHUNK_SIZE).unwrap();
 
         for (leaf_index, proof) in proofs.into_iter().enumerate() {
-            let opened = irys_data_tree::validate_noted_path(
+            let opened = irys_data_tree::validate_noted_path::<TxRootDomain>(
                 &irys_data_tree::NodeHash::from(tx_root.0),
                 leaf_index,
                 txs.len(),
@@ -2451,7 +2456,7 @@ mod tests {
             })
             .collect();
 
-        let honest = irys_data_tree::validate_noted_path(
+        let honest = irys_data_tree::validate_noted_path::<TxRootDomain>(
             &irys_data_tree::NodeHash::from(root.0),
             1,
             headers.len(),
@@ -2478,7 +2483,7 @@ mod tests {
             second.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE) + 1
         );
         assert!(
-            irys_data_tree::validate_noted_path(
+            irys_data_tree::validate_noted_path::<TxRootDomain>(
                 &irys_data_tree::NodeHash::from(root.0),
                 0,
                 headers.len(),
@@ -2487,7 +2492,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            irys_data_tree::validate_noted_path(
+            irys_data_tree::validate_noted_path::<TxRootDomain>(
                 &irys_data_tree::NodeHash::from(root.0),
                 1,
                 headers.len() - 1,
@@ -2503,8 +2508,13 @@ mod tests {
         assert!(empty_paths.is_empty());
 
         json!({
-            "format": "irys-tx-root-noted-v3",
+            "format": "irys-tx-root-noted-v4",
             "leaf_tag_name": TX_ROOT_LEAF_TAG,
+            "tree_domain_names": {
+                "leaf": irys_data_tree::TreeDomainTag::TxRootLeaf.name(),
+                "node": irys_data_tree::TreeDomainTag::TxRootNode.name(),
+                "count": irys_data_tree::TreeDomainTag::TxRootCount.name(),
+            },
             "chunk_size": TX_ROOT_TEST_CHUNK_SIZE,
             "leaf_vectors": leaf_vectors,
             "empty_ledger": {

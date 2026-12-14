@@ -1,37 +1,39 @@
 use crate::hash::{TX_ROOT_LEAF_TAG, TreeDomainTag};
 
-const TAGS: [TreeDomainTag; 12] = [
-    TreeDomainTag::Leaf,
-    TreeDomainTag::Node,
-    TreeDomainTag::Size,
+const TAGS: [TreeDomainTag; 13] = [
+    TreeDomainTag::DataSegmentLeaf,
+    TreeDomainTag::DataNode,
+    TreeDomainTag::DataChunkLeaf,
+    TreeDomainTag::DataSizeWitness,
+    TreeDomainTag::DataCommitment,
     TreeDomainTag::ChunkKey,
-    TreeDomainTag::ChunkIndex,
-    TreeDomainTag::Commitment,
-    TreeDomainTag::IngressSegment,
-    TreeDomainTag::IngressChunk,
-    TreeDomainTag::IngressRange,
-    TreeDomainTag::NotedLeaf,
-    TreeDomainTag::NotedNode,
-    TreeDomainTag::NotedCount,
+    TreeDomainTag::IngressSegmentLeaf,
+    TreeDomainTag::IngressChunkLeaf,
+    TreeDomainTag::IngressRangeWitness,
+    TreeDomainTag::TxEntry,
+    TreeDomainTag::TxRootLeaf,
+    TreeDomainTag::TxRootNode,
+    TreeDomainTag::TxRootCount,
 ];
 
 /// Spec §3 names are unique and follow the L1 grammar.
 #[test]
 fn domain_names_follow_the_spec_grammar() {
+    assert_eq!(TX_ROOT_LEAF_TAG, TreeDomainTag::TxEntry.name());
     let mut names = TAGS.map(TreeDomainTag::name).to_vec();
-    names.push(TX_ROOT_LEAF_TAG);
     names.sort_unstable();
     assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
     for name in names {
-        assert!(name.starts_with("irys/l1/"));
         let segments = name.split('/').collect::<Vec<_>>();
-        let (version, path) = segments.split_last().expect("a name has a version");
+        assert!(matches!(segments.as_slice(), ["irys", "l1", _, _, ..]));
+        assert!(segments.len() == 4 || segments.len() == 5);
+        let version = segments[3];
         assert!(
             version.strip_prefix('v').is_some_and(
                 |digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
             )
         );
-        assert!(path.iter().all(|segment| {
+        assert!(segments.iter().all(|segment| {
             !segment.is_empty()
                 && segment
                     .bytes()

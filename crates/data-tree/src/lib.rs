@@ -34,9 +34,9 @@ pub use geometry::{
     Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight,
 };
 pub use hash::{
-    TX_ROOT_LEAF_TAG, TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty,
-    ingress_chunk_leaf, ingress_empty, ingress_range_witness, ingress_segment_leaf, leaf, node,
-    size_witness, tx_root_leaf_hash,
+    NotedTreeDomain, TX_ROOT_LEAF_TAG, TaggedHashDomain, TreeDomainTag, TxRootDomain, chunk_key,
+    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_range_witness,
+    ingress_segment_leaf, leaf, node, size_witness, tx_root_leaf_hash,
 };
 pub use ingress::IngressTreeBuilder;
 pub use noted::{NotedPath, NotedTree, validate_noted_path};

@@ -374,7 +374,7 @@ fn size_witness_message_is_eighteen_big_endian_bytes() {
     );
     assert_eq!(
         tree.size_witness().as_bytes(),
-        tagged_hash(TreeDomainTag::Size.name(), &message).as_slice()
+        tagged_hash(TreeDomainTag::DataSizeWitness.name(), &message).as_slice()
     );
 
     // Neither integer is a single-byte value, so a swapped endianness fails.
@@ -389,7 +389,7 @@ fn size_witness_message_is_eighteen_big_endian_bytes() {
     assert_eq!(&message[16..18], &1_u16.to_be_bytes());
     assert_eq!(
         tree.size_witness().as_bytes(),
-        tagged_hash(TreeDomainTag::Size.name(), &message).as_slice()
+        tagged_hash(TreeDomainTag::DataSizeWitness.name(), &message).as_slice()
     );
 }
 

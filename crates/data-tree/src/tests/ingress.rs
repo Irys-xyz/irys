@@ -1631,7 +1631,7 @@ fn wrong_range_size_witness(
     let wrong_size = correct_size + 1;
     let segments = u16::try_from(geometry.segments_per_chunk()).unwrap();
     let mut hasher = Sha256::new();
-    let tag_hash = Sha256::digest(TreeDomainTag::IngressRange.name().as_bytes());
+    let tag_hash = Sha256::digest(TreeDomainTag::IngressRangeWitness.name().as_bytes());
     hasher.update(tag_hash);
     hasher.update(tag_hash);
     hasher.update(commitment.as_bytes());
@@ -1827,7 +1827,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     let ingress_root = builder.finish().unwrap();
     assert_eq!(
         ingress_root.to_string(),
-        "acd56efc912b902477846c8cf9d16c9a358019c5628f728dcbc6b027f64806d1"
+        "1c8ac60ef111d973734602f0e65019a317be02b872e8a8b5520a90f7065753f8"
     );
 
     let ingress_path = ingress_range_witness(
@@ -1875,19 +1875,19 @@ fn ingress_hash_vectors() {
     let cases = [
         (
             Geometry::TESTING,
-            "55281af86561496270c159cf24c2772dbd5c8eb9fe847d612b9f81bb4e254862",
-            "c0920816c642dff5c0e06db9243adbeccd96049a4bd89948266a84d26bd1998a",
-            "a07cb2d4e601a874658973680020097025fce3d00043b50015a45a44af467968",
-            "389e2bc7e4036c9998c3d455d0a1353f125a5e7a82c6602305778ab94f4ad484",
-            "8d495126350218f7c12159460411f00f944d86d78da4f30cbeee8b223cb9c27c",
+            "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74",
+            "fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993",
+            "17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e",
+            "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
+            "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5",
         ),
         (
             Geometry::MAINNET,
-            "538acf5e392c3173db33de376bf2b6682c78154638817ce048239c91429b8e45",
-            "8c606d55407f8cd4f8caa5732fbe5527ed8e33839e4266ced8a5145b89063833",
-            "1093be19cf611004625300422ec5a2e0111d90a9cb1b80598ba2fa4213459049",
-            "ce58b43e8181a89bce25275679598a37522decb1d6de2f0225f4fcee631850b2",
-            "baf51d786a813b5f966365053748ba35498e9a4a8ccf9748a6ad5dc28ccebbc4",
+            "5404c1d83f34d753d3fcda32da28fa388a2caecfd7578a25c3b9c1aca16d768e",
+            "54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd",
+            "8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd",
+            "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
+            "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9",
         ),
     ];
     for (
@@ -1910,11 +1910,11 @@ fn ingress_hash_vectors() {
         super::assert_hex(commitment.as_bytes(), expected_commitment);
         super::assert_hex(
             ingress_segment_leaf(&SIGNER, b"segment").as_bytes(),
-            "8005fc42295ff2160a128d528959da73756a9c13af54ee131dba3e11317e3bf7",
+            "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002",
         );
         super::assert_hex(
             ingress_empty(&SIGNER, SubtreeHeight::new(0).unwrap()).as_bytes(),
-            "3c27024e5f000cdf7ef12ba2f58b501b1ac1b790a01c931f5b1ef0721f18bc89",
+            "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d",
         );
         super::assert_hex(
             ingress_empty(&SIGNER, SubtreeHeight::new(geometry.height()).unwrap()).as_bytes(),

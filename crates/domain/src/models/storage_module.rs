@@ -11640,8 +11640,10 @@ mod tests {
     ) -> (TxLeafBinding, Vec<u8>) {
         let binding = test_binding(data_tree_root, tx_id, data_size);
         let tree =
-            irys_types::data_tree::NotedTree::from_leaves(&[(binding.tx_root_leaf().0, data_size)])
-                .expect("positive test data size");
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_leaves(
+                &[(binding.tx_root_leaf().0, data_size)],
+            )
+            .expect("positive test data size");
         let proof = tree.proof(0).expect("one-leaf proof");
         (binding, proof)
     }

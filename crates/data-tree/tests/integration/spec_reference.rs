@@ -602,13 +602,18 @@ fn reference_matches_noted_tree_vectors() {
                 proofs,
             } => {
                 let leaves = reference_noted_leaves(&leaves);
-                let expected_root = reference::noted_root(&leaves);
+                let expected_root = reference::noted_root(&reference::TX_ROOT_DOMAIN, &leaves);
                 assert_eq!(hex_of(&expected_root), root, "{name}");
                 for vector in proofs {
-                    let proof = reference::noted_proof(&leaves, vector.leaf_index);
+                    let proof = reference::noted_proof(
+                        &reference::TX_ROOT_DOMAIN,
+                        &leaves,
+                        vector.leaf_index,
+                    );
                     assert_eq!(hex_of(&proof), vector.proof, "{name}");
                     assert_eq!(
                         reference::validate_noted(
+                            &reference::TX_ROOT_DOMAIN,
                             &expected_root,
                             vector.leaf_index,
                             leaves.len(),
@@ -630,12 +635,17 @@ fn reference_matches_noted_tree_vectors() {
             } => {
                 let leaves = reference_noted_leaves(&leaves);
                 let proof = hex::decode(proof).expect("proof hex");
-                let honest = reference::noted_root(&leaves);
+                let honest = reference::noted_root(&reference::TX_ROOT_DOMAIN, &leaves);
                 if matches!(
                     name.as_str(),
                     "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
                 ) {
-                    let forged = reference::forged_noted_root(leaf_index, leaf_count, &proof);
+                    let forged = reference::forged_noted_root(
+                        &reference::TX_ROOT_DOMAIN,
+                        leaf_index,
+                        leaf_count,
+                        &proof,
+                    );
                     assert_eq!(hex_of(&forged), root, "{name}");
                     assert_ne!(hex_of(&honest), root, "{name}");
                 } else if name == "nonzero_root_at_zero_count" {
@@ -644,7 +654,13 @@ fn reference_matches_noted_tree_vectors() {
                     assert_eq!(hex_of(&honest), root, "{name}");
                 }
                 assert_eq!(
-                    reference::validate_noted(&hash_of(&root), leaf_index, leaf_count, &proof),
+                    reference::validate_noted(
+                        &reference::TX_ROOT_DOMAIN,
+                        &hash_of(&root),
+                        leaf_index,
+                        leaf_count,
+                        &proof,
+                    ),
                     Err(expected_error.as_str()),
                     "{name}"
                 );
@@ -742,27 +758,27 @@ fn reference_rederives_every_printed_ingress_value() {
     let signer = [0x31; 20];
     assert_eq!(
         hex_of(&reference::ingress_segment_leaf(&signer, b"segment")),
-        "8005fc42295ff2160a128d528959da73756a9c13af54ee131dba3e11317e3bf7"
+        "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002"
     );
     assert_eq!(
         hex_of(&reference::ingress_empty(&signer, 0)),
-        "3c27024e5f000cdf7ef12ba2f58b501b1ac1b790a01c931f5b1ef0721f18bc89"
+        "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d"
     );
 
     let cases = [
         (
             Geometry::new(32, 4).unwrap(),
-            "c0920816c642dff5c0e06db9243adbeccd96049a4bd89948266a84d26bd1998a",
-            "a07cb2d4e601a874658973680020097025fce3d00043b50015a45a44af467968",
-            "389e2bc7e4036c9998c3d455d0a1353f125a5e7a82c6602305778ab94f4ad484",
-            "8d495126350218f7c12159460411f00f944d86d78da4f30cbeee8b223cb9c27c",
+            "fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993",
+            "17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e",
+            "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
+            "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
-            "8c606d55407f8cd4f8caa5732fbe5527ed8e33839e4266ced8a5145b89063833",
-            "1093be19cf611004625300422ec5a2e0111d90a9cb1b80598ba2fa4213459049",
-            "ce58b43e8181a89bce25275679598a37522decb1d6de2f0225f4fcee631850b2",
-            "baf51d786a813b5f966365053748ba35498e9a4a8ccf9748a6ad5dc28ccebbc4",
+            "54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd",
+            "8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd",
+            "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
+            "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9",
         ),
     ];
     for (geometry, expected_empty, expected_chunk, expected_witness, expected_root) in cases {

@@ -16,9 +16,9 @@ use std::process::ExitCode;
 
 use irys_data_tree::{
     DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash,
-    NotedError, NotedTree, SizeError, SubtreeHeight, TreeDomainTag, VerifyError, chunk_key,
-    chunk_leaf, chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node,
-    size_witness, validate_noted_path, verify_chunk, verify_segment, verify_segment_range,
+    NotedError, NotedTree, SizeError, SubtreeHeight, TreeDomainTag, TxRootDomain, VerifyError,
+    chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf,
+    node, size_witness, validate_noted_path, verify_chunk, verify_segment, verify_segment_range,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -194,6 +194,7 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
 
 const NOTED_TREE_DESCRIPTION: &str = concat!(
     "Noted trees and leaf-to-root proofs (spec §10, §13). ",
+    "These cases use the node tx_root leaf, node, and count domains. ",
     "Positive trees have 0, 1, 2, 3, 5, and 8 leaves. ",
     "The empty tree root is 32 zero bytes and has no proof. ",
     "Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. ",
@@ -463,7 +464,8 @@ fn primitive_cases() -> Vec<PrimitiveCase> {
 
 fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let mut cases = Vec::new();
-    let empty = NotedTree::from_leaves(&[]).expect("an empty noted tree has a zero root");
+    let empty =
+        NotedTree::<TxRootDomain>::from_leaves(&[]).expect("an empty noted tree has a zero root");
     assert_eq!(empty.root().as_bytes(), &[0; HASH_SIZE]);
     cases.push(NotedTreeCase::Positive {
         name: "0_leaves".to_string(),
@@ -475,7 +477,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         let leaves = noted_leaves(leaf_count);
         let input: Vec<([u8; HASH_SIZE], u64)> =
             leaves.iter().map(|leaf| (leaf.value, leaf.size)).collect();
-        let tree = NotedTree::from_leaves(&input).expect("vector leaves are valid");
+        let tree = NotedTree::<TxRootDomain>::from_leaves(&input).expect("vector leaves are valid");
         let mut indexes = vec![0, leaf_count / 2, leaf_count - 1];
         indexes.sort_unstable();
         indexes.dedup();
@@ -512,7 +514,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     let leaves = noted_leaves(8);
     let input: Vec<([u8; HASH_SIZE], u64)> =
         leaves.iter().map(|leaf| (leaf.value, leaf.size)).collect();
-    let tree = NotedTree::from_leaves(&input).expect("vector leaves are valid");
+    let tree = NotedTree::<TxRootDomain>::from_leaves(&input).expect("vector leaves are valid");
     let root = tree.root();
     let valid = tree.proof(0).unwrap();
     push_noted_negative(
@@ -539,7 +541,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
         .iter()
         .map(|leaf| (leaf.value, leaf.size))
         .collect();
-    let three_tree = NotedTree::from_leaves(&three_input).unwrap();
+    let three_tree = NotedTree::<TxRootDomain>::from_leaves(&three_input).unwrap();
     push_noted_negative(
         &mut cases,
         "wrong_leaf_count_same_shape",
@@ -552,7 +554,7 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
 
     let one_leaf = noted_leaves(1);
     let one_input = [(one_leaf[0].value, one_leaf[0].size)];
-    let one_tree = NotedTree::from_leaves(&one_input).unwrap();
+    let one_tree = NotedTree::<TxRootDomain>::from_leaves(&one_input).unwrap();
     let mut bad_leaf_note = one_tree.proof(0).unwrap();
     set_noted_note(&mut bad_leaf_note, 0, 0);
     let forged_leaf_root = forged_noted_root(0, 1, &bad_leaf_note);
@@ -659,7 +661,7 @@ fn push_noted_negative(
     leaf_count: usize,
     proof: Vec<u8>,
 ) {
-    let error = validate_noted_path(&root, leaf_index, leaf_count, &proof)
+    let error = validate_noted_path::<TxRootDomain>(&root, leaf_index, leaf_count, &proof)
         .expect_err("a negative vector must fail");
     cases.push(NotedTreeCase::Negative {
         name,
@@ -726,7 +728,7 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     let (value, end) = proof[..40].split_at(HASH_SIZE);
     let value: [u8; HASH_SIZE] = value.try_into().expect("the leaf value is one hash");
     let end = u64::from_be_bytes(end.try_into().expect("the leaf note is u64"));
-    let mut inner = tagged_digest(TreeDomainTag::NotedLeaf, &[&value, &end.to_be_bytes()]);
+    let mut inner = tagged_digest(TreeDomainTag::TxRootLeaf, &[&value, &end.to_be_bytes()]);
     assert!(
         proof[40..].len().is_multiple_of(40),
         "a forged proof is whole steps"
@@ -743,11 +745,11 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
         let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("a pivot is u64"));
         inner = match side {
             ForgedSiblingSide::Left => tagged_digest(
-                TreeDomainTag::NotedNode,
+                TreeDomainTag::TxRootNode,
                 &[sibling.as_bytes(), inner.as_bytes(), &pivot.to_be_bytes()],
             ),
             ForgedSiblingSide::Right => tagged_digest(
-                TreeDomainTag::NotedNode,
+                TreeDomainTag::TxRootNode,
                 &[inner.as_bytes(), sibling.as_bytes(), &pivot.to_be_bytes()],
             ),
         };
@@ -755,7 +757,7 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     assert!(steps.next().is_none(), "the path has no step left");
     let count = u32::try_from(leaf_count).expect("a forged vector count fits u32");
     tagged_digest(
-        TreeDomainTag::NotedCount,
+        TreeDomainTag::TxRootCount,
         &[inner.as_bytes(), &count.to_be_bytes()],
     )
 }

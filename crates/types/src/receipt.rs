@@ -245,7 +245,7 @@ mod tests {
         ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
         irys::IrysSigner,
     };
-    use irys_data_tree::{DataTree, NotedTree};
+    use irys_data_tree::{DataTree, NotedTree, TxRootDomain};
 
     struct Fixture {
         receipt: TxReceipt,
@@ -475,7 +475,7 @@ mod tests {
                     .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size()),
             ),
         ];
-        let noted = NotedTree::from_leaves(&leaves).unwrap();
+        let noted = NotedTree::<TxRootDomain>::from_leaves(&leaves).unwrap();
         let mut header = fixture.header.clone();
         header.data_ledgers[0].tx_root = H256(*noted.root().as_bytes());
         resign(&fixture, &mut header);

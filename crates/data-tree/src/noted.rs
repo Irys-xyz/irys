@@ -4,7 +4,11 @@
 //! the leaf value and proves its half-open range. The caller defines the unit.
 
 use crate::error::NotedError;
-use crate::hash::{checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node};
+use std::marker::PhantomData;
+
+use crate::hash::{
+    NotedTreeDomain, checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node,
+};
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
 
@@ -14,9 +18,10 @@ const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 /// A built noted tree. Its root binds the inner root and the leaf count.
 /// An empty tree has no inner node. Its root is 32 zero bytes.
 #[derive(Debug)]
-pub struct NotedTree {
+pub struct NotedTree<D: NotedTreeDomain> {
     inner: Option<TreeNode>,
     count_root: NodeHash,
+    domain: PhantomData<D>,
 }
 
 /// The leaf and half-open range opened by a noted proof.
@@ -49,7 +54,7 @@ enum TreeNodeKind {
     },
 }
 
-impl NotedTree {
+impl<D: NotedTreeDomain> NotedTree<D> {
     /// Build a tree from `(value, size)` leaves in order.
     ///
     /// An empty list has a root of 32 zero bytes. The count wrapper is not
@@ -60,7 +65,8 @@ impl NotedTree {
         if leaves.is_empty() {
             return Ok(Self {
                 inner: None,
-                count_root: noted_count_root(&NodeHash::from([0; HASH_SIZE]), 0)?,
+                count_root: noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0)?,
+                domain: PhantomData,
             });
         }
         checked_noted_leaf_count(leaves.len())?;
@@ -74,20 +80,21 @@ impl NotedTree {
                 .checked_add(*size)
                 .ok_or(NotedError::OffsetOverflow { leaf_index })?;
             nodes.push(TreeNode {
-                hash: noted_leaf(value, end),
+                hash: noted_leaf::<D>(value, end),
                 end,
                 leaf_count: 1,
                 kind: TreeNodeKind::Leaf { value: *value },
             });
         }
         while nodes.len() > 1 {
-            nodes = build_layer(nodes);
+            nodes = build_layer::<D>(nodes);
         }
         let inner = nodes.pop().expect("the input has at least one leaf");
-        let count_root = noted_count_root(&inner.hash, inner.leaf_count)?;
+        let count_root = noted_count_root::<D>(&inner.hash, inner.leaf_count)?;
         Ok(Self {
             inner: Some(inner),
             count_root,
+            domain: PhantomData,
         })
     }
 
@@ -135,14 +142,14 @@ impl NotedTree {
 ///
 /// Directions come only from `leaf_index` and `leaf_count`. Pivots are checked
 /// as range notes. They never select a direction.
-pub fn validate_noted_path(
+pub fn validate_noted_path<D: NotedTreeDomain>(
     root: &NodeHash,
     leaf_index: usize,
     leaf_count: usize,
     proof: &[u8],
 ) -> Result<NotedPath, NotedError> {
     if leaf_count == 0 {
-        let empty_root = noted_count_root(&NodeHash::from([0; HASH_SIZE]), 0)?;
+        let empty_root = noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0)?;
         if *root != empty_root {
             return Err(NotedError::RootMismatch);
         }
@@ -173,7 +180,7 @@ pub fn validate_noted_path(
     if end == 0 {
         return Err(NotedError::InvalidLeafNote);
     }
-    let mut running_hash = noted_leaf(&value, end);
+    let mut running_hash = noted_leaf::<D>(&value, end);
     let mut start = None;
     let mut previous_right_pivot = None;
     let mut previous_left_pivot = None;
@@ -188,7 +195,7 @@ pub fn validate_noted_path(
                 }
                 start.get_or_insert(pivot);
                 previous_right_pivot = Some(pivot);
-                running_hash = noted_node(&sibling, &running_hash, pivot);
+                running_hash = noted_node::<D>(&sibling, &running_hash, pivot);
             }
             SiblingSide::Right => {
                 let valid = match previous_left_pivot {
@@ -199,7 +206,7 @@ pub fn validate_noted_path(
                     return Err(NotedError::InvalidLeftPivot);
                 }
                 previous_left_pivot = Some(pivot);
-                running_hash = noted_node(&running_hash, &sibling, pivot);
+                running_hash = noted_node::<D>(&running_hash, &sibling, pivot);
             }
         }
     }
@@ -208,18 +215,18 @@ pub fn validate_noted_path(
     if start >= end {
         return Err(NotedError::InvalidLeafNote);
     }
-    if noted_count_root(&running_hash, leaf_count)? != *root {
+    if noted_count_root::<D>(&running_hash, leaf_count)? != *root {
         return Err(NotedError::RootMismatch);
     }
     Ok(NotedPath { value, start, end })
 }
 
-fn build_layer(nodes: Vec<TreeNode>) -> Vec<TreeNode> {
+fn build_layer<D: NotedTreeDomain>(nodes: Vec<TreeNode>) -> Vec<TreeNode> {
     let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
     let mut nodes = nodes.into_iter();
     while let Some(left) = nodes.next() {
         if let Some(right) = nodes.next() {
-            next.push(branch(left, right));
+            next.push(branch::<D>(left, right));
         } else {
             next.push(left);
         }
@@ -227,8 +234,8 @@ fn build_layer(nodes: Vec<TreeNode>) -> Vec<TreeNode> {
     next
 }
 
-fn branch(left: TreeNode, right: TreeNode) -> TreeNode {
-    let hash = noted_node(&left.hash, &right.hash, left.end);
+fn branch<D: NotedTreeDomain>(left: TreeNode, right: TreeNode) -> TreeNode {
+    let hash = noted_node::<D>(&left.hash, &right.hash, left.end);
     let end = right.end;
     let leaf_count = left
         .leaf_count

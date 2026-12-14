@@ -11,9 +11,9 @@
       "signer": "3131313131313131313131313131313131313131",
       "chunk_start": 0,
       "chunk_end": 2,
-      "data_commitment": "55281af86561496270c159cf24c2772dbd5c8eb9fe847d612b9f81bb4e254862",
-      "range_witness": "389e2bc7e4036c9998c3d455d0a1353f125a5e7a82c6602305778ab94f4ad484",
-      "ingress_root": "8d495126350218f7c12159460411f00f944d86d78da4f30cbeee8b223cb9c27c"
+      "data_commitment": "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74",
+      "range_witness": "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
+      "ingress_root": "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5"
     },
     {
       "geometry": {
@@ -25,9 +25,9 @@
       "signer": "3131313131313131313131313131313131313131",
       "chunk_start": 0,
       "chunk_end": 2,
-      "data_commitment": "538acf5e392c3173db33de376bf2b6682c78154638817ce048239c91429b8e45",
-      "range_witness": "ce58b43e8181a89bce25275679598a37522decb1d6de2f0225f4fcee631850b2",
-      "ingress_root": "baf51d786a813b5f966365053748ba35498e9a4a8ccf9748a6ad5dc28ccebbc4"
+      "data_commitment": "5404c1d83f34d753d3fcda32da28fa388a2caecfd7578a25c3b9c1aca16d768e",
+      "range_witness": "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
+      "ingress_root": "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9"
     }
   ]
 }

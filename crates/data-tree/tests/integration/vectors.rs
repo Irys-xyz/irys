@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
     MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedPath, NotedTree, SizeError, SubtreeHeight,
-    VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
+    TxRootDomain, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
     ingress_range_witness, leaf, node, size_witness, validate_noted_path, verify_chunk,
     verify_segment, verify_segment_range,
 };
@@ -271,7 +271,7 @@ fn shared_vectors_match_the_crate_and_spec() {
 fn check_noted(file: &VectorFile<NotedTreeCase>) {
     assert_eq!(
         file.description,
-        "Noted trees and leaf-to-root proofs (spec §10, §13). Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
+        "Noted trees and leaf-to-root proofs (spec §10, §13). These cases use the node tx_root leaf, node, and count domains. Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
     );
     for case in &file.cases {
         match case {
@@ -282,7 +282,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 proofs,
             } => {
                 let leaves = decode_noted_leaves(leaves);
-                let tree = NotedTree::from_leaves(&leaves).unwrap();
+                let tree = NotedTree::<TxRootDomain>::from_leaves(&leaves).unwrap();
                 assert_eq!(tree.leaf_count(), leaves.len(), "{name}");
                 assert_eq!(hex_of(tree.root()), *root, "{name}");
                 for vector in proofs {
@@ -294,7 +294,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                         vector.leaf_index
                     );
                     assert_eq!(
-                        validate_noted_path(
+                        validate_noted_path::<TxRootDomain>(
                             &NodeHash::from(decode_hash(root)),
                             vector.leaf_index,
                             leaves.len(),
@@ -319,7 +319,8 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 proof,
                 expected_error,
             } => {
-                let tree = NotedTree::from_leaves(&decode_noted_leaves(leaves)).unwrap();
+                let tree =
+                    NotedTree::<TxRootDomain>::from_leaves(&decode_noted_leaves(leaves)).unwrap();
                 // Note-rule cases store the count root of the mutated proof.
                 // A non-zero root at count 0 is not the empty-tree root.
                 let root_is_not_the_leaf_root = matches!(
@@ -334,7 +335,7 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 } else {
                     assert_eq!(hex_of(tree.root()), *root, "{name}");
                 }
-                let result = validate_noted_path(
+                let result = validate_noted_path::<TxRootDomain>(
                     &NodeHash::from(decode_hash(root)),
                     *leaf_index,
                     *leaf_count,
@@ -535,43 +536,43 @@ fn assert_printed_spec(
     assert_leaf(
         primitives,
         0,
-        "993f4b5da07a2c92f4bc8367529a877cb9326537e39e9c8b4af2448c1ed5c525",
+        "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1",
     );
     assert_empty(
         primitives,
         6,
-        "73a4c820d226eb7ba880092f07db16413bf712277fb4a2912e1a971f77912420",
+        "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a",
     );
     // SPC 128 and SPC 256: heights 7 and 8, the top of the empty table (spec §2, §10).
     assert_empty(
         primitives,
         MAX_SUBTREE_HEIGHT - 1,
-        "0f2b91a699dfbc4ca7f321c4be9d5479e5f71f93973ffa3b6e91b05b3446fef3",
+        "e64e2682e889544cf327b3d8cf1861a2f7204fd2ca8829cf7a2382fe0559d048",
     );
     assert_empty(
         primitives,
         MAX_SUBTREE_HEIGHT,
-        "4fdc01612fe34427ff16d7af16df88653d95c035a4c2b5b07bfcc95736e37527",
+        "c53e90f377a617dfc5715ba59b8bd441a876110d032b8537e4ef7de2729d12bd",
     );
     assert_size_witness(
         primitives,
         1,
-        "838d60c2990bc405a1a7c4d2a72ffc1ea83eb6585ea1bc976f987bce8a879b41",
+        "231682c979289dea598a0c7c5ebd11c8f142fc755b3761e5445457df42e45942",
     );
     assert_size_witness(
         primitives,
         4_096,
-        "772cfead6f507f6fac68035777dd22c23580b6d5192e5b67866e0b7314b5c498",
+        "648b7aac2b945ae869dff64c43277b2a3efd5f01713c4e60acb886fb8972085f",
     );
     assert_size_witness(
         primitives,
         262_144,
-        "41fa71b87a89e1925a9cd94f5cfd1a1613040f9637b982031248387312cea3df",
+        "8530188c4fca84019466ce8d7807bb40dfdde4ada6d62e1a554607eef3c57e3d",
     );
     assert_size_witness(
         primitives,
         917_504,
-        "c874dad0dd1787df54e46fcf6a2ccb071423ec9a73c66f8e00222f30dffa5df5",
+        "7a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
     );
     assert_spec_roots(roots_testing, TESTING_ROOT_ROWS);
     assert_spec_roots(roots_mainnet, MAINNET_ROOT_ROWS);
@@ -590,11 +591,11 @@ fn assert_spec_chunk_leaves(
     for (data_size, chunk_leaf_hex) in [
         (
             1,
-            "0de55007d6c119a5402f26b3c0f521e41f44fb9a1f6a9bfec05c4d72d675321c",
+            "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
         ),
         (
             32,
-            "4944b6f714b414c3b5683fb542cb91a9036648f7774117b68a04a498a8df6e57",
+            "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
         ),
     ] {
         let case = find_root(roots_testing, MOD251, data_size);
@@ -608,8 +609,8 @@ fn assert_spec_chunk_leaves(
             "spec §10 n = {data_size}"
         );
     }
-    let printed_root = "ae5a138e2da804cdf0c0ef05c5527e6e5c32374b8bb7d0d6b8bf3a15831e17c6";
-    let printed_leaf = "f94c26e2f994ef8b03483866adb7f946103f3ce7c00284ac29f1c887b4682e80";
+    let printed_root = "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2";
+    let printed_leaf = "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742";
     let case = find_root(roots_testing, MOD251, 112);
     assert_eq!(case.chunk_roots[3], printed_root, "spec §10 n = 112 R_3");
     assert_eq!(case.chunk_leaves[3], printed_leaf, "spec §10 n = 112 L_3");
@@ -628,44 +629,44 @@ const TESTING_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
     (
         1,
         1,
-        "0de55007d6c119a5402f26b3c0f521e41f44fb9a1f6a9bfec05c4d72d675321c",
-        "bb00ff7fd5ff6e407481b2528afb1e1a17083f87966e7a744dcd346cb267bdf8",
+        "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
+        "8084dc38e4a1c9f35b41f4d7fc158db71085e1c4086ae1b5b6b1802850f7a5ce",
     ),
     (
         8,
         1,
-        "0ad007294c12773b59e0dd5b48e5da92e2300348a8146297e327050eaf753fe1",
-        "f570242b57e6fe8deb0a95607ea8b98bf7160159c58221814551c268bbfaaaa2",
+        "7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c",
+        "2903d1bf3aa938b1edd54138f7443a8ede121ebaeec8ae2b1eb8e7aec5e7027f",
     ),
     (
         9,
         1,
-        "ec2490a02516506a1fc54d04aae8e3e8483745bfc0030e66b3e791b87ba5f28b",
-        "b2beb799c5a73d9cdfa418e18737238d8438a02297e0fa889a509d08f2825241",
+        "64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e",
+        "f2c61bcf0914cfacac5059929d9ee85b30a933bd02291f130a9fd27f87f16b8b",
     ),
     (
         32,
         1,
-        "4944b6f714b414c3b5683fb542cb91a9036648f7774117b68a04a498a8df6e57",
-        "be72b2dae6847f43eef85b0b5c21da537566d946e607304638f5fa9daf1d3005",
+        "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
+        "22bb2ab489fc1ea466f1122832ac23537d4704200616e68207e0f18ff58e2ffa",
     ),
     (
         33,
         2,
-        "4d4b0af1b97d172eda767a1bb5a801929ef074fda04ddb7b5d2dfe822cfdbc01",
-        "55281af86561496270c159cf24c2772dbd5c8eb9fe847d612b9f81bb4e254862",
+        "92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d",
+        "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74",
     ),
     (
         112,
         4,
-        "20957d8778cd7bd85a299f8e870280f5fc079a113f408aae81ac8603a0ec9849",
-        "406c4999fc7c707374303772c2e3d7fcedc660769550a8271a8ddec2f7d57545",
+        "fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b",
+        "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e",
     ),
     (
         157,
         5,
-        "dc374330fbf01a8f1a7e5dcbe701e17f5bfbeb8a6c0a9bdf4d3f6d73a80a78fa",
-        "4c59468ffe09ecd2a13eb5865d958d965f7b8fe818cceac9e2f97358b25f122e",
+        "5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
+        "b5af0d58668e0e2dcbdefb6363b0cf4e5610e2553475b2acd837f50def867bb0",
     ),
 ];
 
@@ -674,56 +675,56 @@ const MAINNET_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
     (
         1,
         1,
-        "1d4e939cef88a58e6784740a2b60534fc54440c21b9e87553b1059fabbd01f08",
-        "e8c8925e9cbbc2f88560e669becf1a474b2af313680707c6ea67454913c08fc4",
+        "7232f1b5d5fa7d49cc2ea4ebf5399bc9f4ca5282d5127295dcc9b40d309e700b",
+        "81541bf20dc6e3b8a1c2b0725cd21b7588ceeaa2154685e1117022a7015176ad",
     ),
     (
         4_095,
         1,
-        "face5a5d247cf875853dca0462f91b4f078115054aab23b18cb007b0a562602f",
-        "4c00229430fd5f06244b6b6458298b7270d33c1251657d008ac9281e438a803c",
+        "ed96c8f7d57d511c8e617b3de0398fc27ee58d7123cefc8029f0a1ac44127328",
+        "d5f29dd210e6f91d0c3a4511c8a4dde7f6e6d6480bd5505254177884b99e3c78",
     ),
     (
         4_096,
         1,
-        "ee94ce5917874795ae68edab4704bec81796b3bcca5fd7603d5e1b4c18c4527f",
-        "d68acb6e3e527684b4455b014992ccc141920558699a6f31c6586cf2e57b0fa8",
+        "348af6752f79447afc7328d6a3f7c16a5a1117bfac1a45f4eba2ccd346d4a1b8",
+        "723427b865512433a4bc8162d996312544fae1f65d9c614857af8f3fcb5c3e74",
     ),
     (
         4_097,
         1,
-        "0a241200390196a7dfd8519d2373244b912b6b0d101a71e5de6586be304c68ce",
-        "675ab966ce9eb254d324ccc48d1b51d50a30bcb978bdbc95ff3dbb2dd0d5cfb4",
+        "ced9b1beb0e51841ad80ab8bc7d2e494655d4bb0f8443b0249d886c095f2caf0",
+        "a77116564062c2c9e13f2b86d0003bdd6c7f76d38b721ea2a04fba2885a263f6",
     ),
     (
         262_143,
         1,
-        "5f76f756142dc944aca680e3ce2ee2a51887d13827b031192e0d39bde0ff23ee",
-        "35e4bf9d84b01d5ad6efc2e51e28a228ebf8775e6fb9d34d64b9f5a1f288b648",
+        "c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22",
+        "b5b23f6f4f4936d52eb9afb7ec4ccaa1fbbcd6b304c0ad3c1ff6c2ac459cb6dd",
     ),
     (
         262_144,
         1,
-        "a49acc1b088b30fea3f630b1eda2d7215255f1a06d939d8d951af5826eb66a9b",
-        "017804a8e92070cd83df33ce7919a34b91cbbcec12b7eeb3c4c2058f26f9cdbe",
+        "d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef",
+        "fc43bac97ab5391b170c3c4fe73ccb90d4e56f00aad267a7901ccf7715828fc0",
     ),
     (
         262_145,
         2,
-        "a68b66cc6e77c10b121e1587e380b0599dee4fa363cca84403b624022840506b",
-        "538acf5e392c3173db33de376bf2b6682c78154638817ce048239c91429b8e45",
+        "9129ad6cb023e604714a761d3a3a768cfec298e546f2adbd104dfd4eb561da0b",
+        "5404c1d83f34d753d3fcda32da28fa388a2caecfd7578a25c3b9c1aca16d768e",
     ),
     (
         917_504,
         4,
-        "619e96db526521ee199ab31b591a72a178b8e9a1fcf747f04fac1578bc1d3602",
-        "97a14cdb46e962f98cf81b46e1584490b745a37b32f7e9cffe05483a5d353937",
+        "bae320586048e4ae1bae0348fd6a584e81592fbf7c511a6dead603c12ed0e5b6",
+        "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
     ),
     (
         1_310_720,
         5,
-        "61096b46eac207bbe81f35d33fd6749286de037fc4176be08b8e9592a296e9cb",
-        "3192dc5e007b44c8876bbd255dde79e8edb6e7f6992e48232046c8a1650e9ba5",
+        "ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c",
+        "a6edaea056aab9c6875cebfe4d5b7d810cbc8e3d75cbd60790e890097666c756",
     ),
 ];
 
@@ -755,8 +756,8 @@ fn assert_spec_chunk_proof(file: &VectorFile<ChunkProofCase>) {
         .expect("spec §10 chunk proof");
     // spec §10: the generator printed the siblings. The last hash is the witness.
     let siblings = concat!(
-        "f94c26e2f994ef8b03483866adb7f946103f3ce7c00284ac29f1c887b4682e80",
-        "df831794086a670818d206682a94e56835631bbe8588494192e02f490fd7fd7a",
+        "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742",
+        "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
     );
     assert!(
         case.proof.starts_with(siblings),
@@ -774,7 +775,7 @@ fn assert_spec_chunk_proof(file: &VectorFile<ChunkProofCase>) {
     );
     assert_eq!(
         case.data_commitment,
-        "406c4999fc7c707374303772c2e3d7fcedc660769550a8271a8ddec2f7d57545"
+        "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e"
     );
 }
 
@@ -791,10 +792,10 @@ fn assert_spec_segment_proof(file: &VectorFile<SegmentProofCase>) {
         .expect("spec §10 segment proof");
     // spec §10: the generator printed the siblings. The last hash is the witness.
     let siblings = concat!(
-        "2cb17d3039897ea465d62fd1987ea3b15f81088ae0d456025894673d215de9f2",
-        "ebeefd574ff89ed3ab64b9331dc755dc0cd3c5a8672225436ea3b29a79a7246c",
-        "93f2177c5f08bd1dcf64ec59a6a8681d621e44c504266ad96eb2a2562062ec43",
-        "df831794086a670818d206682a94e56835631bbe8588494192e02f490fd7fd7a",
+        "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
+        "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
+        "9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972",
+        "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
     );
     assert!(
         case.proof.starts_with(siblings),
@@ -830,11 +831,11 @@ fn assert_spec_chunk_key(file: &VectorFile<PrimitiveCase>) {
     assert_eq!(*chunk_index, 3);
     assert_eq!(
         *commitment,
-        "406c4999fc7c707374303772c2e3d7fcedc660769550a8271a8ddec2f7d57545"
+        "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e"
     );
     assert_eq!(
         *hash,
-        "61725952d9725da546688ff0b03f5029aa1773f7d4aae805886099fd4defa4ce"
+        "0dab2c62a5c557c9b7705d1571b2501b8253dbe6ec0e131d48aee55ad684b5b8"
     );
 }
 

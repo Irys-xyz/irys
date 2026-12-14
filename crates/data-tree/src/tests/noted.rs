@@ -5,10 +5,42 @@ use proptest::prelude::*;
 use sha2::{Digest as _, Sha256};
 
 use crate::error::NotedError;
-use crate::hash::{TreeDomainTag, noted_count_root, noted_leaf, noted_node};
-use crate::noted::{NotedPath, NotedTree, validate_noted_path};
+use crate::hash::{NotedTreeDomain, TaggedHashDomain, noted_count_root, noted_leaf, noted_node};
+use crate::noted::{NotedPath, NotedTree};
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
+
+use super::TestNotedDomain;
+
+type TestNotedTree = NotedTree<TestNotedDomain>;
+
+enum OtherNotedDomain {}
+
+impl NotedTreeDomain for OtherNotedDomain {
+    fn leaf_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other-tree/leaf");
+        &DOMAIN
+    }
+
+    fn node_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other-tree/node");
+        &DOMAIN
+    }
+
+    fn count_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other-tree/count");
+        &DOMAIN
+    }
+}
+
+fn validate_noted_path(
+    root: &NodeHash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+) -> Result<NotedPath, NotedError> {
+    crate::noted::validate_noted_path::<TestNotedDomain>(root, leaf_index, leaf_count, proof)
+}
 
 fn leaves(sizes: &[u64]) -> Vec<([u8; HASH_SIZE], u64)> {
     sizes
@@ -32,7 +64,7 @@ fn every_leaf_returns_its_exact_range() {
             .map(|leaf_index| u64::try_from(leaf_index % 7 + 1).expect("small size fits"))
             .collect();
         let leaves = leaves(&sizes);
-        let tree = NotedTree::from_leaves(&leaves).unwrap();
+        let tree = TestNotedTree::from_leaves(&leaves).unwrap();
         let mut start = 0_u64;
         for (leaf_index, ((value, size), proof)) in leaves
             .iter()
@@ -54,19 +86,30 @@ fn every_leaf_returns_its_exact_range() {
 }
 
 #[test]
+fn proof_does_not_verify_under_another_domain() {
+    let leaves = leaves(&[1, 2, 3]);
+    let tree = TestNotedTree::from_leaves(&leaves).unwrap();
+    let proof = tree.proof(1).unwrap();
+    assert_eq!(
+        crate::noted::validate_noted_path::<OtherNotedDomain>(&tree.root(), 1, 3, &proof),
+        Err(NotedError::RootMismatch)
+    );
+}
+
+#[test]
 fn empty_noted_tree_root_is_32_zero_bytes() {
     assert_eq!(
-        NotedTree::from_leaves(&[]).map(|tree| (tree.leaf_count(), *tree.root().as_bytes())),
+        TestNotedTree::from_leaves(&[]).map(|tree| (tree.leaf_count(), *tree.root().as_bytes())),
         Ok((0, [0; HASH_SIZE]))
     );
-    let tree = NotedTree::from_leaves(&[]).unwrap();
+    let tree = TestNotedTree::from_leaves(&[]).unwrap();
     assert_eq!(
-        noted_count_root(&NodeHash::from([9; HASH_SIZE]), 0).unwrap(),
+        noted_count_root::<TestNotedDomain>(&NodeHash::from([9; HASH_SIZE]), 0).unwrap(),
         tree.root()
     );
 
     let mut wrapped = Vec::with_capacity(100);
-    let tag_hash = Sha256::digest(TreeDomainTag::NotedCount.name().as_bytes());
+    let tag_hash = Sha256::digest(TestNotedDomain::count_hash_domain().name().as_bytes());
     wrapped.extend_from_slice(&tag_hash);
     wrapped.extend_from_slice(&tag_hash);
     wrapped.extend_from_slice(&[0; HASH_SIZE]);
@@ -97,19 +140,19 @@ fn empty_noted_tree_root_is_32_zero_bytes() {
 fn builder_rejects_zero_sizes_and_overflow() {
     for (sizes, leaf_index) in [(&[0, 1, 1][..], 0), (&[1, 0, 1], 1), (&[1, 1, 0], 2)] {
         assert!(matches!(
-            NotedTree::from_leaves(&leaves(sizes)),
+            TestNotedTree::from_leaves(&leaves(sizes)),
             Err(NotedError::ZeroSizeLeaf { leaf_index: actual }) if actual == leaf_index
         ));
     }
     assert!(matches!(
-        NotedTree::from_leaves(&leaves(&[u64::MAX, 1])),
+        TestNotedTree::from_leaves(&leaves(&[u64::MAX, 1])),
         Err(NotedError::OffsetOverflow { leaf_index: 1 })
     ));
 }
 
 #[test]
 fn verifier_rejects_bad_indexes_and_lengths_before_hashing() {
-    let tree = NotedTree::from_leaves(&leaves(&[1, 2, 3])).unwrap();
+    let tree = TestNotedTree::from_leaves(&leaves(&[1, 2, 3])).unwrap();
     let proof = tree.proof(1).unwrap();
     assert_eq!(
         validate_noted_path(&tree.root(), 0, 0, &proof),
@@ -137,14 +180,14 @@ fn count_root_rejects_an_out_of_range_leaf_count() {
         return;
     };
     assert_eq!(
-        noted_count_root(&NodeHash::from([0; HASH_SIZE]), leaf_count),
+        noted_count_root::<TestNotedDomain>(&NodeHash::from([0; HASH_SIZE]), leaf_count),
         Err(NotedError::LeafCountOutOfRange { leaf_count })
     );
 }
 
 #[test]
 fn wrong_count_fails_when_the_path_shape_is_the_same() {
-    let tree = NotedTree::from_leaves(&leaves(&[1, 2, 3])).unwrap();
+    let tree = TestNotedTree::from_leaves(&leaves(&[1, 2, 3])).unwrap();
     let proof = tree.proof(0).unwrap();
     assert_eq!(
         validate_noted_path(&tree.root(), 0, 4, &proof),
@@ -162,7 +205,7 @@ fn verifier_enforces_leaf_and_pivot_notes() {
         Err(NotedError::InvalidLeafNote)
     );
 
-    let tree = NotedTree::from_leaves(&leaves(&[1; 8])).unwrap();
+    let tree = TestNotedTree::from_leaves(&leaves(&[1; 8])).unwrap();
     let mut bad_right = tree.proof(6).unwrap();
     let previous_right = note(&bad_right, 2);
     set_note(&mut bad_right, 3, previous_right);
@@ -196,7 +239,7 @@ fn unchecked_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> NodeHas
     let (value, end) = proof[..40].split_at(HASH_SIZE);
     let value: [u8; HASH_SIZE] = value.try_into().unwrap();
     let end = u64::from_be_bytes(end.try_into().unwrap());
-    let mut root = noted_leaf(&value, end);
+    let mut root = noted_leaf::<TestNotedDomain>(&value, end);
     for (step, side) in proof[40..]
         .chunks_exact(40)
         .zip(path_steps(leaf_index, leaf_count).unwrap())
@@ -204,11 +247,11 @@ fn unchecked_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> NodeHas
         let sibling = NodeHash::from(<[u8; HASH_SIZE]>::try_from(&step[..HASH_SIZE]).unwrap());
         let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().unwrap());
         root = match side {
-            SiblingSide::Left => noted_node(&sibling, &root, pivot),
-            SiblingSide::Right => noted_node(&root, &sibling, pivot),
+            SiblingSide::Left => noted_node::<TestNotedDomain>(&sibling, &root, pivot),
+            SiblingSide::Right => noted_node::<TestNotedDomain>(&root, &sibling, pivot),
         };
     }
-    noted_count_root(&root, leaf_count).unwrap()
+    noted_count_root::<TestNotedDomain>(&root, leaf_count).unwrap()
 }
 
 fn noted_input() -> impl Strategy<Value = Vec<([u8; HASH_SIZE], u64)>> {
@@ -218,7 +261,7 @@ fn noted_input() -> impl Strategy<Value = Vec<([u8; HASH_SIZE], u64)>> {
 proptest! {
     #[test]
     fn random_trees_round_trip(leaves in noted_input()) {
-        let tree = NotedTree::from_leaves(&leaves).unwrap();
+        let tree = TestNotedTree::from_leaves(&leaves).unwrap();
         let mut start = 0_u64;
         for (leaf_index, (value, size)) in leaves.iter().enumerate() {
             let end = start + size;
@@ -237,7 +280,7 @@ proptest! {
         selector in any::<usize>(),
         replacement in any::<u8>(),
     ) {
-        let tree = NotedTree::from_leaves(&leaves).unwrap();
+        let tree = TestNotedTree::from_leaves(&leaves).unwrap();
         let leaf_index = selector % leaves.len();
         let mut proof = tree.proof(leaf_index).unwrap();
         let byte_index = selector % proof.len();
@@ -248,7 +291,7 @@ proptest! {
 
     #[test]
     fn another_index_or_count_fails(leaves in noted_input(), selector in any::<usize>()) {
-        let tree = NotedTree::from_leaves(&leaves).unwrap();
+        let tree = TestNotedTree::from_leaves(&leaves).unwrap();
         let leaf_index = selector % leaves.len();
         let proof = tree.proof(leaf_index).unwrap();
         let other_index = if leaves.len() == 1 { 1 } else { (leaf_index + 1) % leaves.len() };

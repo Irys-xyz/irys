@@ -20,6 +20,8 @@ use crate::verify::{
 };
 use crate::{DataTree, IngressTreeBuilder};
 
+use super::TestNotedDomain;
+
 /// Proptest's usual count. The byte cap bounds hashing, so this stays under 10 s.
 const UNTRUSTED_CASES: u32 = 256;
 
@@ -145,7 +147,12 @@ proptest! {
         (leaf_index, leaf_count) in strategies::noted_leaf_index_and_count(),
         proof in prop::collection::vec(any::<u8>(), 0..2048),
     ) {
-        let _ = validate_noted_path(&NodeHash::from(root), leaf_index, leaf_count, &proof);
+        let _ = validate_noted_path::<TestNotedDomain>(
+            &NodeHash::from(root),
+            leaf_index,
+            leaf_count,
+            &proof,
+        );
     }
 }
 

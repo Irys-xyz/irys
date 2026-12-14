@@ -12,7 +12,7 @@ use eyre::eyre;
 use irys_types::{
     ChunkDataPath, DataCommitment, DataLedger, DataTransactionHeader, DataTransactionLedger,
     DataTreeRoot, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
-    data_tree::{Geometry, NotedTree, data_commitment, verify_data_chunk},
+    data_tree::{Geometry, NotedTree, TxRootDomain, data_commitment, verify_data_chunk},
     expected_chunk_byte_range, hash_sha256,
 };
 use reth_db::DatabaseEnv;
@@ -264,7 +264,7 @@ struct LoadedBlock {
     bounds: BlockBounds,
     headers: Vec<DataTransactionHeader>,
     tx_root: H256,
-    root: NotedTree,
+    root: NotedTree<TxRootDomain>,
     chunk_size: u64,
 }
 
@@ -596,7 +596,7 @@ fn tree_for_headers(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     chunk_size: u64,
-) -> eyre::Result<(H256, NotedTree)> {
+) -> eyre::Result<(H256, NotedTree<TxRootDomain>)> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let leaves = headers
         .iter()
@@ -607,7 +607,7 @@ fn tree_for_headers(
             )
         })
         .collect::<Vec<_>>();
-    let tree = NotedTree::from_leaves(&leaves)?;
+    let tree = NotedTree::<TxRootDomain>::from_leaves(&leaves)?;
     Ok((H256(*tree.root().as_bytes()), tree))
 }
 
@@ -643,7 +643,7 @@ fn proof_for_headers(
 }
 
 fn proof_at(
-    tree: &NotedTree,
+    tree: &NotedTree<TxRootDomain>,
     headers: &[DataTransactionHeader],
     index: usize,
     chunk_size: u64,

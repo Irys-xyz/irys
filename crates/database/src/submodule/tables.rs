@@ -415,11 +415,11 @@ mod tests {
         assert_eq!(decoded, binding);
         assert!(rest.is_empty());
 
-        let tree = irys_types::data_tree::NotedTree::from_leaves(&[(
-            decoded.tx_root_leaf().0,
-            decoded.data_size,
-        )])
-        .expect("positive data size");
+        let tree =
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_leaves(
+                &[(decoded.tx_root_leaf().0, decoded.data_size)],
+            )
+            .expect("positive data size");
         decoded
             .check_stored_path(&tree.proof(0).expect("one-leaf proof"))
             .expect("decoded binding matches its path");

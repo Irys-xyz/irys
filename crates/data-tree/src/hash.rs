@@ -3,7 +3,7 @@
 //! Each function finalizes one hasher. Parts are not hashed on their own and then
 //! hashed again: v1 did that, and the inner hashes add no binding (spec §9).
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use sha2::{Digest as _, Sha256};
 
@@ -16,97 +16,165 @@ use crate::types::{
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
 const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
 
-/// Tagged-hash name for a node ledger `tx_root` leaf (spec §3, §13).
-pub const TX_ROOT_LEAF_TAG: &str = "irys/l1/ledger/tx-entry/v1";
-
-/// Data-tree tagged-hash domains (spec §3).
+/// Tagged-hash domains owned by the node (spec §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TreeDomainTag {
     /// Segment bytes at their exact length.
-    Leaf,
+    DataSegmentLeaf,
     /// Two child digests.
-    Node,
+    DataNode,
     /// Size and geometry witness.
-    Size,
+    DataSizeWitness,
     /// Data commitment and chunk index.
     ChunkKey,
-    /// A noted-tree leaf (spec §13).
-    NotedLeaf,
-    /// A noted-tree node (spec §13).
-    NotedNode,
     /// Chunk index and chunk root (spec §3).
-    ChunkIndex,
+    DataChunkLeaf,
     /// Signer and segment bytes at their exact length.
-    IngressSegment,
+    IngressSegmentLeaf,
     /// Signer-bound ingress chunk leaf.
-    IngressChunk,
+    IngressChunkLeaf,
     /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
-    IngressRange,
+    IngressRangeWitness,
     /// Data-tree root and size witness (spec §3).
-    Commitment,
-    /// Noted-tree inner root and leaf count (spec §13).
-    NotedCount,
+    DataCommitment,
+    /// A transaction entry used as a `tx_root` leaf value (spec §13).
+    TxEntry,
+    /// A `tx_root` tree leaf (spec §13).
+    TxRootLeaf,
+    /// A `tx_root` tree node (spec §13).
+    TxRootNode,
+    /// A `tx_root` inner root and leaf count (spec §13).
+    TxRootCount,
 }
 
 impl TreeDomainTag {
     /// The BIP-340 tagged-hash name for this domain (spec §3).
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Leaf => "irys/l1/data-tree/segment-leaf/v1",
-            Self::Node => "irys/l1/data-tree/node/v1",
-            Self::Size => "irys/l1/data-tree/size-witness/v1",
-            Self::ChunkKey => "irys/l1/data-tree/chunk-key/v1",
-            Self::ChunkIndex => "irys/l1/data-tree/chunk-leaf/v1",
-            Self::Commitment => "irys/l1/data-tree/commitment/v1",
-            Self::IngressSegment => "irys/l1/ingress-tree/segment-leaf/v1",
-            Self::IngressChunk => "irys/l1/ingress-tree/chunk-leaf/v1",
-            Self::IngressRange => "irys/l1/ingress-tree/range-witness/v1",
-            Self::NotedLeaf => "irys/l1/noted-tree/leaf/v1",
-            Self::NotedNode => "irys/l1/noted-tree/node/v1",
-            Self::NotedCount => "irys/l1/noted-tree/count-root/v1",
+            Self::DataSegmentLeaf => "irys/l1/data-root/v1/segment-leaf",
+            Self::DataNode => "irys/l1/data-root/v1/node",
+            Self::DataChunkLeaf => "irys/l1/data-root/v1/chunk-leaf",
+            Self::DataSizeWitness => "irys/l1/data-commitment/v1/size-witness",
+            Self::DataCommitment => "irys/l1/data-commitment/v1",
+            Self::ChunkKey => "irys/l1/chunk-key/v1",
+            Self::IngressSegmentLeaf => "irys/l1/ingress-root/v1/segment-leaf",
+            Self::IngressChunkLeaf => "irys/l1/ingress-root/v1/chunk-leaf",
+            Self::IngressRangeWitness => "irys/l1/ingress-root/v1/range-witness",
+            Self::TxEntry => "irys/l1/tx-root/v1/tx-entry",
+            Self::TxRootLeaf => "irys/l1/tx-root/v1/leaf",
+            Self::TxRootNode => "irys/l1/tx-root/v1/node",
+            Self::TxRootCount => "irys/l1/tx-root/v1/count",
         }
     }
 
-    fn midstate(self) -> &'static Sha256 {
-        static LEAF: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::Leaf.name()));
-        static NODE: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::Node.name()));
-        static SIZE: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::Size.name()));
-        static CHUNK_KEY: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::ChunkKey.name()));
-        static CHUNK_INDEX: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::ChunkIndex.name()));
-        static COMMITMENT: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::Commitment.name()));
-        static INGRESS_SEGMENT: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::IngressSegment.name()));
-        static INGRESS_CHUNK: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::IngressChunk.name()));
-        static INGRESS_RANGE: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::IngressRange.name()));
-        static NOTED_LEAF: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::NotedLeaf.name()));
-        static NOTED_NODE: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::NotedNode.name()));
-        static NOTED_COUNT: LazyLock<Sha256> =
-            LazyLock::new(|| tagged_midstate(TreeDomainTag::NotedCount.name()));
+    fn domain(self) -> &'static TaggedHashDomain {
+        static DATA_SEGMENT_LEAF: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::DataSegmentLeaf.name());
+        static DATA_NODE: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::DataNode.name());
+        static DATA_SIZE_WITNESS: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::DataSizeWitness.name());
+        static CHUNK_KEY: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::ChunkKey.name());
+        static DATA_CHUNK_LEAF: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::DataChunkLeaf.name());
+        static DATA_COMMITMENT: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::DataCommitment.name());
+        static INGRESS_SEGMENT_LEAF: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::IngressSegmentLeaf.name());
+        static INGRESS_CHUNK_LEAF: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::IngressChunkLeaf.name());
+        static INGRESS_RANGE_WITNESS: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::IngressRangeWitness.name());
+        static TX_ENTRY: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::TxEntry.name());
+        static TX_ROOT_LEAF: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::TxRootLeaf.name());
+        static TX_ROOT_NODE: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::TxRootNode.name());
+        static TX_ROOT_COUNT: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::TxRootCount.name());
 
         match self {
-            Self::Leaf => &LEAF,
-            Self::Node => &NODE,
-            Self::Size => &SIZE,
+            Self::DataSegmentLeaf => &DATA_SEGMENT_LEAF,
+            Self::DataNode => &DATA_NODE,
+            Self::DataSizeWitness => &DATA_SIZE_WITNESS,
             Self::ChunkKey => &CHUNK_KEY,
-            Self::ChunkIndex => &CHUNK_INDEX,
-            Self::Commitment => &COMMITMENT,
-            Self::IngressSegment => &INGRESS_SEGMENT,
-            Self::IngressChunk => &INGRESS_CHUNK,
-            Self::IngressRange => &INGRESS_RANGE,
-            Self::NotedLeaf => &NOTED_LEAF,
-            Self::NotedNode => &NOTED_NODE,
-            Self::NotedCount => &NOTED_COUNT,
+            Self::DataChunkLeaf => &DATA_CHUNK_LEAF,
+            Self::DataCommitment => &DATA_COMMITMENT,
+            Self::IngressSegmentLeaf => &INGRESS_SEGMENT_LEAF,
+            Self::IngressChunkLeaf => &INGRESS_CHUNK_LEAF,
+            Self::IngressRangeWitness => &INGRESS_RANGE_WITNESS,
+            Self::TxEntry => &TX_ENTRY,
+            Self::TxRootLeaf => &TX_ROOT_LEAF,
+            Self::TxRootNode => &TX_ROOT_NODE,
+            Self::TxRootCount => &TX_ROOT_COUNT,
         }
+    }
+}
+
+/// Tagged-hash name for a node ledger `tx_root` leaf value (spec §3, §13).
+pub const TX_ROOT_LEAF_TAG: &str = TreeDomainTag::TxEntry.name();
+
+/// One tagged-hash domain with a lazily cached BIP-340 prefix state.
+///
+/// A static value can be returned from a [`NotedTreeDomain`] implementation.
+#[derive(Debug)]
+pub struct TaggedHashDomain {
+    name: &'static str,
+    midstate: OnceLock<Sha256>,
+}
+
+impl TaggedHashDomain {
+    /// Define a tagged-hash domain. The name prefix is computed on first use.
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            midstate: OnceLock::new(),
+        }
+    }
+
+    /// Return the tagged-hash name.
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn digest(&self, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+        let mut hasher = self
+            .midstate
+            .get_or_init(|| tagged_midstate(self.name))
+            .clone();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+}
+
+/// Hash domains for one use of the generic offset-annotated tree.
+pub trait NotedTreeDomain {
+    /// Domain for `value ‖ be64(end)` leaves.
+    fn leaf_hash_domain() -> &'static TaggedHashDomain;
+
+    /// Domain for `left ‖ right ‖ be64(pivot)` nodes.
+    fn node_hash_domain() -> &'static TaggedHashDomain;
+
+    /// Domain for `inner_root ‖ be32(leaf_count)` count roots.
+    fn count_hash_domain() -> &'static TaggedHashDomain;
+}
+
+/// Node `tx_root` domains for the generic offset-annotated tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TxRootDomain {}
+
+impl NotedTreeDomain for TxRootDomain {
+    fn leaf_hash_domain() -> &'static TaggedHashDomain {
+        TreeDomainTag::TxRootLeaf.domain()
+    }
+
+    fn node_hash_domain() -> &'static TaggedHashDomain {
+        TreeDomainTag::TxRootNode.domain()
+    }
+
+    fn count_hash_domain() -> &'static TaggedHashDomain {
+        TreeDomainTag::TxRootCount.domain()
     }
 }
 
@@ -119,32 +187,23 @@ fn tagged_midstate(name: &str) -> Sha256 {
 }
 
 fn digest(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
-    let mut hasher = tag.midstate().clone();
-    for part in parts {
-        hasher.update(part);
-    }
-    hasher.finalize().into()
+    tag.domain().digest(parts)
 }
 
 /// Hash a node ledger `tx_root` leaf preimage (spec §3, §13).
 pub fn tx_root_leaf_hash(parts: &[&[u8]]) -> [u8; HASH_SIZE] {
-    static MIDSTATE: LazyLock<Sha256> = LazyLock::new(|| tagged_midstate(TX_ROOT_LEAF_TAG));
-    let mut hasher = MIDSTATE.clone();
-    for part in parts {
-        hasher.update(part);
-    }
-    hasher.finalize().into()
+    digest(TreeDomainTag::TxEntry, parts)
 }
 
-/// `tagged_hash("irys/l1/data-tree/segment-leaf/v1", bytes)` (spec §3).
+/// Data-root segment-leaf tagged hash (spec §3).
 pub fn leaf(bytes: &[u8]) -> NodeHash {
-    NodeHash::from(digest(TreeDomainTag::Leaf, &[bytes]))
+    NodeHash::from(digest(TreeDomainTag::DataSegmentLeaf, &[bytes]))
 }
 
-/// `tagged_hash("irys/l1/data-tree/node/v1", left ‖ right)` (spec §3).
+/// Data-root node tagged hash of `left ‖ right` (spec §3).
 pub fn node(left: &NodeHash, right: &NodeHash) -> NodeHash {
     NodeHash::from(digest(
-        TreeDomainTag::Node,
+        TreeDomainTag::DataNode,
         &[left.as_bytes(), right.as_bytes()],
     ))
 }
@@ -159,7 +218,7 @@ pub fn size_witness(geometry: &Geometry, data_size: u64) -> SizeWitness {
     let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
         .expect("segments_per_chunk fits be16: Geometry::new caps it at MAX_SEGMENTS_PER_CHUNK");
     SizeWitness::from(digest(
-        TreeDomainTag::Size,
+        TreeDomainTag::DataSizeWitness,
         &[
             &data_size.to_be_bytes(),
             &geometry.chunk_size().to_be_bytes(),
@@ -186,25 +245,27 @@ pub fn chunk_key(commitment: &DataCommitment, chunk_index: u32) -> ChunkKey {
 /// `c` is `chunk_index`. `R_c` is `chunk_root`.
 pub fn chunk_leaf(chunk_index: u32, chunk_root: &NodeHash) -> NodeHash {
     NodeHash::from(digest(
-        TreeDomainTag::ChunkIndex,
+        TreeDomainTag::DataChunkLeaf,
         &[&chunk_index.to_be_bytes(), chunk_root.as_bytes()],
     ))
 }
 
 /// Tagged hash of `value ‖ be64(end)`: a noted-tree leaf (spec §13).
-pub(crate) fn noted_leaf(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
-    NodeHash::from(digest(
-        TreeDomainTag::NotedLeaf,
-        &[value, &end.to_be_bytes()],
-    ))
+pub(crate) fn noted_leaf<D: NotedTreeDomain>(value: &[u8; HASH_SIZE], end: u64) -> NodeHash {
+    NodeHash::from(D::leaf_hash_domain().digest(&[value, &end.to_be_bytes()]))
 }
 
 /// Tagged hash of `left ‖ right ‖ be64(pivot)`: a noted-tree node (spec §13).
-pub(crate) fn noted_node(left: &NodeHash, right: &NodeHash, pivot: u64) -> NodeHash {
-    NodeHash::from(digest(
-        TreeDomainTag::NotedNode,
-        &[left.as_bytes(), right.as_bytes(), &pivot.to_be_bytes()],
-    ))
+pub(crate) fn noted_node<D: NotedTreeDomain>(
+    left: &NodeHash,
+    right: &NodeHash,
+    pivot: u64,
+) -> NodeHash {
+    NodeHash::from(D::node_hash_domain().digest(&[
+        left.as_bytes(),
+        right.as_bytes(),
+        &pivot.to_be_bytes(),
+    ]))
 }
 
 pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedError> {
@@ -218,7 +279,7 @@ pub(crate) fn checked_noted_leaf_count(leaf_count: usize) -> Result<u32, NotedEr
 /// Any other count uses the noted count-root tagged hash over
 /// `inner_root ‖ be32(leaf_count)`.
 /// A count above `u32::MAX` returns [`NotedError::LeafCountOutOfRange`].
-pub(crate) fn noted_count_root(
+pub(crate) fn noted_count_root<D: NotedTreeDomain>(
     inner_root: &NodeHash,
     leaf_count: usize,
 ) -> Result<NodeHash, NotedError> {
@@ -226,15 +287,15 @@ pub(crate) fn noted_count_root(
         return Ok(NodeHash::from([0; HASH_SIZE]));
     }
     let leaf_count = checked_noted_leaf_count(leaf_count)?;
-    Ok(NodeHash::from(digest(
-        TreeDomainTag::NotedCount,
-        &[inner_root.as_bytes(), &leaf_count.to_be_bytes()],
-    )))
+    Ok(NodeHash::from(D::count_hash_domain().digest(&[
+        inner_root.as_bytes(),
+        &leaf_count.to_be_bytes(),
+    ])))
 }
 
 /// Tagged hash of `signer[20] ‖ bytes`. Segment bytes keep their exact length (spec §12).
 pub fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
-    NodeHash::from(digest(TreeDomainTag::IngressSegment, &[signer, bytes]))
+    NodeHash::from(digest(TreeDomainTag::IngressSegmentLeaf, &[signer, bytes]))
 }
 
 /// Signer-bound empty perfect subtree of height `k` (spec §12).
@@ -252,7 +313,7 @@ pub fn ingress_empty(signer: &[u8; 20], empty_height: SubtreeHeight) -> NodeHash
 /// Tagged hash of `be32(c) ‖ R_c^(S)`: absolute-index ingress chunk leaf (spec §12).
 pub fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &NodeHash) -> NodeHash {
     NodeHash::from(digest(
-        TreeDomainTag::IngressChunk,
+        TreeDomainTag::IngressChunkLeaf,
         &[&chunk_index.to_be_bytes(), signer_chunk_root.as_bytes()],
     ))
 }
@@ -310,7 +371,7 @@ pub fn ingress_range_witness(
         .expect("segments_per_chunk fits be16: Geometry caps it at MAX_SEGMENTS_PER_CHUNK");
 
     Ok(IngressRangeWitness::from(digest(
-        TreeDomainTag::IngressRange,
+        TreeDomainTag::IngressRangeWitness,
         &[
             commitment.as_bytes(),
             &data_size.to_be_bytes(),
@@ -351,7 +412,7 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
 pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64) -> DataCommitment {
     let witness = size_witness(geometry, data_size);
     DataCommitment::from(digest(
-        TreeDomainTag::Commitment,
+        TreeDomainTag::DataCommitment,
         &[root.as_bytes(), witness.as_bytes()],
     ))
 }
@@ -360,19 +421,20 @@ pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64)
 mod tagged_hash_tests {
     use super::*;
 
-    const TAGS: [TreeDomainTag; 12] = [
-        TreeDomainTag::Leaf,
-        TreeDomainTag::Node,
-        TreeDomainTag::Size,
+    const TAGS: [TreeDomainTag; 13] = [
+        TreeDomainTag::DataSegmentLeaf,
+        TreeDomainTag::DataNode,
+        TreeDomainTag::DataChunkLeaf,
+        TreeDomainTag::DataSizeWitness,
+        TreeDomainTag::DataCommitment,
         TreeDomainTag::ChunkKey,
-        TreeDomainTag::ChunkIndex,
-        TreeDomainTag::Commitment,
-        TreeDomainTag::IngressSegment,
-        TreeDomainTag::IngressChunk,
-        TreeDomainTag::IngressRange,
-        TreeDomainTag::NotedLeaf,
-        TreeDomainTag::NotedNode,
-        TreeDomainTag::NotedCount,
+        TreeDomainTag::IngressSegmentLeaf,
+        TreeDomainTag::IngressChunkLeaf,
+        TreeDomainTag::IngressRangeWitness,
+        TreeDomainTag::TxEntry,
+        TreeDomainTag::TxRootLeaf,
+        TreeDomainTag::TxRootNode,
+        TreeDomainTag::TxRootCount,
     ];
 
     fn plain(name: &str, message: &[u8]) -> [u8; HASH_SIZE] {
@@ -396,61 +458,61 @@ mod tagged_hash_tests {
 
     #[test]
     fn tagged_hash_known_answers_match_python_hashlib() {
-        // Computed independently with Python's standard library:
+        // Computed independently from the Rust implementation with Python hashlib:
         // t = hashlib.sha256(name.encode("ascii")).digest()
         // hashlib.sha256(t + t).hexdigest()
         let expected = [
             (
-                TreeDomainTag::Leaf.name(),
-                "993f4b5da07a2c92f4bc8367529a877cb9326537e39e9c8b4af2448c1ed5c525",
+                TreeDomainTag::DataSegmentLeaf.name(),
+                "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1",
             ),
             (
-                TreeDomainTag::Node.name(),
-                "7a576ae30645d2817e74f769756690b0d0ea482373fe8eafbf3a5910124c7132",
+                TreeDomainTag::DataNode.name(),
+                "d152d5a9d79cf613612c61cd1af683143e07aaac13ab659059ffec72fb802920",
             ),
             (
-                TreeDomainTag::Size.name(),
-                "40a400a0a5c9f9d2988d6ec138a5e0020b29f7328bcc7862c71c9b8f52c726d9",
+                TreeDomainTag::DataChunkLeaf.name(),
+                "f5ee1bf2f1989b6785b946592d6865817351cc79b9e65f2171ac3dcf85f4288c",
+            ),
+            (
+                TreeDomainTag::DataSizeWitness.name(),
+                "a2af30f1636d8083e539d3101060c61e23577b767c87e8a74c8da0a2b0afd72f",
+            ),
+            (
+                TreeDomainTag::DataCommitment.name(),
+                "ebca8ee9909577fdcdfd7d739f1f0a79afb3cbfa119e7925aafb398ab533dec4",
             ),
             (
                 TreeDomainTag::ChunkKey.name(),
-                "41cc2df98ef3ecfdc04da54164f2f5a7ee00d0d58dfc49230850d3e267c099ac",
+                "1d017b1ae3c01b50c9e37651a98fab8595333c9d549810b4d3774082f2f87004",
             ),
             (
-                TreeDomainTag::ChunkIndex.name(),
-                "01d9c358ce53b3ea033caff1e97f7a45c29b3b7b27fa4d0add9bf97d25735dec",
+                TreeDomainTag::IngressSegmentLeaf.name(),
+                "f37a882c79e1a28a2b6c82612e541a60bf06c53d633d3e349835ab8e88cc8eeb",
             ),
             (
-                TreeDomainTag::Commitment.name(),
-                "de47dafcadc0f589e8248a75406052a5c78d2ef3da8f624d0532d621eac28562",
+                TreeDomainTag::IngressChunkLeaf.name(),
+                "fb9ee7f4d4bc2c3b8dab38db2126c601cd4c5b0ee37ac379dcf33d80e91f4584",
             ),
             (
-                TreeDomainTag::IngressSegment.name(),
-                "e3db58bb2cb77b5241d2f4bbaf1b31c1bd5e8e4006434c570161e4a2219d2c17",
+                TreeDomainTag::IngressRangeWitness.name(),
+                "36acb9caf29fbc9f654fc51442d0bcb656a6012b068c51a06b170726a028d5d6",
             ),
             (
-                TreeDomainTag::IngressChunk.name(),
-                "646e76f2c3b483995158430743a5029b7d01c26e75f0bd385095f4c7901485eb",
+                TreeDomainTag::TxEntry.name(),
+                "b200054962c250a75236cc64924fad165e87d9519a44f84294c263c4bdd5d834",
             ),
             (
-                TreeDomainTag::IngressRange.name(),
-                "0713059cee77a898b101c03f4ac16deb838b04b47c1456c6b9dd1e080b200dca",
+                TreeDomainTag::TxRootLeaf.name(),
+                "52961113ef3e6ca3c876358f7d6e51a0028b2a14dfbb46f06082da9b85d91d78",
             ),
             (
-                TreeDomainTag::NotedLeaf.name(),
-                "8374270783b4611addf174e164af46305aae7ec48641ea8e5d2477896e85767d",
+                TreeDomainTag::TxRootNode.name(),
+                "7faf8137f803994b2ecf08c3d1b6223f9a729cd55643cd31cafcc74d0e899ece",
             ),
             (
-                TreeDomainTag::NotedNode.name(),
-                "2e975b78ab6131b53b9b9b7b0e652d23b2a0fabe3e7d9a388856bf3676991c96",
-            ),
-            (
-                TreeDomainTag::NotedCount.name(),
-                "8d2fb186497281abf8ab0f53e8cff979982d01bd787ac49953d153a8ac07c41e",
-            ),
-            (
-                TX_ROOT_LEAF_TAG,
-                "d8352e4066d1c5f7eab6f70a9ce041f9a365c7cef268b7c08e38a5da425beba5",
+                TreeDomainTag::TxRootCount.name(),
+                "53b5f4d9b93c2da2c8105680e9a6998afc6f46bcc2096824dbaf87dc22382d97",
             ),
         ];
         for (name, expected) in expected {
