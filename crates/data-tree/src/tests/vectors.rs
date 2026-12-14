@@ -280,7 +280,7 @@ fn assert_root(geometry: Geometry, data_size: u64, root: &str, commitment: &str)
         DataTree::from_bytes(geometry, &data).unwrap_or_else(|err| panic!("n={data_size}: {err}"));
     assert_eq!(
         u64::from(tree.chunk_count()),
-        geometry.chunk_count(data_size).unwrap().into()
+        u64::from(geometry.chunk_count(data_size).unwrap())
     );
     assert_hex(tree.data_tree_root().as_bytes(), root);
     assert_hex(tree.data_commitment().as_bytes(), commitment);

@@ -749,7 +749,7 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
         * usize::try_from(fixture.geometry.segment_size()).unwrap();
     let segment = &chunk[segment_start..segment_start + segment_length];
     let other_segment = &fixture.chunks[3][segment_start..segment_start + segment_length];
-    let mut other_chunk_data_path = fixture
+    let other_chunk_data_path = fixture
         .tree
         .segment_proof(3, segment_index, &fixture.chunks[3])
         .unwrap();
@@ -813,10 +813,10 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
         )
         .is_err()
     };
-    let mut truncated_data_path = data_path.clone();
+    let mut truncated_data_path = data_path.clone().into_bytes();
     truncated_data_path.truncate(truncated_data_path.len() - HASH_SIZE);
     assert!(rejects_paths(&truncated_data_path, &valid_ingress_path));
-    let mut extra_data_path = data_path.clone();
+    let mut extra_data_path = data_path.clone().into_bytes();
     extra_data_path.extend([0; HASH_SIZE]);
     assert!(rejects_paths(&extra_data_path, &valid_ingress_path));
     let mut truncated_ingress_path = valid_ingress_path.clone();
@@ -826,6 +826,7 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
     extra_ingress_path.extend([0; HASH_SIZE]);
     assert!(rejects_paths(&data_path, &extra_ingress_path));
 
+    let mut other_chunk_data_path = other_chunk_data_path.into_bytes();
     other_chunk_data_path.push(0);
     assert!(
         verify_ingress_segment(

@@ -1327,7 +1327,8 @@ fn check_segment_range_negative(file: &VectorFile<SegmentRangeNegativeCase>) {
                 chunk_slice(&geometry, &data, case.data_size, first_chunk),
                 chunk_slice(&geometry, &data, case.data_size, last_chunk),
             )
-            .unwrap();
+            .unwrap()
+            .into_bytes();
         match case.mutation {
             SegmentRangeMutation::FlipBoundaryBit0 => {
                 let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
@@ -2453,7 +2454,8 @@ fn check_pinned_sibling(geometry: &Geometry, case: &NegativeCase) {
     );
     let mut proof = tree
         .segment_proof(case.chunk_index, segment_index, chunk)
-        .unwrap_or_else(|err| panic!("{}: {err}", case.name));
+        .unwrap_or_else(|err| panic!("{}: {err}", case.name))
+        .into_bytes();
     let data_segments = data_segment_count(geometry, case.data_size, case.chunk_index);
     assert_eq!(
         sibling_start(segment_index, level),
@@ -2563,7 +2565,7 @@ fn check_replaced_size_witness(geometry: &Geometry, case: &NegativeCase) {
     let replaced = size_witness(geometry, case.data_size + 1);
     assert_ne!(claimed.as_bytes(), replaced.as_bytes(), "{}", case.name);
     assert_eq!(&honest[honest.len() - HASH_SIZE..], claimed.as_bytes());
-    let mut proof = honest;
+    let mut proof = honest.into_bytes();
     let start = proof.len() - HASH_SIZE;
     proof[start..].copy_from_slice(replaced.as_bytes());
     assert_eq!(hex_of(&proof), case.proof, "{}", case.name);

@@ -83,7 +83,7 @@ fn proof_length_is_checked_before_hashing() {
     assert_eq!(proof.len(), 3 * HASH_SIZE);
     verify_chunk(&geometry, &commitment, data_size, 0, &chunk, &proof).unwrap();
 
-    let mut too_long = proof.clone();
+    let mut too_long = proof.clone().into_bytes();
     too_long.extend_from_slice(&[0_u8; HASH_SIZE]);
     assert_eq!(
         verify_chunk(&geometry, &commitment, data_size, 0, &chunk, &too_long).unwrap_err(),
@@ -108,7 +108,7 @@ fn proof_length_is_checked_before_hashing() {
             actual: 2 * HASH_SIZE
         }
     );
-    let mut not_aligned = proof;
+    let mut not_aligned = proof.into_bytes();
     not_aligned.push(0);
     assert_eq!(
         verify_chunk(&geometry, &commitment, data_size, 0, &chunk, &not_aligned).unwrap_err(),
@@ -201,10 +201,11 @@ fn a_wrong_size_witness_is_rejected() {
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
     let commitment = tree.data_commitment();
     let chunk = &data[..testing_chunk_bytes()];
-    let mut proof = tree.chunk_proof(0).unwrap();
+    let proof = tree.chunk_proof(0).unwrap();
     verify_chunk(&geometry, &commitment, data_size, 0, chunk, &proof).unwrap();
     let wrong_witness = hash::size_witness(&geometry, data_size + 1);
     let witness_start = proof.len() - HASH_SIZE;
+    let mut proof = proof.into_bytes();
     proof[witness_start..].copy_from_slice(wrong_witness.as_bytes());
     assert_eq!(
         verify_chunk(&geometry, &commitment, data_size, 0, chunk, &proof).unwrap_err(),
@@ -213,7 +214,7 @@ fn a_wrong_size_witness_is_rejected() {
 
     let chunk3_len = testing_chunk_bytes();
     let chunk3 = &data[2 * chunk3_len..3 * chunk3_len];
-    let mut segment_proof = tree.segment_proof(2, 0, chunk3).unwrap();
+    let segment_proof = tree.segment_proof(2, 0, chunk3).unwrap();
     let segment = &chunk3[..testing_segment_bytes()];
     verify_segment(
         &geometry,
@@ -226,6 +227,7 @@ fn a_wrong_size_witness_is_rejected() {
     )
     .unwrap();
     let witness_start = segment_proof.len() - HASH_SIZE;
+    let mut segment_proof = segment_proof.into_bytes();
     segment_proof[witness_start..].copy_from_slice(wrong_witness.as_bytes());
     assert_eq!(
         verify_segment(
@@ -604,7 +606,7 @@ fn an_unanchored_commitment_passes_only_when_the_path_shape_matches() {
         VerifyError::SizeWitnessMismatch
     );
 
-    let mut claimed_witness = proof;
+    let mut claimed_witness = proof.into_bytes();
     let witness = hash::size_witness(&geometry, wrong_data_size);
     let witness_start = claimed_witness.len() - HASH_SIZE;
     claimed_witness[witness_start..].copy_from_slice(witness.as_bytes());

@@ -38,7 +38,7 @@ fn verify_chunk(
         data_size,
         chunk_index,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
@@ -58,7 +58,7 @@ fn verify_segment(
         chunk_index,
         segment_index,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
@@ -76,7 +76,7 @@ fn verify_segment_range(
         data_size,
         first_segment,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
@@ -107,8 +107,8 @@ fn verify_ingress_chunk(
         chunk_end,
         chunk_index,
         bytes,
-        &DataPath::from_bytes(data_path.to_vec()),
-        &IngressPath::from_bytes(ingress_path.to_vec()),
+        &DataPath::from_untrusted_bytes(data_path.to_vec()),
+        &IngressPath::from_untrusted_bytes(ingress_path.to_vec()),
     )
 }
 
@@ -141,8 +141,8 @@ fn verify_ingress_segment(
         chunk_index,
         segment_index,
         bytes,
-        &DataPath::from_bytes(data_path.to_vec()),
-        &IngressPath::from_bytes(ingress_path.to_vec()),
+        &DataPath::from_untrusted_bytes(data_path.to_vec()),
+        &IngressPath::from_untrusted_bytes(ingress_path.to_vec()),
     )
 }
 

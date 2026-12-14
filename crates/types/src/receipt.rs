@@ -221,7 +221,7 @@ pub fn verify_tx_receipt(
                 receipt.data_size,
                 0,
                 bytes.as_ref(),
-                &irys_data_tree::DataPath::from_bytes(proof.as_ref().to_vec()),
+                &irys_data_tree::DataPath::from_receipt(proof.as_ref().to_vec()),
             )?;
             bytes.0.clone()
         }

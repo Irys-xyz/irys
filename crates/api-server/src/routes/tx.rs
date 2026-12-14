@@ -229,9 +229,9 @@ async fn build_tx_receipt(
             0,
             segment_count,
             first.bytes.as_ref(),
-            &DataPath::from_bytes(first.data_path.as_ref().to_vec()),
+            &DataPath::from_database(first.data_path.as_ref().to_vec()),
             last.bytes.as_ref(),
-            &DataPath::from_bytes(last.data_path.as_ref().to_vec()),
+            &DataPath::from_database(last.data_path.as_ref().to_vec()),
         )
         .map_err(|error| ApiError::Internal {
             err: format!("stored chunks cannot build a receipt proof: {error}"),

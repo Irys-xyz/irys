@@ -46,7 +46,7 @@ fn verify_chunk(
         data_size,
         chunk_index,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
@@ -66,7 +66,7 @@ fn verify_segment(
         chunk_index,
         segment_index,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
@@ -84,7 +84,7 @@ fn verify_segment_range(
         data_size,
         first_segment,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
@@ -1906,7 +1906,7 @@ fn pinned_sibling_case(name: &'static str, data_size: u64, level: u32) -> Negati
     let segment_index = 0;
     let chunk = chunk_slice(&geometry, &data, data_size, chunk_index);
     let segment = segment_slice(&geometry, &data, data_size, chunk_index, segment_index).to_vec();
-    let mut proof = tree
+    let proof = tree
         .segment_proof(chunk_index, segment_index, chunk)
         .unwrap_or_else(|err| panic!("{name}: {err}"));
     let data_segments = data_segment_count(&geometry, data_size, chunk_index);
@@ -1933,7 +1933,9 @@ fn pinned_sibling_case(name: &'static str, data_size: u64, level: u32) -> Negati
         empty_at_height(level),
         "{name}: the stand-in is not empty({level})"
     );
-    replace_sibling(&mut proof, level, &stand_in);
+    let mut proof_bytes = proof.into_bytes();
+    replace_sibling(&mut proof_bytes, level, &stand_in);
+    let proof = DataPath::from_untrusted_bytes(proof_bytes);
     let commitment = commitment_of_unpinned_proof(
         &geometry,
         data_size,
@@ -2523,11 +2525,14 @@ fn rightmost_segment_padding_slot_case() -> NegativeCase {
     );
     let (data, tree) = build_upload(geometry, MOD251, data_size);
     let chunk = chunk_slice(&geometry, &data, data_size, chunk_index);
-    let mut proof = tree
+    let proof = tree
         .segment_proof(chunk_index, segment_index, chunk)
         .expect("a padding slot has a proof");
     let witness_start = proof.len() - HASH_SIZE;
-    proof[witness_start..].copy_from_slice(size_witness(&geometry, claimed_data_size).as_bytes());
+    let mut proof_bytes = proof.into_bytes();
+    proof_bytes[witness_start..]
+        .copy_from_slice(size_witness(&geometry, claimed_data_size).as_bytes());
+    let proof = DataPath::from_untrusted_bytes(proof_bytes);
     let claimed_data = data_bytes(MOD251, claimed_data_size);
     let bytes = segment_slice(
         &geometry,

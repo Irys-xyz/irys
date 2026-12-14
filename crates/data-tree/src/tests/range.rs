@@ -10,7 +10,8 @@ use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node, size_witness};
 use crate::shape::climb;
 use crate::types::{DataCommitment, DataTreeRoot, NodeHash};
 use crate::{
-    DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth, segment_range_proof_from_chunk_proofs,
+    DataPath, DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth,
+    segment_range_proof_from_chunk_proofs,
 };
 
 const RANGE_CASES: u32 = 512;
@@ -197,7 +198,7 @@ fn one_segment_has_the_existing_verifier_acceptance() {
             &proof,
         );
         for hash_index in 0..proof.len() / HASH_SIZE {
-            let mut changed_proof = proof.clone();
+            let mut changed_proof = proof.clone().into_bytes();
             changed_proof[hash_index * HASH_SIZE] ^= 1;
             assert_same_acceptance(
                 &geometry,
@@ -415,7 +416,7 @@ fn invalid_ranges_and_lengths_fail_before_hashing() {
     );
 
     for hash_index in 0..proof.len() / HASH_SIZE {
-        let mut flipped = proof.clone();
+        let mut flipped = proof.clone().into_bytes();
         flipped[hash_index * HASH_SIZE] ^= 1;
         assert!(
             verify_segment_range(
@@ -440,7 +441,7 @@ fn invalid_ranges_and_lengths_fail_before_hashing() {
         ),
         Err(VerifyError::InvalidProofLength { .. })
     ));
-    let mut long_proof = proof.clone();
+    let mut long_proof = proof.clone().into_bytes();
     long_proof.extend([0; HASH_SIZE]);
     assert!(matches!(
         verify_segment_range(
@@ -600,8 +601,9 @@ fn endpoint_chunk_proof_builder_rejects_changed_bytes_and_paths() {
         .is_err()
     );
 
-    let mut changed_path = last_path;
+    let mut changed_path = last_path.into_bytes();
     changed_path[0] ^= 1;
+    let changed_path = DataPath::from_untrusted_bytes(changed_path);
     assert!(
         segment_range_proof_from_chunk_proofs(
             &geometry,
@@ -678,7 +680,10 @@ fn a_non_empty_hash_cannot_replace_a_required_empty_boundary() {
     let first = 14_u64;
     let bytes = range_bytes(&geometry, &data, first, 1);
     let chunk = chunk_bytes(&geometry, &data, 3);
-    let mut proof = tree.segment_range_proof(first, 1, chunk, chunk).unwrap();
+    let mut proof = tree
+        .segment_range_proof(first, 1, chunk, chunk)
+        .unwrap()
+        .into_bytes();
     let stand_in = NodeHash::from([0xAB; HASH_SIZE]);
     proof[..HASH_SIZE].copy_from_slice(stand_in.as_bytes());
 

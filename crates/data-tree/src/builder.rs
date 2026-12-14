@@ -402,7 +402,7 @@ impl DataTree {
             .expect("depth fits usize")
                 * HASH_SIZE
         );
-        Ok(DataPath::from_bytes(proof))
+        Ok(DataPath::from_generated(proof))
     }
 
     /// Segment proof: `h` in-chunk siblings, then the chunk proof (spec §4, §5).
@@ -457,7 +457,7 @@ impl DataTree {
             )
             .expect("proof hash count fits usize")
         );
-        Ok(DataPath::from_bytes(proof))
+        Ok(DataPath::from_generated(proof))
     }
 
     /// Proof for a non-empty run of global segment indexes (spec §5).
@@ -535,7 +535,7 @@ impl DataTree {
         );
         proof.extend_from_slice(self.size_witness().as_bytes());
         debug_assert_eq!(proof.len(), hash_count * HASH_SIZE);
-        Ok(DataPath::from_bytes(proof))
+        Ok(DataPath::from_generated(proof))
     }
 
     fn validate_chunk_length(

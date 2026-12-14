@@ -200,7 +200,7 @@ pub fn segment_range_proof_from_chunk_proofs(
     // hash, as §5 requires.
     proof.extend_from_slice(&first_chunk_proof[first_chunk_proof.len() - HASH_SIZE..]);
     debug_assert_eq!(proof.len(), capacity);
-    Ok(DataPath::from_bytes(proof))
+    Ok(DataPath::from_generated(proof))
 }
 
 fn append_in_chunk_boundaries(
