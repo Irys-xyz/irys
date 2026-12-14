@@ -1853,6 +1853,7 @@ fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
         &proofs[0].proof,
         LedgerChunkRange(ledger_chunk_offset_ii!(0, last_inclusive)),
         0,
+        DataLedger::Submit,
     )
     .expect("index tx");
 }

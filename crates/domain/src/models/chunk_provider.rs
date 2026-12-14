@@ -937,7 +937,13 @@ mod tests {
                 ledger_start,
                 ledger_start + chunks - 1
             ));
-            storage_module.index_transaction_data(header, &proofs[0].proof, range, 0)
+            storage_module.index_transaction_data(
+                header,
+                &proofs[0].proof,
+                range,
+                0,
+                DataLedger::Publish,
+            )
         };
         index_header(&long_tx.header, 10, 3)?;
         index_header(&short_header, 20, 2)?;
@@ -1236,7 +1242,13 @@ mod tests {
             ledger_start,
             ledger_start + chunk_count - 1
         ));
-        storage_module.index_transaction_data(&tx.header, &proofs[0].proof, range, 0)
+        storage_module.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            range,
+            0,
+            DataLedger::Publish,
+        )
     }
 
     fn write_chunks(storage_module: &StorageModule, chunks: &[UnpackedChunk]) -> eyre::Result<()> {
@@ -1348,6 +1360,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
             0,
+            DataLedger::Publish,
         )
         .unwrap();
     }

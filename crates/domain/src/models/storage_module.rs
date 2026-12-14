@@ -9312,8 +9312,9 @@ impl StorageModule {
         tx_path: &TxPath,
         chunk_range: LedgerChunkRange,
         block_height: u64,
+        ledger: DataLedger,
     ) -> eyre::Result<()> {
-        self.index_transaction_data_in(data_tx, tx_path, chunk_range, block_height, None, None)
+        self.index_transaction_data_in(data_tx, tx_path, chunk_range, block_height, ledger, None)
     }
 
     /// [`Self::index_transaction_data`], plus the ledger placement that owns this copy.
@@ -9333,7 +9334,7 @@ impl StorageModule {
         tx_path: &TxPath,
         chunk_range: LedgerChunkRange,
         block_height: u64,
-        ledger: Option<DataLedger>,
+        ledger: DataLedger,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
         let (captured, captured_generation) = {
@@ -9351,8 +9352,7 @@ impl StorageModule {
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
         let data_commitment = data_tx.data_commitment(&self.config.data_tree_geometry());
-        let inclusion_ledger_id = ledger.map_or(data_tx.ledger_id, |value| value.get_id());
-        let binding = TxLeafBinding::from_header(inclusion_ledger_id, data_tx);
+        let binding = TxLeafBinding::from_header(ledger.get_id(), data_tx);
         let geometry = self.config.data_tree_geometry();
 
         // Rows are computed. The commit has not started. A test can reset
@@ -9377,7 +9377,7 @@ impl StorageModule {
 
         for (interval, submodule) in self.submodules.overlapping(partition_overlap) {
             submodule.db.update_registration(|tx| -> eyre::Result<()> {
-                if let (Some(ledger), Some(tx_index)) = (ledger, tx_index) {
+                if let Some(tx_index) = tx_index {
                     tx.note_placement_origin(ledger.get_id(), block_height, tx_index)?;
                 }
                 // Because each submodule index receives a copy of the path, we need to clone it
@@ -13817,10 +13817,22 @@ mod tests {
         let header = data_header(data_root, data_size);
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, 7));
         let height = 11_u64;
-        storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
+        storage_module.index_transaction_data(
+            &header,
+            &vec![1, 2, 3, 4],
+            range,
+            height,
+            DataLedger::Submit,
+        )?;
         assert_index_consistent(&storage_module)?;
         // Same tx again: the interval, data-root row, and pending job stay owned.
-        storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
+        storage_module.index_transaction_data(
+            &header,
+            &vec![1, 2, 3, 4],
+            range,
+            height,
+            DataLedger::Submit,
+        )?;
         assert_index_consistent(&storage_module)?;
 
         let jobs = storage_module.pending_body_migrations()?;
@@ -17084,7 +17096,7 @@ mod tests {
             &tx_path,
             range,
             11,
-            Some(DataLedger::Publish),
+            DataLedger::Publish,
             Some(tx_index),
         )
     }
@@ -17416,6 +17428,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             tx_range,
             block_height,
+            DataLedger::Submit,
         )?;
 
         let jobs = storage_module.pending_body_migrations()?;
@@ -17535,6 +17548,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             tx_range,
             block_height,
+            DataLedger::Submit,
         )?;
         assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
 
@@ -17586,6 +17600,7 @@ mod tests {
                 &vec![at as u8],
                 LedgerChunkRange(ledger_chunk_offset_ii!(at, at)),
                 height,
+                DataLedger::Submit,
             )
         };
         let geometry = storage_module.config.data_tree_geometry();
@@ -17675,6 +17690,7 @@ mod tests {
             &vec![1, 2, 3, 4, 5, 6],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 5)),
             height,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             storage_module.pending_body_coverage_ranges()?,
@@ -17704,6 +17720,7 @@ mod tests {
             &vec![9],
             LedgerChunkRange(ledger_chunk_offset_ii!(8, 8)),
             height,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             storage_module.pending_body_coverage_ranges()?,
@@ -17739,6 +17756,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
 
@@ -17792,6 +17810,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
         Ok((tmp_dir, storage_module, chunk))
@@ -17832,6 +17851,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
         storage_module.fail_next_index_commit();
@@ -17895,6 +17915,7 @@ mod tests {
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Submit,
         )?;
 
         let busy = PartitionChunkOffset::from(0);
@@ -17927,6 +17948,7 @@ mod tests {
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Submit,
         )?;
 
         storage_module.fail_entropy_read_at(2);
@@ -17962,6 +17984,7 @@ mod tests {
                 &path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
                 0,
+                DataLedger::Submit,
             )?;
             storage_module.deposit_data_chunk(&UnpackedChunk {
                 data_tree_root: DataTreeRoot(data_root),
@@ -18043,6 +18066,7 @@ mod tests {
                 &path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
                 0,
+                DataLedger::Submit,
             )?;
             chunks.push(UnpackedChunk {
                 data_tree_root: DataTreeRoot(data_root),
@@ -18118,6 +18142,7 @@ mod tests {
             &path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         storage.deposit_data_chunk(&UnpackedChunk {
             data_tree_root: DataTreeRoot(data_root),
@@ -18220,6 +18245,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             0,
+            DataLedger::Submit,
         )?;
         Ok(unpacked)
     }
@@ -18247,6 +18273,7 @@ mod tests {
             &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             0,
+            DataLedger::Submit,
         )?;
         Ok((unpacked, tx.header, tx_path))
     }
@@ -18505,6 +18532,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             0,
+            DataLedger::Submit,
         )?;
         for chunk in &unpacked {
             storage.write_data_chunk(chunk)?;
@@ -18559,6 +18587,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             0,
+            DataLedger::Submit,
         )?;
         for chunk in unpacked.iter().filter(|chunk| chunk.tx_offset.0 != 3) {
             storage.write_data_chunk(chunk)?;
@@ -19199,6 +19228,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(start, end)),
             0,
+            DataLedger::Submit,
         )?;
 
         // No write_data_chunk: every offset is a residual hole (Entropy, no data_path).
@@ -19598,6 +19628,7 @@ mod tests {
             &tx_paths[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = tx
             .data_chunks()?
@@ -20895,6 +20926,7 @@ mod tests {
             &vec![9, 8, 7, 6],
             LedgerChunkRange(ledger_chunk_offset_ii!(5, 5)),
             40,
+            DataLedger::Submit,
         )?;
         for (_, submodule) in storage.submodules.iter() {
             submodule.db.sync_group()?;
@@ -21399,6 +21431,7 @@ mod tests {
                 &tx_path,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
+                DataLedger::Submit,
             );
 
             for chunk in tx.data_chunks()? {
@@ -21904,6 +21937,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         storage
             .write_data_chunk(&unpacked[0])
@@ -24178,7 +24212,7 @@ mod tests {
             &tx_path,
             range,
             11,
-            Some(DataLedger::Submit),
+            DataLedger::Submit,
             Some(0),
         )?;
         Ok(header.data_commitment(&storage.config.data_tree_geometry()))
@@ -25073,6 +25107,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = five_byte_chunk(data_root);
 
@@ -25264,6 +25299,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
+            DataLedger::Submit,
         )?;
         storage.write_data_chunk(&replacement[0])?;
         storage.force_sync_pending_chunks()?;
@@ -25479,6 +25515,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, last)),
             block_height,
+            DataLedger::Submit,
         )?;
         Ok((unpacked, tx.header.data_tree_root))
     }
@@ -26151,6 +26188,7 @@ mod tests {
             &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             1,
+            DataLedger::Submit,
         )?;
         assert!(
             reopened.is_data_root_index_ready_at(offset),

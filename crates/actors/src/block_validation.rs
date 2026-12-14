@@ -13129,6 +13129,7 @@ mod ingress_proof_local_bytes_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )
         .unwrap();
 
@@ -13200,6 +13201,7 @@ mod ingress_proof_local_bytes_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )
         .unwrap();
         let chunk_size = config.consensus.chunk_size as usize;
@@ -13776,6 +13778,7 @@ mod ingress_proof_local_bytes_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )
         .unwrap();
         Arc::new(sm)

@@ -33,8 +33,8 @@ use std::time::Duration;
 use eyre::eyre;
 use irys_domain::{BatchEnqueueItem, ChunkType, RecallChunks, StorageModule};
 use irys_types::{
-    Base64, DataTransactionHeader, H256, LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset,
-    TxChunkOffset, UnpackedChunk, hash_sha256, ii, ledger_chunk_offset_ii,
+    Base64, DataLedger, DataTransactionHeader, H256, LedgerChunkOffset, LedgerChunkRange,
+    PartitionChunkOffset, TxChunkOffset, UnpackedChunk, hash_sha256, ii, ledger_chunk_offset_ii,
     partition_chunk_offset_ii,
 };
 use rand::rngs::StdRng;
@@ -730,7 +730,13 @@ fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
 }
 
 fn commit_built(module: &StorageModule, built: &BuiltTx) -> eyre::Result<()> {
-    module.index_transaction_data(&built.header, &built.tx_path, built.range, BLOCK_HEIGHT)?;
+    module.index_transaction_data(
+        &built.header,
+        &built.tx_path,
+        built.range,
+        BLOCK_HEIGHT,
+        DataLedger::Submit,
+    )?;
     Ok(())
 }
 

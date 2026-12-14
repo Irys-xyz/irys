@@ -1072,6 +1072,7 @@ mod tests {
             &paths[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             1,
+            DataLedger::Submit,
         )?;
         module.write_data_chunk(&chunks[0])?;
         module.force_sync_pending_chunks()?;

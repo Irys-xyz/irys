@@ -172,7 +172,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        Some(DataLedger::Publish),
+        DataLedger::Publish,
         Some(0),
     )?;
 
@@ -208,7 +208,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        Some(DataLedger::Publish),
+        DataLedger::Publish,
         Some(1),
     )?;
 
@@ -252,7 +252,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        Some(DataLedger::Publish),
+        DataLedger::Publish,
         Some(2),
     )?;
 
@@ -302,7 +302,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
             tx_path,
             tx_ledger_range,
             0,
-            Some(DataLedger::Publish),
+            DataLedger::Publish,
             Some(3),
         )?;
     }
@@ -352,7 +352,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        Some(DataLedger::Publish),
+        DataLedger::Publish,
         Some(4),
     )?;
 

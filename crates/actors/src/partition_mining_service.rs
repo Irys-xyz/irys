@@ -1549,7 +1549,7 @@ mod tests {
                     &proofs[0].proof,
                     LedgerChunkRange(ledger_chunk_offset_ii!(0, tx_chunks - 1)),
                     1,
-                    Some(DataLedger::Submit),
+                    DataLedger::Submit,
                     Some(0),
                 )
                 .expect("index transaction");

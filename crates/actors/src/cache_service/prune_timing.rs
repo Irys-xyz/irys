@@ -319,6 +319,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                 &path.proof,
                 LedgerChunkRange(nodit::interval::ii(offset.into(), offset.into())),
                 height,
+                DataLedger::Submit,
             )?;
             eyre::ensure!(
                 storage.write_chunk(

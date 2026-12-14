@@ -3288,6 +3288,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = UnpackedChunk {
             data_tree_root: DataTreeRoot(data_root),
@@ -3785,6 +3786,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
+            DataLedger::Submit,
         )?;
         Ok(storage_module)
     }
@@ -5418,6 +5420,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = UnpackedChunk {
             data_tree_root: DataTreeRoot(data_root),
@@ -5545,6 +5548,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
             std::sync::RwLock::new(vec![Arc::clone(&storage_module)]),
@@ -8532,6 +8536,7 @@ mod tests {
                     &proofs[0].proof,
                     LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
                     0,
+                    DataLedger::Submit,
                 )
                 .expect("index transaction");
         }

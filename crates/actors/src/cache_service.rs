@@ -2861,7 +2861,13 @@ mod tests {
             std::slice::from_ref(header),
             storage.config.consensus.chunk_size,
         )?;
-        storage.index_transaction_data(header, &paths[0].proof, range, block_height)
+        storage.index_transaction_data(
+            header,
+            &paths[0].proof,
+            range,
+            block_height,
+            DataLedger::Submit,
+        )
     }
 
     /// A guard holding one storage module that genuinely reports `offsets` of
@@ -3442,6 +3448,7 @@ mod tests {
             &old_paths[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
+            DataLedger::Submit,
         )?;
         storage.write_data_chunk(&chunk)?;
         storage.force_sync_pending_chunks()?;
@@ -3463,6 +3470,7 @@ mod tests {
                 new_ledger_offset
             )),
             2,
+            DataLedger::Submit,
         )?;
         new_storage.sync_index_registrations()?;
         let placements = storage.collect_data_root_infos(data_commitment)?.0.len()
@@ -5795,6 +5803,7 @@ mod tests {
                         LedgerChunkOffset::from(ledger_at),
                     )),
                     0,
+                    DataLedger::Submit,
                 )?;
                 let named = sm
                     .data_root_and_tx_offset_at(partition_zero)?

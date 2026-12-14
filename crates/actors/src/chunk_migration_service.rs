@@ -767,7 +767,7 @@ fn update_storage_module_indexes(
                 &tx_path_proof.to_vec(),
                 tx_chunk_range,
                 block_height,
-                Some(ledger),
+                ledger,
                 Some(tx_index),
             )
             .map_err(|e| {
@@ -2227,6 +2227,7 @@ mod tests {
                     LedgerChunkOffset::from(at + 1),
                 )),
                 1,
+                DataLedger::Submit,
             )?;
         }
         assert_eq!(f.rows()?.len(), 3, "the full list still returns every job");
@@ -2411,6 +2412,7 @@ mod tests {
             &vec![1, 2, 3, 4],
             LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(0_u32, last)),
             1,
+            DataLedger::Submit,
         )?;
 
         let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![sm.clone()])));
@@ -2508,6 +2510,7 @@ mod tests {
             &vec![1, 2, 3, 4],
             LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(0_u32, last)),
             1,
+            DataLedger::Submit,
         )?;
 
         let guard = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![sm.clone()])));
@@ -3376,6 +3379,7 @@ mod tests {
             &vec![1, 2, 3],
             LedgerChunkRange(ie(LedgerChunkOffset::from(0), LedgerChunkOffset::from(1))),
             f.block.height,
+            DataLedger::Submit,
         )?;
         assert_eq!(
             db.wal_sync_count(),

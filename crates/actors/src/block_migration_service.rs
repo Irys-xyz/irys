@@ -2815,7 +2815,13 @@ mod tests {
         let orphan_range =
             LedgerChunkRange(ii(LedgerChunkOffset::from(3), LedgerChunkOffset::from(7)));
         for module in &modules {
-            module.index_transaction_data(&orphan_tx, &orphan_path, orphan_range, 1)?;
+            module.index_transaction_data(
+                &orphan_tx,
+                &orphan_path,
+                orphan_range,
+                1,
+                DataLedger::Submit,
+            )?;
         }
         let (genesis_tx, genesis_path) = body_job(3 * chunk_size)?;
         modules[0].index_transaction_data(
@@ -2823,6 +2829,7 @@ mod tests {
             &genesis_path,
             LedgerChunkRange(ii(LedgerChunkOffset::from(0), LedgerChunkOffset::from(2))),
             0,
+            DataLedger::Submit,
         )?;
         assert_eq!(modules[0].pending_body_migrations()?.len(), 2);
         assert_eq!(modules[1].pending_body_migrations()?.len(), 1);

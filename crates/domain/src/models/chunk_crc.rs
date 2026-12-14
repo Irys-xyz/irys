@@ -969,6 +969,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Submit,
         )?;
         Ok(unpacked[0].clone())
     }

@@ -2309,6 +2309,7 @@ mod tests {
                         submit_start + 1
                     )),
                     0,
+                    irys_types::DataLedger::Submit,
                 )?;
                 let mut entropy = Vec::with_capacity(32);
                 irys_packing::capacity_single::compute_entropy_chunk(

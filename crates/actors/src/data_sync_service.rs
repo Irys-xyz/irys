@@ -2838,6 +2838,7 @@ mod ingress_proof_peer_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
+            DataLedger::Submit,
         )
         .expect("index");
         assert!(sm.write_chunk(
@@ -3132,6 +3133,7 @@ mod write_outcome_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )
         .expect("index transaction");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
@@ -3419,6 +3421,7 @@ mod peer_chunk_validation_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )
         .expect("index transaction");
 
@@ -3589,6 +3592,7 @@ mod peer_chunk_validation_tests {
             &local_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )
         .expect("index local tx at offset 0");
         sm.index_transaction_data(
@@ -3596,6 +3600,7 @@ mod peer_chunk_validation_tests {
             &foreign_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Submit,
         )
         .expect("index foreign tx at offset 1");
 
@@ -3736,6 +3741,7 @@ mod peer_chunk_validation_tests {
             &placed_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 2)),
             0,
+            DataLedger::Submit,
         )
         .expect("index the placed tx at offsets 0 to 2");
 
@@ -3879,6 +3885,7 @@ mod peer_chunk_validation_tests {
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
+                DataLedger::Submit,
             )
             .expect("index tx");
         }
@@ -4520,6 +4527,7 @@ mod residual_scan_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Submit,
         )
         .expect("index");
 
