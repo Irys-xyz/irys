@@ -9,12 +9,12 @@ commitment transactions, and validation keeps data ledgers empty while the
 Fission activation is pending. An empty ledger has the same zero root in the
 old and the new format, so existing blocks still validate.
 
-## Leaf value
+## Transaction entry
 
-The node uses `TX_ROOT_LEAF_TAG = "irys/l1/tx-root/v1/tx-entry"`. The node name table is in
-`crates/data-tree/docs/spec.md` section 3.
+The transaction-entry name is `irys/l1/tx-root/v1/tx-entry`. The node name
+table is in `crates/data-tree/docs/spec.md` section 3.
 
-For transaction `tx` in ledger `ledger_id`, the leaf value is:
+For transaction `tx` in ledger `ledger_id`, the tx entry is:
 
 ```text
 tagged_hash("irys/l1/tx-root/v1/tx-entry",
@@ -29,10 +29,10 @@ tagged_hash("irys/l1/tx-root/v1/tx-entry",
 
 The tagged-hash message is 85 bytes. `tagged_hash` is the BIP-340 construction
 in the data-tree spec.
-`ledger_id` is the ledger entry that holds the leaf. Thus, the Submit leaf and
-the Publish leaf for one transaction are different.
+`ledger_id` is the ledger that holds the tx entry. Thus, the Submit tx entry
+and the Publish tx entry for one transaction are different.
 
-The leaf identifies the transaction, the inclusion ledger, the data tree, the
+The tx entry identifies the transaction, the inclusion ledger, the data tree, the
 raw data size, and the prefix format. A receipt verifier can use block-header
 data only. The verifier does not need a transaction-header lookup. The
 verifier does not need a transaction-signature check.
@@ -45,7 +45,7 @@ The data tree already commits to these bytes. The node did not check
 `prefix_hash` against the data. Thus, this field was a second commitment from
 the signer, and it could disagree with the data permanently.
 
-The transaction-root leaf binds `data_tree_root`, `data_size`, and
+The tx entry binds `data_tree_root`, `data_size`, and
 `prefix_size`. A receipt can prove the prefix bytes with one segment range
 proof. The proof starts at offset 0 and uses the data commitment. The verifier
 only needs the receipt and the block header. It does not need a transaction
@@ -81,8 +81,8 @@ The verifier does these checks:
 
 1. Call `verify_tx_root_proof` with the trusted root, position, count, complete
    transaction entry, chain chunk size, and expected block chunk offset.
-2. The function rebuilds `tx_root_leaf(ledger_id, owning_tx)` and requires the
-   opened value to equal it.
+2. The function rebuilds `tx_entry_hash` from the complete `TxRootEntry` and
+   requires the value opened from the tree leaf to equal it.
 3. The function requires the returned `[start, end)` range to equal the
    transaction chunk range in the block ledger entry.
 4. The function requires
@@ -93,7 +93,7 @@ opened range to equal that transaction's chunk range.
 
 ## Stored path binding
 
-The V5 submodule record stores the inputs of one transaction-root leaf:
+The V5 submodule record stores the inputs of one tx entry:
 
 - `ledger_id`
 - `tx_id`
@@ -103,14 +103,14 @@ The V5 submodule record stores the inputs of one transaction-root leaf:
 - `metadata_format`
 
 These fields use 85 bytes. The record does not store `data_commitment`,
-`tx_root`, the leaf value, `leaf_index`, or `leaf_count`.
+`tx_root`, the tx-entry value, `leaf_index`, or `leaf_count`.
 
 When the node reads a stored `tx_path`, it first checks the path format. The
 path length must be more than zero and must be a multiple of 40 bytes. The
-first 40-byte step contains the 32-byte leaf value and its 8-byte note. The
-node builds the leaf value from all fields in the record. It requires this
+first 40-byte step contains the 32-byte tree-leaf value and its 8-byte note.
+The node builds the tx entry from all fields in the record. It requires this
 value to equal the value in the first step. Thus, the check binds
-`data_tree_root` and all other leaf inputs to the stored path.
+`data_tree_root` and all other tx-entry inputs to the stored path.
 
 This local check does not walk the path to a `tx_root`. It does not prove the
 leaf position or the leaf count. PoA validation gets these values and the
