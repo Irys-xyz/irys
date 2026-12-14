@@ -2,8 +2,9 @@
 """Independent reference for the signer-bound ingress vectors.
 
 Written from crates/data-tree/docs/spec.md only (sections 2-5 and 12).
-Python 3 standard library only. Data bytes: b[i] = (i * 31 + seed) mod 251
-(the vector file's data rule).
+Every hash is the BIP-340 tagged hash of spec section 3 under its L1 registry
+name. Python 3 standard library only. Data bytes:
+b[i] = (i * 31 + seed) mod 251 (the vector file's data rule).
 
 It reads no crate source. It is the source of the output fields of
 crates/data-tree/vectors/ingress-independent.json, so that file checks the
@@ -23,19 +24,25 @@ import hashlib
 import json
 import sys
 
-# §3 tags
-TAG_LEAF = b"\x00"
-TAG_NODE = b"\x01"
-TAG_SIZE = b"\x02"
-TAG_CHUNK_INDEX = b"\x08"
-TAG_INGRESS_SEGMENT = b"\x09"
-TAG_INGRESS_CHUNK = b"\x0a"
-TAG_INGRESS_RANGE = b"\x0b"
-TAG_DATA_COMMITMENT = b"\x0c"
+# §3 L1 name registry
+NAME_SEGMENT_LEAF = "irys/l1/data-root/v1/segment-leaf"
+NAME_NODE = "irys/l1/data-root/v1/node"
+NAME_CHUNK_LEAF = "irys/l1/data-root/v1/chunk-leaf"
+NAME_SIZE_WITNESS = "irys/l1/data-commitment/v1/size-witness"
+NAME_DATA_COMMITMENT = "irys/l1/data-commitment/v1"
+NAME_INGRESS_SEGMENT_LEAF = "irys/l1/ingress-root/v1/segment-leaf"
+NAME_INGRESS_CHUNK_LEAF = "irys/l1/ingress-root/v1/chunk-leaf"
+NAME_INGRESS_RANGE_WITNESS = "irys/l1/ingress-root/v1/range-witness"
 
 
 def sha256(data):
     return hashlib.sha256(data).digest()
+
+
+# §3: tagged_hash(name, msg) = SHA-256(SHA-256(name) ‖ SHA-256(name) ‖ msg)
+def tagged_hash(name, msg):
+    name_hash = sha256(name.encode("ascii"))
+    return sha256(name_hash + name_hash + msg)
 
 
 def be16(value):
@@ -55,31 +62,33 @@ def be64(value):
 
 # §3 hash functions
 def leaf(segment_bytes):
-    return sha256(TAG_LEAF + segment_bytes)
+    return tagged_hash(NAME_SEGMENT_LEAF, segment_bytes)
 
 
 def node(left, right):
-    return sha256(TAG_NODE + left + right)
+    return tagged_hash(NAME_NODE, left + right)
 
 
 def size_witness(chunk_size, segments_per_chunk, data_size):
-    return sha256(TAG_SIZE + be64(data_size) + be64(chunk_size) + be16(segments_per_chunk))
+    return tagged_hash(
+        NAME_SIZE_WITNESS, be64(data_size) + be64(chunk_size) + be16(segments_per_chunk)
+    )
 
 
 def chunk_leaf(chunk_index, chunk_root):
-    return sha256(TAG_CHUNK_INDEX + be32(chunk_index) + chunk_root)
+    return tagged_hash(NAME_CHUNK_LEAF, be32(chunk_index) + chunk_root)
 
 
 def data_commitment(data_tree_root, witness):
-    return sha256(TAG_DATA_COMMITMENT + data_tree_root + witness)
+    return tagged_hash(NAME_DATA_COMMITMENT, data_tree_root + witness)
 
 
 def ingress_segment_leaf(signer, segment_bytes):
-    return sha256(TAG_INGRESS_SEGMENT + signer + segment_bytes)
+    return tagged_hash(NAME_INGRESS_SEGMENT_LEAF, signer + segment_bytes)
 
 
 def ingress_chunk_leaf(chunk_index, signer_chunk_root):
-    return sha256(TAG_INGRESS_CHUNK + be32(chunk_index) + signer_chunk_root)
+    return tagged_hash(NAME_INGRESS_CHUNK_LEAF, be32(chunk_index) + signer_chunk_root)
 
 
 class Geometry:
@@ -179,13 +188,14 @@ def data_segment_leaves(segments):
 
 
 def ingress_segment_leaves(signer, segments):
-    # §12.2: unused trailing positions use ingress_empty(S, 0) = H(0x09 ‖ S).
-    empty_leaf = sha256(TAG_INGRESS_SEGMENT + signer)
+    # §12.2: unused trailing positions use
+    # ingress_empty(S, 0) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S).
+    empty_leaf = tagged_hash(NAME_INGRESS_SEGMENT_LEAF, signer)
     return [empty_leaf if s is None else ingress_segment_leaf(signer, s) for s in segments]
 
 
 def ingress_empty(signer, height):
-    value = sha256(TAG_INGRESS_SEGMENT + signer)
+    value = tagged_hash(NAME_INGRESS_SEGMENT_LEAF, signer)
     for _ in range(height):
         value = node(value, value)
     return value
@@ -198,9 +208,9 @@ def ingress_range_witness(geometry, commitment, data_size, signer, chunk_start, 
     range_start = chunk_start * geometry.chunk_size
     range_end = min(data_size, chunk_end * geometry.chunk_size)
     range_size = range_end - range_start
-    witness = sha256(
-        TAG_INGRESS_RANGE
-        + commitment
+    witness = tagged_hash(
+        NAME_INGRESS_RANGE_WITNESS,
+        commitment
         + be64(data_size)
         + be64(geometry.chunk_size)
         + be16(geometry.segments_per_chunk)
@@ -291,12 +301,19 @@ def spec_section_10_self_check():
 
     testing = Geometry(32, 4)
     mainnet = Geometry(262144, 64)
-    expect("leaf('')", leaf(b""), "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d")
-    expect(
-        "size_witness(G,917504)",
-        size_witness(262144, 64, 917504),
-        "438a131aaf3445c16ab8b8f66374f8ec253f8bce7acc9efd91f722e2409ef89e",
-    )
+    expect("leaf('')", leaf(b""), "8eb04a374f552f39db73c204512fe4846907d94d0390be3cfcd68e332983adf1")
+    empty = leaf(b"")
+    for _ in range(6):
+        empty = node(empty, empty)
+    expect("empty(6)", empty, "a3d9024a1541bd3defe24668ed8b1501711fef24326a0e115f8bc8e07034d65a")
+    printed_size_witness = {
+        1: "231682c979289dea598a0c7c5ebd11c8f142fc755b3761e5445457df42e45942",
+        4096: "648b7aac2b945ae869dff64c43277b2a3efd5f01713c4e60acb886fb8972085f",
+        262144: "8530188c4fca84019466ce8d7807bb40dfdde4ada6d62e1a554607eef3c57e3d",
+        917504: "7a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+    }
+    for n, want in printed_size_witness.items():
+        expect(f"size_witness(G,{n})", size_witness(262144, 64, n), want)
 
     def plain_data(data_size):
         return bytes(i % 251 for i in range(data_size))
@@ -313,53 +330,94 @@ def spec_section_10_self_check():
         )
 
     printed_testing = {
-        1: ("0f5fe2ca48d3d3f37848fc851257fc094c8b27feaa82c905b2b8ffbd177f6543",
-            "1484789ef786ac19d899870f09c570e3b30fe569357bd172b51042e87735ab87"),
-        33: ("3bf5a0750be0980d8941fdf6778ba8b61b633599aee08a7d710d8566a4baa787",
-             "77c6b9844bda984296e32693cb0e2e476318b0e5f0815372e89a0d4759756d32"),
-        157: ("ca4c355dba86031d9f6eb8d8955305abf03cdc51de06ed264873a247148d64e1",
-              "bee0d214ef6d2eaad82388b88e0177ec34ba4c6d7b59a4b280b8dd2bc8517df3"),
+        1: ("f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
+            "8084dc38e4a1c9f35b41f4d7fc158db71085e1c4086ae1b5b6b1802850f7a5ce"),
+        8: ("7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c",
+            "2903d1bf3aa938b1edd54138f7443a8ede121ebaeec8ae2b1eb8e7aec5e7027f"),
+        9: ("64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e",
+            "f2c61bcf0914cfacac5059929d9ee85b30a933bd02291f130a9fd27f87f16b8b"),
+        32: ("4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
+             "22bb2ab489fc1ea466f1122832ac23537d4704200616e68207e0f18ff58e2ffa"),
+        33: ("92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d",
+             "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74"),
+        112: ("fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b",
+              "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e"),
+        157: ("5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
+              "b5af0d58668e0e2dcbdefb6363b0cf4e5610e2553475b2acd837f50def867bb0"),
     }
     for n, (want_root, want_commitment) in printed_testing.items():
         _, root, commitment = roots(testing, plain_data(n))
         expect(f"testing root n={n}", root, want_root)
         expect(f"testing commitment n={n}", commitment, want_commitment)
-    _, root, commitment = roots(mainnet, plain_data(917504))
-    expect("mainnet root 917504", root, "7f4f92981ff51822adf2c7f7a394a9536e764256c8bd8b4d5daef31a62b8de07")
-    expect("mainnet commitment 917504", commitment,
-           "9e8167dfda6281659470abcf2a89e0529e79142f29d7e198061b41c6d1bb907d")
+    printed_mainnet = {
+        1: ("7232f1b5d5fa7d49cc2ea4ebf5399bc9f4ca5282d5127295dcc9b40d309e700b",
+            "81541bf20dc6e3b8a1c2b0725cd21b7588ceeaa2154685e1117022a7015176ad"),
+        4095: ("ed96c8f7d57d511c8e617b3de0398fc27ee58d7123cefc8029f0a1ac44127328",
+               "d5f29dd210e6f91d0c3a4511c8a4dde7f6e6d6480bd5505254177884b99e3c78"),
+        4096: ("348af6752f79447afc7328d6a3f7c16a5a1117bfac1a45f4eba2ccd346d4a1b8",
+               "723427b865512433a4bc8162d996312544fae1f65d9c614857af8f3fcb5c3e74"),
+        4097: ("ced9b1beb0e51841ad80ab8bc7d2e494655d4bb0f8443b0249d886c095f2caf0",
+               "a77116564062c2c9e13f2b86d0003bdd6c7f76d38b721ea2a04fba2885a263f6"),
+        262143: ("c843ec0da8fa1c48315f51fdc55dae90e48a9663cbd879448bcc0648ba7f3d22",
+                 "b5b23f6f4f4936d52eb9afb7ec4ccaa1fbbcd6b304c0ad3c1ff6c2ac459cb6dd"),
+        262144: ("d775a5ca8d6b94197bfa1217233194c3edbba1984c8571383947228a6fd0c3ef",
+                 "fc43bac97ab5391b170c3c4fe73ccb90d4e56f00aad267a7901ccf7715828fc0"),
+        262145: ("9129ad6cb023e604714a761d3a3a768cfec298e546f2adbd104dfd4eb561da0b",
+                 "5404c1d83f34d753d3fcda32da28fa388a2caecfd7578a25c3b9c1aca16d768e"),
+        917504: ("bae320586048e4ae1bae0348fd6a584e81592fbf7c511a6dead603c12ed0e5b6",
+                 "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1"),
+        1310720: ("ce139d506bd3d9486a2bad5f5a3dd44465d6aa00a0ceabbef60e1deb4552b71c",
+                  "a6edaea056aab9c6875cebfe4d5b7d810cbc8e3d75cbd60790e890097666c756"),
+    }
+    for n, (want_root, want_commitment) in printed_mainnet.items():
+        _, root, commitment = roots(mainnet, plain_data(n))
+        expect(f"mainnet root n={n}", root, want_root)
+        expect(f"mainnet commitment n={n}", commitment, want_commitment)
 
-    # Printed n = 112 segment proof (c = 3, j = 1).
+    # Printed n = 112 values: R_3, chunk_leaf(3, R_3), chunk proof c = 2, segment proof (3, 1).
     data = plain_data(112)
     leaves, _, _ = roots(testing, data)
+    chunk_3_leaves = data_segment_leaves(chunk_segments(testing, data, 112, 3))
+    expect("n=112 R_3", perfect_root(chunk_3_leaves),
+           "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2")
+    expect("n=112 chunk_leaf(3,R_3)", leaves[3],
+           "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742")
+    expect("size_witness(testing,112)", size_witness(32, 4, 112),
+           "2d4039ab06653a999ecb02f62bda0701f15d51c2efb424fe40e05b06c3c4a50d")
+    chunk_proof = audit_path(2, leaves) + [size_witness(32, 4, 112)]
+    expect("n=112 chunk proof c=2", b"".join(chunk_proof), "".join([
+        "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742",
+        "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+        "2d4039ab06653a999ecb02f62bda0701f15d51c2efb424fe40e05b06c3c4a50d",
+    ]))
     proof = (
-        perfect_siblings(data_segment_leaves(chunk_segments(testing, data, 112, 3)), 1)
+        perfect_siblings(chunk_3_leaves, 1)
         + audit_path(3, leaves)
         + [size_witness(32, 4, 112)]
     )
     expect("n=112 segment proof (3,1)", b"".join(proof), "".join([
-        "82bdff7cd7950d248431b84dd588f1777777ee141ebc86ac8f72080aaf11e0e5",
-        "fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072a",
-        "fbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc",
-        "4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e399",
-        "80a98067aa92e3bf32b45c5afa5ff2bf38640d51a0e4e338b938bf735f99b0e9",
+        "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
+        "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
+        "9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972",
+        "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+        "2d4039ab06653a999ecb02f62bda0701f15d51c2efb424fe40e05b06c3c4a50d",
     ]))
 
     # Signer-bound ingress table: signer 0x31 x 20, b[i] = i mod 251, n = chunk_size + 1, [0, 2).
     signer = b"\x31" * 20
     expect("ingress_segment_leaf(S,'segment')", ingress_segment_leaf(signer, b"segment"),
-           "fcf16a1cd50e0eb8d33bcfaa4d529ac8a3993b51cfa0ab28514bb85cfb9e3fca")
+           "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002")
     expect("ingress_empty(S,0)", ingress_empty(signer, 0),
-           "0b61b49d1022b3768ea85ae73f92d2995b189eb012228eca13e889fe565cdef3")
+           "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d")
     printed_ingress = [
-        (testing, "4b904bdf79780c1e567865174b000f4f44ab0df700ab89300784058635317bc3",
-         "79edcae98d1bd3ef9ebe4ca9a4c5f001a3537a6066e65c3d441ba947a6e3da19",
-         "057cbb287badea4af311673e3b181b2b819536a4ddd991f1fd4efbfa037ca8aa",
-         "e4769eb187baa5c948582b7a646a68043eae64b3903ecf6d4f344255eb35a71d"),
-        (mainnet, "b967f765443088decff43bcb6f19d3236444250ba75226770d969811721d1c3c",
-         "925c26cd6607ae2f94a8b22eb4cdc4a62ab0ebb128fbe2b8976a61f78810bdb1",
-         "0561051cd9f1fc96852571d251d236489117d8d3e9099681f88458d421355907",
-         "6bad7a1f92e34cace8d891feb652e2bc64522715cee01b8733ce89abaf970e7e"),
+        (testing, "fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993",
+         "17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e",
+         "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
+         "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5"),
+        (mainnet, "54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd",
+         "8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd",
+         "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
+         "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9"),
     ]
     for geometry, want_empty, want_final_root, want_witness, want_ingress_root in printed_ingress:
         n = geometry.chunk_size + 1
