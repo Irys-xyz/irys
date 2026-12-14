@@ -233,10 +233,11 @@ separate read and check them against `dataRoot` with their data paths.
 - `200`: The receipt was built and verified.
 - `400`: The ledger is invalid.
 - `404`: The transaction is unknown, is not in the requested ledger, its
-  canonical inclusion block is unavailable, or a required transaction header
-  is unavailable.
+  canonical inclusion block is unavailable.
 - `500`: The chain does not use mainnet receipt geometry, receipt construction
-  or self-verification fails, or another internal error occurs.
+  or self-verification fails, a required transaction header is unavailable, or
+  another internal error occurs.
+- `503`: The canonical chain is empty.
 
 ## Error and probe conventions
 

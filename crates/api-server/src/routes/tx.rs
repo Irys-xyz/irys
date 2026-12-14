@@ -74,14 +74,26 @@ async fn build_tx_receipt(
         });
     }
 
-    let height =
-        canonical_receipt_height(state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
+    let inclusion =
+        canonical_receipt_block(state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
             id: tx.id.to_string(),
             err: format!("transaction is not included in the {ledger:?} ledger"),
         })?;
-    let block = canonical_block_at_height(state, height)?.ok_or_else(|| ApiError::ErrNoId {
+    let block = block_tree_service::get_block_header(
+        &state.block_tree,
+        &state.db,
+        inclusion.block_hash,
+        false,
+    )
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot load canonical inclusion block by hash: {error:#}"),
+    })?
+    .ok_or_else(|| ApiError::ErrNoId {
         id: tx.id.to_string(),
-        err: format!("canonical inclusion block at height {height} is not available"),
+        err: format!(
+            "canonical inclusion block {} at height {} is not available",
+            inclusion.block_hash, inclusion.height
+        ),
     })?;
     let ledger_entry = block
         .data_ledgers
@@ -180,11 +192,14 @@ fn receipt_previous_total_chunks(
                     block.height - 1
                 ),
             })?;
-        return Ok(previous
+        return previous
             .ledgers
             .iter()
             .find(|entry| entry.ledger == ledger)
-            .map_or(0, |entry| entry.total_chunks));
+            .map(|entry| entry.total_chunks)
+            .ok_or_else(|| ApiError::Internal {
+                err: format!("previous block index item has no {ledger:?} ledger"),
+            });
     }
 
     let previous = block_tree_service::get_block_header(
@@ -202,35 +217,49 @@ fn receipt_previous_total_chunks(
             block.previous_block_hash
         ),
     })?;
-    Ok(previous
+    previous
         .data_ledgers
         .iter()
         .find(|entry| entry.ledger_id == u32::from(ledger))
-        .map_or(0, |entry| entry.total_chunks))
+        .map(|entry| entry.total_chunks)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!("receipt parent has no {ledger:?} ledger"),
+        })
 }
 
-fn canonical_receipt_height(
+#[derive(Clone, Copy, Debug)]
+struct CanonicalReceiptBlock {
+    height: u64,
+    block_hash: H256,
+}
+
+fn canonical_receipt_block(
     state: &ApiState,
     ledger: DataLedger,
     tx_id: H256,
-) -> Result<Option<u64>, ApiError> {
-    let (tip_hash, tip_height, live_submit_height) = {
+) -> Result<Option<CanonicalReceiptBlock>, ApiError> {
+    let (tip_hash, tip_height, live_inclusion) = {
         let tree = state.block_tree.read();
         let (chain, _) = tree.get_canonical_chain();
         let tip = chain.last().ok_or(ApiError::EmptyCanonicalChain)?;
-        let submit_height = (ledger == DataLedger::Submit).then(|| {
-            chain.iter().rev().find_map(|entry| {
-                entry
-                    .header()
-                    .get_data_ledger_tx_ids_ordered(DataLedger::Submit)
-                    .is_some_and(|tx_ids| tx_ids.contains(&tx_id))
-                    .then_some(entry.height())
-            })
+        let inclusion = chain.iter().rev().find_map(|entry| {
+            entry
+                .header()
+                .get_data_ledger_tx_ids_ordered(ledger)
+                .is_some_and(|tx_ids| tx_ids.contains(&tx_id))
+                .then_some(CanonicalReceiptBlock {
+                    height: entry.height(),
+                    block_hash: entry.block_hash(),
+                })
         });
-        (tip.block_hash(), tip.height(), submit_height.flatten())
+        (tip.block_hash(), tip.height(), inclusion)
     };
 
-    match ledger {
+    if live_inclusion.is_some() {
+        return Ok(live_inclusion);
+    }
+
+    let migrated_height = match ledger {
         DataLedger::Publish => ingress_status::canonical_promotion_height(
             tx_id,
             tip_hash,
@@ -241,43 +270,31 @@ fn canonical_receipt_height(
         )
         .map_err(|error| ApiError::Internal {
             err: format!("canonical Publish lookup failed: {error:#}"),
-        }),
-        DataLedger::Submit => {
-            if live_submit_height.is_some() {
-                return Ok(live_submit_height);
-            }
-            state
-                .db
-                .view_eyre(|db_tx| canonical_submit_height(db_tx, &tx_id, tip_height))
-                .map_err(|error| ApiError::Internal {
-                    err: format!("canonical Submit lookup failed: {error:#}"),
-                })
-        }
-        _ => Ok(None),
-    }
-}
-
-fn canonical_block_at_height(
-    state: &ApiState,
-    height: u64,
-) -> Result<Option<IrysBlockHeader>, ApiError> {
-    if let Some(header) = state
-        .block_tree
-        .read()
-        .get_canonical_chain()
-        .0
-        .iter()
-        .find(|entry| entry.height() == height)
-        .map(|entry| entry.header().as_ref().clone())
-    {
-        return Ok(Some(header));
-    }
-    state
+        })?,
+        DataLedger::Submit => state
+            .db
+            .view_eyre(|db_tx| canonical_submit_height(db_tx, &tx_id, tip_height))
+            .map_err(|error| ApiError::Internal {
+                err: format!("canonical Submit lookup failed: {error:#}"),
+            })?,
+        _ => None,
+    };
+    let Some(height) = migrated_height else {
+        return Ok(None);
+    };
+    let header = state
         .db
         .view_eyre(|db_tx| canonical_header_at_height(db_tx, height))
         .map_err(|error| ApiError::Internal {
             err: format!("cannot read canonical block at height {height}: {error:#}"),
-        })
+        })?
+        .ok_or_else(|| ApiError::Internal {
+            err: format!("canonical receipt lookup found height {height} without a block"),
+        })?;
+    Ok(Some(CanonicalReceiptBlock {
+        height,
+        block_hash: header.block_hash(),
+    }))
 }
 
 /// Handles the HTTP POST request for adding a transaction to the mempool.
