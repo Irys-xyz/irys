@@ -254,10 +254,10 @@ impl ChunkProvider {
     }
 
     /// Unpacked chunks for the inclusive ledger span `[from, to]`, ordered by
-    /// ledger offset. A storage read error is omitted when another offset is
-    /// present or absent, and returned when every offset failed to read. Two
-    /// modules can cover one offset during slot turnover: an offset fails only
-    /// when no module served it.
+    /// ledger offset, with one entry per offset. A storage read error is omitted
+    /// when another offset is present or absent, and returned when every offset
+    /// failed to read. Two modules can cover one offset during slot turnover:
+    /// an offset fails only when no module served it.
     pub fn get_unpacked_chunks_by_ledger_span(
         &self,
         ledger: DataLedger,
@@ -461,6 +461,8 @@ impl ChunkProvider {
             }
         }
         out.sort_by_key(|(offset, _)| *offset);
+        // One entry per offset; two modules can cover one offset.
+        out.dedup_by(|later, kept| later.0 == kept.0);
         for (offset, _) in &out {
             failed_offsets.remove(offset);
         }
@@ -1668,6 +1670,32 @@ mod tests {
             )
             .expect("the serving module's chunk is returned");
         assert_eq!(span.len(), 1, "{span:?}");
+        assert_eq!(span[0].1.bytes.0, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn two_modules_on_one_slot_return_one_entry_per_offset() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("span-overlap-dedup", 4);
+        let first = assigned(&config, 0, 0, "hdd0", 4);
+        let second = assigned(&config, 1, 0, "hdd1", 4);
+        let (tx, bytes) = one_chunk(&config, 5);
+        for module in [&first, &second] {
+            pack_entropy(module, &config, 0);
+            index_one(module, &tx, 0);
+            write_one(module, &tx, &bytes);
+            module.sync_pending_chunks()?;
+        }
+
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(first), Arc::new(second)], db);
+        let span = provider.get_unpacked_chunks_by_ledger_span(
+            DataLedger::Publish,
+            LedgerChunkOffset::from(0),
+            LedgerChunkOffset::from(0),
+        )?;
+        assert_eq!(span.len(), 1);
+        assert_eq!(span[0].0, LedgerChunkOffset::from(0));
         assert_eq!(span[0].1.bytes.0, bytes);
         Ok(())
     }
