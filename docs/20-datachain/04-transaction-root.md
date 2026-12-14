@@ -128,8 +128,16 @@ Its root is 32 zero bytes and it has no proofs.
 ## Transaction receipt
 
 A `TxReceipt` proves that one data transaction is in one data ledger of one
-block. The verifier needs the receipt and the block header. It does not need a
-transaction header. It does not check a transaction signature.
+block. It has two verification paths:
+
+- The header path uses the receipt, a signed block header, and the previous
+  ledger total from a trusted chain index. The caller must trust that the block
+  is on its chain. A valid signature alone does not prove chain membership.
+- The anchor path uses the receipt and the current and previous ledger values
+  from a block index that the caller trusts, such as its own synced node. The
+  receipt must not supply any anchor value.
+
+Neither path needs a transaction header or checks a transaction signature.
 
 The block signature covers the RLP signing preimage of the header. The header
 version selects this preimage. A version 1 preimage contains `PoaData.chunk`
@@ -159,6 +167,10 @@ The receipt has these fields:
 - `blockHash`: The base58 block hash.
 - `ledgerId`: The numeric data ledger ID.
 - `txId`: The base58 transaction ID.
+- `leafIndex`: The transaction position in the block ledger entry, as a JSON
+  number in the `u32` range.
+- `leafCount`: The transaction count in the block ledger entry, as a JSON
+  number in the `u32` range.
 - `dataRoot`: The base58 data-tree root.
 - `dataSize`: The raw data size as a decimal JSON string.
 - `prefixSize`: The prefix size as a decimal JSON string.
@@ -177,13 +189,14 @@ complete segments. Thus, the covered byte count can be larger than the
 requested minimum. It is smaller than the requested minimum plus one segment.
 The last data segment can be short.
 
-The verifier does these steps in this order:
+The header verifier does these steps in this order:
 
 1. Check the block-header signature. Check that `blockHash` equals the header
    block hash. The caller must also check that the header is on a chain that
    the caller trusts. Receipt verification does not check chain membership.
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
-   `txIds`. The position is `leaf_index`. The list length is `leaf_count`.
+   `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
+   length from the signed header.
 3. Call `verify_tx_root_proof` with the receipt fields, protocol chunk size,
    and `blockChunkOffset`. It opens the path with the trusted position and
    count, checks the transaction-entry value, checks that the width is
@@ -200,6 +213,22 @@ The verifier does these steps in this order:
    use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
    `verify_segment_range` with `first_segment = 0`. Require the covered byte
    count to be at least `prefixSize`.
+
+The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
+`tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
+from the caller's trusted block index. It checks that the block hash, ledger
+ID, and previous total match the receipt. It then runs steps 3 through 5 with
+the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
+It requires `leafIndex < leafCount`; both values are in the `u32` range.
+
+The receipt position and count are safe hints. The noted count root binds
+`leafCount`, so another count cannot verify against the trusted `tx_root`.
+`leafIndex` selects the opened leaf. Another index either makes the path fail
+or opens another transaction entry. That entry cannot equal this receipt's
+entry because the entry binds `txId`. Consensus block admission also ensures
+that one transaction ID appears at most once in one ledger:
+`SealedBlock::order_transactions` in `crates/types/src/block.rs` inserts every
+ledger ID into `seen_in_ledger` and rejects a repeated ID.
 
 The result contains all bound transaction-entry fields, the proved block chunk
 range, the absolute ledger chunk offset, the prefix bytes, and all covered

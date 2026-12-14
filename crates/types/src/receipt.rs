@@ -1,11 +1,10 @@
 //! Transaction inclusion receipts.
 //!
 //! A receipt binds one data transaction to one block data ledger. Verification
-//! uses only the receipt and the signed block header. The caller must also make
-//! sure that the header is on a chain that the caller trusts. The verifier does
-//! not need the PoA chunk data after it authenticates the header. A version 1
-//! header must contain its signed PoA chunk. A version 2 header can have
-//! `poa.chunk = None`.
+//! uses either a signed block header or values from a block index that the
+//! caller trusts. The verifier does not need the PoA chunk data after it
+//! authenticates a header. A version 1 header must contain its signed PoA
+//! chunk. A version 2 header can have `poa.chunk = None`.
 
 use crate::{
     Base64, DataTreeRoot, H256, IrysBlockHeader, TxRootError, string_u64, verify_tx_root_proof,
@@ -31,6 +30,10 @@ pub struct TxReceipt {
     pub block_hash: H256,
     pub ledger_id: u32,
     pub tx_id: H256,
+    /// Transaction position in the block ledger entry.
+    pub leaf_index: u32,
+    /// Transaction count in the block ledger entry.
+    pub leaf_count: u32,
     #[serde(rename = "dataRoot")]
     pub data_tree_root: DataTreeRoot,
     #[serde(with = "string_u64")]
@@ -53,7 +56,21 @@ pub struct TxReceipt {
     pub range_proof: Option<Base64>,
 }
 
-/// Receipt values that were bound to a signed block header.
+/// Trusted block-index values for one block data ledger.
+///
+/// Every field must come from a block index that the caller trusts, for
+/// example the caller's own synced node. The receipt is not a source for any
+/// anchor field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxRootAnchor {
+    pub block_hash: H256,
+    pub ledger_id: u32,
+    pub tx_root: H256,
+    pub total_chunks: u64,
+    pub previous_total_chunks: u64,
+}
+
+/// Receipt values that were bound to trusted header or block-index values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedTxReceipt {
     pub block_hash: H256,
@@ -69,17 +86,32 @@ pub struct VerifiedTxReceipt {
     pub covered_bytes: Vec<u8>,
 }
 
-/// A receipt did not bind to the supplied block header.
+/// A receipt did not bind to the supplied trusted values.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum TxReceiptError {
     #[error("block header signature is invalid")]
     InvalidBlockSignature,
-    #[error("receipt block hash does not match the block header")]
+    #[error("receipt block hash does not match the trusted block hash")]
     BlockHashMismatch,
+    #[error("receipt ledger id {receipt} does not match anchor ledger id {anchor}")]
+    LedgerIdMismatch { receipt: u32, anchor: u32 },
     #[error("block header has no data ledger {ledger_id}")]
     LedgerNotFound { ledger_id: u32 },
     #[error("transaction {tx_id} is not in data ledger {ledger_id}")]
     TransactionNotFound { ledger_id: u32, tx_id: H256 },
+    #[error("trusted transaction count {leaf_count} exceeds the u32 receipt limit")]
+    LeafCountTooLarge { leaf_count: u64 },
+    #[error(
+        "receipt leaf hints ({receipt_leaf_index}, {receipt_leaf_count}) do not match trusted header values ({trusted_leaf_index}, {trusted_leaf_count})"
+    )]
+    LeafHintsMismatch {
+        receipt_leaf_index: u32,
+        receipt_leaf_count: u32,
+        trusted_leaf_index: u32,
+        trusted_leaf_count: u32,
+    },
+    #[error("receipt leaf index {leaf_index} is outside leaf count {leaf_count}")]
+    InvalidLeafHints { leaf_index: u32, leaf_count: u32 },
     #[error("transaction path is invalid: {0}")]
     InvalidTransactionPath(#[from] NotedError),
     #[error("transaction path opens a different leaf")]
@@ -146,10 +178,91 @@ pub fn verify_tx_receipt(
             ledger_id: receipt.ledger_id,
             tx_id: receipt.tx_id,
         })?;
-    let leaf_count = ledger.tx_ids.len();
+    let leaf_count =
+        u32::try_from(ledger.tx_ids.len()).map_err(|_| TxReceiptError::LeafCountTooLarge {
+            leaf_count: u64::try_from(ledger.tx_ids.len()).unwrap_or(u64::MAX),
+        })?;
+    let leaf_index = u32::try_from(leaf_index).expect("a valid index fits its u32 leaf count");
+    if receipt.leaf_index != leaf_index || receipt.leaf_count != leaf_count {
+        return Err(TxReceiptError::LeafHintsMismatch {
+            receipt_leaf_index: receipt.leaf_index,
+            receipt_leaf_count: receipt.leaf_count,
+            trusted_leaf_index: leaf_index,
+            trusted_leaf_count: leaf_count,
+        });
+    }
 
-    // 3. Open the noted leaf and bind every receipt field and chunk position to it.
     let tx_root = NotedRoot::<TxRootDomain>::from_header(ledger.tx_root.0);
+    verify_tx_receipt_with_trusted_values(
+        receipt,
+        &tx_root,
+        leaf_index,
+        leaf_count,
+        trusted_previous_total_chunks,
+        ledger.total_chunks,
+    )
+}
+
+/// Verify a transaction receipt against a trusted block-index anchor.
+///
+/// This function does no I/O. Every anchor field must come from a block index
+/// that the caller trusts, for example the caller's own synced node. No anchor
+/// field may come from the receipt.
+pub fn verify_tx_receipt_against_anchor(
+    receipt: &TxReceipt,
+    anchor: &TxRootAnchor,
+) -> Result<VerifiedTxReceipt, TxReceiptError> {
+    if receipt.block_hash != anchor.block_hash {
+        return Err(TxReceiptError::BlockHashMismatch);
+    }
+    if receipt.ledger_id != anchor.ledger_id {
+        return Err(TxReceiptError::LedgerIdMismatch {
+            receipt: receipt.ledger_id,
+            anchor: anchor.ledger_id,
+        });
+    }
+
+    let tx_root = NotedRoot::<TxRootDomain>::from_anchor(anchor.tx_root.0);
+    verify_tx_receipt_with_trusted_values(
+        receipt,
+        &tx_root,
+        receipt.leaf_index,
+        receipt.leaf_count,
+        anchor.previous_total_chunks,
+        anchor.total_chunks,
+    )
+}
+
+fn verify_tx_receipt_with_trusted_values(
+    receipt: &TxReceipt,
+    tx_root: &NotedRoot<TxRootDomain>,
+    leaf_index: u32,
+    leaf_count: u32,
+    trusted_previous_total_chunks: u64,
+    trusted_total_chunks: u64,
+) -> Result<VerifiedTxReceipt, TxReceiptError> {
+    if leaf_index >= leaf_count {
+        return Err(TxReceiptError::InvalidLeafHints {
+            leaf_index,
+            leaf_count,
+        });
+    }
+    let leaf_index = usize::try_from(leaf_index).map_err(|_| TxReceiptError::InvalidLeafHints {
+        leaf_index,
+        leaf_count,
+    })?;
+    let leaf_count = usize::try_from(leaf_count).map_err(|_| TxReceiptError::InvalidLeafHints {
+        leaf_index: receipt.leaf_index,
+        leaf_count,
+    })?;
+    if receipt.previous_total_chunks != trusted_previous_total_chunks {
+        return Err(TxReceiptError::PreviousTotalChunksMismatch {
+            receipt: receipt.previous_total_chunks,
+            trusted: trusted_previous_total_chunks,
+        });
+    }
+
+    // Open the noted leaf and bind every receipt field and chunk position to it.
     let tx_path = NotedProof::<TxRootDomain>::from_receipt(receipt.tx_path.0.clone());
     let tx_entry = TxRootEntry {
         ledger_id: receipt.ledger_id,
@@ -161,7 +274,7 @@ pub fn verify_tx_receipt(
         chunk_size: TX_RECEIPT_GEOMETRY.chunk_size(),
     };
     let block_chunk_range = verify_tx_root_proof(
-        &tx_root,
+        tx_root,
         leaf_index,
         leaf_count,
         &tx_path,
@@ -187,26 +300,20 @@ pub fn verify_tx_receipt(
             TxReceiptError::LedgerChunkOffsetOverflow
         }
     })?;
-    if receipt.previous_total_chunks != trusted_previous_total_chunks {
-        return Err(TxReceiptError::PreviousTotalChunksMismatch {
-            receipt: receipt.previous_total_chunks,
-            trusted: trusted_previous_total_chunks,
-        });
-    }
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
     let ledger_chunk_end = trusted_previous_total_chunks
         .checked_add(block_chunk_range.end)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
-    if ledger_chunk_end > ledger.total_chunks {
+    if ledger_chunk_end > trusted_total_chunks {
         return Err(TxReceiptError::ChunkRangeMismatch {
-            expected: trusted_previous_total_chunks..ledger.total_chunks,
+            expected: trusted_previous_total_chunks..trusted_total_chunks,
             actual: ledger_chunk_offset..ledger_chunk_end,
         });
     }
 
-    // 4. The receipt proves complete segments from offset 0. A requested byte
+    // The receipt proves complete segments from offset 0. A requested byte
     // length can therefore make the covered length round up to a segment end.
     let covered_bytes = match (&receipt.bytes, &receipt.range_proof) {
         (Some(bytes), Some(proof)) => {
@@ -317,10 +424,8 @@ mod tests {
         tx.prefix_size = prefix_size;
         tx.metadata_format = 1;
 
-        let mut other = DataTransactionHeader::default();
+        let mut other = tx.clone();
         other.id = H256::repeat_byte(2);
-        other.data_tree_root = DataTreeRoot(H256::repeat_byte(3));
-        other.data_size = 7;
         let txs = vec![tx, other];
         let ledger_id = u32::from(DataLedger::Submit);
         let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
@@ -352,6 +457,8 @@ mod tests {
             block_hash: header.block_hash(),
             ledger_id,
             tx_id: txs[0].id,
+            leaf_index: 0,
+            leaf_count: 2,
             data_tree_root: txs[0].data_tree_root,
             data_size: txs[0].data_size,
             prefix_size: txs[0].prefix_size,
@@ -383,6 +490,17 @@ mod tests {
         super::verify_tx_receipt(receipt, header, receipt.previous_total_chunks)
     }
 
+    fn anchor(fixture: &Fixture) -> TxRootAnchor {
+        let ledger = &fixture.header.data_ledgers[0];
+        TxRootAnchor {
+            block_hash: fixture.receipt.block_hash,
+            ledger_id: fixture.receipt.ledger_id,
+            tx_root: ledger.tx_root,
+            total_chunks: ledger.total_chunks,
+            previous_total_chunks: fixture.receipt.previous_total_chunks,
+        }
+    }
+
     #[test]
     fn honest_receipt_verifies() {
         let fixture = fixture(32);
@@ -395,6 +513,141 @@ mod tests {
             fixture.data[..TX_RECEIPT_GEOMETRY.segment_size() as usize]
         );
         assert_eq!(verified.metadata_format, 1);
+    }
+
+    #[test]
+    fn honest_receipt_verifies_against_anchor() {
+        let fixture = fixture(32);
+        let verified =
+            verify_tx_receipt_against_anchor(&fixture.receipt, &anchor(&fixture)).unwrap();
+        assert_eq!(verified.block_chunk_range, 0..1);
+        assert_eq!(verified.ledger_chunk_offset, 17);
+        assert_eq!(verified.prefix_bytes, fixture.data[..32]);
+    }
+
+    #[test]
+    fn anchor_identity_must_match_receipt() {
+        let fixture = fixture(32);
+        let mut wrong_block = anchor(&fixture);
+        wrong_block.block_hash = H256::repeat_byte(9);
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_block),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        let mut wrong_ledger = anchor(&fixture);
+        wrong_ledger.ledger_id = u32::from(DataLedger::Publish);
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_ledger),
+            Err(TxReceiptError::LedgerIdMismatch {
+                receipt: u32::from(DataLedger::Submit),
+                anchor: u32::from(DataLedger::Publish),
+            })
+        );
+    }
+
+    #[test]
+    fn anchor_root_and_previous_total_are_trusted() {
+        let fixture = fixture(32);
+        let mut wrong_root = anchor(&fixture);
+        wrong_root.tx_root = H256::repeat_byte(9);
+        assert!(matches!(
+            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_root),
+            Err(TxReceiptError::InvalidTransactionPath(_))
+        ));
+
+        let mut wrong_previous = anchor(&fixture);
+        wrong_previous.previous_total_chunks -= 1;
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_previous),
+            Err(TxReceiptError::PreviousTotalChunksMismatch {
+                receipt: 17,
+                trusted: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn anchor_total_must_cover_proved_range() {
+        let fixture = fixture(32);
+        let mut too_short = anchor(&fixture);
+        too_short.total_chunks = fixture.receipt.previous_total_chunks;
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&fixture.receipt, &too_short),
+            Err(TxReceiptError::ChunkRangeMismatch {
+                expected: 17..17,
+                actual: 17..18,
+            })
+        );
+    }
+
+    #[test]
+    fn anchor_count_root_binds_leaf_count() {
+        let fixture = fixture(32);
+        let mut receipt = fixture.receipt.clone();
+        receipt.leaf_count += 1;
+        assert!(matches!(
+            verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
+            Err(TxReceiptError::InvalidTransactionPath(_))
+        ));
+    }
+
+    #[test]
+    fn anchor_leaf_index_cannot_open_another_tx_with_the_same_data() {
+        let fixture = fixture(32);
+        assert_eq!(fixture.txs[0].data_tree_root, fixture.txs[1].data_tree_root);
+        assert_eq!(fixture.txs[0].data_size, fixture.txs[1].data_size);
+        assert_ne!(fixture.txs[0].id, fixture.txs[1].id);
+
+        let mut receipt = fixture.receipt.clone();
+        receipt.leaf_index = 1;
+        receipt.tx_path = Base64(fixture.paths[1].clone());
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
+            Err(TxReceiptError::LeafMismatch)
+        );
+    }
+
+    #[test]
+    fn anchor_rejects_leaf_index_at_or_past_count() {
+        let fixture = fixture(32);
+        let mut receipt = fixture.receipt.clone();
+        receipt.leaf_index = receipt.leaf_count;
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
+            Err(TxReceiptError::InvalidLeafHints {
+                leaf_index: 2,
+                leaf_count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn header_path_requires_matching_leaf_hints() {
+        let fixture = fixture(32);
+        let mut receipt = fixture.receipt.clone();
+        receipt.leaf_index = 1;
+        assert_eq!(
+            verify_tx_receipt(&receipt, &fixture.header),
+            Err(TxReceiptError::LeafHintsMismatch {
+                receipt_leaf_index: 1,
+                receipt_leaf_count: 2,
+                trusted_leaf_index: 0,
+                trusted_leaf_count: 2,
+            })
+        );
+
+        receipt = fixture.receipt.clone();
+        receipt.leaf_count = 1;
+        assert_eq!(
+            verify_tx_receipt(&receipt, &fixture.header),
+            Err(TxReceiptError::LeafHintsMismatch {
+                receipt_leaf_index: 0,
+                receipt_leaf_count: 1,
+                trusted_leaf_index: 0,
+                trusted_leaf_count: 2,
+            })
+        );
     }
 
     #[test]
@@ -647,7 +900,19 @@ mod tests {
         assert!(json["txPath"].is_string());
         assert!(json["bytes"].is_string());
         assert!(json["rangeProof"].is_string());
+        assert!(json["leafIndex"].is_number());
+        assert!(json["leafCount"].is_number());
+        assert_eq!(json["leafIndex"], 0);
+        assert_eq!(json["leafCount"], 2);
         assert_eq!(json["dataSize"], fixture.receipt.data_size.to_string());
         assert_eq!(json["prefixSize"], "32");
+    }
+
+    #[test]
+    fn receipt_json_rejects_leaf_values_above_u32() {
+        let fixture = fixture(32);
+        let mut json = serde_json::to_value(&fixture.receipt).unwrap();
+        json["leafCount"] = serde_json::json!(u64::from(u32::MAX) + 1);
+        assert!(serde_json::from_value::<TxReceipt>(json).is_err());
     }
 }

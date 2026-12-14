@@ -5,8 +5,8 @@ use irys_api_client::{ApiClient as _, ApiClientExt as _, IrysApiClient};
 use irys_chain::IrysNodeCtx;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxReceiptError, irys::IrysSigner,
-    verify_tx_receipt,
+    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxReceiptError, TxRootAnchor, irys::IrysSigner,
+    verify_tx_receipt, verify_tx_receipt_against_anchor,
 };
 use std::time::Duration;
 
@@ -40,25 +40,41 @@ async fn wait_for_ledger_block(
     .await?
 }
 
-async fn parent_ledger_total(
-    client: &IrysApiClient,
+fn anchor_from_block_index(
     node: &IrysNodeTest<IrysNodeCtx>,
     header: &irys_types::IrysBlockHeader,
     ledger: DataLedger,
-) -> eyre::Result<u64> {
-    if header.height == 0 {
-        return Ok(0);
-    }
-    let parent = client
-        .get_block_by_hash(node.get_peer_addr(), header.previous_block_hash, true)
-        .await?
-        .ok_or_else(|| eyre::eyre!("peer has no receipt parent block header"))?
-        .irys;
-    Ok(parent
-        .data_ledgers
+) -> eyre::Result<TxRootAnchor> {
+    let index = node.node_ctx.block_index_guard.read();
+    let item = index.get_item(header.height).ok_or_else(|| {
+        eyre::eyre!(
+            "block index has no receipt block at height {}",
+            header.height
+        )
+    })?;
+    let ledger_item = item
+        .ledgers
         .iter()
-        .find(|entry| entry.ledger_id == u32::from(ledger))
-        .map_or(0, |entry| entry.total_chunks))
+        .find(|entry| entry.ledger == ledger)
+        .ok_or_else(|| eyre::eyre!("block index receipt block has no {ledger:?} ledger"))?;
+    let previous_total_chunks = header
+        .height
+        .checked_sub(1)
+        .and_then(|height| index.get_item(height))
+        .and_then(|item| {
+            item.ledgers
+                .into_iter()
+                .find(|entry| entry.ledger == ledger)
+        })
+        .map_or(0, |entry| entry.total_chunks);
+
+    Ok(TxRootAnchor {
+        block_hash: item.block_hash,
+        ledger_id: u32::from(ledger),
+        tx_root: ledger_item.tx_root,
+        total_chunks: ledger_item.total_chunks,
+        previous_total_chunks,
+    })
 }
 
 #[test_log::test(tokio::test)]
@@ -97,7 +113,12 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .wait_for_ingress_proofs(vec![tx.header.id], WAIT_SECONDS)
         .await?;
     let publish_block = wait_for_ledger_block(&genesis, tx.header.id, DataLedger::Publish).await?;
-    peer.wait_until_height(publish_block.height, WAIT_SECONDS)
+    let confirmation_block = genesis.mine_block().await?;
+    peer.wait_until_height(confirmation_block.height, WAIT_SECONDS)
+        .await?;
+    peer.wait_for_block_in_index(submit_block.height, false, WAIT_SECONDS)
+        .await?;
+    peer.wait_for_block_in_index(publish_block.height, false, WAIT_SECONDS)
         .await?;
 
     let submit = client
@@ -139,18 +160,45 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("peer has no Publish block header"))?
         .irys;
 
-    let submit_previous_total =
-        parent_ledger_total(&client, &peer, &submit_header, DataLedger::Submit).await?;
-    let publish_previous_total =
-        parent_ledger_total(&client, &peer, &publish_header, DataLedger::Publish).await?;
-    assert_eq!(submit.previous_total_chunks, submit_previous_total);
-    assert_eq!(publish.previous_total_chunks, publish_previous_total);
-    assert_eq!(across_chunk.previous_total_chunks, submit_previous_total);
+    let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
+    let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
+    assert_eq!(
+        submit.previous_total_chunks,
+        submit_anchor.previous_total_chunks
+    );
+    assert_eq!(
+        publish.previous_total_chunks,
+        publish_anchor.previous_total_chunks
+    );
+    assert_eq!(
+        across_chunk.previous_total_chunks,
+        submit_anchor.previous_total_chunks
+    );
 
-    let submit_verified = verify_tx_receipt(&submit, &submit_header, submit_previous_total)?;
-    let publish_verified = verify_tx_receipt(&publish, &publish_header, publish_previous_total)?;
-    let extended_verified =
-        verify_tx_receipt(&across_chunk, &submit_header, submit_previous_total)?;
+    let submit_verified =
+        verify_tx_receipt(&submit, &submit_header, submit_anchor.previous_total_chunks)?;
+    let publish_verified = verify_tx_receipt(
+        &publish,
+        &publish_header,
+        publish_anchor.previous_total_chunks,
+    )?;
+    let extended_verified = verify_tx_receipt(
+        &across_chunk,
+        &submit_header,
+        submit_anchor.previous_total_chunks,
+    )?;
+    assert_eq!(
+        verify_tx_receipt_against_anchor(&submit, &submit_anchor)?,
+        submit_verified
+    );
+    assert_eq!(
+        verify_tx_receipt_against_anchor(&publish, &publish_anchor)?,
+        publish_verified
+    );
+    assert_eq!(
+        verify_tx_receipt_against_anchor(&across_chunk, &submit_anchor)?,
+        extended_verified
+    );
     assert_eq!(submit_verified.prefix_bytes, data[..32]);
     assert_eq!(publish_verified.prefix_bytes, data[..32]);
     assert_eq!(
@@ -166,7 +214,11 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     let mut tampered = submit.clone();
     tampered.bytes.as_mut().expect("receipt bytes").0[0] ^= 1;
     assert!(matches!(
-        verify_tx_receipt(&tampered, &submit_header, submit_previous_total),
+        verify_tx_receipt(
+            &tampered,
+            &submit_header,
+            submit_anchor.previous_total_chunks
+        ),
         Err(TxReceiptError::InvalidDataProof(_))
     ));
 

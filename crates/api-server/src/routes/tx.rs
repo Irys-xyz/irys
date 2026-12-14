@@ -105,6 +105,13 @@ async fn build_tx_receipt(
             id: tx.id.to_string(),
             err: format!("transaction is not in the {ledger:?} inclusion block"),
         })?;
+    let receipt_leaf_index = u32::try_from(leaf_index).map_err(|_| ApiError::Internal {
+        err: String::from("transaction position does not fit in a receipt"),
+    })?;
+    let receipt_leaf_count =
+        u32::try_from(ledger_entry.tx_ids.len()).map_err(|_| ApiError::Internal {
+            err: String::from("transaction count does not fit in a receipt"),
+        })?;
     let headers = get_data_tx_in_parallel(
         ledger_entry.tx_ids.iter().copied().collect(),
         &state.mempool_guard,
@@ -251,6 +258,8 @@ async fn build_tx_receipt(
         block_hash: block.block_hash(),
         ledger_id: u32::from(ledger),
         tx_id: tx.id,
+        leaf_index: receipt_leaf_index,
+        leaf_count: receipt_leaf_count,
         data_tree_root: tx.data_tree_root,
         data_size: tx.data_size,
         prefix_size: tx.prefix_size,

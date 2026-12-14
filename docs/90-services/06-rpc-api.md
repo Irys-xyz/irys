@@ -189,10 +189,11 @@ required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. `length` is optional. It is the minimum number of data bytes
 to prove from offset 0. Its default is the transaction `prefixSize`.
 
-The receipt verifier needs the signed block header. A version 1 header must
-contain its signed PoA chunk. A version 2 header can have `poa.chunk` set to
-`null`. The version 2 signing preimage contains `chunkHash`, but it does not
-contain `poa.chunk`. Block validation binds the chunk bytes to this hash.
+The receipt can be verified against a signed block header or against a trusted
+block-index anchor. A version 1 header must contain its signed PoA chunk. A
+version 2 header can have `poa.chunk` set to `null`. The version 2 signing
+preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
+validation binds the chunk bytes to this hash.
 
 `length` must be at least `prefixSize` and at most `dataSize`. It must not be
 larger than 16,777,216 bytes. This is 64 protocol chunks and matches the
@@ -200,15 +201,25 @@ internal chunk-span limit. A segment range proof covers complete 4 KiB
 segments. Thus, the response can contain more bytes than `length`. The excess
 is less than one segment, unless the data ends first.
 
-Hashes use the normal base58 JSON strings. `txPath`, `bytes`, and `rangeProof`
-use base64url JSON strings. `dataSize`, `prefixSize`, `blockChunkOffset`, and
-`previousTotalChunks` use decimal JSON strings. Example:
+The response fields are:
+
+- `blockHash`, `txId`, and `dataRoot`: Base58 strings.
+- `ledgerId`, `leafIndex`, `leafCount`, and `metadataFormat`: JSON numbers.
+  The leaf fields are in the `u32` range.
+- `dataSize`, `prefixSize`, `blockChunkOffset`, and `previousTotalChunks`:
+  Decimal JSON strings.
+- `txPath`, `bytes`, and `rangeProof`: Base64url strings. `bytes` and
+  `rangeProof` can be absent as described below.
+
+Example:
 
 ```json
 {
   "blockHash": "base58-block-hash",
   "ledgerId": 1,
   "txId": "base58-transaction-id",
+  "leafIndex": 0,
+  "leafCount": 3,
   "dataRoot": "base58-data-tree-root",
   "dataSize": "524289",
   "prefixSize": "32",
@@ -221,9 +232,10 @@ use base64url JSON strings. `dataSize`, `prefixSize`, `blockChunkOffset`, and
 }
 ```
 
-The receipt's `previousTotalChunks` is only a claim. A verifier must get the
-previous ledger total independently from the parent of the trusted receipt
-block and require equality. The full trusted-anchor rule is in
+The receipt's position, count, and `previousTotalChunks` are claims. The
+header path checks the position and count against the signed transaction list
+and gets the previous total independently. The anchor path checks them against
+the trusted transaction root and ledger totals. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
 When `length` and `prefixSize` are 0, `bytes` and `rangeProof` are absent. The

@@ -79,6 +79,11 @@ impl NotedRoot<TxRootDomain> {
     pub fn from_header(bytes: [u8; HASH_SIZE]) -> Self {
         Self::from_hash(NodeHash::from(bytes))
     }
+
+    /// Decode a node-ledger `tx_root` from a trusted block-index anchor.
+    pub fn from_anchor(bytes: [u8; HASH_SIZE]) -> Self {
+        Self::from_hash(NodeHash::from(bytes))
+    }
 }
 
 /// Noted proof bytes that can only be used with their domain.
