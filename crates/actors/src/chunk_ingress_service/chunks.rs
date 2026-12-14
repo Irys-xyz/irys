@@ -2810,15 +2810,17 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
                 config,
             )
             .map_err(eyre::Report::new)?;
+            let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+                sampled_tip.max(minimum_tip).saturating_add(1),
+                config,
+            );
             irys_database::store_ingress_proof_checked(
                 rw_tx,
                 &proof,
                 &signer,
                 &geometry,
                 Some(new_anchor_height),
-                sampled_tip
-                    .max(minimum_tip)
-                    .saturating_sub(anchor_expiry_depth),
+                minimum,
                 anchor_expiry_depth / 2,
                 |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )

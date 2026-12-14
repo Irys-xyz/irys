@@ -558,7 +558,10 @@ impl IngressProofSweepService {
                 .ingress_proof_anchor_expiry_depth,
         );
         let margin = expiry / 2;
-        let minimum = sweep_freshness_minimum(latest_height, expiry);
+        let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+            latest_height.saturating_add(1),
+            &self.config,
+        );
         let db = self.db.clone();
         let block_tree = self.block_tree.clone();
         let block_index = self.block_index.clone();
@@ -1634,13 +1637,17 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
                 .expect("signing tip is sampled before the cache write");
             select_migrated_anchor(sampled_tip, anchor_height, proof.anchor, &request.config)
                 .map_err(eyre::Report::new)?;
+            let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+                sampled_tip.max(tip_height).saturating_add(1),
+                &request.config,
+            );
             irys_database::store_ingress_proof_checked(
                 tx,
                 &proof,
                 &signer,
                 &request.config.data_tree_geometry(),
                 Some(anchor_height),
-                sampled_tip.max(tip_height).saturating_sub(expiry),
+                minimum,
                 expiry / 2,
                 |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )
@@ -1755,7 +1762,10 @@ fn fresh_covering_proof_at_height(request: &BuildRequest, latest: u64) -> eyre::
     );
     // The next block includes an anchor at or above this height. The margin uses the signing height.
     let signing_height = reanchor_signing_height(&request.block_index, latest);
-    let floor = sweep_freshness_minimum(latest, expiry);
+    let floor = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+        latest.saturating_add(1),
+        &request.config,
+    );
     for compact in proofs {
         if compact.proof.chunk_start <= request.chunk_start
             && compact.proof.chunk_end >= request.chunk_end
@@ -1774,11 +1784,6 @@ fn fresh_covering_proof_at_height(request: &BuildRequest, latest: u64) -> eyre::
         }
     }
     Ok(false)
-}
-
-/// Lowest anchor height the block after `tip_height` can include.
-fn sweep_freshness_minimum(tip_height: u64, expiry_depth: u64) -> u64 {
-    tip_height.saturating_add(1).saturating_sub(expiry_depth)
 }
 
 fn reusable_ingress_root(
@@ -4925,26 +4930,26 @@ mod tests {
         Ok(())
     }
 
-    /// Tip 20 and expiry 20. Height 0 is `tip - expiry`. Height 1 is the next
-    /// block's inclusion floor. The index lags at height 6, inside the margin.
+    /// Tip 8 and expiry 8. Height 0 is `tip - expiry`. Height 1 is the next
+    /// block's inclusion floor. The index is at height 4, on the margin.
     #[test]
     fn next_block_floor_marks_tip_minus_expiry_dead_and_one_later_live() -> eyre::Result<()> {
         let fixture = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(async { SweepFixture::new_with_anchor_window(10, 20, Some(6)) })?;
+            .block_on(async { SweepFixture::new_with_anchor_window(10, 8, Some(1)) })?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         let mut hashes = vec![fixture.anchor];
-        for height in 1..=20 {
-            let tx = (height == 20).then_some(cached.txid_set[0]);
+        for height in 1..=8 {
+            let tx = (height == 8).then_some(cached.txid_set[0]);
             hashes.push(fixture.push_child(tx, 2));
         }
-        for height in 1..=6 {
+        for height in 1..=4 {
             fixture.index_block(hashes[usize::try_from(height)?], height);
         }
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         let mut request = fixture.build_request(commitment, &cached, 0, 2);
-        assert!(!fresh_covering_proof_at_height(&request, 20)?);
+        assert!(!fresh_covering_proof_at_height(&request, 8)?);
         let batches = Arc::new(AtomicU64::new(0));
         let seen = Arc::clone(&batches);
         request.batch_observer = Some(Arc::new(move |_, _| {
@@ -4955,17 +4960,28 @@ mod tests {
 
         assert!(matches!(
             rebuilt.disposition,
-            BuildDisposition::Stored(StoreOutcome::DroppedAsDuplicate)
+            BuildDisposition::Stored(StoreOutcome::Replaced)
         ));
         assert_eq!(batches.load(Ordering::Relaxed), 1);
         assert_eq!(
             fixture.stored_local_anchors(cached.txid_set[0])?,
-            vec![fixture.anchor]
+            vec![hashes[4]]
         );
 
-        fixture.store_local_proof(&cached, 0, 2, hashes[1])?;
+        let live_proof = fixture.store_local_proof(&cached, 0, 2, hashes[1])?;
+        let kept = reanchor_and_store_held_ingress_proof(
+            &fixture.service.block_tree,
+            &fixture.service.block_index,
+            &fixture.service.db,
+            &fixture.service.config,
+            &fixture.service.modules,
+            &live_proof,
+            &fixture.service.gossip,
+            &fixture.service.generation_state,
+        )?;
+        assert!(kept.is_none(), "a next-block-usable proof is kept");
         let mut live = fixture.build_request(commitment, &cached, 0, 2);
-        assert!(fresh_covering_proof_at_height(&live, 20)?);
+        assert!(fresh_covering_proof_at_height(&live, 8)?);
         let seen = Arc::clone(&batches);
         live.batch_observer = Some(Arc::new(move |_, _| {
             seen.fetch_add(1, Ordering::Relaxed);
@@ -4976,6 +4992,50 @@ mod tests {
             BuildDisposition::SkippedFresh
         ));
         assert_eq!(batches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![hashes[1]]
+        );
+        Ok(())
+    }
+
+    /// The old anchor is valid at tip 10 but unusable by block 11. The index
+    /// anchor replaces it even though it has not moved past the margin.
+    #[test]
+    fn reanchor_replaces_a_next_block_dead_proof_inside_the_margin() -> eyre::Result<()> {
+        let fixture = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { SweepFixture::new_with_anchor_window(10, 5, Some(2)) })?;
+        let (_commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let mut hashes = vec![fixture.anchor];
+        for height in 1..=10 {
+            let tx = (height == 10).then_some(cached.txid_set[0]);
+            hashes.push(fixture.push_child(tx, 2));
+        }
+        for height in 1..=7 {
+            fixture.index_block(hashes[usize::try_from(height)?], height);
+        }
+        let old = fixture.store_local_proof(&cached, 0, 2, hashes[5])?;
+
+        let (refreshed, outcome) = reanchor_and_store_held_ingress_proof(
+            &fixture.service.block_tree,
+            &fixture.service.block_index,
+            &fixture.service.db,
+            &fixture.service.config,
+            &fixture.service.modules,
+            &old,
+            &fixture.service.gossip,
+            &fixture.service.generation_state,
+        )?
+        .expect("the next-block-dead proof is replaced");
+
+        assert_eq!(outcome, StoreOutcome::Replaced);
+        assert_eq!(refreshed.anchor, hashes[7]);
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![hashes[7]]
+        );
         Ok(())
     }
 
@@ -5025,11 +5085,12 @@ mod tests {
 
         assert!(!result.unattempted_runs);
         assert_eq!(signatures, 3);
-        assert_eq!(stats.duplicate, 1);
+        assert_eq!(stats.duplicate, 0);
+        assert_eq!(stats.stored, 1);
         assert_eq!(stats.skipped, 0);
         assert_eq!(
             fixture.stored_local_anchors(cached.txid_set[0])?,
-            vec![fixture.anchor]
+            vec![hashes[6]]
         );
         Ok(())
     }

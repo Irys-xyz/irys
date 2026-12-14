@@ -1428,7 +1428,10 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             .latest_canonical_block_height()
             .unwrap_or(latest_height),
     );
-    let minimum = tip_height.saturating_sub(expiry);
+    let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+        tip_height.saturating_add(1),
+        config,
+    );
     let margin = expiry / 2;
     let own = db
         .view_cache_eyre(|tx| {
@@ -1451,7 +1454,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             && compact.proof.chunk_end >= proof.chunk_end
         {
             let height = anchor_heights.get(&compact.proof.anchor).copied().flatten();
-            // The store accepts an equal range only when this anchor is past the margin.
+            // A proof must cover the range and remain usable by the next block.
             if height.is_some_and(|height| {
                 height >= minimum && anchor_height <= height.saturating_add(margin)
             }) {
@@ -1488,13 +1491,17 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
                 .expect("signing tip is sampled before the cache write");
             select_migrated_anchor(sampled_tip, anchor_height, refreshed.anchor, config)
                 .map_err(eyre::Report::new)?;
+            let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+                sampled_tip.max(tip_height).saturating_add(1),
+                config,
+            );
             irys_database::store_ingress_proof_checked(
                 tx,
                 &refreshed,
                 &signer,
                 &geometry,
                 Some(anchor_height),
-                sampled_tip.max(tip_height).saturating_sub(expiry),
+                minimum,
                 margin,
                 |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )
