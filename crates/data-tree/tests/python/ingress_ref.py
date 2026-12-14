@@ -512,10 +512,14 @@ def main():
     print(f"matched {matched}/{total} fields over {len(cases)} cases")
 
     if len(sys.argv) > 2:
+        if failures:
+            print("self-check failed; output was not written")
+            return 1
         output_text = json.dumps(regenerated, indent=2) + "\n"
         with open(sys.argv[2], "w") as handle:
             handle.write(output_text)
         print("byte-identical to source:", output_text == source_text)
+        return 0
     return 0 if not failures and matched == total else 1
 
 

@@ -327,12 +327,12 @@ pub struct DataTransactionHeaderV1 {
     pub signature: IrysSignature,
 
     #[serde(default)]
-    /// WARNING: None == Some(0) for RLP!!
-    /// TODO: make an enum
     /// 0 = no/custom format (ignored by normal indexers)
     pub metadata_format: u8,
 
     /// Funds the storage of the transaction for the next 200+ years (protocol-enforced cost)
+    ///
+    /// `None` and `Some(0)` have the same trailing-field RLP encoding.
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,
 }
@@ -364,8 +364,8 @@ impl DataTransactionHeaderV1 {
     ///
     /// - **Transaction ID**: This is excluded from the prehash.
     /// - **Signature fields**: These are not part of the prehash.
-    /// - **Optional fields**: Any optional fields that are `Option::None` are
-    ///                        also excluded from the prehash.
+    /// - **Permanent fee**: A trailing `None` is omitted. Its RLP encoding is
+    ///                      the same as `Some(0)`.
     ///
     /// This method ensures that the transaction signature reflects only the
     /// essential data needed for validation and security purposes.

@@ -151,12 +151,6 @@ impl<D: NotedTreeDomain> std::ops::Deref for NotedProof<D> {
     }
 }
 
-impl<D: NotedTreeDomain> std::ops::DerefMut for NotedProof<D> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.bytes
-    }
-}
-
 impl NotedProof<TxRootDomain> {
     /// Decode transaction-path bytes carried by a block PoA.
     pub fn from_block(bytes: Vec<u8>) -> Self {

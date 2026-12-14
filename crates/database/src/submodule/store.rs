@@ -194,7 +194,7 @@ pub trait SubmoduleRead {
     ///
     /// `Ok(None)` when no interval covers the offset, the tx-path bytes are
     /// absent, or no `DataRootInfo` covers the offset. A missing leaf binding,
-    /// or a leaf that does not match the stored fold, is corruption.
+    /// or a leaf that does not match the stored tx-entry hash, is corruption.
     ///
     /// The default reads schema v2 rows. An engine whose index stores the
     /// placement on the interval overrides this.
