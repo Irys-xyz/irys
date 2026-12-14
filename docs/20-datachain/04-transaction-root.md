@@ -81,19 +81,20 @@ and `leaf_count` from trusted block data. The verifier must not get either
 value from the proof. The count root binds `leaf_count` into `tx_root`, so a
 wrong count fails even when it gives the same proof shape.
 
-The verifier does these checks:
+There are two verifier forms:
 
-1. Call `verify_tx_root_proof` with the trusted root, position, count, complete
-   transaction entry, chain chunk size, and expected block chunk offset.
-2. The function rebuilds `tx_entry_hash` from the complete `TxRootEntry` and
-   requires the opened value to equal it.
-3. The function requires
-   `end - start == ceil(data_size / chunk_size)`.
-4. The function requires the returned `[start, end)` range to equal the
-   transaction chunk range in the block ledger entry.
-
-PoA selects the owning transaction from the same chunk layout and requires the
-opened range to equal that transaction's chunk range.
+- `verify_tx_root_proof` opens the path against the trusted root. It then
+  checks the complete `TxRootEntry` value and the
+  `end - start == ceil(data_size / chunk_size)` width, in that order. It
+  returns the `[start, end)` range from the path notes. Receipt verification
+  uses this form. It adds the trusted previous ledger total to both bounds,
+  rejects an end past the current total, and requires the last leaf to end at
+  the current total.
+- `verify_tx_root_proof_at_offset` first derives the transaction chunk count
+  and uses checked addition to derive the expected end. It then runs
+  `verify_tx_root_proof` and requires the returned range to equal the trusted
+  expected range. PoA and stored-path verification use this form. PoA selects
+  the owning transaction from the same trusted chunk layout.
 
 ## Stored path binding
 
@@ -202,7 +203,7 @@ The header verifier does these steps in this order:
 
 The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
 `tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
-from the caller's trusted block index. It checks that the block hash, ledger
+from the caller's trusted block index. It checks that the block hash and ledger
 ID match the receipt. It then runs steps 3 and 4 with
 the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
 It requires `leafIndex < leafCount`; both values are in the `u32` range.

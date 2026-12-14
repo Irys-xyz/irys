@@ -103,8 +103,8 @@ pub enum TxReceiptError {
     RangeWidthMismatch { expected: u64, actual: u64 },
     #[error("absolute ledger chunk offset overflows u64")]
     LedgerChunkOffsetOverflow,
-    #[error("receipt chunk size must be greater than zero")]
-    ChunkSizeZero,
+    #[error("transaction path verification failed: {0}")]
+    TransactionPath(TxRootError),
     #[error("transaction ends at ledger chunk {end}, past trusted total {total}")]
     PastLedgerTotal { total: u64, end: u64 },
     #[error(
@@ -241,10 +241,9 @@ fn verify_tx_receipt_with_trusted_values(
         TxRootError::RangeWidthMismatch { expected, actual } => {
             TxReceiptError::RangeWidthMismatch { expected, actual }
         }
-        TxRootError::ChunkSizeZero => TxReceiptError::ChunkSizeZero,
-        TxRootError::ChunkRangeMismatch { .. } | TxRootError::ChunkRangeOverflow => {
-            unreachable!("the range-returning proof verifier does not compare an expected range")
-        }
+        error @ (TxRootError::ChunkSizeZero
+        | TxRootError::ChunkRangeMismatch { .. }
+        | TxRootError::ChunkRangeOverflow) => TxReceiptError::TransactionPath(error),
     })?;
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
@@ -331,16 +330,24 @@ mod tests {
     }
 
     fn fixture_with_tx_count(prefix_size: u64, tx_count: usize) -> Fixture {
+        let chunk_widths = vec![1; tx_count];
+        fixture_with_chunk_widths(prefix_size, &chunk_widths)
+    }
+
+    fn fixture_with_chunk_widths(prefix_size: u64, chunk_widths: &[u64]) -> Fixture {
         let mut tx = DataTransactionHeader::default();
         tx.data_tree_root = DataTreeRoot(H256::repeat_byte(7));
-        tx.data_size = TX_RECEIPT_GEOMETRY.chunk_size();
         tx.prefix_size = prefix_size;
         tx.metadata_format = 1;
 
-        let txs = (1..=tx_count)
-            .map(|id| {
+        let txs = chunk_widths
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, width)| {
                 let mut tx = tx.clone();
-                tx.id = H256::repeat_byte(u8::try_from(id).unwrap());
+                tx.id = H256::repeat_byte(u8::try_from(index + 1).unwrap());
+                tx.data_size = width.checked_mul(TX_RECEIPT_GEOMETRY.chunk_size()).unwrap();
                 tx
             })
             .collect::<Vec<_>>();
@@ -361,7 +368,7 @@ mod tests {
             ledger_id,
             tx_root,
             tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
-            total_chunks: TRUSTED_PREVIOUS_TOTAL_CHUNKS + u64::try_from(tx_count).unwrap(),
+            total_chunks: TRUSTED_PREVIOUS_TOTAL_CHUNKS + chunk_widths.iter().sum::<u64>(),
             ..Default::default()
         }];
         let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
@@ -372,7 +379,7 @@ mod tests {
             ledger_id,
             tx_id: txs[0].id,
             leaf_index: 0,
-            leaf_count: u32::try_from(tx_count).unwrap(),
+            leaf_count: u32::try_from(txs.len()).unwrap(),
             data_tree_root: txs[0].data_tree_root,
             data_size: txs[0].data_size,
             prefix_size: txs[0].prefix_size,
@@ -427,19 +434,39 @@ mod tests {
 
     #[test]
     fn honest_first_middle_and_last_receipts_verify_by_both_paths() {
-        let fixture = fixture_with_tx_count(32, 3);
-        for index in 0..3 {
+        let fixture = fixture_with_chunk_widths(32, &[1, 3, 2]);
+        let expected_ranges = [0..1, 1..4, 4..6];
+        for (index, expected_range) in expected_ranges.into_iter().enumerate() {
             let receipt = receipt_for_index(&fixture, index);
             let from_header = verify_tx_receipt(&receipt, &fixture.header).unwrap();
             let from_anchor =
                 verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)).unwrap();
 
-            let start = u64::try_from(index).unwrap();
-            assert_eq!(from_header.block_chunk_range, start..start + 1);
-            assert_eq!(from_header.ledger_chunk_offset, 17 + start);
+            assert_eq!(from_header.block_chunk_range, expected_range.clone());
+            assert_eq!(
+                from_header.ledger_chunk_offset,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS + expected_range.start
+            );
             assert_eq!(from_header.metadata_format, 1);
             assert_eq!(from_anchor, from_header);
         }
+    }
+
+    #[test]
+    fn absolute_ledger_offsets_must_not_overflow_by_both_paths() {
+        let fixture = fixture(32);
+
+        assert_eq!(
+            super::verify_tx_receipt(&fixture.receipt, &fixture.header, u64::MAX),
+            Err(TxReceiptError::LedgerChunkOffsetOverflow)
+        );
+
+        let mut overflowing = anchor(&fixture);
+        overflowing.previous_total_chunks = u64::MAX;
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&fixture.receipt, &overflowing),
+            Err(TxReceiptError::LedgerChunkOffsetOverflow)
+        );
     }
 
     #[test]

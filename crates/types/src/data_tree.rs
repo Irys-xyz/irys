@@ -25,7 +25,7 @@ use irys_data_tree::VerifyError;
 pub use irys_data_tree::{
     DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, NotedError,
     NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
-    segment_range_proof_from_chunk_proofs, verify_noted_path,
+    verify_noted_path,
 };
 use reth_codecs::Compact;
 #[cfg(feature = "db")]

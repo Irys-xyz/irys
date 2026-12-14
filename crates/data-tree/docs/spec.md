@@ -853,9 +853,9 @@ The caller applies these rules that are not part of the verifier:
 
 - Take `leaf_index` and `leaf_count` from the containing protocol data, such as the block's transaction list. They are not proof bytes. The count root binds `leaf_count`, so another count fails even when it gives the same path shape.
 - If the caller knows the total and `leaf_index == leaf_count - 1`, require `end == total`.
-- Apply any protocol-specific range rule. The node ledger requires the proved range to equal the transaction's expected block chunk range.
+- Apply any protocol-specific range rule.
 
-For the node ledger, the typed verifier checks the transaction-entry value first, the chunk-count width second, and the expected block chunk range third.
+The typed node verifier has two forms. `verify_tx_root_proof` opens and checks the path, checks the transaction-entry value, and then checks the chunk-count width. It returns the range from the path notes. Receipt verification uses this form and applies its ledger-total rules to that range. `verify_tx_root_proof_at_offset` first derives the expected chunk count and rejects a zero chunk size or an expected-end overflow. It then calls `verify_tx_root_proof` and checks that the returned range equals the trusted expected block chunk range. PoA and stored-path verification use this form.
 
 ### 13.4 Cost
 
