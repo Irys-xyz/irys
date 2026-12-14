@@ -626,6 +626,18 @@ impl SubmitIndexBodyPause {
 std::thread_local! {
     static SUBMIT_INDEX_BODY_PAUSE: std::cell::RefCell<Option<std::sync::Arc<SubmitIndexBodyPause>>> =
         const { std::cell::RefCell::new(None) };
+    static SUBMIT_SNAPSHOT_LOOKUP_PAUSE: std::cell::RefCell<Option<std::sync::Arc<SubmitIndexBodyPause>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Blocks only the test thread that installed [`SubmitIndexBodyPause`].
+#[cfg(test)]
+fn wait_after_submit_snapshot() {
+    SUBMIT_SNAPSHOT_LOOKUP_PAUSE.with(|slot| {
+        if let Some(gate) = slot.borrow().clone() {
+            gate.wait();
+        }
+    });
 }
 
 /// Blocks only the test thread that installed [`SubmitIndexBodyPause`].
@@ -678,6 +690,8 @@ fn fill_submit_misses(
             // The body read must use this snapshot. A later capture would accept
             // a reset that landed after this lookup and return an empty body.
             let snapshot = module.assignment_snapshot();
+            #[cfg(test)]
+            wait_after_submit_snapshot();
             let placements = match irys_domain::trace_index_read(irys_domain::MIGRATION, || {
                 module.partition_offsets_for_data_root_chunk(data_root, tx_offset)
             }) {
@@ -695,14 +709,19 @@ fn fill_submit_misses(
                     continue;
                 }
             };
-            let Some(placements) = placements else {
+            let Some(placements) = placements.filter(|placements| !placements.is_empty()) else {
+                if !module.assignment_unchanged(&snapshot) {
+                    tracing::warn!(
+                        data_root = %data_root,
+                        %tx_offset,
+                        storage_module.id = module.id,
+                        "Submit module assignment changed during index lookup; skipping module"
+                    );
+                    skip_module = true;
+                }
                 still.push(step);
                 continue;
             };
-            if placements.is_empty() {
-                still.push(step);
-                continue;
-            }
             // The lookup used the live assignment. The body read must use that
             // same assignment. A reset in this gap is an unread replica.
             #[cfg(test)]
@@ -3211,6 +3230,72 @@ mod tests {
         assert_eq!(
             bodies[1].as_ref().map(|chunk| chunk.tx_offset),
             Some(TxChunkOffset::from(1))
+        );
+        Ok(())
+    }
+
+    /// An empty lookup is a miss only if the assignment stays unchanged.
+    #[test]
+    fn submit_fallback_reports_unread_when_assignment_changes_before_index_lookup()
+    -> eyre::Result<()> {
+        let f = fixture(1, Some(u64::MAX))?;
+        let data_root = f.tx.header.data_root;
+        let data_size = f.tx.header.data_size;
+        let chunk_size = usize::try_from(f.config.consensus.chunk_size)?;
+        let mut bodies = vec![None];
+        assert!(!fill_submit_misses(
+            &f.guard,
+            data_root,
+            data_size,
+            TxChunkOffset::from(0),
+            &[0],
+            &mut bodies,
+            chunk_size,
+        )?);
+        assert!(bodies[0].is_none());
+
+        write_real_entropy(&f.sm, &f.config)?;
+        f.index()?;
+        f.sm.write_data_chunk(&unpacked_at(&f, 0))
+            .map_err(|err| eyre::eyre!("write chunk 0: {err:?}"))?;
+        f.sm.force_sync_pending_chunks()?;
+
+        let gate = Arc::new(SubmitIndexBodyPause::new());
+        let gate_worker = Arc::clone(&gate);
+        let guard = f.guard.clone();
+        let worker = std::thread::spawn(move || {
+            SUBMIT_SNAPSHOT_LOOKUP_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate_worker));
+            let mut bodies = vec![None];
+            let unread = fill_submit_misses(
+                &guard,
+                data_root,
+                data_size,
+                TxChunkOffset::from(0),
+                &[0],
+                &mut bodies,
+                chunk_size,
+            );
+            (unread, bodies)
+        });
+
+        assert!(
+            gate.wait_arrived(Duration::from_secs(10)),
+            "snapshot capture did not reach the index lookup"
+        );
+        f.sm.reset()?;
+        assert!(
+            f.sm.partition_offsets_for_data_root_chunk(data_root, TxChunkOffset::from(0))?
+                .is_none_or(|placements| placements.is_empty())
+        );
+        gate.release();
+        let (unread, bodies) = worker.join().expect("fill thread");
+        assert!(
+            bodies[0].is_none(),
+            "a reset replica must not supply the chunk"
+        );
+        assert!(
+            unread?,
+            "an assignment change before the index lookup is unread, not a miss"
         );
         Ok(())
     }
