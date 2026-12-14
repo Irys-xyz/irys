@@ -82,11 +82,11 @@ The verifier does these checks:
 1. Call `verify_tx_root_proof` with the trusted root, position, count, complete
    transaction entry, chain chunk size, and expected block chunk offset.
 2. The function rebuilds `tx_entry_hash` from the complete `TxRootEntry` and
-   requires the value opened from the tree leaf to equal it.
-3. The function requires the returned `[start, end)` range to equal the
-   transaction chunk range in the block ledger entry.
-4. The function requires
+   requires the opened value to equal it.
+3. The function requires
    `end - start == ceil(data_size / chunk_size)`.
+4. The function requires the returned `[start, end)` range to equal the
+   transaction chunk range in the block ledger entry.
 
 PoA selects the owning transaction from the same chunk layout and requires the
 opened range to equal that transaction's chunk range.
@@ -185,22 +185,25 @@ The verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. The position is `leaf_index`. The list length is `leaf_count`.
 3. Call `verify_tx_root_proof` with the receipt fields, protocol chunk size,
-   and `blockChunkOffset`. It rebuilds the leaf, opens the path with the trusted
-   position and count, requires the opened range to start at
-   `blockChunkOffset`, and requires its width to equal
-   `ceil(dataSize / chunk_size)`. Keep the proved block chunk range.
+   and `blockChunkOffset`. It opens the path with the trusted position and
+   count, checks the transaction-entry value, checks that the width is
+   `ceil(dataSize / chunk_size)`, and then checks the complete range against
+   `blockChunkOffset`. Keep the proved block chunk range.
 4. Require `previousTotalChunks` to equal the previous block's ledger
    `total_chunks` from a trusted block index or another trusted chain anchor.
    The absolute ledger chunk offset is
-   `previousTotalChunks + blockChunkOffset`, with checked addition.
+   `previousTotalChunks + blockChunkOffset`, with checked addition. Require the
+   proved absolute range to end at or before the current header's signed ledger
+   `total_chunks`.
 5. If `bytes` is present, compute
    `data_commitment(Geometry::MAINNET, dataRoot, dataSize)`. Mainnet and testnet
    use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
    `verify_segment_range` with `first_segment = 0`. Require the covered byte
    count to be at least `prefixSize`.
 
-The result contains all bound leaf fields, the proved block chunk range, the
-absolute ledger chunk offset, the prefix bytes, and all covered bytes.
+The result contains all bound transaction-entry fields, the proved block chunk
+range, the absolute ledger chunk offset, the prefix bytes, and all covered
+bytes.
 
 The node builds `txPath` again from the transaction headers in the selected
 block ledger. It checks the new root against the signed block header. For the

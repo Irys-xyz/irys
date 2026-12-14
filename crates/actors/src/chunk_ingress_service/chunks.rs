@@ -3557,7 +3557,7 @@ mod tests {
     /// under the 64-byte header. A forged proof of chunk 1 fails too: chunk
     /// 2's proof with the 64-byte size witness has the steps of chunk 1 of
     /// 64 bytes, but the chunk leaf binds the chunk index (data tree spec
-    /// §6), so chunk 2's bytes do not climb to the root as chunk 1. Chunk 0
+    /// §3 and §9), so chunk 2's bytes do not climb to the root as chunk 1. Chunk 0
     /// can never verify: it would need a chunk root equal to `node(c0, c1)`,
     /// which the domain tags forbid. So the ingress leaves stay incomplete
     /// and no ingress proof is made.

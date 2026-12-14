@@ -458,20 +458,20 @@ Test geometry, same geometry. The last chunk holds three segments (`s = 3`). The
 
 v2 adds about 11% to hashing a chunk (tx creation) and about 3% to verifying a chunk proof. About 11% is this table's +10.6%. About 3% is this table's +2.70%. Both formats spend almost all their time hashing the chunk bytes once. v2 hashes them as 64 segments of 4 KiB instead of one 256 KiB input.
 
-Rates measured with openssl speed -evp sha256 -bytes N on one core of an Intel i9-13900HK with SHA-NI: 1.82 GB/s on 256 KiB inputs, 1.75 GB/s on 4,160-byte tagged segment-leaf inputs, about 0.15 µs per 128-byte tagged node input. 1 GB is 10^9 bytes. The sums use 0.15 µs for every small hash. That rate was measured on a node input. v1 applies it to each 32-byte hash and each 96-byte hash: a v1 node is four hashes, three of 32 bytes and one of 96 bytes (§9). The tagged size-witness input is 82 bytes and uses the same rate. That is an assumption of this model.
+The timing model uses rates measured with `openssl speed -evp sha256 -bytes N` on one core of an Intel i9-13900HK with SHA-NI: 1.82 GB/s on 256 KiB inputs, 1.75 GB/s on 4,097-byte inputs, and about 0.15 µs per 65-byte input. The tagged implementation clones a cached 64-byte prefix state, then hashes a 4,096-byte segment message, a 64-byte node message, or an 18-byte size-witness message. These messages need the same number of SHA-256 compression blocks as the measured one-byte-prefix inputs, so the table keeps those rates as a model. It is not a measurement of the tagged implementation. 1 GB is 10^9 bytes. v1 applies the small-hash rate to each 32-byte hash and each 96-byte hash: a v1 node is four hashes, three of 32 bytes and one of 96 bytes (§9).
 
 Each time and each change has three significant figures. A change is the ratio or the difference of the unrounded sums. A v2 proof ends with the size witness, and the verifier hashes that witness (§5). The verify rows include it.
 
 | Operation | v1 | v2 | Change |
 | --- | --- | --- | --- |
-| Hash one chunk (build or verify) | 0.144 ms: one 262,144-byte hash | 0.159 ms: 64 hashes of 4,160 bytes + 63 nodes | +10.6% |
+| Hash one chunk (build or verify) | 0.144 ms: one 262,144-byte hash | 0.159 ms: 64 tagged hashes of 4,096-byte messages + 63 nodes | +10.6% |
 | Verify one chunk proof at 5 TiB (depth 25) | 0.159 ms: chunk hash + 25 × 4 small hashes | 0.163 ms: chunk hashes + the chunk leaf + 25 nodes + the size witness | +2.70% |
 | Build the tree of a 1 GiB upload, one core | 0.590 s: 4,096 × the unrounded chunk time | 0.652 s: 4,096 × the unrounded chunk time | +0.0625 s |
-| Verify one segment proof at 5 TiB | — | 7.44 µs: one 4,160-byte tagged leaf input + 34 small hashes, the size witness hashed once (§5) | new |
+| Verify one segment proof at 5 TiB | — | 7.44 µs: one tagged hash of a 4,096-byte message + 34 small hashes, the size witness hashed once (§5) | new |
 | Builder memory, 1 GiB | every proof up front: 4.98 MB | chunk leaves and nodes: 256 KiB | lower |
 | Builder memory, 5 TiB | every proof up front: 50.9 GB | chunk leaves and nodes: 1.34 GB, proofs on demand | lower |
 
-The 34 small hashes are 6 in-chunk nodes, the chunk leaf, 25 climb nodes, the size witness, and the commitment hash. A chunk-verify sum that stops after the 25 climb nodes also rounds to 0.163 ms. The commitment hash still has a 65-byte preimage, so it has the same cost as the old `node(r, w)` hash. §5 hashes the size witness once, and the verify rows count it once. The crate's `verify_chunk` and `verify_segment` hash that witness again in `data_commitment`, before the commitment hash. Under the same rate, a measurement of `verify_chunk` is then 0.164 ms (+2.89%), and one of `verify_segment` is 7.59 µs (35 small hashes).
+The 34 small hashes are 6 in-chunk nodes, the chunk leaf, 25 climb nodes, the size witness, and the commitment hash. A chunk-verify sum that stops after the 25 climb nodes also rounds to 0.163 ms. The commitment message is 64 bytes, so it has the same modeled compression-block cost as the old `node(r, w)` hash. §5 hashes the size witness once, and the verify rows count it once. The crate's `verify_chunk` and `verify_segment` hash that witness again in `data_commitment`, before the commitment hash. Under the same model, `verify_chunk` is 0.164 ms (+2.89%) and `verify_segment` is 7.59 µs (35 small hashes).
 
 The build row counts the chunk hashing only. The chunk leaf adds one small hash per chunk: 4,096 × 0.15 µs = 0.614 ms per GiB, about 0.1% of that row. At 5 TiB that is 20,971,520 hashes, about 3.15 s of one core.
 
@@ -641,10 +641,10 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-08 | `leaf_index` and `leaf_count` are verifier inputs, as they are for chunk proofs. A stored transaction path is kept for each chunk. If the path stored both values, each storage row would use 8 more bytes. A receipt carries both values beside the proof. The verifier checks them against the block transaction list. |
 | 2026-12-08 | Noted-tree note checks are consistency checks. They do not select the path. The tree has no root wrapper and does not commit a separate total. The raw total is not in the block header. A receipt needs the proven range of its leaf. It does not need a total from the root. superseded 2026-12-11: the non-empty root binds the leaf count. |
 | 2026-12-08 | The data commitment uses its own domain. It does not use the internal-node domain. A commitment that uses the node form can also be named as a tree root for an honest upload of `2^k` chunks. No hash work is necessary to name it, and its chunks open under that name. A store or an API that keeps tree roots and commitments together can then use one type as the other type. The distinct domain makes the two constructions different. Proof bytes do not change. Commitments, chunk keys, and values derived from them change. This rule supersedes the commitment formulas in the 2026-10-18 witness-layout row, Q10, the 2026-10-22 size-witness rows, and the 2026-10-28 chunk-leaf row. superseded 2026-12-14: tagged names replace the domain registry. |
-| 2026-12-11 | A shared one-byte registry assigned the ledger, noted-tree, ingress-tree, and data-commitment domains. superseded 2026-12-14: tagged hash names replace the shared registry. |
+| 2026-12-11 | A shared one-byte registry assigned the ledger, noted-tree, ingress-tree, and data-commitment domains. This row superseded the 2026-12-08 commitment-domain row. superseded 2026-12-14: tagged hash names replace the shared registry. |
 | 2026-12-11 | The non-empty noted root applies the noted count-root domain to `inner_root ‖ be32(leaf_count)`. The verifier already has the leaf count, so this costs one hash and no proof bytes. It closes the shape ambiguity and lets the root alone fix the tree shape and count. Receipts remain valid if headers later drop the transaction id list. The root has no total-size witness. The last leaf's note proves the total, the raw total is not in the header, and a second total could disagree with the notes. This row supersedes the 2026-12-08 noted-tree note-checks row where that row says the tree has no root wrapper. superseded 2026-12-14: transaction receipts also anchor the prior signed ledger total. |
 | 2026-12-11 | An empty noted tree has leaf count 0 and a root of 32 zero bytes. The count wrapper is not applied. An empty ledger uses this root, so the wrapper must not change it. A proof has no leaf to open, so every leaf index fails. |
-| 2026-12-11 | The node and gateway codec use separate one-byte domain spaces. superseded 2026-12-14: product-owned tagged names replace both spaces. |
+| 2026-12-11 | The node and gateway codec use separate one-byte domain spaces. This row superseded the shared registry row. superseded 2026-12-14: product-owned tagged names replace both spaces. |
 | 2026-12-14 | Noted-tree sizes are unit-agnostic. A node ledger `tx_root` leaf has size `ceil(data_size / chunk_size)`, so its notes are cumulative chunk counts within the block ledger entry. The gateway bundle root continues to use byte sizes. A node proof now gives the transaction's block chunk range directly. Adding the previous block's ledger `total_chunks` to the proved start gives the absolute ledger chunk offset. This row supersedes the 2026-12-08 noted-tree row where it makes the node `tx_root` notes raw byte sizes. |
 | 2026-12-14 | The node replaces every one-byte domain registry with BIP-340 tagged hashes. Names are self-describing, need no numeric allocation, avoid cross-team registry collisions through the `irys/l1/` and `irys/bundle/` ownership prefixes, and carry message-layout versions. The construction is widely known. A cached 64-byte name prefix keeps the same SHA-256 block count as the former byte prefix. This row supersedes every one-byte registry row. |
 | 2026-12-14 | A hash name states the exact value it produces. Per-root tree names separate the node `tx_root` and Bundle V2 roots at the tree level. The product version follows the product name. All parts of one product share that version and change together. A change bumps only that product. This keeps one product's parts in step and does not re-key unchanged products. This matters for long-lived identities such as data commitments and chunk keys. |
@@ -843,15 +843,18 @@ The verifier does these steps in order:
 6. At a right-child step, compute `noted_node(domain, sibling, current, pivot)`. At a left-child step, compute `noted_node(domain, current, sibling, pivot)`.
 7. Let the computed value be `inner_root`. Compute `noted_count_root(domain, inner_root, leaf_count)`.
 8. Require the count root to equal the supplied root.
+9. Derive the expected entry value from the domain's complete entry. Require it to equal the opened value.
+10. Derive the expected entry width from the domain. Require `end - start` to equal that width.
 
-The result is the leaf value and its proven range `[start, end)`.
+The result is the proven range `[start, end)`.
 
-The caller applies four rules that are not part of the verifier:
+The caller applies these rules that are not part of the verifier:
 
 - Take `leaf_index` and `leaf_count` from the containing protocol data, such as the block's transaction list. They are not proof bytes. The count root binds `leaf_count`, so another count fails even when it gives the same path shape.
-- Rebuild the expected leaf value from its complete named message and require that value to equal the opened value. Never accept a raw 32-byte value as a leaf.
 - If the caller knows the total and `leaf_index == leaf_count - 1`, require `end == total`.
-- Apply the width rule for the leaf. The node ledger requires `end - start == ceil(data_size / chunk_size)`. The gateway bundle root requires the bundle leaf's byte size.
+- Apply any protocol-specific range rule. The node ledger requires the proved range to equal the transaction's expected block chunk range.
+
+For the node ledger, the typed verifier checks the transaction-entry value first, the chunk-count width second, and the expected block chunk range third.
 
 ### 13.4 Cost
 

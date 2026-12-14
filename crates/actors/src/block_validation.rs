@@ -5021,10 +5021,10 @@ fn get_data_poa_bounds_with_block_tree_fallback(
     // that fetch, so an empty path is `MerkleProofInvalid` and not a
     // missing-header node fault. The full data path check runs after the
     // fetch.
-    // The full path check still needs the tx: the byte target comes from the
-    // chunk layout. The tree-walk path has the owning header in hand; the
-    // index paths use the hash carried by `BlockBounds` so the returned hash
-    // and bounds come from the same index snapshot.
+    // The full path check still needs the tx: its fields define the expected
+    // entry value and chunk width. The tree-walk path has the owning header in
+    // hand; the index paths use the hash carried by `BlockBounds` so the
+    // returned hash and bounds come from the same index snapshot.
     //
     // Fast path: parent is migrated. Identical disambiguation to the prior
     // implementation — offsets past chain-max and ledger-not-active are
@@ -5393,10 +5393,10 @@ pub fn poa_is_valid(
 
         let block_chunk_offset = (ledger_chunk_offset - bb.start_chunk_offset) as u128;
 
-        // The byte target depends on the owning tx, so the full path check
-        // follows that lookup. A buffer that cannot be a proof is invalid for
-        // every target. Reject it first, or a missing header turns an empty
-        // path into a node fault. The same holds for the data path.
+        // The expected entry and chunk range depend on the owning tx, so the
+        // full path check follows that lookup. A buffer that cannot be a proof
+        // is invalid for every target. Reject it first, or a missing header
+        // turns an empty path into a node fault. The same holds for the data path.
         if tx_path.is_empty() || !tx_path.len().is_multiple_of(40) {
             return Err(PreValidationError::MerkleProofInvalid(
                 "tx_path is not a sequence of 40-byte noted steps".to_owned(),
