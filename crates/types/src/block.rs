@@ -23,7 +23,7 @@ use crate::{IrysTransactionCommon as _, decode_rlp_version, encode_rlp_version};
 
 use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
-use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
+use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use derive_more::Display;
 pub use irys_data_tree::checked_tx_chunk_count;
 use irys_data_tree::{
@@ -2078,7 +2078,7 @@ mod tests {
         data.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
 
         let mut buffer = vec![];
-        Encodable::encode(&data, &mut buffer);
+        alloy_rlp::Encodable::encode(&data, &mut buffer);
         let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
 
         // The RLP is the signing preimage. These fields are not in it.
