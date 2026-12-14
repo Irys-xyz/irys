@@ -8520,6 +8520,7 @@ mod tests {
             let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
                 header.ledger_id,
                 std::slice::from_ref(&header),
+                module.config.consensus.chunk_size,
             )
             .unwrap();
             module

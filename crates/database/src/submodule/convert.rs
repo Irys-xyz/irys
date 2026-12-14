@@ -5379,8 +5379,12 @@ mod tests {
         txs: &[DataTransactionHeader],
         total: u64,
     ) {
-        let (root, _) = DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), txs)
-            .expect("fixture tree");
+        let (root, _) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Publish.get_id(),
+            txs,
+            Geometry::TESTING.chunk_size(),
+        )
+        .expect("fixture tree");
         let slot = block
             .data_ledgers
             .iter_mut()

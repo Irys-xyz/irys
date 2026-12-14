@@ -2830,6 +2830,7 @@ mod ingress_proof_peer_tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -3123,6 +3124,7 @@ mod write_outcome_tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -3409,6 +3411,7 @@ mod peer_chunk_validation_tests {
         let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -3572,11 +3575,13 @@ mod peer_chunk_validation_tests {
         let (_root, local_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             local_tx.header.ledger_id,
             std::slice::from_ref(&local_tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         let (_root, foreign_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             foreign_tx.header.ledger_id,
             std::slice::from_ref(&foreign_tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -3723,6 +3728,7 @@ mod peer_chunk_validation_tests {
         let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             placed_header.ledger_id,
             std::slice::from_ref(&placed_header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -3865,6 +3871,7 @@ mod peer_chunk_validation_tests {
             let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
                 tx.header.ledger_id,
                 std::slice::from_ref(&tx.header),
+                config.consensus.chunk_size,
             )
             .unwrap();
             sm.index_transaction_data(
@@ -4505,6 +4512,7 @@ mod residual_scan_tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(

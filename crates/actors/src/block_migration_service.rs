@@ -2806,6 +2806,7 @@ mod tests {
             let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
                 DataLedger::Submit.get_id(),
                 std::slice::from_ref(&header),
+                config.consensus.chunk_size,
             )?;
             Ok::<_, eyre::Report>((header, proofs[0].proof.clone()))
         };

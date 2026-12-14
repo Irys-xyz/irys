@@ -118,9 +118,14 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("peer has no Publish block header"))?
         .irys;
 
-    let submit_verified = verify_tx_receipt(&submit, &submit_header)?;
-    let publish_verified = verify_tx_receipt(&publish, &publish_header)?;
-    let extended_verified = verify_tx_receipt(&across_chunk, &submit_header)?;
+    let submit_verified = verify_tx_receipt(&submit, &submit_header, submit.previous_total_chunks)?;
+    let publish_verified =
+        verify_tx_receipt(&publish, &publish_header, publish.previous_total_chunks)?;
+    let extended_verified = verify_tx_receipt(
+        &across_chunk,
+        &submit_header,
+        across_chunk.previous_total_chunks,
+    )?;
     assert_eq!(submit_verified.prefix_bytes, data[..32]);
     assert_eq!(publish_verified.prefix_bytes, data[..32]);
     assert_eq!(
@@ -136,7 +141,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     let mut tampered = submit.clone();
     tampered.bytes.as_mut().expect("receipt bytes").0[0] ^= 1;
     assert!(matches!(
-        verify_tx_receipt(&tampered, &submit_header),
+        verify_tx_receipt(&tampered, &submit_header, tampered.previous_total_chunks),
         Err(TxReceiptError::InvalidDataProof(_))
     ));
 

@@ -1822,6 +1822,7 @@ pub trait BlockProdStrategy {
                         tx_root: DataTransactionLedger::compute_tx_root(
                             DataLedger::Publish.get_id(),
                             &mempool_bundle.publish_txs.txs,
+                            chunk_size,
                         )
                         .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
@@ -1851,6 +1852,7 @@ pub trait BlockProdStrategy {
                         tx_root: DataTransactionLedger::compute_tx_root(
                             DataLedger::Submit.get_id(),
                             &mempool_bundle.submit_txs,
+                            chunk_size,
                         )
                         .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
@@ -1898,6 +1900,7 @@ pub trait BlockProdStrategy {
                         tx_root: DataTransactionLedger::compute_tx_root(
                             DataLedger::OneYear.get_id(),
                             &mempool_bundle.one_year_txs,
+                            chunk_size,
                         )
                         .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(
@@ -1917,6 +1920,7 @@ pub trait BlockProdStrategy {
                         tx_root: DataTransactionLedger::compute_tx_root(
                             DataLedger::ThirtyDay.get_id(),
                             &mempool_bundle.thirty_day_txs,
+                            chunk_size,
                         )
                         .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
                         tx_ids: H256List(

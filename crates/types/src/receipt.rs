@@ -7,10 +7,11 @@
 //! header must contain its signed PoA chunk. A version 2 header can have
 //! `poa.chunk = None`.
 
-use crate::{Base64, DataTransactionLedger, DataTreeRoot, H256, IrysBlockHeader, string_u64};
+use crate::{
+    Base64, DataTreeRoot, H256, IrysBlockHeader, TxRootError, string_u64, verify_tx_root_proof,
+};
 use irys_data_tree::{
-    DataCommitment, Geometry, NodeHash, NotedError, VerifyError, data_commitment,
-    validate_noted_path, verify_segment_range,
+    DataCommitment, Geometry, NotedError, VerifyError, data_commitment, verify_segment_range,
 };
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -36,6 +37,12 @@ pub struct TxReceipt {
     #[serde(with = "string_u64")]
     pub prefix_size: u64,
     pub metadata_format: u8,
+    /// Transaction start in chunks within this block ledger entry.
+    #[serde(with = "string_u64")]
+    pub block_chunk_offset: u64,
+    /// Ledger chunk total immediately before this block.
+    #[serde(with = "string_u64")]
+    pub previous_total_chunks: u64,
     pub tx_path: Base64,
     /// Complete segments from data offset 0. This is absent for an empty request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +62,8 @@ pub struct VerifiedTxReceipt {
     pub data_size: u64,
     pub prefix_size: u64,
     pub metadata_format: u8,
-    pub ledger_range: Range<u64>,
+    pub block_chunk_range: Range<u64>,
+    pub ledger_chunk_offset: u64,
     pub prefix_bytes: Vec<u8>,
     pub covered_bytes: Vec<u8>,
 }
@@ -75,8 +83,14 @@ pub enum TxReceiptError {
     InvalidTransactionPath(#[from] NotedError),
     #[error("transaction path opens a different leaf")]
     LeafMismatch,
-    #[error("transaction path range width {actual} does not match data_size {expected}")]
+    #[error("transaction path chunk width {actual} does not match chunk count {expected}")]
     RangeWidthMismatch { expected: u64, actual: u64 },
+    #[error(
+        "receipt previous_total_chunks {receipt} does not match trusted ledger total {trusted}"
+    )]
+    PreviousTotalChunksMismatch { receipt: u64, trusted: u64 },
+    #[error("absolute ledger chunk offset overflows u64")]
+    LedgerChunkOffsetOverflow,
     #[error("receipt bytes and range proof must both be present or both be absent")]
     IncompleteDataProof,
     #[error("receipt has no data proof but prefix_size is {prefix_size}")]
@@ -95,10 +109,12 @@ pub enum TxReceiptError {
 /// on a chain that the caller trusts. Signature verification does not prove
 /// chain membership. A version 1 header must contain its signed PoA chunk. A
 /// version 2 header can have `poa.chunk = None` because its signing preimage
-/// does not contain the chunk.
+/// does not contain the chunk. `trusted_previous_total_chunks` must come from
+/// the previous block's ledger entry in a trusted chain index.
 pub fn verify_tx_receipt(
     receipt: &TxReceipt,
     block_header: &IrysBlockHeader,
+    trusted_previous_total_chunks: u64,
 ) -> Result<VerifiedTxReceipt, TxReceiptError> {
     // 1. Authenticate the supplied header before any receipt field is trusted.
     if !block_header.is_signature_valid() {
@@ -126,37 +142,46 @@ pub fn verify_tx_receipt(
         })?;
     let leaf_count = ledger.tx_ids.len();
 
-    // 3. Open the noted leaf and bind every receipt field to it.
-    let opened = validate_noted_path(
-        &NodeHash::from(ledger.tx_root.0),
+    // 3. Open the noted leaf and bind every receipt field and chunk position to it.
+    let block_chunk_range = verify_tx_root_proof(
+        ledger.tx_root,
         leaf_index,
         leaf_count,
         receipt.tx_path.as_ref(),
-    )?;
-    let expected_leaf = DataTransactionLedger::tx_root_leaf_fields(
         receipt.ledger_id,
         receipt.tx_id,
         receipt.data_tree_root,
         receipt.data_size,
         receipt.prefix_size,
         receipt.metadata_format,
-    );
-    if opened.value != expected_leaf.0 {
-        return Err(TxReceiptError::LeafMismatch);
-    }
-    let width = opened
-        .end
-        .checked_sub(opened.start)
-        .ok_or(TxReceiptError::RangeWidthMismatch {
-            expected: receipt.data_size,
-            actual: 0,
-        })?;
-    if width != receipt.data_size {
-        return Err(TxReceiptError::RangeWidthMismatch {
-            expected: receipt.data_size,
-            actual: width,
+        TX_RECEIPT_GEOMETRY.chunk_size(),
+        receipt.block_chunk_offset,
+    )
+    .map_err(|error| match error {
+        TxRootError::Noted(error) => TxReceiptError::InvalidTransactionPath(error),
+        TxRootError::LeafMismatch { .. } => TxReceiptError::LeafMismatch,
+        TxRootError::ChunkRangeMismatch {
+            expected_start,
+            expected_end,
+            actual_start,
+            actual_end,
+        } => TxReceiptError::RangeWidthMismatch {
+            expected: expected_end - expected_start,
+            actual: actual_end.saturating_sub(actual_start),
+        },
+        TxRootError::ChunkSizeZero | TxRootError::ChunkRangeOverflow => {
+            TxReceiptError::LedgerChunkOffsetOverflow
+        }
+    })?;
+    if receipt.previous_total_chunks != trusted_previous_total_chunks {
+        return Err(TxReceiptError::PreviousTotalChunksMismatch {
+            receipt: receipt.previous_total_chunks,
+            trusted: trusted_previous_total_chunks,
         });
     }
+    let ledger_chunk_offset = trusted_previous_total_chunks
+        .checked_add(block_chunk_range.start)
+        .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
 
     // 4. The receipt proves complete segments from offset 0. A requested byte
     // length can therefore make the covered length round up to a segment end.
@@ -206,7 +231,8 @@ pub fn verify_tx_receipt(
         data_size: receipt.data_size,
         prefix_size: receipt.prefix_size,
         metadata_format: receipt.metadata_format,
-        ledger_range: opened.start..opened.end,
+        block_chunk_range,
+        ledger_chunk_offset,
         prefix_bytes,
         covered_bytes,
     })
@@ -215,7 +241,10 @@ pub fn verify_tx_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConsensusConfig, DataLedger, DataTransactionHeader, H256List, irys::IrysSigner};
+    use crate::{
+        ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
+        irys::IrysSigner,
+    };
     use irys_data_tree::{DataTree, NotedTree};
 
     struct Fixture {
@@ -243,7 +272,12 @@ mod tests {
         other.data_size = 7;
         let txs = vec![tx, other];
         let ledger_id = u32::from(DataLedger::Submit);
-        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(ledger_id, &txs).unwrap();
+        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            ledger_id,
+            &txs,
+            TX_RECEIPT_GEOMETRY.chunk_size(),
+        )
+        .unwrap();
         let paths = proofs
             .iter()
             .map(|proof| proof.proof.clone())
@@ -270,6 +304,8 @@ mod tests {
             data_size: txs[0].data_size,
             prefix_size: txs[0].prefix_size,
             metadata_format: txs[0].metadata_format,
+            block_chunk_offset: 0,
+            previous_total_chunks: 17,
             tx_path: Base64(paths[0].clone()),
             bytes: Some(Base64(data[..usize::try_from(covered).unwrap()].to_vec())),
             range_proof: Some(Base64(range_proof)),
@@ -288,17 +324,37 @@ mod tests {
         fixture.signer.sign_block_header(header).unwrap();
     }
 
+    fn verify_tx_receipt(
+        receipt: &TxReceipt,
+        header: &IrysBlockHeader,
+    ) -> Result<VerifiedTxReceipt, TxReceiptError> {
+        super::verify_tx_receipt(receipt, header, receipt.previous_total_chunks)
+    }
+
     #[test]
     fn honest_receipt_verifies() {
         let fixture = fixture(32);
         let verified = verify_tx_receipt(&fixture.receipt, &fixture.header).unwrap();
-        assert_eq!(verified.ledger_range, 0..fixture.receipt.data_size);
+        assert_eq!(verified.block_chunk_range, 0..1);
+        assert_eq!(verified.ledger_chunk_offset, 17);
         assert_eq!(verified.prefix_bytes, fixture.data[..32]);
         assert_eq!(
             verified.covered_bytes,
             fixture.data[..TX_RECEIPT_GEOMETRY.segment_size() as usize]
         );
         assert_eq!(verified.metadata_format, 1);
+    }
+
+    #[test]
+    fn previous_total_chunks_must_match_the_trusted_anchor() {
+        let fixture = fixture(32);
+        assert_eq!(
+            super::verify_tx_receipt(&fixture.receipt, &fixture.header, 16),
+            Err(TxReceiptError::PreviousTotalChunksMismatch {
+                receipt: 17,
+                trusted: 16,
+            })
+        );
     }
 
     #[test]
@@ -401,16 +457,22 @@ mod tests {
     }
 
     #[test]
-    fn noted_range_must_have_data_size_width() {
+    fn noted_range_must_have_chunk_count_width() {
         let fixture = fixture(32);
+        let expected_chunks = fixture
+            .receipt
+            .data_size
+            .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size());
         let leaves = [
             (
                 DataTransactionLedger::tx_root_leaf(fixture.receipt.ledger_id, &fixture.txs[0]).0,
-                fixture.receipt.data_size + 1,
+                expected_chunks + 1,
             ),
             (
                 DataTransactionLedger::tx_root_leaf(fixture.receipt.ledger_id, &fixture.txs[1]).0,
-                fixture.txs[1].data_size,
+                fixture.txs[1]
+                    .data_size
+                    .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size()),
             ),
         ];
         let noted = NotedTree::from_leaves(&leaves).unwrap();
@@ -423,8 +485,8 @@ mod tests {
         assert_eq!(
             verify_tx_receipt(&receipt, &header),
             Err(TxReceiptError::RangeWidthMismatch {
-                expected: fixture.receipt.data_size,
-                actual: fixture.receipt.data_size + 1,
+                expected: expected_chunks,
+                actual: expected_chunks + 1,
             })
         );
     }

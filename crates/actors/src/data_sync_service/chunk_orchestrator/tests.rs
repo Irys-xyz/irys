@@ -1845,6 +1845,7 @@ fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
     let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
         tx.header.ledger_id,
         std::slice::from_ref(&tx.header),
+        sm.config.consensus.chunk_size,
     )
     .unwrap();
     sm.index_transaction_data(

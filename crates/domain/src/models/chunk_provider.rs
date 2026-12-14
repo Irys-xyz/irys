@@ -930,6 +930,7 @@ mod tests {
             let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
                 header.ledger_id,
                 std::slice::from_ref(header),
+                config.consensus.chunk_size,
             )
             .expect("positive test tx size");
             let range = LedgerChunkRange(ledger_chunk_offset_ii!(
@@ -1227,6 +1228,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            storage_module.config.consensus.chunk_size,
         )
         .expect("positive test tx size");
         let chunk_count = tx.data_chunks().unwrap().len() as u64;
@@ -1338,6 +1340,7 @@ mod tests {
         let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            sm.config.consensus.chunk_size,
         )
         .expect("positive test tx size");
         sm.index_transaction_data(

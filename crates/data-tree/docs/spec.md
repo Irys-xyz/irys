@@ -636,6 +636,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-11 | The noted root is `H(0x14 ‖ inner_root ‖ be32(leaf_count))` when the leaf count is greater than 0. The verifier already has the leaf count, so this costs one hash and no proof bytes. It closes the shape ambiguity and lets the root alone fix the tree shape and count. Receipts remain valid if headers later drop the transaction id list. The root has no total-size witness. The last leaf's note proves the total, the raw total is not in the header, and a second total could disagree with the notes. This row supersedes the 2026-12-08 noted-tree note-checks row where that row says the tree has no root wrapper. |
 | 2026-12-11 | An empty noted tree has leaf count 0 and a root of 32 zero bytes. The count wrapper is not applied. An empty ledger uses this root, so the wrapper must not change it. A proof has no leaf to open, so every leaf index fails. |
 | 2026-12-11 | L1 and L2 use separate hash-tag spaces. `0xff` is the L2 escape. It is an external domain, never an L1 structure, and L1 never assigns it. Every hash input that a non-L1 component of the Irys protocol family defines starts with `0xff`. No tagged L1 preimage starts with `0xff`. L1 also has untagged hashes over raw bytes (for example the packed-chunk hash, the v1 merkle tree, VDF steps, block and tx ids). Their first byte can be any value, so they are not domain-separated from L2 hashes, and L2 must not compare its hashes with them. The gateway owns its own name registry for L2 hashes. `0x0d` and `0x0e` are free. `0x0f` to `0x13` stay reserved for the L1 header signing commitment, because the miner signs it. This row supersedes the 2026-12-11 registry row above where that row shares one registry with the gateway and assigns `0x0d` through `0x13` to gateway values. The other assignments in that row stay: `0x05`, `0x06`, `0x07`, `0x09` through `0x0b`, `0x0c`, and `0x14`. |
+| 2026-12-14 | Noted-tree sizes are unit-agnostic. A node ledger `tx_root` leaf has size `ceil(data_size / chunk_size)`, so its notes are cumulative chunk counts within the block ledger entry. The gateway bundle root continues to use byte sizes. A node proof now gives the transaction's block chunk range directly. Adding the previous block's ledger `total_chunks` to the proved start gives the absolute ledger chunk offset. This row supersedes the 2026-12-08 noted-tree row where it makes the node `tx_root` notes raw byte sizes. |
 
 Status: binding. The last chunk is a perfect subtree with empty leaves, and the chunk level keeps today's RFC 6962 shape over chunk leaves. Those shape rules are part of the confirmed data tree. They are not a separate log row.
 
@@ -757,9 +758,9 @@ When `sibling_start >= real_segment_count`, the whole sibling subtree is unused 
 
 ## 13. Noted tree
 
-The noted tree is an offset-annotated Merkle tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive size. A proof of a leaf also proves the half-open byte range that the leaf covers.
+The noted tree is an offset-annotated Merkle tree. It is for an index whose leaves have no fixed position. Each leaf is a 32-byte value and a positive size. A proof of a leaf also proves its half-open range. The tree does not define the unit of that range.
 
-The node ledger `tx_root` and the gateway bundle root share this tree. Their leaf preimages start with different tags. The `tx_root` leaf preimage is `0x05 ‖ …` and is 86 bytes. The layout is in `docs/20-datachain/04-transaction-root.md` and in `DataTransactionLedger::tx_root_leaf_fields` (`crates/types/src/block.rs`). A gateway bundle leaf preimage is `0xff ‖ len ‖ name ‖ …`. Each leaf value is the 32-byte digest of its preimage. A gateway leaf is an L2 hash. The L1 registry does not assign `0xff`.
+The node ledger `tx_root` and the gateway bundle root share this tree. The node ledger sizes each leaf in chunks: `ceil(data_size / chunk_size)`. Its proof range is the transaction's chunk range within the block ledger entry. The gateway bundle root sizes each leaf in bytes, so its proof range is a byte range. Their leaf preimages start with different tags. The `tx_root` leaf preimage is `0x05 ‖ …` and is 86 bytes. The layout is in `docs/20-datachain/04-transaction-root.md` and in `DataTransactionLedger::tx_root_leaf_fields` (`crates/types/src/block.rs`). A gateway bundle leaf preimage is `0xff ‖ len ‖ name ‖ …`. Each leaf value is the 32-byte digest of its preimage. A gateway leaf is an L2 hash. The L1 registry does not assign `0xff`.
 
 ### 13.1 Hashes and shape
 
@@ -831,7 +832,7 @@ The caller applies four rules that are not part of the verifier:
 - Take `leaf_index` and `leaf_count` from the containing protocol data, such as the block's transaction list. They are not proof bytes. The count root binds `leaf_count`, so another count fails even when it gives the same path shape.
 - Rebuild the expected leaf value from its domain-tagged preimage and require that value to equal the opened value. Never accept a raw 32-byte value as a leaf.
 - If the caller knows the total and `leaf_index == leaf_count - 1`, require `end == total`.
-- Apply the width rule for the leaf. For example, the node will require `end - start == data_size`.
+- Apply the width rule for the leaf. The node ledger requires `end - start == ceil(data_size / chunk_size)`. The gateway bundle root requires the bundle leaf's byte size.
 
 ### 13.4 Cost
 

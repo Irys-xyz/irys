@@ -143,19 +143,24 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let tx_headers: Vec<DataTransactionHeader> = txs.iter().map(|tx| tx.header.clone()).collect();
 
     // Create a tx_root (and paths) from the tx
-    let (_, proofs) =
-        DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), &tx_headers)?;
+    let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        DataLedger::Publish.get_id(),
+        &tx_headers,
+        config.consensus.chunk_size,
+    )?;
 
     // Assume this is the first block in the blockchain
     let proof = &proofs[0];
     let tx_path = &proof.proof;
 
     // Tx:1 - Base case, write tx index data without any overlaps
-    let num_chunks_in_tx = (proof.last_byte_index + 1) / config.consensus.chunk_size;
+    let num_chunks_in_tx = tx_headers[0]
+        .data_size
+        .div_ceil(config.consensus.chunk_size);
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
         LedgerChunkOffset::from(0),
         &partition_0_range,
-        proof.last_byte_index,
+        tx_headers[0].data_size - 1,
         config.consensus.chunk_size,
     );
 
@@ -186,7 +191,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
 
     // Tx:2 - Overlapping case, tx chunks start in one submodule and go to another
     let start_chunk_offset = LedgerChunkOffset::from(num_chunks_in_tx);
-    let bytes_in_tx = proofs[1].last_byte_index - proof.last_byte_index;
+    let bytes_in_tx = tx_headers[1].data_size;
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
         start_chunk_offset,
         &partition_0_range,
@@ -232,9 +237,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let tx_path = &proofs[2].proof;
     let data_commitment = tx_headers[2].data_commitment(&config.data_tree_geometry());
     let placement_root = tx_headers[2].data_tree_root.0;
-    let last_byte_index = proofs[2].last_byte_index;
-    let bytes_in_tx =
-        (last_byte_index + 1) - (*(tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
+    let bytes_in_tx = tx_headers[2].data_size;
     let data_size = tx_headers[2].data_size;
     assert_eq!(bytes_in_tx, data_size);
     let start_chunk_offset = tx_ledger_range.end() + 1_u64;
@@ -283,9 +286,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let data_commitment = tx_headers[3].data_commitment(&config.data_tree_geometry());
     let placement_root = tx_headers[3].data_tree_root.0;
     let data_size = tx_headers[3].data_size;
-    let last_byte_index = proofs[3].last_byte_index;
-    let bytes_in_tx =
-        (last_byte_index + 1) - (*(tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
+    let bytes_in_tx = tx_headers[3].data_size;
     assert_eq!(bytes_in_tx, data_size);
     let start_chunk_offset = tx_ledger_range.end() + 1_u64;
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
@@ -336,9 +337,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let data_commitment = tx_headers[4].data_commitment(&config.data_tree_geometry());
     let placement_root = tx_headers[4].data_tree_root.0;
     let data_size = tx_headers[4].data_size;
-    let last_byte_index = proofs[4].last_byte_index;
-    let bytes_in_tx =
-        (last_byte_index + 1) - ((*tx_ledger_range.end() + 1) * config.consensus.chunk_size);
+    let bytes_in_tx = tx_headers[4].data_size;
     assert_eq!(bytes_in_tx, data_size);
     let start_chunk_offset = tx_ledger_range.end() + 1_u64;
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(

@@ -1538,6 +1538,7 @@ mod tests {
             let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
                 DataLedger::Submit.get_id(),
                 std::slice::from_ref(&tx.header),
+                config.consensus.chunk_size,
             )
             .unwrap();
             // The identity matches the chain `write_submit_chain` writes:
@@ -2254,6 +2255,7 @@ mod tests {
         let (_, paths) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
         )
         .unwrap();
         let expected = paths[0].proof.clone();
@@ -2495,11 +2497,11 @@ mod tests {
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
         genesis.block_hash = H256::repeat_byte(1);
-        set_submit(&mut genesis, &[], 0);
+        set_submit(&mut genesis, &[], 0, chunk_size);
         let mut block = IrysBlockHeader::new_mock_header();
         block.height = 1;
         block.block_hash = H256::repeat_byte(2);
-        set_submit(&mut block, std::slice::from_ref(header), chunks);
+        set_submit(&mut block, std::slice::from_ref(header), chunks, chunk_size);
         let db = DatabaseProvider::for_testing(dir, &dir.join("cache")).expect("open test db");
         db.update_eyre(|tx| {
             insert_tx_header(tx, header)?;
@@ -2517,9 +2519,11 @@ mod tests {
         block: &mut irys_types::IrysBlockHeader,
         txs: &[irys_types::DataTransactionHeader],
         total: u64,
+        chunk_size: u64,
     ) {
         let (root, _) =
-            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), txs).unwrap();
+            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), txs, chunk_size)
+                .unwrap();
         let slot = block
             .data_ledgers
             .iter_mut()

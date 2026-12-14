@@ -17,7 +17,6 @@ use alloy_consensus::transaction::SignerRecoverable as _;
 use alloy_eips::eip7685::{EMPTY_REQUESTS_HASH, Requests, RequestsOrHash};
 use alloy_rpc_types_engine::ExecutionData;
 use eyre::ensure;
-use irys_data_tree::{NodeHash, validate_noted_path};
 use irys_database::DatabaseProvider;
 use irys_database::{
     block_header_by_hash, canonical_promoted_height, canonical_submit_height,
@@ -467,8 +466,8 @@ pub enum PreValidationError {
 
     /// A data transaction with `data_size == 0` was included in a ledger. A zero-size
     /// tx stores no data and would inject a zero-width leaf into the ledger `tx_root`
-    /// tree, colliding start offsets with the following tx and breaking PoA owning-tx
-    /// recovery (which keys the owner off the tx_path leaf's cumulative start byte).
+    /// tree, colliding start offsets with the following transaction and breaking PoA
+    /// owning-transaction recovery from the cumulative chunk notes.
     #[error("zero-size data tx {txid} in ledger {ledger_id}")]
     ZeroSizeDataTx { ledger_id: u32, txid: H256 },
 
@@ -2491,7 +2490,7 @@ pub async fn prevalidate_block(
             });
         }
         let recomputed_tx_root =
-            DataTransactionLedger::compute_tx_root(dl.ledger_id, ledger_txs)
+            DataTransactionLedger::compute_tx_root(dl.ledger_id, ledger_txs, chunk_size)
                 .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
         if recomputed_tx_root != dl.tx_root {
             return Err(PreValidationError::TxRootMismatch {
@@ -4869,16 +4868,15 @@ fn visit_owning_ledger_txs<T>(
     .map_err(|e| PreValidationError::BlockBoundsLookupError(e.to_string()))
 }
 
-/// Transaction selected by the whole-chunk layout, plus the byte positions that
-/// layout assigns inside the tx_root tree.
+/// Transaction selected by the whole-chunk layout, plus its proof positions.
 struct ChunkLayoutPoaTx {
     tx: DataTransactionHeader,
     /// Position of this transaction in the owning ledger entry.
     leaf_index: usize,
     /// Number of transactions in the owning ledger entry.
     leaf_count: usize,
-    /// Sum of `data_size` of every preceding tx. Start of this tx in the tx_root tree.
-    raw_start: u128,
+    /// Start of this transaction in the block's chunk layout.
+    block_chunk_start: u64,
     /// Byte offset of the recall chunk within this tx's raw data. A multiple of
     /// `chunk_size`, and always strictly less than `data_size`.
     tx_chunk_offset: u128,
@@ -4896,10 +4894,7 @@ fn select_poa_tx_by_chunk_layout(
     block_chunk_offset: u128,
     chunk_size: u64,
 ) -> Result<ChunkLayoutPoaTx, PreValidationError> {
-    let chunk_size = u128::from(chunk_size);
-    // Each tx adds at most `u64::MAX` bytes, so the u128 cursors cannot overflow.
     let mut chunk_start = 0_u128;
-    let mut raw_start = 0_u128;
     let mut leaf_index = 0_usize;
     let found = visit_owning_ledger_txs(
         block_tree_guard,
@@ -4907,24 +4902,30 @@ fn select_poa_tx_by_chunk_layout(
         owning_block_hash,
         ledger,
         |header, leaf_count| {
-            let data_size = u128::from(header.data_size);
-            let chunk_end = chunk_start + data_size.div_ceil(chunk_size);
+            let chunk_count = u128::from(header.data_size.div_ceil(chunk_size));
+            let chunk_end = chunk_start + chunk_count;
             if (chunk_start..chunk_end).contains(&block_chunk_offset) {
-                return ControlFlow::Break(ChunkLayoutPoaTx {
+                let Ok(block_chunk_start) = u64::try_from(chunk_start) else {
+                    return ControlFlow::Break(Err(
+                        PreValidationError::PoAChunkOffsetOutOfTxBounds,
+                    ));
+                };
+                return ControlFlow::Break(Ok(ChunkLayoutPoaTx {
                     tx: header.clone(),
                     leaf_index,
                     leaf_count,
-                    raw_start,
-                    tx_chunk_offset: (block_chunk_offset - chunk_start) * chunk_size,
-                });
+                    block_chunk_start,
+                    tx_chunk_offset: (block_chunk_offset - chunk_start) * u128::from(chunk_size),
+                }));
             }
             chunk_start = chunk_end;
-            raw_start += data_size;
             leaf_index = leaf_index.saturating_add(1);
             ControlFlow::Continue(())
         },
     )?;
-    found.ok_or(PreValidationError::PoAChunkOffsetOutOfTxBounds)
+    found
+        .transpose()?
+        .ok_or(PreValidationError::PoAChunkOffsetOutOfTxBounds)
 }
 
 /// Check the tx_root part of a data PoA against trusted block data.
@@ -4933,28 +4934,37 @@ fn validate_poa_tx_path(
     tx_path: &[u8],
     leaf_index: usize,
     leaf_count: usize,
-    raw_start: u128,
+    block_chunk_start: u64,
     ledger_id: u32,
     owning_tx: &DataTransactionHeader,
+    chunk_size: u64,
 ) -> Result<(), PreValidationError> {
-    let raw_end = raw_start + u128::from(owning_tx.data_size);
-    let opened = validate_noted_path(&NodeHash::from(tx_root.0), leaf_index, leaf_count, tx_path)
-        .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
-    if u128::from(opened.start) != raw_start
-        || u128::from(opened.end) != raw_end
-        || opened.end - opened.start != owning_tx.data_size
-    {
-        return Err(PreValidationError::PoAChunkOffsetOutOfTxBounds);
-    }
-
-    // This check uses header fields only. It does not check the tx signature.
-    let expected_leaf = DataTransactionLedger::tx_root_leaf(ledger_id, owning_tx);
-    if H256(opened.value) != expected_leaf {
-        return Err(PreValidationError::PoaTxRootLeafMismatch {
-            expected: expected_leaf,
-            got: H256(opened.value),
-        });
-    }
+    irys_types::verify_tx_root_proof(
+        tx_root,
+        leaf_index,
+        leaf_count,
+        tx_path,
+        ledger_id,
+        owning_tx.id,
+        owning_tx.data_tree_root,
+        owning_tx.data_size,
+        owning_tx.prefix_size,
+        owning_tx.metadata_format,
+        chunk_size,
+        block_chunk_start,
+    )
+    .map_err(|error| match error {
+        irys_types::TxRootError::LeafMismatch { expected, actual } => {
+            PreValidationError::PoaTxRootLeafMismatch {
+                expected,
+                got: actual,
+            }
+        }
+        irys_types::TxRootError::ChunkRangeMismatch { .. } => {
+            PreValidationError::PoAChunkOffsetOutOfTxBounds
+        }
+        error => PreValidationError::MerkleProofInvalid(error.to_string()),
+    })?;
     Ok(())
 }
 
@@ -5389,9 +5399,8 @@ pub fn poa_is_valid(
             .expect("data tree geometry is validated at load");
         reject_malformed_data_path(&data_path.0)?;
 
-        // The block index places each tx on whole chunks, while the tx_root tree
-        // sizes each tx by raw `data_size`. Select the tx by the chunk prefix,
-        // then check its tx_path at `raw_start + chunk_byte_within_tx`.
+        // Select the transaction by the block chunk layout, then require its
+        // transaction path to open the same chunk range.
         let hit = select_poa_tx_by_chunk_layout(
             block_tree_guard,
             db,
@@ -5405,9 +5414,10 @@ pub fn poa_is_valid(
             &tx_path.0,
             hit.leaf_index,
             hit.leaf_count,
-            hit.raw_start,
+            hit.block_chunk_start,
             ledger_id,
             &hit.tx,
+            config.chunk_size,
         )?;
         let owning_tx = hit.tx;
         let tx_chunk_offset = hit.tx_chunk_offset;
@@ -11341,8 +11351,12 @@ mod tests {
             data.clone(),
         );
         let headers = vec![tx.header.clone()];
-        let (tx_root, tx_paths) =
-            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &headers).unwrap();
+        let (tx_root, tx_paths) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            &headers,
+            context.consensus_config.chunk_size,
+        )
+        .unwrap();
         let mut entropy = Vec::new();
         compute_entropy_chunk(
             context.miner_address,
@@ -11414,6 +11428,7 @@ mod tests {
         let (tx_root, tx_paths) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&header),
+            context.consensus_config.chunk_size,
         )
         .unwrap();
         let poas = chunks
@@ -11534,15 +11549,9 @@ mod tests {
         ));
     }
 
-    /// The block index places every tx on a whole-chunk boundary
-    /// (`BlockIndex::push_block` rounds each `data_size` up to a chunk), but
-    /// the tx_root tree gives each tx a byte range of its raw `data_size`.
-    /// Validation selects the tx by whole chunks and checks the tx_path at
-    /// that tx's raw start plus the chunk's byte offset inside it. Here tx0
-    /// is 40 bytes (chunks 0-1, 24 bytes of padding) and tx1 is 40 bytes
-    /// (chunks 2-3, tree bytes 40..80). Every chunk validates, including
-    /// offset 3, which a `block_chunk_offset * chunk_size` lookup places
-    /// past the end of the tree.
+    /// The block index and transaction root both place every transaction on
+    /// whole-chunk boundaries. Here tx0 is 40 bytes (chunks 0-1) and tx1 is
+    /// 40 bytes (chunks 2-3). Every chunk validates.
     #[tokio::test]
     async fn poa_validates_every_chunk_after_an_unaligned_tx() {
         let (_tmp, _cache_tmp, mut context) = init().await;
@@ -11681,41 +11690,89 @@ mod tests {
         ];
         let headers: Vec<_> = txs.iter().map(|tx| tx.header.clone()).collect();
         let ledger_id = DataLedger::Submit.get_id();
-        let (root, paths) = DataTransactionLedger::merklize_tx_root(ledger_id, &headers).unwrap();
+        let chunk_size = config.chunk_size;
+        let (root, paths) =
+            DataTransactionLedger::merklize_tx_root(ledger_id, &headers, chunk_size).unwrap();
         let proof = &paths[1].proof;
-        let raw_start = u128::from(headers[0].data_size);
+        let block_chunk_start = 1;
 
-        validate_poa_tx_path(root, proof, 1, 3, raw_start, ledger_id, &headers[1])
-            .expect("the honest PoA tx path must pass");
+        validate_poa_tx_path(
+            root,
+            proof,
+            1,
+            3,
+            block_chunk_start,
+            ledger_id,
+            &headers[1],
+            chunk_size,
+        )
+        .expect("the honest PoA tx path must pass");
         assert!(matches!(
             validate_poa_tx_path(
                 root,
                 proof,
                 1,
                 3,
-                raw_start,
+                block_chunk_start,
                 DataLedger::Publish.get_id(),
                 &headers[1],
+                chunk_size,
             ),
             Err(PreValidationError::PoaTxRootLeafMismatch { .. })
         ));
         assert!(matches!(
-            validate_poa_tx_path(root, proof, 1, 3, raw_start, ledger_id, &headers[2]),
+            validate_poa_tx_path(
+                root,
+                proof,
+                1,
+                3,
+                block_chunk_start,
+                ledger_id,
+                &headers[2],
+                chunk_size,
+            ),
             Err(PreValidationError::PoaTxRootLeafMismatch { .. })
         ));
 
         let mut wrong_size = headers[1].clone();
         wrong_size.data_size -= 1;
         assert!(matches!(
-            validate_poa_tx_path(root, proof, 1, 3, raw_start, ledger_id, &wrong_size),
-            Err(PreValidationError::PoAChunkOffsetOutOfTxBounds)
+            validate_poa_tx_path(
+                root,
+                proof,
+                1,
+                3,
+                block_chunk_start,
+                ledger_id,
+                &wrong_size,
+                chunk_size,
+            ),
+            Err(PreValidationError::PoaTxRootLeafMismatch { .. })
         ));
         assert!(matches!(
-            validate_poa_tx_path(root, proof, 0, 3, raw_start, ledger_id, &headers[1]),
+            validate_poa_tx_path(
+                root,
+                proof,
+                0,
+                3,
+                block_chunk_start,
+                ledger_id,
+                &headers[1],
+                chunk_size,
+            ),
             Err(PreValidationError::MerkleProofInvalid(_))
         ));
         assert!(matches!(
-            validate_poa_tx_path(root, proof, 1, 2, raw_start, ledger_id, &headers[1]),
+            validate_poa_tx_path(
+                root,
+                proof,
+                1,
+                2,
+                block_chunk_start,
+                ledger_id,
+                &headers[1],
+                chunk_size,
+            ),
             Err(PreValidationError::MerkleProofInvalid(_))
         ));
     }
@@ -11897,8 +11954,12 @@ mod tests {
         let zero = zero.sign(&signer).expect("a zero-size header still signs");
 
         let headers = vec![left.header, zero, right.header];
-        DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &headers)
-            .expect_err("a zero-size leaf must fail");
+        DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            &headers,
+            context.consensus_config.chunk_size,
+        )
+        .expect_err("a zero-size leaf must fail");
     }
 
     /// One entropy-packed chunk PoA, addressed by its place in the indexed block.
@@ -11989,8 +12050,12 @@ mod tests {
             .map(|bytes| sign_data_tx(&signer, bytes))
             .collect();
         let headers: Vec<DataTransactionHeader> = txs.iter().map(|tx| tx.header.clone()).collect();
-        let (tx_root, tx_paths) =
-            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &headers).unwrap();
+        let (tx_root, tx_paths) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            &headers,
+            context.consensus_config.chunk_size,
+        )
+        .unwrap();
 
         let mut poas = Vec::new();
         let mut block_offset = 0_u64;
@@ -12305,9 +12370,12 @@ mod tests {
 
         let data_tx_ids = tx_headers.iter().map(|h| h.id).collect::<Vec<H256>>();
 
-        let (tx_root, tx_path) =
-            DataTransactionLedger::merklize_tx_root(DataLedger::Submit.get_id(), &tx_headers)
-                .unwrap();
+        let (tx_root, tx_path) = DataTransactionLedger::merklize_tx_root(
+            DataLedger::Submit.get_id(),
+            &tx_headers,
+            context.consensus_config.chunk_size,
+        )
+        .unwrap();
 
         let poa = PoaData {
             tx_path: Some(Base64(tx_path[poa_tx_num].proof.clone())),
@@ -13046,6 +13114,7 @@ mod ingress_proof_local_bytes_tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -13116,6 +13185,7 @@ mod ingress_proof_local_bytes_tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
@@ -13691,6 +13761,7 @@ mod ingress_proof_local_bytes_tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(

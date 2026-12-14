@@ -17073,6 +17073,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
         )?;
         let tx_path = proofs[0].proof.clone();
         let range = LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1));
@@ -18210,6 +18211,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
             &tx.header,
@@ -18235,6 +18237,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            storage.config.consensus.chunk_size,
         )?;
         let tx_path = proofs[0].proof.clone();
         storage.index_transaction_data(
@@ -18493,6 +18496,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
             &tx.header,
@@ -18546,6 +18550,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
             &tx.header,
@@ -19185,6 +19190,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            sm.config.consensus.chunk_size,
         )?;
         sm.index_transaction_data(
             &tx.header,
@@ -19583,6 +19589,7 @@ mod tests {
         let (_, tx_paths) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )?;
         storage_module.index_transaction_data(
             &tx.header,
@@ -21888,6 +21895,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
             &tx.header,
@@ -24158,6 +24166,7 @@ mod tests {
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&header),
+            storage.config.consensus.chunk_size,
         )?;
         let tx_path = proofs[0].proof.clone();
         let start = slot as u64 * chunks;
@@ -25246,6 +25255,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
             &tx.header,
@@ -25459,6 +25469,7 @@ mod tests {
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            storage.config.consensus.chunk_size,
         )?;
         let last = u32::try_from(pattern.len() - 1)?;
         storage.index_transaction_data(

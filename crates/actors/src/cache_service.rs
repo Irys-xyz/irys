@@ -2859,6 +2859,7 @@ mod tests {
         let (_, paths) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
             std::slice::from_ref(header),
+            storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(header, &paths[0].proof, range, block_height)
     }
@@ -3434,6 +3435,7 @@ mod tests {
         let (_, old_paths) = DataTransactionLedger::merklize_tx_root(
             old_tx.header.ledger_id,
             std::slice::from_ref(&old_tx.header),
+            config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
             &old_tx.header,
@@ -3450,6 +3452,7 @@ mod tests {
         let (_, new_paths) = DataTransactionLedger::merklize_tx_root(
             new_tx.header.ledger_id,
             std::slice::from_ref(&new_tx.header),
+            config.consensus.chunk_size,
         )?;
         let new_ledger_offset = u64::try_from(new_slot)? * 8 + 4;
         new_storage.index_transaction_data(
@@ -5782,6 +5785,7 @@ mod tests {
                 let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
                     old_tx.header.ledger_id,
                     std::slice::from_ref(&old_tx.header),
+                    sm.config.consensus.chunk_size,
                 )?;
                 sm.index_transaction_data(
                     &old_tx.header,

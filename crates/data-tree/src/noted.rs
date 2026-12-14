@@ -1,7 +1,7 @@
 //! Offset-annotated Merkle tree (spec §13).
 //!
 //! Each leaf has a positive size and a cumulative exclusive end. A proof opens
-//! the leaf value and proves the half-open byte range that the leaf covers.
+//! the leaf value and proves its half-open range. The caller defines the unit.
 
 use crate::error::NotedError;
 use crate::hash::{checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node};
@@ -19,12 +19,12 @@ pub struct NotedTree {
     count_root: NodeHash,
 }
 
-/// The leaf and half-open byte range opened by a noted proof.
+/// The leaf and half-open range opened by a noted proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotedPath {
     /// The 32-byte leaf value.
     pub value: [u8; HASH_SIZE],
-    /// The first byte offset of the leaf.
+    /// The leaf's first offset in the caller-defined unit.
     pub start: u64,
     /// The cumulative exclusive end of the leaf.
     pub end: u64,

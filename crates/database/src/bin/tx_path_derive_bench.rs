@@ -430,6 +430,7 @@ fn run_synthetic(db_path: &Path, args: &Args) -> eyre::Result<(usize, usize)> {
                             chosen,
                             &block_hash,
                             leaf_index,
+                            args.chunk_size,
                             pool,
                         )?;
                         std::hint::black_box(derived.proof.proof.len());
@@ -1481,7 +1482,7 @@ fn set_fixture_ledger(
     txs: &[DataTransactionHeader],
     total: u64,
 ) {
-    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs)
+    let (root, _) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, DEFAULT_CHUNK)
         .expect("fixture txs have positive sizes");
     let slot = block
         .data_ledgers
@@ -1499,8 +1500,11 @@ fn store_paths(
     headers: &[DataTransactionHeader],
     start: u64,
 ) -> eyre::Result<()> {
-    let (_, proofs) =
-        DataTransactionLedger::merklize_tx_root(DataLedger::Publish.get_id(), headers)?;
+    let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+        DataLedger::Publish.get_id(),
+        headers,
+        DEFAULT_CHUNK,
+    )?;
     index.update(|write| {
         let mut cursor = start;
         for (header, proof) in headers.iter().zip(&proofs) {

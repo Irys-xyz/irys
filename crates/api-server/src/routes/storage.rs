@@ -1065,6 +1065,7 @@ mod tests {
         let (_, paths) = DataTransactionLedger::merklize_tx_root(
             tx.header.ledger_id,
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )?;
         module.index_transaction_data(
             &tx.header,

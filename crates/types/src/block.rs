@@ -25,7 +25,7 @@ use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
 use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
 use derive_more::Display;
-use irys_data_tree::{NotedError, NotedTree};
+use irys_data_tree::{NodeHash, NotedError, NotedTree, validate_noted_path};
 use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
@@ -39,6 +39,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::sync::Arc;
+use thiserror::Error;
 use tracing::debug;
 
 pub type BlockHash = H256;
@@ -783,10 +784,93 @@ pub use irys_data_tree::TX_ROOT_LEAF_TAG;
 /// One transaction proof in a ledger `tx_root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxRootProof {
-    /// Cumulative last byte index of this transaction.
-    pub last_byte_index: u64,
+    /// Cumulative last chunk index of this transaction within the block ledger entry.
+    pub last_chunk_index: u64,
     /// Noted-tree proof bytes for this transaction.
     pub proof: Vec<u8>,
+}
+
+/// A ledger transaction-root build or proof check failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TxRootError {
+    /// The chain chunk size must be positive.
+    #[error("chunk_size must be greater than 0")]
+    ChunkSizeZero,
+    /// The noted tree rejected the leaves or proof.
+    #[error(transparent)]
+    Noted(#[from] NotedError),
+    /// The proof opened a leaf other than the transaction entry.
+    #[error("transaction-root proof opened leaf {actual} instead of {expected}")]
+    LeafMismatch { expected: H256, actual: H256 },
+    /// The proof range differs from the transaction's block chunk range.
+    #[error(
+        "transaction-root proof range [{actual_start}, {actual_end}) does not match [{expected_start}, {expected_end})"
+    )]
+    ChunkRangeMismatch {
+        expected_start: u64,
+        expected_end: u64,
+        actual_start: u64,
+        actual_end: u64,
+    },
+    /// The expected transaction chunk range does not fit in `u64`.
+    #[error("transaction chunk range overflows u64")]
+    ChunkRangeOverflow,
+}
+
+fn tx_root_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, TxRootError> {
+    if chunk_size == 0 {
+        return Err(TxRootError::ChunkSizeZero);
+    }
+    let whole = data_size / chunk_size;
+    whole
+        .checked_add(u64::from(data_size % chunk_size != 0))
+        .ok_or(TxRootError::ChunkRangeOverflow)
+}
+
+/// Verify one transaction-root proof against its complete entry and chunk range.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_tx_root_proof(
+    tx_root: H256,
+    leaf_index: usize,
+    leaf_count: usize,
+    tx_path: &[u8],
+    ledger_id: u32,
+    tx_id: H256,
+    data_tree_root: crate::DataTreeRoot,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    chunk_size: u64,
+    block_chunk_offset: u64,
+) -> Result<std::ops::Range<u64>, TxRootError> {
+    let opened = validate_noted_path(&NodeHash::from(tx_root.0), leaf_index, leaf_count, tx_path)?;
+    let expected_leaf = DataTransactionLedger::tx_root_leaf_fields(
+        ledger_id,
+        tx_id,
+        data_tree_root,
+        data_size,
+        prefix_size,
+        metadata_format,
+    );
+    if opened.value != expected_leaf.0 {
+        return Err(TxRootError::LeafMismatch {
+            expected: expected_leaf,
+            actual: H256(opened.value),
+        });
+    }
+    let chunk_count = tx_root_chunk_count(data_size, chunk_size)?;
+    let expected_end = block_chunk_offset
+        .checked_add(chunk_count)
+        .ok_or(TxRootError::ChunkRangeOverflow)?;
+    if (opened.start, opened.end) != (block_chunk_offset, expected_end) {
+        return Err(TxRootError::ChunkRangeMismatch {
+            expected_start: block_chunk_offset,
+            expected_end,
+            actual_start: opened.start,
+            actual_end: opened.end,
+        });
+    }
+    Ok(opened.start..opened.end)
 }
 
 #[derive(
@@ -875,30 +959,42 @@ impl DataTransactionLedger {
         H256(hash_sha256(&preimage))
     }
 
-    fn noted_leaves(ledger_id: u32, data_txs: &[DataTransactionHeader]) -> Vec<([u8; 32], u64)> {
+    fn noted_leaves(
+        ledger_id: u32,
+        data_txs: &[DataTransactionHeader],
+        chunk_size: u64,
+    ) -> Result<Vec<([u8; 32], u64)>, TxRootError> {
         data_txs
             .iter()
-            .map(|tx| (Self::tx_root_leaf(ledger_id, tx).0, tx.data_size))
+            .map(|tx| {
+                Ok((
+                    Self::tx_root_leaf(ledger_id, tx).0,
+                    tx_root_chunk_count(tx.data_size, chunk_size)?,
+                ))
+            })
             .collect()
     }
 
     /// Compute a ledger `tx_root` and all transaction paths.
     ///
-    /// Leaves use transaction order. Notes are cumulative raw `data_size` values. An
-    /// empty ledger keeps the protocol value `H256::zero()`.
+    /// Leaves use transaction order. Notes are cumulative chunk counts. An empty
+    /// ledger keeps the protocol value `H256::zero()`.
     pub fn merklize_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-    ) -> Result<(H256, Vec<TxRootProof>), NotedError> {
-        let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
+        chunk_size: u64,
+    ) -> Result<(H256, Vec<TxRootProof>), TxRootError> {
+        let leaves = Self::noted_leaves(ledger_id, data_txs, chunk_size)?;
+        let tree = NotedTree::from_leaves(&leaves)?;
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {
+            let chunk_count = tx_root_chunk_count(tx.data_size, chunk_size)?;
             end = end
-                .checked_add(tx.data_size)
+                .checked_add(chunk_count)
                 .ok_or(NotedError::OffsetOverflow { leaf_index })?;
             proofs.push(TxRootProof {
-                last_byte_index: end - 1,
+                last_chunk_index: end - 1,
                 proof: tree.proof(leaf_index)?,
             });
         }
@@ -909,8 +1005,10 @@ impl DataTransactionLedger {
     pub fn compute_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
-    ) -> Result<H256, NotedError> {
-        let tree = NotedTree::from_leaves(&Self::noted_leaves(ledger_id, data_txs))?;
+        chunk_size: u64,
+    ) -> Result<H256, TxRootError> {
+        let leaves = Self::noted_leaves(ledger_id, data_txs, chunk_size)?;
+        let tree = NotedTree::from_leaves(&leaves)?;
         Ok(H256(*tree.root().as_bytes()))
     }
 }
@@ -1755,6 +1853,8 @@ mod tests {
     use serde_json;
     use zerocopy::IntoBytes as _;
 
+    const TX_ROOT_TEST_CHUNK_SIZE: u64 = 4;
+
     #[test]
     fn poa_data_rlp_round_trip_includes_chunk() {
         let data = PoaData {
@@ -2091,7 +2191,8 @@ mod tests {
             tx.data_size = 64
         }
 
-        let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(0, &txs).unwrap();
+        let (tx_root, proofs) =
+            DataTransactionLedger::merklize_tx_root(0, &txs, TX_ROOT_TEST_CHUNK_SIZE).unwrap();
 
         for (leaf_index, proof) in proofs.into_iter().enumerate() {
             let opened = irys_data_tree::validate_noted_path(
@@ -2313,7 +2414,9 @@ mod tests {
 
         let headers = vec![shared.clone(), second.clone(), third.clone()];
         let ledger_id = DataLedger::Submit.get_id();
-        let (root, proofs) = DataTransactionLedger::merklize_tx_root(ledger_id, &headers).unwrap();
+        let (root, proofs) =
+            DataTransactionLedger::merklize_tx_root(ledger_id, &headers, TX_ROOT_TEST_CHUNK_SIZE)
+                .unwrap();
         let leaves: Vec<_> = headers
             .iter()
             .map(|tx| hex::encode(DataTransactionLedger::tx_root_leaf(ledger_id, tx).0))
@@ -2323,7 +2426,10 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(leaf_index, proof)| {
-                let end = start + headers[leaf_index].data_size;
+                let end = start
+                    + headers[leaf_index]
+                        .data_size
+                        .div_ceil(TX_ROOT_TEST_CHUNK_SIZE);
                 let value = json!({
                     "leaf_index": leaf_index,
                     "leaf_count": headers.len(),
@@ -2347,7 +2453,7 @@ mod tests {
             honest.value,
             DataTransactionLedger::tx_root_leaf(ledger_id, &second).0
         );
-        assert_eq!((honest.start, honest.end), (3, 8));
+        assert_eq!((honest.start, honest.end), (1, 3));
         assert_ne!(
             honest.value,
             DataTransactionLedger::tx_root_leaf(DataLedger::Publish.get_id(), &second).0,
@@ -2358,7 +2464,10 @@ mod tests {
             DataTransactionLedger::tx_root_leaf(ledger_id, &third).0,
             "the wrong transaction must cause a leaf mismatch"
         );
-        assert_ne!(honest.end - honest.start, second.data_size + 1);
+        assert_ne!(
+            honest.end - honest.start,
+            second.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE) + 1
+        );
         assert!(
             irys_data_tree::validate_noted_path(
                 &irys_data_tree::NodeHash::from(root.0),
@@ -2379,13 +2488,15 @@ mod tests {
         );
 
         let (empty_root, empty_paths) =
-            DataTransactionLedger::merklize_tx_root(ledger_id, &[]).unwrap();
+            DataTransactionLedger::merklize_tx_root(ledger_id, &[], TX_ROOT_TEST_CHUNK_SIZE)
+                .unwrap();
         assert_eq!(empty_root, H256::zero());
         assert!(empty_paths.is_empty());
 
         json!({
-            "format": "irys-tx-root-noted-v1",
+            "format": "irys-tx-root-noted-v2",
             "leaf_tag_hex": "05",
+            "chunk_size": TX_ROOT_TEST_CHUNK_SIZE,
             "leaf_vectors": leaf_vectors,
             "empty_ledger": {
                 "ledger_id": ledger_id,
@@ -2395,7 +2506,7 @@ mod tests {
             "tree_vector": {
                 "ledger_id": ledger_id,
                 "leaves_hex": leaves,
-                "sizes": headers.iter().map(|tx| tx.data_size).collect::<Vec<_>>(),
+                "chunk_counts": headers.iter().map(|tx| tx.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE)).collect::<Vec<_>>(),
                 "root_hex": hex::encode(root.0),
                 "paths": paths,
             },
@@ -2429,11 +2540,13 @@ mod tests {
     #[test]
     fn merklize_tx_root_empty_is_zero() {
         assert_eq!(
-            DataTransactionLedger::merklize_tx_root(0, &[]).unwrap().0,
+            DataTransactionLedger::merklize_tx_root(0, &[], TX_ROOT_TEST_CHUNK_SIZE)
+                .unwrap()
+                .0,
             H256::zero()
         );
         assert_eq!(
-            DataTransactionLedger::compute_tx_root(0, &[]).unwrap(),
+            DataTransactionLedger::compute_tx_root(0, &[], TX_ROOT_TEST_CHUNK_SIZE).unwrap(),
             H256::zero()
         );
     }
@@ -2443,39 +2556,58 @@ mod tests {
         let a = receipt_tx(H256::from([1_u8; 32]), 256);
         let b = receipt_tx(H256::from([2_u8; 32]), 512);
 
-        let root = DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b.clone()])
-            .unwrap()
-            .0;
+        let root = DataTransactionLedger::merklize_tx_root(
+            0,
+            &[a.clone(), b.clone()],
+            TX_ROOT_TEST_CHUNK_SIZE,
+        )
+        .unwrap()
+        .0;
 
         let mut b_with_other_prefix_size = b.clone();
         b_with_other_prefix_size.prefix_size += 1;
-        let root_with_other_prefix_size =
-            DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b_with_other_prefix_size])
-                .unwrap()
-                .0;
+        let root_with_other_prefix_size = DataTransactionLedger::merklize_tx_root(
+            0,
+            &[a.clone(), b_with_other_prefix_size],
+            TX_ROOT_TEST_CHUNK_SIZE,
+        )
+        .unwrap()
+        .0;
         assert_ne!(root, root_with_other_prefix_size);
 
         let mut b_with_other_metadata_format = b.clone();
         b_with_other_metadata_format.metadata_format += 1;
-        let root_with_other_metadata_format =
-            DataTransactionLedger::merklize_tx_root(0, &[a.clone(), b_with_other_metadata_format])
-                .unwrap()
-                .0;
+        let root_with_other_metadata_format = DataTransactionLedger::merklize_tx_root(
+            0,
+            &[a.clone(), b_with_other_metadata_format],
+            TX_ROOT_TEST_CHUNK_SIZE,
+        )
+        .unwrap()
+        .0;
         assert_ne!(root, root_with_other_metadata_format);
 
         // A data-tree root change must change the ledger root.
         let a_diff_data = receipt_tx(H256::from([9_u8; 32]), 256);
-        let root_diff_data = DataTransactionLedger::merklize_tx_root(0, &[a_diff_data, b])
-            .unwrap()
-            .0;
+        let root_diff_data =
+            DataTransactionLedger::merklize_tx_root(0, &[a_diff_data, b], TX_ROOT_TEST_CHUNK_SIZE)
+                .unwrap()
+                .0;
         assert_ne!(root, root_diff_data);
 
-        let publish = DataTransactionLedger::merklize_tx_root(0, std::slice::from_ref(&a))
-            .unwrap()
-            .0;
-        let submit = DataTransactionLedger::merklize_tx_root(1, std::slice::from_ref(&a))
-            .unwrap()
-            .0;
+        let publish = DataTransactionLedger::merklize_tx_root(
+            0,
+            std::slice::from_ref(&a),
+            TX_ROOT_TEST_CHUNK_SIZE,
+        )
+        .unwrap()
+        .0;
+        let submit = DataTransactionLedger::merklize_tx_root(
+            1,
+            std::slice::from_ref(&a),
+            TX_ROOT_TEST_CHUNK_SIZE,
+        )
+        .unwrap()
+        .0;
         assert_ne!(publish, submit);
     }
 
@@ -2490,8 +2622,10 @@ mod tests {
         for n in 0..=txs.len() {
             let slice = &txs[..n];
             assert_eq!(
-                DataTransactionLedger::compute_tx_root(1, slice).unwrap(),
-                DataTransactionLedger::merklize_tx_root(1, slice).unwrap().0,
+                DataTransactionLedger::compute_tx_root(1, slice, TX_ROOT_TEST_CHUNK_SIZE).unwrap(),
+                DataTransactionLedger::merklize_tx_root(1, slice, TX_ROOT_TEST_CHUNK_SIZE)
+                    .unwrap()
+                    .0,
                 "compute_tx_root must equal merklize_tx_root().0 for {n} txs",
             );
         }
@@ -2503,11 +2637,13 @@ mod tests {
             receipt_tx(H256::from([7_u8; 32]), 1024),
             receipt_tx(H256::from([8_u8; 32]), 2048),
         ];
-        let sealed_tx_root = DataTransactionLedger::merklize_tx_root(1, &signed_txs)
-            .unwrap()
-            .0;
+        let sealed_tx_root =
+            DataTransactionLedger::merklize_tx_root(1, &signed_txs, TX_ROOT_TEST_CHUNK_SIZE)
+                .unwrap()
+                .0;
         assert_eq!(
-            DataTransactionLedger::compute_tx_root(1, &signed_txs).unwrap(),
+            DataTransactionLedger::compute_tx_root(1, &signed_txs, TX_ROOT_TEST_CHUNK_SIZE)
+                .unwrap(),
             sealed_tx_root
         );
     }
@@ -2516,8 +2652,10 @@ mod tests {
     fn merklize_tx_root_rejects_zero_size() {
         let tx = receipt_tx(H256::from([1; 32]), 0);
         assert!(matches!(
-            DataTransactionLedger::merklize_tx_root(0, &[tx]),
-            Err(NotedError::ZeroSizeLeaf { leaf_index: 0 })
+            DataTransactionLedger::merklize_tx_root(0, &[tx], TX_ROOT_TEST_CHUNK_SIZE),
+            Err(TxRootError::Noted(NotedError::ZeroSizeLeaf {
+                leaf_index: 0
+            }))
         ));
     }
 

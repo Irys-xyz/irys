@@ -715,6 +715,7 @@ fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
     let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
         header.ledger_id,
         std::slice::from_ref(&header),
+        chunk_size,
     )
     .expect("the bench transaction has a positive size");
     let tx_path = proofs[0].proof.clone();

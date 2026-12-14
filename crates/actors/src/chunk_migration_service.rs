@@ -380,9 +380,10 @@ pub fn process_ledger_transactions(
     storage_modules_guard: &StorageModulesReadGuard,
     touched: &mut Vec<Arc<StorageModule>>,
 ) -> Result<(), MigrationError> {
-    let path_pairs = get_tx_path_pairs(block, ledger, txs).map_err(|e| {
-        MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
-    })?;
+    let path_pairs =
+        get_tx_path_pairs(block, ledger, txs, config.consensus.chunk_size).map_err(|e| {
+            MigrationError::Other(format!("tx path merklization failed for {ledger:?}: {e}"))
+        })?;
     let mut prev_chunk_offset = ledger_start_offset(block, ledger, block_index)?;
 
     for (tx_index, ((_txid, tx_path), tx)) in path_pairs.into_iter().enumerate() {
@@ -723,8 +724,10 @@ fn get_tx_path_pairs<'a>(
     block: &'a IrysBlockHeader,
     ledger: DataLedger,
     txs: &'a [DataTransactionHeader],
+    chunk_size: u64,
 ) -> eyre::Result<Vec<((H256, TxRootProof), &'a DataTransactionHeader)>> {
-    let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs)?;
+    let (tx_root, proofs) =
+        DataTransactionLedger::merklize_tx_root(ledger.get_id(), txs, chunk_size)?;
 
     let block_tx_root = block.data_ledgers[ledger].tx_root;
     if tx_root != block_tx_root {
@@ -1161,6 +1164,7 @@ mod tests {
         let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
         )?;
 
         let mut block = IrysBlockHeader::new_mock_header();
@@ -2672,6 +2676,7 @@ mod tests {
         let (tx_root, _) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&f.tx.header),
+            f.config.consensus.chunk_size,
         )
         .map_err(|err| MigrationError::Other(err.to_string()))?;
         {

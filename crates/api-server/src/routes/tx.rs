@@ -112,24 +112,48 @@ async fn build_tx_receipt(
     .map_err(|error| ApiError::Internal {
         err: format!("cannot load inclusion block transaction headers: {error:#}"),
     })?;
-    let (tx_root, tx_paths) =
-        DataTransactionLedger::merklize_tx_root(ledger_entry.ledger_id, &headers).map_err(
-            |error| ApiError::Internal {
-                err: format!("cannot build transaction path: {error}"),
-            },
-        )?;
+    let (tx_root, tx_paths) = DataTransactionLedger::merklize_tx_root(
+        ledger_entry.ledger_id,
+        &headers,
+        TX_RECEIPT_GEOMETRY.chunk_size(),
+    )
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot build transaction path: {error}"),
+    })?;
     if tx_root != ledger_entry.tx_root {
         return Err(ApiError::Internal {
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    let tx_path = tx_paths
-        .get(leaf_index)
-        .ok_or_else(|| ApiError::Internal {
-            err: String::from("rebuilt transaction path is missing"),
-        })?
-        .proof
-        .clone();
+    let tx_proof = tx_paths.get(leaf_index).ok_or_else(|| ApiError::Internal {
+        err: String::from("rebuilt transaction path is missing"),
+    })?;
+    let block_chunk_offset = if leaf_index == 0 {
+        0
+    } else {
+        tx_paths[leaf_index - 1]
+            .last_chunk_index
+            .checked_add(1)
+            .ok_or_else(|| ApiError::Internal {
+                err: String::from("transaction chunk offset overflows u64"),
+            })?
+    };
+    let previous_total_chunks = if height == 0 {
+        0
+    } else {
+        let previous =
+            canonical_block_at_height(state, height - 1)?.ok_or_else(|| ApiError::Internal {
+                err: format!(
+                    "canonical parent block at height {} is not available",
+                    height - 1
+                ),
+            })?;
+        previous
+            .data_ledgers
+            .iter()
+            .find(|entry| entry.ledger_id == u32::from(ledger))
+            .map_or(0, |entry| entry.total_chunks)
+    };
 
     let minimum_length = requested_length.unwrap_or(tx.prefix_size);
     if minimum_length < tx.prefix_size {
@@ -221,7 +245,9 @@ async fn build_tx_receipt(
         data_size: tx.data_size,
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
-        tx_path: Base64(tx_path),
+        block_chunk_offset,
+        previous_total_chunks,
+        tx_path: Base64(tx_proof.proof.clone()),
         bytes,
         range_proof,
     })

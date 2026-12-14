@@ -1,10 +1,11 @@
 {
+  "chunk_size": 4,
   "empty_ledger": {
     "ledger_id": 1,
     "paths": [],
     "root_hex": "0000000000000000000000000000000000000000000000000000000000000000"
   },
-  "format": "irys-tx-root-noted-v1",
+  "format": "irys-tx-root-noted-v2",
   "leaf_tag_hex": "05",
   "leaf_vectors": [
     {
@@ -74,6 +75,11 @@
     }
   ],
   "tree_vector": {
+    "chunk_counts": [
+      1,
+      2,
+      3
+    ],
     "leaves_hex": [
       "a7ea6299dd2ec7028aa2d086ec3337ca97d261e048ab4b1b056a54e2b8b37996",
       "1a5dde66f74b0c1a6beef0039a568fe377b9da3289d00455e0130367f0be22a2",
@@ -82,32 +88,27 @@
     "ledger_id": 1,
     "paths": [
       {
-        "expected_end": 3,
+        "expected_end": 1,
         "expected_start": 0,
         "leaf_count": 3,
         "leaf_index": 0,
-        "tx_path_hex": "a7ea6299dd2ec7028aa2d086ec3337ca97d261e048ab4b1b056a54e2b8b3799600000000000000038aebce0132b1bfb44e393d3ce0113e4dcf5001dc57028efcea10cefdf94720560000000000000003a5437de716f7bb38b3ff00ec81c36af5a3ebe9dda139417de9574da38cb6e6bc0000000000000008"
+        "tx_path_hex": "a7ea6299dd2ec7028aa2d086ec3337ca97d261e048ab4b1b056a54e2b8b379960000000000000001bd4ade40684e5b3c4d2b9933e4412f06545aa4794dd558a3a685b0de3f128895000000000000000130fb02e4db267a07ef99b3a96fb1df345e8497b391d8f907e4d29133abea5e8c0000000000000003"
       },
       {
-        "expected_end": 8,
-        "expected_start": 3,
+        "expected_end": 3,
+        "expected_start": 1,
         "leaf_count": 3,
         "leaf_index": 1,
-        "tx_path_hex": "1a5dde66f74b0c1a6beef0039a568fe377b9da3289d00455e0130367f0be22a20000000000000008e6f0173900637ab61ac301c234598bf8b33f818572b899165048b44aa63906970000000000000003a5437de716f7bb38b3ff00ec81c36af5a3ebe9dda139417de9574da38cb6e6bc0000000000000008"
+        "tx_path_hex": "1a5dde66f74b0c1a6beef0039a568fe377b9da3289d00455e0130367f0be22a20000000000000003959651e4c28de0187851e9fce8d55c4c70862e04319efdbcefde458f2f942ab4000000000000000130fb02e4db267a07ef99b3a96fb1df345e8497b391d8f907e4d29133abea5e8c0000000000000003"
       },
       {
-        "expected_end": 17,
-        "expected_start": 8,
+        "expected_end": 6,
+        "expected_start": 3,
         "leaf_count": 3,
         "leaf_index": 2,
-        "tx_path_hex": "f81512fe2b370a0df8022f76a210eec7f3e14c9b914c8d514d2060a54012864600000000000000115febd8075ab212fcbbd720579c9353940cc52e1b5180667884ca313b32045d030000000000000008"
+        "tx_path_hex": "f81512fe2b370a0df8022f76a210eec7f3e14c9b914c8d514d2060a5401286460000000000000006cc0a3bb0cfa9b8b5b55d4e1a65c431272ef15480d287396b03bed5f5464292780000000000000003"
       }
     ],
-    "root_hex": "db04269ea9be1b9f5229130cb86a0f422b379f8eef831b817ed5b0b83b7edd1f",
-    "sizes": [
-      3,
-      5,
-      9
-    ]
+    "root_hex": "375faa1b1b0c9ad922890468d416d4cbe08cd7f0acc72feba445c87fb1945984"
   }
 }

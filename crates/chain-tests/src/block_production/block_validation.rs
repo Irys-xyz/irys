@@ -214,6 +214,7 @@ async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
     publish.tx_root = DataTransactionLedger::compute_tx_root(
         DataLedger::Publish.get_id(),
         std::slice::from_ref(&tx),
+        consensus.chunk_size,
     )?;
     publish.proofs = None;
     publish.required_proof_count = Some(required_proof_count);
@@ -355,9 +356,16 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
     }
     assert_eq!(proofs.len(), 2_200);
     let tx_ids = H256List(txs.iter().map(|tx| tx.id).collect());
-    let submit_tx_root = DataTransactionLedger::compute_tx_root(DataLedger::Submit.get_id(), &txs)?;
-    let publish_tx_root =
-        DataTransactionLedger::compute_tx_root(DataLedger::Publish.get_id(), &txs)?;
+    let submit_tx_root = DataTransactionLedger::compute_tx_root(
+        DataLedger::Submit.get_id(),
+        &txs,
+        consensus.chunk_size,
+    )?;
+    let publish_tx_root = DataTransactionLedger::compute_tx_root(
+        DataLedger::Publish.get_id(),
+        &txs,
+        consensus.chunk_size,
+    )?;
     for ledger in &mut header.data_ledgers {
         if ledger.ledger_id == u32::from(DataLedger::Submit) {
             ledger.tx_ids = tx_ids.clone();
@@ -665,6 +673,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         publish_ledger.tx_root = DataTransactionLedger::compute_tx_root(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&tx),
+            consensus.chunk_size,
         )?;
         publish_ledger.total_chunks = 1;
         publish_ledger.proofs = Some(IngressProofsList(vec![
@@ -750,6 +759,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ledger.tx_root = DataTransactionLedger::compute_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&ptx),
+            consensus.chunk_size,
         )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
@@ -796,6 +806,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ledger.tx_root = DataTransactionLedger::compute_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&otx),
+            consensus.chunk_size,
         )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
@@ -840,6 +851,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ledger.tx_root = DataTransactionLedger::compute_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&ftx),
+            consensus.chunk_size,
         )?;
         ctx.config.signer().sign_block_header(&mut header)?;
 
