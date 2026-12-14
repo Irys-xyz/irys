@@ -179,12 +179,20 @@ pub enum TxRootDomain {}
 /// Complete transaction entry committed by a node ledger `tx_root`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TxRootEntry {
+    /// Ledger that contains the transaction entry. Included in the entry hash.
     pub ledger_id: u32,
+    /// Transaction identifier. Included in the entry hash.
     pub tx_id: [u8; HASH_SIZE],
+    /// Root of the transaction data tree. Included in the entry hash.
     pub data_tree_root: [u8; HASH_SIZE],
+    /// Raw transaction data size. Included in the entry hash.
     pub data_size: u64,
+    /// Raw prefix size. Included in the entry hash.
     pub prefix_size: u64,
+    /// Prefix metadata format. Included in the entry hash.
     pub metadata_format: u8,
+    /// Consensus chunk size used only to derive the noted-tree leaf width.
+    /// It is not included in the transaction-entry hash.
     pub chunk_size: u64,
 }
 
@@ -234,15 +242,34 @@ fn digest(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
 
 /// Hash the typed node-ledger transaction entry (spec §3, §13).
 pub fn tx_entry_hash(entry: &TxRootEntry) -> [u8; HASH_SIZE] {
+    tx_entry_hash_fields(
+        entry.ledger_id,
+        entry.tx_id,
+        entry.data_tree_root,
+        entry.data_size,
+        entry.prefix_size,
+        entry.metadata_format,
+    )
+}
+
+/// Hash the six fields in a node-ledger transaction entry.
+pub fn tx_entry_hash_fields(
+    ledger_id: u32,
+    tx_id: [u8; HASH_SIZE],
+    data_tree_root: [u8; HASH_SIZE],
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+) -> [u8; HASH_SIZE] {
     digest(
         TreeDomainTag::TxEntry,
         &[
-            &entry.ledger_id.to_be_bytes(),
-            &entry.tx_id,
-            &entry.data_tree_root,
-            &entry.data_size.to_be_bytes(),
-            &entry.prefix_size.to_be_bytes(),
-            &[entry.metadata_format],
+            &ledger_id.to_be_bytes(),
+            &tx_id,
+            &data_tree_root,
+            &data_size.to_be_bytes(),
+            &prefix_size.to_be_bytes(),
+            &[metadata_format],
         ],
     )
 }
@@ -465,7 +492,7 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// Data-commitment tagged hash of `data_tree_root ‖ size_witness(G, data_size)` (spec §4).
+/// Tagged data commitment over `data_tree_root ‖ size_witness(G, data_size)` (spec §4).
 ///
 /// A commitment has its own tag. Thus, a commitment cannot have the same hash
 /// form as an internal tree node.

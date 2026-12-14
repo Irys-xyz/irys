@@ -38,10 +38,10 @@ pub use hash::{
     NotedTreeDomain, TaggedHashDomain, TreeDomainTag, TxRootDomain, TxRootEntry,
     checked_tx_chunk_count, chunk_key, chunk_leaf, data_commitment, empty, ingress_chunk_leaf,
     ingress_empty, ingress_node, ingress_range_witness, ingress_segment_leaf, leaf, node,
-    size_witness, tx_entry_hash,
+    size_witness, tx_entry_hash, tx_entry_hash_fields,
 };
-pub use ingress::IngressTreeBuilder;
-pub use noted::{NotedPath, NotedProof, NotedRoot, NotedTree, verify_noted_path};
+pub use ingress::{IngressTreeBuilder, signer_chunk_root};
+pub use noted::{NotedProof, NotedRoot, NotedTree, verify_noted_path};
 pub use range::segment_range_proof_from_chunk_proofs;
 pub use shape::depth;
 pub use types::{

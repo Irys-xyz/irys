@@ -310,17 +310,21 @@ pub fn derive_tx_path_at_offset_cached(
     let cpu_at = Instant::now();
     let (tx_index, tx_ledger_start) =
         assign_tx_index(&block.headers, &block.bounds, chunk_offset, chunk_size)?;
-    let proof = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
+    let (last_chunk_index, proof) = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
     let chosen = &block.headers[tx_index];
     let block_chunk_start = tx_chunk_start(&block.headers, tx_index, chunk_size)?;
     verify_database_tx_root_proof(
-        block.tx_root,
+        &block.root.root(),
         tx_index,
         block.headers.len(),
-        &proof.proof,
+        &proof,
         DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
         block_chunk_start,
     )?;
+    let proof = TxRootProof {
+        last_chunk_index,
+        proof: proof.into_bytes(),
+    };
     let cpu_nanos = fit_nanos(cpu_at.elapsed())?;
     finish(
         started,
@@ -353,7 +357,8 @@ fn load_block(
 ) -> eyre::Result<LoadedBlock> {
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
     let headers = db.view_eyre(|tx| block_ledger_tx_headers(tx, &header, ledger))?;
-    let (tx_root, root) = tree_for_headers(ledger.get_id(), &headers, chunk_size)?;
+    let root = tree_for_headers(ledger.get_id(), &headers, chunk_size)?;
+    let tx_root = H256(*root.root().as_bytes());
     let committed = committed_tx_root(&header, ledger)?;
     eyre::ensure!(
         tx_root == committed,
@@ -595,14 +600,13 @@ fn tree_for_headers(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     chunk_size: u64,
-) -> eyre::Result<(H256, NotedTree<TxRootDomain>)> {
+) -> eyre::Result<NotedTree<TxRootDomain>> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let entries = headers
         .iter()
         .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size))
         .collect::<Vec<_>>();
-    let tree = NotedTree::<TxRootDomain>::from_entries(&entries)?;
-    Ok((H256(*tree.root().as_bytes()), tree))
+    Ok(NotedTree::<TxRootDomain>::from_entries(&entries)?)
 }
 
 fn proof_for_headers(
@@ -616,18 +620,25 @@ fn proof_for_headers(
         "tx index {index} >= {}",
         headers.len()
     );
-    let (tx_root, root) = tree_for_headers(ledger_id, headers, chunk_size)?;
-    let proof = proof_at(&root, headers, index, chunk_size)?;
+    let tree = tree_for_headers(ledger_id, headers, chunk_size)?;
+    let tx_root = tree.root();
+    let (last_chunk_index, proof) = proof_at(&tree, headers, index, chunk_size)?;
     let header = &headers[index];
     verify_database_tx_root_proof(
-        tx_root,
+        &tx_root,
         index,
         headers.len(),
-        &proof.proof,
+        &proof,
         DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
         tx_chunk_start(headers, index, chunk_size)?,
     )?;
-    Ok((tx_root, proof))
+    Ok((
+        H256(*tx_root.as_bytes()),
+        TxRootProof {
+            last_chunk_index,
+            proof: proof.into_bytes(),
+        },
+    ))
 }
 
 fn proof_at(
@@ -635,34 +646,31 @@ fn proof_at(
     headers: &[DataTransactionHeader],
     index: usize,
     chunk_size: u64,
-) -> eyre::Result<TxRootProof> {
+) -> eyre::Result<(u64, NotedProof<TxRootDomain>)> {
     let end = headers[..=index].iter().try_fold(0_u64, |end, header| {
         end.checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
             .ok_or_else(|| eyre!("tx chunk range overflow"))
     })?;
-    Ok(TxRootProof {
-        last_chunk_index: end
-            .checked_sub(1)
+    Ok((
+        end.checked_sub(1)
             .ok_or_else(|| eyre!("tx has zero data_size"))?,
-        proof: tree.proof(index)?.into_bytes(),
-    })
+        tree.proof(index)?,
+    ))
 }
 
 fn verify_database_tx_root_proof(
-    tx_root: H256,
+    tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
-    proof: &[u8],
+    proof: &NotedProof<TxRootDomain>,
     entry: TxRootEntry,
     block_chunk_offset: u64,
 ) -> Result<std::ops::Range<u64>, irys_types::TxRootError> {
-    let root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
-    let proof = NotedProof::<TxRootDomain>::from_database(proof.to_vec());
     irys_types::verify_tx_root_proof(
-        &root,
+        tx_root,
         leaf_index,
         leaf_count,
-        &proof,
+        proof,
         &entry,
         block_chunk_offset,
     )
@@ -895,11 +903,13 @@ pub fn cross_check_derived(
             .map_err(|error| {
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
             })?;
+    let tx_root = NotedRoot::<TxRootDomain>::from_header(derived.tx_root.0);
+    let tx_path = NotedProof::<TxRootDomain>::from_database(derived.proof.proof.clone());
     verify_database_tx_root_proof(
-        derived.tx_root,
+        &tx_root,
         derived.tx_index,
         derived.tx_count,
-        &derived.proof.proof,
+        &tx_path,
         TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
@@ -988,7 +998,7 @@ mod tests {
     };
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::DataTreeRoot;
-    use irys_types::data_tree::Geometry;
+    use irys_types::data_tree::{Geometry, NotedProof, NotedRoot, TxRootDomain};
     use irys_types::{
         DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysBlockHeader,
         PartitionChunkOffset, TxChunkOffset, TxRootProof, expected_chunk_byte_range,
@@ -1416,11 +1426,13 @@ mod tests {
             // checks chunk `local` against the derived data commitment.
             let block_chunk_start =
                 super::tx_chunk_start(&headers, tx_index, chunk_size).expect("chunk start");
+            let typed_root = NotedRoot::<TxRootDomain>::from_untrusted_bytes(tx_root.0);
+            let typed_proof = NotedProof::<TxRootDomain>::from_untrusted_bytes(proof.proof.clone());
             let validator = super::verify_database_tx_root_proof(
-                tx_root,
+                &typed_root,
                 tx_index,
                 headers.len(),
-                &proof.proof,
+                &typed_proof,
                 DataTransactionLedger::tx_root_entry(
                     DataLedger::Publish.get_id(),
                     &headers[tx_index],
@@ -1441,7 +1453,7 @@ mod tests {
                     derived.data_size,
                     u32::try_from(local)?,
                     &chunk_data,
-                    &irys_data_tree::DataPath::from_bytes(data_path.clone()),
+                    &irys_data_tree::DataPath::from_database(data_path.clone()),
                 )?;
                 Ok(())
             });

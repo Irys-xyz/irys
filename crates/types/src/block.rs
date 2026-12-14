@@ -935,15 +935,14 @@ impl DataTransactionLedger {
         prefix_size: u64,
         metadata_format: u8,
     ) -> H256 {
-        H256(irys_data_tree::tx_entry_hash(&TxRootEntry {
+        H256(irys_data_tree::tx_entry_hash_fields(
             ledger_id,
-            tx_id: tx_id.0,
-            data_tree_root: data_tree_root.0.0,
+            tx_id.0,
+            data_tree_root.0.0,
             data_size,
             prefix_size,
             metadata_format,
-            chunk_size: 1,
-        }))
+        ))
     }
 
     /// Build the complete typed tx-root entry for one transaction.
@@ -1399,9 +1398,8 @@ pub struct BlockIndexQuery {
     pub limit: usize,
 }
 
-/// Core metadata of the BlockIndex this struct tracks the ledger size and
-/// tx root for each ledger per block. Enabling lookups to that find the `tx_root`
-/// for a ledger at a particular chunk offset in the ledger.
+/// Core metadata that lets the block index track each ledger's size and
+/// transaction root per block. It supports `tx_root` lookups by ledger chunk offset.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockIndexItem {
     /// The hash of the block

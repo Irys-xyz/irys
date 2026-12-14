@@ -186,7 +186,8 @@ pub(crate) fn signer_empty_table(geometry: &Geometry, signer: &[u8; 20]) -> Vec<
     table
 }
 
-pub(crate) fn signer_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
+/// Compute the signer-bound root of one chunk, with canonical empty segments.
+pub fn signer_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
     let signer_empties = signer_empty_table(geometry, signer);
     signer_chunk_root_with_empties(geometry, signer, &signer_empties, bytes)
 }

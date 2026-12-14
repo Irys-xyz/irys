@@ -176,22 +176,10 @@ pub fn generate_signer_chunk_root(
         u64::try_from(chunk.len())? <= geometry.chunk_size(),
         "ingress chunk exceeds the geometry chunk size"
     );
-    let segment_size = usize::try_from(geometry.segment_size())?;
     let signer = address.0.0;
-    let mut level = chunk
-        .chunks(segment_size)
-        .map(|segment| irys_data_tree::ingress_segment_leaf(&signer, segment))
-        .collect::<Vec<_>>();
-    let segment_count = usize::try_from(geometry.segments_per_chunk())?;
-    let empty_segment = irys_data_tree::ingress_segment_leaf(&signer, b"");
-    level.resize(segment_count, empty_segment);
-    while level.len() > 1 {
-        level = level
-            .chunks_exact(2)
-            .map(|pair| irys_data_tree::ingress_node(&pair[0], &pair[1]))
-            .collect();
-    }
-    Ok(H256::from(*level[0].as_bytes()))
+    Ok(H256::from(
+        *irys_data_tree::signer_chunk_root(geometry, &signer, chunk).as_bytes(),
+    ))
 }
 
 /// Checks that `bytes` is chunk `chunk_index` of the data under
@@ -219,7 +207,7 @@ pub fn verify_data_chunk(
         data_size,
         chunk_index.0,
         bytes,
-        &DataPath::from_bytes(proof.to_vec()),
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
     )
 }
 
