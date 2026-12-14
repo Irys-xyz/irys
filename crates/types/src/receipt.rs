@@ -247,14 +247,8 @@ fn verify_tx_receipt_with_trusted_values(
             leaf_count,
         });
     }
-    let leaf_index = usize::try_from(leaf_index).map_err(|_| TxReceiptError::InvalidLeafHints {
-        leaf_index,
-        leaf_count,
-    })?;
-    let leaf_count = usize::try_from(leaf_count).map_err(|_| TxReceiptError::InvalidLeafHints {
-        leaf_index: receipt.leaf_index,
-        leaf_count,
-    })?;
+    let leaf_index = usize::try_from(leaf_index).expect("u32 fits in usize on supported targets");
+    let leaf_count = usize::try_from(leaf_count).expect("u32 fits in usize on supported targets");
     if receipt.previous_total_chunks != trusted_previous_total_chunks {
         return Err(TxReceiptError::PreviousTotalChunksMismatch {
             receipt: receipt.previous_total_chunks,
@@ -415,18 +409,25 @@ mod tests {
     }
 
     fn fixture(prefix_size: u64) -> Fixture {
+        fixture_with_tx_count(prefix_size, 2)
+    }
+
+    fn fixture_with_tx_count(prefix_size: u64, tx_count: usize) -> Fixture {
         let data: Vec<u8> = (0..8_193).map(|index| (index % 251) as u8).collect();
         let tree = DataTree::from_bytes(TX_RECEIPT_GEOMETRY, &data).unwrap();
         let mut tx = DataTransactionHeader::default();
-        tx.id = H256::repeat_byte(1);
         tx.data_tree_root = tree.data_tree_root().into();
         tx.data_size = u64::try_from(data.len()).unwrap();
         tx.prefix_size = prefix_size;
         tx.metadata_format = 1;
 
-        let mut other = tx.clone();
-        other.id = H256::repeat_byte(2);
-        let txs = vec![tx, other];
+        let txs = (1..=tx_count)
+            .map(|id| {
+                let mut tx = tx.clone();
+                tx.id = H256::repeat_byte(u8::try_from(id).unwrap());
+                tx
+            })
+            .collect::<Vec<_>>();
         let ledger_id = u32::from(DataLedger::Submit);
         let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
             ledger_id,
@@ -444,7 +445,7 @@ mod tests {
             ledger_id,
             tx_root,
             tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
-            total_chunks: 19,
+            total_chunks: 17 + u64::try_from(tx_count).unwrap(),
             ..Default::default()
         }];
         let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
@@ -458,7 +459,7 @@ mod tests {
             ledger_id,
             tx_id: txs[0].id,
             leaf_index: 0,
-            leaf_count: 2,
+            leaf_count: u32::try_from(tx_count).unwrap(),
             data_tree_root: txs[0].data_tree_root,
             data_size: txs[0].data_size,
             prefix_size: txs[0].prefix_size,
@@ -551,10 +552,12 @@ mod tests {
         let fixture = fixture(32);
         let mut wrong_root = anchor(&fixture);
         wrong_root.tx_root = H256::repeat_byte(9);
-        assert!(matches!(
+        assert_eq!(
             verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_root),
-            Err(TxReceiptError::InvalidTransactionPath(_))
-        ));
+            Err(TxReceiptError::InvalidTransactionPath(
+                NotedError::RootMismatch
+            ))
+        );
 
         let mut wrong_previous = anchor(&fixture);
         wrong_previous.previous_total_chunks -= 1;
@@ -583,13 +586,21 @@ mod tests {
 
     #[test]
     fn anchor_count_root_binds_leaf_count() {
-        let fixture = fixture(32);
+        let fixture = fixture_with_tx_count(32, 3);
+        let four_leaf_fixture = fixture_with_tx_count(32, 4);
+        assert_eq!(
+            fixture.receipt.tx_path.0.len(),
+            four_leaf_fixture.receipt.tx_path.0.len()
+        );
+
         let mut receipt = fixture.receipt.clone();
         receipt.leaf_count += 1;
-        assert!(matches!(
+        assert_eq!(
             verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
-            Err(TxReceiptError::InvalidTransactionPath(_))
-        ));
+            Err(TxReceiptError::InvalidTransactionPath(
+                NotedError::RootMismatch
+            ))
+        );
     }
 
     #[test]
@@ -618,6 +629,18 @@ mod tests {
             Err(TxReceiptError::InvalidLeafHints {
                 leaf_index: 2,
                 leaf_count: 2,
+            })
+        );
+
+        receipt.leaf_index = u32::MAX;
+        receipt.leaf_count = 0;
+        let mut zero_root = anchor(&fixture);
+        zero_root.tx_root = H256::zero();
+        assert_eq!(
+            verify_tx_receipt_against_anchor(&receipt, &zero_root),
+            Err(TxReceiptError::InvalidLeafHints {
+                leaf_index: u32::MAX,
+                leaf_count: 0,
             })
         );
     }

@@ -1762,7 +1762,8 @@ impl SealedBlock {
                 ledger_type,
             );
 
-            // Each tx appears at most once per ledger, so it is charged and stored once per ledger.
+            // A tx ID appears at most once per ledger, so its tx_root position and receipt range
+            // are unique.
             let mut seen_in_ledger: HashSet<H256> = HashSet::default();
             let mut ledger_txs = Vec::with_capacity(ledger.tx_ids.0.len());
             for expected_id in &ledger.tx_ids.0 {

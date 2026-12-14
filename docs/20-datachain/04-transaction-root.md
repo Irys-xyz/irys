@@ -198,13 +198,13 @@ The header verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
-3. Call `verify_tx_root_proof` with the receipt fields, protocol chunk size,
+3. Require `previousTotalChunks` to equal the previous block's ledger
+   `total_chunks` from a trusted block index or another trusted chain anchor.
+4. Call `verify_tx_root_proof` with the receipt fields, protocol chunk size,
    and `blockChunkOffset`. It opens the path with the trusted position and
    count, checks the transaction-entry value, checks that the width is
    `ceil(dataSize / chunk_size)`, and then checks the complete range against
    `blockChunkOffset`. Keep the proved block chunk range.
-4. Require `previousTotalChunks` to equal the previous block's ledger
-   `total_chunks` from a trusted block index or another trusted chain anchor.
    The absolute ledger chunk offset is
    `previousTotalChunks + blockChunkOffset`, with checked addition. Require the
    proved absolute range to end at or before the current header's signed ledger
@@ -226,10 +226,13 @@ The receipt position and count are safe hints. The noted count root binds
 `leafCount`, so another count cannot verify against the trusted `tx_root`.
 `leafIndex` selects the opened leaf. Another index either makes the path fail
 or opens another transaction entry. That entry cannot equal this receipt's
-entry because the entry binds `txId`. Consensus block admission also ensures
-that one transaction ID appears at most once in one ledger:
-`SealedBlock::order_transactions` in `crates/types/src/block.rs` inserts every
-ledger ID into `seen_in_ledger` and rejects a repeated ID.
+entry because the entry binds `txId`. The anchor path stays sound without a
+uniqueness rule: a second leaf for the same transaction would contain the same
+true entry. Consensus block admission also ensures that one transaction ID
+appears at most once in one ledger. `SealedBlock::order_transactions` in
+`crates/types/src/block.rs` inserts every transaction ID into `seen_in_ledger`
+and rejects a repeated ID. This rule gives each transaction a unique position
+and makes both verification paths return the same result.
 
 The result contains all bound transaction-entry fields, the proved block chunk
 range, the absolute ledger chunk offset, the prefix bytes, and all covered
