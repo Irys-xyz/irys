@@ -10070,7 +10070,7 @@ impl StorageModule {
             count <= limit,
             "durable body range of {count} chunks exceeds one sweep of {limit}"
         );
-        let loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
+        let mut loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesRead);
         if !self.assignment_unchanged(snapshot) {
@@ -10093,7 +10093,7 @@ impl StorageModule {
                     .get(&offset)
                     .is_some_and(|(_, kind)| *kind == ChunkType::Data)
         });
-        let metas = if needs_index {
+        let mut metas = if needs_index {
             index_read_metrics::with_caller(MIGRATION, || self.chunk_index_metas(start, end))?
         } else {
             BTreeMap::new()
@@ -10103,9 +10103,9 @@ impl StorageModule {
             let offset = PartitionChunkOffset::from(raw);
             bodies.push(self.unpack_durable_body(
                 offset,
-                &loaded,
+                &mut loaded,
                 chunk_size,
-                metas.get(&offset),
+                metas.remove(&offset),
                 snapshot.assignment,
             )?);
         }
@@ -10137,21 +10137,21 @@ impl StorageModule {
     fn unpack_durable_body(
         &self,
         offset: PartitionChunkOffset,
-        loaded: &BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
+        loaded: &mut BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
         chunk_size: usize,
-        meta: Option<&(DataRoot, u64, Base64, TxChunkOffset, Option<u32>)>,
+        meta: Option<(DataRoot, u64, Base64, TxChunkOffset, Option<u32>)>,
         assignment: Option<PartitionAssignment>,
     ) -> Result<Option<UnpackedChunk>> {
         if self.is_data_write_pending_at(offset) {
             return Ok(None);
         }
-        let Some((bytes, chunk_type)) = loaded.get(&offset) else {
+        let Some((bytes, chunk_type)) = loaded.remove(&offset) else {
             return Ok(None);
         };
-        if *chunk_type != ChunkType::Data {
+        if chunk_type != ChunkType::Data {
             return Ok(None);
         }
-        let Some((data_root, data_size, data_path, tx_offset, _crc)) = meta.cloned() else {
+        let Some((data_root, data_size, data_path, tx_offset, _crc)) = meta else {
             return Ok(None);
         };
         // The assignment is the one captured with the read. A later read
@@ -10161,7 +10161,7 @@ impl StorageModule {
             data_root,
             data_size,
             data_path,
-            bytes: Base64::from(bytes.clone()),
+            bytes: Base64::from(bytes),
             partition_offset: offset,
             tx_offset,
             packing_address: assignment.miner_address,
