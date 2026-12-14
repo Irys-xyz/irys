@@ -50,14 +50,12 @@ pub trait ApiClientExt: ApiClient {
         tx_id: H256,
     ) -> eyre::Result<Option<IngressStatus>>;
 
-    /// Fetch a Submit or Publish transaction receipt. `length` is a minimum
-    /// covered byte length. The server can round it up to a segment boundary.
+    /// Fetch a Submit or Publish transaction receipt.
     async fn get_tx_receipt(
         &self,
         peer: SocketAddr,
         tx_id: H256,
         ledger: DataLedger,
-        length: Option<u64>,
     ) -> eyre::Result<Option<TxReceipt>>;
 
     async fn get_data_price(
@@ -182,7 +180,6 @@ impl ApiClientExt for IrysApiClient {
         peer: SocketAddr,
         tx_id: H256,
         ledger: DataLedger,
-        length: Option<u64>,
     ) -> eyre::Result<Option<TxReceipt>> {
         let ledger = match ledger {
             DataLedger::Submit => "submit",
@@ -195,10 +192,6 @@ impl ApiClientExt for IrysApiClient {
             .pop_if_empty()
             .extend(["tx", &tx_id.to_string(), "receipt"]);
         url.query_pairs_mut().append_pair("ledger", ledger);
-        if let Some(length) = length {
-            url.query_pairs_mut()
-                .append_pair("length", &length.to_string());
-        }
         self.make_request_url(url.as_str(), Method::GET, None::<&()>)
             .await
     }

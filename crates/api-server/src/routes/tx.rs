@@ -1,7 +1,6 @@
 use crate::ApiState;
 use crate::error::{ApiError, ApiStatusResponse};
 use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
-use crate::routes::{MAX_UNPACK_CHUNKS, UNPACK_GATE};
 use actix_web::{
     HttpResponse, Result,
     web::{self, Json},
@@ -17,21 +16,17 @@ use irys_actors::{
 };
 use irys_database::{
     canonical_header_at_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
+    tx_path_derive::build_tx_root_proof,
 };
 use irys_domain::EpochSnapshot;
 use irys_types::{
-    Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTransactionLedger,
-    DataTreeRoot, H256, IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt,
-    TxRootAnchor, UnixTimestamp,
-    data_tree::{DataPath, segment_range_proof_from_chunk_proofs},
-    option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
+    Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTreeRoot, H256,
+    IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt, TxRootAnchor,
+    UnixTimestamp, option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, info};
-
-/// The receipt endpoint uses the existing internal response limit of 64 chunks.
-pub const MAX_TX_RECEIPT_LENGTH: u64 = MAX_UNPACK_CHUNKS * TX_RECEIPT_GEOMETRY.chunk_size();
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,10 +47,9 @@ impl From<ReceiptLedger> for DataLedger {
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct TxReceiptQuery {
     pub ledger: ReceiptLedger,
-    pub length: Option<u64>,
 }
 
-/// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}[&length=n]
+/// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
 pub async fn get_tx_receipt(
     state: web::Data<ApiState>,
     path: web::Path<H256>,
@@ -65,49 +59,20 @@ pub async fn get_tx_receipt(
     let query = query.into_inner();
     let ledger = DataLedger::from(query.ledger);
     let tx = lookup_data_tx_header(&state, tx_id).await?;
-    let receipt = build_tx_receipt(&state, ledger, &tx, query.length).await?;
+    let receipt = build_tx_receipt(&state, ledger, &tx).await?;
     Ok(Json(receipt))
-}
-
-fn validated_receipt_length(
-    tx: &DataTransactionHeader,
-    requested_length: Option<u64>,
-) -> Result<u64, ApiError> {
-    let minimum_length = requested_length.unwrap_or(tx.prefix_size);
-    if minimum_length < tx.prefix_size {
-        return Err(ApiError::Custom(format!(
-            "length {minimum_length} is less than prefix_size {}",
-            tx.prefix_size
-        )));
-    }
-    if minimum_length > tx.data_size {
-        return Err(ApiError::Custom(format!(
-            "length {minimum_length} exceeds data_size {}",
-            tx.data_size
-        )));
-    }
-    if minimum_length > MAX_TX_RECEIPT_LENGTH {
-        return Err(ApiError::Custom(format!(
-            "length {minimum_length} exceeds the receipt limit {MAX_TX_RECEIPT_LENGTH}"
-        )));
-    }
-    Ok(minimum_length)
 }
 
 async fn build_tx_receipt(
     state: &web::Data<ApiState>,
     ledger: DataLedger,
     tx: &DataTransactionHeader,
-    requested_length: Option<u64>,
 ) -> Result<TxReceipt, ApiError> {
     if state.config.data_tree_geometry() != TX_RECEIPT_GEOMETRY {
         return Err(ApiError::Internal {
             err: String::from("the node does not use the receipt protocol geometry"),
         });
     }
-
-    // Reject invalid lengths before canonical header, ledger header, or chunk storage reads.
-    let minimum_length = validated_receipt_length(tx, requested_length)?;
 
     let height =
         canonical_receipt_height(state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
@@ -149,9 +114,10 @@ async fn build_tx_receipt(
     .map_err(|error| ApiError::Internal {
         err: format!("cannot load inclusion block transaction headers: {error:#}"),
     })?;
-    let (tx_root, tx_paths) = DataTransactionLedger::merklize_tx_root(
+    let (tx_root, tx_proof) = build_tx_root_proof(
         ledger_entry.ledger_id,
         &headers,
+        leaf_index,
         TX_RECEIPT_GEOMETRY.chunk_size(),
     )
     .map_err(|error| ApiError::Internal {
@@ -162,125 +128,7 @@ async fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    let tx_proof = tx_paths.get(leaf_index).ok_or_else(|| ApiError::Internal {
-        err: String::from("rebuilt transaction path is missing"),
-    })?;
-    let block_chunk_offset = if leaf_index == 0 {
-        0
-    } else {
-        tx_paths[leaf_index - 1]
-            .last_chunk_index
-            .checked_add(1)
-            .ok_or_else(|| ApiError::Internal {
-                err: String::from("transaction chunk offset overflows u64"),
-            })?
-    };
-    let previous_total_chunks = if height == 0 {
-        0
-    } else {
-        let previous = block_tree_service::get_block_header(
-            &state.block_tree,
-            &state.db,
-            block.previous_block_hash,
-            false,
-        )
-        .map_err(|error| ApiError::Internal {
-            err: format!("cannot load receipt parent by hash: {error:#}"),
-        })?
-        .ok_or_else(|| ApiError::Internal {
-            err: format!(
-                "parent block {} is not available",
-                block.previous_block_hash
-            ),
-        })?;
-        previous
-            .data_ledgers
-            .iter()
-            .find(|entry| entry.ledger_id == u32::from(ledger))
-            .map_or(0, |entry| entry.total_chunks)
-    };
-
-    let (bytes, range_proof) = if minimum_length == 0 {
-        (None, None)
-    } else {
-        let geometry = TX_RECEIPT_GEOMETRY;
-        let segment_count = minimum_length.div_ceil(geometry.segment_size());
-        let covered_length = tx
-            .data_size
-            .min(segment_count.saturating_mul(geometry.segment_size()));
-        let last_chunk_index = u32::try_from(
-            (segment_count - 1) / u64::from(geometry.segments_per_chunk()),
-        )
-        .map_err(|_| ApiError::Internal {
-            err: String::from("receipt chunk index does not fit in u32"),
-        })?;
-        let commitment = tx.data_commitment(&geometry);
-        let chunk_count = usize::try_from(last_chunk_index)
-            .ok()
-            .and_then(|last| last.checked_add(1))
-            .ok_or_else(|| ApiError::Internal {
-                err: String::from("receipt chunk count does not fit this server"),
-            })?;
-        let covered_length = usize::try_from(covered_length).map_err(|_| ApiError::Internal {
-            err: String::from("receipt length does not fit this server"),
-        })?;
-        let provider = Arc::clone(&state.chunk_provider);
-        let tx_id = tx.id;
-        let data_size = tx.data_size;
-
-        // Unpacking is CPU-bound. Share one gate with `/internal/chunks` and keep all chunk reads,
-        // unpacking, and range-proof work off the Actix worker.
-        let _permit = UNPACK_GATE
-            .acquire()
-            .await
-            .map_err(|error| ApiError::Internal {
-                err: error.to_string(),
-            })?;
-        web::block(move || {
-            let mut chunks = Vec::with_capacity(chunk_count);
-            for chunk_index in 0..=last_chunk_index {
-                let chunk = provider
-                    .get_unpacked_chunk_by_commitment(ledger, commitment, chunk_index.into())
-                    .map_err(|error| ApiError::Internal {
-                        err: format!("cannot read receipt chunk {chunk_index}: {error:#}"),
-                    })?
-                    .ok_or_else(|| ApiError::ErrNoId {
-                        id: tx_id.to_string(),
-                        err: format!(
-                            "transaction data chunk {chunk_index} is not stored by this node"
-                        ),
-                    })?;
-                chunks.push(chunk);
-            }
-            let first = chunks.first().expect("a non-empty receipt has one chunk");
-            let last = chunks.last().expect("a non-empty receipt has one chunk");
-            let tree_commitment: irys_types::data_tree::RawDataCommitment = commitment.into();
-            let proof = segment_range_proof_from_chunk_proofs(
-                &geometry,
-                &tree_commitment,
-                data_size,
-                0,
-                segment_count,
-                first.bytes.as_ref(),
-                &DataPath::from_database(first.data_path.as_ref().to_vec()),
-                last.bytes.as_ref(),
-                &DataPath::from_database(last.data_path.as_ref().to_vec()),
-            )
-            .map_err(|error| ApiError::Internal {
-                err: format!("stored chunks cannot build a receipt proof: {error}"),
-            })?;
-            let mut covered = Vec::with_capacity(covered_length);
-            for chunk in chunks {
-                covered.extend_from_slice(chunk.bytes.as_ref());
-            }
-            covered.truncate(covered_length);
-            Ok::<_, ApiError>((Some(Base64(covered)), Some(Base64(proof.into_bytes()))))
-        })
-        .await
-        .map_err(|error| ApiError::Internal {
-            err: format!("receipt chunk job failed: {error}"),
-        })??
-    };
+    let previous_total_chunks = receipt_previous_total_chunks(state, &block, ledger)?;
 
     let receipt = TxReceipt {
         block_hash: block.block_hash(),
@@ -292,11 +140,7 @@ async fn build_tx_receipt(
         data_size: tx.data_size,
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
-        block_chunk_offset,
-        previous_total_chunks,
-        tx_path: Base64(tx_proof.proof.clone()),
-        bytes,
-        range_proof,
+        tx_path: Base64(tx_proof.proof),
     };
     verify_tx_receipt_against_anchor(
         &receipt,
@@ -312,6 +156,57 @@ async fn build_tx_receipt(
         err: format!("built receipt failed verification: {error}"),
     })?;
     Ok(receipt)
+}
+
+fn receipt_previous_total_chunks(
+    state: &ApiState,
+    block: &IrysBlockHeader,
+    ledger: DataLedger,
+) -> Result<u64, ApiError> {
+    if block.height == 0 {
+        return Ok(0);
+    }
+
+    let index = state.block_index.read();
+    let is_migrated = index
+        .get_item(block.height)
+        .is_some_and(|item| item.block_hash == block.block_hash());
+    if is_migrated {
+        let previous = index
+            .get_item(block.height - 1)
+            .ok_or_else(|| ApiError::Internal {
+                err: format!(
+                    "block index has no previous item at height {}",
+                    block.height - 1
+                ),
+            })?;
+        return Ok(previous
+            .ledgers
+            .iter()
+            .find(|entry| entry.ledger == ledger)
+            .map_or(0, |entry| entry.total_chunks));
+    }
+
+    let previous = block_tree_service::get_block_header(
+        &state.block_tree,
+        &state.db,
+        block.previous_block_hash,
+        false,
+    )
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot load receipt parent by hash: {error:#}"),
+    })?
+    .ok_or_else(|| ApiError::Internal {
+        err: format!(
+            "parent block {} is not available",
+            block.previous_block_hash
+        ),
+    })?;
+    Ok(previous
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .map_or(0, |entry| entry.total_chunks))
 }
 
 fn canonical_receipt_height(
@@ -1004,7 +899,6 @@ pub async fn get_tx_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::ResponseError as _;
     use irys_types::{
         DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
         IrysAddress,
@@ -1020,23 +914,6 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         })
-    }
-
-    #[test]
-    fn receipt_lengths_are_rejected_before_storage_work() {
-        let mut tx = header(H256::repeat_byte(1), H256::repeat_byte(2));
-        tx.prefix_size = 10;
-        tx.data_size = 20;
-
-        for requested in [9, 21] {
-            let error = validated_receipt_length(&tx, Some(requested)).unwrap_err();
-            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-        }
-
-        tx.prefix_size = 0;
-        tx.data_size = MAX_TX_RECEIPT_LENGTH + 1;
-        let error = validated_receipt_length(&tx, Some(MAX_TX_RECEIPT_LENGTH + 1)).unwrap_err();
-        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
     }
 
     fn tip(height: u64) -> CanonicalTip {

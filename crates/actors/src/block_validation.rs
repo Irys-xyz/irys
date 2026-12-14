@@ -4953,7 +4953,7 @@ fn validate_poa_tx_path(
             tx_path.to_vec(),
         );
     let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, chunk_size);
-    irys_types::verify_tx_root_proof(
+    irys_types::verify_tx_root_proof_at_offset(
         &tx_root,
         leaf_index,
         leaf_count,

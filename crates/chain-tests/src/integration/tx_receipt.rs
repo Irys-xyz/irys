@@ -5,8 +5,8 @@ use irys_api_client::{ApiClient as _, ApiClientExt as _, IrysApiClient};
 use irys_chain::IrysNodeCtx;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxReceiptError, TxRootAnchor, irys::IrysSigner,
-    verify_tx_receipt, verify_tx_receipt_against_anchor,
+    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxRootAnchor, irys::IrysSigner, verify_tx_receipt,
+    verify_tx_receipt_against_anchor,
 };
 use std::time::Duration;
 
@@ -93,7 +93,6 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .await;
 
     let chunk_size = usize::try_from(TX_RECEIPT_GEOMETRY.chunk_size())?;
-    let segment_size = usize::try_from(TX_RECEIPT_GEOMETRY.segment_size())?;
     let data: Vec<u8> = (0..(2 * chunk_size + 13))
         .map(|index| (index % 251) as u8)
         .collect();
@@ -122,33 +121,13 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .await?;
 
     let submit = client
-        .get_tx_receipt(
-            genesis.get_peer_addr(),
-            tx.header.id,
-            DataLedger::Submit,
-            None,
-        )
+        .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, DataLedger::Submit)
         .await?
         .ok_or_else(|| eyre::eyre!("Submit receipt is missing"))?;
     let publish = client
-        .get_tx_receipt(
-            genesis.get_peer_addr(),
-            tx.header.id,
-            DataLedger::Publish,
-            None,
-        )
+        .get_tx_receipt(genesis.get_peer_addr(), tx.header.id, DataLedger::Publish)
         .await?
         .ok_or_else(|| eyre::eyre!("Publish receipt is missing"))?;
-    let across_chunk = client
-        .get_tx_receipt(
-            genesis.get_peer_addr(),
-            tx.header.id,
-            DataLedger::Submit,
-            Some(u64::try_from(chunk_size + segment_size)?),
-        )
-        .await?
-        .ok_or_else(|| eyre::eyre!("extended Submit receipt is missing"))?;
-
     let submit_header = client
         .get_block_by_hash(peer.get_peer_addr(), submit.block_hash, true)
         .await?
@@ -162,30 +141,12 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
     let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
-    assert_eq!(
-        submit.previous_total_chunks,
-        submit_anchor.previous_total_chunks
-    );
-    assert_eq!(
-        publish.previous_total_chunks,
-        publish_anchor.previous_total_chunks
-    );
-    assert_eq!(
-        across_chunk.previous_total_chunks,
-        submit_anchor.previous_total_chunks
-    );
-
     let submit_verified =
         verify_tx_receipt(&submit, &submit_header, submit_anchor.previous_total_chunks)?;
     let publish_verified = verify_tx_receipt(
         &publish,
         &publish_header,
         publish_anchor.previous_total_chunks,
-    )?;
-    let extended_verified = verify_tx_receipt(
-        &across_chunk,
-        &submit_header,
-        submit_anchor.previous_total_chunks,
     )?;
     assert_eq!(
         verify_tx_receipt_against_anchor(&submit, &submit_anchor)?,
@@ -195,32 +156,15 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         verify_tx_receipt_against_anchor(&publish, &publish_anchor)?,
         publish_verified
     );
-    assert_eq!(
-        verify_tx_receipt_against_anchor(&across_chunk, &submit_anchor)?,
-        extended_verified
-    );
-    assert_eq!(submit_verified.prefix_bytes, data[..32]);
-    assert_eq!(publish_verified.prefix_bytes, data[..32]);
-    assert_eq!(
-        extended_verified.covered_bytes,
-        data[..chunk_size + segment_size]
-    );
+    assert_eq!(submit_verified.data_tree_root, tx.header.data_tree_root);
+    assert_eq!(publish_verified.data_tree_root, tx.header.data_tree_root);
+    assert_eq!(submit_verified.prefix_size, 32);
+    assert_eq!(publish_verified.prefix_size, 32);
     assert_ne!(
         &submit.tx_path.as_ref()[..32],
         &publish.tx_path.as_ref()[..32],
         "Submit and Publish receipts open different leaves"
     );
-
-    let mut tampered = submit.clone();
-    tampered.bytes.as_mut().expect("receipt bytes").0[0] ^= 1;
-    assert!(matches!(
-        verify_tx_receipt(
-            &tampered,
-            &submit_header,
-            submit_anchor.previous_total_chunks
-        ),
-        Err(TxReceiptError::InvalidDataProof(_))
-    ));
 
     peer.stop().await;
     genesis.stop().await;

@@ -871,8 +871,33 @@ pub enum TxRootError {
     ChunkRangeOverflow,
 }
 
-/// Verify one transaction-root proof against its complete entry and chunk range.
+/// Verify one transaction-root proof against its complete entry.
+///
+/// Returns the chunk range committed by the path notes.
 pub fn verify_tx_root_proof(
+    tx_root: &NotedRoot<TxRootDomain>,
+    leaf_index: usize,
+    leaf_count: usize,
+    tx_path: &NotedProof<TxRootDomain>,
+    entry: &TxRootEntry,
+) -> Result<std::ops::Range<u64>, TxRootError> {
+    verify_noted_path(tx_root, leaf_index, leaf_count, tx_path, entry).map_err(
+        |error| match error {
+            NotedVerifyError::Noted(NotedError::ChunkSizeZero) => TxRootError::ChunkSizeZero,
+            NotedVerifyError::Noted(error) => TxRootError::Noted(error),
+            NotedVerifyError::EntryMismatch { expected, actual } => TxRootError::LeafMismatch {
+                expected: H256(expected),
+                actual: H256(actual),
+            },
+            NotedVerifyError::RangeWidthMismatch {
+                expected, actual, ..
+            } => TxRootError::RangeWidthMismatch { expected, actual },
+        },
+    )
+}
+
+/// Verify one transaction-root proof and require its path range to start at a trusted offset.
+pub fn verify_tx_root_proof_at_offset(
     tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
@@ -888,20 +913,7 @@ pub fn verify_tx_root_proof(
     let expected_end = block_chunk_offset
         .checked_add(chunk_count)
         .ok_or(TxRootError::ChunkRangeOverflow)?;
-    let opened =
-        verify_noted_path(tx_root, leaf_index, leaf_count, tx_path, entry).map_err(|error| {
-            match error {
-                NotedVerifyError::Noted(NotedError::ChunkSizeZero) => TxRootError::ChunkSizeZero,
-                NotedVerifyError::Noted(error) => TxRootError::Noted(error),
-                NotedVerifyError::EntryMismatch { expected, actual } => TxRootError::LeafMismatch {
-                    expected: H256(expected),
-                    actual: H256(actual),
-                },
-                NotedVerifyError::RangeWidthMismatch {
-                    expected, actual, ..
-                } => TxRootError::RangeWidthMismatch { expected, actual },
-            }
-        })?;
+    let opened = verify_tx_root_proof(tx_root, leaf_index, leaf_count, tx_path, entry)?;
     if (opened.start, opened.end) != (block_chunk_offset, expected_end) {
         return Err(TxRootError::ChunkRangeMismatch {
             expected_start: block_chunk_offset,
@@ -2322,7 +2334,7 @@ mod tests {
             let typed_proof = NotedProof::<TxRootDomain>::from_block(proof.proof);
             let entry =
                 DataTransactionLedger::tx_root_entry(0, &txs[leaf_index], TX_ROOT_TEST_CHUNK_SIZE);
-            let opened = verify_tx_root_proof(
+            let opened = verify_tx_root_proof_at_offset(
                 &typed_root,
                 leaf_index,
                 txs.len(),
@@ -2632,7 +2644,7 @@ mod tests {
         let typed_proof = NotedProof::<TxRootDomain>::from_block(proofs[1].proof.clone());
         let second_entry =
             DataTransactionLedger::tx_root_entry(ledger_id, &second, TX_ROOT_TEST_CHUNK_SIZE);
-        let honest = verify_tx_root_proof(
+        let honest = verify_tx_root_proof_at_offset(
             &typed_root,
             1,
             headers.len(),
@@ -2657,7 +2669,7 @@ mod tests {
             second.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE) + 1
         );
         assert!(
-            verify_tx_root_proof(
+            verify_tx_root_proof_at_offset(
                 &typed_root,
                 0,
                 headers.len(),
@@ -2668,7 +2680,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            verify_tx_root_proof(
+            verify_tx_root_proof_at_offset(
                 &typed_root,
                 1,
                 headers.len() - 1,
@@ -2838,7 +2850,7 @@ mod tests {
                 &headers[entry_index],
                 TX_ROOT_TEST_CHUNK_SIZE,
             );
-            let error = verify_tx_root_proof(
+            let error = verify_tx_root_proof_at_offset(
                 &NotedRoot::<TxRootDomain>::from_header(root_bytes),
                 usize::try_from(case["leaf_index"].as_u64().unwrap()).unwrap(),
                 usize::try_from(case["leaf_count"].as_u64().unwrap()).unwrap(),
@@ -2878,14 +2890,14 @@ mod tests {
         let root = NotedRoot::<TxRootDomain>::from_header([0; 32]);
         let proof = NotedProof::<TxRootDomain>::from_block(Vec::new());
         assert_eq!(
-            verify_tx_root_proof(&root, 0, 1, &proof, &entry, 0),
+            verify_tx_root_proof_at_offset(&root, 0, 1, &proof, &entry, 0),
             Err(TxRootError::ChunkSizeZero)
         );
         assert_eq!(checked_tx_chunk_count(1, 0), Err(NotedError::ChunkSizeZero));
 
         entry.chunk_size = 1;
         assert_eq!(
-            verify_tx_root_proof(&root, 0, 1, &proof, &entry, u64::MAX),
+            verify_tx_root_proof_at_offset(&root, 0, 1, &proof, &entry, u64::MAX),
             Err(TxRootError::ChunkRangeOverflow)
         );
     }
