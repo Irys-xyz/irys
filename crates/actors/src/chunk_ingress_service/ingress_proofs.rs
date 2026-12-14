@@ -23,6 +23,18 @@ pub struct IngressProofGenerationState {
     inner: Arc<RwLock<IngressProofGenerationStateInner>>,
 }
 
+/// Finished folds kept for a retry after index lag. A dropped entry costs one
+/// more fold, not a wrong proof.
+const MAX_FINISHED_INGRESS_ROOTS: usize = 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct FinishedIngressRoot {
+    data_commitment: DataCommitment,
+    data_tree_root: irys_types::DataTreeRoot,
+    data_size: u64,
+    ingress_root: irys_types::IngressRoot,
+}
+
 #[derive(Debug, Default)]
 struct IngressProofGenerationStateInner {
     active: BTreeMap<H256, Vec<(u32, u32)>>,
@@ -30,6 +42,8 @@ struct IngressProofGenerationStateInner {
     active_root_checks: BTreeSet<DataCommitment>,
     pending_root_checks: BTreeSet<DataCommitment>,
     chunk_ingress_sender: Option<tokio::sync::mpsc::UnboundedSender<Traced<ChunkIngressMessage>>>,
+    /// A finished fold for one transaction range. The next attempt signs it.
+    finished_roots: BTreeMap<(H256, u32, u32), FinishedIngressRoot>,
     retry_attempts: BTreeMap<H256, u8>,
     retry_scheduled: BTreeSet<H256>,
     #[cfg(test)]
@@ -48,6 +62,73 @@ impl IngressProofGenerationState {
                 ..Default::default()
             })),
         }
+    }
+
+    pub(crate) fn remember_finished_ingress_root(
+        &self,
+        tx_id: H256,
+        data_commitment: DataCommitment,
+        data_tree_root: irys_types::DataTreeRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+        ingress_root: irys_types::IngressRoot,
+    ) {
+        let mut inner = self
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        // An entry leaves only when its store succeeds. Cap the map, so a tx
+        // that is pruned during index lag cannot keep its entry forever.
+        if inner.finished_roots.len() >= MAX_FINISHED_INGRESS_ROOTS
+            && !inner
+                .finished_roots
+                .contains_key(&(tx_id, chunk_start, chunk_end))
+        {
+            inner.finished_roots.pop_first();
+        }
+        inner.finished_roots.insert(
+            (tx_id, chunk_start, chunk_end),
+            FinishedIngressRoot {
+                data_commitment,
+                data_tree_root,
+                data_size,
+                ingress_root,
+            },
+        );
+    }
+
+    pub(crate) fn finished_ingress_root(
+        &self,
+        tx_id: H256,
+        data_commitment: DataCommitment,
+        data_tree_root: irys_types::DataTreeRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> Option<irys_types::IngressRoot> {
+        let inner = self
+            .inner
+            .read()
+            .expect("proof generation state lock poisoned");
+        let finished = inner.finished_roots.get(&(tx_id, chunk_start, chunk_end))?;
+        (finished.data_commitment == data_commitment
+            && finished.data_tree_root == data_tree_root
+            && finished.data_size == data_size)
+            .then_some(finished.ingress_root)
+    }
+
+    pub(crate) fn forget_finished_ingress_root(
+        &self,
+        tx_id: H256,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) {
+        self.inner
+            .write()
+            .expect("proof generation state lock poisoned")
+            .finished_roots
+            .remove(&(tx_id, chunk_start, chunk_end));
     }
 
     pub fn try_acquire(
@@ -297,6 +378,12 @@ pub struct IngressProofGenerationLease {
     data_commitment: DataCommitment,
     chunk_start: u32,
     chunk_end: u32,
+}
+
+impl IngressProofGenerationLease {
+    pub(crate) fn generation_state(&self) -> &IngressProofGenerationState {
+        &self.state
+    }
 }
 
 impl Drop for IngressProofGenerationLease {
@@ -1096,6 +1183,49 @@ fn invoke_post_store_signing_floor_hook() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STORE_TIP_SAMPLE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a one-shot hook. The next store-tip sample runs it, then clears it.
+#[cfg(test)]
+pub(crate) fn set_store_tip_sample_hook(hook: impl FnOnce() + 'static) {
+    STORE_TIP_SAMPLE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+/// Clears a hook that the store-tip sample did not run.
+#[cfg(test)]
+pub(crate) fn clear_store_tip_sample_hook() {
+    STORE_TIP_SAMPLE_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+/// Drops a leftover store-tip sample hook at the end of a test.
+#[cfg(test)]
+#[must_use = "the guard clears the store-tip sample hook"]
+pub(crate) struct StoreTipSampleHookGuard;
+
+#[cfg(test)]
+impl Drop for StoreTipSampleHookGuard {
+    fn drop(&mut self) {
+        clear_store_tip_sample_hook();
+    }
+}
+
+/// Runs once at the start of a store-tip sample, before that sample reads the tip.
+#[cfg(test)]
+pub(crate) fn invoke_store_tip_sample_hook() {
+    let hook = STORE_TIP_SAMPLE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// The store committed this proof. A later tip can put the anchor below the
 /// signing floor. Keep the proof.
 /// The proof stays valid for a short time. The sweep re-anchors it after
@@ -1161,7 +1291,7 @@ pub fn generate_and_store_ingress_proof(
         || {},
         || {
             // Placements are not resolved on this path. This tip tightens the
-            // store floor. The anchor was selected before the fold, index first.
+            // store floor. The sign step reads the index again.
             Ok((live_tip_height(block_tree_guard)?, ()))
         },
         |_, ()| Ok(()),
@@ -1205,6 +1335,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
         &S,
     ) -> eyre::Result<()>,
 ) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
+    let generation_state = generation_lease.generation_state().clone();
     let _generation_lease = generation_lease;
     let signer: IrysSigner = config.irys_signer();
 
@@ -1223,6 +1354,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
         block_index_guard,
         db.clone(),
         config,
+        &generation_state,
         tx_id,
         data_commitment,
         chunk_roots,
@@ -1345,14 +1477,16 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
         },
         || {
             // Sample the tip before the cache write. The check below is arithmetic.
+            #[cfg(test)]
+            invoke_store_tip_sample_hook();
             store_tip_height.set(Some(live_tip_height(block_tree_guard)?));
             Ok(())
         },
         |tx, anchor_heights| {
-            let tip_height = store_tip_height
+            let sampled_tip = store_tip_height
                 .get()
                 .expect("signing tip is sampled before the cache write");
-            select_migrated_anchor(tip_height, anchor_height, refreshed.anchor, config)
+            select_migrated_anchor(sampled_tip, anchor_height, refreshed.anchor, config)
                 .map_err(eyre::Report::new)?;
             irys_database::store_ingress_proof_checked(
                 tx,
@@ -1360,7 +1494,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
                 &signer,
                 &geometry,
                 Some(anchor_height),
-                minimum,
+                sampled_tip.max(tip_height).saturating_sub(expiry),
                 margin,
                 |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )
