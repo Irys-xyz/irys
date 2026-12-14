@@ -198,6 +198,17 @@ struct ChunksQuery {
     offset: String,
 }
 
+/// Max chunks one `/internal/chunks` request may span. Sized above the gateway's request sizes —
+/// the relay verifies bodies in 8-chunk fetches and the data service acquires extents of up to
+/// 16 MiB (64 chunks) — because a conforming consumer must never see a capped response: it would
+/// misread the shortfall as the node lacking the data.
+const MAX_CHUNK_SPAN: u64 = 64;
+
+/// Concurrent `/internal/chunks` unpack jobs across all requests. Each job recomputes packing
+/// entropy for up to [`MAX_CHUNK_SPAN`] chunks on the blocking pool, so without admission control
+/// a burst of requests could saturate that pool and starve its other users (DB reads, file I/O).
+static UNPACK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// One chunk of `GET /internal/chunks`, unpacked. `bytes` and `proof` serialise as JSON integer
 /// arrays (plain `Vec<u8>`), NOT the node's usual `Base64` strings — the gateway decodes them as
 /// `Vec<u8>`. `proof` is the chunk's `data_path`: a data tree v2 chunk proof, which gateway
@@ -236,18 +247,17 @@ async fn chunks_range(
             ),
         });
     };
-    if to - from >= crate::routes::MAX_UNPACK_CHUNKS {
+    if to - from >= MAX_CHUNK_SPAN {
         return Err(ApiError::InvalidBlockParameter {
             parameter: format!(
-                "chunk span {from}-{to} exceeds the maximum of {} chunks",
-                crate::routes::MAX_UNPACK_CHUNKS
+                "chunk span {from}-{to} exceeds the maximum of {MAX_CHUNK_SPAN} chunks"
             ),
         });
     }
     // Unpacking recomputes packing entropy per chunk (CPU-bound, millions of hash rounds at
     // mainnet packing strength), so the read loop runs on the blocking pool, gated by
-    // [`crate::routes::UNPACK_GATE`]. The semaphore is never closed, so acquire cannot fail.
-    let _permit = crate::routes::UNPACK_GATE
+    // [`UNPACK_GATE`]. The semaphore is never closed, so acquire cannot fail.
+    let _permit = UNPACK_GATE
         .acquire()
         .await
         .map_err(|e| ApiError::Internal { err: e.to_string() })?;
