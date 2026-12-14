@@ -416,13 +416,17 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         1,
         "one required proof produces one group for the shared commitment"
     );
+    let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
+    let first_tx_index: usize = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();
+    let full_proof = publish_proofs[0][0].to_ingress_proof(
+        &txs[first_tx_index].header,
+        node.node_ctx.config.consensus.chain_id,
+    );
     assert_eq!(
-        publish_proofs[0].data_commitment(&node.node_ctx.config.data_tree_geometry())?,
+        full_proof.data_commitment(&node.node_ctx.config.data_tree_geometry())?,
         shared_data_commitment
     );
 
-    let txid_1 = block_tx1.data_ledgers[DataLedger::Publish].tx_ids.0[0];
-    let first_tx_index: usize = txs.iter().position(|tx| tx.header.id == txid_1).unwrap();
     println!("1:{:?}", block_tx1);
 
     // ==============================

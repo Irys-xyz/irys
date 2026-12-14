@@ -379,7 +379,7 @@ fn group_for<'a>(proofs: &'a [IngressProof], tx_index: usize) -> IngressProofGro
         tx_index,
         data_tree_root: first.data_tree_root,
         data_size: first.data_size,
-        proofs,
+        proofs: proofs.into(),
     }
 }
 
@@ -1155,7 +1155,7 @@ mod tests {
             tx_index: 0,
             data_tree_root: selected[0].data_tree_root,
             data_size: selected[0].data_size,
-            proofs: &selected,
+            proofs: selected.as_slice().into(),
         };
         let credited = credit_tx(
             txs[0].tx_id,

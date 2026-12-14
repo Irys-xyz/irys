@@ -412,7 +412,7 @@ async fn heavy_cascade_block_promoting_already_expired_submit_tx_gets_rejected()
 
     let evil_strategy = EvilPublishStrategy {
         publish_tx: expired_tx.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },

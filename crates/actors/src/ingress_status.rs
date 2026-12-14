@@ -301,7 +301,7 @@ fn assess_coverage(
         tx_index: 0,
         data_tree_root: tx_header.data_tree_root,
         data_size: tx_header.data_size,
-        proofs: &proofs,
+        proofs: proofs.as_slice().into(),
     };
     let lowest_chunk_coverage = coverage_segments(chunk_count, &group, &coverage_tx.slot_ranges)
         .into_iter()

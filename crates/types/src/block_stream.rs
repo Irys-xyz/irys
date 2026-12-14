@@ -196,10 +196,9 @@ impl BlockEvent {
                 tx_ids: dl.tx_ids.0.clone(), // clone: the response owns its serialized tx-id list
                 total_chunks: dl.total_chunks,
                 required_proof_count: u32::from(dl.required_proof_count.unwrap_or(0)),
-                proof_count: dl
-                    .proofs
-                    .as_ref()
-                    .map_or(0, |p| u32::try_from(p.0.len()).unwrap_or(u32::MAX)),
+                proof_count: dl.proofs.as_ref().map_or(0, |p| {
+                    u32::try_from(p.iter().map(Vec::len).sum::<usize>()).unwrap_or(u32::MAX)
+                }),
             });
 
             let Ok(ledger) = DataLedger::try_from(dl.ledger_id) else {

@@ -26,6 +26,69 @@ pub enum IngressProof {
     V2(IngressProofV2) = 2,
 }
 
+#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, Compact)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[repr(u8)]
+#[integer_tagged(tag = "version")]
+pub enum BlockIngressProof {
+    #[integer_tagged(version = 2)]
+    V2(BlockIngressProofV2) = 2,
+}
+
+impl Default for BlockIngressProof {
+    fn default() -> Self {
+        Self::V2(Default::default())
+    }
+}
+
+impl Deref for BlockIngressProof {
+    type Target = BlockIngressProofV2;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::V2(inner) => inner,
+        }
+    }
+}
+
+impl DerefMut for BlockIngressProof {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::V2(inner) => inner,
+        }
+    }
+}
+
+impl alloy_rlp::Encodable for BlockIngressProof {
+    fn encode(&self, out: &mut dyn BufMut) {
+        let mut buf = Vec::new();
+        match self {
+            Self::V2(inner) => inner.encode(&mut buf),
+        }
+        encode_rlp_version(buf, self.version(), out);
+    }
+}
+
+impl alloy_rlp::Decodable for BlockIngressProof {
+    fn decode(buf: &mut &[u8]) -> Result<Self, alloy_rlp::Error> {
+        let (version, inner_buf) = decode_rlp_version(buf)?;
+        let inner_buf = &mut &inner_buf[..];
+
+        match version {
+            2 => Ok(Self::V2(BlockIngressProofV2::decode(inner_buf)?)),
+            _ => Err(alloy_rlp::Error::Custom("Unknown version")),
+        }
+    }
+}
+
+impl VersionDiscriminant for BlockIngressProof {
+    fn version(&self) -> u8 {
+        match self {
+            Self::V2(_) => 2,
+        }
+    }
+}
+
 impl Default for IngressProof {
     fn default() -> Self {
         Self::V2(Default::default())
@@ -96,6 +159,18 @@ impl VersionDiscriminant for IngressProof {
 }
 
 impl IngressProof {
+    pub fn to_block_proof(&self) -> BlockIngressProof {
+        match self {
+            Self::V2(proof) => BlockIngressProof::V2(BlockIngressProofV2 {
+                signature: proof.signature,
+                chunk_start: proof.chunk_start,
+                chunk_end: proof.chunk_end,
+                ingress_root: proof.ingress_root,
+                anchor: proof.anchor,
+            }),
+        }
+    }
+
     pub fn recover_signer(&self) -> eyre::Result<IrysAddress> {
         let prehash = self.signature_hash();
         self.signature.recover_signer(prehash)
@@ -154,6 +229,24 @@ impl IngressProof {
     }
 }
 
+impl BlockIngressProof {
+    pub fn to_ingress_proof(&self, tx: &DataTransactionHeader, chain_id: ChainId) -> IngressProof {
+        match self {
+            Self::V2(proof) => IngressProof::V2(IngressProofV2 {
+                signature: proof.signature,
+                tx_id: tx.id,
+                data_tree_root: tx.data_tree_root,
+                data_size: tx.data_size,
+                chunk_start: proof.chunk_start,
+                chunk_end: proof.chunk_end,
+                ingress_root: proof.ingress_root,
+                chain_id,
+                anchor: proof.anchor,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressProof {
@@ -208,6 +301,28 @@ pub struct IngressProofV2 {
     pub anchor: H256,
 }
 
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    alloy_rlp::RlpEncodable,
+    alloy_rlp::RlpDecodable,
+    Compact,
+)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct BlockIngressProofV2 {
+    pub signature: IrysSignature,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    pub ingress_root: IngressRoot,
+    pub anchor: H256,
+}
+
 #[derive(alloy_rlp::RlpEncodable)]
 struct IngressProofV2SigningPayload {
     tx_id: H256,
@@ -237,6 +352,10 @@ impl IngressProofV2 {
 }
 
 impl Versioned for IngressProofV2 {
+    const VERSION: u8 = 2;
+}
+
+impl Versioned for BlockIngressProofV2 {
     const VERSION: u8 = 2;
 }
 
@@ -367,8 +486,9 @@ mod tests {
     use alloy_rlp::{Decodable as _, Encodable as _};
 
     use crate::{
-        ConsensusConfig, DataTransactionHeader, DataTreeRoot, H256,
-        ingress::{IngressProof, IngressProofV2},
+        Compact as _, ConsensusConfig, DataTransactionHeader, DataTreeRoot, H256,
+        IngressProofsList, IrysSignature, VersionDiscriminant as _,
+        ingress::{BlockIngressProof, IngressProof, IngressProofV2},
         irys::IrysSigner,
     };
 
@@ -659,6 +779,139 @@ mod tests {
         let mut slice = encoded.as_slice();
 
         assert!(IngressProof::decode(&mut slice).is_err());
+    }
+
+    #[test]
+    fn block_ingress_proof_round_trips_and_rejects_an_unknown_version() {
+        let proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(crate::Signature::test_signature()),
+            tx_id: H256::repeat_byte(1),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(2)),
+            data_size: 17,
+            chunk_start: 3,
+            chunk_end: 7,
+            ingress_root: crate::IngressRoot(H256::repeat_byte(4)),
+            chain_id: 5,
+            anchor: H256::repeat_byte(6),
+        })
+        .to_block_proof();
+
+        let mut encoded = Vec::new();
+        proof.encode(&mut encoded);
+        let decoded = BlockIngressProof::decode(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded, proof);
+
+        let mut compact = Vec::new();
+        let len = proof.to_compact(&mut compact);
+        let (decoded, remaining) = BlockIngressProof::from_compact(&compact, len);
+        assert_eq!(decoded, proof);
+        assert!(remaining.is_empty());
+
+        let json = serde_json::to_string(&proof).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BlockIngressProof>(&json).unwrap(),
+            proof
+        );
+
+        let mut inner = Vec::new();
+        let BlockIngressProof::V2(inner_proof) = &proof;
+        inner_proof.encode(&mut inner);
+        let mut unknown = Vec::new();
+        crate::encode_rlp_version(inner, 1, &mut unknown);
+        assert!(BlockIngressProof::decode(&mut unknown.as_slice()).is_err());
+    }
+
+    #[test]
+    fn nested_block_ingress_proof_list_round_trips() {
+        let first = IngressProof::default().to_block_proof();
+        let mut second = first.clone();
+        second.chunk_start = 1;
+        second.chunk_end = 2;
+        let list = IngressProofsList(vec![vec![first], vec![second]]);
+
+        let mut encoded = Vec::new();
+        list.encode(&mut encoded);
+        assert_eq!(
+            IngressProofsList::decode(&mut encoded.as_slice()).unwrap(),
+            list
+        );
+
+        let mut compact = Vec::new();
+        let len = list.to_compact(&mut compact);
+        let (decoded, remaining) = IngressProofsList::from_compact(&compact, len);
+        assert_eq!(decoded, list);
+        assert!(remaining.is_empty());
+
+        let json = serde_json::to_string(&list).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IngressProofsList>(&json).unwrap(),
+            list
+        );
+    }
+
+    #[test]
+    fn block_conversion_preserves_identity_and_signer() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let mut tx = DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(11);
+        tx.data_tree_root = DataTreeRoot(H256::repeat_byte(12));
+        tx.data_size = consensus.chunk_size;
+        let proof = generate_ingress_proof_from_root(
+            &signer,
+            tx.id,
+            tx.data_tree_root,
+            tx.data_size,
+            0,
+            1,
+            crate::IngressRoot(H256::repeat_byte(13)),
+            consensus.chain_id,
+            H256::repeat_byte(14),
+        )
+        .unwrap();
+
+        let reconstructed = proof
+            .to_block_proof()
+            .to_ingress_proof(&tx, consensus.chain_id);
+        assert_eq!(reconstructed, proof);
+        assert_eq!(reconstructed.id(), proof.id());
+        assert_eq!(reconstructed.recover_signer().unwrap(), signer.address());
+        assert_eq!(
+            reconstructed.recover_signer().unwrap(),
+            proof.recover_signer().unwrap()
+        );
+    }
+
+    #[test]
+    fn block_rlp_contains_exactly_the_five_carried_fields_and_version() {
+        let proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(crate::Signature::test_signature()),
+            tx_id: H256::repeat_byte(0xa1),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(0xa2)),
+            data_size: u64::MAX,
+            chunk_start: 128,
+            chunk_end: u32::MAX,
+            ingress_root: crate::IngressRoot(H256::repeat_byte(0xa3)),
+            chain_id: u64::MAX,
+            anchor: H256::repeat_byte(0xa4),
+        })
+        .to_block_proof();
+        let carried_payload_length = proof.signature.length()
+            + proof.chunk_start.length()
+            + proof.chunk_end.length()
+            + proof.ingress_root.length()
+            + proof.anchor.length()
+            + proof.version().length();
+        let expected_length = alloy_rlp::Header {
+            list: true,
+            payload_length: carried_payload_length,
+        }
+        .length_with_payload();
+
+        let mut encoded = Vec::new();
+        proof.encode(&mut encoded);
+        assert_eq!(encoded.len(), expected_length);
+        assert_eq!(proof.length(), expected_length);
     }
 }
 

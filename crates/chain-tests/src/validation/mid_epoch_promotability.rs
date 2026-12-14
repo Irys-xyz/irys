@@ -335,7 +335,7 @@ async fn heavy_mid_epoch_boundary_crossing_defers_then_rescues() -> eyre::Result
         .await?;
     let evil_strategy = EvilPublishStrategy {
         publish_tx: target.header.clone(),
-        proofs: IngressProofsList(vec![proof.clone()]),
+        proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },

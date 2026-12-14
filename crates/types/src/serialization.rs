@@ -1,6 +1,6 @@
 #![allow(clippy::manual_div_ceil, clippy::assign_op_pattern)]
 
-use crate::ingress::IngressProof;
+use crate::ingress::BlockIngressProof;
 use alloy_primitives::{FixedBytes, bytes};
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 #[cfg(feature = "arbitrary")]
@@ -330,24 +330,37 @@ impl Decodable for H256 {
 }
 
 #[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Default,
-    Serialize,
-    Deserialize,
-    RlpDecodable,
-    RlpEncodable,
-    Deref,
-    Compact,
+    Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, RlpDecodable, RlpEncodable, Deref,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct IngressProofsList(pub Vec<IngressProof>);
+pub struct IngressProofsList(pub Vec<Vec<BlockIngressProof>>);
 
-impl From<Vec<IngressProof>> for IngressProofsList {
-    fn from(proofs: Vec<IngressProof>) -> Self {
-        Self(proofs)
+#[derive(Compact)]
+struct CompactBlockIngressProofGroup(Vec<BlockIngressProof>);
+
+impl Compact for IngressProofsList {
+    fn to_compact<B>(&self, buf: &mut B) -> usize
+    where
+        B: bytes::BufMut + AsMut<[u8]>,
+    {
+        let groups = self
+            .0
+            .iter()
+            .cloned()
+            .map(CompactBlockIngressProofGroup)
+            .collect::<Vec<_>>();
+        let mut encoded = Vec::new();
+        groups.to_compact(&mut encoded);
+        buf.put_slice(&encoded);
+        encoded.len()
+    }
+
+    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        let (groups, remaining) = Vec::<CompactBlockIngressProofGroup>::from_compact(buf, len);
+        (
+            Self(groups.into_iter().map(|group| group.0).collect()),
+            remaining,
+        )
     }
 }
 

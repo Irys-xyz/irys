@@ -1210,7 +1210,12 @@ async fn heavy4_reorg_tip_moves_across_nodes_publish_txs() -> eyre::Result<()> {
             .as_ref()
             .expect("block 5 carries the promotion proof");
         assert_eq!(c_block5_proofs.len(), 1);
-        let proof_signer = c_block5_proofs[0].recover_signer()?;
+        let proof_signer = c_block5_proofs[0][0]
+            .to_ingress_proof(
+                &peer_c_b2_submit_tx.header,
+                node_c.node_ctx.config.consensus.chain_id,
+            )
+            .recover_signer()?;
         assert!(
             [b_signer.address(), c_signer.address()].contains(&proof_signer),
             "unexpected proof signer {proof_signer}"

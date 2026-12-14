@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -389,7 +390,7 @@ pub struct IngressProofGroup<'a> {
     pub tx_index: usize,
     pub data_tree_root: DataTreeRoot,
     pub data_size: u64,
-    pub proofs: &'a [IngressProof],
+    pub proofs: Cow<'a, [IngressProof]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -408,7 +409,7 @@ pub enum CoverageRuleError {
     InvalidProofRange { proof_index: usize },
     #[error("transaction {tx_id:?}'s data commitment has no proof group")]
     MissingGroup { tx_id: H256 },
-    #[error("{count} proofs remain after the last proof group")]
+    #[error("{count} extra proofs or proof groups follow the last transaction's group")]
     ProofsAfterLastGroup { count: usize },
     #[error("proof group {group_index} has {actual} proofs, above the limit {limit}")]
     GroupTooLarge {
@@ -516,7 +517,7 @@ pub fn split_into_groups<'a>(
             tx_index: group_index,
             data_tree_root,
             data_size,
-            proofs: &proofs[group_start..proof_cursor],
+            proofs: Cow::Borrowed(&proofs[group_start..proof_cursor]),
         });
     }
 
@@ -601,7 +602,7 @@ pub(crate) fn coverage_segments(
 
     let mut boundaries = Vec::with_capacity(2 + group.proofs.len() * 2 + slot_ranges.len() * 2);
     boundaries.extend([0, chunk_count]);
-    for proof in group.proofs {
+    for proof in group.proofs.iter() {
         if proof.chunk_start <= chunk_count {
             boundaries.push(proof.chunk_start);
         }
@@ -926,7 +927,7 @@ mod tests {
             tx_index: 0,
             data_tree_root: data_tree_root(1),
             data_size: 10,
-            proofs,
+            proofs: proofs.into(),
         }
     }
 
@@ -1788,7 +1789,7 @@ mod tests {
             tx_index: 0,
             data_tree_root: data_tree_root(1),
             data_size,
-            proofs: &proofs,
+            proofs: proofs.as_slice().into(),
         };
         let ranges = touched_slot_ranges(0, chunk_count, 14_500_000);
         let requirement = CoverageRequirement {
@@ -1855,7 +1856,7 @@ mod tests {
                 tx_index: 0,
                 data_tree_root: data_tree_root(1),
                 data_size,
-                proofs: &proofs,
+                proofs: proofs.as_slice().into(),
             };
             let ranges = touched_slot_ranges(0, chunk_count, 10);
             let slot_assignees = ranges.iter().enumerate()

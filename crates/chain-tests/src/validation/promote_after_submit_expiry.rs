@@ -309,7 +309,7 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
     // --- 6. Evil producer builds a block at E+1 that promotes the expired tx ---
     let evil_strategy = EvilPublishStrategy {
         publish_tx: expired_tx.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },

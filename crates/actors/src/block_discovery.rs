@@ -461,7 +461,7 @@ impl BlockDiscoveryServiceInner {
         let proof_count = publish_ledger
             .proofs
             .as_ref()
-            .map_or(0, |proofs| proofs.len());
+            .map_or(0, |proofs| proofs.iter().map(Vec::len).sum());
         if proof_count > usize::from(max_ingress_proofs_per_block) {
             return Err(BlockDiscoveryError::BlockValidationError(
                 PreValidationError::TooManyIngressProofs {
@@ -782,7 +782,7 @@ impl BlockDiscoveryServiceInner {
         for group in &decoded_ingress_proofs {
             let promotion_target_id = publish_txs[group.tx_index].id;
             // Validate the anchors (bounded by the ingress-proof window)
-            for proof in group.proofs {
+            for proof in group.proofs.iter() {
                 if !anchor_valid_for(&proof.anchor, min_ingress_proof_anchor_height)? {
                     info!(
                         "valid anchor blocks: {:?},  bt_finished_height {} min_ingress_proof_anchor_height {} anchor {}, ID {}",
@@ -1312,9 +1312,19 @@ mod data_tx_lookup_tests {
         let max_proofs_per_tx = consensus.hardforks.frontier.max_ingress_proofs_per_tx;
         let over_limit = usize::from(max_proofs_per_tx) + 1;
         let txs = vec![discovery_test_tx(1, 11), discovery_test_tx(2, 12)];
-        let ledger = |proofs| DataTransactionLedger {
+        let ledger = |proofs: Vec<Vec<IngressProof>>| DataTransactionLedger {
             tx_ids: H256List(txs.iter().map(|tx| tx.id).collect()),
-            proofs: Some(IngressProofsList(proofs)),
+            proofs: Some(IngressProofsList(
+                proofs
+                    .into_iter()
+                    .map(|group| {
+                        group
+                            .into_iter()
+                            .map(|proof| proof.to_block_proof())
+                            .collect()
+                    })
+                    .collect(),
+            )),
             required_proof_count: Some(1),
             ..Default::default()
         };
@@ -1324,7 +1334,21 @@ mod data_tx_lookup_tests {
 
         assert!(matches!(
             decode_discovered_publish_groups(
-                &ledger(vec![proof_a.clone(); over_limit]),
+                &ledger(vec![vec![proof_a.clone()]]),
+                &txs,
+                max_proofs_per_tx,
+                &geometry,
+            ),
+            Err(BlockDiscoveryError::BlockValidationError(
+                PreValidationError::IngressProofCoverageRule {
+                    rule: CoverageRuleError::MissingGroup { tx_id },
+                    ..
+                }
+            )) if tx_id == txs[1].id
+        ));
+        assert!(matches!(
+            decode_discovered_publish_groups(
+                &ledger(vec![vec![proof_a.clone(); over_limit], vec![proof_b.clone()]]),
                 &txs,
                 max_proofs_per_tx,
                 &geometry
@@ -1338,7 +1362,7 @@ mod data_tx_lookup_tests {
         ));
         assert!(matches!(
             decode_discovered_publish_groups(
-                &ledger(vec![proof_a.clone(), proof_b, proof_a]),
+                &ledger(vec![vec![proof_a.clone()], vec![proof_b], vec![proof_a]]),
                 &txs,
                 max_proofs_per_tx,
                 &geometry,
@@ -1352,17 +1376,17 @@ mod data_tx_lookup_tests {
         ));
         assert!(matches!(
             decode_discovered_publish_groups(
-                &ledger(vec![discovery_test_proof(txs[0].id, 13)]),
-                std::slice::from_ref(&txs[0]),
+                &ledger(vec![Vec::new(), vec![discovery_test_proof(txs[1].id, 12)]]),
+                &txs,
                 max_proofs_per_tx,
                 &geometry,
             ),
             Err(BlockDiscoveryError::BlockValidationError(
                 PreValidationError::IngressProofCoverageRule {
-                    rule: CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 },
+                    rule: CoverageRuleError::MissingGroup { tx_id },
                     ..
                 }
-            ))
+            )) if tx_id == txs[0].id
         ));
     }
 
@@ -1399,10 +1423,11 @@ mod data_tx_lookup_tests {
             },
             DataTransactionLedger {
                 ledger_id: DataLedger::Publish as u32,
-                proofs: Some(IngressProofsList(vec![
-                    IngressProof::default();
+                proofs: Some(IngressProofsList(vec![vec![
+                    IngressProof::default()
+                        .to_block_proof();
                     proof_count
-                ])),
+                ]])),
                 ..Default::default()
             },
         ];
@@ -1549,7 +1574,7 @@ mod data_tx_lookup_tests {
                 total_chunks: 1,
                 tx_root: H256::zero(),
                 tx_ids: H256List(vec![publish_tx.id]),
-                proofs: Some(IngressProofsList::from(vec![proof])),
+                proofs: Some(IngressProofsList(vec![vec![proof.to_block_proof()]])),
                 expires: None,
                 required_proof_count: Some(1),
             },

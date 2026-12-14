@@ -135,7 +135,7 @@ async fn heavy_submit_expiry_resolves_unmigrated_inclusion_via_slow_path() -> ey
     )?;
     let evil_strategy = EvilPublishStrategy {
         publish_tx: expired_tx.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },

@@ -1,39 +1,43 @@
 use crate::block_tree_service::ReorgEvent;
 use crate::chunk_ingress_service::ChunkIngressMessage;
-use crate::ingress_proof_coverage::split_into_groups;
 use crate::mempool_service::{Inner, MempoolError, TxIngressError};
 use eyre::OptionExt as _;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::{
-    CommitmentTransaction, DataCommitment, DataLedger, DataTreeRoot, H256, IngressProof,
-    IrysTransactionCommon, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
+    CommitmentTransaction, DataCommitment, DataLedger, DataTransactionHeader,
+    DataTransactionLedger, H256, IrysTransactionCommon, IrysTransactionId, SealedBlock,
+    SendTraced as _, SystemLedger,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
 
 fn best_effort_reorg_tx_proof_count(
-    proofs: &[IngressProof],
-    tx_headers: &[(H256, DataTreeRoot, u64)],
+    ledger: &DataTransactionLedger,
+    txs: &[DataTransactionHeader],
     txid: H256,
     geometry: &irys_data_tree::Geometry,
     max_ingress_proofs_per_tx: u16,
 ) -> usize {
-    split_into_groups(
-        proofs,
-        tx_headers,
+    crate::block_validation::decode_publish_ingress_proof_groups(
+        ledger,
+        txs,
         geometry,
-        usize::from(max_ingress_proofs_per_tx),
+        max_ingress_proofs_per_tx,
     )
     .ok()
     .and_then(|groups| {
-        let tx_index = tx_headers.iter().position(|(id, _, _)| *id == txid)?;
         groups
             .into_iter()
-            .find(|group| group.tx_index == tx_index)
+            .find(|group| group.tx_id == txid)
             .map(|group| group.proofs.len())
     })
-    .unwrap_or(proofs.len())
+    .unwrap_or_else(|| {
+        ledger
+            .proofs
+            .as_ref()
+            .map_or(0, |proofs| proofs.iter().map(Vec::len).sum())
+    })
 }
 
 fn wake_confirmed_submit_pending_proofs(
@@ -810,28 +814,14 @@ impl Inner {
                 let publish_txs = promoted_in_block
                     .transactions()
                     .get_ledger_txs(DataLedger::Publish);
-                let tx_headers = publish_txs
-                    .iter()
-                    .map(|publish_tx| {
-                        (
-                            publish_tx.id,
-                            publish_tx.data_tree_root,
-                            publish_tx.data_size,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let proofs = publish_ledger
-                    .proofs
-                    .as_ref()
-                    .map_or(&[][..], |proofs| proofs.0.as_slice());
                 let max_ingress_proofs_per_tx = self
                     .config
                     .consensus
                     .hardforks
                     .max_ingress_proofs_per_tx_at(header.timestamp_secs());
                 let tx_proof_count = best_effort_reorg_tx_proof_count(
-                    proofs,
-                    &tx_headers,
+                    publish_ledger,
+                    publish_txs,
                     *txid,
                     &self.config.data_tree_geometry(),
                     max_ingress_proofs_per_tx,
@@ -868,15 +858,21 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::{DataTreeRoot, H256, IngressProof, ingress::IngressProofV2};
+    use irys_types::{
+        DataTransactionHeader, DataTransactionLedger, DataTreeRoot, H256, IngressProof,
+        IngressProofsList, ingress::IngressProofV2,
+    };
 
     use super::best_effort_reorg_tx_proof_count;
 
     #[test]
     fn malformed_groups_fall_back_to_the_flat_proof_count() {
         let txid = H256::repeat_byte(3);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
-        let proofs = vec![IngressProof::V2(IngressProofV2 {
+        let mut tx = DataTransactionHeader::default();
+        tx.id = txid;
+        tx.data_tree_root = DataTreeRoot(H256::repeat_byte(4));
+        tx.data_size = 10;
+        let proofs = [IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: txid,
             data_tree_root: DataTreeRoot(H256::repeat_byte(7)),
@@ -887,16 +883,30 @@ mod tests {
             chain_id: 1,
             anchor: H256::repeat_byte(6),
         })];
+        // Two proof groups for one Publish tx: the decoder rejects the extra group,
+        // so the count falls back to every proof in the ledger.
+        let block_proof = proofs[0].to_block_proof();
+        let ledger = DataTransactionLedger {
+            proofs: Some(IngressProofsList(vec![
+                vec![block_proof.clone()],
+                vec![block_proof.clone(), block_proof],
+            ])),
+            ..Default::default()
+        };
+        let geometry = irys_types::data_tree::Geometry::new(1, 1).unwrap();
+        assert!(
+            crate::block_validation::decode_publish_ingress_proof_groups(
+                &ledger,
+                std::slice::from_ref(&tx),
+                &geometry,
+                80,
+            )
+            .is_err()
+        );
 
         assert_eq!(
-            best_effort_reorg_tx_proof_count(
-                &proofs,
-                &[(txid, data_tree_root, 10)],
-                txid,
-                &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
-                80,
-            ),
-            proofs.len()
+            best_effort_reorg_tx_proof_count(&ledger, &[tx], txid, &geometry, 80),
+            3
         );
     }
 
@@ -918,19 +928,34 @@ mod tests {
                 anchor: H256::repeat_byte(12),
             })
         };
-        let proofs = vec![
+        let proofs = [
             proof(first_txid, 0, 5),
             proof(first_txid, 5, 10),
             proof(second_txid, 0, 10),
         ];
-        let tx_headers = vec![
-            (first_txid, data_tree_root, 10),
-            (second_txid, data_tree_root, 10),
-        ];
+        let tx_headers = [first_txid, second_txid]
+            .map(|id| {
+                let mut tx = DataTransactionHeader::default();
+                tx.id = id;
+                tx.data_tree_root = data_tree_root;
+                tx.data_size = 10;
+                tx
+            })
+            .to_vec();
+        let ledger = DataTransactionLedger {
+            proofs: Some(IngressProofsList(vec![
+                proofs[..2]
+                    .iter()
+                    .map(IngressProof::to_block_proof)
+                    .collect(),
+                vec![proofs[2].to_block_proof()],
+            ])),
+            ..Default::default()
+        };
 
         assert_eq!(
             best_effort_reorg_tx_proof_count(
-                &proofs,
+                &ledger,
                 &tx_headers,
                 first_txid,
                 &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
@@ -940,7 +965,7 @@ mod tests {
         );
         assert_eq!(
             best_effort_reorg_tx_proof_count(
-                &proofs,
+                &ledger,
                 &tx_headers,
                 second_txid,
                 &irys_types::data_tree::Geometry::new(1, 1).unwrap(),

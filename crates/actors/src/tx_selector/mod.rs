@@ -1254,9 +1254,23 @@ async fn get_publish_txs_and_proofs(
         )?
     };
     let publish_txs = selected.txs;
-    let publish_proofs = selected.proofs;
+    let mut publish_proofs = selected.proofs.into_iter();
     let publish_signers = selected.signers;
     let publish_submit_start_offsets = selected.submit_start_offsets;
+    let publish_block_proofs = publish_signers
+        .iter()
+        .map(|signers| {
+            (0..signers.len())
+                .map(|_| {
+                    publish_proofs
+                        .next()
+                        .expect("selected signer and proof group lengths match")
+                        .to_block_proof()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    debug_assert!(publish_proofs.next().is_none());
 
     let txs = &publish_txs.iter().map(|h| h.id).collect::<Vec<_>>();
     debug!(tx.ids = ?txs, "Publish transactions");
@@ -1265,10 +1279,10 @@ async fn get_publish_txs_and_proofs(
 
     Ok(PublishLedgerWithTxs {
         txs: publish_txs,
-        proofs: if publish_proofs.is_empty() {
+        proofs: if publish_block_proofs.is_empty() {
             None
         } else {
-            Some(IngressProofsList::from(publish_proofs))
+            Some(IngressProofsList(publish_block_proofs))
         },
         submit_start_offsets: publish_submit_start_offsets,
         recovered_signers: publish_signers,
