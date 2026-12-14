@@ -7090,32 +7090,52 @@ mod tests {
 
             let honest = signed_v2_header();
             let changed = changed_chunk(&honest);
-            let (bad_answered_tx, bad_answered_rx) = std::sync::mpsc::sync_channel(1);
 
             let bad_server = FakeGossipServer::new();
             bad_server.set_on_pull_data_request(move |_| {
-                bad_answered_tx
-                    .send(())
-                    .expect("the honest server waits for the bad response");
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
             });
             let bad_peer = peer_list_item(0x73, bad_server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(bad_peer.clone(), true);
+
+            let (bad_penalized_tx, bad_penalized_rx) = std::sync::mpsc::sync_channel(1);
+            let observed_peer_list = peer_list.clone();
+            let bad_peer_id = bad_peer.peer_id;
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let score = observed_peer_list
+                            .get_peer(&bad_peer_id)
+                            .expect("bad peer in the list")
+                            .reputation_score
+                            .get();
+                        if score < PeerScore::INITIAL {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the changed chunk is penalized");
+                bad_penalized_tx
+                    .send(())
+                    .expect("the honest server waits for the penalty");
+            });
 
             let served = Arc::clone(&honest);
-            let bad_answered_rx = Arc::new(std::sync::Mutex::new(bad_answered_rx));
+            let bad_penalized_rx = Arc::new(std::sync::Mutex::new(bad_penalized_rx));
             let honest_server = FakeGossipServer::new();
             honest_server.set_on_pull_data_request(move |_| {
-                bad_answered_rx
+                bad_penalized_rx
                     .lock()
-                    .expect("bad-response channel lock")
+                    .expect("bad-penalty channel lock")
                     .recv()
-                    .expect("the bad server answers first");
+                    .expect("the changed chunk is handled first");
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
             });
             let honest_peer = peer_list_item(0x74, honest_server.spawn(), true, PeerScore::INITIAL);
 
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(bad_peer.clone(), true);
             peer_list.add_or_update_peer(honest_peer.clone(), true);
 
             let (source, pulled) = test_client()
