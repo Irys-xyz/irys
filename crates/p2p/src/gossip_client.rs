@@ -7090,17 +7090,26 @@ mod tests {
 
             let honest = signed_v2_header();
             let changed = changed_chunk(&honest);
+            let (bad_answered_tx, bad_answered_rx) = std::sync::mpsc::sync_channel(1);
 
             let bad_server = FakeGossipServer::new();
             bad_server.set_on_pull_data_request(move |_| {
+                bad_answered_tx
+                    .send(())
+                    .expect("the honest server waits for the bad response");
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
             });
             let bad_peer = peer_list_item(0x73, bad_server.spawn(), true, PeerScore::INITIAL);
 
             let served = Arc::clone(&honest);
+            let bad_answered_rx = Arc::new(std::sync::Mutex::new(bad_answered_rx));
             let honest_server = FakeGossipServer::new();
             honest_server.set_on_pull_data_request(move |_| {
-                std::thread::sleep(Duration::from_millis(100));
+                bad_answered_rx
+                    .lock()
+                    .expect("bad-response channel lock")
+                    .recv()
+                    .expect("the bad server answers first");
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
             });
             let honest_peer = peer_list_item(0x74, honest_server.spawn(), true, PeerScore::INITIAL);
