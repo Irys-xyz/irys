@@ -2563,10 +2563,22 @@ mod tests {
         let shared = vector_tx(0x11, 0x21, 3, 2, 1);
         let second = vector_tx(0x12, 0x22, 5, 3, 2);
         let third = vector_tx(0x13, 0x23, 9, 4, 3);
+        let exact_one_chunk = vector_tx(0x14, 0x24, 4, 4, 4);
+        let exact_two_chunks = vector_tx(0x15, 0x25, 8, 8, 5);
         let leaf_cases = [
             ("same_tx_publish", DataLedger::Publish.get_id(), &shared),
             ("same_tx_submit", DataLedger::Submit.get_id(), &shared),
             ("second_tx_submit", DataLedger::Submit.get_id(), &second),
+            (
+                "exact_one_chunk_submit",
+                DataLedger::Submit.get_id(),
+                &exact_one_chunk,
+            ),
+            (
+                "exact_two_chunks_submit",
+                DataLedger::Submit.get_id(),
+                &exact_two_chunks,
+            ),
         ];
         let leaf_vectors: Vec<_> = leaf_cases
             .into_iter()
@@ -2673,6 +2685,53 @@ mod tests {
         assert_eq!(empty_root, H256::zero());
         assert!(empty_paths.is_empty());
 
+        let tree_vector = |name: &str, headers: &[DataTransactionHeader]| {
+            let (root, proofs) = DataTransactionLedger::merklize_tx_root(
+                ledger_id,
+                headers,
+                TX_ROOT_TEST_CHUNK_SIZE,
+            )
+            .unwrap();
+            let mut start = 0_u64;
+            let paths = proofs
+                .iter()
+                .enumerate()
+                .map(|(leaf_index, proof)| {
+                    let end = start
+                        + headers[leaf_index]
+                            .data_size
+                            .div_ceil(TX_ROOT_TEST_CHUNK_SIZE);
+                    let value = json!({
+                        "leaf_index": leaf_index,
+                        "leaf_count": headers.len(),
+                        "tx_path_hex": hex::encode(&proof.proof),
+                        "expected_start": start,
+                        "expected_end": end,
+                    });
+                    start = end;
+                    value
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "name": name,
+                "ledger_id": ledger_id,
+                "leaves_hex": headers.iter().map(|tx| hex::encode(DataTransactionLedger::tx_entry_hash(ledger_id, tx).0)).collect::<Vec<_>>(),
+                "chunk_counts": headers.iter().map(|tx| tx.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE)).collect::<Vec<_>>(),
+                "root_hex": hex::encode(root.0),
+                "paths": paths,
+            })
+        };
+        let exact_multiple_tree_vectors = vec![
+            tree_vector(
+                "one_leaf_exact_chunk",
+                std::slice::from_ref(&exact_one_chunk),
+            ),
+            tree_vector(
+                "two_leaves_exact_chunks",
+                &[exact_one_chunk.clone(), exact_two_chunks.clone()],
+            ),
+        ];
+
         let entries = headers
             .iter()
             .map(|tx| DataTransactionLedger::tx_root_entry(ledger_id, tx, TX_ROOT_TEST_CHUNK_SIZE))
@@ -2735,6 +2794,7 @@ mod tests {
                 "root_hex": hex::encode(root.0),
                 "paths": paths,
             },
+            "exact_multiple_tree_vectors": exact_multiple_tree_vectors,
             "negative_vectors": [
                 negative("wrong_ledger_id", root.0, &proofs[1].proof, 1, 3, 1, 0, 1, "leaf_mismatch"),
                 negative("wrong_tx", root.0, &proofs[1].proof, 1, 3, 2, ledger_id, 1, "leaf_mismatch"),

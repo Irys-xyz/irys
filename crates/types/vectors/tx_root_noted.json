@@ -5,6 +5,57 @@
     "paths": [],
     "root_hex": "0000000000000000000000000000000000000000000000000000000000000000"
   },
+  "exact_multiple_tree_vectors": [
+    {
+      "chunk_counts": [
+        1
+      ],
+      "leaves_hex": [
+        "120d3d06b82a0f1d24ffff3db7dea72241fdb761af27318dbd8a7857a1821eb9"
+      ],
+      "ledger_id": 1,
+      "name": "one_leaf_exact_chunk",
+      "paths": [
+        {
+          "expected_end": 1,
+          "expected_start": 0,
+          "leaf_count": 1,
+          "leaf_index": 0,
+          "tx_path_hex": "120d3d06b82a0f1d24ffff3db7dea72241fdb761af27318dbd8a7857a1821eb90000000000000001"
+        }
+      ],
+      "root_hex": "c7e83a8fda2dbe94dc7b3acc06f9844f86892d500d4ce991fd4f772789f1be09"
+    },
+    {
+      "chunk_counts": [
+        1,
+        2
+      ],
+      "leaves_hex": [
+        "120d3d06b82a0f1d24ffff3db7dea72241fdb761af27318dbd8a7857a1821eb9",
+        "2d01f7cf53ce5acf4267fb243921201fb8f7cc737a52ddd4b05ad5a9cfee4556"
+      ],
+      "ledger_id": 1,
+      "name": "two_leaves_exact_chunks",
+      "paths": [
+        {
+          "expected_end": 1,
+          "expected_start": 0,
+          "leaf_count": 2,
+          "leaf_index": 0,
+          "tx_path_hex": "120d3d06b82a0f1d24ffff3db7dea72241fdb761af27318dbd8a7857a1821eb900000000000000017be54a0a2392507ab52ae98bbd01422ca832e5a9ccb369d94c96f99c2fdf6a610000000000000001"
+        },
+        {
+          "expected_end": 3,
+          "expected_start": 1,
+          "leaf_count": 2,
+          "leaf_index": 1,
+          "tx_path_hex": "2d01f7cf53ce5acf4267fb243921201fb8f7cc737a52ddd4b05ad5a9cfee4556000000000000000375cddaf7acc57f0685cf03b5c37bee3994cf6528db7866812232e7e95e2ecbc30000000000000001"
+        }
+      ],
+      "root_hex": "785607a151e91cab4f1d44010e9287835d162f5a20e059a500dbc5aa00ce8812"
+    }
+  ],
   "format": "irys-tx-root-noted-v5",
   "leaf_vectors": [
     {
@@ -39,6 +90,28 @@
       "name": "second_tx_submit",
       "prefix_size": 3,
       "tx_id": "1212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "data_size": 4,
+      "data_tree_root": "2424242424242424242424242424242424242424242424242424242424242424",
+      "leaf_hex": "120d3d06b82a0f1d24ffff3db7dea72241fdb761af27318dbd8a7857a1821eb9",
+      "ledger_id": 1,
+      "message_hex": "00000001141414141414141414141414141414141414141414141414141414141414141424242424242424242424242424242424242424242424242424242424242424240000000000000004000000000000000404",
+      "metadata_format": 4,
+      "name": "exact_one_chunk_submit",
+      "prefix_size": 4,
+      "tx_id": "1414141414141414141414141414141414141414141414141414141414141414"
+    },
+    {
+      "data_size": 8,
+      "data_tree_root": "2525252525252525252525252525252525252525252525252525252525252525",
+      "leaf_hex": "2d01f7cf53ce5acf4267fb243921201fb8f7cc737a52ddd4b05ad5a9cfee4556",
+      "ledger_id": 1,
+      "message_hex": "00000001151515151515151515151515151515151515151515151515151515151515151525252525252525252525252525252525252525252525252525252525252525250000000000000008000000000000000805",
+      "metadata_format": 5,
+      "name": "exact_two_chunks_submit",
+      "prefix_size": 8,
+      "tx_id": "1515151515151515151515151515151515151515151515151515151515151515"
     }
   ],
   "negative_vectors": [
