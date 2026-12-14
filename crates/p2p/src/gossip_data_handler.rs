@@ -110,7 +110,7 @@ enum FetchedIngest {
     Accepted,
     /// Ingress rejected the body or another writer held it; check for the row.
     Settled,
-    /// Local overload or timeout; retain the claim after releasing active resources.
+    /// Retryable local failure; retain the claim after releasing active resources.
     RetryLocal,
 }
 
@@ -571,7 +571,8 @@ where
         }
     }
 
-    /// Ingest a validated body, retrying local `Overloaded` with the same body.
+    /// Ingest a validated body, retrying only `Overloaded` with the same body.
+    /// A partial write returns to the outer local retry.
     /// A timeout does not cancel the write: ingress may still commit it.
     ///
     /// The body is ingested as [`ChunkIngressSource::Sent`]: an announcement
@@ -596,6 +597,10 @@ where
             )
             .await;
             match reply {
+                Ok(Err(ChunkIngressError::Advisory(AdvisoryChunkIngressError::PartialWrite))) => {
+                    crate::metrics::record_chunk_local_retry("partial_write");
+                    return FetchedIngest::RetryLocal;
+                }
                 Ok(Err(ChunkIngressError::Advisory(AdvisoryChunkIngressError::Overloaded))) => {
                     let Some(backoff) = limits.overload_backoff.get(attempt) else {
                         crate::metrics::record_chunk_local_retry("overloaded");

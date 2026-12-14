@@ -2542,7 +2542,9 @@ mod ingress_handoff_tests {
         DeliveryError, DeliveryPipeline, forward_chunk_to_ingress,
         ingress_error_is_invalid_peer_data, settle_delivery, unpack_off_loop,
     };
-    use crate::chunk_ingress_service::{ChunkIngressError, CriticalChunkIngressError};
+    use crate::chunk_ingress_service::{
+        AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError,
+    };
     use crate::services::ServiceSenders;
     use irys_types::DataTreeRoot;
     use irys_types::{
@@ -2730,6 +2732,9 @@ mod ingress_handoff_tests {
         ));
         assert!(!ingress_error_is_invalid_peer_data(
             &ChunkIngressError::Critical(CriticalChunkIngressError::DatabaseError,)
+        ));
+        assert!(!ingress_error_is_invalid_peer_data(
+            &ChunkIngressError::Advisory(AdvisoryChunkIngressError::PartialWrite,)
         ));
     }
 }
@@ -5611,6 +5616,36 @@ mod assignment_follow_tests {
             "{state:?}"
         );
         assert_eq!(t.slots().3, 0, "an overloaded lane is not the peer's fault");
+    }
+
+    /// A partial write leaves the healthy module's write in place. Data sync
+    /// requeues the offset instead of resending while it holds the body.
+    #[tokio::test]
+    async fn partial_write_requeues_without_sending_the_body_again() {
+        use crate::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
+
+        let mut t = pipelined();
+        t.inner.tick().expect("tick");
+        let offset = t.requested()[0];
+        let body = t.chunks[0].clone();
+        t.complete(offset, body.clone()).await;
+
+        let (first, reply) = t.next_ingress().await;
+        assert_eq!(first, body);
+        reply
+            .send(Err(ChunkIngressError::from(
+                AdvisoryChunkIngressError::PartialWrite,
+            )))
+            .expect("reply");
+        t.no_more_ingress().await;
+        t.apply_results(1).await;
+
+        let request = &t.inner.chunk_orchestrators[&t.sm_id].chunk_requests[&offset];
+        assert!(matches!(request.request_state, ChunkRequestState::Pending));
+        assert!(
+            !request.excluded.contains(&t.assignee),
+            "a partial local write is not the peer's fault"
+        );
     }
 
     /// Data sync keeps at most its ingress permits in ingress. At the

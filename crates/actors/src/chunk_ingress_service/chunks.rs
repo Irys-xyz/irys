@@ -388,7 +388,7 @@ async fn write_chunk_to_assigned_modules(
     }
     if skipped_any {
         // Keep the writes that landed. The caller retries the skipped module.
-        return Err(AdvisoryChunkIngressError::Overloaded.into());
+        return Err(AdvisoryChunkIngressError::PartialWrite.into());
     }
     if in_flight {
         // Another write already queued this placement. On the cached path
@@ -500,7 +500,7 @@ fn enqueue_chunk_to_assigned_modules(
     }
     if skipped_any {
         // Keep the enqueues that landed. The caller retries the skipped module.
-        return Err(AdvisoryChunkIngressError::Overloaded.into());
+        return Err(AdvisoryChunkIngressError::PartialWrite.into());
     }
     if in_flight {
         debug!(
@@ -2052,6 +2052,9 @@ pub enum AdvisoryChunkIngressError {
     /// should retry later. Distinct from a network failure: the peer is fine,
     /// the receiver is just saturated.
     Overloaded,
+    /// Some modules stored the chunk; a module whose offsets could not be
+    /// resolved did not. Retry later.
+    PartialWrite,
     Other(String),
 }
 
@@ -2063,6 +2066,7 @@ impl AdvisoryChunkIngressError {
             Self::PreHeaderOffsetExceedsCap => "pre_header_offset_exceeds_cap",
             Self::PreHeaderInvalidOffset(_) => "pre_header_invalid_offset",
             Self::Overloaded => "overloaded",
+            Self::PartialWrite => "partial_write",
             Self::Other(_) => "other",
         }
     }
@@ -9773,7 +9777,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
+                AdvisoryChunkIngressError::PartialWrite
             ))
         ));
         healthy.force_sync_pending_chunks()?;
@@ -9809,7 +9813,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
+                AdvisoryChunkIngressError::PartialWrite
             ))
         ));
         assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
@@ -9850,7 +9854,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(ChunkIngressError::Advisory(
-                AdvisoryChunkIngressError::Overloaded
+                AdvisoryChunkIngressError::PartialWrite
             ))
         ));
         healthy.force_sync_pending_chunks()?;
