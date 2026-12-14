@@ -111,6 +111,18 @@ an error that names the drive path and the reason. No drive is skipped:
 fix or clear that drive, or remove its path from
 `.irys_submodules.toml`, and start again.
 
+The partition hash and packing address do not replace the chain id and
+genesis hash. A partition hash that is not assigned to this miner can be a
+partition released on this chain, or a drive from another chain. The first
+is wiped and used again. The second must not be wiped. Only a recorded
+chain identity proves the first. The trusted assigned height is a height on
+one chain, so it is valid only with that identity. Two chains that share
+history share partition hashes, and the genesis hash too when they share
+genesis. The chain id is an entropy input, so only it separates such a
+drive: its bytes would unpack wrong on this chain. The genesis hash
+separates a chain reset that keeps the same chain id. The chain id is
+checked at open, before the node knows the genesis hash.
+
 A drive whose packing file was written before format v2 (a v1 file)
 records no chain and no trusted assigned height. While this miner is
 assigned the partition the file records, the drive keeps it, and the first

@@ -1281,9 +1281,17 @@ pub struct PackingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// Chain this module was assigned on. Written by v2.
+    ///
+    /// With `genesis_hash`, this proves an unassigned partition was released
+    /// on this chain and may be wiped. The partition hash cannot: a drive from
+    /// another chain is also unassigned. The chain id is an entropy input, so
+    /// it also separates chains that share history and genesis. Checked at
+    /// open, before the genesis hash is known. See
+    /// `docs/60-indexes/06-storage-module-indexes.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_id: Option<u64>,
-    /// Genesis block hash of the chain this module was assigned on.
+    /// Genesis block hash of the chain this module was assigned on. Separates
+    /// a chain reset that keeps the same chain id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_hash: Option<H256>,
     /// Epoch height at which the current assignment was installed.
