@@ -220,7 +220,7 @@ fn verifier_enforces_leaf_and_pivot_notes() {
     );
 
     let tree = TestNotedTree::from_entries(&leaves(&[1; 8])).unwrap();
-    let mut bad_right = tree.proof(6).unwrap();
+    let mut bad_right = tree.proof(6).unwrap().into_bytes();
     let previous_right = note(&bad_right, 2);
     set_note(&mut bad_right, 3, previous_right);
     let bad_right_root = unchecked_root(6, 8, &bad_right);
@@ -229,7 +229,7 @@ fn verifier_enforces_leaf_and_pivot_notes() {
         Err(NotedError::InvalidRightPivot)
     );
 
-    let mut bad_left = tree.proof(0).unwrap();
+    let mut bad_left = tree.proof(0).unwrap().into_bytes();
     let first_left = note(&bad_left, 1);
     set_note(&mut bad_left, 2, first_left);
     let bad_left_root = unchecked_root(0, 8, &bad_left);
@@ -296,7 +296,7 @@ proptest! {
     ) {
         let tree = TestNotedTree::from_entries(&leaves).unwrap();
         let leaf_index = selector % leaves.len();
-        let mut proof = tree.proof(leaf_index).unwrap();
+        let mut proof = tree.proof(leaf_index).unwrap().into_bytes();
         let byte_index = selector % proof.len();
         let original = proof[byte_index];
         proof[byte_index] = if replacement == original { original ^ 1 } else { replacement };
