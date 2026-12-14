@@ -96,7 +96,7 @@ impl PackingWorkerState {
                             trace!(
                                 target: "irys::packing::done",
                                 "CPU Packed chunks {} / {} for partition_hash {:?} mining_address {:?} iterations {}",
-                                i, end_value,  partition_hash, mining_address, entropy_packing_iterations
+                                i, end_value,  partition_hash, mining_address, packing.iterations()
                             );
                         }
 
@@ -124,7 +124,7 @@ impl PackingWorkerState {
                     trace!(
                         target: "irys::packing::done",
                         "CPU Packed chunks complete for  partition_hash {:?} mining_address {:?} iterations {}",
-                        partition_hash, mining_address, entropy_packing_iterations
+                        partition_hash, mining_address, packing.iterations()
                     );
                 })
                 .boxed();
