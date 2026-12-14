@@ -2,7 +2,9 @@
 
 use crate::error::{BuildError, SizeError};
 use crate::geometry::Geometry;
-use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf, node};
+use crate::hash::{
+    ingress_chunk_leaf, ingress_node, ingress_range_witness, ingress_segment_leaf,
+};
 use crate::types::{DataCommitment, IngressRoot, NodeHash};
 
 /// Streams one fixed signer-bound chunk range with `O(log range_chunk_count)` memory.
@@ -85,7 +87,7 @@ impl IngressTreeBuilder {
         let mut range_root = None;
         for peak in self.frontier.into_iter().flatten() {
             range_root = Some(match range_root {
-                Some(right) => node(&peak, &right),
+                Some(right) => ingress_node(&peak, &right),
                 None => peak,
             });
         }
@@ -100,7 +102,9 @@ impl IngressTreeBuilder {
         )
         .expect("the range was validated at construction");
         let witness = NodeHash::from(*witness.as_bytes());
-        Ok(IngressRoot::from(*node(&range_root, &witness).as_bytes()))
+        Ok(IngressRoot::from(
+            *ingress_node(&range_root, &witness).as_bytes(),
+        ))
     }
 
     fn prepare_push(&self, actual: u64) -> Result<u32, BuildError> {
@@ -135,7 +139,7 @@ impl IngressTreeBuilder {
             }
             match self.frontier[level].take() {
                 Some(left) => {
-                    current = node(&left, &current);
+                    current = ingress_node(&left, &current);
                     level += 1;
                 }
                 None => {
@@ -179,7 +183,7 @@ pub(crate) fn signer_empty_table(geometry: &Geometry, signer: &[u8; 20]) -> Vec<
     let mut table = Vec::with_capacity(table_length);
     table.push(ingress_segment_leaf(signer, b""));
     for height in 1..table_length {
-        table.push(node(&table[height - 1], &table[height - 1]));
+        table.push(ingress_node(&table[height - 1], &table[height - 1]));
     }
     table
 }
@@ -250,7 +254,7 @@ fn signer_subtree(
         right_start,
         subtree_height - 1,
     );
-    node(&left, &right)
+    ingress_node(&left, &right)
 }
 
 #[cfg(test)]

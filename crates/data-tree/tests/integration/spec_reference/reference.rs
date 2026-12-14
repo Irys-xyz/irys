@@ -22,6 +22,7 @@ const CHUNK_LEAF_TAG: &str = "irys/l1/data-root/v1/chunk-leaf";
 const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v1";
 const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
 const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
+const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
 const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-root/v1/range-witness";
 
 /// Three caller-selected names for the generic offset-annotated tree (spec §13).
@@ -421,13 +422,21 @@ pub(super) fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> Hash {
     tagged_hash(INGRESS_SEGMENT_TAG, &message)
 }
 
+/// Ingress-tree-node tagged hash (spec §3, §12).
+fn ingress_node(left: &Hash, right: &Hash) -> Hash {
+    let mut message = Vec::with_capacity(2 * HASH_SIZE);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    tagged_hash(INGRESS_NODE_TAG, &message)
+}
+
 /// Signer-bound empty subtree of height `k` (spec §12).
 pub(super) fn ingress_empty(signer: &[u8; 20], height: u32) -> Hash {
     if height == 0 {
         ingress_segment_leaf(signer, &[])
     } else {
         let child = ingress_empty(signer, height - 1);
-        node(&child, &child)
+        ingress_node(&child, &child)
     }
 }
 
@@ -456,7 +465,7 @@ pub(super) fn ingress_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: 
     while level.len() > 1 {
         level = level
             .chunks_exact(2)
-            .map(|pair| node(&pair[0], &pair[1]))
+            .map(|pair| ingress_node(&pair[0], &pair[1]))
             .collect();
     }
     level[0]
@@ -522,7 +531,7 @@ pub(crate) fn ingress_root(
             ingress_chunk_leaf(chunk_index, &root)
         })
         .collect::<Vec<_>>();
-    let range_root = data_tree_root(&leaves);
+    let range_root = ingress_tree_root(&leaves);
     let witness = ingress_range_witness(
         geometry,
         commitment,
@@ -531,7 +540,19 @@ pub(crate) fn ingress_root(
         chunk_start,
         chunk_end,
     );
-    node(&range_root, &witness)
+    ingress_node(&range_root, &witness)
+}
+
+fn ingress_tree_root(leaves: &[Hash]) -> Hash {
+    assert!(!leaves.is_empty());
+    if leaves.len() == 1 {
+        return leaves[0];
+    }
+    let left_count = largest_power_of_two_below(leaves.len());
+    ingress_node(
+        &ingress_tree_root(&leaves[..left_count]),
+        &ingress_tree_root(&leaves[left_count..]),
+    )
 }
 
 /// `L_c = chunk_leaf(c, R_c)` for every chunk root, `c` its position from 0 (spec §4).

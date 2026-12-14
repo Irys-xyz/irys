@@ -32,6 +32,7 @@ NAME_SIZE_WITNESS = "irys/l1/data-commitment/v1/size-witness"
 NAME_DATA_COMMITMENT = "irys/l1/data-commitment/v1"
 NAME_INGRESS_SEGMENT_LEAF = "irys/l1/ingress-root/v1/segment-leaf"
 NAME_INGRESS_CHUNK_LEAF = "irys/l1/ingress-root/v1/chunk-leaf"
+NAME_INGRESS_NODE = "irys/l1/ingress-root/v1/node"
 NAME_INGRESS_RANGE_WITNESS = "irys/l1/ingress-root/v1/range-witness"
 
 
@@ -67,6 +68,10 @@ def leaf(segment_bytes):
 
 def node(left, right):
     return tagged_hash(NAME_NODE, left + right)
+
+
+def ingress_node(left, right):
+    return tagged_hash(NAME_INGRESS_NODE, left + right)
 
 
 def size_witness(chunk_size, segments_per_chunk, data_size):
@@ -147,21 +152,39 @@ def audit_path(index, hashes):
     return audit_path(index - split, hashes[split:]) + [tree_root(hashes[:split])]
 
 
+def ingress_tree_root(hashes):
+    if len(hashes) == 1:
+        return hashes[0]
+    split = largest_power_of_two_below(len(hashes))
+    return ingress_node(ingress_tree_root(hashes[:split]), ingress_tree_root(hashes[split:]))
+
+
+def ingress_audit_path(index, hashes):
+    if len(hashes) == 1:
+        return []
+    split = largest_power_of_two_below(len(hashes))
+    if index < split:
+        return ingress_audit_path(index, hashes[:split]) + [ingress_tree_root(hashes[split:])]
+    return ingress_audit_path(index - split, hashes[split:]) + [
+        ingress_tree_root(hashes[:split])
+    ]
+
+
 # Perfect in-chunk subtree: pair adjacent leaves left to right at every level.
-def perfect_levels(leaves):
+def perfect_levels(leaves, node_hash=node):
     levels = [list(leaves)]
     while len(levels[-1]) > 1:
         below = levels[-1]
-        levels.append([node(below[i], below[i + 1]) for i in range(0, len(below), 2)])
+        levels.append([node_hash(below[i], below[i + 1]) for i in range(0, len(below), 2)])
     return levels
 
 
-def perfect_root(leaves):
-    return perfect_levels(leaves)[-1][0]
+def perfect_root(leaves, node_hash=node):
+    return perfect_levels(leaves, node_hash)[-1][0]
 
 
-def perfect_siblings(leaves, index):
-    levels = perfect_levels(leaves)
+def perfect_siblings(leaves, index, node_hash=node):
+    levels = perfect_levels(leaves, node_hash)
     siblings = []
     for level in levels[:-1]:
         siblings.append(level[index ^ 1])
@@ -197,7 +220,7 @@ def ingress_segment_leaves(signer, segments):
 def ingress_empty(signer, height):
     value = tagged_hash(NAME_INGRESS_SEGMENT_LEAF, signer)
     for _ in range(height):
-        value = node(value, value)
+        value = ingress_node(value, value)
     return value
 
 
@@ -248,10 +271,12 @@ def compute_case(case):
         geometry, commitment, data_size, signer, chunk_start, chunk_end
     )
     range_leaves = [
-        ingress_chunk_leaf(c, perfect_root(ingress_segment_leaves(signer, all_segments[c])))
+        ingress_chunk_leaf(
+            c, perfect_root(ingress_segment_leaves(signer, all_segments[c]), ingress_node)
+        )
         for c in range(chunk_start, chunk_end)
     ]
-    ingress_root = node(tree_root(range_leaves), range_witness)
+    ingress_root = ingress_node(ingress_tree_root(range_leaves), range_witness)
 
     result = {
         "range_size": range_size,
@@ -275,12 +300,14 @@ def compute_case(case):
             + [witness]
         )
         # §12.5: h signer-bound in-chunk siblings, range path for r, range witness.
-        ingress_in_chunk = perfect_siblings(ingress_segment_leaves(signer, segments), j)
+        ingress_in_chunk = perfect_siblings(
+            ingress_segment_leaves(signer, segments), j, ingress_node
+        )
         real_count = geometry.real_segment_count(data_size, c)
         for level, sibling in enumerate(ingress_in_chunk):
             if ((j >> level) ^ 1) << level >= real_count:
                 assert sibling == ingress_empty(signer, level)
-        ingress_path = ingress_in_chunk + audit_path(c - chunk_start, range_leaves) + [range_witness]
+        ingress_path = ingress_in_chunk + ingress_audit_path(c - chunk_start, range_leaves) + [range_witness]
         result["opening"] = {
             "chunk": c,
             "segment": j,
@@ -410,14 +437,14 @@ def spec_section_10_self_check():
     expect("ingress_empty(S,0)", ingress_empty(signer, 0),
            "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d")
     printed_ingress = [
-        (testing, "fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993",
-         "17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e",
+        (testing, "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+         "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
          "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
-         "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5"),
-        (mainnet, "54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd",
-         "8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd",
+         "240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80"),
+        (mainnet, "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+         "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
          "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
-         "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9"),
+         "3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1"),
     ]
     for geometry, want_empty, want_final_root, want_witness, want_ingress_root in printed_ingress:
         n = geometry.chunk_size + 1
@@ -426,13 +453,19 @@ def spec_section_10_self_check():
         expect(label + " ingress_empty(S,h)", ingress_empty(signer, geometry.height), want_empty)
         _, _, commitment = roots(geometry, data)
         signer_roots = [
-            perfect_root(ingress_segment_leaves(signer, chunk_segments(geometry, data, n, c)))
+            perfect_root(
+                ingress_segment_leaves(signer, chunk_segments(geometry, data, n, c)),
+                ingress_node,
+            )
             for c in range(2)
         ]
         expect(label + " final signer chunk root", signer_roots[1], want_final_root)
         witness, _ = ingress_range_witness(geometry, commitment, n, signer, 0, 2)
         expect(label + " range witness", witness, want_witness)
-        root = node(tree_root([ingress_chunk_leaf(c, r) for c, r in enumerate(signer_roots)]), witness)
+        root = ingress_node(
+            ingress_tree_root([ingress_chunk_leaf(c, r) for c, r in enumerate(signer_roots)]),
+            witness,
+        )
         expect(label + " ingress root", root, want_ingress_root)
     return failures
 

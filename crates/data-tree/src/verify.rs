@@ -13,12 +13,12 @@ use crate::chunk::chunk_root;
 use crate::error::{SizeError, VerifyError};
 use crate::geometry::{Geometry, SubtreeHeight};
 use crate::hash::{
-    self, chunk_leaf, empty, ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf, leaf,
-    node, size_witness,
+    self, chunk_leaf, empty, ingress_chunk_leaf, ingress_node, ingress_range_witness,
+    ingress_segment_leaf, leaf, node, size_witness,
 };
 use crate::ingress::{signer_chunk_root, signer_empty_table};
 use crate::range::{range_proof_hash_count, segment_range_byte_len, validate_segment_range};
-use crate::shape::{climb, depth};
+use crate::shape::{SiblingSide, climb, depth, path_steps};
 use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
 
 /// Check one chunk against an anchored commitment (spec §5, §6).
@@ -313,9 +313,9 @@ pub fn verify_ingress_segment(
             return Err(VerifyError::CommitmentMismatch);
         }
         signer_chunk_root = if node_index & 1 == 0 {
-            node(&signer_chunk_root, &sibling)
+            ingress_node(&signer_chunk_root, &sibling)
         } else {
-            node(&sibling, &signer_chunk_root)
+            ingress_node(&sibling, &signer_chunk_root)
         };
         node_index >>= 1;
     }
@@ -579,13 +579,36 @@ fn verify_ingress_climb(
     range_siblings: &[u8],
     witness: NodeHash,
 ) -> Result<(), VerifyError> {
-    let range_root = climb(leaf, relative_index, range_chunk_count, range_siblings)
+    let range_root = ingress_climb(leaf, relative_index, range_chunk_count, range_siblings)
         .ok_or(VerifyError::CommitmentMismatch)?;
-    if IngressRoot::from(*node(&range_root, &witness).as_bytes()) == *expected_root {
+    if IngressRoot::from(*ingress_node(&range_root, &witness).as_bytes()) == *expected_root {
         Ok(())
     } else {
         Err(VerifyError::CommitmentMismatch)
     }
+}
+
+fn ingress_climb(
+    mut running_hash: NodeHash,
+    chunk_index: u32,
+    chunk_count: u32,
+    proof: &[u8],
+) -> Option<NodeHash> {
+    if !proof.len().is_multiple_of(HASH_SIZE) {
+        return None;
+    }
+    let mut steps = path_steps(chunk_index as usize, chunk_count as usize)?;
+    for sibling in proof.chunks_exact(HASH_SIZE) {
+        let sibling = NodeHash::from(<[u8; HASH_SIZE]>::try_from(sibling).ok()?);
+        running_hash = match steps.next()? {
+            SiblingSide::Left => ingress_node(&sibling, &running_hash),
+            SiblingSide::Right => ingress_node(&running_hash, &sibling),
+        };
+    }
+    if steps.next().is_some() {
+        return None;
+    }
+    Some(running_hash)
 }
 
 fn proof_byte_length(hash_count: u32) -> usize {

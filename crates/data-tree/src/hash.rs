@@ -33,6 +33,8 @@ pub enum TreeDomainTag {
     IngressSegmentLeaf,
     /// Signer-bound ingress chunk leaf.
     IngressChunkLeaf,
+    /// Two child digests in the signer-bound ingress tree.
+    IngressNode,
     /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
     IngressRangeWitness,
     /// Data-tree root and size witness (spec §3).
@@ -59,6 +61,7 @@ impl TreeDomainTag {
             Self::ChunkKey => "irys/l1/chunk-key/v1",
             Self::IngressSegmentLeaf => "irys/l1/ingress-root/v1/segment-leaf",
             Self::IngressChunkLeaf => "irys/l1/ingress-root/v1/chunk-leaf",
+            Self::IngressNode => "irys/l1/ingress-root/v1/node",
             Self::IngressRangeWitness => "irys/l1/ingress-root/v1/range-witness",
             Self::TxEntry => "irys/l1/tx-root/v1/tx-entry",
             Self::TxRootLeaf => "irys/l1/tx-root/v1/leaf",
@@ -82,6 +85,8 @@ impl TreeDomainTag {
             TaggedHashDomain::new(TreeDomainTag::IngressSegmentLeaf.name());
         static INGRESS_CHUNK_LEAF: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::IngressChunkLeaf.name());
+        static INGRESS_NODE: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::IngressNode.name());
         static INGRESS_RANGE_WITNESS: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::IngressRangeWitness.name());
         static TX_ENTRY: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::TxEntry.name());
@@ -101,6 +106,7 @@ impl TreeDomainTag {
             Self::DataCommitment => &DATA_COMMITMENT,
             Self::IngressSegmentLeaf => &INGRESS_SEGMENT_LEAF,
             Self::IngressChunkLeaf => &INGRESS_CHUNK_LEAF,
+            Self::IngressNode => &INGRESS_NODE,
             Self::IngressRangeWitness => &INGRESS_RANGE_WITNESS,
             Self::TxEntry => &TX_ENTRY,
             Self::TxRootLeaf => &TX_ROOT_LEAF,
@@ -298,14 +304,22 @@ pub fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
     NodeHash::from(digest(TreeDomainTag::IngressSegmentLeaf, &[signer, bytes]))
 }
 
+/// Ingress-root node tagged hash of `left ‖ right` (spec §3, §12).
+pub fn ingress_node(left: &NodeHash, right: &NodeHash) -> NodeHash {
+    NodeHash::from(digest(
+        TreeDomainTag::IngressNode,
+        &[left.as_bytes(), right.as_bytes()],
+    ))
+}
+
 /// Signer-bound empty perfect subtree of height `k` (spec §12).
 ///
 /// `ingress_empty(signer, 0)` is the ingress segment tagged hash of `signer`, and higher levels use
-/// [`node`] with two equal children.
+/// [`ingress_node`] with two equal children.
 pub fn ingress_empty(signer: &[u8; 20], empty_height: SubtreeHeight) -> NodeHash {
     let mut hash = ingress_segment_leaf(signer, b"");
     for _ in 0..empty_height.get() {
-        hash = node(&hash, &hash);
+        hash = ingress_node(&hash, &hash);
     }
     hash
 }
@@ -421,7 +435,7 @@ pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64)
 mod tagged_hash_tests {
     use super::*;
 
-    const TAGS: [TreeDomainTag; 13] = [
+    const TAGS: [TreeDomainTag; 14] = [
         TreeDomainTag::DataSegmentLeaf,
         TreeDomainTag::DataNode,
         TreeDomainTag::DataChunkLeaf,
@@ -430,6 +444,7 @@ mod tagged_hash_tests {
         TreeDomainTag::ChunkKey,
         TreeDomainTag::IngressSegmentLeaf,
         TreeDomainTag::IngressChunkLeaf,
+        TreeDomainTag::IngressNode,
         TreeDomainTag::IngressRangeWitness,
         TreeDomainTag::TxEntry,
         TreeDomainTag::TxRootLeaf,
@@ -493,6 +508,10 @@ mod tagged_hash_tests {
             (
                 TreeDomainTag::IngressChunkLeaf.name(),
                 "fb9ee7f4d4bc2c3b8dab38db2126c601cd4c5b0ee37ac379dcf33d80e91f4584",
+            ),
+            (
+                TreeDomainTag::IngressNode.name(),
+                "f526ff136dad2041b062900b03947066793351db9a1f1fcb04ba52cf0318cdf7",
             ),
             (
                 TreeDomainTag::IngressRangeWitness.name(),

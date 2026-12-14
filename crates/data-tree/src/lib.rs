@@ -36,7 +36,7 @@ pub use geometry::{
 pub use hash::{
     NotedTreeDomain, TX_ROOT_LEAF_TAG, TaggedHashDomain, TreeDomainTag, TxRootDomain, chunk_key,
     chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_range_witness,
-    ingress_segment_leaf, leaf, node, size_witness, tx_root_leaf_hash,
+    ingress_node, ingress_segment_leaf, leaf, node, size_witness, tx_root_leaf_hash,
 };
 pub use ingress::IngressTreeBuilder;
 pub use noted::{NotedPath, NotedTree, validate_noted_path};

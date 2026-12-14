@@ -768,17 +768,17 @@ fn reference_rederives_every_printed_ingress_value() {
     let cases = [
         (
             Geometry::new(32, 4).unwrap(),
-            "fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993",
-            "17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e",
+            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
             "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
-            "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5",
+            "240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
-            "54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd",
-            "8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd",
+            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
             "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
-            "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9",
+            "3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1",
         ),
     ];
     for (geometry, expected_empty, expected_chunk, expected_witness, expected_root) in cases {

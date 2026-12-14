@@ -1,8 +1,8 @@
 use crate::error::{BuildError, SizeError, VerifyError};
 use crate::geometry::{Geometry, SubtreeHeight};
 use crate::hash::{
-    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_range_witness,
-    ingress_segment_leaf, node, size_witness,
+    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_node,
+    ingress_range_witness, ingress_segment_leaf, size_witness,
 };
 use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
 use crate::{
@@ -41,7 +41,7 @@ fn signer_chunk_root(geometry: Geometry, signer: &[u8; 20], bytes: &[u8]) -> Nod
     while layer.len() > 1 {
         layer = layer
             .chunks_exact(2)
-            .map(|pair| node(&pair[0], &pair[1]))
+            .map(|pair| ingress_node(&pair[0], &pair[1]))
             .collect();
     }
     layer[0]
@@ -53,7 +53,7 @@ fn rfc_root(mut layer: Vec<NodeHash>) -> NodeHash {
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
             next.push(if pair.len() == 2 {
-                node(&pair[0], &pair[1])
+                ingress_node(&pair[0], &pair[1])
             } else {
                 pair[0]
             });
@@ -126,7 +126,9 @@ fn reference_root(
         chunk_end,
     )
     .unwrap();
-    IngressRoot::from(*node(&range_root, &NodeHash::from(*witness.as_bytes())).as_bytes())
+    IngressRoot::from(
+        *ingress_node(&range_root, &NodeHash::from(*witness.as_bytes())).as_bytes(),
+    )
 }
 
 fn build_root(
@@ -421,7 +423,7 @@ impl OpeningFixture {
             path.extend_from_slice(layer[index ^ 1].as_bytes());
             layer = layer
                 .chunks_exact(2)
-                .map(|pair| node(&pair[0], &pair[1]))
+                .map(|pair| ingress_node(&pair[0], &pair[1]))
                 .collect();
             index >>= 1;
         }
@@ -444,9 +446,9 @@ fn root_for_segment_path(
     {
         let sibling = NodeHash::from(<[u8; HASH_SIZE]>::try_from(sibling).unwrap());
         chunk_root = if node_index & 1 == 0 {
-            node(&chunk_root, &sibling)
+            ingress_node(&chunk_root, &sibling)
         } else {
-            node(&sibling, &chunk_root)
+            ingress_node(&sibling, &chunk_root)
         };
         node_index >>= 1;
     }
@@ -468,7 +470,9 @@ fn root_for_segment_path(
         fixture.chunk_end,
     )
     .unwrap();
-    IngressRoot::from(*node(&rfc_root(leaves), &NodeHash::from(*witness.as_bytes())).as_bytes())
+    IngressRoot::from(
+        *ingress_node(&rfc_root(leaves), &NodeHash::from(*witness.as_bytes())).as_bytes(),
+    )
 }
 
 fn assert_malicious_empty_sibling_rejected(
@@ -1657,7 +1661,7 @@ fn paired_openings_reject_a_self_consistent_wrong_range_size_witness() {
         fixture.chunk_end,
     );
     let forged_root = IngressRoot::from(
-        *node(
+        *ingress_node(
             &rfc_root(ingress_leaves(
                 fixture.geometry,
                 &SIGNER,
@@ -1827,7 +1831,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     let ingress_root = builder.finish().unwrap();
     assert_eq!(
         ingress_root.to_string(),
-        "1c8ac60ef111d973734602f0e65019a317be02b872e8a8b5520a90f7065753f8"
+        "bb2842712a0967b2500cff8a7f5f1470d5d6987054a2b83dcfc5146f04666a0d"
     );
 
     let ingress_path = ingress_range_witness(
@@ -1876,18 +1880,18 @@ fn ingress_hash_vectors() {
         (
             Geometry::TESTING,
             "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74",
-            "fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993",
-            "17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e",
+            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
             "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
-            "8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5",
+            "240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80",
         ),
         (
             Geometry::MAINNET,
             "5404c1d83f34d753d3fcda32da28fa388a2caecfd7578a25c3b9c1aca16d768e",
-            "54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd",
-            "8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd",
+            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
             "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
-            "c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9",
+            "3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1",
         ),
     ];
     for (

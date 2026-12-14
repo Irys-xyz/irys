@@ -123,7 +123,7 @@ The tagged-hash construction is BIP-340:
 tagged_hash(name, msg) = SHA-256(SHA-256(name) ‖ SHA-256(name) ‖ msg)
 ```
 
-`name` is lowercase ASCII with `/`-separated segments that each match `[a-z0-9-]+`. Segment 1 is `irys`. Segment 2 is the owner prefix: `l1` for the node or `bundle` for the Bundle V2 codec. The product follows the owner. The next segment is `v` plus decimal digits. One optional part name can follow the version. Thus, the form is `irys/<owner>/<product>/v<N>[/<part>]`. The node owns `irys/l1/`. The Bundle V2 codec owns `irys/bundle/`. A name is never reused. If any part of a product changes, every part of that product gets a new version. Unchanged products keep their versions.
+Each `SHA-256(name)` hashes only the ASCII bytes of `name`, with no terminator, length, or other prefix. `name` is lowercase ASCII with `/`-separated segments that each match `[a-z0-9-]+`. Segment 1 is `irys`. Segment 2 is the owner prefix: `l1` for the node or `bundle` for the Bundle V2 codec. The product follows the owner. The next segment is `v` plus decimal digits. One optional part name can follow the version. Thus, the form is `irys/<owner>/<product>/v<N>[/<part>]`. The node owns `irys/l1/`. The Bundle V2 codec owns `irys/bundle/`. A name is never reused. If any part of a product changes, every part of that product gets a new version. Unchanged products keep their versions.
 
 This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefix.
 
@@ -137,6 +137,7 @@ This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefi
 | `irys/l1/chunk-key/v1` | `data_commitment ‖ be32(c)` (36 B) | chunk identity key; not part of the tree |
 | `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` (20 to `20 + segment_size` B) | signer-bound segment leaf |
 | `irys/l1/ingress-root/v1/chunk-leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
+| `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node and the final ingress root |
 | `irys/l1/ingress-root/v1/range-witness` | `D ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC) ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_count) ‖ be64(range_size)` (86 B) | signer, commitment, geometry, position, count, and byte-size witness |
 | `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_tree_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ metadata_format` (85 B) | node ledger `tx_root` leaf value |
 | `irys/l1/tx-root/v1/leaf` | `value ‖ be64(end)` (40 B) | node `tx_root` tree leaf (§13) |
@@ -154,6 +155,7 @@ chunk_key(D, c) = tagged_hash("irys/l1/chunk-key/v1", D ‖ be32(c))
 chunk_leaf(c, R) = tagged_hash("irys/l1/data-root/v1/chunk-leaf", be32(c) ‖ R)
 ingress_segment_leaf(S, bytes) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S ‖ bytes)
 ingress_chunk_leaf(c, R) = tagged_hash("irys/l1/ingress-root/v1/chunk-leaf", be32(c) ‖ R)
+ingress_node(l, r) = tagged_hash("irys/l1/ingress-root/v1/node", l ‖ r)
 data_commitment(T, w) = tagged_hash("irys/l1/data-commitment/v1", T ‖ w)
 ingress_range_witness(...) = tagged_hash("irys/l1/ingress-root/v1/range-witness",
     D ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC) ‖ S
@@ -456,16 +458,16 @@ Test geometry, same geometry. The last chunk holds three segments (`s = 3`). The
 
 v2 adds about 11% to hashing a chunk (tx creation) and about 3% to verifying a chunk proof. About 11% is this table's +10.6%. About 3% is this table's +2.70%. Both formats spend almost all their time hashing the chunk bytes once. v2 hashes them as 64 segments of 4 KiB instead of one 256 KiB input.
 
-Rates measured with openssl speed -evp sha256 -bytes N on one core of an Intel i9-13900HK with SHA-NI: 1.82 GB/s on 256 KiB inputs, 1.75 GB/s on 4,097-byte inputs, about 0.15 µs per 65-byte node. 1 GB is 10^9 bytes. The sums use 0.15 µs for every small hash. That rate was measured on a 65-byte node. v1 applies it to each 32-byte hash and each 96-byte hash: a v1 node is four hashes, three of 32 bytes and one of 96 bytes (§9). The 19-byte size witness uses the same rate. That is an assumption of this model.
+Rates measured with openssl speed -evp sha256 -bytes N on one core of an Intel i9-13900HK with SHA-NI: 1.82 GB/s on 256 KiB inputs, 1.75 GB/s on 4,160-byte tagged segment-leaf inputs, about 0.15 µs per 128-byte tagged node input. 1 GB is 10^9 bytes. The sums use 0.15 µs for every small hash. That rate was measured on a node input. v1 applies it to each 32-byte hash and each 96-byte hash: a v1 node is four hashes, three of 32 bytes and one of 96 bytes (§9). The tagged size-witness input is 82 bytes and uses the same rate. That is an assumption of this model.
 
 Each time and each change has three significant figures. A change is the ratio or the difference of the unrounded sums. A v2 proof ends with the size witness, and the verifier hashes that witness (§5). The verify rows include it.
 
 | Operation | v1 | v2 | Change |
 | --- | --- | --- | --- |
-| Hash one chunk (build or verify) | 0.144 ms: one 262,144-byte hash | 0.159 ms: 64 hashes of 4,097 bytes + 63 nodes | +10.6% |
+| Hash one chunk (build or verify) | 0.144 ms: one 262,144-byte hash | 0.159 ms: 64 hashes of 4,160 bytes + 63 nodes | +10.6% |
 | Verify one chunk proof at 5 TiB (depth 25) | 0.159 ms: chunk hash + 25 × 4 small hashes | 0.163 ms: chunk hashes + the chunk leaf + 25 nodes + the size witness | +2.70% |
 | Build the tree of a 1 GiB upload, one core | 0.590 s: 4,096 × the unrounded chunk time | 0.652 s: 4,096 × the unrounded chunk time | +0.0625 s |
-| Verify one segment proof at 5 TiB | — | 7.44 µs: one 4,097-byte leaf + 34 small hashes, the size witness hashed once (§5) | new |
+| Verify one segment proof at 5 TiB | — | 7.44 µs: one 4,160-byte tagged leaf input + 34 small hashes, the size witness hashed once (§5) | new |
 | Builder memory, 1 GiB | every proof up front: 4.98 MB | chunk leaves and nodes: 256 KiB | lower |
 | Builder memory, 5 TiB | every proof up front: 50.9 GB | chunk leaves and nodes: 1.34 GB, proofs on demand | lower |
 
@@ -584,8 +586,8 @@ n        C  data_tree_root                                                    da
 
 | Geometry | `ingress_empty(S, h)` | final signer chunk root | range witness | ingress root |
 | --- | --- | --- | --- | --- |
-| testing (`chunk_size = 32`, SPC 4) | `fe52881fa3cad0d5d5c8acae6785b38dddc31be157d0e6308c8407f444985993` | `17c6ab800d0b8ac29f236f210f54c034987211f368d4b2f8af4270967e7efd3e` | `c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb` | `8818817ff9a3600bca5cb3ca0de36dcf80a9767066f465eb70c026f07dd960b5` |
-| mainnet (`chunk_size = 262144`, SPC 64) | `54161b8c8ea77b54e069e6d8323b127c22935623c3d4060221fec2c20bf039bd` | `8e290b10f5369806fb87d0115431c213ba8c9088202d0cd7fa1a5f92313c8bdd` | `5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd` | `c608a5b76d1a896956c373e35180722f30b1d80f052299686a3a2859b9623ec9` |
+| testing (`chunk_size = 32`, SPC 4) | `c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981` | `6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc` | `c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb` | `240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80` |
+| mainnet (`chunk_size = 262144`, SPC 64) | `91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a` | `c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004` | `5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd` | `3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1` |
 
 For both geometries:
 
@@ -651,7 +653,7 @@ Status: binding. The last chunk is a perfect subtree with empty leaves, and the 
 
 ## 12. Signer-bound ingress tree
 
-This section is normative. An ingress root commits one signer to the exact segment bytes in one non-empty, half-open chunk range. It reuses the geometry, node hash, perfect in-chunk shape, and RFC 9162 chunk-level shape defined above. It does not reuse the v1 offset-note ingress tree.
+This section is normative. An ingress root commits one signer to the exact segment bytes in one non-empty, half-open chunk range. It reuses the geometry, perfect in-chunk shape, and RFC 9162 chunk-level shape defined above, with the ingress node name from §3. It does not reuse the data-tree node name or the v1 offset-note ingress tree.
 
 ### 12.1 Inputs and range witness
 
@@ -694,8 +696,8 @@ Unused trailing positions in a short final chunk use signer-bound empty subtrees
 
 ```
 ingress_empty(S, 0) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S)
-ingress_empty(S, k) = node(ingress_empty(S, k - 1),
-                           ingress_empty(S, k - 1))
+ingress_empty(S, k) = ingress_node(ingress_empty(S, k - 1),
+                                   ingress_empty(S, k - 1))
 ```
 
 An implementation precomputes heights `0..=h` in `h + 1` hashes for one signer. Fold all `SPC = geometry.segments_per_chunk()` positions into the same perfect binary tree used by a data chunk: pair adjacent leaves left to right at every level. Because `SPC` is a power of two, this is also `T` over those positions. It is not a chained left fold. The result is the signer-bound chunk root `R_c^(S)`. Wrap it with the absolute chunk index:
@@ -712,20 +714,20 @@ No rule uses the literal values 64 or 6. It uses `SPC` and `h = geometry.height(
 Combine `L_chunk_start ..= L_(chunk_end-1)` with the RFC 9162 shape from §4: pair left to right and carry an unpaired rightmost node unchanged. Let that result be `range_tree_root`. The final root always appends the range witness:
 
 ```
-ingress_root = node(range_tree_root, ingress_range_witness(...))
+ingress_root = ingress_node(range_tree_root, ingress_range_witness(...))
 ```
 
-A one-chunk range still has this final node. Its `range_tree_root` is its `INGRESS_CHUNK` leaf.
+A one-chunk range still has this final node. Its `range_tree_root` is its `ingress_chunk_leaf`.
 
-`IngressTreeBuilder::new(G, D, n, S, chunk_start, chunk_end)` validates the fixed range before hashing. Each push corresponds to the next absolute chunk index `c`; this is the transaction-relative `TxChunkOffset` used in the `INGRESS_CHUNK` preimage. `push_chunk(bytes)` requires exactly `Geometry::chunk_len(n, c)` bytes, hashes the exact signer-bound segment leaves, and fills only the unused tail with signer-bound empties. `push_signer_chunk_root(root, chunk_len)` requires the same exact length and wraps the supplied signer-bound chunk root with `c`. The latter is the compact-cache path. The builder cannot validate a supplied root: the caller must compute it from chunk bytes that the caller verified against `D`, using the same signer and geometry. A root supplied from any other bytes is invalid input even if `chunk_len` matches.
+`IngressTreeBuilder::new(G, D, n, S, chunk_start, chunk_end)` validates the fixed range before hashing. Each push corresponds to the next absolute chunk index `c`; this is the transaction-relative `TxChunkOffset` used in the `ingress_chunk_leaf` preimage. `push_chunk(bytes)` requires exactly `Geometry::chunk_len(n, c)` bytes, hashes the exact signer-bound segment leaves, and fills only the unused tail with signer-bound empties. `push_signer_chunk_root(root, chunk_len)` requires the same exact length and wraps the supplied signer-bound chunk root with `c`. The latter is the compact-cache path. The builder cannot validate a supplied root: the caller must compute it from chunk bytes that the caller verified against `D`, using the same signer and geometry. A root supplied from any other bytes is invalid input even if `chunk_len` matches.
 
-The builder requires exactly `chunk_end - chunk_start` successful pushes. It keeps a binary-counter frontier of at most one peak per level: a push starts at level 0 and carries `node(old_peak, new_hash)` through occupied levels. Memory is `O(log chunk_count)`. `finish` visits occupied peaks from lowest to highest, which is rightmost to leftmost, and sets `acc = node(left_peak, acc)`. This is the RFC shape for odd and non-power-of-two counts. It appends the range witness only after that fold.
+The builder requires exactly `chunk_end - chunk_start` successful pushes. It keeps a binary-counter frontier of at most one peak per level: a push starts at level 0 and carries `ingress_node(old_peak, new_hash)` through occupied levels. Memory is `O(log chunk_count)`. `finish` visits occupied peaks from lowest to highest, which is rightmost to leftmost, and sets `acc = ingress_node(left_peak, acc)`. This is the RFC shape for odd and non-power-of-two counts. It appends the range witness only after that fold.
 
 ### 12.4 Paired chunk opening
 
 `verify_ingress_chunk` accepts the opened chunk bytes, a normal `data_path`, and an `ingress_path`. It verifies both the anchored data commitment and ingress root. It never verifies an ingress root without also verifying the bytes against `D` with `verify_chunk`.
 
-For absolute chunk index `c`, define `r = c - chunk_start`. The ingress path is the RFC range siblings for `(r, chunk_count)`, leaf to root, followed by the 32-byte `INGRESS_RANGE` witness. Its exact length is:
+For absolute chunk index `c`, define `r = c - chunk_start`. The ingress path is the RFC range siblings for `(r, chunk_count)`, leaf to root, followed by the 32-byte `ingress_range_witness`. Its exact length is:
 
 ```
 32 * (depth(r, chunk_count) + 1)
@@ -737,7 +739,7 @@ The path is non-empty for a one-chunk range and then contains only the witness. 
 2. requires the final ingress hash to equal its own range witness;
 3. hashes the exact bytes into `R_c^(S)` and forms `ingress_chunk_leaf(c, R_c^(S))`;
 4. climbs the range siblings with relative index `r`;
-5. requires `node(range_tree_root, witness) == ingress_root`.
+5. requires `ingress_node(range_tree_root, witness) == ingress_root`.
 
 ### 12.5 Paired segment opening
 
