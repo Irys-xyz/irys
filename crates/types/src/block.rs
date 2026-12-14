@@ -2583,7 +2583,8 @@ mod tests {
         };
 
         json!({
-            "format": "irys-tx-root-noted-v4",
+            "format": "irys-tx-root-noted-v5",
+            "verification_order": ["entry_value", "range_width", "chunk_range"],
             "tx_entry_name": irys_data_tree::TreeDomainTag::TxEntry.name(),
             "tree_domain_names": {
                 "leaf": irys_data_tree::TreeDomainTag::TxRootLeaf.name(),
@@ -2609,8 +2610,8 @@ mod tests {
                 negative("wrong_tx", root.0, &proofs[1].proof, 1, 3, 2, ledger_id, 1, "leaf_mismatch"),
                 negative("wrong_range_width", *wrong_width_tree.root().as_bytes(), &wrong_width_proof, 1, 3, 1, ledger_id, 1, "range_width_mismatch"),
                 negative("wrong_block_chunk_offset", root.0, &proofs[1].proof, 1, 3, 1, ledger_id, 0, "chunk_range_mismatch"),
-                negative("wrong_leaf_index", root.0, &proofs[1].proof, 0, 3, 1, ledger_id, 1, "validation_error"),
-                negative("wrong_leaf_count", root.0, &proofs[1].proof, 1, 2, 1, ledger_id, 1, "validation_error"),
+                negative("wrong_leaf_index", root.0, &proofs[1].proof, 0, 3, 1, ledger_id, 1, "invalid_left_pivot"),
+                negative("wrong_leaf_count", root.0, &proofs[1].proof, 1, 2, 1, ledger_id, 1, "invalid_proof_length"),
             ],
         })
     }
@@ -2660,7 +2661,20 @@ mod tests {
                 TxRootError::LeafMismatch { .. } => "leaf_mismatch",
                 TxRootError::RangeWidthMismatch { .. } => "range_width_mismatch",
                 TxRootError::ChunkRangeMismatch { .. } => "chunk_range_mismatch",
-                TxRootError::Noted(_) => "validation_error",
+                TxRootError::Noted(NotedError::ChunkSizeZero) => "chunk_size_zero",
+                TxRootError::Noted(NotedError::ZeroSizeLeaf { .. }) => "zero_size_leaf",
+                TxRootError::Noted(NotedError::OffsetOverflow { .. }) => "offset_overflow",
+                TxRootError::Noted(NotedError::LeafCountOutOfRange { .. }) => {
+                    "leaf_count_out_of_range"
+                }
+                TxRootError::Noted(NotedError::LeafIndexOutOfRange { .. }) => {
+                    "leaf_index_out_of_range"
+                }
+                TxRootError::Noted(NotedError::InvalidProofLength { .. }) => "invalid_proof_length",
+                TxRootError::Noted(NotedError::InvalidLeafNote) => "invalid_leaf_note",
+                TxRootError::Noted(NotedError::InvalidRightPivot) => "invalid_right_pivot",
+                TxRootError::Noted(NotedError::InvalidLeftPivot) => "invalid_left_pivot",
+                TxRootError::Noted(NotedError::RootMismatch) => "root_mismatch",
                 other => panic!("{name}: unexpected error {other:?}"),
             };
             assert_eq!(actual, case["expected"].as_str().unwrap(), "{name}");

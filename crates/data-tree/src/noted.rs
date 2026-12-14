@@ -295,9 +295,29 @@ impl<D: NotedTreeDomain> NotedTree<D> {
 /// select a different hash domain while keeping those values typed.
 ///
 /// ```compile_fail
-/// use irys_data_tree::{NotedProof, NotedRoot, TxRootDomain, TxRootEntry, verify_noted_path};
+/// use irys_data_tree::{
+///     NotedError, NotedProof, NotedRoot, NotedTreeDomain, TaggedHashDomain,
+///     TxRootDomain, TxRootEntry, verify_noted_path,
+/// };
 ///
 /// enum OtherDomain {}
+/// impl NotedTreeDomain for OtherDomain {
+///     type Entry = TxRootEntry;
+///     fn leaf_value(_: &Self::Entry) -> [u8; 32] { [0; 32] }
+///     fn leaf_size(_: &Self::Entry) -> Result<u64, NotedError> { Ok(1) }
+///     fn leaf_hash_domain() -> &'static TaggedHashDomain {
+///         static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other/leaf/v1");
+///         &DOMAIN
+///     }
+///     fn node_hash_domain() -> &'static TaggedHashDomain {
+///         static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other/node/v1");
+///         &DOMAIN
+///     }
+///     fn count_hash_domain() -> &'static TaggedHashDomain {
+///         static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other/count/v1");
+///         &DOMAIN
+///     }
+/// }
 /// let root: NotedRoot<TxRootDomain> = NotedRoot::from_header([0; 32]);
 /// let proof: NotedProof<TxRootDomain> = NotedProof::from_receipt(Vec::new());
 /// let entry = TxRootEntry {

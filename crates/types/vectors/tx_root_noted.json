@@ -5,7 +5,7 @@
     "paths": [],
     "root_hex": "0000000000000000000000000000000000000000000000000000000000000000"
   },
-  "format": "irys-tx-root-noted-v4",
+  "format": "irys-tx-root-noted-v5",
   "leaf_vectors": [
     {
       "data_size": 3,
@@ -90,7 +90,7 @@
       "block_chunk_offset": 1,
       "entry_index": 1,
       "entry_ledger_id": 1,
-      "expected": "validation_error",
+      "expected": "invalid_left_pivot",
       "leaf_count": 3,
       "leaf_index": 0,
       "name": "wrong_leaf_index",
@@ -101,7 +101,7 @@
       "block_chunk_offset": 1,
       "entry_index": 1,
       "entry_ledger_id": 1,
-      "expected": "validation_error",
+      "expected": "invalid_proof_length",
       "leaf_count": 2,
       "leaf_index": 1,
       "name": "wrong_leaf_count",
@@ -151,5 +151,10 @@
     ],
     "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712"
   },
-  "tx_entry_name": "irys/l1/tx-root/v1/tx-entry"
+  "tx_entry_name": "irys/l1/tx-root/v1/tx-entry",
+  "verification_order": [
+    "entry_value",
+    "range_width",
+    "chunk_range"
+  ]
 }
