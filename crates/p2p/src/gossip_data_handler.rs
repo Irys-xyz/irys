@@ -1001,7 +1001,7 @@ where
         // (`block_header_fields_are_canonical`) and full validation still apply.
         if !block_header.is_signature_and_poa_chunk_valid() {
             warn!(
-                "Node: {}: Block {} has an invalid signature",
+                "Node: {}: Block {} has an invalid signature or PoA chunk",
                 self.gossip_client.mining_address, block_header.block_hash
             );
 
@@ -1017,7 +1017,7 @@ where
 
             self.peer_list.decrease_peer_score_by_peer_id(
                 &source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block signature".into()),
+                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
             );
 
             return Err(GossipError::InvalidData(
@@ -1655,7 +1655,7 @@ where
                 Ok((source_peer_id, header)) => {
                     if !header.is_signature_and_poa_chunk_valid() {
                         warn!(
-                            "Node: {}: Block {} fetched from {} has an invalid signature (attempt {}/{})",
+                            "Node: {}: Block {} fetched from {} has an invalid signature or PoA chunk (attempt {}/{})",
                             self.gossip_client.mining_address,
                             header.block_hash,
                             source_peer_id,
@@ -1666,7 +1666,9 @@ where
                             GossipError::InvalidData(InvalidDataError::InvalidBlockSignature);
                         self.peer_list.decrease_peer_score_by_peer_id(
                             &source_peer_id,
-                            ScoreDecreaseReason::BogusData("Invalid block signature".into()),
+                            ScoreDecreaseReason::BogusData(
+                                "Invalid block signature or PoA chunk".into(),
+                            ),
                         );
                         failed_attempts.push((Some(source_peer_id), error));
                         continue;
@@ -2513,6 +2515,44 @@ mod body_fetch_recovery_tests {
             0x64,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn stored_inauthentic_v2_header_is_not_served() {
+        let (_dir, _peer_list, handler) = test_handler();
+        let honest = signed_v2_header();
+        let mut invalid = honest.clone();
+        invalid.poa.chunk = Some(Base64(vec![0x5A; 32]));
+        assert!(invalid.is_signature_valid(), "the signature stays valid");
+        assert!(!invalid.is_signature_and_poa_chunk_valid());
+
+        let invalid = Arc::new(invalid);
+        let block_hash = invalid.block_hash;
+        handler
+            .block_pool
+            .test_insert_block_into_cache(seal(&invalid), false)
+            .await;
+        assert!(
+            handler
+                .block_pool
+                .get_block_header(&block_hash)
+                .await
+                .expect("read stored header")
+                .is_some(),
+            "the inauthentic header is stored for this serve-side test"
+        );
+
+        let response = handler
+            .resolve_data_request(
+                &GossipDataRequestV2::BlockHeader(block_hash),
+                IrysAddress::repeat_byte(0x66),
+            )
+            .await
+            .expect("resolve stored header");
+        assert!(
+            response.is_none(),
+            "an inauthentic header must not be served"
+        );
     }
 
     #[tokio::test]

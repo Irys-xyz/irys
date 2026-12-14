@@ -2338,8 +2338,20 @@ mod tests {
 
         let mut too_long = header;
         let chunk_limit = usize::try_from(ConsensusConfig::CHUNK_SIZE).unwrap();
-        too_long.poa.chunk = Some(Base64(vec![0; chunk_limit + 1]));
+        let oversized_chunk = vec![0; chunk_limit + 1];
+        too_long.chunk_hash = H256::from(crate::hash_sha256(&oversized_chunk));
+        too_long.poa.chunk = Some(Base64(oversized_chunk));
+        config
+            .irys_signer()
+            .sign_block_header(&mut too_long)
+            .unwrap();
         assert!(too_long.is_signature_valid());
+        assert_eq!(
+            H256::from(crate::hash_sha256(
+                too_long.poa.chunk.as_ref().unwrap().as_ref()
+            )),
+            too_long.chunk_hash
+        );
         assert!(!too_long.is_signature_and_poa_chunk_valid());
     }
 

@@ -2412,8 +2412,8 @@ impl GossipClient {
         let (peer_id, header) = self
             .pull_data_from_peer_with_retry(data_request, None, peer, peer_list, Self::block, false)
             .await?;
-        if let Err(err) = Self::ensure_authentic_block_header(&header)
-            .and_then(|()| Self::ensure_requested_block_header(block_hash, &header))
+        if let Err(err) = Self::ensure_requested_block_header(block_hash, &header)
+            .and_then(|()| Self::ensure_authentic_block_header(&header))
         {
             peer_list.decrease_peer_score_by_peer_id(
                 &peer_id,
@@ -2463,15 +2463,15 @@ impl GossipClient {
         gossip_data: GossipDataV2,
     ) -> Result<Arc<IrysBlockHeader>, PeerNetworkError> {
         let header = Self::block(gossip_data)?;
-        Self::ensure_authentic_block_header(&header)?;
         Self::ensure_requested_block_header(requested_hash, &header)?;
+        Self::ensure_authentic_block_header(&header)?;
         Ok(header)
     }
 
     fn ensure_authentic_block_header(header: &IrysBlockHeader) -> Result<(), PeerNetworkError> {
         if !header.is_signature_and_poa_chunk_valid() {
             return Err(PeerNetworkError::UnexpectedData(
-                "Invalid block signature".into(),
+                "Invalid block signature or PoA chunk".into(),
             ));
         }
         Ok(())
@@ -6930,12 +6930,44 @@ mod tests {
     mod requested_block_header_tests {
         use super::*;
         use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+        use irys_types::{Base64, PeerScore, hash_sha256};
 
         fn header_with_hash(byte: u8) -> Arc<IrysBlockHeader> {
             let mut header = new_mock_signed_header();
             header.height = u64::from(byte);
             header.test_sign();
             Arc::new(header)
+        }
+
+        fn signed_v2_header() -> Arc<IrysBlockHeader> {
+            let header = new_mock_signed_header();
+            let mut header = match header {
+                IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+                IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
+            };
+            let chunk = vec![0xA5; 32];
+            header.chunk_hash = H256::from(hash_sha256(&chunk));
+            header.poa.chunk = Some(Base64(chunk));
+            header.test_sign();
+            Arc::new(header)
+        }
+
+        fn changed_chunk(header: &IrysBlockHeader) -> Arc<IrysBlockHeader> {
+            let mut changed = header.clone();
+            changed.poa.chunk = Some(Base64(vec![0x5A; 32]));
+            assert!(changed.is_signature_valid(), "the signature stays valid");
+            assert!(!changed.is_signature_and_poa_chunk_valid());
+            Arc::new(changed)
+        }
+
+        fn test_client() -> GossipClient {
+            GossipClient::new(
+                Duration::from_secs(5),
+                IrysAddress::from([1_u8; 20]),
+                IrysPeerId::from([2_u8; 20]),
+                tokio::runtime::Handle::current(),
+                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+            )
         }
 
         #[test]
@@ -6979,7 +7011,6 @@ mod tests {
         #[tokio::test]
         async fn single_peer_pull_of_other_header_lowers_the_peer_score() {
             use crate::tests::util::{FakeGossipServer, peer_list_item};
-            use irys_types::PeerScore;
 
             let server = FakeGossipServer::new();
             let requested = header_with_hash(1);
@@ -6989,13 +7020,7 @@ mod tests {
             let peer = peer_list_item(0x71, server.spawn(), true, PeerScore::INITIAL);
             let peer_list = PeerList::test_mock().expect("peer list");
             peer_list.add_or_update_peer(peer.clone(), true);
-            let client = GossipClient::new(
-                Duration::from_secs(5),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([2_u8; 20]),
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-            );
+            let client = test_client();
 
             let result = client
                 .pull_block_header_from_peer(
@@ -7017,6 +7042,97 @@ mod tests {
                     .get()
                     < PeerScore::INITIAL,
                 "a peer that sends another header is scored down"
+            );
+        }
+
+        #[tokio::test]
+        async fn single_peer_pull_rejects_a_changed_v2_poa_chunk() {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let honest = signed_v2_header();
+            let changed = changed_chunk(&honest);
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
+            });
+            let peer = peer_list_item(0x72, server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_block_header_from_peer(
+                    honest.block_hash,
+                    &(peer.peer_id, peer.clone()),
+                    &peer_list,
+                )
+                .await;
+
+            let err = result.expect_err("the changed PoA chunk must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("Invalid block signature or PoA chunk"),
+                "{err}"
+            );
+            assert!(
+                peer_list
+                    .get_peer(&peer.peer_id)
+                    .expect("peer in the list")
+                    .reputation_score
+                    .get()
+                    < PeerScore::INITIAL,
+                "the peer that changed the chunk is scored down"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn network_pull_uses_an_honest_v2_header_after_a_changed_chunk() {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let honest = signed_v2_header();
+            let changed = changed_chunk(&honest);
+
+            let bad_server = FakeGossipServer::new();
+            bad_server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&changed))))
+            });
+            let bad_peer = peer_list_item(0x73, bad_server.spawn(), true, PeerScore::INITIAL);
+
+            let served = Arc::clone(&honest);
+            let honest_server = FakeGossipServer::new();
+            honest_server.set_on_pull_data_request(move |_| {
+                std::thread::sleep(Duration::from_millis(100));
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            });
+            let honest_peer = peer_list_item(0x74, honest_server.spawn(), true, PeerScore::INITIAL);
+
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(bad_peer.clone(), true);
+            peer_list.add_or_update_peer(honest_peer.clone(), true);
+
+            let (source, pulled) = test_client()
+                .pull_block_header_from_network(honest.block_hash, false, &peer_list)
+                .await
+                .expect("the honest peer supplies the requested header");
+
+            assert_eq!(source, honest_peer.peer_id);
+            assert_eq!(pulled, honest);
+            assert!(
+                peer_list
+                    .get_peer(&bad_peer.peer_id)
+                    .expect("bad peer in the list")
+                    .reputation_score
+                    .get()
+                    < PeerScore::INITIAL,
+                "only the peer that changed the chunk is penalised"
+            );
+            assert!(
+                peer_list
+                    .get_peer(&honest_peer.peer_id)
+                    .expect("honest peer in the list")
+                    .reputation_score
+                    .get()
+                    >= PeerScore::INITIAL,
+                "the honest peer is not penalised"
             );
         }
     }

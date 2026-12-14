@@ -763,7 +763,7 @@ impl IrysNode {
         // Validate the fetched genesis block
         if !genesis_block.is_signature_and_poa_chunk_valid() {
             panic!(
-                "FATAL: Invalid genesis block signature from trusted peer. Block hash: {} miner: {}",
+                "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
             );
         }
