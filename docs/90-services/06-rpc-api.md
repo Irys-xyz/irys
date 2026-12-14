@@ -182,14 +182,12 @@ A packed response includes `packingIterations`. Receivers do not check this
 value yet. Variable packing difficulty will add this check. Until then,
 receivers unpack with the local consensus value.
 
-## Transaction receipt: `GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}&length={n}`
+## Transaction receipt: `GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}`
 
 This public route returns a transaction inclusion receipt. `ledger` is
 required. Use `submit` for the first inclusion block. Use `publish` for the
-promotion block. `length` is optional. It is the minimum number of data bytes
-to prove from offset 0. Its default is the transaction `prefixSize`. Receipts
-are available only for the Submit and Publish ledgers. Term-ledger receipts are
-not supported.
+promotion block. Receipts are available only for the Submit and Publish
+ledgers. Term-ledger receipts are not supported.
 
 The receipt can be verified against a signed block header or against a trusted
 block-index anchor. A version 1 header must contain its signed PoA chunk. A
@@ -197,21 +195,13 @@ version 2 header can have `poa.chunk` set to `null`. The version 2 signing
 preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
 validation binds the chunk bytes to this hash.
 
-`length` must be at least `prefixSize` and at most `dataSize`. It must not be
-larger than 16,777,216 bytes. This is 64 protocol chunks and matches the
-internal chunk-span limit. A segment range proof covers complete 4 KiB
-segments. Thus, the response can contain more bytes than `length`. The excess
-is less than one segment, unless the data ends first.
-
 The response fields are:
 
 - `blockHash`, `txId`, and `dataRoot`: Base58 strings.
 - `ledgerId`, `leafIndex`, `leafCount`, and `metadataFormat`: JSON numbers.
   The leaf fields are in the `u32` range.
-- `dataSize`, `prefixSize`, `blockChunkOffset`, and `previousTotalChunks`:
-  Decimal JSON strings.
-- `txPath`, `bytes`, and `rangeProof`: Base64url, unpadded (no `=`), strings.
-  `bytes` and `rangeProof` can be absent as described below.
+- `dataSize` and `prefixSize`: Decimal JSON strings.
+- `txPath`: A Base64url, unpadded (no `=`), string.
 
 Example:
 
@@ -226,28 +216,25 @@ Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
-  "blockChunkOffset": "0",
-  "previousTotalChunks": "412",
-  "txPath": "base64url-noted-proof",
-  "bytes": "base64url-covered-bytes",
-  "rangeProof": "base64url-range-proof"
+  "txPath": "base64url-noted-proof"
 }
 ```
 
-The receipt's position, count, and `previousTotalChunks` are claims. The
-header path checks the position and count against the signed transaction list
-and gets the previous total independently. The anchor path checks them against
-the trusted transaction root and ledger totals. The full trust rules are in
+The header path checks the position and count against the signed transaction
+list and takes the previous ledger total from a trusted chain index. The anchor
+path takes the root and both ledger totals from a trusted block index. In both
+paths, the proved block chunk range comes from the `txPath` notes. It does not
+come from a receipt field. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
-When `length` and `prefixSize` are 0, `bytes` and `rangeProof` are absent.
+A receipt proves inclusion only. To prove data content, fetch the chunks in a
+separate read and check them against `dataRoot` with their data paths.
 
 - `200`: The receipt was built and verified.
-- `400`: The ledger is invalid, the requested length is below `prefixSize` or
-  above `dataSize`, or the requested length exceeds the route limit.
+- `400`: The ledger is invalid.
 - `404`: The transaction is unknown, is not in the requested ledger, its
-  canonical inclusion block is unavailable, or this node does not store a
-  required chunk.
+  canonical inclusion block is unavailable, or a required transaction header
+  is unavailable.
 - `500`: The chain does not use mainnet receipt geometry, receipt construction
   or self-verification fails, or another internal error occurs.
 

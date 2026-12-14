@@ -48,12 +48,10 @@ The data tree already commits to these bytes. The node did not check
 `prefix_hash` against the data. Thus, this field was a second commitment from
 the signer, and it could disagree with the data permanently.
 
-The tx entry binds `data_tree_root`, `data_size`, and
-`prefix_size`. A receipt can prove the prefix bytes with one segment range
-proof. The proof starts at offset 0 and uses the data commitment. The verifier
-only needs the receipt, the signed block header, and the previous block's
-ledger total from a trusted index. It does not need a transaction header
-lookup, a transaction signature check, or a second prefix commitment.
+The tx entry binds `data_tree_root`, `data_size`, and `prefix_size`. A
+transaction receipt proves this entry's inclusion. It does not prove the data
+content. A reader can fetch chunks separately and check them against the data
+tree with their data paths.
 
 The node does not use a fork switch for this change, for the same reason as
 the leaf format: no existing block includes a data transaction. The node
@@ -183,20 +181,7 @@ The receipt has these fields:
 - `dataSize`: The raw data size as a decimal JSON string.
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
-- `blockChunkOffset`: The transaction's first chunk in the block ledger entry,
-  as a decimal JSON string.
-- `previousTotalChunks`: The ledger `total_chunks` immediately before this
-  block, as a decimal JSON string.
 - `txPath`: The base64url, unpadded (no `=`), noted-tree proof.
-- `bytes`: The optional base64url, unpadded (no `=`), bytes from data offset 0.
-- `rangeProof`: The optional base64url, unpadded (no `=`), segment range proof
-  for `bytes`.
-
-`bytes` and `rangeProof` are both present or both absent. They are absent when
-the requested length and `prefixSize` are both 0. The proof format proves
-complete segments. Thus, the covered byte count can be larger than the
-requested minimum. It is smaller than the requested minimum plus one segment.
-The last data segment can be short.
 
 The header verifier does these steps in this order:
 
@@ -206,30 +191,19 @@ The header verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
-3. Require `previousTotalChunks` to equal the previous block's ledger
-   `total_chunks` from a trusted block index or another trusted chain anchor.
-4. Call `verify_tx_root_proof` with the receipt fields, protocol chunk size,
-   and `blockChunkOffset`. It opens the path with the trusted position and
-   count, checks the transaction-entry value, checks that the width is
-   `ceil(dataSize / chunk_size)`, and then checks the complete range against
-   `blockChunkOffset`. Keep the proved block chunk range.
-   The absolute ledger chunk offset is
-   `previousTotalChunks + blockChunkOffset`, with checked addition. Require the
-   proved absolute range to end at or before the current header's signed ledger
-   `total_chunks`. If this is the last leaf, require the proved absolute range
-   to end exactly at that signed `total_chunks` value.
-5. Require `bytes` and `rangeProof` to be both present or both absent. Reject
-   one without the other as `IncompleteDataProof`. If `prefixSize > 0`, reject
-   absent proof bytes as `MissingPrefixBytes`. If the pair is present, compute
-   `data_commitment(Geometry::MAINNET, dataRoot, dataSize)`. Mainnet and testnet
-   use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
-   `verify_segment_range` with `first_segment = 0`. Require the covered byte
-   count to be at least `prefixSize`.
+3. Open `txPath` with the trusted root, position, and count. Require the opened
+   entry to equal the entry rebuilt from the receipt fields. Require the path's
+   noted range width to equal `ceil(dataSize / chunk_size)`. The block chunk
+   range comes from these path notes. It does not come from a receipt field.
+4. Add the trusted previous ledger total to both range bounds with checked
+   addition. Require the absolute end to be at or before the current header's
+   signed ledger `total_chunks`. If this is the last leaf, require the absolute
+   end to equal that signed `total_chunks` value.
 
 The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
 `tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
 from the caller's trusted block index. It checks that the block hash, ledger
-ID, and previous total match the receipt. It then runs steps 3 through 5 with
+ID match the receipt. It then runs steps 3 and 4 with
 the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
 It requires `leafIndex < leafCount`; both values are in the `u32` range.
 
@@ -246,15 +220,11 @@ and rejects a repeated ID. This rule gives each transaction a unique position
 and makes both verification paths return the same result.
 
 The result contains all bound transaction-entry fields, the proved block chunk
-range, the absolute ledger chunk offset, the prefix bytes, and all covered
-bytes.
+range, and the absolute ledger chunk offset.
 
 The node builds `txPath` again from the transaction headers in the selected
-block ledger. It checks the new root against the signed block header. For the
-data proof, it reads the unpacked covered chunks from storage modules or the
-chunk cache. It uses each stored chunk proof. The
-`segment_range_proof_from_chunk_proofs` helper selects the outside siblings
-from the first and last chunk proofs. It builds the in-chunk boundary hashes
-from the first and last chunk bytes. The helper output is byte-for-byte equal
-to `DataTree::segment_range_proof`. The node returns `404` if a required chunk
-is not stored.
+block ledger and encodes only the requested leaf's path. It checks the new root
+against the signed block header. It does not read or unpack data chunks.
+
+A receipt proves inclusion only. To prove data content, fetch the chunks in a
+separate read and check each chunk against `dataRoot` with its data path.
