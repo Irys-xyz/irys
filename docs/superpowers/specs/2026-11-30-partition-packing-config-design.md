@@ -1,6 +1,6 @@
 # Per-partition packing configuration
 
-Status: approved approach, design under review.
+Status: implemented. Decisions are recorded in `docs/adr/0002-per-partition-packing.md`.
 
 ## Intent
 
@@ -69,7 +69,7 @@ unpack it.
 
 ### Types (`irys-types`)
 
-Names marked *(new name)* need owner approval.
+Names marked *(new name)* are implemented.
 
 ```rust
 /// A partition's packing algorithm and its difficulty. Each format names its own
@@ -201,7 +201,7 @@ Chunk exchange stops a peer from forcing that cost with configurations the chain
 - One chain test: Fission activates with a different iteration count; a new pledge after E mines
   and its blocks validate on a second node; a pre-E partition keeps mining at the old value.
 
-## Left to the builder
+## Implementation decisions
 
 - Exact function signatures for passing `PartitionPacking` through the packing crates.
 - The RLP impact of the new field (`PartitionAssignment` derives `RlpEncodable` with

@@ -440,8 +440,11 @@ default), not a submodule `db/`. The ledger offset is
 `slot * chunks_per_partition + partition offset`. `ledger` and `slot`
 are the fields in `<submodule>/packing_params.toml`.
 That file also records `entropy_packing_iterations` and `chunk_size`.
-A file that omits them is filled from the current consensus when the
-node opens the module, then written back.
+A missing iteration count is filled from the current consensus and written
+back only on a parked open (no assignment). An assigned open refuses a file
+with no iteration count. A missing chunk size is filled from the current
+consensus and written back, also on an assigned open when the rest of the
+file matches.
 `chunk-size` comes from the chain config. `chunks-per-partition` is the
 active slot width: the consensus `num_chunks_in_partition`, or the
 `partition_chunks` of `[hardforks.fission]` once that resize is active.

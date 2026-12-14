@@ -1298,11 +1298,14 @@ pub struct PackingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_height: Option<u64>,
     /// Iterations this module was packed with. Absent on a file written
-    /// before the field existed. Open fills it from the current consensus
-    /// and writes the file back.
+    /// before the field existed. A parked open (no assignment) fills it from
+    /// the current consensus and writes the file back. An assigned open
+    /// refuses a file with no iteration count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entropy_packing_iterations: Option<u32>,
-    /// Chunk size this module was packed with. Same backfill as iterations.
+    /// Chunk size this module was packed with. Open fills a missing value
+    /// from the current consensus and writes the file back, also with an
+    /// assignment when the rest of the file matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u64>,
 }
@@ -1580,7 +1583,9 @@ fn validate_existing_packing_params(
     let recorded = packing_record_from_params(&filled, config.consensus.chain_id)?;
     // An installed assignment's bytes are valid only for its packing. A
     // parked module has no assignment: the file's own count is the record.
-    // `packing_record_from_params` already refused a file with no count.
+    // `backfill_recorded_packing` filled a missing count in memory above.
+    // An assigned open refuses that file later in `StorageModule::new`,
+    // at `params.records(&pa)`.
     let iterations = assignment.map_or(recorded.iterations, |assignment| {
         assignment.packing.iterations()
     });
