@@ -1,0 +1,2 @@
+# Test vectors are written by generators; collapse them in review diffs.
+crates/*/vectors/*.json linguist-generated=true
