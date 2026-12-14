@@ -3404,7 +3404,10 @@ mod tests {
     fn data_tree_with_proofs(data: &[u8]) -> eyre::Result<(H256, Vec<Vec<u8>>)> {
         let tree = irys_data_tree::DataTree::from_bytes(irys_data_tree::Geometry::TESTING, data)?;
         let proofs = (0..tree.chunk_count())
-            .map(|chunk_index| tree.chunk_proof(chunk_index))
+            .map(|chunk_index| {
+                tree.chunk_proof(chunk_index)
+                    .map(irys_data_tree::DataPath::into_bytes)
+            })
             .collect::<Result<_, _>>()?;
         Ok((H256(*tree.data_tree_root().as_bytes()), proofs))
     }

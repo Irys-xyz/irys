@@ -40,6 +40,27 @@ async fn wait_for_ledger_block(
     .await?
 }
 
+async fn parent_ledger_total(
+    client: &IrysApiClient,
+    node: &IrysNodeTest<IrysNodeCtx>,
+    header: &irys_types::IrysBlockHeader,
+    ledger: DataLedger,
+) -> eyre::Result<u64> {
+    if header.height == 0 {
+        return Ok(0);
+    }
+    let parent = client
+        .get_block_by_hash(node.get_peer_addr(), header.previous_block_hash, true)
+        .await?
+        .ok_or_else(|| eyre::eyre!("peer has no receipt parent block header"))?
+        .irys;
+    Ok(parent
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .map_or(0, |entry| entry.total_chunks))
+}
+
 #[test_log::test(tokio::test)]
 async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     initialize_tracing();
@@ -118,14 +139,18 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("peer has no Publish block header"))?
         .irys;
 
-    let submit_verified = verify_tx_receipt(&submit, &submit_header, submit.previous_total_chunks)?;
-    let publish_verified =
-        verify_tx_receipt(&publish, &publish_header, publish.previous_total_chunks)?;
-    let extended_verified = verify_tx_receipt(
-        &across_chunk,
-        &submit_header,
-        across_chunk.previous_total_chunks,
-    )?;
+    let submit_previous_total =
+        parent_ledger_total(&client, &peer, &submit_header, DataLedger::Submit).await?;
+    let publish_previous_total =
+        parent_ledger_total(&client, &peer, &publish_header, DataLedger::Publish).await?;
+    assert_eq!(submit.previous_total_chunks, submit_previous_total);
+    assert_eq!(publish.previous_total_chunks, publish_previous_total);
+    assert_eq!(across_chunk.previous_total_chunks, submit_previous_total);
+
+    let submit_verified = verify_tx_receipt(&submit, &submit_header, submit_previous_total)?;
+    let publish_verified = verify_tx_receipt(&publish, &publish_header, publish_previous_total)?;
+    let extended_verified =
+        verify_tx_receipt(&across_chunk, &submit_header, submit_previous_total)?;
     assert_eq!(submit_verified.prefix_bytes, data[..32]);
     assert_eq!(publish_verified.prefix_bytes, data[..32]);
     assert_eq!(
@@ -141,7 +166,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     let mut tampered = submit.clone();
     tampered.bytes.as_mut().expect("receipt bytes").0[0] ^= 1;
     assert!(matches!(
-        verify_tx_receipt(&tampered, &submit_header, tampered.previous_total_chunks),
+        verify_tx_receipt(&tampered, &submit_header, submit_previous_total),
         Err(TxReceiptError::InvalidDataProof(_))
     ));
 

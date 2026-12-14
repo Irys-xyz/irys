@@ -2,13 +2,13 @@
 //! vector inputs; the hex strings are the expected digests.
 
 use super::{assert_hex, concat_hex, empty_at_height, pattern};
+use super::{verify_chunk, verify_segment};
 use crate::MAX_SUBTREE_HEIGHT;
 use crate::SubtreeHeight;
 use crate::geometry::Geometry;
 use crate::hash::{self, leaf, size_witness};
 use crate::types::DataTreeRoot;
 use crate::types::HASH_SIZE;
-use crate::verify::{verify_chunk, verify_segment};
 use crate::{DataTree, chunk_leaf, chunk_root};
 use sha2::{Digest as _, Sha256};
 

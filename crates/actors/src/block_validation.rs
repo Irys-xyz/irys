@@ -46,7 +46,7 @@ use irys_types::{BlockTransactions, UnixTimestampMs};
 use irys_types::{
     BoundedFee, CommitmentTransaction, Config, ConsensusConfig, DataLedger, DataTransactionHeader,
     DataTransactionLedger, H256, IrysAddress, IrysBlockHeader, PoaData, SealedBlock,
-    SendTraced as _, SystemLedger, TxChunkOffset, U256, UnixTimestamp,
+    SendTraced as _, SystemLedger, TxChunkOffset, U256, UnixTimestamp, checked_tx_chunk_count,
     consensus_context::EpochConsensusContext,
     data_tree::verify_data_chunk,
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
@@ -459,10 +459,9 @@ pub enum PreValidationError {
         recomputed: u64,
     },
 
-    /// The PoA tx_path leaf does not equal the value of the recall chunk's owning
-    /// transaction in its inclusion ledger.
-    #[error("PoA tx_path leaf mismatch: expected leaf {expected}, got {got}")]
-    PoaTxRootLeafMismatch { expected: H256, got: H256 },
+    /// The value opened by the PoA tx path does not equal the recall chunk's tx entry.
+    #[error("PoA tx entry mismatch: expected {expected}, got {got}")]
+    PoaTxEntryMismatch { expected: H256, got: H256 },
 
     /// A data transaction with `data_size == 0` was included in a ledger. A zero-size
     /// tx stores no data and would inject a zero-width leaf into the ledger `tx_root`
@@ -727,7 +726,7 @@ impl PreValidationError {
             | Self::TooManyPublishTxs { .. }
             | Self::TxRootMismatch { .. }
             | Self::TotalChunksMismatch { .. }
-            | Self::PoaTxRootLeafMismatch { .. }
+            | Self::PoaTxEntryMismatch { .. }
             | Self::ZeroSizeDataTx { .. }
             | Self::PrefixSizeExceedsDataSize { .. }
             | Self::DataTxChainIdMismatch { .. }
@@ -853,7 +852,7 @@ impl PreValidationError {
             Self::DataLedgersNotEmptyWhilePendingResize { .. } => {
                 "data_ledgers_not_empty_while_pending_resize"
             }
-            Self::PoaTxRootLeafMismatch { .. } => "poa_tx_root_leaf_mismatch",
+            Self::PoaTxEntryMismatch { .. } => "poa_tx_entry_mismatch",
             Self::ZeroSizeDataTx { .. } => "zero_size_data_tx",
             Self::PrefixSizeExceedsDataSize { .. } => "prefix_size_exceeds_data_size",
             Self::DataTxChainIdMismatch { .. } => "data_tx_chain_id_mismatch",
@@ -4877,9 +4876,8 @@ struct ChunkLayoutPoaTx {
     leaf_count: usize,
     /// Start of this transaction in the block's chunk layout.
     block_chunk_start: u64,
-    /// Byte offset of the recall chunk within this tx's raw data. A multiple of
-    /// `chunk_size`, and always strictly less than `data_size`.
-    tx_chunk_offset: u128,
+    /// Chunk offset of the recall chunk within this transaction.
+    tx_chunk_index: u128,
 }
 
 /// Select the tx that owns `block_chunk_offset` in the block-index layout.
@@ -4902,7 +4900,14 @@ fn select_poa_tx_by_chunk_layout(
         owning_block_hash,
         ledger,
         |header, leaf_count| {
-            let chunk_count = u128::from(header.data_size.div_ceil(chunk_size));
+            let chunk_count = match checked_tx_chunk_count(header.data_size, chunk_size) {
+                Ok(chunk_count) => u128::from(chunk_count),
+                Err(error) => {
+                    return ControlFlow::Break(Err(PreValidationError::MerkleProofInvalid(
+                        error.to_string(),
+                    )));
+                }
+            };
             let chunk_end = chunk_start + chunk_count;
             if (chunk_start..chunk_end).contains(&block_chunk_offset) {
                 let Ok(block_chunk_start) = u64::try_from(chunk_start) else {
@@ -4915,7 +4920,7 @@ fn select_poa_tx_by_chunk_layout(
                     leaf_index,
                     leaf_count,
                     block_chunk_start,
-                    tx_chunk_offset: (block_chunk_offset - chunk_start) * u128::from(chunk_size),
+                    tx_chunk_index: block_chunk_offset - chunk_start,
                 }));
             }
             chunk_start = chunk_end;
@@ -4939,23 +4944,26 @@ fn validate_poa_tx_path(
     owning_tx: &DataTransactionHeader,
     chunk_size: u64,
 ) -> Result<(), PreValidationError> {
+    let tx_root =
+        irys_types::data_tree::NotedRoot::<irys_types::data_tree::TxRootDomain>::from_header(
+            tx_root.0,
+        );
+    let tx_path =
+        irys_types::data_tree::NotedProof::<irys_types::data_tree::TxRootDomain>::from_block(
+            tx_path.to_vec(),
+        );
+    let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, chunk_size);
     irys_types::verify_tx_root_proof(
-        tx_root,
+        &tx_root,
         leaf_index,
         leaf_count,
-        tx_path,
-        ledger_id,
-        owning_tx.id,
-        owning_tx.data_tree_root,
-        owning_tx.data_size,
-        owning_tx.prefix_size,
-        owning_tx.metadata_format,
-        chunk_size,
+        &tx_path,
+        &tx_entry,
         block_chunk_start,
     )
     .map_err(|error| match error {
         irys_types::TxRootError::LeafMismatch { expected, actual } => {
-            PreValidationError::PoaTxRootLeafMismatch {
+            PreValidationError::PoaTxEntryMismatch {
                 expected,
                 got: actual,
             }
@@ -5420,7 +5428,7 @@ pub fn poa_is_valid(
             config.chunk_size,
         )?;
         let owning_tx = hit.tx;
-        let tx_chunk_offset = hit.tx_chunk_offset;
+        let tx_chunk_index = hit.tx_chunk_index;
 
         // The tx author builds the data tree, and PoA is the only check of its
         // shape for a tx without ingress proofs. The data path must open
@@ -5430,8 +5438,7 @@ pub fn poa_is_valid(
         fn out_of_chunk<E>(_: E) -> PreValidationError {
             PreValidationError::PoAChunkOffsetOutOfDataChunksBounds
         }
-        let chunk_index =
-            u32::try_from(tx_chunk_offset / u128::from(config.chunk_size)).map_err(out_of_chunk)?;
+        let chunk_index = u32::try_from(tx_chunk_index).map_err(out_of_chunk)?;
         let chunk_length = data_tree_geometry
             .chunk_len(owning_tx.data_size, chunk_index)
             .map_err(out_of_chunk)?;
@@ -11470,7 +11477,7 @@ mod tests {
         let data: Vec<u8> = (0..chunk_len * 3).map(|byte| byte as u8).collect();
         let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).unwrap();
         let proofs: Vec<Vec<u8>> = (0..2)
-            .map(|chunk_index| tree.chunk_proof(chunk_index).unwrap())
+            .map(|chunk_index| tree.chunk_proof(chunk_index).unwrap().into_bytes())
             .collect();
         let built = index_authored_data_tree(
             &mut context,
@@ -11630,8 +11637,8 @@ mod tests {
     }
 
     /// Two 1-byte txs put the next tx's chunk at ledger offset 2, while its
-    /// tx_root leaf starts at byte 2. Every chunk validates. (The old byte
-    /// lookup landed inside a different tx's leaf here, not past the tree's
+    /// tx entry starts at chunk 2. Every chunk validates. (The old byte
+    /// lookup landed inside a different tx's tree leaf here, not past the tree's
     /// end as in the 40/40 layout.) A proof whose tx_path and data_path belong
     /// to a different tx than the chunk layout is rejected.
     #[tokio::test]
@@ -11718,7 +11725,7 @@ mod tests {
                 &headers[1],
                 chunk_size,
             ),
-            Err(PreValidationError::PoaTxRootLeafMismatch { .. })
+            Err(PreValidationError::PoaTxEntryMismatch { .. })
         ));
         assert!(matches!(
             validate_poa_tx_path(
@@ -11731,7 +11738,7 @@ mod tests {
                 &headers[2],
                 chunk_size,
             ),
-            Err(PreValidationError::PoaTxRootLeafMismatch { .. })
+            Err(PreValidationError::PoaTxEntryMismatch { .. })
         ));
 
         let mut wrong_size = headers[1].clone();
@@ -11747,7 +11754,7 @@ mod tests {
                 &wrong_size,
                 chunk_size,
             ),
-            Err(PreValidationError::PoaTxRootLeafMismatch { .. })
+            Err(PreValidationError::PoaTxEntryMismatch { .. })
         ));
         assert!(matches!(
             validate_poa_tx_path(

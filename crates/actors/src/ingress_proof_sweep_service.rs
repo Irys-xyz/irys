@@ -2329,7 +2329,7 @@ mod tests {
                 module.write_data_chunk(&UnpackedChunk {
                     data_tree_root,
                     data_size,
-                    data_path: Base64(data_paths[id].clone()),
+                    data_path: Base64(data_paths[id].clone().into_bytes()),
                     bytes: Base64(chunks[id].clone()),
                     tx_offset: TxChunkOffset::from(u32::try_from(id)?),
                 })?;

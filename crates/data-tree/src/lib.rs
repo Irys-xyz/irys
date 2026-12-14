@@ -28,23 +28,25 @@ mod range;
 pub use builder::{DataTree, DataTreeBuilder};
 pub use chunk::chunk_root;
 pub use error::{
-    BuildError, ChunkLengthError, GeometryError, NotedError, ProofError, SizeError, VerifyError,
+    BuildError, ChunkLengthError, GeometryError, NotedError, NotedVerifyError, ProofError,
+    SizeError, VerifyError,
 };
 pub use geometry::{
     Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK, MAX_SUBTREE_HEIGHT, SubtreeHeight,
 };
 pub use hash::{
-    NotedTreeDomain, TX_ROOT_LEAF_TAG, TaggedHashDomain, TreeDomainTag, TxRootDomain, chunk_key,
-    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_range_witness,
-    ingress_node, ingress_segment_leaf, leaf, node, size_witness, tx_root_leaf_hash,
+    NotedTreeDomain, TaggedHashDomain, TreeDomainTag, TxRootDomain, TxRootEntry,
+    checked_tx_chunk_count, chunk_key, chunk_leaf, data_commitment, empty, ingress_chunk_leaf,
+    ingress_empty, ingress_node, ingress_range_witness, ingress_segment_leaf, leaf, node,
+    size_witness, tx_entry_hash,
 };
 pub use ingress::IngressTreeBuilder;
-pub use noted::{NotedPath, NotedTree, validate_noted_path};
+pub use noted::{NotedPath, NotedProof, NotedRoot, NotedTree, verify_noted_path};
 pub use range::segment_range_proof_from_chunk_proofs;
 pub use shape::depth;
 pub use types::{
-    ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, IngressRoot, NodeHash,
-    SizeWitness,
+    ChunkKey, DataCommitment, DataPath, DataTreeRoot, HASH_SIZE, IngressPath, IngressRangeWitness,
+    IngressRoot, NodeHash, SizeWitness,
 };
 pub use verify::{
     verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,

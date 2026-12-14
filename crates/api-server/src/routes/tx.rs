@@ -11,6 +11,7 @@ use irys_actors::ingress_status::{
 };
 use irys_actors::{
     block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel},
+    block_tree_service,
     mempool_service::{MempoolServiceMessage, TxIngressError},
 };
 use irys_database::{canonical_header_at_height, database, db::IrysDatabaseExt as _};
@@ -18,8 +19,9 @@ use irys_domain::EpochSnapshot;
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTransactionLedger,
     DataTreeRoot, H256, IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt,
-    UnixTimestamp, data_tree::segment_range_proof_from_chunk_proofs, option_u64_stringify,
-    u64_stringify,
+    UnixTimestamp,
+    data_tree::{DataPath, segment_range_proof_from_chunk_proofs},
+    option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -141,13 +143,21 @@ async fn build_tx_receipt(
     let previous_total_chunks = if height == 0 {
         0
     } else {
-        let previous =
-            canonical_block_at_height(state, height - 1)?.ok_or_else(|| ApiError::Internal {
-                err: format!(
-                    "canonical parent block at height {} is not available",
-                    height - 1
-                ),
-            })?;
+        let previous = block_tree_service::get_block_header(
+            &state.block_tree,
+            &state.db,
+            block.previous_block_hash,
+            false,
+        )
+        .map_err(|error| ApiError::Internal {
+            err: format!("cannot load receipt parent by hash: {error:#}"),
+        })?
+        .ok_or_else(|| ApiError::Internal {
+            err: format!(
+                "parent block {} is not available",
+                block.previous_block_hash
+            ),
+        })?;
         previous
             .data_ledgers
             .iter()
@@ -219,9 +229,9 @@ async fn build_tx_receipt(
             0,
             segment_count,
             first.bytes.as_ref(),
-            first.data_path.as_ref(),
+            &DataPath::from_bytes(first.data_path.as_ref().to_vec()),
             last.bytes.as_ref(),
-            last.data_path.as_ref(),
+            &DataPath::from_bytes(last.data_path.as_ref().to_vec()),
         )
         .map_err(|error| ApiError::Internal {
             err: format!("stored chunks cannot build a receipt proof: {error}"),
@@ -234,7 +244,7 @@ async fn build_tx_receipt(
             covered.extend_from_slice(chunk.bytes.as_ref());
         }
         covered.truncate(covered_length);
-        (Some(Base64(covered)), Some(Base64(proof)))
+        (Some(Base64(covered)), Some(Base64(proof.into_bytes())))
     };
 
     Ok(TxReceipt {

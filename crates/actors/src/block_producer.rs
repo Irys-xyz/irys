@@ -39,8 +39,8 @@ use irys_types::{
     DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysAddress, IrysBlockHeader,
     IrysTokenPrice, PoaData, SealedBlock as IrysSealedBlock, SendTraced as _, Signature,
     SystemTransactionLedger, TokioServiceHandle, Traced, U256, UnixTimestamp, UnixTimestampMs,
-    VDFLimiterInfo, block_production::SolutionContext, compute_solution_hash,
-    storage_pricing::Amount, u256_from_le_bytes as hash_to_number,
+    VDFLimiterInfo, block_production::SolutionContext, checked_tx_chunk_count,
+    compute_solution_hash, storage_pricing::Amount, u256_from_le_bytes as hash_to_number,
 };
 use irys_vdf::state::VdfStateReadonly;
 use ledger_expiry::LedgerExpiryBalanceDelta;
@@ -398,7 +398,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::PoADataPartitionExpired { .. }
         | PreValidationError::PoALedgerInactive { .. }
         | PreValidationError::PoAOffCanonicalAncestor { .. }
-        | PreValidationError::PoaTxRootLeafMismatch { .. }
+        | PreValidationError::PoaTxEntryMismatch { .. }
         | PreValidationError::SolutionHashLinkInvalid { .. }
         | PreValidationError::TimestampTooFarInFuture { .. }
         | PreValidationError::UnexpectedCommitmentTransactions
@@ -1824,7 +1824,7 @@ pub trait BlockProdStrategy {
                             &mempool_bundle.publish_txs.txs,
                             chunk_size,
                         )
-                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .publish_txs
@@ -1854,7 +1854,7 @@ pub trait BlockProdStrategy {
                             &mempool_bundle.submit_txs,
                             chunk_size,
                         )
-                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .submit_txs
@@ -1902,7 +1902,7 @@ pub trait BlockProdStrategy {
                             &mempool_bundle.one_year_txs,
                             chunk_size,
                         )
-                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .one_year_txs
@@ -1922,7 +1922,7 @@ pub trait BlockProdStrategy {
                             &mempool_bundle.thirty_day_txs,
                             chunk_size,
                         )
-                        .map_err(BlockProductionError::recoverable("invalid_tx_root_leaf"))?,
+                        .map_err(BlockProductionError::recoverable("invalid_tx_entry"))?,
                         tx_ids: H256List(
                             mempool_bundle
                                 .thirty_day_txs
@@ -2660,11 +2660,12 @@ pub async fn current_timestamp(
 /// # Returns
 /// Total number of chunks needed, including padding for partial chunks
 pub fn calculate_chunks_added(txs: &[DataTransactionHeader], chunk_size: u64) -> u64 {
-    let bytes_added = txs.iter().fold(0_u64, |acc, tx| {
-        acc.saturating_add(tx.data_size.div_ceil(chunk_size).saturating_mul(chunk_size))
-    });
-
-    bytes_added / chunk_size
+    txs.iter().fold(0_u64, |total, tx| {
+        total.saturating_add(
+            checked_tx_chunk_count(tx.data_size, chunk_size)
+                .expect("consensus chunk_size must be positive"),
+        )
+    })
 }
 
 /// Capture post-parent VDF steps `[prev_last + 1 ..= solution.vdf_step - 1]`

@@ -1,9 +1,10 @@
 //! Every chunk proof and every segment proof for `n` in `1..=199` (spec §10).
 
 use super::pattern;
+use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::geometry::Geometry;
-use crate::verify::{verify_chunk, verify_segment, verify_size};
+use crate::verify::verify_size;
 
 #[test]
 fn every_proof_verifies_for_n_up_to_199() {

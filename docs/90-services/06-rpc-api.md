@@ -201,8 +201,8 @@ segments. Thus, the response can contain more bytes than `length`. The excess
 is less than one segment, unless the data ends first.
 
 Hashes use the normal base58 JSON strings. `txPath`, `bytes`, and `rangeProof`
-use base64url JSON strings. `dataSize` and `prefixSize` use decimal JSON
-strings. Example:
+use base64url JSON strings. `dataSize`, `prefixSize`, `blockChunkOffset`, and
+`previousTotalChunks` use decimal JSON strings. Example:
 
 ```json
 {
@@ -213,11 +213,18 @@ strings. Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
+  "blockChunkOffset": "0",
+  "previousTotalChunks": "412",
   "txPath": "base64url-noted-proof",
   "bytes": "base64url-covered-bytes",
   "rangeProof": "base64url-range-proof"
 }
 ```
+
+The receipt's `previousTotalChunks` is only a claim. A verifier must get the
+previous ledger total independently from the parent of the trusted receipt
+block and require equality. The full trusted-anchor rule is in
+[Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
 When `length` and `prefixSize` are 0, `bytes` and `rangeProof` are absent. The
 route returns `404` when the transaction is not in the requested ledger, the

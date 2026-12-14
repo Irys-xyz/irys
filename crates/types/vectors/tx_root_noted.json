@@ -6,7 +6,6 @@
     "root_hex": "0000000000000000000000000000000000000000000000000000000000000000"
   },
   "format": "irys-tx-root-noted-v4",
-  "leaf_tag_name": "irys/l1/tx-root/v1/tx-entry",
   "leaf_vectors": [
     {
       "data_size": 3,
@@ -44,34 +43,70 @@
   ],
   "negative_vectors": [
     {
+      "block_chunk_offset": 1,
+      "entry_index": 1,
+      "entry_ledger_id": 0,
       "expected": "leaf_mismatch",
+      "leaf_count": 3,
+      "leaf_index": 1,
       "name": "wrong_ledger_id",
-      "path_index": 1,
-      "wrong_ledger_id": 0
+      "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712",
+      "tx_path_hex": "ad203bf07523a972f28734c16f69a75cbf933103a9ba46e480bf40a115febd6300000000000000030d456ca4c7ef15ae0b455dcce7dbf501b3c536ddc8d75bc9ef881bfb3ec372160000000000000001c8aac12862367d750a3e9fe358b1d8f858d7cb6981b260291b816e97044f47e00000000000000003"
     },
     {
+      "block_chunk_offset": 1,
+      "entry_index": 2,
+      "entry_ledger_id": 1,
       "expected": "leaf_mismatch",
+      "leaf_count": 3,
+      "leaf_index": 1,
       "name": "wrong_tx",
-      "path_index": 1,
-      "wrong_tx_index": 2
+      "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712",
+      "tx_path_hex": "ad203bf07523a972f28734c16f69a75cbf933103a9ba46e480bf40a115febd6300000000000000030d456ca4c7ef15ae0b455dcce7dbf501b3c536ddc8d75bc9ef881bfb3ec372160000000000000001c8aac12862367d750a3e9fe358b1d8f858d7cb6981b260291b816e97044f47e00000000000000003"
     },
     {
-      "claimed_data_size": 6,
+      "block_chunk_offset": 1,
+      "entry_index": 1,
+      "entry_ledger_id": 1,
       "expected": "range_width_mismatch",
+      "leaf_count": 3,
+      "leaf_index": 1,
       "name": "wrong_range_width",
-      "path_index": 1
+      "root_hex": "d8a5dd07aa19f4c3b774749cc0ff5a5b12e5d2dfae1973192a5887fe7176d8de",
+      "tx_path_hex": "ad203bf07523a972f28734c16f69a75cbf933103a9ba46e480bf40a115febd6300000000000000040d456ca4c7ef15ae0b455dcce7dbf501b3c536ddc8d75bc9ef881bfb3ec372160000000000000001ffef25cefad32c840c6640a442ff54f87f51b3f9cdc402ae1ca4dd36fab4e2200000000000000004"
     },
     {
-      "claimed_leaf_index": 0,
+      "block_chunk_offset": 0,
+      "entry_index": 1,
+      "entry_ledger_id": 1,
+      "expected": "chunk_range_mismatch",
+      "leaf_count": 3,
+      "leaf_index": 1,
+      "name": "wrong_block_chunk_offset",
+      "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712",
+      "tx_path_hex": "ad203bf07523a972f28734c16f69a75cbf933103a9ba46e480bf40a115febd6300000000000000030d456ca4c7ef15ae0b455dcce7dbf501b3c536ddc8d75bc9ef881bfb3ec372160000000000000001c8aac12862367d750a3e9fe358b1d8f858d7cb6981b260291b816e97044f47e00000000000000003"
+    },
+    {
+      "block_chunk_offset": 1,
+      "entry_index": 1,
+      "entry_ledger_id": 1,
       "expected": "validation_error",
+      "leaf_count": 3,
+      "leaf_index": 0,
       "name": "wrong_leaf_index",
-      "path_index": 1
+      "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712",
+      "tx_path_hex": "ad203bf07523a972f28734c16f69a75cbf933103a9ba46e480bf40a115febd6300000000000000030d456ca4c7ef15ae0b455dcce7dbf501b3c536ddc8d75bc9ef881bfb3ec372160000000000000001c8aac12862367d750a3e9fe358b1d8f858d7cb6981b260291b816e97044f47e00000000000000003"
     },
     {
-      "claimed_leaf_count": 2,
+      "block_chunk_offset": 1,
+      "entry_index": 1,
+      "entry_ledger_id": 1,
       "expected": "validation_error",
+      "leaf_count": 2,
+      "leaf_index": 1,
       "name": "wrong_leaf_count",
-      "path_index": 1
+      "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712",
+      "tx_path_hex": "ad203bf07523a972f28734c16f69a75cbf933103a9ba46e480bf40a115febd6300000000000000030d456ca4c7ef15ae0b455dcce7dbf501b3c536ddc8d75bc9ef881bfb3ec372160000000000000001c8aac12862367d750a3e9fe358b1d8f858d7cb6981b260291b816e97044f47e00000000000000003"
     }
   ],
   "tree_domain_names": {
@@ -115,5 +150,6 @@
       }
     ],
     "root_hex": "95f85811751429b457568c5141ab974a2f96e934b6022270b6bfa2fcddbc5712"
-  }
+  },
+  "tx_entry_name": "irys/l1/tx-root/v1/tx-entry"
 }

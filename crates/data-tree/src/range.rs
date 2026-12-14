@@ -3,7 +3,7 @@
 use crate::chunk::chunk_boundary_hash;
 use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
-use crate::types::{DataCommitment, HASH_SIZE};
+use crate::types::{DataCommitment, DataPath, HASH_SIZE};
 use crate::verify::verify_chunk;
 
 /// A validated non-empty range of global segment indexes.
@@ -142,10 +142,10 @@ pub fn segment_range_proof_from_chunk_proofs(
     first_segment: u64,
     segment_count: u64,
     first_chunk_bytes: &[u8],
-    first_chunk_proof: &[u8],
+    first_chunk_proof: &DataPath,
     last_chunk_bytes: &[u8],
-    last_chunk_proof: &[u8],
-) -> Result<Vec<u8>, VerifyError> {
+    last_chunk_proof: &DataPath,
+) -> Result<DataPath, VerifyError> {
     let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
     let first_chunk = range.first_chunk(geometry);
     let last_chunk = range.last_chunk(geometry);
@@ -200,7 +200,7 @@ pub fn segment_range_proof_from_chunk_proofs(
     // hash, as §5 requires.
     proof.extend_from_slice(&first_chunk_proof[first_chunk_proof.len() - HASH_SIZE..]);
     debug_assert_eq!(proof.len(), capacity);
-    Ok(proof)
+    Ok(DataPath::from_bytes(proof))
 }
 
 fn append_in_chunk_boundaries(

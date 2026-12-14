@@ -1,6 +1,7 @@
 //! Rejected proofs (spec §5, §6, §10). Length checks run before any hash.
 
 use super::pattern;
+use super::{verify_chunk, verify_segment};
 use crate::DataTree;
 use crate::chunk::chunk_root;
 use crate::error::{SizeError, VerifyError};
@@ -8,7 +9,7 @@ use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, leaf, node};
 use crate::shape::{climb, depth};
 use crate::types::{HASH_SIZE, NodeHash};
-use crate::verify::{verify_chunk, verify_segment, verify_size};
+use crate::verify::verify_size;
 
 #[test]
 fn range_checks_fail_before_hashing() {
@@ -1045,9 +1046,10 @@ fn an_unanchored_segment_proof_passes_for_the_spec_region() {
 /// Replace the proof's last hash with `size_witness(G, data_size)` (spec §6).
 fn proof_ending_with_size_witness(
     geometry: &Geometry,
-    mut proof: Vec<u8>,
+    proof: impl Into<Vec<u8>>,
     data_size: u64,
 ) -> Vec<u8> {
+    let mut proof = proof.into();
     let witness = hash::size_witness(geometry, data_size);
     let witness_start = proof.len() - HASH_SIZE;
     proof[witness_start..].copy_from_slice(witness.as_bytes());

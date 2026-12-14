@@ -7,6 +7,10 @@
 use proptest::prelude::*;
 
 use super::strategies;
+use super::{
+    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
+    verify_segment_range,
+};
 use crate::chunk_key;
 use crate::depth;
 use crate::error::VerifyError;
@@ -14,10 +18,7 @@ use crate::geometry::Geometry;
 use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf};
 use crate::noted::validate_noted_path;
 use crate::types::{HASH_SIZE, IngressRoot, NodeHash};
-use crate::verify::{
-    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
-    verify_segment_range, verify_size,
-};
+use crate::verify::verify_size;
 use crate::{DataTree, IngressTreeBuilder};
 
 use super::TestNotedDomain;

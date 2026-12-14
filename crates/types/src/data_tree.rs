@@ -23,8 +23,9 @@ use irys_data_tree::VerifyError;
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
 pub use irys_data_tree::{
-    DataCommitment as RawDataCommitment, Geometry, NodeHash, NotedError, NotedPath, NotedTree,
-    TxRootDomain, segment_range_proof_from_chunk_proofs, validate_noted_path,
+    DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, NotedError,
+    NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
+    segment_range_proof_from_chunk_proofs, verify_noted_path,
 };
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
@@ -187,7 +188,7 @@ pub fn generate_signer_chunk_root(
     while level.len() > 1 {
         level = level
             .chunks_exact(2)
-            .map(|pair| irys_data_tree::node(&pair[0], &pair[1]))
+            .map(|pair| irys_data_tree::ingress_node(&pair[0], &pair[1]))
             .collect();
     }
     Ok(H256::from(*level[0].as_bytes()))
@@ -218,7 +219,7 @@ pub fn verify_data_chunk(
         data_size,
         chunk_index.0,
         bytes,
-        proof,
+        &DataPath::from_bytes(proof.to_vec()),
     )
 }
 

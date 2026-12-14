@@ -2,9 +2,7 @@
 
 use crate::error::{BuildError, SizeError};
 use crate::geometry::Geometry;
-use crate::hash::{
-    ingress_chunk_leaf, ingress_node, ingress_range_witness, ingress_segment_leaf,
-};
+use crate::hash::{ingress_chunk_leaf, ingress_node, ingress_range_witness, ingress_segment_leaf};
 use crate::types::{DataCommitment, IngressRoot, NodeHash};
 
 /// Streams one fixed signer-bound chunk range with `O(log range_chunk_count)` memory.

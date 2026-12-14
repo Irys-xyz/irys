@@ -245,10 +245,10 @@ pub struct DataRootInfo {
     pub data_tree_root: DataTreeRoot,
 }
 
-/// The inputs for the leaf in a stored noted `tx_path`.
+/// The inputs for the tx entry in a stored noted `tx_path`.
 ///
-/// These fields are 85 bytes. The record does not store the leaf tag. A read adds
-/// the tag and uses the node leaf function to build the 32-byte leaf value. It then
+/// These fields are 85 bytes. The record does not store the tx-entry name. A read
+/// uses the tx-entry hash function to build the 32-byte tree-leaf value. It then
 /// compares that value with the leaf step in the stored path. This check binds the
 /// returned data-tree root to the path. It does not prove that the path opens against
 /// a block `tx_root`. PoA validation does that check with trusted block data.
@@ -281,9 +281,9 @@ impl TxLeafBinding {
         }
     }
 
-    /// Build the leaf value that the stored path must contain.
-    pub fn tx_root_leaf(&self) -> H256 {
-        irys_types::DataTransactionLedger::tx_root_leaf_fields(
+    /// Build the tx-entry hash that the stored path must contain.
+    pub fn tx_entry_hash(&self) -> H256 {
+        irys_types::DataTransactionLedger::tx_entry_hash_fields(
             self.ledger_id,
             self.tx_id,
             DataTreeRoot(self.data_tree_root),
@@ -291,6 +291,19 @@ impl TxLeafBinding {
             self.prefix_size,
             self.metadata_format,
         )
+    }
+
+    /// Build the complete typed tx-root entry under one chunk size.
+    pub fn tx_root_entry(&self, chunk_size: u64) -> irys_types::data_tree::TxRootEntry {
+        irys_types::data_tree::TxRootEntry {
+            ledger_id: self.ledger_id,
+            tx_id: self.tx_id.0,
+            data_tree_root: self.data_tree_root.0,
+            data_size: self.data_size,
+            prefix_size: self.prefix_size,
+            metadata_format: self.metadata_format,
+            chunk_size,
+        }
     }
 
     /// Derive the data commitment under the active consensus geometry.
@@ -320,7 +333,7 @@ impl TxLeafBinding {
         );
         let stored_leaf = H256::from_slice(&leaf[..size_of::<H256>()]);
         eyre::ensure!(
-            stored_leaf == self.tx_root_leaf(),
+            stored_leaf == self.tx_entry_hash(),
             "stored tx_path leaf does not match its binding"
         );
         Ok(())
@@ -416,8 +429,8 @@ mod tests {
         assert!(rest.is_empty());
 
         let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_leaves(
-                &[(decoded.tx_root_leaf().0, decoded.data_size)],
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
             )
             .expect("positive data size");
         decoded

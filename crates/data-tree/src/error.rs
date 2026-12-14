@@ -221,6 +221,9 @@ pub enum VerifyError {
 /// A noted-tree build, proof request, or proof check failed (spec §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NotedError {
+    /// An entry cannot derive a positive width when its chunk size is zero.
+    #[error("noted entry chunk_size must be greater than 0")]
+    ChunkSizeZero,
     /// A leaf size must be positive.
     #[error("noted leaf {leaf_index} has size 0")]
     ZeroSizeLeaf {
@@ -267,4 +270,32 @@ pub enum NotedError {
     /// The proof does not open the supplied root.
     #[error("noted root does not match")]
     RootMismatch,
+}
+
+/// A typed noted proof did not open the expected entry and range width.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NotedVerifyError {
+    /// The noted tree rejected the proof structure or entry size.
+    #[error(transparent)]
+    Noted(#[from] NotedError),
+    /// The proof opened another entry value.
+    #[error("noted proof opened entry {actual:?} instead of {expected:?}")]
+    EntryMismatch {
+        /// Value derived from the expected entry.
+        expected: [u8; 32],
+        /// Value opened by the proof.
+        actual: [u8; 32],
+    },
+    /// The opened range width differs from the entry size.
+    #[error("noted proof range width {actual} does not match entry size {expected}")]
+    RangeWidthMismatch {
+        /// Size derived from the expected entry.
+        expected: u64,
+        /// Width opened by the proof.
+        actual: u64,
+        /// Opened range start.
+        actual_start: u64,
+        /// Opened range end.
+        actual_end: u64,
+    },
 }

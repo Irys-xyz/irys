@@ -1940,12 +1940,16 @@ mod tests {
     fn leaf_proof(data_root: H256, value: H256, data_size: u64) -> (H256, Vec<u8>, TxLeafBinding) {
         let binding = test_binding(data_root, value, data_size);
         let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_leaves(
-                &[(binding.tx_root_leaf().0, data_size)],
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
             )
             .expect("positive test size");
         let proof = tree.proof(0).expect("one leaf");
-        (H256(irys_types::hash_sha256(&proof)), proof, binding)
+        (
+            H256(irys_types::hash_sha256(&proof)),
+            proof.into_bytes(),
+            binding,
+        )
     }
 
     fn install_placement(
@@ -2402,7 +2406,7 @@ mod tests {
         end: u32,
     ) -> eyre::Result<()> {
         let binding = test_binding(root, path, data_size);
-        tx.add_full_tx_path(path, binding.tx_root_leaf().0.to_vec())?;
+        tx.add_full_tx_path(path, binding.tx_entry_hash().0.to_vec())?;
         tx.add_tx_leaf_binding(path, &binding, &Geometry::TESTING)?;
         tx.add_tx_path_hash_to_offset_range(
             PartitionChunkOffset::from(start),
@@ -2551,7 +2555,7 @@ mod tests {
         end: u32,
     ) -> eyre::Result<()> {
         let binding = leaf_for(hash);
-        tx.add_full_tx_path(hash, binding.tx_root_leaf().0.to_vec())?;
+        tx.add_full_tx_path(hash, binding.tx_entry_hash().0.to_vec())?;
         tx.add_tx_leaf_binding(hash, &binding, &Geometry::TESTING)?;
         tx.add_tx_path_hash_to_offset_range(
             PartitionChunkOffset::from(start),
@@ -2581,7 +2585,7 @@ mod tests {
             if store.stores_tx_paths() {
                 assert_eq!(
                     store.view(|tx| tx.get_full_tx_path(shared))?,
-                    Some(leaf_for(shared).tx_root_leaf().0.to_vec())
+                    Some(leaf_for(shared).tx_entry_hash().0.to_vec())
                 );
                 assert_eq!(
                     store.view(|tx| tx.get_tx_leaf_binding(shared))?,

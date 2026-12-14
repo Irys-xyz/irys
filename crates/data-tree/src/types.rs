@@ -3,12 +3,142 @@
 //! bytes, which is a decode, not a proof.
 
 use core::fmt;
+use core::ops::{Deref, DerefMut};
 
 /// SHA-256 digest width in bytes (spec §3, §5). Proofs are a sequence of these.
 pub const HASH_SIZE: usize = 32;
 
 /// Characters in the lowercase hex form of one digest.
 const HEX_LENGTH: usize = HASH_SIZE * 2;
+
+macro_rules! proof_bytes {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Default)]
+        pub struct $name(Vec<u8>);
+
+        impl $name {
+            /// Decode proof bytes at a trust boundary.
+            pub fn from_bytes(bytes: Vec<u8>) -> Self {
+                Self(bytes)
+            }
+
+            /// Borrow the encoded proof bytes.
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+
+            /// Return the unchanged encoded proof bytes.
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.0
+            }
+
+            /// Borrow the encoded proof as a slice.
+            pub fn as_slice(&self) -> &[u8] {
+                self.as_bytes()
+            }
+
+            /// Split the encoded proof at `at`.
+            pub fn split_off(&mut self, at: usize) -> Vec<u8> {
+                self.0.split_off(at)
+            }
+
+            /// Append encoded proof bytes.
+            pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+
+            /// Append encoded bytes from an iterator.
+            pub fn extend<I>(&mut self, bytes: I)
+            where
+                I: IntoIterator<Item = u8>,
+            {
+                self.0.extend(bytes);
+            }
+
+            /// Append one encoded byte.
+            pub fn push(&mut self, byte: u8) {
+                self.0.push(byte);
+            }
+
+            /// Shorten the encoded proof.
+            pub fn truncate(&mut self, len: usize) {
+                self.0.truncate(len);
+            }
+
+            /// Remove an encoded byte range.
+            pub fn drain<R>(&mut self, range: R) -> std::vec::Drain<'_, u8>
+            where
+                R: std::ops::RangeBounds<usize>,
+            {
+                self.0.drain(range)
+            }
+        }
+
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                self.as_bytes()
+            }
+        }
+
+        impl Deref for $name {
+            type Target = [u8];
+
+            fn deref(&self) -> &Self::Target {
+                self.as_bytes()
+            }
+        }
+
+        impl DerefMut for $name {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+
+        impl From<Vec<u8>> for $name {
+            fn from(bytes: Vec<u8>) -> Self {
+                Self::from_bytes(bytes)
+            }
+        }
+
+        impl From<$name> for Vec<u8> {
+            fn from(path: $name) -> Self {
+                path.into_bytes()
+            }
+        }
+
+        impl PartialEq<$name> for Vec<u8> {
+            fn eq(&self, other: &$name) -> bool {
+                self.as_slice() == other.as_bytes()
+            }
+        }
+
+        impl PartialEq<Vec<u8>> for $name {
+            fn eq(&self, other: &Vec<u8>) -> bool {
+                self.as_bytes() == other.as_slice()
+            }
+        }
+
+        impl IntoIterator for $name {
+            type Item = u8;
+            type IntoIter = std::vec::IntoIter<u8>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.into_iter()
+            }
+        }
+    };
+}
+
+proof_bytes!(
+    /// A proof in the data tree. It cannot be used as an ingress-tree proof.
+    DataPath
+);
+
+proof_bytes!(
+    /// A proof in the signer-bound ingress tree.
+    IngressPath
+);
 
 fn write_lower_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; HASH_SIZE]) -> fmt::Result {
     const HEX_ALPHABET: &[u8] = b"0123456789abcdef";

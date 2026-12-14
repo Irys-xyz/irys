@@ -20,7 +20,9 @@ use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, node};
 use crate::range::{range_proof_hash_count, validate_segment_range};
 use crate::shape::depth;
-use crate::types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
+use crate::types::{
+    ChunkKey, DataCommitment, DataPath, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness,
+};
 
 /// Accumulates chunk roots, as chunk leaves, into a data tree.
 #[derive(Debug, Clone)]
@@ -381,7 +383,7 @@ impl DataTree {
     /// the witness alone.
     ///
     /// `c` is `chunk_index`.
-    pub fn chunk_proof(&self, chunk_index: u32) -> Result<Vec<u8>, ProofError> {
+    pub fn chunk_proof(&self, chunk_index: u32) -> Result<DataPath, ProofError> {
         let chunk_count = self.ensure_chunk(chunk_index)?;
         let mut proof = Vec::new();
         for (level, layer) in self.layers.iter().enumerate() {
@@ -400,7 +402,7 @@ impl DataTree {
             .expect("depth fits usize")
                 * HASH_SIZE
         );
-        Ok(proof)
+        Ok(DataPath::from_bytes(proof))
     }
 
     /// Segment proof: `h` in-chunk siblings, then the chunk proof (spec §4, §5).
@@ -419,7 +421,7 @@ impl DataTree {
         chunk_index: u32,
         segment_index: u32,
         chunk_bytes: &[u8],
-    ) -> Result<Vec<u8>, ProofError> {
+    ) -> Result<DataPath, ProofError> {
         let chunk_count = self.ensure_chunk(chunk_index)?;
         if segment_index >= self.geometry.segments_per_chunk() {
             return Err(ProofError::Size(SizeError::SegmentIndexOutOfRange {
@@ -443,7 +445,7 @@ impl DataTree {
         for sibling in segment_siblings(&self.geometry, chunk_bytes, segment_index) {
             proof.extend_from_slice(sibling.as_bytes());
         }
-        proof.extend(self.chunk_proof(chunk_index)?);
+        proof.extend(self.chunk_proof(chunk_index)?.into_bytes());
         debug_assert_eq!(
             proof.len() / HASH_SIZE,
             // `h + depth(c, C) + 1` fits `u32`: `h` is at most `MAX_SUBTREE_HEIGHT`.
@@ -455,7 +457,7 @@ impl DataTree {
             )
             .expect("proof hash count fits usize")
         );
-        Ok(proof)
+        Ok(DataPath::from_bytes(proof))
     }
 
     /// Proof for a non-empty run of global segment indexes (spec §5).
@@ -484,7 +486,7 @@ impl DataTree {
         segment_count: u64,
         first_chunk_bytes: &[u8],
         last_chunk_bytes: &[u8],
-    ) -> Result<Vec<u8>, ProofError> {
+    ) -> Result<DataPath, ProofError> {
         let range =
             validate_segment_range(&self.geometry, self.data_size, first_segment, segment_count)?;
         let first_chunk = range.first_chunk(&self.geometry);
@@ -533,7 +535,7 @@ impl DataTree {
         );
         proof.extend_from_slice(self.size_witness().as_bytes());
         debug_assert_eq!(proof.len(), hash_count * HASH_SIZE);
-        Ok(proof)
+        Ok(DataPath::from_bytes(proof))
     }
 
     fn validate_chunk_length(

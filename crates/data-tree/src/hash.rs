@@ -116,9 +116,6 @@ impl TreeDomainTag {
     }
 }
 
-/// Tagged-hash name for a node ledger `tx_root` leaf value (spec §3, §13).
-pub const TX_ROOT_LEAF_TAG: &str = TreeDomainTag::TxEntry.name();
-
 /// One tagged-hash domain with a lazily cached BIP-340 prefix state.
 ///
 /// A static value can be returned from a [`NotedTreeDomain`] implementation.
@@ -156,6 +153,15 @@ impl TaggedHashDomain {
 
 /// Hash domains for one use of the generic offset-annotated tree.
 pub trait NotedTreeDomain {
+    /// Complete entry whose value and size are committed by this domain.
+    type Entry;
+
+    /// Derive the 32-byte entry value committed by the tree leaf.
+    fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE];
+
+    /// Derive the positive width committed by the tree leaf.
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError>;
+
     /// Domain for `value ‖ be64(end)` leaves.
     fn leaf_hash_domain() -> &'static TaggedHashDomain;
 
@@ -170,7 +176,37 @@ pub trait NotedTreeDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TxRootDomain {}
 
+/// Complete transaction entry committed by a node ledger `tx_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TxRootEntry {
+    pub ledger_id: u32,
+    pub tx_id: [u8; HASH_SIZE],
+    pub data_tree_root: [u8; HASH_SIZE],
+    pub data_size: u64,
+    pub prefix_size: u64,
+    pub metadata_format: u8,
+    pub chunk_size: u64,
+}
+
+/// Return a transaction's chunk count, rejecting a zero chunk size.
+pub fn checked_tx_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, NotedError> {
+    if chunk_size == 0 {
+        return Err(NotedError::ChunkSizeZero);
+    }
+    Ok(data_size.div_ceil(chunk_size))
+}
+
 impl NotedTreeDomain for TxRootDomain {
+    type Entry = TxRootEntry;
+
+    fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE] {
+        tx_entry_hash(entry)
+    }
+
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+        checked_tx_chunk_count(entry.data_size, entry.chunk_size)
+    }
+
     fn leaf_hash_domain() -> &'static TaggedHashDomain {
         TreeDomainTag::TxRootLeaf.domain()
     }
@@ -196,9 +232,19 @@ fn digest(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
     tag.domain().digest(parts)
 }
 
-/// Hash a node ledger `tx_root` leaf preimage (spec §3, §13).
-pub fn tx_root_leaf_hash(parts: &[&[u8]]) -> [u8; HASH_SIZE] {
-    digest(TreeDomainTag::TxEntry, parts)
+/// Hash the typed node-ledger transaction entry (spec §3, §13).
+pub fn tx_entry_hash(entry: &TxRootEntry) -> [u8; HASH_SIZE] {
+    digest(
+        TreeDomainTag::TxEntry,
+        &[
+            &entry.ledger_id.to_be_bytes(),
+            &entry.tx_id,
+            &entry.data_tree_root,
+            &entry.data_size.to_be_bytes(),
+            &entry.prefix_size.to_be_bytes(),
+            &[entry.metadata_format],
+        ],
+    )
 }
 
 /// Data-root segment-leaf tagged hash (spec §3).
@@ -463,12 +509,62 @@ mod tagged_hash_tests {
 
     #[test]
     fn cached_midstates_match_the_plain_formula() {
-        let parts: [&[u8]; 2] = [b"cached-", b"midstate-check"];
-        let message = parts.concat();
-        for tag in TAGS {
-            assert_eq!(digest(tag, &parts), plain(tag.name(), &message));
+        let messages = [Vec::new(), vec![0x31; 64], vec![0x42; 193]];
+        for message in messages {
+            let split = message.len() / 2;
+            let parts = [&message[..split], &message[split..]];
+            for tag in TAGS {
+                assert_eq!(digest(tag, &parts), plain(tag.name(), &message));
+            }
         }
-        assert_eq!(tx_root_leaf_hash(&parts), plain(TX_ROOT_LEAF_TAG, &message));
+        let entry = TxRootEntry {
+            ledger_id: 1,
+            tx_id: [2; HASH_SIZE],
+            data_tree_root: [3; HASH_SIZE],
+            data_size: 4,
+            prefix_size: 5,
+            metadata_format: 6,
+            chunk_size: 7,
+        };
+        let mut entry_message = Vec::with_capacity(85);
+        entry_message.extend_from_slice(&entry.ledger_id.to_be_bytes());
+        entry_message.extend_from_slice(&entry.tx_id);
+        entry_message.extend_from_slice(&entry.data_tree_root);
+        entry_message.extend_from_slice(&entry.data_size.to_be_bytes());
+        entry_message.extend_from_slice(&entry.prefix_size.to_be_bytes());
+        entry_message.push(entry.metadata_format);
+        assert_eq!(
+            tx_entry_hash(&entry),
+            plain(TreeDomainTag::TxEntry.name(), &entry_message)
+        );
+        assert_eq!(TxRootDomain::leaf_value(&entry), tx_entry_hash(&entry));
+        assert_eq!(TxRootDomain::leaf_size(&entry), Ok(1));
+
+        let value = TxRootDomain::leaf_value(&entry);
+        let end = 7_u64.to_be_bytes();
+        let left = [8_u8; HASH_SIZE];
+        let right = [9_u8; HASH_SIZE];
+        let pivot = 11_u64.to_be_bytes();
+        let count = 13_u32.to_be_bytes();
+        for (domain, parts, message) in [
+            (
+                TxRootDomain::leaf_hash_domain(),
+                vec![value.as_slice(), end.as_slice()],
+                [value.as_slice(), end.as_slice()].concat(),
+            ),
+            (
+                TxRootDomain::node_hash_domain(),
+                vec![left.as_slice(), right.as_slice(), pivot.as_slice()],
+                [left.as_slice(), right.as_slice(), pivot.as_slice()].concat(),
+            ),
+            (
+                TxRootDomain::count_hash_domain(),
+                vec![left.as_slice(), count.as_slice()],
+                [left.as_slice(), count.as_slice()].concat(),
+            ),
+        ] {
+            assert_eq!(domain.digest(&parts), plain(domain.name(), &message));
+        }
     }
 
     #[test]
@@ -535,7 +631,8 @@ mod tagged_hash_tests {
             ),
         ];
         for (name, expected) in expected {
-            assert_eq!(hex::encode(plain(name, b"")), expected, "{name}");
+            let tag = TAGS.into_iter().find(|tag| tag.name() == name).unwrap();
+            assert_eq!(hex::encode(digest(tag, &[b""])), expected, "{name}");
         }
     }
 }

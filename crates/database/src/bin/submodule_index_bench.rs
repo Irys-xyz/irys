@@ -1988,7 +1988,7 @@ fn tx_path_bytes(args: &Args, tx_start: u32, binding: &TxLeafBinding) -> Vec<u8>
         let length = args.path_bytes.div_ceil(NOTED_STEP_SIZE) * NOTED_STEP_SIZE;
         fill(length, u64::from(tx_start))
     };
-    proof[..HASH_SIZE].copy_from_slice(binding.tx_root_leaf().as_bytes());
+    proof[..HASH_SIZE].copy_from_slice(binding.tx_entry_hash().as_bytes());
     proof
 }
 

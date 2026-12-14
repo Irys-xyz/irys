@@ -3,6 +3,7 @@
 use proptest::prelude::*;
 
 use super::strategies;
+use super::{verify_segment, verify_segment_range};
 use crate::error::{ProofError, SizeError, VerifyError};
 use crate::geometry::SubtreeHeight;
 use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node, size_witness};
@@ -10,7 +11,6 @@ use crate::shape::climb;
 use crate::types::{DataCommitment, DataTreeRoot, NodeHash};
 use crate::{
     DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth, segment_range_proof_from_chunk_proofs,
-    verify_segment, verify_segment_range,
 };
 
 const RANGE_CASES: u32 = 512;

@@ -1,4 +1,4 @@
-use crate::hash::{TX_ROOT_LEAF_TAG, TreeDomainTag};
+use crate::hash::TreeDomainTag;
 
 const TAGS: [TreeDomainTag; 14] = [
     TreeDomainTag::DataSegmentLeaf,
@@ -20,7 +20,6 @@ const TAGS: [TreeDomainTag; 14] = [
 /// Spec §3 names are unique and follow the L1 grammar.
 #[test]
 fn domain_names_follow_the_spec_grammar() {
-    assert_eq!(TX_ROOT_LEAF_TAG, TreeDomainTag::TxEntry.name());
     let mut names = TAGS.map(TreeDomainTag::name).to_vec();
     names.sort_unstable();
     assert!(names.windows(2).all(|pair| pair[0] != pair[1]));

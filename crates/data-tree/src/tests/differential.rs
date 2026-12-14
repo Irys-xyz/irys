@@ -11,11 +11,11 @@
 //! take plain values so a later fuzzer can call them.
 
 use super::strategies::{self, HonestUpload};
+use super::{verify_chunk, verify_segment};
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::size_witness;
 use crate::types::{DataCommitment, HASH_SIZE};
-use crate::verify::{verify_chunk, verify_segment};
 use crate::{DataTree, depth};
 
 /// Proptest's usual count. One case stays inside the upload cap, so this is

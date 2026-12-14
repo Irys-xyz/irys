@@ -414,7 +414,7 @@ impl DataTransaction {
                 Ok(UnpackedChunk {
                     data_tree_root: self.header.data_tree_root,
                     data_size: self.header.data_size,
-                    data_path: Base64(tree.chunk_proof(chunk_index.0)?),
+                    data_path: Base64(tree.chunk_proof(chunk_index.0)?.into_bytes()),
                     bytes: Base64(bytes.to_vec()),
                     tx_offset: chunk_index,
                 })
@@ -424,7 +424,9 @@ impl DataTransaction {
 
     /// The data path of chunk `chunk_index`.
     pub fn chunk_proof(&self, chunk_index: TxChunkOffset) -> eyre::Result<Base64> {
-        Ok(Base64(self.tree()?.chunk_proof(chunk_index.0)?))
+        Ok(Base64(
+            self.tree()?.chunk_proof(chunk_index.0)?.into_bytes(),
+        ))
     }
 
     fn tree(&self) -> eyre::Result<&DataTree> {

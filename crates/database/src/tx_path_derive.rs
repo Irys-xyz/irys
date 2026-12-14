@@ -12,7 +12,11 @@ use eyre::eyre;
 use irys_types::{
     ChunkDataPath, DataCommitment, DataLedger, DataTransactionHeader, DataTransactionLedger,
     DataTreeRoot, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
-    data_tree::{Geometry, NotedTree, TxRootDomain, data_commitment, verify_data_chunk},
+    checked_tx_chunk_count,
+    data_tree::{
+        Geometry, NotedProof, NotedRoot, NotedTree, TxRootDomain, TxRootEntry, data_commitment,
+        verify_data_chunk,
+    },
     expected_chunk_byte_range, hash_sha256,
 };
 use reth_db::DatabaseEnv;
@@ -63,9 +67,9 @@ pub struct DerivedTxPath {
     pub tx_chunk_start: u64,
     /// `data_size` of the tx.
     pub data_size: u64,
-    /// Prefix size committed by the transaction-root leaf.
+    /// Prefix size committed by the tx entry.
     pub prefix_size: u64,
-    /// Metadata format committed by the transaction-root leaf.
+    /// Metadata format committed by the tx entry.
     pub metadata_format: u8,
     /// Proof for `tx_index` only.
     pub proof: TxRootProof,
@@ -130,7 +134,7 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
 /// Rebuild the tx path for the tx that owns `chunk_offset` in `ledger`.
 ///
 /// Checks the recomputed root against the block header's ledger `tx_root`, and
-/// checks the proof leaf against `tx_root_leaf` of that tx. `chunk_size`
+/// checks the proof's tree-leaf value against the tx entry. `chunk_size`
 /// must be the chain chunk size because both the ledger span and tree notes
 /// count chunks.
 pub fn derive_tx_path_at_offset(
@@ -309,18 +313,12 @@ pub fn derive_tx_path_at_offset_cached(
     let proof = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
     let chosen = &block.headers[tx_index];
     let block_chunk_start = tx_chunk_start(&block.headers, tx_index, chunk_size)?;
-    irys_types::verify_tx_root_proof(
+    verify_database_tx_root_proof(
         block.tx_root,
         tx_index,
         block.headers.len(),
         &proof.proof,
-        ledger.get_id(),
-        chosen.id,
-        chosen.data_tree_root,
-        chosen.data_size,
-        chosen.prefix_size,
-        chosen.metadata_format,
-        chunk_size,
+        DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
         block_chunk_start,
     )?;
     let cpu_nanos = fit_nanos(cpu_at.elapsed())?;
@@ -487,6 +485,7 @@ pub fn derive_tx_path_synthetic_with(
     pool: Option<&rayon::ThreadPool>,
 ) -> eyre::Result<DerivedTxPath> {
     eyre::ensure!(!tx_ids.is_empty(), "synthetic tx set is empty");
+    checked_tx_chunk_count(1, chunk_size)?;
     let started = Instant::now();
     let cpu_nanos;
     let block = db
@@ -587,7 +586,7 @@ fn tx_chunk_start(
 ) -> eyre::Result<u64> {
     headers[..index].iter().try_fold(0_u64, |start, header| {
         start
-            .checked_add(header.data_size.div_ceil(chunk_size))
+            .checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
             .ok_or_else(|| eyre!("tx chunk range overflow"))
     })
 }
@@ -598,16 +597,11 @@ fn tree_for_headers(
     chunk_size: u64,
 ) -> eyre::Result<(H256, NotedTree<TxRootDomain>)> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
-    let leaves = headers
+    let entries = headers
         .iter()
-        .map(|header| {
-            (
-                DataTransactionLedger::tx_root_leaf(ledger_id, header).0,
-                header.data_size.div_ceil(chunk_size),
-            )
-        })
+        .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size))
         .collect::<Vec<_>>();
-    let tree = NotedTree::<TxRootDomain>::from_leaves(&leaves)?;
+    let tree = NotedTree::<TxRootDomain>::from_entries(&entries)?;
     Ok((H256(*tree.root().as_bytes()), tree))
 }
 
@@ -625,18 +619,12 @@ fn proof_for_headers(
     let (tx_root, root) = tree_for_headers(ledger_id, headers, chunk_size)?;
     let proof = proof_at(&root, headers, index, chunk_size)?;
     let header = &headers[index];
-    irys_types::verify_tx_root_proof(
+    verify_database_tx_root_proof(
         tx_root,
         index,
         headers.len(),
         &proof.proof,
-        ledger_id,
-        header.id,
-        header.data_tree_root,
-        header.data_size,
-        header.prefix_size,
-        header.metadata_format,
-        chunk_size,
+        DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
         tx_chunk_start(headers, index, chunk_size)?,
     )?;
     Ok((tx_root, proof))
@@ -649,15 +637,35 @@ fn proof_at(
     chunk_size: u64,
 ) -> eyre::Result<TxRootProof> {
     let end = headers[..=index].iter().try_fold(0_u64, |end, header| {
-        end.checked_add(header.data_size.div_ceil(chunk_size))
+        end.checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
             .ok_or_else(|| eyre!("tx chunk range overflow"))
     })?;
     Ok(TxRootProof {
         last_chunk_index: end
             .checked_sub(1)
             .ok_or_else(|| eyre!("tx has zero data_size"))?,
-        proof: tree.proof(index)?,
+        proof: tree.proof(index)?.into_bytes(),
     })
+}
+
+fn verify_database_tx_root_proof(
+    tx_root: H256,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+    entry: TxRootEntry,
+    block_chunk_offset: u64,
+) -> Result<std::ops::Range<u64>, irys_types::TxRootError> {
+    let root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
+    let proof = NotedProof::<TxRootDomain>::from_database(proof.to_vec());
+    irys_types::verify_tx_root_proof(
+        &root,
+        leaf_index,
+        leaf_count,
+        &proof,
+        &entry,
+        block_chunk_offset,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -741,7 +749,7 @@ fn assign_tx_index(
         .ok_or_else(|| eyre!("ledger span underflow at height {}", bounds.height))?;
     let mut cursor = bounds.start;
     for (index, header) in headers.iter().enumerate() {
-        let chunks = header.data_size.div_ceil(chunk_size);
+        let chunks = checked_tx_chunk_count(header.data_size, chunk_size)?;
         let next = cursor
             .checked_add(chunks)
             .ok_or_else(|| eyre!("chunk cursor overflow"))?;
@@ -867,6 +875,17 @@ pub fn cross_check_derived(
     // The same checks as `poa_is_valid`: the tx leaf covers the tx's chunk
     // range, and the data path opens exactly the chunk at this offset.
     let chunk_size = geometry.chunk_size();
+    let expected_tx_ledger_start = derived
+        .ledger_start
+        .checked_add(derived.tx_chunk_start)
+        .ok_or_else(|| eyre!("derived transaction ledger start overflows"))?;
+    eyre::ensure!(
+        derived.tx_ledger_start == expected_tx_ledger_start,
+        "derived tx ledger start {} does not equal block ledger start {} plus tx chunk start {}",
+        derived.tx_ledger_start,
+        derived.ledger_start,
+        derived.tx_chunk_start,
+    );
     let chunk_index = ledger_offset
         .checked_sub(derived.tx_ledger_start)
         .and_then(|index| u32::try_from(index).ok())
@@ -876,18 +895,20 @@ pub fn cross_check_derived(
             .map_err(|error| {
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
             })?;
-    irys_types::verify_tx_root_proof(
+    verify_database_tx_root_proof(
         derived.tx_root,
         derived.tx_index,
         derived.tx_count,
         &derived.proof.proof,
-        derived.ledger.get_id(),
-        derived.tx_id,
-        DataTreeRoot(derived.data_root),
-        derived.data_size,
-        derived.prefix_size,
-        derived.metadata_format,
-        chunk_size,
+        TxRootEntry {
+            ledger_id: derived.ledger.get_id(),
+            tx_id: derived.tx_id.0,
+            data_tree_root: derived.data_root.0,
+            data_size: derived.data_size,
+            prefix_size: derived.prefix_size,
+            metadata_format: derived.metadata_format,
+            chunk_size,
+        },
         derived.tx_chunk_start,
     )
     .map_err(|error| eyre!("derived tx path does not prove offset {ledger_offset}: {error}"))?;
@@ -1164,6 +1185,22 @@ mod tests {
         )
         .expect("matching path");
 
+        let mut inconsistent_start = derived.clone();
+        inconsistent_start.tx_ledger_start += 1;
+        let mismatch = super::cross_check_derived(
+            &inconsistent_start,
+            8,
+            &geometry,
+            &data_path,
+            &chunk_data,
+            Some(placement),
+        )
+        .expect_err("inconsistent transaction start");
+        assert!(
+            mismatch.to_string().contains("tx ledger start"),
+            "{mismatch}"
+        );
+
         let wrong = super::cross_check_derived(
             &derived,
             8,
@@ -1321,7 +1358,10 @@ mod tests {
                 let (data_root, _) = data_tree(size);
                 header.data_tree_root = DataTreeRoot(data_root);
             }
-            chunk_total = chunk_total.saturating_add(size.div_ceil(chunk_size));
+            chunk_total = chunk_total.saturating_add(
+                irys_types::checked_tx_chunk_count(size, chunk_size)
+                    .expect("test chunk size is positive"),
+            );
             headers.push(header);
         }
         let bounds = super::BlockBounds {
@@ -1376,18 +1416,16 @@ mod tests {
             // checks chunk `local` against the derived data commitment.
             let block_chunk_start =
                 super::tx_chunk_start(&headers, tx_index, chunk_size).expect("chunk start");
-            let validator = irys_types::verify_tx_root_proof(
+            let validator = super::verify_database_tx_root_proof(
                 tx_root,
                 tx_index,
                 headers.len(),
                 &proof.proof,
-                DataLedger::Publish.get_id(),
-                headers[tx_index].id,
-                headers[tx_index].data_tree_root,
-                size,
-                headers[tx_index].prefix_size,
-                headers[tx_index].metadata_format,
-                chunk_size,
+                DataTransactionLedger::tx_root_entry(
+                    DataLedger::Publish.get_id(),
+                    &headers[tx_index],
+                    chunk_size,
+                ),
                 block_chunk_start,
             )
             .map_err(eyre::Report::new)
@@ -1403,7 +1441,7 @@ mod tests {
                     derived.data_size,
                     u32::try_from(local)?,
                     &chunk_data,
-                    data_path,
+                    &irys_data_tree::DataPath::from_bytes(data_path.clone()),
                 )?;
                 Ok(())
             });
@@ -1450,7 +1488,11 @@ mod tests {
         let tree =
             irys_data_tree::DataTree::from_bytes(Geometry::TESTING, &bytes).expect("data tree");
         let proofs = (0..tree.chunk_count())
-            .map(|chunk_index| tree.chunk_proof(chunk_index).expect("chunk proof"))
+            .map(|chunk_index| {
+                tree.chunk_proof(chunk_index)
+                    .expect("chunk proof")
+                    .into_bytes()
+            })
             .collect();
         (H256(*tree.data_tree_root().as_bytes()), proofs)
     }
@@ -1764,6 +1806,13 @@ mod tests {
         .expect("tree");
         assert_eq!(derived.proof, proofs[1]);
         assert_ne!(derived.tx_root, block.data_ledgers[0].tx_root);
+
+        let zero_chunk_size =
+            derive_tx_path_synthetic(&db, &ids, &block.block_hash, 0, 0).unwrap_err();
+        assert!(
+            zero_chunk_size.to_string().contains("chunk_size"),
+            "{zero_chunk_size}"
+        );
 
         block.block_hash = hid(99);
         let missing = derive_tx_path_synthetic(&db, &ids, &block.block_hash, 0, TEST_CHUNK_SIZE);

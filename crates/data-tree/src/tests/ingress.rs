@@ -1,3 +1,4 @@
+use super::{verify_ingress_chunk, verify_ingress_segment};
 use crate::error::{BuildError, SizeError, VerifyError};
 use crate::geometry::{Geometry, SubtreeHeight};
 use crate::hash::{
@@ -5,10 +6,7 @@ use crate::hash::{
     ingress_range_witness, ingress_segment_leaf, size_witness,
 };
 use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
-use crate::{
-    DataTree, IngressTreeBuilder, TreeDomainTag, depth, verify_ingress_chunk,
-    verify_ingress_segment,
-};
+use crate::{DataTree, IngressTreeBuilder, TreeDomainTag, depth};
 use sha2::{Digest as _, Sha256};
 
 const SIGNER: [u8; 20] = [0x31; 20];
@@ -126,9 +124,7 @@ fn reference_root(
         chunk_end,
     )
     .unwrap();
-    IngressRoot::from(
-        *ingress_node(&range_root, &NodeHash::from(*witness.as_bytes())).as_bytes(),
-    )
+    IngressRoot::from(*ingress_node(&range_root, &NodeHash::from(*witness.as_bytes())).as_bytes())
 }
 
 fn build_root(
@@ -959,7 +955,7 @@ fn chunk_attempt(fixture: &OpeningFixture, chunk_index: u32) -> ChunkAttempt {
         chunk_end: fixture.chunk_end,
         chunk_index,
         bytes: fixture.chunks[usize::try_from(chunk_index).unwrap()].clone(),
-        data_path: fixture.tree.chunk_proof(chunk_index).unwrap(),
+        data_path: fixture.tree.chunk_proof(chunk_index).unwrap().into_bytes(),
         ingress_path: fixture.ingress_chunk_path(chunk_index),
     }
 }
@@ -1135,7 +1131,7 @@ fn paired_openings_bind_the_commitment_even_for_identical_opened_bytes() {
 
     let mut chunk = chunk_attempt(&fixture, 2);
     chunk.commitment = other_commitment;
-    chunk.data_path = other_tree.chunk_proof(2).unwrap();
+    chunk.data_path = other_tree.chunk_proof(2).unwrap().into_bytes();
     assert_eq!(chunk_result(&chunk), Err(VerifyError::CommitmentMismatch));
 
     let chunk_index = 2;
@@ -1171,7 +1167,8 @@ fn segment_opening_rejects_exact_negative_cases() {
     let data_path = fixture
         .tree
         .segment_proof(chunk_index, segment_index, &fixture.chunks[2])
-        .unwrap();
+        .unwrap()
+        .into_bytes();
     let ingress_path = fixture.ingress_segment_path(chunk_index, segment_index);
     let check = |signer: &[u8; 20],
                  data_size: u64,

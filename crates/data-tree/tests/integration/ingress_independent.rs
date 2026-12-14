@@ -7,9 +7,9 @@
 use std::fs;
 use std::path::PathBuf;
 
+use super::{verify_ingress_chunk, verify_ingress_segment};
 use irys_data_tree::{
     DataCommitment, DataTree, Geometry, HASH_SIZE, IngressRoot, IngressTreeBuilder,
-    verify_ingress_chunk, verify_ingress_segment,
 };
 use serde::Deserialize;
 

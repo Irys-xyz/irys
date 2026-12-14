@@ -12,11 +12,11 @@ use rstest::rstest;
 
 use super::empty_at_height;
 use super::strategies;
+use super::{verify_chunk, verify_segment};
 use crate::error::VerifyError;
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT};
 use crate::shape::climb;
 use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash};
-use crate::verify::{verify_chunk, verify_segment};
 use crate::{DataTree, chunk_leaf, chunk_root, data_commitment, leaf, node, size_witness};
 
 /// Byte repeated through the garbage hash in the published attack.

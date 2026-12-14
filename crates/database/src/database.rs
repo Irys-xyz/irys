@@ -409,7 +409,7 @@ mod compact_ingress_leaf_tests {
             .expect("one-chunk data tree");
         (
             tree.data_tree_root().into(),
-            Base64(tree.chunk_proof(0).expect("chunk proof")),
+            Base64(tree.chunk_proof(0).expect("chunk proof").into_bytes()),
         )
     }
 

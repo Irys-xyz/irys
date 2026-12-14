@@ -10,12 +10,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
-    MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedPath, NotedTree, SizeError, SubtreeHeight,
-    TxRootDomain, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
-    ingress_range_witness, leaf, node, size_witness, validate_noted_path, verify_chunk,
-    verify_segment, verify_segment_range,
+    MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
+    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, VerifyError, chunk_key,
+    chunk_leaf, chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node,
+    size_witness, verify_noted_path,
 };
 use serde::Deserialize;
 
@@ -23,6 +24,35 @@ use serde::Deserialize;
 const MOD251_MODULUS: usize = 251;
 const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
+
+enum VectorNotedDomain {}
+
+impl NotedTreeDomain for VectorNotedDomain {
+    type Entry = ([u8; HASH_SIZE], u64);
+
+    fn leaf_value(entry: &Self::Entry) -> [u8; HASH_SIZE] {
+        entry.0
+    }
+
+    fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
+        Ok(entry.1)
+    }
+
+    fn leaf_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/leaf");
+        &DOMAIN
+    }
+
+    fn node_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/node");
+        &DOMAIN
+    }
+
+    fn count_hash_domain() -> &'static TaggedHashDomain {
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/count");
+        &DOMAIN
+    }
+}
 
 /// spec §10 primitive group: 4 leaves, node, 6 size witnesses, empty(0..=8),
 /// 3 spec chunk keys plus the printed key at c = 3, and 5 chunk leaves.
@@ -282,10 +312,16 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 proofs,
             } => {
                 let leaves = decode_noted_leaves(leaves);
-                let tree = NotedTree::<TxRootDomain>::from_leaves(&leaves).unwrap();
+                let tree = NotedTree::<VectorNotedDomain>::from_entries(&leaves).unwrap();
                 assert_eq!(tree.leaf_count(), leaves.len(), "{name}");
                 assert_eq!(hex_of(tree.root()), *root, "{name}");
                 for vector in proofs {
+                    assert_eq!(
+                        leaves[vector.leaf_index].0,
+                        decode_hash(&vector.value),
+                        "{name} leaf {}",
+                        vector.leaf_index
+                    );
                     let proof = decode_hex(&vector.proof, name);
                     assert_eq!(
                         hex_of(tree.proof(vector.leaf_index).unwrap()),
@@ -294,17 +330,16 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                         vector.leaf_index
                     );
                     assert_eq!(
-                        validate_noted_path::<TxRootDomain>(
-                            &NodeHash::from(decode_hash(root)),
+                        verify_noted_path(
+                            &NotedRoot::<VectorNotedDomain>::from_untrusted_bytes(decode_hash(
+                                root
+                            )),
                             vector.leaf_index,
                             leaves.len(),
-                            &proof,
+                            &NotedProof::from_untrusted_bytes(proof),
+                            &leaves[vector.leaf_index],
                         ),
-                        Ok(NotedPath {
-                            value: decode_hash(&vector.value),
-                            start: vector.start,
-                            end: vector.end,
-                        }),
+                        Ok(vector.start..vector.end),
                         "{name} leaf {}",
                         vector.leaf_index
                     );
@@ -320,7 +355,8 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 expected_error,
             } => {
                 let tree =
-                    NotedTree::<TxRootDomain>::from_leaves(&decode_noted_leaves(leaves)).unwrap();
+                    NotedTree::<VectorNotedDomain>::from_entries(&decode_noted_leaves(leaves))
+                        .unwrap();
                 // Note-rule cases store the count root of the mutated proof.
                 // A non-zero root at count 0 is not the empty-tree root.
                 let root_is_not_the_leaf_root = matches!(
@@ -335,13 +371,23 @@ fn check_noted(file: &VectorFile<NotedTreeCase>) {
                 } else {
                     assert_eq!(hex_of(tree.root()), *root, "{name}");
                 }
-                let result = validate_noted_path::<TxRootDomain>(
-                    &NodeHash::from(decode_hash(root)),
+                let decoded = decode_noted_leaves(leaves);
+                let entry = decoded
+                    .get(*leaf_index)
+                    .copied()
+                    .unwrap_or(([0; HASH_SIZE], 1));
+                let result = verify_noted_path(
+                    &NotedRoot::<VectorNotedDomain>::from_untrusted_bytes(decode_hash(root)),
                     *leaf_index,
                     *leaf_count,
-                    &decode_hex(proof, name),
+                    &NotedProof::from_untrusted_bytes(decode_hex(proof, name)),
+                    &entry,
                 );
-                let error = result.expect_err("negative noted vector must fail");
+                let NotedVerifyError::Noted(error) =
+                    result.expect_err("negative noted vector must fail")
+                else {
+                    panic!("negative noted vector must fail before entry checks")
+                };
                 assert_eq!(noted_error_kind(&error), *expected_error, "{name}");
             }
         }
@@ -357,6 +403,7 @@ fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
+        NotedError::ChunkSizeZero => "ChunkSizeZero",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
@@ -1618,7 +1665,7 @@ fn check_segment_mutation(geometry: &Geometry, case: &NegativeCase) {
             segment.to_vec(),
             flip_sibling_bit_0(&honest, case.sibling_index.expect("sibling index")),
         ),
-        Mutation::ZeroPadSegment => (zero_pad_segment(geometry, segment), honest),
+        Mutation::ZeroPadSegment => (zero_pad_segment(geometry, segment), honest.into_bytes()),
         Mutation::HonestChunk
         | Mutation::RederivedWitness
         | Mutation::AppendOneZeroHash
@@ -2585,7 +2632,7 @@ fn check_chunk_proof_at_moved_index(geometry: &Geometry, case: &NegativeCase) {
     let honest = tree
         .chunk_proof(proof_chunk_index)
         .unwrap_or_else(|err| panic!("{}: {err}", case.name));
-    let proof = with_size_witness(geometry, honest, case.data_size);
+    let proof = with_size_witness(geometry, honest.into_bytes(), case.data_size);
     let siblings = &proof[..proof.len() - HASH_SIZE];
     let claimed_chunk_count = geometry.chunk_count(case.data_size).unwrap();
     assert_eq!(
@@ -2701,7 +2748,7 @@ fn check_padding_slot(geometry: &Geometry, case: &NegativeCase) {
     let honest = tree
         .segment_proof(case.chunk_index, segment_index, chunk)
         .unwrap_or_else(|err| panic!("{}: {err}", case.name));
-    let proof = with_size_witness(geometry, honest, case.data_size);
+    let proof = with_size_witness(geometry, honest.into_bytes(), case.data_size);
     let claimed_data = data_bytes(MOD251, case.data_size);
     let bytes = segment_slice(
         geometry,

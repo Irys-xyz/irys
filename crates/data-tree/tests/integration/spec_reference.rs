@@ -1457,7 +1457,7 @@ mod differential {
                     &input.bytes,
                     &input.proof,
                 ),
-                irys_data_tree::verify_chunk(
+                crate::verify_chunk(
                     &pair.crate_geometry,
                     &anchored,
                     input.data_size,
@@ -1476,7 +1476,7 @@ mod differential {
                     &input.bytes,
                     &input.proof,
                 ),
-                irys_data_tree::verify_segment(
+                crate::verify_segment(
                     &pair.crate_geometry,
                     &anchored,
                     input.data_size,

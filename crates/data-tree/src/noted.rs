@@ -3,11 +3,12 @@
 //! Each leaf has a positive size and a cumulative exclusive end. A proof opens
 //! the leaf value and proves its half-open range. The caller defines the unit.
 
-use crate::error::NotedError;
+use crate::error::{NotedError, NotedVerifyError};
 use std::marker::PhantomData;
 
 use crate::hash::{
-    NotedTreeDomain, checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node,
+    NotedTreeDomain, TxRootDomain, checked_noted_leaf_count, noted_count_root, noted_leaf,
+    noted_node,
 };
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
@@ -20,8 +21,152 @@ const STEP_SIZE: usize = HASH_SIZE + size_of::<u64>();
 #[derive(Debug)]
 pub struct NotedTree<D: NotedTreeDomain> {
     inner: Option<TreeNode>,
-    count_root: NodeHash,
+    count_root: NotedRoot<D>,
     domain: PhantomData<D>,
+}
+
+/// A noted-tree root that can only be used with its domain.
+#[derive(Debug)]
+pub struct NotedRoot<D: NotedTreeDomain> {
+    hash: NodeHash,
+    domain: PhantomData<D>,
+}
+
+impl<D: NotedTreeDomain> Clone for NotedRoot<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: NotedTreeDomain> Copy for NotedRoot<D> {}
+
+impl<D: NotedTreeDomain> PartialEq for NotedRoot<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
+}
+
+impl<D: NotedTreeDomain> Eq for NotedRoot<D> {}
+
+impl<D: NotedTreeDomain> NotedRoot<D> {
+    /// Raw root bytes for an on-wire or on-disk boundary.
+    pub const fn as_bytes(&self) -> &[u8; HASH_SIZE] {
+        self.hash.as_bytes()
+    }
+
+    fn from_hash(hash: NodeHash) -> Self {
+        Self {
+            hash,
+            domain: PhantomData,
+        }
+    }
+
+    /// Decode bytes supplied by a domain-specific test or vector boundary.
+    /// Production callers should use a source-named constructor when one exists.
+    pub fn from_untrusted_bytes(bytes: [u8; HASH_SIZE]) -> Self {
+        Self::from_hash(NodeHash::from(bytes))
+    }
+}
+
+impl<D: NotedTreeDomain> AsRef<[u8]> for NotedRoot<D> {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl NotedRoot<TxRootDomain> {
+    /// Decode a node-ledger `tx_root` from a signed block header.
+    pub fn from_header(bytes: [u8; HASH_SIZE]) -> Self {
+        Self::from_hash(NodeHash::from(bytes))
+    }
+}
+
+/// Noted proof bytes that can only be used with their domain.
+#[derive(Debug)]
+pub struct NotedProof<D: NotedTreeDomain> {
+    bytes: Vec<u8>,
+    domain: PhantomData<D>,
+}
+
+impl<D: NotedTreeDomain> Clone for NotedProof<D> {
+    fn clone(&self) -> Self {
+        Self::from_bytes(self.bytes.clone())
+    }
+}
+
+impl<D: NotedTreeDomain> PartialEq for NotedProof<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl<D: NotedTreeDomain> Eq for NotedProof<D> {}
+
+impl<D: NotedTreeDomain> NotedProof<D> {
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            domain: PhantomData,
+        }
+    }
+
+    /// Raw proof bytes for an on-wire or on-disk boundary.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Raw proof bytes as a slice.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Consume the typed proof at an on-wire or on-disk boundary.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Decode bytes supplied by a domain-specific test or vector boundary.
+    /// Production callers should use a source-named constructor when one exists.
+    pub fn from_untrusted_bytes(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl<D: NotedTreeDomain> AsRef<[u8]> for NotedProof<D> {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl<D: NotedTreeDomain> std::ops::Deref for NotedProof<D> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_bytes()
+    }
+}
+
+impl<D: NotedTreeDomain> std::ops::DerefMut for NotedProof<D> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.bytes
+    }
+}
+
+impl NotedProof<TxRootDomain> {
+    /// Decode transaction-path bytes carried by a block PoA.
+    pub fn from_block(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
+
+    /// Decode transaction-path bytes carried by a receipt JSON value.
+    pub fn from_receipt(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
+
+    /// Decode transaction-path bytes read from a database row.
+    pub fn from_database(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
 }
 
 /// The leaf and half-open range opened by a noted proof.
@@ -55,42 +200,48 @@ enum TreeNodeKind {
 }
 
 impl<D: NotedTreeDomain> NotedTree<D> {
-    /// Build a tree from `(value, size)` leaves in order.
+    /// Build a tree from complete domain entries in order.
     ///
     /// An empty list has a root of 32 zero bytes. The count wrapper is not
     /// applied. The builder rejects a size of 0 at any position, a leaf count
     /// above `u32::MAX`, and a cumulative end that does not fit in `u64`
     /// (spec §13).
-    pub fn from_leaves(leaves: &[([u8; HASH_SIZE], u64)]) -> Result<Self, NotedError> {
-        if leaves.is_empty() {
+    pub fn from_entries(entries: &[D::Entry]) -> Result<Self, NotedError> {
+        if entries.is_empty() {
             return Ok(Self {
                 inner: None,
-                count_root: noted_count_root::<D>(&NodeHash::from([0; HASH_SIZE]), 0)?,
+                count_root: NotedRoot::from_hash(noted_count_root::<D>(
+                    &NodeHash::from([0; HASH_SIZE]),
+                    0,
+                )?),
                 domain: PhantomData,
             });
         }
-        checked_noted_leaf_count(leaves.len())?;
+        checked_noted_leaf_count(entries.len())?;
         let mut end = 0_u64;
-        let mut nodes = Vec::with_capacity(leaves.len());
-        for (leaf_index, (value, size)) in leaves.iter().enumerate() {
-            if *size == 0 {
+        let mut nodes = Vec::with_capacity(entries.len());
+        for (leaf_index, entry) in entries.iter().enumerate() {
+            let value = D::leaf_value(entry);
+            let size = D::leaf_size(entry)?;
+            if size == 0 {
                 return Err(NotedError::ZeroSizeLeaf { leaf_index });
             }
             end = end
-                .checked_add(*size)
+                .checked_add(size)
                 .ok_or(NotedError::OffsetOverflow { leaf_index })?;
             nodes.push(TreeNode {
-                hash: noted_leaf::<D>(value, end),
+                hash: noted_leaf::<D>(&value, end),
                 end,
                 leaf_count: 1,
-                kind: TreeNodeKind::Leaf { value: *value },
+                kind: TreeNodeKind::Leaf { value },
             });
         }
         while nodes.len() > 1 {
             nodes = build_layer::<D>(nodes);
         }
         let inner = nodes.pop().expect("the input has at least one leaf");
-        let count_root = noted_count_root::<D>(&inner.hash, inner.leaf_count)?;
+        let count_root =
+            NotedRoot::from_hash(noted_count_root::<D>(&inner.hash, inner.leaf_count)?);
         Ok(Self {
             inner: Some(inner),
             count_root,
@@ -99,7 +250,7 @@ impl<D: NotedTreeDomain> NotedTree<D> {
     }
 
     /// Return the tree root.
-    pub fn root(&self) -> NodeHash {
+    pub fn root(&self) -> NotedRoot<D> {
         self.count_root
     }
 
@@ -112,7 +263,7 @@ impl<D: NotedTreeDomain> NotedTree<D> {
     }
 
     /// Return the leaf-to-root proof for `leaf_index` (spec §13).
-    pub fn proof(&self, leaf_index: usize) -> Result<Vec<u8>, NotedError> {
+    pub fn proof(&self, leaf_index: usize) -> Result<NotedProof<D>, NotedError> {
         let Some(inner) = &self.inner else {
             return Err(NotedError::LeafIndexOutOfRange {
                 leaf_index,
@@ -134,15 +285,61 @@ impl<D: NotedTreeDomain> NotedTree<D> {
         let mut proof = Vec::with_capacity(capacity);
         append_proof(inner, leaf_index, &mut proof);
         debug_assert_eq!(proof.len(), capacity);
-        Ok(proof)
+        Ok(NotedProof::from_bytes(proof))
     }
+}
+
+/// Verify a typed noted proof against the entry selected by its domain.
+///
+/// The domain is inferred from `root`, `proof`, and `entry`; callers cannot
+/// select a different hash domain while keeping those values typed.
+///
+/// ```compile_fail
+/// use irys_data_tree::{NotedProof, NotedRoot, TxRootDomain, TxRootEntry, verify_noted_path};
+///
+/// enum OtherDomain {}
+/// let root: NotedRoot<TxRootDomain> = NotedRoot::from_header([0; 32]);
+/// let proof: NotedProof<TxRootDomain> = NotedProof::from_receipt(Vec::new());
+/// let entry = TxRootEntry {
+///     ledger_id: 0, tx_id: [0; 32], data_tree_root: [0; 32], data_size: 1,
+///     prefix_size: 0, metadata_format: 0, chunk_size: 1,
+/// };
+/// let other_root: &NotedRoot<OtherDomain> = &root;
+/// verify_noted_path(other_root, 0, 1, &proof, &entry);
+/// ```
+pub fn verify_noted_path<D: NotedTreeDomain>(
+    root: &NotedRoot<D>,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &NotedProof<D>,
+    entry: &D::Entry,
+) -> Result<std::ops::Range<u64>, NotedVerifyError> {
+    let opened = validate_noted_path::<D>(&root.hash, leaf_index, leaf_count, proof.as_bytes())?;
+    let expected = D::leaf_value(entry);
+    if opened.value != expected {
+        return Err(NotedVerifyError::EntryMismatch {
+            expected,
+            actual: opened.value,
+        });
+    }
+    let expected = D::leaf_size(entry)?;
+    let actual = opened.end - opened.start;
+    if actual != expected {
+        return Err(NotedVerifyError::RangeWidthMismatch {
+            expected,
+            actual,
+            actual_start: opened.start,
+            actual_end: opened.end,
+        });
+    }
+    Ok(opened.start..opened.end)
 }
 
 /// Check a leaf-to-root noted proof against `root` (spec §13).
 ///
 /// Directions come only from `leaf_index` and `leaf_count`. Pivots are checked
 /// as range notes. They never select a direction.
-pub fn validate_noted_path<D: NotedTreeDomain>(
+pub(crate) fn validate_noted_path<D: NotedTreeDomain>(
     root: &NodeHash,
     leaf_index: usize,
     leaf_count: usize,
