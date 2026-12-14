@@ -5756,6 +5756,7 @@ mod tests {
                 minimum_partition_ids: 0,
                 // `assigned_module_with_fission` builds its consensus with this count.
                 entropy_packing_iterations: 1,
+                activation_difficulty: None,
             }
         });
         let sm_dir = irys_testing_utils::utils::TempDirBuilder::new().build();

@@ -7,9 +7,10 @@ use actix_web::test::{TestRequest, call_service, read_body_json};
 use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
 use irys_types::partition_packing::PartitionPacking;
 use irys_types::{
-    ConsensusConfig, H256, NodeConfig, PartitionChunkOffset, UnixTimestamp,
+    ConsensusConfig, H256, NodeConfig, PartitionChunkOffset, U256, UnixTimestamp,
     hardfork_config::Fission,
 };
+use rstest::rstest;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Puts genesis 10 s in the past and returns an activation timestamp just after
@@ -23,6 +24,47 @@ fn activation_after_genesis(c: &mut ConsensusConfig) -> UnixTimestamp {
         - 10;
     c.genesis.timestamp_millis = u128::from(genesis_secs) * 1000;
     UnixTimestamp::from_secs(genesis_secs + 1)
+}
+
+/// Fission from genesis, with the fixed `activation_difficulty` set when
+/// `fixed_activation_difficulty`. The fixed case sets one packed partition so
+/// the test can compute the derived and legacy genesis difficulties. The fixed
+/// value is one below the derived one: it mines as fast, and it differs from
+/// both, so the case cannot test the derived path by accident.
+fn fission_from_genesis(
+    consensus: &mut ConsensusConfig,
+    fixed_activation_difficulty: bool,
+) -> Option<U256> {
+    let mut fission = Fission {
+        activation_timestamp: UnixTimestamp::from_secs(0),
+        partition_chunks: 8,
+        recall_chunks: 2,
+        target_ingress_bytes_per_second: 32,
+        minimum_partition_ids: 0,
+        // Above the legacy count, so genesis assignments must pack and mine at Fission's.
+        entropy_packing_iterations: consensus
+            .entropy_packing_iterations
+            .checked_mul(2)
+            .expect("twice the testing iterations fits in u32"),
+        activation_difficulty: None,
+    };
+    if fixed_activation_difficulty {
+        consensus.genesis.initial_packed_partitions = Some(1.0);
+        let derived =
+            irys_types::calculate_initial_difficulty(consensus, fission.recall_chunks, 1.0)
+                .expect("Fission genesis difficulty is valid");
+        let legacy = irys_types::calculate_initial_difficulty(
+            consensus,
+            consensus.num_chunks_in_recall_range,
+            1.0,
+        )
+        .expect("legacy genesis difficulty is valid");
+        let fixed = derived - U256::from(1);
+        assert_ne!(fixed, legacy);
+        fission.activation_difficulty = Some(fixed);
+    }
+    consensus.hardforks.fission = Some(fission);
+    fission.activation_difficulty
 }
 
 #[test_log::test(tokio::test)]
@@ -42,6 +84,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         entropy_packing_iterations: c.entropy_packing_iterations,
+        activation_difficulty: None,
     };
     c.hardforks.fission = Some(resize);
     let node = IrysNodeTest::new_genesis(config)
@@ -100,7 +143,10 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
         previous.diff,
         &parent.config.consensus.difficulty_adjustment,
     );
-    assert_eq!(activation.diff, resize.activation_difficulty(normal, 10));
+    assert_eq!(
+        activation.diff,
+        resize.scaled_activation_difficulty(normal, 10)
+    );
     assert_eq!(activation.last_diff_timestamp, activation.timestamp);
     let geometry = epoch.geometry();
     assert_eq!(geometry.partition_chunks, 8);
@@ -294,6 +340,7 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         entropy_packing_iterations: fission_iterations,
+        activation_difficulty: None,
     });
 
     let genesis = IrysNodeTest::new_genesis(config)
@@ -510,6 +557,7 @@ async fn heavy_partition_resize_reorg_selects_branch_activation() -> eyre::Resul
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         entropy_packing_iterations: fission_iterations,
+        activation_difficulty: None,
     });
     let resize = c.hardforks.fission.take().unwrap();
     let genesis = IrysNodeTest::new_genesis(config)
@@ -677,6 +725,7 @@ async fn partition_resize_pending_blocks_keep_ledgers_empty() -> eyre::Result<()
         target_ingress_bytes_per_second: 32,
         minimum_partition_ids: 0,
         entropy_packing_iterations: c.entropy_packing_iterations,
+        activation_difficulty: None,
     });
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_PENDING", 30)
@@ -930,8 +979,13 @@ where
 /// assignment takes the Fission packing count, its children
 /// mine the resized geometry with the genesis difficulty unscaled, data ledgers
 /// accept data from block 1, and a restart keeps the activation, pool and assignments.
+#[rstest]
+#[case::derived(false)]
+#[case::fixed(true)]
 #[test_log::test(tokio::test)]
-async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
+async fn heavy_partition_resize_from_genesis_and_restart(
+    #[case] fixed_activation_difficulty: bool,
+) -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let c = config.consensus.get_mut();
     c.num_chunks_in_partition = 20;
@@ -939,22 +993,14 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
     c.block_migration_depth = 2;
     c.block_tree_depth = 6;
     c.epoch.submit_ledger_epoch_length = 100;
-    c.hardforks.fission = Some(Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        // Above the legacy count, so genesis assignments must pack and mine at Fission's.
-        entropy_packing_iterations: c
-            .entropy_packing_iterations
-            .checked_mul(2)
-            .expect("twice the testing iterations fits in u32"),
-    });
+    let activation_difficulty = fission_from_genesis(c, fixed_activation_difficulty);
     let node = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_GENESIS", 30)
         .await;
     let genesis = node.get_block_by_height(0).await?;
+    if let Some(fixed) = activation_difficulty {
+        assert_eq!(genesis.diff, fixed);
+    }
     let epoch = node
         .node_ctx
         .block_tree_guard
@@ -1003,6 +1049,9 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
         child.diff, genesis.diff,
         "genesis difficulty is not rescaled"
     );
+    if let Some(fixed) = activation_difficulty {
+        assert_eq!(child.diff, fixed);
+    }
     assert_eq!(child.ledger_total_chunks(irys_types::DataLedger::Submit), 2);
     assert!(
         child.data_ledgers[irys_types::DataLedger::Submit]
@@ -1029,8 +1078,13 @@ async fn heavy_partition_resize_from_genesis_and_restart() -> eyre::Result<()> {
 /// activation, gets the resize journal on its drives at startup, validates the
 /// genesis node's resized blocks, mines a block the genesis node accepts, and
 /// ends with the same pool and assignments as the genesis node.
+#[rstest]
+#[case::derived(false)]
+#[case::fixed(true)]
 #[test_log::test(tokio::test)]
-async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Result<()> {
+async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
+    #[case] fixed_activation_difficulty: bool,
+) -> eyre::Result<()> {
     let mut config = NodeConfig::testing_with_epochs(4);
     let signer = config.new_random_signer();
     config.fund_genesis_accounts(vec![&signer]);
@@ -1038,21 +1092,14 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Res
     c.num_chunks_in_partition = 20;
     c.num_chunks_in_recall_range = 10;
     c.epoch.submit_ledger_epoch_length = 100;
-    c.hardforks.fission = Some(Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
-        partition_chunks: 8,
-        recall_chunks: 2,
-        target_ingress_bytes_per_second: 32,
-        minimum_partition_ids: 0,
-        // Above the legacy count, so genesis assignments must pack and mine at Fission's.
-        entropy_packing_iterations: c
-            .entropy_packing_iterations
-            .checked_mul(2)
-            .expect("twice the testing iterations fits in u32"),
-    });
+    let activation_difficulty = fission_from_genesis(c, fixed_activation_difficulty);
     let genesis = IrysNodeTest::new_genesis(config)
         .start_and_wait_for_packing("RESIZE_GENESIS_NET", 30)
         .await;
+    let genesis_block = genesis.get_block_by_height(0).await?;
+    if let Some(fixed) = activation_difficulty {
+        assert_eq!(genesis_block.diff, fixed);
+    }
     let genesis_resize = genesis
         .node_ctx
         .block_tree_guard
@@ -1064,6 +1111,10 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines() -> eyre::Res
 
     // Brings the peer through block sync, its pledge and an epoch block.
     let peer = genesis.testing_peer_with_assignments(&signer).await?;
+    if let Some(fixed) = activation_difficulty {
+        assert_eq!(peer.get_block_by_height(0).await?.diff, fixed);
+        assert_eq!(genesis.get_block_by_height(1).await?.diff, fixed);
+    }
     let epoch = peer
         .node_ctx
         .block_tree_guard

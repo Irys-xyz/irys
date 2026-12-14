@@ -29,6 +29,7 @@ pub(crate) fn fission_params_for_testing(
         target_ingress_bytes_per_second: 1,
         minimum_partition_ids: 0,
         entropy_packing_iterations: consensus.entropy_packing_iterations,
+        activation_difficulty: None,
     };
     params
         .validate(consensus)

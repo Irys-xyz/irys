@@ -105,6 +105,12 @@ pub(crate) fn import_genesis_to_db(genesis_dir: &Path, config: &Config) -> eyre:
         );
     }
 
+    irys_chain::genesis_builder::ensure_genesis_matches_fission_activation(
+        config,
+        &genesis_block,
+        &commitments,
+    )?;
+
     let db = cli_init_irys_db(DatabaseEnvKind::RW)?;
     let block_index = BlockIndex::new(&config.node_config, db.clone())?;
 

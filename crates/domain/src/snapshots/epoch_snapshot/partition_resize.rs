@@ -205,6 +205,7 @@ mod tests {
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
             entropy_packing_iterations: fission_iterations,
+            activation_difficulty: None,
         });
         let mut snapshot = EpochSnapshot {
             config: Config::new_with_random_peer_id(node),
@@ -308,7 +309,7 @@ mod tests {
                 .hardforks
                 .fission
                 .unwrap()
-                .activation_difficulty(previous.diff, 10)
+                .scaled_activation_difficulty(previous.diff, 10)
         );
         block.diff = difficulty;
         block.last_diff_timestamp =
@@ -655,6 +656,7 @@ mod tests {
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
             entropy_packing_iterations: fission_iterations,
+            activation_difficulty: None,
         });
         let config = Config::new_with_random_peer_id(node);
         let legacy = PartitionPacking::legacy(&config.consensus);

@@ -1880,6 +1880,7 @@ mod tests {
             target_ingress_bytes_per_second: 32,
             minimum_partition_ids: 0,
             entropy_packing_iterations: c.entropy_packing_iterations,
+            activation_difficulty: None,
         };
         c.hardforks.fission = Some(fission);
         let config = Config::new_with_random_peer_id(node_config);

@@ -375,6 +375,7 @@ fn test_config_with_fission(activation_secs: u64) -> Config {
             .entropy_packing_iterations
             .checked_add(1)
             .expect("legacy packing iterations plus 1 fits in u32"),
+        activation_difficulty: None,
     });
     Config::new_with_random_peer_id(config)
 }
@@ -422,7 +423,8 @@ async fn fission_genesis_difficulty_is_sized_once(
         assert_eq!(genesis.diff, resized_diff);
         assert_ne!(
             genesis.diff,
-            fission.activation_difficulty(resized_diff, consensus.num_chunks_in_recall_range),
+            fission
+                .scaled_activation_difficulty(resized_diff, consensus.num_chunks_in_recall_range),
             "the resized genesis difficulty must not be scaled again"
         );
         assert_eq!(context.geometry().recall_chunks, fission.recall_chunks);
@@ -462,7 +464,7 @@ async fn fission_genesis_difficulty_is_sized_once(
     } else {
         assert_eq!(
             epoch_diff,
-            fission.activation_difficulty(normal, consensus.num_chunks_in_recall_range)
+            fission.scaled_activation_difficulty(normal, consensus.num_chunks_in_recall_range)
         );
     }
 }
@@ -775,7 +777,11 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
         &legacy.commitments,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("built without Fission"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not match a Fission genesis built from this config"),
+        "{err}"
+    );
 
     // Legacy rate 2 x 0.3 rounds to 1 hash; Fission rate 1 x 0.3 rounds to 0.
     // The guard must refuse with the activation message, not tell the operator
@@ -798,5 +804,184 @@ async fn fission_genesis_activation_guard_refuses_legacy_genesis() {
         &legacy_low_rate.commitments,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("built without Fission"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not match a Fission genesis built from this config"),
+        "{err}"
+    );
+}
+
+/// A genesis E uses the fixed activation difficulty without scaling it.
+#[tokio::test]
+async fn fission_genesis_uses_fixed_activation_difficulty() {
+    use irys_chain::genesis_builder::ensure_genesis_matches_fission_activation;
+    use irys_types::{U256, hardfork_config::Fission};
+
+    let miners = test_miners();
+    let mut node_config = test_config_with_fission(0).node_config.clone();
+    let fission = node_config
+        .consensus
+        .get_mut()
+        .hardforks
+        .fission
+        .as_mut()
+        .unwrap();
+    *fission = Fission {
+        activation_difficulty: Some(U256::from(1_000_000_u64)),
+        ..*fission
+    };
+    let config = Config::new_with_random_peer_id(node_config);
+    let output = build_signed_genesis_block(&config, &miners).await.unwrap();
+    assert_eq!(output.block.diff, U256::from(1_000_000_u64));
+    ensure_genesis_matches_fission_activation(&config, &output.block, &output.commitments).unwrap();
+
+    let legacy_config = test_config();
+    let legacy = build_signed_genesis_block(&legacy_config, &miners)
+        .await
+        .unwrap();
+    let err =
+        ensure_genesis_matches_fission_activation(&config, &legacy.block, &legacy.commitments)
+            .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not match [hardforks.fission] activation_difficulty 1000000"),
+        "{err}"
+    );
+
+    // A fixed difficulty is invalid when E is after genesis. Both public
+    // builders run this check before they return.
+    let mut later_config = test_config_with_fission(1_800_000_000).node_config.clone();
+    later_config
+        .consensus
+        .get_mut()
+        .hardforks
+        .fission
+        .as_mut()
+        .unwrap()
+        .activation_difficulty = Some(U256::from(1_000_000_u64));
+    let later_config = Config::new_with_random_peer_id(later_config);
+    let err = build_signed_genesis_block(&later_config, &miners)
+        .await
+        .err()
+        .expect("a later E must reject the fixed difficulty");
+    assert!(
+        err.to_string().contains("activation_difficulty")
+            && err.to_string().contains("not the Fission activation block"),
+        "{err}"
+    );
+    let err = build_genesis_block_from_commitments(
+        &later_config,
+        legacy.commitments.clone(),
+        &miners[0].signing_key,
+    )
+    .err()
+    .expect("a later E must reject the fixed difficulty");
+    assert!(
+        err.to_string().contains("activation_difficulty")
+            && err.to_string().contains("not the Fission activation block"),
+        "{err}"
+    );
+
+    // With no fixed value, a later activation passes as before.
+    let later_config = test_config_with_fission(1_800_000_000);
+    let later = build_signed_genesis_block(&later_config, &miners)
+        .await
+        .unwrap();
+    ensure_genesis_matches_fission_activation(&later_config, &later.block, &later.commitments)
+        .unwrap();
+
+    // A fixed value equal to the legacy genesis difficulty would let a legacy
+    // genesis pass as a Fission one.
+    let mut same_as_legacy = config.node_config.clone();
+    if let Some(fission) = same_as_legacy
+        .consensus
+        .get_mut()
+        .hardforks
+        .fission
+        .as_mut()
+    {
+        fission.activation_difficulty = Some(legacy.block.diff);
+    }
+    let same_as_legacy = Config::new_with_random_peer_id(same_as_legacy);
+    let err = build_signed_genesis_block(&same_as_legacy, &miners)
+        .await
+        .err()
+        .expect("the builder must reject an ambiguous fixed difficulty");
+    assert!(err.to_string().contains("cannot tell"), "{err}");
+
+    // The fixed path must fail closed when the legacy fingerprint cannot be
+    // computed.
+    let mut low_rate = config.node_config.clone();
+    low_rate
+        .consensus
+        .get_mut()
+        .genesis
+        .initial_packed_partitions = Some(0.1);
+    let low_rate = Config::new_with_random_peer_id(low_rate);
+    let err = build_signed_genesis_block(&low_rate, &miners)
+        .await
+        .err()
+        .expect("the builder must require a legacy difficulty fingerprint");
+    assert!(
+        err.to_string()
+            .contains("cannot compute the legacy genesis difficulty"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("Increase consensus.genesis.initial_packed_partitions"),
+        "{err}"
+    );
+
+    let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
+    assert!(snapshot.partition_resize.is_some(), "genesis is E");
+}
+
+/// At a genesis activation, each ledger gets `ceil(one epoch of target ingress
+/// / partition_chunks)` slots. Slots are filled in ledger order. When one
+/// epoch of ingress fits one partition, every ledger gets one slot with a
+/// partition.
+#[tokio::test]
+async fn fission_genesis_derived_reserve_gives_every_ledger_a_partition() {
+    use irys_types::{DataLedger, hardfork_config::Fission};
+
+    let miners = vec![GenesisMinerEntry {
+        signing_key: SigningKey::from_slice(&hex::decode(KEY_A).unwrap()).unwrap(),
+        pledge_count: 20,
+    }];
+    let mut node_config = test_config_with_fission(0).node_config.clone();
+    let consensus = node_config.consensus.get_mut();
+    let partition_chunks = 8;
+    let target_ingress_bytes_per_second = partition_chunks * consensus.chunk_size
+        / consensus.epoch.num_blocks_in_epoch
+        / consensus.difficulty_adjustment.block_time;
+    assert!(target_ingress_bytes_per_second > 0);
+    let fission = consensus.hardforks.fission.as_mut().unwrap();
+    *fission = Fission {
+        partition_chunks,
+        target_ingress_bytes_per_second,
+        ..*fission
+    };
+    let fission = *fission;
+    let reserve_chunks = fission.reserve_chunks(consensus).unwrap();
+    assert!((1..=partition_chunks).contains(&reserve_chunks));
+    let config = Config::new_with_random_peer_id(node_config);
+    let output = build_signed_genesis_block(&config, &miners).await.unwrap();
+    let snapshot = EpochSnapshot::new(output.block, output.commitments, &config);
+    assert!(snapshot.partition_resize.is_some(), "genesis is E");
+
+    for ledger in snapshot.ledgers.active_ledgers() {
+        let slots = snapshot.ledgers.get_slots(ledger);
+        assert_eq!(slots.len(), 1, "{ledger:?} keeps only its epoch-0 slot");
+        assert!(
+            !slots[0].partitions.is_empty(),
+            "{ledger:?} slot 0 has no partition"
+        );
+    }
+    assert!(
+        snapshot
+            .ledgers
+            .active_ledgers()
+            .contains(&DataLedger::Submit)
+    );
 }

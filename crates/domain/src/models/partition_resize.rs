@@ -362,6 +362,7 @@ mod tests {
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
                 entropy_packing_iterations: c.entropy_packing_iterations,
+                activation_difficulty: None,
             });
             let config = Config::new_with_random_peer_id(node);
             let state = PartitionResizeState {
@@ -514,6 +515,7 @@ mod tests {
             target_ingress_bytes_per_second: 1,
             minimum_partition_ids: 0,
             entropy_packing_iterations: c.entropy_packing_iterations,
+            activation_difficulty: None,
         });
         let config = Config::new_with_random_peer_id(node);
         let state = PartitionResizeState {
@@ -575,6 +577,7 @@ mod tests {
             target_ingress_bytes_per_second: 1,
             minimum_partition_ids: 0,
             entropy_packing_iterations: c.entropy_packing_iterations,
+            activation_difficulty: None,
         });
         let config = Config::new_with_random_peer_id(node);
         let state = PartitionResizeState {
@@ -709,6 +712,7 @@ mod tests {
             target_ingress_bytes_per_second: 1,
             minimum_partition_ids: 0,
             entropy_packing_iterations: c.entropy_packing_iterations,
+            activation_difficulty: None,
         });
         let config = Config::new_with_random_peer_id(node);
         let state = PartitionResizeState {
