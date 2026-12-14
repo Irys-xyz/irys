@@ -1,6 +1,7 @@
 use crate::ApiState;
 use crate::error::{ApiError, ApiStatusResponse};
 use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
+use crate::routes::{MAX_UNPACK_CHUNKS, UNPACK_GATE};
 use actix_web::{
     HttpResponse, Result,
     web::{self, Json},
@@ -14,21 +15,23 @@ use irys_actors::{
     block_tree_service,
     mempool_service::{MempoolServiceMessage, TxIngressError},
 };
-use irys_database::{canonical_header_at_height, database, db::IrysDatabaseExt as _};
+use irys_database::{
+    canonical_header_at_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
+};
 use irys_domain::EpochSnapshot;
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTransactionLedger,
     DataTreeRoot, H256, IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt,
-    UnixTimestamp,
+    TxRootAnchor, UnixTimestamp,
     data_tree::{DataPath, segment_range_proof_from_chunk_proofs},
-    option_u64_stringify, u64_stringify,
+    option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, info};
 
 /// The receipt endpoint uses the existing internal response limit of 64 chunks.
-pub const MAX_TX_RECEIPT_LENGTH: u64 = 64 * TX_RECEIPT_GEOMETRY.chunk_size();
+pub const MAX_TX_RECEIPT_LENGTH: u64 = MAX_UNPACK_CHUNKS * TX_RECEIPT_GEOMETRY.chunk_size();
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +69,31 @@ pub async fn get_tx_receipt(
     Ok(Json(receipt))
 }
 
+fn validated_receipt_length(
+    tx: &DataTransactionHeader,
+    requested_length: Option<u64>,
+) -> Result<u64, ApiError> {
+    let minimum_length = requested_length.unwrap_or(tx.prefix_size);
+    if minimum_length < tx.prefix_size {
+        return Err(ApiError::Custom(format!(
+            "length {minimum_length} is less than prefix_size {}",
+            tx.prefix_size
+        )));
+    }
+    if minimum_length > tx.data_size {
+        return Err(ApiError::Custom(format!(
+            "length {minimum_length} exceeds data_size {}",
+            tx.data_size
+        )));
+    }
+    if minimum_length > MAX_TX_RECEIPT_LENGTH {
+        return Err(ApiError::Custom(format!(
+            "length {minimum_length} exceeds the receipt limit {MAX_TX_RECEIPT_LENGTH}"
+        )));
+    }
+    Ok(minimum_length)
+}
+
 async fn build_tx_receipt(
     state: &web::Data<ApiState>,
     ledger: DataLedger,
@@ -77,15 +105,15 @@ async fn build_tx_receipt(
             err: String::from("the node does not use the receipt protocol geometry"),
         });
     }
-    let height = match ledger {
-        DataLedger::Submit => tx.metadata().included_height,
-        DataLedger::Publish => tx.metadata().promoted_height,
-        _ => None,
-    }
-    .ok_or_else(|| ApiError::ErrNoId {
-        id: tx.id.to_string(),
-        err: format!("transaction is not included in the {ledger:?} ledger"),
-    })?;
+
+    // Reject invalid lengths before canonical header, ledger header, or chunk storage reads.
+    let minimum_length = validated_receipt_length(tx, requested_length)?;
+
+    let height =
+        canonical_receipt_height(state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
+            id: tx.id.to_string(),
+            err: format!("transaction is not included in the {ledger:?} ledger"),
+        })?;
     let block = canonical_block_at_height(state, height)?.ok_or_else(|| ApiError::ErrNoId {
         id: tx.id.to_string(),
         err: format!("canonical inclusion block at height {height} is not available"),
@@ -172,25 +200,6 @@ async fn build_tx_receipt(
             .map_or(0, |entry| entry.total_chunks)
     };
 
-    let minimum_length = requested_length.unwrap_or(tx.prefix_size);
-    if minimum_length < tx.prefix_size {
-        return Err(ApiError::Custom(format!(
-            "length {minimum_length} is less than prefix_size {}",
-            tx.prefix_size
-        )));
-    }
-    if minimum_length > tx.data_size {
-        return Err(ApiError::Custom(format!(
-            "length {minimum_length} exceeds data_size {}",
-            tx.data_size
-        )));
-    }
-    if minimum_length > MAX_TX_RECEIPT_LENGTH {
-        return Err(ApiError::Custom(format!(
-            "length {minimum_length} exceeds the receipt limit {MAX_TX_RECEIPT_LENGTH}"
-        )));
-    }
-
     let (bytes, range_proof) = if minimum_length == 0 {
         (None, None)
     } else {
@@ -212,49 +221,68 @@ async fn build_tx_receipt(
             .ok_or_else(|| ApiError::Internal {
                 err: String::from("receipt chunk count does not fit this server"),
             })?;
-        let mut chunks = Vec::with_capacity(chunk_count);
-        for chunk_index in 0..=last_chunk_index {
-            let chunk = state
-                .chunk_provider
-                .get_unpacked_chunk_by_commitment(ledger, commitment, chunk_index.into())
-                .map_err(|error| ApiError::Internal {
-                    err: format!("cannot read receipt chunk {chunk_index}: {error:#}"),
-                })?
-                .ok_or_else(|| ApiError::ErrNoId {
-                    id: tx.id.to_string(),
-                    err: format!("transaction data chunk {chunk_index} is not stored by this node"),
-                })?;
-            chunks.push(chunk);
-        }
-        let first = chunks.first().expect("a non-empty receipt has one chunk");
-        let last = chunks.last().expect("a non-empty receipt has one chunk");
-        let tree_commitment: irys_types::data_tree::RawDataCommitment = commitment.into();
-        let proof = segment_range_proof_from_chunk_proofs(
-            &geometry,
-            &tree_commitment,
-            tx.data_size,
-            0,
-            segment_count,
-            first.bytes.as_ref(),
-            &DataPath::from_database(first.data_path.as_ref().to_vec()),
-            last.bytes.as_ref(),
-            &DataPath::from_database(last.data_path.as_ref().to_vec()),
-        )
-        .map_err(|error| ApiError::Internal {
-            err: format!("stored chunks cannot build a receipt proof: {error}"),
-        })?;
         let covered_length = usize::try_from(covered_length).map_err(|_| ApiError::Internal {
             err: String::from("receipt length does not fit this server"),
         })?;
-        let mut covered = Vec::with_capacity(covered_length);
-        for chunk in chunks {
-            covered.extend_from_slice(chunk.bytes.as_ref());
-        }
-        covered.truncate(covered_length);
-        (Some(Base64(covered)), Some(Base64(proof.into_bytes())))
+        let provider = Arc::clone(&state.chunk_provider);
+        let tx_id = tx.id;
+        let data_size = tx.data_size;
+
+        // Unpacking is CPU-bound. Share one gate with `/internal/chunks` and keep all chunk reads,
+        // unpacking, and range-proof work off the Actix worker.
+        let _permit = UNPACK_GATE
+            .acquire()
+            .await
+            .map_err(|error| ApiError::Internal {
+                err: error.to_string(),
+            })?;
+        web::block(move || {
+            let mut chunks = Vec::with_capacity(chunk_count);
+            for chunk_index in 0..=last_chunk_index {
+                let chunk = provider
+                    .get_unpacked_chunk_by_commitment(ledger, commitment, chunk_index.into())
+                    .map_err(|error| ApiError::Internal {
+                        err: format!("cannot read receipt chunk {chunk_index}: {error:#}"),
+                    })?
+                    .ok_or_else(|| ApiError::ErrNoId {
+                        id: tx_id.to_string(),
+                        err: format!(
+                            "transaction data chunk {chunk_index} is not stored by this node"
+                        ),
+                    })?;
+                chunks.push(chunk);
+            }
+            let first = chunks.first().expect("a non-empty receipt has one chunk");
+            let last = chunks.last().expect("a non-empty receipt has one chunk");
+            let tree_commitment: irys_types::data_tree::RawDataCommitment = commitment.into();
+            let proof = segment_range_proof_from_chunk_proofs(
+                &geometry,
+                &tree_commitment,
+                data_size,
+                0,
+                segment_count,
+                first.bytes.as_ref(),
+                &DataPath::from_database(first.data_path.as_ref().to_vec()),
+                last.bytes.as_ref(),
+                &DataPath::from_database(last.data_path.as_ref().to_vec()),
+            )
+            .map_err(|error| ApiError::Internal {
+                err: format!("stored chunks cannot build a receipt proof: {error}"),
+            })?;
+            let mut covered = Vec::with_capacity(covered_length);
+            for chunk in chunks {
+                covered.extend_from_slice(chunk.bytes.as_ref());
+            }
+            covered.truncate(covered_length);
+            Ok::<_, ApiError>((Some(Base64(covered)), Some(Base64(proof.into_bytes()))))
+        })
+        .await
+        .map_err(|error| ApiError::Internal {
+            err: format!("receipt chunk job failed: {error}"),
+        })??
     };
 
-    Ok(TxReceipt {
+    let receipt = TxReceipt {
         block_hash: block.block_hash(),
         ledger_id: u32::from(ledger),
         tx_id: tx.id,
@@ -269,7 +297,69 @@ async fn build_tx_receipt(
         tx_path: Base64(tx_proof.proof.clone()),
         bytes,
         range_proof,
-    })
+    };
+    verify_tx_receipt_against_anchor(
+        &receipt,
+        &TxRootAnchor {
+            block_hash: block.block_hash(),
+            ledger_id: ledger_entry.ledger_id,
+            tx_root: ledger_entry.tx_root,
+            total_chunks: ledger_entry.total_chunks,
+            previous_total_chunks,
+        },
+    )
+    .map_err(|error| ApiError::Internal {
+        err: format!("built receipt failed verification: {error}"),
+    })?;
+    Ok(receipt)
+}
+
+fn canonical_receipt_height(
+    state: &ApiState,
+    ledger: DataLedger,
+    tx_id: H256,
+) -> Result<Option<u64>, ApiError> {
+    let (tip_hash, tip_height, live_submit_height) = {
+        let tree = state.block_tree.read();
+        let (chain, _) = tree.get_canonical_chain();
+        let tip = chain.last().ok_or(ApiError::EmptyCanonicalChain)?;
+        let submit_height = (ledger == DataLedger::Submit).then(|| {
+            chain.iter().rev().find_map(|entry| {
+                entry
+                    .header()
+                    .get_data_ledger_tx_ids_ordered(DataLedger::Submit)
+                    .is_some_and(|tx_ids| tx_ids.contains(&tx_id))
+                    .then_some(entry.height())
+            })
+        });
+        (tip.block_hash(), tip.height(), submit_height.flatten())
+    };
+
+    match ledger {
+        DataLedger::Publish => ingress_status::canonical_promotion_height(
+            tx_id,
+            tip_hash,
+            tip_height,
+            &state.config,
+            &state.block_tree,
+            &state.db,
+        )
+        .map_err(|error| ApiError::Internal {
+            err: format!("canonical Publish lookup failed: {error:#}"),
+        }),
+        DataLedger::Submit => {
+            if live_submit_height.is_some() {
+                return Ok(live_submit_height);
+            }
+            state
+                .db
+                .view_eyre(|db_tx| canonical_submit_height(db_tx, &tx_id, tip_height))
+                .map_err(|error| ApiError::Internal {
+                    err: format!("canonical Submit lookup failed: {error:#}"),
+                })
+        }
+        _ => Ok(None),
+    }
 }
 
 fn canonical_block_at_height(
@@ -914,6 +1004,7 @@ pub async fn get_tx_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::ResponseError as _;
     use irys_types::{
         DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
         IrysAddress,
@@ -929,6 +1020,23 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         })
+    }
+
+    #[test]
+    fn receipt_lengths_are_rejected_before_storage_work() {
+        let mut tx = header(H256::repeat_byte(1), H256::repeat_byte(2));
+        tx.prefix_size = 10;
+        tx.data_size = 20;
+
+        for requested in [9, 21] {
+            let error = validated_receipt_length(&tx, Some(requested)).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        }
+
+        tx.prefix_size = 0;
+        tx.data_size = MAX_TX_RECEIPT_LENGTH + 1;
+        let error = validated_receipt_length(&tx, Some(MAX_TX_RECEIPT_LENGTH + 1)).unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
     }
 
     fn tip(height: u64) -> CanonicalTip {
