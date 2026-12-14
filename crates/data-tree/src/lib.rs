@@ -3,7 +3,7 @@
 //! One tree commits to uploaded bytes, to `data_size`, and to the geometry:
 //! chunk proofs, segment proofs, and the size witness (spec §1–§5). This crate
 //! also provides the noted tree for indexes whose leaves have no fixed position
-//! (spec §13). This crate holds the L1 `tx_root` leaf tag only.
+//! (spec §13). This crate also holds the L1 `tx_root` leaf name and hash.
 //! Only `docs/spec.md` binds this crate. Everything in that file is implemented
 //! here.
 //!
@@ -36,7 +36,7 @@ pub use geometry::{
 pub use hash::{
     TX_ROOT_LEAF_TAG, TreeDomainTag, chunk_key, chunk_leaf, data_commitment, empty,
     ingress_chunk_leaf, ingress_empty, ingress_range_witness, ingress_segment_leaf, leaf, node,
-    size_witness,
+    size_witness, tx_root_leaf_hash,
 };
 pub use ingress::IngressTreeBuilder;
 pub use noted::{NotedPath, NotedTree, validate_noted_path};

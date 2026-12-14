@@ -11,15 +11,14 @@ old and the new format, so existing blocks still validate.
 
 ## Leaf value
 
-The node uses `TX_ROOT_LEAF_TAG = 0x05`. The L1 tag table is in
+The node uses `TX_ROOT_LEAF_TAG = "irys/l1/ledger/tx-entry/v1"`. The L1 name table is in
 `crates/data-tree/docs/spec.md` section 3.
 
 For transaction `tx` in ledger `ledger_id`, the leaf value is:
 
 ```text
-SHA-256(
-  0x05
-  || be32(ledger_id)
+tagged_hash("irys/l1/ledger/tx-entry/v1",
+  be32(ledger_id)
   || tx.id[32]
   || data_tree_root[32]
   || be64(data_size)
@@ -28,15 +27,16 @@ SHA-256(
 )
 ```
 
-The preimage is 86 bytes. The node hashes the preimage one time.
+The tagged-hash message is 85 bytes. `tagged_hash` is the BIP-340 construction
+in the data-tree spec.
 `ledger_id` is the ledger entry that holds the leaf. Thus, the Submit leaf and
 the Publish leaf for one transaction are different.
 
 The leaf identifies the transaction, the inclusion ledger, the data tree, the
 raw data size, and the prefix format. A receipt verifier can use block-header
 data only. The verifier does not need a transaction-header lookup. The
-verifier does not need a transaction-signature check. The gateway copies these
-leaf bytes without a change.
+verifier does not need a transaction-signature check. The gateway bundle root
+uses its own L2 leaf name and byte-size notes.
 
 ## Prefix commitment decision
 

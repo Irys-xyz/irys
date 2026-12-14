@@ -14,30 +14,18 @@ pub(crate) const HASH_SIZE: usize = 32;
 /// One SHA-256 digest.
 pub(crate) type Hash = [u8; HASH_SIZE];
 
-/// Tag of a segment leaf (spec §3).
-const LEAF_TAG: u8 = 0x00;
-/// Tag of an internal node (spec §3).
-const NODE_TAG: u8 = 0x01;
-/// Tag of the size witness (spec §3).
-const SIZE_TAG: u8 = 0x02;
-/// Tag of a chunk key (spec §3).
-const CHUNK_KEY_TAG: u8 = 0x03;
-/// Tag of a chunk leaf (spec §3).
-const CHUNK_LEAF_TAG: u8 = 0x08;
-/// Tag of a noted-tree leaf (spec §13).
-const NOTED_LEAF_TAG: u8 = 0x06;
-/// Tag of a noted-tree node (spec §13).
-const NOTED_NODE_TAG: u8 = 0x07;
-/// Tag of a noted-tree count root (spec §13).
-const NOTED_COUNT_TAG: u8 = 0x14;
-/// Tag of a data commitment (spec §3).
-const COMMITMENT_TAG: u8 = 0x0c;
-/// Tag of a signer-bound ingress segment (spec §12).
-const INGRESS_SEGMENT_TAG: u8 = 0x09;
-/// Tag of an absolute-index ingress chunk leaf (spec §12).
-const INGRESS_CHUNK_TAG: u8 = 0x0a;
-/// Tag of the ingress range witness (spec §12).
-const INGRESS_RANGE_TAG: u8 = 0x0b;
+const LEAF_TAG: &str = "irys/l1/data-tree/segment-leaf/v1";
+const NODE_TAG: &str = "irys/l1/data-tree/node/v1";
+const SIZE_TAG: &str = "irys/l1/data-tree/size-witness/v1";
+const CHUNK_KEY_TAG: &str = "irys/l1/data-tree/chunk-key/v1";
+const CHUNK_LEAF_TAG: &str = "irys/l1/data-tree/chunk-leaf/v1";
+const NOTED_LEAF_TAG: &str = "irys/l1/noted-tree/leaf/v1";
+const NOTED_NODE_TAG: &str = "irys/l1/noted-tree/node/v1";
+const NOTED_COUNT_TAG: &str = "irys/l1/noted-tree/count-root/v1";
+const COMMITMENT_TAG: &str = "irys/l1/data-tree/commitment/v1";
+const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-tree/segment-leaf/v1";
+const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-tree/chunk-leaf/v1";
+const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-tree/range-witness/v1";
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
 const MAX_SEGMENTS_PER_CHUNK: u32 = 256;
@@ -132,30 +120,38 @@ pub(crate) fn sha256(preimage: &[u8]) -> Hash {
     Sha256::digest(preimage).into()
 }
 
-/// `leaf(bytes) = H(0x00 ‖ bytes)` (spec §3).
+/// BIP-340 tagged hash (spec §3).
+pub(crate) fn tagged_hash(name: &str, message: &[u8]) -> Hash {
+    let tag_hash = sha256(name.as_bytes());
+    let mut preimage = Vec::with_capacity(2 * HASH_SIZE + message.len());
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(message);
+    sha256(&preimage)
+}
+
+/// Segment-leaf tagged hash (spec §3).
 pub(crate) fn leaf(bytes: &[u8]) -> Hash {
-    let mut preimage = vec![LEAF_TAG];
-    preimage.extend_from_slice(bytes);
-    sha256(&preimage)
+    tagged_hash(LEAF_TAG, bytes)
 }
 
-/// `node(l, r) = H(0x01 ‖ l ‖ r)` (spec §3).
+/// Data-tree-node tagged hash (spec §3).
 pub(crate) fn node(left: &Hash, right: &Hash) -> Hash {
-    let mut preimage = vec![NODE_TAG];
-    preimage.extend_from_slice(left);
-    preimage.extend_from_slice(right);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(2 * HASH_SIZE);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    tagged_hash(NODE_TAG, &message)
 }
 
-/// `size_witness(G, n) = H(0x02 ‖ be64(n) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))` (spec §3).
+/// Size-witness tagged hash (spec §3).
 pub(crate) fn size_witness(geometry: &Geometry, data_size: u64) -> Hash {
     let segments_per_chunk = u16::try_from(geometry.segments_per_chunk)
         .expect("segments_per_chunk is at most 256 (spec §2)");
-    let mut preimage = vec![SIZE_TAG];
-    preimage.extend_from_slice(&data_size.to_be_bytes());
-    preimage.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    preimage.extend_from_slice(&segments_per_chunk.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(18);
+    message.extend_from_slice(&data_size.to_be_bytes());
+    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
+    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    tagged_hash(SIZE_TAG, &message)
 }
 
 /// `empty(0) = leaf("")`, `empty(k) = node(empty(k−1), empty(k−1))` (spec §3).
@@ -167,37 +163,37 @@ pub(crate) fn empty(height: u32) -> Hash {
     }
 }
 
-/// `chunk_key(D, c) = H(0x03 ‖ D ‖ be32(c))` (spec §3).
+/// Chunk-key tagged hash (spec §3).
 pub(crate) fn chunk_key(commitment: &Hash, chunk_index: u32) -> Hash {
-    let mut preimage = vec![CHUNK_KEY_TAG];
-    preimage.extend_from_slice(commitment);
-    preimage.extend_from_slice(&chunk_index.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(commitment);
+    message.extend_from_slice(&chunk_index.to_be_bytes());
+    tagged_hash(CHUNK_KEY_TAG, &message)
 }
 
-/// `chunk_leaf(c, R) = H(0x08 ‖ be32(c) ‖ R)`: the chunk-level leaf (spec §3, §4).
+/// Chunk-leaf tagged hash (spec §3, §4).
 pub(crate) fn chunk_leaf(chunk_index: u32, chunk_root: &Hash) -> Hash {
-    let mut preimage = vec![CHUNK_LEAF_TAG];
-    preimage.extend_from_slice(&chunk_index.to_be_bytes());
-    preimage.extend_from_slice(chunk_root);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(&chunk_index.to_be_bytes());
+    message.extend_from_slice(chunk_root);
+    tagged_hash(CHUNK_LEAF_TAG, &message)
 }
 
-/// `noted_leaf(value, end) = H(0x06 ‖ value ‖ be64(end))` (spec §13).
+/// Noted-leaf tagged hash (spec §13).
 pub(crate) fn noted_leaf(value: &Hash, end: u64) -> Hash {
-    let mut preimage = vec![NOTED_LEAF_TAG];
-    preimage.extend_from_slice(value);
-    preimage.extend_from_slice(&end.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(40);
+    message.extend_from_slice(value);
+    message.extend_from_slice(&end.to_be_bytes());
+    tagged_hash(NOTED_LEAF_TAG, &message)
 }
 
-/// `noted_node(left, right, pivot) = H(0x07 ‖ left ‖ right ‖ be64(pivot))` (spec §13).
+/// Noted-node tagged hash (spec §13).
 pub(crate) fn noted_node(left: &Hash, right: &Hash, pivot: u64) -> Hash {
-    let mut preimage = vec![NOTED_NODE_TAG];
-    preimage.extend_from_slice(left);
-    preimage.extend_from_slice(right);
-    preimage.extend_from_slice(&pivot.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(72);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    message.extend_from_slice(&pivot.to_be_bytes());
+    tagged_hash(NOTED_NODE_TAG, &message)
 }
 
 /// Noted-tree root (spec §13). A count of 0 is 32 zero bytes, with no wrapper.
@@ -206,10 +202,10 @@ fn noted_count_root(inner_root: &Hash, leaf_count: usize) -> Hash {
         return [0; HASH_SIZE];
     }
     let leaf_count = u32::try_from(leaf_count).expect("vector leaf count fits u32");
-    let mut preimage = vec![NOTED_COUNT_TAG];
-    preimage.extend_from_slice(inner_root);
-    preimage.extend_from_slice(&leaf_count.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(inner_root);
+    message.extend_from_slice(&leaf_count.to_be_bytes());
+    tagged_hash(NOTED_COUNT_TAG, &message)
 }
 
 /// Build the noted-tree root from `(value, size)` leaves (spec §13).
@@ -390,12 +386,12 @@ fn noted_directions(leaf_index: usize, leaf_count: usize, out: &mut Vec<NotedDir
     }
 }
 
-/// `H(0x09 ‖ signer ‖ bytes)` (spec §12).
+/// Tagged hash of `signer ‖ bytes` (spec §12).
 pub(super) fn ingress_segment_leaf(signer: &[u8; 20], bytes: &[u8]) -> Hash {
-    let mut preimage = vec![INGRESS_SEGMENT_TAG];
-    preimage.extend_from_slice(signer);
-    preimage.extend_from_slice(bytes);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(signer.len() + bytes.len());
+    message.extend_from_slice(signer);
+    message.extend_from_slice(bytes);
+    tagged_hash(INGRESS_SEGMENT_TAG, &message)
 }
 
 /// Signer-bound empty subtree of height `k` (spec §12).
@@ -408,12 +404,12 @@ pub(super) fn ingress_empty(signer: &[u8; 20], height: u32) -> Hash {
     }
 }
 
-/// `H(0x0a ‖ be32(c) ‖ R_c^(S))` (spec §12).
+/// Tagged hash of `be32(c) ‖ R_c^(S)` (spec §12).
 fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &Hash) -> Hash {
-    let mut preimage = vec![INGRESS_CHUNK_TAG];
-    preimage.extend_from_slice(&chunk_index.to_be_bytes());
-    preimage.extend_from_slice(signer_chunk_root);
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(36);
+    message.extend_from_slice(&chunk_index.to_be_bytes());
+    message.extend_from_slice(signer_chunk_root);
+    tagged_hash(INGRESS_CHUNK_TAG, &message)
 }
 
 /// Perfect signer-bound chunk root with signer-bound empty tail leaves (spec §12).
@@ -463,16 +459,16 @@ pub(crate) fn ingress_range_witness(
         .expect("non-empty range starts below data size");
     let segments_per_chunk =
         u16::try_from(geometry.segments_per_chunk).expect("segments_per_chunk fits be16");
-    let mut preimage = vec![INGRESS_RANGE_TAG];
-    preimage.extend_from_slice(commitment);
-    preimage.extend_from_slice(&data_size.to_be_bytes());
-    preimage.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    preimage.extend_from_slice(&segments_per_chunk.to_be_bytes());
-    preimage.extend_from_slice(signer);
-    preimage.extend_from_slice(&chunk_start.to_be_bytes());
-    preimage.extend_from_slice(&chunk_count.to_be_bytes());
-    preimage.extend_from_slice(&range_size.to_be_bytes());
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(86);
+    message.extend_from_slice(commitment);
+    message.extend_from_slice(&data_size.to_be_bytes());
+    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
+    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
+    message.extend_from_slice(signer);
+    message.extend_from_slice(&chunk_start.to_be_bytes());
+    message.extend_from_slice(&chunk_count.to_be_bytes());
+    message.extend_from_slice(&range_size.to_be_bytes());
+    tagged_hash(INGRESS_RANGE_TAG, &message)
 }
 
 /// Signer-bound ingress root over one absolute chunk range (spec §12).
@@ -594,12 +590,12 @@ pub(crate) fn data_tree_root(chunk_leaves: &[Hash]) -> Hash {
     )
 }
 
-/// `data_commitment = H(0x0c ‖ data_tree_root ‖ size_witness(G, n))` (spec §4).
+/// Tagged hash of `data_tree_root ‖ size_witness(G, n)` (spec §4).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
-    let mut preimage = vec![COMMITMENT_TAG];
-    preimage.extend_from_slice(root);
-    preimage.extend_from_slice(&size_witness(geometry, data_size));
-    sha256(&preimage)
+    let mut message = Vec::with_capacity(64);
+    message.extend_from_slice(root);
+    message.extend_from_slice(&size_witness(geometry, data_size));
+    tagged_hash(COMMITMENT_TAG, &message)
 }
 
 /// `path(c, L[0..C])`: the sibling hashes of chunk `c`, leaf to root (spec §4).

@@ -182,11 +182,11 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
     "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
     "size_proof_wrong_size_<check>_<n>_as_<n'>: for n in 1, 8, 9, 32, 33, 112, and 157, ",
     "the honest rightmost chunk or rightmost data segment of the n'-byte upload and its proof, ",
-    "at the indexes computed from n', against H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n')). ",
+    "at the indexes computed from n', against the data commitment re-derived for n'. ",
     "n' is n - 1, n + 1, the nearest size with another chunk count, and the nearest segment ",
     "boundary with the same chunk count (spec §9 size proof). ",
     "chunk_root_as_leaf: honest one-chunk bytes and proof against ",
-    "H(0x0c ‖ chunk_root(bytes) ‖ size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). ",
+    "a commitment built from chunk_root(bytes) instead of chunk_leaf(0, R_0). ",
     "rightmost_segment_padding_slot: the honest siblings of segment 3 of n = 20, the last hash ",
     "size_witness(G, 25), and the one byte of segment 3 of the 25-byte upload, shown as the ",
     "rightmost data segment of n' = 25 against the commitment re-derived for 25."
@@ -726,10 +726,7 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     let (value, end) = proof[..40].split_at(HASH_SIZE);
     let value: [u8; HASH_SIZE] = value.try_into().expect("the leaf value is one hash");
     let end = u64::from_be_bytes(end.try_into().expect("the leaf note is u64"));
-    let mut inner = tagged_digest(
-        TreeDomainTag::NotedLeaf.as_byte(),
-        &[&value, &end.to_be_bytes()],
-    );
+    let mut inner = tagged_digest(TreeDomainTag::NotedLeaf, &[&value, &end.to_be_bytes()]);
     assert!(
         proof[40..].len().is_multiple_of(40),
         "a forged proof is whole steps"
@@ -746,11 +743,11 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
         let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("a pivot is u64"));
         inner = match side {
             ForgedSiblingSide::Left => tagged_digest(
-                TreeDomainTag::NotedNode.as_byte(),
+                TreeDomainTag::NotedNode,
                 &[sibling.as_bytes(), inner.as_bytes(), &pivot.to_be_bytes()],
             ),
             ForgedSiblingSide::Right => tagged_digest(
-                TreeDomainTag::NotedNode.as_byte(),
+                TreeDomainTag::NotedNode,
                 &[inner.as_bytes(), sibling.as_bytes(), &pivot.to_be_bytes()],
             ),
         };
@@ -758,14 +755,16 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     assert!(steps.next().is_none(), "the path has no step left");
     let count = u32::try_from(leaf_count).expect("a forged vector count fits u32");
     tagged_digest(
-        TreeDomainTag::NotedCount.as_byte(),
+        TreeDomainTag::NotedCount,
         &[inner.as_bytes(), &count.to_be_bytes()],
     )
 }
 
-fn tagged_digest(tag: u8, parts: &[&[u8]]) -> NodeHash {
+fn tagged_digest(tag: TreeDomainTag, parts: &[&[u8]]) -> NodeHash {
+    let tag_hash = Sha256::digest(tag.name().as_bytes());
     let mut hasher = Sha256::new();
-    hasher.update([tag]);
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
     for part in parts {
         hasher.update(part);
     }
@@ -2176,7 +2175,7 @@ fn chunk_proof_at_moved_index_case() -> NegativeCase {
 
 /// spec §9 size proof: for each printed testing size `n`, a rightmost proof
 /// for another size `n'` fails against
-/// `H(0x0c ‖ data_tree_root(n) ‖ size_witness(G, n'))`.
+/// The data commitment re-derived from `data_tree_root(n)` and `n'`.
 ///
 /// The claimed sizes are `n − 1`, `n + 1`, the nearest size with another chunk
 /// count, and the nearest segment boundary with the same chunk count. The
@@ -2326,7 +2325,7 @@ fn size_proof_wrong_size_case(
 
 /// spec §4: for `C = 1` the root is `chunk_leaf(0, R_0)`, not `R_0`.
 ///
-/// Honest one-chunk bytes and proof against `H(0x0c ‖ R_0 ‖ size_witness(G, n))`.
+/// Honest one-chunk bytes and proof against a commitment built from `R_0`.
 fn chunk_root_as_leaf_case() -> NegativeCase {
     let name = "chunk_root_as_leaf";
     let geometry = Geometry::TESTING;
@@ -3624,7 +3623,7 @@ enum Mutation {
     /// size (spec §5, §9 size proof).
     RightmostProofOfClaimedSize,
     /// Honest one-chunk bytes and proof. The commitment is
-    /// `H(0x0c ‖ chunk_root(bytes) ‖ size_witness(G, data_size))`: a climb that starts
+    /// A commitment built from `chunk_root(bytes)`: a climb that starts
     /// at the chunk root, not at `chunk_leaf(0, R_0)` (spec §4).
     CommitmentOverChunkRoot,
     /// The source upload's honest in-chunk siblings of a padding slot, shown as

@@ -10,7 +10,7 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, U256, hash_sha256,
+    Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, U256,
     option_u64_stringify,
     partition::PartitionHash,
     serialization::{optional_string_u64, string_u64},
@@ -823,12 +823,15 @@ fn tx_root_chunk_count(data_size: u64, chunk_size: u64) -> Result<u64, TxRootErr
     }
     let whole = data_size / chunk_size;
     whole
-        .checked_add(u64::from(data_size % chunk_size != 0))
+        .checked_add(u64::from(!data_size.is_multiple_of(chunk_size)))
         .ok_or(TxRootError::ChunkRangeOverflow)
 }
 
 /// Verify one transaction-root proof against its complete entry and chunk range.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verifier takes every trusted proof and leaf field explicitly"
+)]
 pub fn verify_tx_root_proof(
     tx_root: H256,
     leaf_index: usize,
@@ -917,9 +920,8 @@ pub struct DataTransactionLedger {
 impl DataTransactionLedger {
     /// Return the value of one transaction leaf in a ledger `tx_root`.
     ///
-    /// The 86-byte preimage is
-    /// `0x05 || be32(ledger_id) || tx.id || data_tree_root || be64(data_size) ||
-    /// be64(prefix_size) || metadata_format`.
+    /// The tagged-hash message is `be32(ledger_id) || tx.id || data_tree_root ||
+    /// be64(data_size) || be64(prefix_size) || metadata_format`.
     ///
     /// This leaf lets a receipt identify the transaction and its inclusion ledger from
     /// block-header data. A verifier does not need a transaction-header lookup or a
@@ -948,15 +950,14 @@ impl DataTransactionLedger {
         prefix_size: u64,
         metadata_format: u8,
     ) -> H256 {
-        let mut preimage = [0_u8; 86];
-        preimage[0] = TX_ROOT_LEAF_TAG;
-        preimage[1..5].copy_from_slice(&ledger_id.to_be_bytes());
-        preimage[5..37].copy_from_slice(tx_id.as_bytes());
-        preimage[37..69].copy_from_slice(data_tree_root.0.as_bytes());
-        preimage[69..77].copy_from_slice(&data_size.to_be_bytes());
-        preimage[77..85].copy_from_slice(&prefix_size.to_be_bytes());
-        preimage[85] = metadata_format;
-        H256(hash_sha256(&preimage))
+        H256(irys_data_tree::hash::tx_root_leaf_hash(&[
+            &ledger_id.to_be_bytes(),
+            tx_id.as_bytes(),
+            data_tree_root.0.as_bytes(),
+            &data_size.to_be_bytes(),
+            &prefix_size.to_be_bytes(),
+            &[metadata_format],
+        ]))
     }
 
     fn noted_leaves(
@@ -2358,28 +2359,36 @@ mod tests {
         })
     }
 
-    fn independent_tx_root_preimage(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(86);
-        bytes.push(0x05);
+    fn independent_tx_root_message(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(85);
         bytes.extend_from_slice(&ledger_id.to_be_bytes());
         bytes.extend_from_slice(tx.id.as_bytes());
         bytes.extend_from_slice(tx.data_tree_root.0.as_bytes());
         bytes.extend_from_slice(&tx.data_size.to_be_bytes());
         bytes.extend_from_slice(&tx.prefix_size.to_be_bytes());
         bytes.push(tx.metadata_format);
-        assert_eq!(bytes.len(), 86);
+        assert_eq!(bytes.len(), 85);
         bytes
     }
 
+    fn independent_tagged_hash(name: &str, message: &[u8]) -> H256 {
+        let tag_hash = crate::hash_sha256(name.as_bytes());
+        let mut preimage = Vec::with_capacity(64 + message.len());
+        preimage.extend_from_slice(&tag_hash);
+        preimage.extend_from_slice(&tag_hash);
+        preimage.extend_from_slice(message);
+        H256(crate::hash_sha256(&preimage))
+    }
+
     #[test]
-    fn tx_root_leaf_matches_independent_byte_build() {
+    fn tx_root_leaf_matches_independent_tagged_hash() {
         let tx = receipt_tx(H256::from([1; 32]), 0x0102_0304_0506_0708);
         let ledger_id = 0x1122_3344;
-        let bytes = independent_tx_root_preimage(ledger_id, &tx);
-        assert_eq!(&bytes[0..5], &[0x05, 0x11, 0x22, 0x33, 0x44]);
+        let message = independent_tx_root_message(ledger_id, &tx);
+        assert_eq!(&message[0..4], &[0x11, 0x22, 0x33, 0x44]);
         assert_eq!(
             DataTransactionLedger::tx_root_leaf(ledger_id, &tx),
-            H256(hash_sha256(&bytes))
+            independent_tagged_hash(TX_ROOT_LEAF_TAG, &message)
         );
     }
 
@@ -2397,7 +2406,7 @@ mod tests {
         let leaf_vectors: Vec<_> = leaf_cases
             .into_iter()
             .map(|(name, ledger_id, tx)| {
-                let preimage = independent_tx_root_preimage(ledger_id, tx);
+                let message = independent_tx_root_message(ledger_id, tx);
                 json!({
                     "name": name,
                     "ledger_id": ledger_id,
@@ -2406,7 +2415,7 @@ mod tests {
                     "data_size": tx.data_size,
                     "prefix_size": tx.prefix_size,
                     "metadata_format": tx.metadata_format,
-                    "preimage_hex": hex::encode(&preimage),
+                    "message_hex": hex::encode(&message),
                     "leaf_hex": hex::encode(DataTransactionLedger::tx_root_leaf(ledger_id, tx).0),
                 })
             })
@@ -2494,8 +2503,8 @@ mod tests {
         assert!(empty_paths.is_empty());
 
         json!({
-            "format": "irys-tx-root-noted-v2",
-            "leaf_tag_hex": "05",
+            "format": "irys-tx-root-noted-v3",
+            "leaf_tag_name": TX_ROOT_LEAF_TAG,
             "chunk_size": TX_ROOT_TEST_CHUNK_SIZE,
             "leaf_vectors": leaf_vectors,
             "empty_ledger": {

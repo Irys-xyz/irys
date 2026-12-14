@@ -16,12 +16,12 @@ use sha2::{Digest as _, Sha256};
 fn primitive_vectors() {
     assert_hex(
         leaf(b"").as_bytes(),
-        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "993f4b5da07a2c92f4bc8367529a877cb9326537e39e9c8b4af2448c1ed5c525",
     );
     assert_eq!(empty_at_height(0), leaf(b""));
     assert_hex(
         empty_at_height(6).as_bytes(),
-        "2be3cf0551cc6936d461e3dc43f3c4bf50cbee1bc091925254e879f4e7665e94",
+        "73a4c820d226eb7ba880092f07db16413bf712277fb4a2912e1a971f77912420",
     );
     for empty_height in 1..=MAX_SUBTREE_HEIGHT {
         assert_eq!(
@@ -35,19 +35,19 @@ fn primitive_vectors() {
     let mainnet = Geometry::MAINNET;
     assert_hex(
         hash::size_witness(&mainnet, 1).as_bytes(),
-        "e677df7f858cd910622cfd5c6ac7bbf6200e7829c3e4a7325590a6b6309c0597",
+        "838d60c2990bc405a1a7c4d2a72ffc1ea83eb6585ea1bc976f987bce8a879b41",
     );
     assert_hex(
         hash::size_witness(&mainnet, 4096).as_bytes(),
-        "c0c06f04b271e626a424dad90c9ad30189e210d4b9690f231d9147cdeca448f0",
+        "772cfead6f507f6fac68035777dd22c23580b6d5192e5b67866e0b7314b5c498",
     );
     assert_hex(
         hash::size_witness(&mainnet, 262_144).as_bytes(),
-        "86b2be42530761806437d0632cfb93c56f9294c8cc1c8776ad01d08b3078fa49",
+        "41fa71b87a89e1925a9cd94f5cfd1a1613040f9637b982031248387312cea3df",
     );
     assert_hex(
         hash::size_witness(&mainnet, 917_504).as_bytes(),
-        "438a131aaf3445c16ab8b8f66374f8ec253f8bce7acc9efd91f722e2409ef89e",
+        "c874dad0dd1787df54e46fcf6a2ccb071423ec9a73c66f8e00222f30dffa5df5",
     );
 
     // The commitment has its own tag, so it does not have the form of an internal node (spec §4).
@@ -60,7 +60,9 @@ fn primitive_vectors() {
         &crate::types::NodeHash::from(*witness.as_bytes()),
     );
     let mut hasher = Sha256::new();
-    hasher.update([hash::TreeDomainTag::Commitment.as_byte()]);
+    let tag_hash = Sha256::digest(hash::TreeDomainTag::Commitment.name().as_bytes());
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
     hasher.update(root.as_bytes());
     hasher.update(witness.as_bytes());
     let expected: [u8; HASH_SIZE] = hasher.finalize().into();
@@ -85,38 +87,38 @@ fn testing_root_vectors() {
     let rows: &[(u64, &str, &str)] = &[
         (
             1,
-            "0f5fe2ca48d3d3f37848fc851257fc094c8b27feaa82c905b2b8ffbd177f6543",
-            "1484789ef786ac19d899870f09c570e3b30fe569357bd172b51042e87735ab87",
+            "0de55007d6c119a5402f26b3c0f521e41f44fb9a1f6a9bfec05c4d72d675321c",
+            "bb00ff7fd5ff6e407481b2528afb1e1a17083f87966e7a744dcd346cb267bdf8",
         ),
         (
             8,
-            "bed46322520adad4b5c1808a4a30269e4fdbf89e89b83a1b8439442c01db2c83",
-            "4c36a645fd462ec81947122bc1c8b0a943867677cc71b9bab829b11f0dafebb6",
+            "0ad007294c12773b59e0dd5b48e5da92e2300348a8146297e327050eaf753fe1",
+            "f570242b57e6fe8deb0a95607ea8b98bf7160159c58221814551c268bbfaaaa2",
         ),
         (
             9,
-            "ffa37bcad0b5968333e8f06b23b1f4cc430d4ae8a37a344de34ffc631dd8bf21",
-            "bca6ca8075a805cba8ad4bfb37bf75aac9c1a3fed412d9b0b11168741e3cd723",
+            "ec2490a02516506a1fc54d04aae8e3e8483745bfc0030e66b3e791b87ba5f28b",
+            "b2beb799c5a73d9cdfa418e18737238d8438a02297e0fa889a509d08f2825241",
         ),
         (
             32,
-            "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0d",
-            "7687e7107bc1fb06ec30d9511d9fde36dd6593290c2f987deeba1ec96798d9fc",
+            "4944b6f714b414c3b5683fb542cb91a9036648f7774117b68a04a498a8df6e57",
+            "be72b2dae6847f43eef85b0b5c21da537566d946e607304638f5fa9daf1d3005",
         ),
         (
             33,
-            "3bf5a0750be0980d8941fdf6778ba8b61b633599aee08a7d710d8566a4baa787",
-            "77c6b9844bda984296e32693cb0e2e476318b0e5f0815372e89a0d4759756d32",
+            "4d4b0af1b97d172eda767a1bb5a801929ef074fda04ddb7b5d2dfe822cfdbc01",
+            "55281af86561496270c159cf24c2772dbd5c8eb9fe847d612b9f81bb4e254862",
         ),
         (
             112,
-            "0a22641c8d9f53afbe333e832a5187307f4d4f31a0b43dad7ea3dfc0f84deb6e",
-            "0e3fd80b79b948ba038780b224bbde1ffa99e68982ebd3f1934b37d7be64715b",
+            "20957d8778cd7bd85a299f8e870280f5fc079a113f408aae81ac8603a0ec9849",
+            "406c4999fc7c707374303772c2e3d7fcedc660769550a8271a8ddec2f7d57545",
         ),
         (
             157,
-            "ca4c355dba86031d9f6eb8d8955305abf03cdc51de06ed264873a247148d64e1",
-            "bee0d214ef6d2eaad82388b88e0177ec34ba4c6d7b59a4b280b8dd2bc8517df3",
+            "dc374330fbf01a8f1a7e5dcbe701e17f5bfbeb8a6c0a9bdf4d3f6d73a80a78fa",
+            "4c59468ffe09ecd2a13eb5865d958d965f7b8fe818cceac9e2f97358b25f122e",
         ),
     ];
     for (data_size, root, commitment) in rows {
@@ -129,48 +131,48 @@ fn mainnet_root_vectors() {
     let rows: &[(u64, &str, &str)] = &[
         (
             1,
-            "646847d975529f524fd1f887a1dbdfb4514bece22e63e115d8a27b596bc5b827",
-            "6b37e8d38bffbd2f6c6d98fdb751c5336e3989d3df58c5f7839794b27fcda179",
+            "1d4e939cef88a58e6784740a2b60534fc54440c21b9e87553b1059fabbd01f08",
+            "e8c8925e9cbbc2f88560e669becf1a474b2af313680707c6ea67454913c08fc4",
         ),
         (
             4095,
-            "ead4d363fdb5a39a35e89c15b67574c9116018ad3f02264c1ab7a7248f44b632",
-            "02dd57454fc5f775d271430b72ff9371391b0820951268eb9b6f0b0d11b83102",
+            "face5a5d247cf875853dca0462f91b4f078115054aab23b18cb007b0a562602f",
+            "4c00229430fd5f06244b6b6458298b7270d33c1251657d008ac9281e438a803c",
         ),
         (
             4096,
-            "b298a715260a196611a1a200298372756ad785dd459933d83ddfde245cd93bed",
-            "7002aa691c604d33274d43a38e11a9f18c8095584c437a7a7c6fa2061fb0c519",
+            "ee94ce5917874795ae68edab4704bec81796b3bcca5fd7603d5e1b4c18c4527f",
+            "d68acb6e3e527684b4455b014992ccc141920558699a6f31c6586cf2e57b0fa8",
         ),
         (
             4097,
-            "2a6d480a36e68670061d18861bb2c4308663b7c26963d4b13fbc5ccf42b463d2",
-            "95f947072ba1acfbf3282ea46c9251a2362804367539464103c2e8aa9187f431",
+            "0a241200390196a7dfd8519d2373244b912b6b0d101a71e5de6586be304c68ce",
+            "675ab966ce9eb254d324ccc48d1b51d50a30bcb978bdbc95ff3dbb2dd0d5cfb4",
         ),
         (
             262_143,
-            "32ca509db863c5bccc517b8f6e94927da71404e1023f89c93390ff58af9326da",
-            "fef86c8f6698ed0472d3d2e429b3449553903bd145ce66e78cdb528ed69b4c78",
+            "5f76f756142dc944aca680e3ce2ee2a51887d13827b031192e0d39bde0ff23ee",
+            "35e4bf9d84b01d5ad6efc2e51e28a228ebf8775e6fb9d34d64b9f5a1f288b648",
         ),
         (
             262_144,
-            "cc7b595dd3aecd15cfb5ce7a733f449e63c05545a8d5f9e8e67d5bf4b6069b0d",
-            "b261308eaced11c8415adc30130caa81b0176866d10f3b7d605b221c842b20d4",
+            "a49acc1b088b30fea3f630b1eda2d7215255f1a06d939d8d951af5826eb66a9b",
+            "017804a8e92070cd83df33ce7919a34b91cbbcec12b7eeb3c4c2058f26f9cdbe",
         ),
         (
             262_145,
-            "5504c86e3cf316bf05ecd96a2585c3b09781382c25f6c664b5330a5a444c3101",
-            "6d8c4b4e8b74e1fe76fd271673dcd9122c8237deab746d581947c0e33265d28c",
+            "a68b66cc6e77c10b121e1587e380b0599dee4fa363cca84403b624022840506b",
+            "538acf5e392c3173db33de376bf2b6682c78154638817ce048239c91429b8e45",
         ),
         (
             917_504,
-            "7f4f92981ff51822adf2c7f7a394a9536e764256c8bd8b4d5daef31a62b8de07",
-            "9e8167dfda6281659470abcf2a89e0529e79142f29d7e198061b41c6d1bb907d",
+            "619e96db526521ee199ab31b591a72a178b8e9a1fcf747f04fac1578bc1d3602",
+            "97a14cdb46e962f98cf81b46e1584490b745a37b32f7e9cffe05483a5d353937",
         ),
         (
             1_310_720,
-            "29f12d7ecbcface82c0ca4787c60bd6d6a0fb271a173599c977eee68aff59731",
-            "c6802612d7ac5f95b10733288ddba51dbc85f83844c0863337fdc69c6c6f41c0",
+            "61096b46eac207bbe81f35d33fd6749286de037fc4176be08b8e9592a296e9cb",
+            "3192dc5e007b44c8876bbd255dde79e8edb6e7f6992e48232046c8a1650e9ba5",
         ),
     ];
     for (data_size, root, commitment) in rows {
@@ -190,8 +192,8 @@ fn testing_n112_proof_vectors() {
     let chunk_proof = tree.chunk_proof(2).unwrap();
     // spec §10: the generator printed the siblings. The last hash is the witness.
     let chunk_siblings = concat_hex(&[
-        "ec954565828ae61fff557dcb9cc3b4e6a5da4b5417db597bffc7e9d6ac716332",
-        "4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e399",
+        "f94c26e2f994ef8b03483866adb7f946103f3ce7c00284ac29f1c887b4682e80",
+        "df831794086a670818d206682a94e56835631bbe8588494192e02f490fd7fd7a",
     ]);
     assert_eq!(chunk_proof[..chunk_proof.len() - HASH_SIZE], chunk_siblings);
     assert_eq!(
@@ -204,10 +206,10 @@ fn testing_n112_proof_vectors() {
     let segment_proof = tree.segment_proof(3, 1, &chunk3).unwrap();
     // spec §10: the generator printed the siblings. The last hash is the witness.
     let segment_siblings = concat_hex(&[
-        "82bdff7cd7950d248431b84dd588f1777777ee141ebc86ac8f72080aaf11e0e5",
-        "fe43d66afa4a9a5c4f9c9da89f4ffb52635c8f342e7ffb731d68e36c5982072a",
-        "fbc10578ab6a756a167ab57c071797202dd7a56d16acca9b268c230c87b0a7cc",
-        "4bde04027ed46b4dc676b850d95e5b4f8ab4092f4c374528905967fbc157e399",
+        "2cb17d3039897ea465d62fd1987ea3b15f81088ae0d456025894673d215de9f2",
+        "ebeefd574ff89ed3ab64b9331dc755dc0cd3c5a8672225436ea3b29a79a7246c",
+        "93f2177c5f08bd1dcf64ec59a6a8681d621e44c504266ad96eb2a2562062ec43",
+        "df831794086a670818d206682a94e56835631bbe8588494192e02f490fd7fd7a",
     ]);
     assert_eq!(
         segment_proof[..segment_proof.len() - HASH_SIZE],
@@ -232,7 +234,7 @@ fn testing_n112_proof_vectors() {
 
     assert_hex(
         tree.chunk_key(3).unwrap().as_bytes(),
-        "27529e20d53a20340c56e189d82a0d5eeaabbd7eb71679a7b4a6685fef753d76",
+        "61725952d9725da546688ff0b03f5029aa1773f7d4aae805886099fd4defa4ce",
     );
 }
 
@@ -243,11 +245,11 @@ fn testing_chunk_leaf_vectors() {
     for (data_size, chunk_leaf_hex) in [
         (
             1_u64,
-            "0f5fe2ca48d3d3f37848fc851257fc094c8b27feaa82c905b2b8ffbd177f6543",
+            "0de55007d6c119a5402f26b3c0f521e41f44fb9a1f6a9bfec05c4d72d675321c",
         ),
         (
             32,
-            "5a3b3c37b21874d69166aa06c52a0b5dd87ec378187adab4bc9d4ee42eb0ef0d",
+            "4944b6f714b414c3b5683fb542cb91a9036648f7774117b68a04a498a8df6e57",
         ),
     ] {
         let data = pattern(usize::try_from(data_size).unwrap());
@@ -265,9 +267,9 @@ fn testing_chunk_leaf_vectors() {
     let root = chunk_root(&geometry, &chunk3).unwrap();
     assert_hex(
         root.as_bytes(),
-        "dbc3c2433981a503f8ffa38629a9ec5d41501618b2afd860af52d6a93e06e8b6",
+        "ae5a138e2da804cdf0c0ef05c5527e6e5c32374b8bb7d0d6b8bf3a15831e17c6",
     );
-    let printed_leaf = "ec954565828ae61fff557dcb9cc3b4e6a5da4b5417db597bffc7e9d6ac716332";
+    let printed_leaf = "f94c26e2f994ef8b03483866adb7f946103f3ce7c00284ac29f1c887b4682e80";
     assert_hex(chunk_leaf(3, &root).as_bytes(), printed_leaf);
     assert_hex(tree.chunk_leaf(3).unwrap().as_bytes(), printed_leaf);
 }

@@ -91,12 +91,12 @@ impl DataTreeRoot {
 hash_id!(
     /// Size and geometry witness (spec §3).
     ///
-    /// `H(0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))`.
+    /// Tagged hash of `be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)`.
     SizeWitness
 );
 
 hash_id!(
-    /// Identity of a v2 upload: `H(0x0c ‖ data_tree_root ‖ size_witness)` (spec §4).
+    /// Identity of a v2 upload: the data-commitment tagged hash (spec §4).
     ///
     /// Verify a chunk or a segment only against an anchored commitment (spec §6).
     /// An anchored commitment is one taken from a source the verifier already
@@ -130,13 +130,13 @@ hash_id!(
     /// segment indexes computed from the claimed size, a proof of the rightmost
     /// data segment passes for no other size (spec §6, §9).
     ///
-    /// `H(0x0c ‖ data_tree_root ‖ size_witness(G, claimed n))` equals the re-derived
+    /// The data-commitment tagged hash for the claimed size equals the re-derived
     /// commitment, so the proof passes against it and fails against the anchored
     /// commitment. A proof that still carries the true witness fails earlier,
     /// before the climb: the last hash is not `size_witness(G, claimed n)`.
     ///
     /// Across geometries the commitment differs. `size_witness` binds `chunk_size`
-    /// and `segments_per_chunk`, so `H(0x0c ‖ data_tree_root ‖ size_witness(G', n'))`
+    /// and `segments_per_chunk`, so the data-commitment tagged hash under `G'`
     /// is not the commitment under `G`. Equal steps and an equal `chunk_len` are
     /// not the accept rule under `G'`.
     ///

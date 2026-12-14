@@ -65,8 +65,10 @@ fn empty_noted_tree_root_is_32_zero_bytes() {
         tree.root()
     );
 
-    let mut wrapped = Vec::with_capacity(37);
-    wrapped.push(TreeDomainTag::NotedCount.as_byte());
+    let mut wrapped = Vec::with_capacity(100);
+    let tag_hash = Sha256::digest(TreeDomainTag::NotedCount.name().as_bytes());
+    wrapped.extend_from_slice(&tag_hash);
+    wrapped.extend_from_slice(&tag_hash);
     wrapped.extend_from_slice(&[0; HASH_SIZE]);
     wrapped.extend_from_slice(&0_u32.to_be_bytes());
     assert_ne!(tree.root().as_bytes(), Sha256::digest(&wrapped).as_slice());

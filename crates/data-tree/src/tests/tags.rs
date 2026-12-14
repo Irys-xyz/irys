@@ -1,41 +1,41 @@
 use crate::hash::{TX_ROOT_LEAF_TAG, TreeDomainTag};
 
-/// Spec §3 bytes. A reorder or a renumber fails here.
-#[test]
-fn domain_tags_match_the_spec_bytes() {
-    assert_eq!(TreeDomainTag::Leaf.as_byte(), 0x00);
-    assert_eq!(TreeDomainTag::Node.as_byte(), 0x01);
-    assert_eq!(TreeDomainTag::Size.as_byte(), 0x02);
-    assert_eq!(TreeDomainTag::ChunkKey.as_byte(), 0x03);
-    assert_eq!(TreeDomainTag::Ticket.as_byte(), 0x04);
-    assert_eq!(TreeDomainTag::ChunkIndex.as_byte(), 0x08);
-    assert_eq!(TreeDomainTag::IngressSegment.as_byte(), 0x09);
-    assert_eq!(TreeDomainTag::IngressChunk.as_byte(), 0x0a);
-    assert_eq!(TreeDomainTag::IngressRange.as_byte(), 0x0b);
-    assert_eq!(TX_ROOT_LEAF_TAG, 0x05);
-    assert_eq!(TreeDomainTag::NotedLeaf.as_byte(), 0x06);
-    assert_eq!(TreeDomainTag::NotedNode.as_byte(), 0x07);
-    assert_eq!(TreeDomainTag::Commitment.as_byte(), 0x0c);
-    assert_eq!(TreeDomainTag::NotedCount.as_byte(), 0x14);
+const TAGS: [TreeDomainTag; 12] = [
+    TreeDomainTag::Leaf,
+    TreeDomainTag::Node,
+    TreeDomainTag::Size,
+    TreeDomainTag::ChunkKey,
+    TreeDomainTag::ChunkIndex,
+    TreeDomainTag::Commitment,
+    TreeDomainTag::IngressSegment,
+    TreeDomainTag::IngressChunk,
+    TreeDomainTag::IngressRange,
+    TreeDomainTag::NotedLeaf,
+    TreeDomainTag::NotedNode,
+    TreeDomainTag::NotedCount,
+];
 
-    let mut tags = [
-        TreeDomainTag::Leaf.as_byte(),
-        TreeDomainTag::Node.as_byte(),
-        TreeDomainTag::Size.as_byte(),
-        TreeDomainTag::ChunkKey.as_byte(),
-        TreeDomainTag::Ticket.as_byte(),
-        TreeDomainTag::ChunkIndex.as_byte(),
-        TreeDomainTag::IngressSegment.as_byte(),
-        TreeDomainTag::IngressChunk.as_byte(),
-        TreeDomainTag::IngressRange.as_byte(),
-        TreeDomainTag::NotedLeaf.as_byte(),
-        TreeDomainTag::NotedNode.as_byte(),
-        TX_ROOT_LEAF_TAG,
-        TreeDomainTag::Commitment.as_byte(),
-        TreeDomainTag::NotedCount.as_byte(),
-    ];
-    tags.sort_unstable();
-    assert!(tags.windows(2).all(|pair| pair[0] != pair[1]));
-    assert!(tags.iter().all(|tag| *tag != 0xff));
-    assert!(tags.iter().all(|tag| !matches!(*tag, 0x0f..=0x13)));
+/// Spec §3 names are unique and follow the L1 grammar.
+#[test]
+fn domain_names_follow_the_spec_grammar() {
+    let mut names = TAGS.map(TreeDomainTag::name).to_vec();
+    names.push(TX_ROOT_LEAF_TAG);
+    names.sort_unstable();
+    assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
+    for name in names {
+        assert!(name.starts_with("irys/l1/"));
+        let segments = name.split('/').collect::<Vec<_>>();
+        let (version, path) = segments.split_last().expect("a name has a version");
+        assert!(
+            version.strip_prefix('v').is_some_and(
+                |digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            )
+        );
+        assert!(path.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }));
+    }
 }
