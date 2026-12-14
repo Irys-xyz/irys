@@ -6,7 +6,7 @@ use irys_types::{
     ChunkFormat, Config, DataLedger, DataRoot, LedgerChunkOffset, LedgerChunkRange, PackedChunk,
     PartitionChunkOffset, RelativeChunkOffset, TxChunkOffset, UnpackedChunk,
 };
-use nodit::interval::ii;
+use nodit::{InclusiveInterval as _, interval::ii};
 use opentelemetry::{KeyValue, global, metrics::Counter};
 use std::collections::BTreeSet;
 use std::sync::{
@@ -216,6 +216,15 @@ impl ChunkProvider {
         module.wait_if_sync_paused(super::storage_module::SyncPausePoint::AfterServeModuleSelected);
         let snapshot = module.assignment_snapshot();
         if !snapshot_on_requested_ledger(&snapshot, ledger) {
+            note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
+            return Ok(None);
+        }
+        // The module can move to another slot on this ledger after selection.
+        // The captured slot then does not cover the offset: a miss, not an error.
+        if snapshot
+            .ledger_range()
+            .is_ok_and(|range| !range.contains_point(ledger_offset))
+        {
             note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
             return Ok(None);
         }
@@ -1859,7 +1868,7 @@ mod tests {
     /// Neither serve route may return that body for the Submit offset.
     #[test]
     fn a_ledger_change_before_the_span_snapshot_returns_nothing() -> eyre::Result<()> {
-        let served = served_after_ledger_change(true)?;
+        let served = served_after_ledger_change(true, None)?;
         eyre::ensure!(
             !served,
             "span returned a body for the submit offset after the ledger change"
@@ -1870,7 +1879,7 @@ mod tests {
     /// The single-offset route, same ledger change as the span test.
     #[test]
     fn a_ledger_change_before_the_offset_snapshot_returns_nothing() -> eyre::Result<()> {
-        let served = served_after_ledger_change(false)?;
+        let served = served_after_ledger_change(false, None)?;
         eyre::ensure!(
             !served,
             "the offset route returned a body for the submit offset after the ledger change"
@@ -1878,16 +1887,38 @@ mod tests {
         Ok(())
     }
 
+    /// A slot move before the snapshot must return a miss on the same ledger.
+    #[rstest::rstest]
+    #[case(0, 1)]
+    #[case(1, 0)]
+    fn a_slot_move_on_the_same_ledger_before_the_offset_snapshot_returns_nothing(
+        #[case] old_slot: usize,
+        #[case] new_slot: usize,
+    ) -> eyre::Result<()> {
+        let served = served_after_ledger_change(false, Some((old_slot, new_slot)))?;
+        eyre::ensure!(
+            !served,
+            "the offset route returned a body after the slot move"
+        );
+        Ok(())
+    }
+
     /// `span` selects the span route. Otherwise the single-offset route.
-    fn served_after_ledger_change(span: bool) -> eyre::Result<bool> {
+    /// `slot_move` moves the slot on the same ledger instead of changing ledgers.
+    fn served_after_ledger_change(
+        span: bool,
+        slot_move: Option<(usize, usize)>,
+    ) -> eyre::Result<bool> {
         let (tmp, config) = opened_span("serve-ledger-change", 4);
-        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let old_slot = slot_move.map_or(0, |(old_slot, _)| old_slot);
+        let ledger_offset = LedgerChunkOffset::from(old_slot as u64 * 4);
+        let sm = assigned(&config, 0, old_slot, "hdd0", 4);
         let mut submit = sm.partition_assignment().expect("assigned");
         submit.ledger_id = Some(DataLedger::Submit as u32);
         sm.set_memory_assignment(Some(submit));
         let (tx, bytes) = one_chunk(&config, 0x11);
         pack_entropy(&sm, &config, 0);
-        index_one(&sm, &tx, 0);
+        index_one(&sm, &tx, *ledger_offset);
         write_one(&sm, &tx, &bytes);
         sm.sync_pending_chunks()?;
         let sm = Arc::new(sm);
@@ -1898,16 +1929,15 @@ mod tests {
         if span {
             let preview = provider.get_unpacked_chunks_by_ledger_span(
                 DataLedger::Submit,
-                LedgerChunkOffset::from(0),
-                LedgerChunkOffset::from(0),
+                ledger_offset,
+                ledger_offset,
             )?;
             eyre::ensure!(
                 preview.len() == 1 && preview[0].1.bytes.0 == bytes,
                 "span did not serve the submit chunk before the ledger change: {preview:?}"
             );
         } else {
-            let preview = provider
-                .get_chunk_by_ledger_offset(DataLedger::Submit, LedgerChunkOffset::from(0))?;
+            let preview = provider.get_chunk_by_ledger_offset(DataLedger::Submit, ledger_offset)?;
             eyre::ensure!(
                 preview.is_some(),
                 "the offset route did not serve the submit chunk before the ledger change"
@@ -1925,13 +1955,13 @@ mod tests {
                     provider
                         .get_unpacked_chunks_by_ledger_span(
                             DataLedger::Submit,
-                            LedgerChunkOffset::from(0),
-                            LedgerChunkOffset::from(0),
+                            ledger_offset,
+                            ledger_offset,
                         )
                         .map(|chunks| !chunks.is_empty())
                 } else {
                     provider
-                        .get_chunk_by_ledger_offset(DataLedger::Submit, LedgerChunkOffset::from(0))
+                        .get_chunk_by_ledger_offset(DataLedger::Submit, ledger_offset)
                         .map(|chunk| chunk.is_some())
                 };
                 let _ = done_tx.send(served);
@@ -1948,11 +1978,14 @@ mod tests {
                 "serve did not pause before the snapshot capture"
             );
             let mut moved = before;
-            moved.ledger_id = Some(DataLedger::Publish as u32);
+            if let Some((_, new_slot)) = slot_move {
+                moved.slot_index = Some(new_slot);
+            } else {
+                moved.ledger_id = Some(DataLedger::Publish as u32);
+            }
             eyre::ensure!(
-                moved.slot_index == before.slot_index
-                    && moved.entropy_identity() == before.entropy_identity(),
-                "the ledger change moved the slot or the entropy identity"
+                moved.entropy_identity() == before.entropy_identity(),
+                "the assignment change moved the entropy identity"
             );
             reading.set_memory_assignment(Some(moved));
             reading.release_sync_pause();
