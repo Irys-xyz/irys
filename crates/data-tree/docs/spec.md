@@ -139,7 +139,7 @@ This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefi
 | `irys/l1/ingress-root/v1/chunk-leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
 | `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node and the final ingress root |
 | `irys/l1/ingress-root/v1/range-witness` | `D ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC) ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_count) ‖ be64(range_size)` (86 B) | signer, commitment, geometry, position, count, and byte-size witness |
-| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_tree_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ metadata_format` (85 B) | node ledger tx entry, used as a `tx_root` tree-leaf value |
+| `irys/l1/tx-root/v1/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_tree_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger tx entry, used as a `tx_root` tree-leaf value |
 | `irys/l1/tx-root/v1/leaf` | `value ‖ be64(end)` (40 B) | node `tx_root` tree leaf (§13) |
 | `irys/l1/tx-root/v1/node` | `left ‖ right ‖ be64(pivot)` (72 B) | node `tx_root` tree node (§13) |
 | `irys/l1/tx-root/v1/count` | `inner_root ‖ be32(leaf_count)` (36 B) | node `tx_root` count root (§13) |
@@ -162,7 +162,7 @@ ingress_range_witness(...) = tagged_hash("irys/l1/ingress-root/v1/range-witness"
       ‖ be32(chunk_start) ‖ be32(chunk_count) ‖ be64(range_size))
 tx_entry(...) = tagged_hash("irys/l1/tx-root/v1/tx-entry",
     be32(ledger_id) ‖ tx.id ‖ data_tree_root ‖ be64(data_size)
-      ‖ be64(prefix_size) ‖ metadata_format)
+      ‖ be64(prefix_size) ‖ u8(metadata_format))
 ```
 
 Every message has fixed-width fields followed by at most one variable-length field, so it has one reading. The size-witness message is 18 bytes. `Geometry::new` requires `chunk_size` to fit in `u64` and `segments_per_chunk` to be at most 256, so neither field truncates. The witness binds geometry to an anchored commitment. It does not authenticate geometry chosen by a consumer; the consumer gets geometry from a trusted source such as consensus configuration (§6).
@@ -871,7 +871,14 @@ This measures the stored size of leaf-to-root and root-to-leaf chunk proofs unde
 
 These measurements used proofs without the size witness (§11 Q10). The witness is identical for every row of an upload, so LZ4 shares it. The tables were not re-run. They also predate the chunk leaf (§3), which changes the hash values but not the proof lengths.
 
-**Production settings, as of this writing.** `ChunkMetaByOffset` uses `RocksTuning::baseline` (`crates/database/src/submodule/rocks.rs:172-192`) through `column_options` (`rocks.rs:3617-3696`). Compression is LZ4 (`rocks.rs:3646-3658`). The block size is `BLOCK_BYTES`, 64 KiB (`rocks.rs:60`). `encode_offset_meta` (`crates/database/src/submodule/records.rs:30-54`) writes a non-empty proof, then the CRC little-endian when present (`records.rs:48-50`), then the flags byte (`records.rs:52`). `HAS_PROOF | CRC_PRESENT` is `0x03` (`records.rs:16-18`). The format byte is `1` (`records.rs:14`, `records.rs:53`). An empty proof returns an error (`records.rs:37-39`).
+**Production settings, as of this writing.** `ChunkMetaByOffset` uses
+`RocksTuning::baseline` through `column_options` in
+`crates/database/src/submodule/rocks.rs`. `column_options` selects LZ4
+compression and uses the 64 KiB `BLOCK_BYTES` block size.
+`records::encode_offset_meta` writes a non-empty proof, then the optional
+CRC32C in little-endian order, then the flags byte, then the format byte.
+`HAS_PROOF | CRC_PRESENT` is `0x03`, and the current format byte is `1`. An
+empty proof returns an error.
 
 **Value-only LZ4.** Consecutive row values, no keys, packed on row boundaries into groups of at most 64 KiB. Each group is one LZ4 default block with no size prefix. 65,536 rows of the one upload:
 
@@ -891,7 +898,9 @@ These measurements used proofs without the size witness (§11 Q10). The witness 
 
 **Why.** LZ4 copies the run of upper siblings that neighbouring proofs share, in either order. Leaf to root puts that run at the end of the proof. Root to leaf puts it at the start. A match extends only over bytes that are equal in both copies, and a match needs 4 bytes to start. The two constant trailer bytes (`0x03`, `0x01`) therefore help only the order in which they touch the shared run. A per-row CRC between the run and those bytes blocks the extension. With six trailer bytes that vary per row, the orders tie: 80.02 B/row and 79.82 B/row, a 0.25% gap. Proof order itself does not change compressibility.
 
-**Conclusion.** There is no storage reason to prefer an order. Place the constant row bytes next to the shared run. Leaf to root is the protocol default (§5), so that run is a suffix: the flags and the format byte go directly after the proof, and the CRC goes last.
+**Conclusion.** There is no storage reason to prefer an order. The production
+encoder order is proof, CRC32C in little-endian order, flags, then format.
+Leaf to root remains the protocol default (§5).
 
 **Rebuilding the measurement.** The bench code is not in this repo. Two programs produced the tables. Both use `Geometry::MAINNET` and the streaming builder: `push_chunk_root(leaf(preimage), chunk_size)`, then `finish`, then `chunk_proof`. The preimage is 12 bytes: a `u64` upload id in little-endian, then the chunk index as a `u32` in little-endian. Leaf to root is the proof the builder returns. Root to leaf lists those 32-byte hashes from the last hash back to the first.
 
@@ -905,7 +914,12 @@ Value-only table. One upload, id 1, 65,536 chunks. Three trailers, each 6 bytes:
 
 Pack the rows in order into groups of at most 64 KiB. Split only between rows. Compress each group with `LZ4_compress_default`. The `lz4` 1.28.1 crate calls this `lz4::block::compress` with `CompressionMode::DEFAULT` and the size prefix off. Sum the compressed lengths and divide by 65,536.
 
-SST table. Today's trailer only. A non-empty value is the byte string `encode_offset_meta` writes for a proof and a CRC. One-chunk rows in this measurement are the 6-byte trailer and no proof bytes: the measured proof is the sibling list, and that list is empty for one chunk. `encode_offset_meta` returns an error for an empty proof (`records.rs:37-39`), so the measurement writes those six bytes directly.
+SST table. Today's trailer only. A non-empty value is the byte string
+`records::encode_offset_meta` writes for a proof and a CRC. One-chunk rows in
+this measurement are the 6-byte trailer and no proof bytes: the measured proof
+is the sibling list, and that list is empty for one chunk.
+`records::encode_offset_meta` returns an error for an empty proof, so the
+measurement writes those six bytes directly.
 
 - One 16 GiB upload: upload id 1, every proof 512 bytes.
 - Mixed uploads: each upload is its own tree. Lengths are log-uniform on 1..=4,096 chunks, seed `0xA11CE`, and the last upload is clipped to the chunks left in the 65,536 span. Upload ids start at 1. Draw with xorshift64 (`x ^= x << 13`, `x ^= x >> 7`, `x ^= x << 17`). Bucket `draw % 13` selects the size class: bucket 0 is 1 chunk, and bucket `k` (1..=12) is `2^(k-1)+1 ..= 2^k`. The size inside the class is uniform in the draw. This draw yields 96 uploads.
@@ -913,4 +927,7 @@ SST table. Today's trailer only. A non-empty value is the byte string `encode_of
 - Key: the offset as 4 big-endian bytes. Offsets are `0..=65535`.
 - Open `ChunkMetaByOffset` with the baseline options cited above. Write one batch, flush the family, then compact the whole key range with bottommost compaction forced. The SST size is the sum of live file sizes for that family.
 
-The one-chunk SST matches to the byte in either order. The blobs preset sends a value to a blob file at or above 2,048 bytes (`BLOB_MIN_BYTES`, `rocks.rs` line 67). Every row here is 6 to 518 bytes, so that preset writes the same SST and no blob file. Block-cache size does not change these SST bytes.
+The one-chunk SST matches to the byte in either order. The blobs preset sends a
+value to a blob file at or above `BLOB_MIN_BYTES`, which is 2,048 bytes. Every
+row here is 6 to 518 bytes, so that preset writes the same SST and no blob file.
+Block-cache size does not change these SST bytes.

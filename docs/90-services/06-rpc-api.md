@@ -187,7 +187,9 @@ receivers unpack with the local consensus value.
 This public route returns a transaction inclusion receipt. `ledger` is
 required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. `length` is optional. It is the minimum number of data bytes
-to prove from offset 0. Its default is the transaction `prefixSize`.
+to prove from offset 0. Its default is the transaction `prefixSize`. Receipts
+are available only for the Submit and Publish ledgers. Term-ledger receipts are
+not supported.
 
 The receipt can be verified against a signed block header or against a trusted
 block-index anchor. A version 1 header must contain its signed PoA chunk. A
@@ -208,8 +210,8 @@ The response fields are:
   The leaf fields are in the `u32` range.
 - `dataSize`, `prefixSize`, `blockChunkOffset`, and `previousTotalChunks`:
   Decimal JSON strings.
-- `txPath`, `bytes`, and `rangeProof`: Base64url strings. `bytes` and
-  `rangeProof` can be absent as described below.
+- `txPath`, `bytes`, and `rangeProof`: Base64url, unpadded (no `=`), strings.
+  `bytes` and `rangeProof` can be absent as described below.
 
 Example:
 
@@ -238,10 +240,16 @@ and gets the previous total independently. The anchor path checks them against
 the trusted transaction root and ledger totals. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
-When `length` and `prefixSize` are 0, `bytes` and `rangeProof` are absent. The
-route returns `404` when the transaction is not in the requested ledger, the
-canonical inclusion block is not available, or this node does not store a
-required chunk. It returns `400` for an invalid `ledger` or `length`.
+When `length` and `prefixSize` are 0, `bytes` and `rangeProof` are absent.
+
+- `200`: The receipt was built and verified.
+- `400`: The ledger is invalid, the requested length is below `prefixSize` or
+  above `dataSize`, or the requested length exceeds the route limit.
+- `404`: The transaction is unknown, is not in the requested ledger, its
+  canonical inclusion block is unavailable, or this node does not store a
+  required chunk.
+- `500`: The chain does not use mainnet receipt geometry, receipt construction
+  or self-verification fails, or another internal error occurs.
 
 ## Error and probe conventions
 

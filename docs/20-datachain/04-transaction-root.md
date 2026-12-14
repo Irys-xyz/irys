@@ -5,9 +5,11 @@ transactions in that ledger entry. An empty ledger has `tx_root = 0x00...00`.
 
 The node uses this format for every block, with no fork switch. This is safe
 because no existing block has a non-empty data ledger: mainnet has only
-commitment transactions, and validation keeps data ledgers empty while the
-Fission activation is pending. An empty ledger has the same zero root in the
-old and the new format, so existing blocks still validate.
+commitment transactions. Before Fission is scheduled, the operational rule is
+that no data transaction may reach a block. Once Fission is scheduled,
+validation keeps data ledgers empty until activation. An empty ledger has the
+same zero root in the old and the new format, so existing blocks still
+validate.
 
 ## Transaction entry
 
@@ -33,9 +35,10 @@ in the data-tree spec.
 and the Publish tx entry for one transaction are different.
 
 The tx entry identifies the transaction, the inclusion ledger, the data tree, the
-raw data size, and the prefix format. A receipt verifier can use block-header
-data only. The verifier does not need a transaction-header lookup. The
-verifier does not need a transaction-signature check.
+raw data size, and the prefix format. A receipt verifier can use the receipt,
+the signed block header, and the previous block's ledger total from a trusted
+index. The verifier does not need a transaction-header lookup or a
+transaction-signature check.
 
 ## Prefix commitment decision
 
@@ -48,13 +51,16 @@ the signer, and it could disagree with the data permanently.
 The tx entry binds `data_tree_root`, `data_size`, and
 `prefix_size`. A receipt can prove the prefix bytes with one segment range
 proof. The proof starts at offset 0 and uses the data commitment. The verifier
-only needs the receipt and the block header. It does not need a transaction
-header lookup, a transaction signature check, or a second prefix commitment.
+only needs the receipt, the signed block header, and the previous block's
+ledger total from a trusted index. It does not need a transaction header
+lookup, a transaction signature check, or a second prefix commitment.
 
 The node does not use a fork switch for this change, for the same reason as
-the leaf format: no existing block includes a data transaction. The node does
-not accept data transaction headers that contain the removed field. Database
-schema V5 is not released, so the node changes the V5 formats in place.
+the leaf format: no existing block includes a data transaction. The node
+ignores an unknown `prefixHash` field in a JSON data transaction header. These
+formats change in place. The current `DatabaseVersion` is V6. A database
+written by an earlier build of this branch line that contains data transactions
+is not supported and must be wiped. There is no migration.
 
 ## Tree and path
 
@@ -102,7 +108,8 @@ The V5 submodule record stores the inputs of one tx entry:
 - `prefix_size`
 - `metadata_format`
 
-These fields use 85 bytes. The record does not store `data_commitment`,
+Their tx-entry message uses 85 bytes. The compact record also stores its flag
+header. The record does not store `data_commitment`,
 `tx_root`, the tx-entry value, `leaf_index`, or `leaf_count`.
 
 When the node reads a stored `tx_path`, it first checks the path format. The
@@ -180,9 +187,10 @@ The receipt has these fields:
   as a decimal JSON string.
 - `previousTotalChunks`: The ledger `total_chunks` immediately before this
   block, as a decimal JSON string.
-- `txPath`: The base64url noted-tree proof.
-- `bytes`: The optional base64url bytes from data offset 0.
-- `rangeProof`: The optional base64url segment range proof for `bytes`.
+- `txPath`: The base64url, unpadded (no `=`), noted-tree proof.
+- `bytes`: The optional base64url, unpadded (no `=`), bytes from data offset 0.
+- `rangeProof`: The optional base64url, unpadded (no `=`), segment range proof
+  for `bytes`.
 
 `bytes` and `rangeProof` are both present or both absent. They are absent when
 the requested length and `prefixSize` are both 0. The proof format proves
@@ -208,8 +216,11 @@ The header verifier does these steps in this order:
    The absolute ledger chunk offset is
    `previousTotalChunks + blockChunkOffset`, with checked addition. Require the
    proved absolute range to end at or before the current header's signed ledger
-   `total_chunks`.
-5. If `bytes` is present, compute
+   `total_chunks`. If this is the last leaf, require the proved absolute range
+   to end exactly at that signed `total_chunks` value.
+5. Require `bytes` and `rangeProof` to be both present or both absent. Reject
+   one without the other as `IncompleteDataProof`. If `prefixSize > 0`, reject
+   absent proof bytes as `MissingPrefixBytes`. If the pair is present, compute
    `data_commitment(Geometry::MAINNET, dataRoot, dataSize)`. Mainnet and testnet
    use this protocol geometry: 256 KiB chunks and 64 segments per chunk. Call
    `verify_segment_range` with `first_segment = 0`. Require the covered byte
