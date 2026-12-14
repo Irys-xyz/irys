@@ -11675,13 +11675,6 @@ pub fn read_intervals_file(path: &Path) -> eyre::Result<StorageIntervals> {
     Ok(intervals)
 }
 
-fn assigned_to_ledger(module: &StorageModule, ledger: DataLedger) -> bool {
-    module
-        .partition_assignment()
-        .and_then(|assignment| assignment.ledger_id)
-        == Some(ledger as u32)
-}
-
 /// Retrieves all the storage modules overlapped by a range in a given ledger
 pub fn get_overlapped_storage_modules(
     storage_modules_guard: &StorageModulesReadGuard,
@@ -11692,9 +11685,13 @@ pub fn get_overlapped_storage_modules(
         .read()
         .iter()
         .filter(|module| {
-            assigned_to_ledger(module, ledger)
-                && module
-                    .get_storage_module_ledger_offsets()
+            let snapshot = module.assignment_snapshot();
+            snapshot
+                .assignment
+                .and_then(|assignment| assignment.ledger_id)
+                == Some(ledger as u32)
+                && snapshot
+                    .ledger_range()
                     .is_ok_and(|range| range.overlaps(tx_chunk_range))
         })
         .cloned()
@@ -11712,9 +11709,13 @@ pub fn get_storage_module_at_offset(
         .read()
         .iter()
         .find(|module| {
-            assigned_to_ledger(module, ledger)
-                && module
-                    .get_storage_module_ledger_offsets()
+            let snapshot = module.assignment_snapshot();
+            snapshot
+                .assignment
+                .and_then(|assignment| assignment.ledger_id)
+                == Some(ledger as u32)
+                && snapshot
+                    .ledger_range()
                     .is_ok_and(|range| range.contains_point(chunk_offset))
         })
         .cloned()
