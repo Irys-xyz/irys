@@ -288,8 +288,10 @@ impl IrysBlockHeader {
     ///
     /// Version 1 must keep its original encoding because deployed blocks sign
     /// the PoA chunk bytes. Version 2 does not put the chunk bytes in the
-    /// preimage. Keep the version 2 rule here because a later version 2 rule
-    /// will replace this preimage with a signing commitment.
+    /// preimage; it signs them through `chunk_hash`. So a version 2 header
+    /// stays verifiable after its PoA chunk is pruned, and a receipt does not
+    /// need the chunk. Keep the version 2 rule here because a later version 2
+    /// rule will replace this preimage with a signing commitment.
     fn encode_signing_preimage(&self, out: &mut dyn bytes::BufMut) {
         let mut inner = Vec::new();
         match self {

@@ -142,6 +142,13 @@ Version 2 removes 256 KiB from the signing preimage. The block hash is
 chunk. It can use a header with `poa.chunk = None`. A receipt for a version 1
 header needs the signed PoA chunk.
 
+Version 2 is also a step toward pruning historical PoA chunks. With version 1,
+a node that deletes the PoA chunk of a block cannot check that block's
+signature or rebuild its hash, so it cannot verify or serve that header. With
+version 2, the header stays verifiable without the chunk, and a chunk that is
+fetched again later is checked against the signed `chunk_hash`. Version 1
+blocks still need their chunks.
+
 The receipt has these fields:
 
 - `blockHash`: The base58 block hash.
