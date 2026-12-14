@@ -2412,7 +2412,9 @@ impl GossipClient {
         let (peer_id, header) = self
             .pull_data_from_peer_with_retry(data_request, None, peer, peer_list, Self::block, false)
             .await?;
-        if let Err(err) = Self::ensure_requested_block_header(block_hash, &header) {
+        if let Err(err) = Self::ensure_authentic_block_header(&header)
+            .and_then(|()| Self::ensure_requested_block_header(block_hash, &header))
+        {
             peer_list.decrease_peer_score_by_peer_id(
                 &peer_id,
                 ScoreDecreaseReason::BogusData(format!("{err}")),
@@ -2455,16 +2457,24 @@ impl GossipClient {
         }
     }
 
-    /// The reply must be the requested header. `block_hash` is the keccak of the
-    /// header signature, and block validation checks that binding and the
-    /// signature over the header contents, so comparing the field is enough here.
+    /// The reply must be an authentic full header for the requested block.
     fn requested_block_header(
         requested_hash: BlockHash,
         gossip_data: GossipDataV2,
     ) -> Result<Arc<IrysBlockHeader>, PeerNetworkError> {
         let header = Self::block(gossip_data)?;
+        Self::ensure_authentic_block_header(&header)?;
         Self::ensure_requested_block_header(requested_hash, &header)?;
         Ok(header)
+    }
+
+    fn ensure_authentic_block_header(header: &IrysBlockHeader) -> Result<(), PeerNetworkError> {
+        if !header.is_signature_and_poa_chunk_valid() {
+            return Err(PeerNetworkError::UnexpectedData(
+                "Invalid block signature".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_requested_block_header(
@@ -6919,10 +6929,12 @@ mod tests {
 
     mod requested_block_header_tests {
         use super::*;
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
 
         fn header_with_hash(byte: u8) -> Arc<IrysBlockHeader> {
-            let mut header = IrysBlockHeader::default();
-            header.block_hash = BlockHash::repeat_byte(byte);
+            let mut header = new_mock_signed_header();
+            header.height = u64::from(byte);
+            header.test_sign();
             Arc::new(header)
         }
 
@@ -6938,8 +6950,9 @@ mod tests {
 
         #[test]
         fn header_with_other_hash_is_rejected() {
+            let requested = header_with_hash(1);
             let result = GossipClient::requested_block_header(
-                BlockHash::repeat_byte(1),
+                requested.block_hash,
                 GossipDataV2::BlockHeader(header_with_hash(2)),
             );
             assert!(
@@ -6955,7 +6968,10 @@ mod tests {
                 GossipClient::ensure_requested_block_header(header.block_hash, &header).is_ok()
             );
             assert!(matches!(
-                GossipClient::ensure_requested_block_header(BlockHash::repeat_byte(2), &header),
+                GossipClient::ensure_requested_block_header(
+                    header_with_hash(2).block_hash,
+                    &header
+                ),
                 Err(PeerNetworkError::UnexpectedData(_))
             ));
         }
@@ -6966,6 +6982,7 @@ mod tests {
             use irys_types::PeerScore;
 
             let server = FakeGossipServer::new();
+            let requested = header_with_hash(1);
             server.set_on_pull_data_request(|_| {
                 GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(header_with_hash(2))))
             });
@@ -6982,7 +6999,7 @@ mod tests {
 
             let result = client
                 .pull_block_header_from_peer(
-                    BlockHash::repeat_byte(1),
+                    requested.block_hash,
                     &(peer.peer_id, peer.clone()),
                     &peer_list,
                 )

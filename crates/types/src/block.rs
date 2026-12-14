@@ -10,8 +10,8 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, U256,
-    option_u64_stringify,
+    Base64, Compact, Config, ConsensusConfig, H256, H256List, IngressProofsList, IrysSignature,
+    U256, option_u64_stringify,
     partition::PartitionHash,
     serialization::{optional_string_u64, string_u64},
     time::UnixTimestampMs,
@@ -334,6 +334,29 @@ impl IrysBlockHeader {
         let block_hash_valid = inner.block_hash == expected_block_hash;
 
         signature_valid && block_hash_valid
+    }
+
+    /// Validate the signature and the PoA chunk carried by a full header.
+    ///
+    /// Version 1 signs the chunk bytes directly. Version 2 signs only
+    /// `chunk_hash`, so peer ingress must bind the supplied chunk to that hash.
+    /// Receipt verification can use [`Self::is_signature_valid`] when a version
+    /// 2 header has no chunk.
+    pub fn is_signature_and_poa_chunk_valid(&self) -> bool {
+        if !self.is_signature_valid() {
+            return false;
+        }
+        let Self::V2(_) = self else {
+            return true;
+        };
+        let Some(chunk) = &self.poa.chunk else {
+            return false;
+        };
+        let Ok(chunk_limit) = usize::try_from(ConsensusConfig::CHUNK_SIZE) else {
+            return false;
+        };
+        chunk.len() <= chunk_limit
+            && H256::from(crate::hash_sha256(chunk.as_ref())) == self.chunk_hash
     }
 
     /// Get the chunk hash (convenience method)
@@ -2290,6 +2313,34 @@ mod tests {
         // assert that changing the block hash changes the validation result to invalid
         header.block_hash = H256::random();
         assert!(!header.is_signature_valid());
+    }
+
+    #[test]
+    fn version_2_full_header_authentication_checks_the_poa_chunk() {
+        let chunk = vec![0xA5; 32];
+        let mut header = IrysBlockHeader::V2(mock_header());
+        header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
+        header.poa.chunk = Some(Base64(chunk));
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+
+        assert!(header.is_signature_and_poa_chunk_valid());
+
+        let mut changed = header.clone();
+        changed.poa.chunk = Some(Base64(vec![0x5A; 32]));
+        assert!(changed.is_signature_valid());
+        assert!(!changed.is_signature_and_poa_chunk_valid());
+
+        let mut missing = header.clone();
+        missing.poa.chunk = None;
+        assert!(missing.is_signature_valid());
+        assert!(!missing.is_signature_and_poa_chunk_valid());
+
+        let mut too_long = header;
+        let chunk_limit = usize::try_from(ConsensusConfig::CHUNK_SIZE).unwrap();
+        too_long.poa.chunk = Some(Base64(vec![0; chunk_limit + 1]));
+        assert!(too_long.is_signature_valid());
+        assert!(!too_long.is_signature_and_poa_chunk_valid());
     }
 
     #[test]
