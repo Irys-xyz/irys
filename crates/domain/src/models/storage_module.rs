@@ -11351,13 +11351,9 @@ impl StorageModule {
         per_sec as u64
     }
 
-    /// Utility method asking the StorageModule to return its chunk range in
-    /// ledger relative coordinates
+    /// Ledger range from the slot and widths in one snapshot.
     pub fn get_storage_module_ledger_offsets(&self) -> eyre::Result<LedgerChunkRange> {
-        let Some(part_assign) = self.partition_assignment() else {
-            return Err(eyre::eyre!("Partition not assigned!"));
-        };
-        self.ledger_range_for_assignment(&part_assign)
+        self.assignment_snapshot().ledger_range()
     }
 
     /// Ledger range as partition offsets.
@@ -11888,6 +11884,37 @@ mod tests {
             moved.is_none(),
             "the new slot's first offset is still a miss, not an error"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ledger_range_keeps_snapshot_slot_and_widths() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("ledger_range_snapshot")
+            .build();
+        let config = testing_config(tmp.path(), 32, 8);
+        let assignment = submit_assignment(1);
+        let storage = StorageModule::new(
+            &one_span(7, tmp.path().join("sub"), Some(assignment)),
+            &config,
+        )?;
+        let snapshot = storage.assignment_snapshot();
+        let before = ledger_chunk_offset_ie!(8, 16);
+        assert_eq!(storage.get_storage_module_ledger_offsets()?.0, before);
+
+        let mut next = assignment;
+        next.slot_index = Some(4);
+        storage.assign_partition(next, 3)?;
+        storage.set_partition_chunks(4)?;
+
+        assert_eq!(snapshot.ledger_range()?.0, before);
+        assert_eq!(
+            storage.get_storage_module_ledger_offsets()?.0,
+            ledger_chunk_offset_ie!(16, 20)
+        );
+        assert!(!storage.contains_offset(LedgerChunkOffset::from(4)));
+        assert!(storage.contains_offset(LedgerChunkOffset::from(16)));
+        assert!(!storage.contains_offset(LedgerChunkOffset::from(20)));
         Ok(())
     }
 
