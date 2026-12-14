@@ -821,6 +821,11 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     a_node
         .wait_for_ingress_proofs_no_mining(vec![a_blk1_tx1.header.id], seconds_to_wait)
         .await?;
+    let a_blk1_tx1_original_proof = a_node.node_ctx.db.view_cache_eyre(|tx| {
+        Ok(tx
+            .get::<IngressProofs>(a_blk1_tx1.header.id)?
+            .expect("a_blk1_tx1 has an ingress proof before the reorg"))
+    })?;
 
     a_node.mine_block().await?;
     network_height += 1;
@@ -975,6 +980,13 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     assert_eq!(
         a1_b2_reorg_mempool_txs.publish_tx.txs[0].id,
         a_blk1_tx1.header.id
+    );
+    // The publish candidate carries the proof that A signed before the reorg.
+    assert_eq!(
+        a1_b2_reorg_mempool_txs.publish_tx.proofs,
+        Some(IngressProofsList(vec![
+            a_blk1_tx1_original_proof.proof.clone()
+        ]))
     );
 
     let a_blk1_tx1_proof1 = a_node.node_ctx.db.view_cache_eyre(|tx| {
