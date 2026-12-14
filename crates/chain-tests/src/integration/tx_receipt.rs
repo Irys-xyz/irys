@@ -160,6 +160,23 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     assert_eq!(publish_verified.data_tree_root, tx.header.data_tree_root);
     assert_eq!(submit_verified.prefix_size, 32);
     assert_eq!(publish_verified.prefix_size, 32);
+    let expected_block_range = 0..tx
+        .header
+        .data_size
+        .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size());
+    assert_eq!(submit_verified.block_chunk_range, expected_block_range);
+    assert_eq!(
+        publish_verified.block_chunk_range,
+        submit_verified.block_chunk_range
+    );
+    assert_eq!(
+        submit_verified.ledger_chunk_offset,
+        submit_anchor.previous_total_chunks
+    );
+    assert_eq!(
+        publish_verified.ledger_chunk_offset,
+        publish_anchor.previous_total_chunks
+    );
     assert_ne!(
         &submit.tx_path.as_ref()[..32],
         &publish.tx_path.as_ref()[..32],
