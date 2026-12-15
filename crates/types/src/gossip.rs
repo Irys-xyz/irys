@@ -552,6 +552,9 @@ impl GossipCacheKey {
         Self::ExecutionPayload(sealed_block.hash())
     }
 
+    /// Keyed by [`IngressProof::id`], a hash of the signature. A reanchor
+    /// keeps the Merkle root but signs a new anchor, so the repaired proof
+    /// must not collide with the original in a peer's gossip cache.
     pub fn ingress_proof(ingress_proof: &IngressProof) -> Self {
         Self::IngressProof(ingress_proof.id())
     }
@@ -598,8 +601,7 @@ impl<T> From<GossipRequestV2<T>> for GossipRequestV1<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::GossipCacheKey;
-    use crate::{ConsensusConfig, IngressProof, irys::IrysSigner};
+    use crate::{ConsensusConfig, GossipCacheKey, H256, IngressProof, irys::IrysSigner};
 
     #[test]
     fn ingress_proof_cache_key_uses_the_signature_id() {
@@ -622,5 +624,31 @@ mod tests {
             GossipCacheKey::ingress_proof(&first),
             GossipCacheKey::ingress_proof(&second)
         );
+    }
+
+    /// A reanchor keeps the ingress root and re-signs the proof. Gossip must
+    /// treat the re-signed proof as new data, or a peer that saw the original
+    /// drops the repair.
+    #[test]
+    fn ingress_proof_gossip_key_changes_when_the_proof_is_re_signed() -> eyre::Result<()> {
+        let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        let mut original = IngressProof::default();
+        signer.sign_ingress_proof(&mut original)?;
+
+        let mut reanchored = original.clone();
+        reanchored.anchor = H256::random();
+        signer.sign_ingress_proof(&mut reanchored)?;
+
+        assert_eq!(reanchored.ingress_root, original.ingress_root);
+        assert_ne!(
+            GossipCacheKey::ingress_proof(&reanchored),
+            GossipCacheKey::ingress_proof(&original)
+        );
+        assert_eq!(
+            GossipCacheKey::ingress_proof(&original.clone()),
+            GossipCacheKey::ingress_proof(&original),
+            "an unchanged proof keeps its key, so gossip still deduplicates it"
+        );
+        Ok(())
     }
 }

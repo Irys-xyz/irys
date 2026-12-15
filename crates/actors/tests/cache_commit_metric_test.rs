@@ -69,10 +69,13 @@ async fn ingest_records_the_cache_commit_duration() {
         &new_mock_signed_header(),
         config.consensus.clone(),
     ))));
+    let block_index =
+        irys_domain::BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(db.clone()));
     let (_handle, _state) = ChunkIngressService::spawn_service(
         db.clone(),
         StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new()))),
         &block_tree,
+        &block_index,
         receivers.chunk_ingress,
         &config,
         &service_senders,

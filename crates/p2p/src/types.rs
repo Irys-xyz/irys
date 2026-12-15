@@ -97,13 +97,11 @@ impl From<ChunkIngressError> for GossipError {
                 }
             },
             ChunkIngressError::Advisory(err) => match err {
-                // Saturation is a retryable backpressure signal — map it to
-                // the dedicated `RateLimited` variant (mirrors
-                // `IngressProofError::Overloaded`). Without this the gossip
-                // POST handlers collapse it into `InvalidData`, hiding the
-                // retry signal and penalising the peer for our own
-                // backpressure.
-                AdvisoryChunkIngressError::Overloaded => Self::RateLimited,
+                // Retryable local conditions map to `RateLimited`. Otherwise
+                // gossip reports invalid data and can blame the sender.
+                AdvisoryChunkIngressError::Overloaded | AdvisoryChunkIngressError::PartialWrite => {
+                    Self::RateLimited
+                }
                 other @ (AdvisoryChunkIngressError::PreHeaderOversizedBytes
                 | AdvisoryChunkIngressError::PreHeaderOversizedDataPath
                 | AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap
@@ -884,6 +882,17 @@ mod tests {
     fn chunk_ingress_overloaded_maps_to_rate_limited() {
         let mapped: GossipError =
             ChunkIngressError::Advisory(AdvisoryChunkIngressError::Overloaded).into();
+        assert!(
+            matches!(mapped, GossipError::RateLimited),
+            "expected GossipError::RateLimited, got {:?}",
+            mapped
+        );
+    }
+
+    #[test]
+    fn chunk_ingress_partial_write_maps_to_rate_limited() {
+        let mapped: GossipError =
+            ChunkIngressError::Advisory(AdvisoryChunkIngressError::PartialWrite).into();
         assert!(
             matches!(mapped, GossipError::RateLimited),
             "expected GossipError::RateLimited, got {:?}",

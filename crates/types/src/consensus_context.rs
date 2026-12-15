@@ -43,8 +43,8 @@ impl EpochConsensusContext {
     }
 
     /// Partition geometry for blocks mined against this snapshot. Activation
-    /// block E itself is mined under the legacy geometry; its children under
-    /// the resized one.
+    /// block E itself is mined under the legacy geometry (a genesis E is not
+    /// mined); its children under the resized one.
     pub fn geometry(&self) -> PartitionGeometry {
         self.resize
             .map_or(self.legacy_geometry, |state| PartitionGeometry {
@@ -88,7 +88,9 @@ impl EpochConsensusContext {
     /// difficulty for its children (a block's solution is checked against its
     /// parent's `diff`): the normal old-regime adjustment if one is due, then
     /// the winning-hash scaling for the smaller recall range. After E,
-    /// adjustments run on a window re-anchored at E.
+    /// adjustments run on a window re-anchored at E. A genesis E is not built
+    /// here: the genesis builder sizes its difficulty for the resized recall
+    /// range directly.
     pub fn child_difficulty(
         &self,
         height: u64,
@@ -204,7 +206,9 @@ mod tests {
         let ctx = EpochConsensusContext::new(&config, None);
         assert!(ctx.resize_configured());
         assert_eq!(ctx.geometry(), PartitionGeometry::legacy(&config));
-        assert!(!ctx.activates_at(0, UnixTimestamp::from_secs(10)));
+        // Genesis is E when its timestamp meets the activation timestamp.
+        assert!(ctx.activates_at(0, UnixTimestamp::from_secs(10)));
+        assert!(!ctx.activates_at(0, UnixTimestamp::from_secs(9)));
         assert!(!ctx.activates_at(5, UnixTimestamp::from_secs(10)));
         assert!(!ctx.activates_at(6, UnixTimestamp::from_secs(9)));
         assert!(ctx.activates_at(6, UnixTimestamp::from_secs(10)));

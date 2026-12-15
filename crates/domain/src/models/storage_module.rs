@@ -335,7 +335,9 @@ fn chunk_index_in_placement(
     if tx_start_offset > partition_rel {
         return Ok(None);
     }
-    let tx_offset_i32 = *partition_rel - *tx_start_offset;
+    let tx_offset_i32 = partition_rel
+        .checked_sub(*tx_start_offset)
+        .ok_or_else(|| eyre!("tx offset subtraction overflow"))?;
     if tx_offset_i32 < 0 {
         return Ok(None);
     }
@@ -2490,10 +2492,11 @@ fn recover_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 impl StorageModule {
     /// Initializes a new StorageModule. The submodule index is RocksDB v1.
     ///
-    /// Open never changes what a drive holds. An assignment is accepted for
+    /// Open never changes a drive's assignment. An assignment is accepted for
     /// a drive whose file is missing (a fresh drive) or already records
     /// exactly that assignment; any other is refused. Startup opens every
     /// drive parked, and the storage module service applies the verdict.
+    /// A partition resize journal on the drive still truncates it during open.
     pub fn new(storage_module_info: &StorageModuleInfo, config: &Config) -> eyre::Result<Self> {
         Self::new_with_finalized_resize(storage_module_info, config, None)
     }
@@ -2503,6 +2506,8 @@ impl StorageModule {
     /// Fresh submodule directories added after Fission finality do not yet have a
     /// `partition_resize.json` journal; passing the finalized state clamps file
     /// allocation to the resized prefix rather than reserving the legacy partition size.
+    /// When genesis is the activation block, a drive packed under the legacy size
+    /// with no journal also gets the journal here and is cut to the resized prefix.
     pub fn new_with_finalized_resize(
         storage_module_info: &StorageModuleInfo,
         config: &Config,
@@ -11757,6 +11762,18 @@ mod tests {
         )
         .expect_err("partition offset above i32::MAX");
         assert!(err.to_string().contains("does not fit in i32"), "{err}");
+    }
+
+    #[test]
+    fn tx_offset_subtraction_overflow_is_an_error() {
+        let err = StorageModule::tx_offset_in_placement(
+            &sample_placement(i32::MIN, u64::MAX),
+            PartitionChunkOffset(i32::MAX as u32),
+            1,
+        )
+        .expect_err("extreme placement offsets must not overflow");
+
+        assert!(err.to_string().contains("subtraction overflow"), "{err}");
     }
 
     #[test]

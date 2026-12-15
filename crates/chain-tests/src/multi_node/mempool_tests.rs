@@ -814,13 +814,18 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     );
     assert_eq!(
         a_blk1.data_ledgers[DataLedger::Publish].tx_ids,
-        vec![] // promotion requires a subsequent block
+        vec![] // no ingress proof for the tx yet
     );
 
     // Wait for ingress proofs after submit confirmation, then mine for promotion
     a_node
         .wait_for_ingress_proofs_no_mining(vec![a_blk1_tx1.header.id], seconds_to_wait)
         .await?;
+    let a_blk1_tx1_original_proof = a_node.node_ctx.db.view_cache_eyre(|tx| {
+        Ok(tx
+            .get::<IngressProofs>(a_blk1_tx1.header.id)?
+            .expect("a_blk1_tx1 has an ingress proof before the reorg"))
+    })?;
 
     a_node.mine_block().await?;
     network_height += 1;
@@ -855,7 +860,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     );
     assert_eq!(
         b_blk1.data_ledgers[DataLedger::Publish].tx_ids,
-        vec![] // promotion requires a subsequent block
+        vec![] // no ingress proof for the tx yet
     );
 
     // Wait for ingress proofs after submit confirmation, then mine for promotion
@@ -950,11 +955,11 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
         .wait_until_block_index_height(network_height - block_migration_depth, seconds_to_wait)
         .await?;
 
-    // Wait for mempool to stabilize with expected shape after reorg.
-    // a_blk1_tx1 returns as a submit candidate only (not publish, since it’s not in the
-    // canonical submit ledger yet — single-block promotion is not supported).
+    // The proof is anchored at the migrated block on the common prefix, so the
+    // reorg leaves it includable. The orphaned tx is selected for submit in the
+    // next block, and that same-block submit makes it a publish candidate too.
     a_node
-        .wait_for_mempool_best_txs_shape(1, 0, 0, seconds_to_wait.try_into()?)
+        .wait_for_mempool_best_txs_shape(1, 1, 0, seconds_to_wait.try_into()?)
         .await?;
 
     let a_canonical_tip = a_node.get_canonical_chain().last().unwrap().block_hash();
@@ -970,6 +975,18 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
         a1_b2_reorg_mempool_txs.submit_tx[0].id, a_blk1_tx1.header.id,
         "Expected submit tx to be {:?}",
         a_blk1_tx1.header.id
+    );
+    assert_eq!(a1_b2_reorg_mempool_txs.publish_tx.txs.len(), 1);
+    assert_eq!(
+        a1_b2_reorg_mempool_txs.publish_tx.txs[0].id,
+        a_blk1_tx1.header.id
+    );
+    // The publish candidate carries the proof that A signed before the reorg.
+    assert_eq!(
+        a1_b2_reorg_mempool_txs.publish_tx.proofs,
+        Some(IngressProofsList(vec![
+            a_blk1_tx1_original_proof.proof.clone()
+        ]))
     );
 
     let a_blk1_tx1_proof1 = a_node.node_ctx.db.view_cache_eyre(|tx| {
@@ -989,9 +1006,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
         results.into_iter().next().unwrap().unwrap()
     };
 
-    // ensure a_blk1_tx1 was orphaned back into the mempool, *without* an ingress proof
-    // note: as [`get_publish_txs_and_proofs`] resolves ingress proofs, calling get_best_mempool_txs will return the header with an ingress proof.
-    // so we have a separate path & assert to ensure the ingress proof is being removed when the tx is orphaned
+    // ensure a_blk1_tx1 was orphaned back into the mempool
     assert_eq!(
         a_blk1_tx1_mempool.id, a_blk1_tx1.header.id,
         "Transaction ID should match after reorg"
@@ -1016,7 +1031,7 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     );
     assert_eq!(
         b_blk3.data_ledgers[DataLedger::Publish].tx_ids,
-        vec![] // promotion requires a subsequent block
+        vec![] // no ingress proof for the tx yet
     );
 
     // Wait for ingress proofs after submit confirmation, then mine for promotion

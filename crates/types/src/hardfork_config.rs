@@ -49,9 +49,10 @@ pub struct IrysHardforkConfig {
     /// Fission hardfork (partition resize) - shrinks partitions and the HDD recall range,
     /// switches slot allocation to a target-based rule, and expands the
     /// partition-ID supply byte-preservingly. Activation block E is the first
-    /// positive-height epoch block whose timestamp meets `activation_timestamp`
-    /// (Cascade's convention); E is mined under the old geometry and its children
-    /// under the new one. Scheduled independently of Delta. None means disabled.
+    /// epoch block whose timestamp meets `activation_timestamp` (Cascade's
+    /// convention), genesis included; E is mined under the old geometry and its
+    /// children under the new one. Scheduled independently of Delta. None means
+    /// disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fission: Option<Fission>,
 }
